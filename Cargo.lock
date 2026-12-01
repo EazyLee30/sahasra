@@ -1879,6 +1879,7 @@ dependencies = [
  "axum",
  "chrono",
  "clap",
+ "ed25519-dalek",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -1893,10 +1894,12 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite 0.26.2",
  "tokio-util",
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
