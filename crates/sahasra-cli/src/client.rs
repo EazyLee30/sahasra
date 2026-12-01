@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
-use hyper::{Method, Request};
+use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use sahasra_core::{
-    ActRequest, ActResponse, ApiEnvelope, CreateHandRequest, EnclaveConfig, EnclavePolicyMode,
-    HandSummary, HealthResponse, IsolationLevel, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, CreateHandRequest, EnclaveConfig,
+    EnclavePolicyMode, EngineMode, ErrorCode, HandSummary, HealthResponse, IsolationLevel,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,201 @@ impl From<EnclaveWireItem> for EnclaveInfo {
             EnclaveWireItem::Summary(summary) => summary,
         }
     }
+}
+
+/// Request payload for `POST /v1/hands/{id}/hibernate`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HibernateHandRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Request payload for `POST /v1/hands/{id}/migrate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateHandRequest {
+    pub target_mode: EngineMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Response payload for `POST /v1/hands/{id}/migrate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrateHandResponse {
+    pub hand_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_mode: Option<EngineMode>,
+    pub to_mode: EngineMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_engine: Option<String>,
+    #[serde(default)]
+    pub migrated_cookies: usize,
+    #[serde(default)]
+    pub migrated_storage_keys: usize,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<HandSummary>,
+}
+
+/// Wire compatibility wrapper accepting either a rich [`MigrateHandResponse`]
+/// or a plain [`HandSummary`] payload from `POST /v1/hands/{id}/migrate`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum MigrateWireResponse {
+    Rich(Box<MigrateHandResponse>),
+    Summary(Box<HandSummary>),
+}
+
+impl From<MigrateWireResponse> for MigrateHandResponse {
+    fn from(wire: MigrateWireResponse) -> Self {
+        match wire {
+            MigrateWireResponse::Rich(resp) => *resp,
+            MigrateWireResponse::Summary(hand) => Self {
+                hand_id: hand.hand_id.as_str().to_owned(),
+                from_mode: None,
+                to_mode: hand.engine_mode,
+                target_engine: Some(hand.engine.as_str().to_owned()),
+                migrated_cookies: 0,
+                migrated_storage_keys: 0,
+                warnings: Vec::new(),
+                hand: Some(*hand),
+            },
+        }
+    }
+}
+
+/// Request payload for `POST /v1/dags/runs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DagRunRequest {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    pub nodes: Vec<serde_json::Value>,
+}
+
+/// Per-node execution summary nested inside [`DagRunSummary`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagNodeSummary {
+    pub id: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Summary of a workflow DAG run returned by `/v1/dags/runs` endpoints.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DagRunSummary {
+    pub run_id: String,
+    #[serde(default, alias = "name")]
+    pub workflow_name: String,
+    pub state: serde_json::Value,
+    #[serde(default)]
+    pub pending_gates: Vec<String>,
+    #[serde(default)]
+    pub completed_nodes: usize,
+    #[serde(default)]
+    pub total_nodes: usize,
+    #[serde(default)]
+    pub nodes: Vec<DagNodeSummary>,
+}
+
+impl DagRunSummary {
+    /// Returns a human-readable state label supporting both plain string states (e.g. `"completed"`)
+    /// and tagged objects (e.g. `{"state": "paused_for_approval", ...}`).
+    pub fn state_label(&self) -> String {
+        match &self.state {
+            serde_json::Value::String(label) => label.clone(),
+            serde_json::Value::Object(map) => {
+                if let Some(label) = map
+                    .get("state")
+                    .or_else(|| map.get("status"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    label.to_owned()
+                } else {
+                    self.state.to_string()
+                }
+            }
+            serde_json::Value::Null => "unknown".to_owned(),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// Request payload for `POST /v1/dags/runs/{id}/approve`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagApproveRequest {
+    pub node_id: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Request payload for `POST /v1/multicursor/groups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSyncGroupRequest {
+    pub leader: String,
+    pub followers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jitter_ms: Option<u64>,
+}
+
+/// Summary of a Multi-Cursor synchronization group returned by `/v1/multicursor/groups`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncGroupSummary {
+    pub group_id: String,
+    pub leader: String,
+    #[serde(default)]
+    pub followers: Vec<String>,
+    #[serde(default)]
+    pub jitter_ms: u64,
+    #[serde(default)]
+    pub active: bool,
+}
+
+/// Request payload for `POST /v1/multicursor/groups/{id}/broadcast`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBroadcastRequest {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+}
+
+/// Delivery receipt returned by `POST /v1/multicursor/groups/{id}/broadcast`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncBroadcastResponse {
+    pub group_id: String,
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub delivered: usize,
+    #[serde(default)]
+    pub skipped: usize,
+    #[serde(default)]
+    pub failed: usize,
+    #[serde(default)]
+    pub total_followers: usize,
+}
+
+/// Enclave loopback proxy status returned by `GET /v1/enclaves/{name}/proxy/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnclaveProxyStatus {
+    pub enclave: String,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default, alias = "addr", alias = "proxy_url")]
+    pub listen_addr: Option<String>,
+    #[serde(default)]
+    pub isolation_level: IsolationLevel,
 }
 
 /// Async HTTP/1.1 client talking to `sahasrad` over a local Unix Domain Socket.
@@ -216,8 +411,95 @@ impl DaemonClient {
 
     /// `POST /v1/hands/{id}/hibernate`
     pub async fn hibernate_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
+        self.hibernate_hand_with_reason(hand, None).await
+    }
+
+    /// `POST /v1/hands/{id}/hibernate` with an optional hibernation reason.
+    pub async fn hibernate_hand_with_reason(
+        &self,
+        hand: &str,
+        reason: Option<&str>,
+    ) -> Result<HandSummary, CliError> {
         let path = format!("/v1/hands/{}/hibernate", encode_uri_component(hand));
-        self.post(&path, &serde_json::json!({})).await
+        let req = HibernateHandRequest {
+            reason: reason.map(ToOwned::to_owned),
+        };
+        self.post(&path, &req).await
+    }
+
+    /// `POST /v1/hands/{id}/migrate`
+    pub async fn migrate_hand(
+        &self,
+        hand: &str,
+        req: &MigrateHandRequest,
+    ) -> Result<MigrateHandResponse, CliError> {
+        let path = format!("/v1/hands/{}/migrate", encode_uri_component(hand));
+        let wire: MigrateWireResponse = self.post(&path, req).await?;
+        Ok(MigrateHandResponse::from(wire))
+    }
+
+    /// `POST /v1/dags/runs`
+    pub async fn create_dag_run(&self, req: &DagRunRequest) -> Result<DagRunSummary, CliError> {
+        self.post("/v1/dags/runs", req).await
+    }
+
+    /// `GET /v1/dags/runs`
+    pub async fn list_dag_runs(&self) -> Result<Vec<DagRunSummary>, CliError> {
+        self.get("/v1/dags/runs").await
+    }
+
+    /// `GET /v1/dags/runs/{id}`
+    pub async fn get_dag_run(&self, run_id: &str) -> Result<DagRunSummary, CliError> {
+        let path = format!("/v1/dags/runs/{}", encode_uri_component(run_id));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/dags/runs/{id}/approve`
+    pub async fn approve_dag_node(
+        &self,
+        run_id: &str,
+        req: &DagApproveRequest,
+    ) -> Result<DagRunSummary, CliError> {
+        let path = format!("/v1/dags/runs/{}/approve", encode_uri_component(run_id));
+        self.post(&path, req).await
+    }
+
+    /// `POST /v1/multicursor/groups`
+    pub async fn create_sync_group(
+        &self,
+        req: &CreateSyncGroupRequest,
+    ) -> Result<SyncGroupSummary, CliError> {
+        self.post("/v1/multicursor/groups", req).await
+    }
+
+    /// `GET /v1/multicursor/groups`
+    pub async fn list_sync_groups(&self) -> Result<Vec<SyncGroupSummary>, CliError> {
+        self.get("/v1/multicursor/groups").await
+    }
+
+    /// `POST /v1/multicursor/groups/{id}/broadcast`
+    pub async fn broadcast_sync_action(
+        &self,
+        group_id: &str,
+        req: &SyncBroadcastRequest,
+    ) -> Result<SyncBroadcastResponse, CliError> {
+        let path = format!(
+            "/v1/multicursor/groups/{}/broadcast",
+            encode_uri_component(group_id)
+        );
+        self.post(&path, req).await
+    }
+
+    /// `GET /v1/enclaves/{name}/proxy/status`
+    pub async fn enclave_proxy_status(
+        &self,
+        enclave: &str,
+    ) -> Result<EnclaveProxyStatus, CliError> {
+        let path = format!(
+            "/v1/enclaves/{}/proxy/status",
+            encode_uri_component(enclave)
+        );
+        self.get(&path).await
     }
 
     /// `POST /v1/swarms`
@@ -321,7 +603,7 @@ impl DaemonClient {
 }
 
 fn decode_envelope_response<Resp: DeserializeOwned>(
-    status: hyper::StatusCode,
+    status: StatusCode,
     bytes: &[u8],
 ) -> Result<Resp, CliError> {
     if let Ok(envelope) = serde_json::from_slice::<ApiEnvelope<Resp>>(bytes) {
@@ -351,6 +633,34 @@ fn decode_envelope_response<Resp: DeserializeOwned>(
 
     let snippet = String::from_utf8_lossy(bytes);
     let trimmed = snippet.trim();
+
+    if status == StatusCode::NOT_IMPLEMENTED {
+        let message = if trimmed.is_empty() {
+            format!("daemon endpoint is not implemented (HTTP {status})")
+        } else {
+            format!("daemon endpoint is not implemented (HTTP {status}): {trimmed}")
+        };
+        return Err(CliError::usage(
+            "NOT_IMPLEMENTED",
+            message,
+            Some("Upgrade sahasrad to a Phase 4-6 build that supports this endpoint.".to_owned()),
+        ));
+    }
+
+    if status == StatusCode::NOT_FOUND {
+        let message = if trimmed.is_empty() {
+            format!("resource or endpoint not found (HTTP {status})")
+        } else {
+            format!("resource or endpoint not found (HTTP {status}): {trimmed}")
+        };
+        return Err(CliError::Server(ApiErrorBody {
+            code: ErrorCode::HandNotFound,
+            message,
+            hint: None,
+            retryable: false,
+        }));
+    }
+
     Err(CliError::Runtime(format!(
         "unexpected daemon response (HTTP {status}): {}",
         if trimmed.is_empty() {
@@ -374,4 +684,136 @@ pub fn encode_uri_component(raw: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use chrono::Utc;
+    use sahasra_core::{BrowserEngine, HandId, HandKind, HandState, InteractionMode};
+
+    use super::*;
+    use crate::error::{EXIT_NOT_FOUND, EXIT_USAGE_OR_CONFIG};
+
+    #[test]
+    fn migrate_wire_response_accepts_both_rich_and_plain_hand_summary() {
+        let rich_json = r#"{
+            "hand_id": "h1",
+            "from_mode": "full",
+            "to_mode": "eco",
+            "target_engine": "obscura",
+            "migrated_cookies": 12,
+            "migrated_storage_keys": 5,
+            "warnings": ["webgl context dropped"]
+        }"#;
+        let rich_wire: MigrateWireResponse = serde_json::from_str(rich_json).unwrap();
+        let rich = MigrateHandResponse::from(rich_wire);
+        assert_eq!(rich.hand_id, "h1");
+        assert_eq!(rich.from_mode, Some(EngineMode::Full));
+        assert_eq!(rich.to_mode, EngineMode::Eco);
+        assert_eq!(rich.target_engine.as_deref(), Some("obscura"));
+        assert_eq!(rich.migrated_cookies, 12);
+        assert_eq!(rich.migrated_storage_keys, 5);
+        assert_eq!(rich.warnings, vec!["webgl context dropped"]);
+        assert!(rich.hand.is_none());
+
+        let now = Utc::now();
+        let summary = HandSummary {
+            hand_id: HandId::new("h2"),
+            name: "worker".to_owned(),
+            enclave: "default".to_owned(),
+            kind: HandKind::Browser,
+            engine_mode: EngineMode::Eco,
+            engine: BrowserEngine::Obscura,
+            interaction_mode: InteractionMode::Headless,
+            state: HandState::Running,
+            url: Some("https://example.com".to_owned()),
+            title: None,
+            rss_mb: 32,
+            pid: Some(9001),
+            snapshot_rev: 2,
+            created_at: now,
+            updated_at: now,
+        };
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        let summary_wire: MigrateWireResponse = serde_json::from_str(&summary_json).unwrap();
+        let converted = MigrateHandResponse::from(summary_wire);
+        assert_eq!(converted.hand_id, "h2");
+        assert_eq!(converted.from_mode, None);
+        assert_eq!(converted.to_mode, EngineMode::Eco);
+        assert_eq!(converted.target_engine.as_deref(), Some("obscura"));
+        assert_eq!(converted.hand.as_ref(), Some(&summary));
+    }
+
+    #[test]
+    fn dag_run_summary_state_label_and_proxy_aliases_deserialize() {
+        let tagged: DagRunSummary = serde_json::from_str(
+            r#"{
+                "run_id": "dag-1",
+                "name": "checkout",
+                "state": {"state": "paused_for_approval", "pending_gates": ["gate-1"]},
+                "pending_gates": ["gate-1"],
+                "completed_nodes": 1,
+                "total_nodes": 3
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(tagged.workflow_name, "checkout");
+        assert_eq!(tagged.state_label(), "paused_for_approval");
+
+        let plain: DagRunSummary = serde_json::from_str(
+            r#"{
+                "run_id": "dag-2",
+                "workflow_name": "scrape",
+                "state": "completed"
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(plain.state_label(), "completed");
+
+        let proxy_a: EnclaveProxyStatus = serde_json::from_str(
+            r#"{"enclave":"dev","running":true,"addr":"127.0.0.1:8888","isolation_level":"l2"}"#,
+        )
+        .unwrap();
+        assert_eq!(proxy_a.listen_addr.as_deref(), Some("127.0.0.1:8888"));
+        assert_eq!(proxy_a.isolation_level, IsolationLevel::L2);
+
+        let proxy_b: EnclaveProxyStatus = serde_json::from_str(
+            r#"{"enclave":"dev","running":true,"proxy_url":"http://127.0.0.1:9999"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            proxy_b.listen_addr.as_deref(),
+            Some("http://127.0.0.1:9999")
+        );
+    }
+
+    #[test]
+    fn decode_envelope_handles_non_envelope_501_and_404_cleanly() {
+        let err_501 =
+            decode_envelope_response::<serde_json::Value>(StatusCode::NOT_IMPLEMENTED, b"todo")
+                .unwrap_err();
+        assert_eq!(err_501.exit_code(), EXIT_USAGE_OR_CONFIG);
+        let body_501 = err_501.to_error_body();
+        assert_eq!(body_501.code, "NOT_IMPLEMENTED");
+        assert!(
+            body_501
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("Upgrade sahasrad"))
+        );
+
+        let err_404 =
+            decode_envelope_response::<serde_json::Value>(StatusCode::NOT_FOUND, b"not found")
+                .unwrap_err();
+        assert_eq!(err_404.exit_code(), EXIT_NOT_FOUND);
+        match err_404 {
+            CliError::Server(body) => {
+                assert_eq!(body.code, ErrorCode::HandNotFound);
+                assert!(!body.retryable);
+                assert!(body.hint.is_none());
+            }
+            other => panic!("expected CliError::Server, got {other:?}"),
+        }
+    }
 }

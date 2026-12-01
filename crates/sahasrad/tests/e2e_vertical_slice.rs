@@ -992,7 +992,7 @@ async fn verify_mcp_stdio_roundtrip(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or_else(|| fail("expected `result.tools` array in tools/list response"))?;
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 14);
     for required_tool in ["hand_create", "hand_list", "swarm_run"] {
         assert!(
             tools
