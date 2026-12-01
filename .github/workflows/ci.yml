@@ -2,9 +2,16 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -31,6 +38,8 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Unit & integration tests
         run: cargo test --workspace
+      - name: Check rustdoc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
   license-audit:
     name: License & Supply Chain Audit (cargo-deny)
