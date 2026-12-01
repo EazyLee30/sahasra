@@ -32,6 +32,8 @@ export type DataSourceMode = 'demo' | 'live';
 
 export type DaemonConnectionState = 'online' | 'reconnecting' | 'offline' | 'demo';
 
+export type ConnectionMode = 'live-tauri' | 'live-http' | 'demo-simulation';
+
 export type CursorColorToken = 'jade' | 'azure' | 'amber' | 'emerald' | 'violet';
 
 export interface ApiError {
@@ -66,6 +68,7 @@ export interface RamBudgetSummary {
 
 export interface HealthResponse {
   status: 'ok' | 'degraded';
+  daemon_connected?: boolean;
   daemon_version: string;
   pid: number;
   uptime_sec: number;
@@ -271,4 +274,114 @@ export interface ResumeResult {
   url: string;
   snapshot_rev: number;
   human_note?: string | null;
+}
+
+export interface AuditRecordDto {
+  id: string;
+  timestamp: string;
+  enclave: string;
+  hand_id: string | null;
+  actor: string;
+  action: string;
+  outcome: string;
+  metadata: Record<string, unknown>;
+}
+
+export type DaemonEventCategory = 'hand' | 'takeover' | 'swarm' | 'audit' | 'ram' | 'cursor';
+
+export type DaemonEventLevel = 'info' | 'warn' | 'error';
+
+export interface DaemonEventDto {
+  id: string;
+  seq: number;
+  ts: string;
+  type: string;
+  category: DaemonEventCategory;
+  level: DaemonEventLevel;
+  hand_id: string | null;
+  summary: string;
+  payload: Record<string, unknown>;
+}
+
+export interface SwarmTaskDraft {
+  id: string;
+  url: string;
+  goal: string;
+  enclave?: string;
+}
+
+export interface SwarmRunRequestDto {
+  name: string;
+  concurrency: number;
+  engine_mode: 'full' | 'eco';
+  enclave: string;
+  tasks: SwarmTaskDraft[];
+}
+
+export interface SwarmTaskResultDto {
+  task_id: string;
+  hand_id: string | null;
+  state: 'queued' | 'running' | 'paused' | 'succeeded' | 'failed' | 'cancelled';
+  url: string | null;
+  elapsed_ms: number;
+  snapshot_rev: number | null;
+  output: string | null;
+  error: string | null;
+}
+
+export interface SwarmRunDto {
+  swarm_id: string;
+  name: string;
+  status: 'Queued' | 'Running' | 'Paused' | 'Completed' | 'Failed';
+  engine_mode: 'full' | 'eco';
+  enclave: string;
+  concurrency: number;
+  total: number;
+  completed: number;
+  running: number;
+  paused: number;
+  failed: number;
+  created_at: string;
+  results: SwarmTaskResultDto[];
+}
+
+export type MultiCursorActionKind = 'click' | 'fill' | 'type' | 'press' | 'navigate';
+
+export interface MultiCursorTargetPreview {
+  hand_id: string;
+  hand_name: string;
+  enclave: string;
+  policy: EnclavePolicy;
+  allowed: boolean;
+  blocked_reason: string | null;
+  redacted_preview: string;
+  resolved_vars: string[];
+}
+
+export interface MultiCursorGroupDto {
+  group_id: string;
+  leader_hand_id: string | null;
+  follower_hand_ids: string[];
+  sync_enabled: boolean;
+  jitter_ms: number;
+  last_broadcast_at: string | null;
+  last_action_template: string | null;
+}
+
+export interface MultiCursorDispatchResult {
+  group_id: string;
+  action_kind: MultiCursorActionKind;
+  template: string;
+  dispatched_count: number;
+  blocked_count: number;
+  targets: MultiCursorTargetPreview[];
+  timestamp: string;
+}
+
+export interface CreateHandRequestDto {
+  name: string;
+  enclave?: string;
+  url?: string;
+  engine_mode?: EngineMode;
+  interaction_mode?: InteractionMode;
 }

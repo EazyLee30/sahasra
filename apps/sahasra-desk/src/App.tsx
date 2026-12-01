@@ -1,31 +1,44 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommercialDrawer } from './components/CommercialDrawer';
+import { EventTimeline } from './components/EventTimeline';
 import { HeaderBar } from './components/HeaderBar';
+import { MultiCursorBar } from './components/MultiCursorBar';
 import { SwarmGrid, type HandFilter } from './components/SwarmGrid';
+import { SwarmLauncherModal } from './components/SwarmLauncherModal';
+import { TakeoverModal } from './components/TakeoverModal';
 import {
   buildLicenseStatus,
   computeDemoHealth,
+  INITIAL_DEMO_AUDIT_RECORDS,
   INITIAL_DEMO_EVENTS,
   INITIAL_DEMO_HANDS,
-  INITIAL_DEMO_SWARM,
+  INITIAL_DEMO_MULTI_CURSOR_GROUP,
+  INITIAL_DEMO_SWARM_RUN,
 } from './data/demo-fixtures';
 import {
+  createDaemonClient,
+  daemonEventToDto,
   defaultDaemonConfig,
-  fetchLiveDaemonSnapshot,
-  requestLiveResume,
-  requestLiveTakeover,
+  isTauriRuntime,
   type DaemonClientConfig,
+  type DaemonControlClient,
 } from './lib/daemon-client';
 import type {
+  AuditRecordDto,
+  ConnectionMode,
   DaemonConnectionState,
-  DaemonEvent,
+  DaemonEventDto,
   DataSourceMode,
   Edition,
   GridLayout,
   HandSummary,
   HealthResponse,
   LicenseStatusResponse,
-  SwarmSummary,
+  MultiCursorActionKind,
+  MultiCursorDispatchResult,
+  MultiCursorGroupDto,
+  SwarmRunDto,
+  SwarmRunRequestDto,
 } from './types/control-plane';
 
 const LAYOUT_CAPACITY: Record<GridLayout, number> = {
@@ -44,48 +57,18 @@ function isEditableElement(target: EventTarget | null): boolean {
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable;
 }
 
-function formatEventSummary(event: DaemonEvent | undefined): string {
-  if (!event) {
-    return 'Waiting for control plane events…';
-  }
-  const handPrefix = event.hand_id ? `${event.hand_id} · ` : '';
-  switch (event.type) {
-    case 'takeover.acquired':
-      return `${handPrefix}takeover.acquired (zero_restart=${String(event.payload.zero_restart)})`;
-    case 'takeover.released':
-      return `${handPrefix}takeover.released → rev #${event.payload.new_snapshot_rev}${
-        event.payload.human_note ? ` · "${event.payload.human_note}"` : ''
-      }`;
-    case 'takeover.requested':
-      return `${handPrefix}takeover.requested (${event.payload.category}: ${event.payload.reason})`;
-    case 'hand.state_changed':
-      return `${handPrefix}${event.payload.from_state} → ${event.payload.to_state}${
-        event.payload.reason ? ` (${event.payload.reason})` : ''
-      }`;
-    case 'cursor.action':
-      return `${handPrefix}${event.payload.agent_label} ${event.payload.action} ${
-        event.payload.target_ref ?? ''
-      }`;
-    case 'cursor.moved':
-      return `${handPrefix}${event.payload.agent_label} cursor (${event.payload.x}, ${event.payload.y})`;
-    case 'swarm.progress':
-      return `swarm ${event.payload.swarm_id} ${event.payload.completed}/${event.payload.total} (${event.payload.status})`;
-    case 'budget.warning':
-    case 'budget.critical':
-    case 'budget.action_taken':
-      return `ram ${event.payload.used_mb}/${event.payload.limit_mb} MB (${event.payload.watermark})`;
-  }
-}
-
 export function App() {
-  const initialLiveConfigured = Boolean(import.meta.env.VITE_SAHASRA_DAEMON_URL?.trim());
+  const initialLiveConfigured =
+    Boolean(import.meta.env.VITE_SAHASRA_DAEMON_URL?.trim()) || isTauriRuntime();
 
+  const [daemonClient] = useState<DaemonControlClient>(() => createDaemonClient());
   const [dataSourceMode, setDataSourceMode] = useState<DataSourceMode>(
     initialLiveConfigured ? 'live' : 'demo'
   );
   const [daemonConfig, setDaemonConfig] = useState<DaemonClientConfig>(() =>
     defaultDaemonConfig()
   );
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>('demo-simulation');
   const [connectionState, setConnectionState] = useState<DaemonConnectionState>(
     initialLiveConfigured ? 'reconnecting' : 'demo'
   );
@@ -93,13 +76,25 @@ export function App() {
 
   const [hands, setHands] = useState<HandSummary[]>(INITIAL_DEMO_HANDS);
   const [liveHealth, setLiveHealth] = useState<HealthResponse | null>(null);
-  const [swarm] = useState<SwarmSummary>(INITIAL_DEMO_SWARM);
-  const [events, setEvents] = useState<DaemonEvent[]>(INITIAL_DEMO_EVENTS);
+  const [activeSwarmRun, setActiveSwarmRun] = useState<SwarmRunDto>(INITIAL_DEMO_SWARM_RUN);
+  const [auditRecords, setAuditRecords] = useState<AuditRecordDto[]>(INITIAL_DEMO_AUDIT_RECORDS);
+  const [events, setEvents] = useState<DaemonEventDto[]>(() =>
+    INITIAL_DEMO_EVENTS.map(daemonEventToDto).reverse()
+  );
 
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusResponse>(() =>
     buildLicenseStatus('community')
   );
+  const [multiCursorGroup, setMultiCursorGroup] = useState<MultiCursorGroupDto>(
+    INITIAL_DEMO_MULTI_CURSOR_GROUP
+  );
+  const [multiCursorOpen, setMultiCursorOpen] = useState(false);
+  const [lastMultiCursorResult, setLastMultiCursorResult] =
+    useState<MultiCursorDispatchResult | null>(null);
+
   const [commercialDrawerOpen, setCommercialDrawerOpen] = useState(false);
+  const [eventTimelineOpen, setEventTimelineOpen] = useState(false);
+  const [swarmLauncherOpen, setSwarmLauncherOpen] = useState(false);
 
   const [gridLayout, setGridLayout] = useState<GridLayout>('3x2');
   const [filter, setFilter] = useState<HandFilter>('all');
@@ -108,58 +103,86 @@ export function App() {
   const [focusedTakeoverHandId, setFocusedTakeoverHandId] = useState<string | null>(null);
   const [allPaused, setAllPaused] = useState(false);
 
-  const pushEvent = useCallback((event: Omit<DaemonEvent, 'seq' | 'ts'>) => {
-    setEvents((prev) => {
-      const nextSeq = (prev[0]?.seq ?? 1090) + 1;
-      const stamped = {
-        ...event,
-        seq: nextSeq,
-        ts: new Date().toISOString(),
-      } as DaemonEvent;
-      return [stamped, ...prev].slice(0, 24);
-    });
-  }, []);
+  const handsRef = useRef(hands);
+  handsRef.current = hands;
+  const editionRef = useRef(licenseStatus.edition);
+  editionRef.current = licenseStatus.edition;
+  const auditRecordsRef = useRef(auditRecords);
+  auditRecordsRef.current = auditRecords;
 
-  const probeLiveDaemon = useCallback(async () => {
-    setConnectionState((prev) => (prev === 'online' ? 'online' : 'reconnecting'));
-    try {
-      const snapshot = await fetchLiveDaemonSnapshot(daemonConfig);
-      setLiveHealth(snapshot.health);
-      if (snapshot.hands && snapshot.hands.length > 0) {
-        setHands(snapshot.hands);
-      }
-      if (snapshot.license) {
-        setLicenseStatus(snapshot.license);
-      }
-      setConnectionState('online');
-      setLiveError(null);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : 'Unable to reach sahasrad';
-      setConnectionState('offline');
-      setLiveError(
-        `Daemon unreachable at ${daemonConfig.baseUrl}/v1/health (${message}). Showing cached state.`
-      );
+  // Subscribe to DaemonControlClient live event bus
+  useEffect(() => {
+    return daemonClient.subscribeEvents((event) => {
+      setEvents((prev) => [event, ...prev.filter((item) => item.id !== event.id)].slice(0, 200));
+    });
+  }, [daemonClient]);
+
+  // Connect live WebSocket event stream whenever operating over live HTTP loopback
+  useEffect(() => {
+    if (connectionMode !== 'live-http') {
+      return;
     }
-  }, [daemonConfig]);
+    return daemonClient.connectEventStream();
+  }, [daemonClient, connectionMode, daemonConfig]);
+
+  const handleDaemonConfigChange = useCallback(
+    (nextConfig: DaemonClientConfig) => {
+      daemonClient.setConfig(nextConfig);
+      setDaemonConfig(nextConfig);
+    },
+    [daemonClient]
+  );
+
+  const probeDaemon = useCallback(
+    async (preferLive: boolean) => {
+      if (preferLive) {
+        setConnectionState((prev) => (prev === 'online' ? 'online' : 'reconnecting'));
+      }
+      const snapshot = await daemonClient.fetchSnapshot(
+        preferLive,
+        handsRef.current,
+        editionRef.current
+      );
+      setConnectionMode(snapshot.mode);
+
+      if (snapshot.daemonConnected) {
+        setLiveHealth(snapshot.health);
+        if (snapshot.hands.length > 0) {
+          setHands(snapshot.hands);
+        }
+        setLicenseStatus(snapshot.license);
+        setAuditRecords(snapshot.auditRecords);
+        setConnectionState('online');
+        setLiveError(null);
+      } else {
+        setLiveHealth(null);
+        setConnectionState(preferLive ? 'offline' : 'demo');
+        setLiveError(snapshot.fallbackReason);
+        if (snapshot.auditRecords.length > 0 && auditRecordsRef.current.length === 0) {
+          setAuditRecords(snapshot.auditRecords);
+        }
+      }
+    },
+    [daemonClient]
+  );
 
   useEffect(() => {
     if (dataSourceMode === 'demo') {
-      setConnectionState('demo');
-      setLiveError(null);
+      void probeDaemon(false);
       return;
     }
 
-    void probeLiveDaemon();
+    void probeDaemon(true);
     const timer = window.setInterval(() => {
-      void probeLiveDaemon();
+      void probeDaemon(true);
     }, 5000);
 
     return () => window.clearInterval(timer);
-  }, [dataSourceMode, probeLiveDaemon]);
+  }, [dataSourceMode, daemonConfig, probeDaemon]);
 
-  // Subtle live cursor telemetry simulation in local preview fixture mode
+  // Subtle live cursor telemetry simulation whenever running in demo-simulation (explicit or fallback)
   useEffect(() => {
-    if (dataSourceMode !== 'demo' || allPaused || focusedTakeoverHandId) {
+    if (connectionMode !== 'demo-simulation' || allPaused || focusedTakeoverHandId) {
       return;
     }
 
@@ -190,20 +213,20 @@ export function App() {
     }, 2400);
 
     return () => window.clearInterval(timer);
-  }, [dataSourceMode, allPaused, focusedTakeoverHandId]);
+  }, [connectionMode, allPaused, focusedTakeoverHandId]);
 
   const health: HealthResponse = useMemo(() => {
-    if (dataSourceMode === 'live' && liveHealth) {
+    if (connectionMode !== 'demo-simulation' && liveHealth) {
       return {
         ...liveHealth,
         edition: licenseStatus.edition,
       };
     }
     return computeDemoHealth(hands, licenseStatus.edition);
-  }, [dataSourceMode, liveHealth, hands, licenseStatus.edition]);
+  }, [connectionMode, liveHealth, hands, licenseStatus.edition]);
 
   const filteredHands = useMemo(() => {
-    const filtered = hands.filter((hand) => {
+    return hands.filter((hand) => {
       if (filter === 'takeover') {
         return (
           hand.state === 'Paused' &&
@@ -218,9 +241,6 @@ export function App() {
       }
       return true;
     });
-
-    // Prioritize Takeover/Approval cards cleanly when viewing the Takeover filter
-    return filtered;
   }, [hands, filter]);
 
   const capacity = LAYOUT_CAPACITY[gridLayout];
@@ -261,85 +281,93 @@ export function App() {
     [hands]
   );
 
+  const mergedEventCount = useMemo(() => {
+    const ids = new Set<string>();
+    for (const ev of events) {
+      ids.add(ev.id);
+    }
+    for (const rec of auditRecords) {
+      ids.add(`audit-${rec.id}`);
+    }
+    return ids.size;
+  }, [events, auditRecords]);
+
+  const latestEventSummary = useMemo(() => {
+    const latest = events[0];
+    if (latest) {
+      return latest.summary;
+    }
+    const latestAudit = auditRecords[auditRecords.length - 1];
+    if (latestAudit) {
+      return `[${latestAudit.enclave}] ${latestAudit.actor} · ${latestAudit.action} → ${latestAudit.outcome}`;
+    }
+    return 'Waiting for control plane events…';
+  }, [events, auditRecords]);
+
   const handleTakeover = useCallback(
     async (handId: string) => {
-      const target = hands.find((h) => h.hand_id === handId);
+      const target = handsRef.current.find((h) => h.hand_id === handId);
       if (!target) {
         return;
       }
 
-      if (target.state === 'Hibernated') {
-        // Wake first, then enter takeover seamlessly
-        setHands((prev) =>
-          prev.map((h) =>
-            h.hand_id === handId
-              ? {
-                  ...h,
-                  state: 'Paused',
-                  pause_reason: 'Takeover',
-                  interaction_mode: 'takeover',
-                  rss_mb: h.rss_mb > 0 ? h.rss_mb : 148,
-                  takeover_token: h.takeover_token ?? `tk_${handId}_${Date.now().toString(36)}`,
-                  takeover_reason: 'Session resumed directly into Zero-restart Takeover.',
-                  updated_at: new Date().toISOString(),
-                }
-              : h
-          )
-        );
-      } else {
-        const token = target.takeover_token ?? `tk_${handId}_${Date.now().toString(36)}`;
-        setHands((prev) =>
-          prev.map((h) =>
-            h.hand_id === handId
-              ? {
-                  ...h,
-                  state: 'Paused',
-                  pause_reason: 'Takeover',
-                  interaction_mode: 'takeover',
-                  takeover_token: token,
-                  agent_queue_depth: h.agent_queue_depth ?? 1,
-                  updated_at: new Date().toISOString(),
-                }
-              : h
-          )
-        );
-      }
+      const fallbackToken = target.takeover_token ?? `tk_${handId}_${Date.now().toString(36)}`;
+      const isHibernated = target.state === 'Hibernated';
+
+      setHands((prev) =>
+        prev.map((h) =>
+          h.hand_id === handId
+            ? {
+                ...h,
+                state: 'Paused',
+                pause_reason: 'Takeover',
+                interaction_mode: 'takeover',
+                rss_mb: isHibernated && h.rss_mb <= 0 ? 148 : h.rss_mb,
+                takeover_token: fallbackToken,
+                takeover_reason: isHibernated
+                  ? 'Session resumed directly into Zero-restart Takeover.'
+                  : h.takeover_reason,
+                agent_queue_depth: h.agent_queue_depth ?? 1,
+                updated_at: new Date().toISOString(),
+              }
+            : h
+        )
+      );
 
       setSelectedHandId(handId);
       setFocusedTakeoverHandId(handId);
 
-      pushEvent({
-        type: 'takeover.acquired',
-        hand_id: handId,
-        payload: {
-          owner_client: 'sahasra-desk',
-          takeover_token: target.takeover_token ?? `tk_${handId}`,
-          agent_queue_depth: target.agent_queue_depth ?? 1,
-          zero_restart: true,
-        },
-      });
+      const ack = await daemonClient.takeoverHand(
+        handId,
+        target.takeover_reason ?? 'Control Deck keyboard takeover'
+      );
 
-      if (dataSourceMode === 'live' && connectionState === 'online') {
-        try {
-          await requestLiveTakeover(daemonConfig, handId);
-        } catch (err) {
-          setLiveError(
-            err instanceof Error ? `Takeover API warning: ${err.message}` : 'Takeover API failed'
-          );
-        }
-      }
+      setHands((prev) =>
+        prev.map((h) =>
+          h.hand_id === handId
+            ? {
+                ...h,
+                state: ack.state,
+                pause_reason: ack.pause_reason,
+                takeover_token: ack.takeover_token,
+                updated_at: new Date().toISOString(),
+              }
+            : h
+        )
+      );
     },
-    [hands, dataSourceMode, connectionState, daemonConfig, pushEvent]
+    [daemonClient]
   );
 
   const handleResume = useCallback(
     async (handId: string, humanNote: string, refreshSnapshot: boolean) => {
-      const target = hands.find((h) => h.hand_id === handId);
+      const target = handsRef.current.find((h) => h.hand_id === handId);
       if (!target) {
         return;
       }
 
-      const nextRev = refreshSnapshot ? target.snapshot_rev + 1 : target.snapshot_rev;
+      const trimmedNote = humanNote.trim();
+      const localNextRev = refreshSnapshot ? target.snapshot_rev + 1 : target.snapshot_rev;
 
       setHands((prev) =>
         prev.map((h) =>
@@ -352,10 +380,10 @@ export function App() {
                 takeover_token: null,
                 takeover_reason: null,
                 agent_queue_depth: 0,
-                snapshot_rev: nextRev,
-                last_action: humanNote.trim()
-                  ? `resumed · rev #${nextRev}`
-                  : `snapshot rev #${nextRev}`,
+                snapshot_rev: localNextRev,
+                last_action: trimmedNote
+                  ? `resumed · rev #${localNextRev}`
+                  : `snapshot rev #${localNextRev}`,
                 updated_at: new Date().toISOString(),
               }
             : h
@@ -364,33 +392,48 @@ export function App() {
 
       setFocusedTakeoverHandId((current) => (current === handId ? null : current));
 
-      pushEvent({
-        type: 'takeover.released',
-        hand_id: handId,
-        payload: {
-          released_by: 'sahasra-desk',
-          human_note: humanNote.trim() || null,
-          new_snapshot_rev: nextRev,
-          url: target.url,
-        },
-      });
+      const res = await daemonClient.resumeHand(handId, trimmedNote, refreshSnapshot);
 
-      if (dataSourceMode === 'live' && connectionState === 'online') {
-        try {
-          await requestLiveResume(daemonConfig, handId, humanNote, refreshSnapshot);
-        } catch (err) {
-          setLiveError(
-            err instanceof Error ? `Resume API warning: ${err.message}` : 'Resume API failed'
-          );
-        }
+      if (res.snapshot_rev > localNextRev) {
+        setHands((prev) =>
+          prev.map((h) =>
+            h.hand_id === handId
+              ? {
+                  ...h,
+                  snapshot_rev: res.snapshot_rev,
+                  last_action: trimmedNote
+                    ? `resumed · rev #${res.snapshot_rev}`
+                    : `snapshot rev #${res.snapshot_rev}`,
+                }
+              : h
+          )
+        );
       }
     },
-    [hands, dataSourceMode, connectionState, daemonConfig, pushEvent]
+    [daemonClient]
+  );
+
+  const handleTakeoverInputEvent = useCallback(
+    (handId: string, summary: string) => {
+      daemonClient.emitEvent({
+        type: 'cursor.action',
+        category: 'takeover',
+        level: 'info',
+        hand_id: handId,
+        summary: `${handId} · ${summary}`,
+        payload: {
+          actor: 'human',
+          source: 'takeover-focus-viewport',
+          action: summary,
+        },
+      });
+    },
+    [daemonClient]
   );
 
   const handleWakeHand = useCallback(
     (handId: string) => {
-      const target = hands.find((h) => h.hand_id === handId);
+      const target = handsRef.current.find((h) => h.hand_id === handId);
       if (!target) {
         return;
       }
@@ -412,9 +455,12 @@ export function App() {
         )
       );
 
-      pushEvent({
+      daemonClient.emitEvent({
         type: 'hand.state_changed',
+        category: 'hand',
+        level: 'info',
         hand_id: handId,
+        summary: `${handId} · Hibernated → Running (Session Resume checkpoint restored)`,
         payload: {
           from_state: 'Hibernated',
           to_state: 'Running',
@@ -422,11 +468,11 @@ export function App() {
           interaction_mode: 'observe',
           url: target.url,
           rss_mb: 146,
-          reason: 'Session Resume checkpoint restored',
+          checkpoint_rev: restoredRev,
         },
       });
     },
-    [hands, pushEvent]
+    [daemonClient]
   );
 
   const handleTogglePauseAll = useCallback(() => {
@@ -459,9 +505,74 @@ export function App() {
           return hand;
         })
       );
+
+      daemonClient.emitEvent({
+        type: 'hand.state_changed',
+        category: 'hand',
+        level: next ? 'warn' : 'info',
+        hand_id: null,
+        summary: next ? 'Global Pause All engaged across active hands' : 'Global Resume All engaged',
+        payload: {
+          global_pause: next,
+        },
+      });
+
       return next;
     });
-  }, []);
+  }, [daemonClient]);
+
+  const handleMultiCursorBroadcast = useCallback(
+    async (actionKind: MultiCursorActionKind, template: string) => {
+      const result = await daemonClient.dispatchMultiCursorBroadcast(
+        multiCursorGroup,
+        handsRef.current,
+        actionKind,
+        template
+      );
+
+      setLastMultiCursorResult(result);
+      setMultiCursorGroup((prev) => ({
+        ...prev,
+        last_broadcast_at: result.timestamp,
+        last_action_template: template,
+      }));
+
+      const dispatchedIds = new Set(
+        result.targets.filter((target) => target.allowed).map((target) => target.hand_id)
+      );
+      if (dispatchedIds.size > 0) {
+        setHands((prev) =>
+          prev.map((hand) =>
+            dispatchedIds.has(hand.hand_id)
+              ? {
+                  ...hand,
+                  last_action: `sync ${actionKind}`,
+                  updated_at: result.timestamp,
+                }
+              : hand
+          )
+        );
+      }
+    },
+    [daemonClient, multiCursorGroup]
+  );
+
+  const handleLaunchSwarm = useCallback(
+    async (request: SwarmRunRequestDto) => {
+      const run = await daemonClient.launchSwarmRun(request);
+      setActiveSwarmRun(run);
+    },
+    [daemonClient]
+  );
+
+  const handleRefreshAudit = useCallback(async () => {
+    await probeDaemon(dataSourceMode === 'live');
+  }, [dataSourceMode, probeDaemon]);
+
+  const handleClearEvents = useCallback(() => {
+    daemonClient.clearEvents();
+    setEvents([]);
+  }, [daemonClient]);
 
   const handlePreviewEdition = useCallback(
     (edition: Edition, options?: { licenseId?: string | null; note?: string }) => {
@@ -470,7 +581,7 @@ export function App() {
     []
   );
 
-  // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, Space pause)
+  // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, e events, Space pause)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) {
@@ -483,6 +594,16 @@ export function App() {
           setCommercialDrawerOpen(false);
           return;
         }
+        if (eventTimelineOpen) {
+          event.preventDefault();
+          setEventTimelineOpen(false);
+          return;
+        }
+        if (swarmLauncherOpen) {
+          event.preventDefault();
+          setSwarmLauncherOpen(false);
+          return;
+        }
         if (focusedTakeoverHandId) {
           event.preventDefault();
           void handleResume(focusedTakeoverHandId, '', true);
@@ -491,7 +612,25 @@ export function App() {
         return;
       }
 
-      if (commercialDrawerOpen || focusedTakeoverHandId || isEditableElement(event.target)) {
+      if (
+        event.key.toLowerCase() === 'e' &&
+        !commercialDrawerOpen &&
+        !swarmLauncherOpen &&
+        !focusedTakeoverHandId &&
+        !isEditableElement(event.target)
+      ) {
+        event.preventDefault();
+        setEventTimelineOpen((prev) => !prev);
+        return;
+      }
+
+      if (
+        commercialDrawerOpen ||
+        eventTimelineOpen ||
+        swarmLauncherOpen ||
+        focusedTakeoverHandId ||
+        isEditableElement(event.target)
+      ) {
         return;
       }
 
@@ -525,7 +664,7 @@ export function App() {
       }
 
       if (event.key === ' ' && selectedHandId) {
-        const selected = hands.find((h) => h.hand_id === selectedHandId);
+        const selected = handsRef.current.find((h) => h.hand_id === selectedHandId);
         if (selected && selected.state !== 'Hibernated') {
           event.preventDefault();
           if (selected.state === 'Paused') {
@@ -552,25 +691,30 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
     commercialDrawerOpen,
+    eventTimelineOpen,
+    swarmLauncherOpen,
     focusedTakeoverHandId,
     visibleHands,
     gridLayout,
     selectedHandId,
-    hands,
     handleTakeover,
     handleResume,
   ]);
 
-  const swarmPct = Math.round((swarm.completed / Math.max(1, swarm.total)) * 100);
+  const swarmPct = Math.round(
+    (activeSwarmRun.completed / Math.max(1, activeSwarmRun.total)) * 100
+  );
 
   return (
     <div className="desk-shell">
       <HeaderBar
         health={health}
         connectionState={connectionState}
+        connectionMode={connectionMode}
         runningCount={runningCount}
         takeoverCount={takeoverCount}
         hibernatedCount={hibernatedCount}
+        eventCount={mergedEventCount}
         edition={licenseStatus.edition}
         gridLayout={gridLayout}
         dataSourceMode={dataSourceMode}
@@ -581,11 +725,13 @@ export function App() {
           setPage(0);
         }}
         onDataSourceModeChange={setDataSourceMode}
-        onDaemonConfigChange={setDaemonConfig}
+        onDaemonConfigChange={handleDaemonConfigChange}
         onRetryLive={() => {
-          void probeLiveDaemon();
+          void probeDaemon(true);
         }}
         onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
+        onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
+        onOpenEventTimeline={() => setEventTimelineOpen(true)}
       />
 
       <main className="desk-main">
@@ -597,9 +743,23 @@ export function App() {
           page={safePage}
           totalPages={totalPages}
           selectedHandId={selectedHandId}
-          focusedTakeoverHand={focusedTakeoverHand}
           allPaused={allPaused}
           edition={licenseStatus.edition}
+          multiCursorOpen={multiCursorOpen}
+          multiCursorGroup={multiCursorGroup}
+          multiCursorBar={
+            multiCursorOpen ? (
+              <MultiCursorBar
+                hands={hands}
+                edition={licenseStatus.edition}
+                group={multiCursorGroup}
+                lastResult={lastMultiCursorResult}
+                onGroupChange={setMultiCursorGroup}
+                onBroadcast={handleMultiCursorBroadcast}
+                onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
+              />
+            ) : null
+          }
           onFilterChange={(nextFilter) => {
             setFilter(nextFilter);
             setPage(0);
@@ -612,27 +772,39 @@ export function App() {
           onResume={(handId, note, refresh) => {
             void handleResume(handId, note, refresh);
           }}
-          onDismissTakeoverModal={() => setFocusedTakeoverHandId(null)}
           onWakeHand={handleWakeHand}
           onTogglePauseAll={handleTogglePauseAll}
+          onToggleMultiCursor={() => setMultiCursorOpen((prev) => !prev)}
+          onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
           onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
         />
       </main>
 
       <footer className="desk-footer">
-        <div className="swarm-progress-strip">
-          <span className="swarm-progress-label">SWARM / {swarm.name}</span>
+        <button
+          type="button"
+          className="swarm-progress-strip swarm-progress-strip--btn"
+          onClick={() => setSwarmLauncherOpen(true)}
+          title="Inspect or launch Parallel Swarm Run"
+        >
+          <span className="swarm-progress-label">SWARM / {activeSwarmRun.name}</span>
           <div className="swarm-progress-bar" aria-label="Swarm progress">
             <div className="swarm-progress-fill" style={{ width: `${swarmPct}%` }} />
           </div>
           <span className="swarm-progress-count">
-            {swarm.completed} / {swarm.total}
+            {activeSwarmRun.completed} / {activeSwarmRun.total}
           </span>
-        </div>
+        </button>
 
-        <div className="event-ticker" title={formatEventSummary(events[0])}>
-          {formatEventSummary(events[0])}
-        </div>
+        <button
+          type="button"
+          className="event-ticker event-ticker--btn"
+          onClick={() => setEventTimelineOpen(true)}
+          title={`${latestEventSummary} — Click to open Event & Audit Timeline (e)`}
+        >
+          <span className="event-ticker-dot" aria-hidden="true" />
+          <span className="event-ticker-text">{latestEventSummary}</span>
+        </button>
 
         <div className="shortcut-legend" aria-label="Keyboard shortcuts">
           <span>
@@ -650,8 +822,38 @@ export function App() {
           <span>
             <span className="kbd">f</span>Takeover Only
           </span>
+          <span>
+            <span className="kbd">e</span>Events
+          </span>
         </div>
       </footer>
+
+      <TakeoverModal
+        hand={focusedTakeoverHand}
+        connectionMode={connectionMode}
+        onResume={handleResume}
+        onDismiss={() => setFocusedTakeoverHandId(null)}
+        onSendInputEvent={handleTakeoverInputEvent}
+      />
+
+      <EventTimeline
+        open={eventTimelineOpen}
+        events={events}
+        auditRecords={auditRecords}
+        connectionMode={connectionMode}
+        onClose={() => setEventTimelineOpen(false)}
+        onRefreshAudit={handleRefreshAudit}
+        onClearEvents={handleClearEvents}
+      />
+
+      <SwarmLauncherModal
+        open={swarmLauncherOpen}
+        edition={licenseStatus.edition}
+        activeRun={activeSwarmRun}
+        connectionMode={connectionMode}
+        onClose={() => setSwarmLauncherOpen(false)}
+        onLaunch={handleLaunchSwarm}
+      />
 
       <CommercialDrawer
         open={commercialDrawerOpen}
