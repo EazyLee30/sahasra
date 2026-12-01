@@ -1,0 +1,203 @@
+//! Axum HTTP router and `/v1/*` control-plane handlers for `sahasrad`.
+
+use std::future;
+
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{Path, Query, State};
+use axum::routing::{get, post};
+use sahasra_core::{
+    ActRequest, ActResponse, AuditRecord, CreateHandRequest, HandId, HandSummary, HealthResponse,
+    LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
+    SwarmRunStatus, TakeoverRequest,
+};
+
+use crate::backend::{
+    AuditQuery, HandListFilter, NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse,
+    TakeoverResponse,
+};
+use crate::error::{
+    ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
+};
+use crate::state::AppState;
+use crate::ws::events_ws_handler;
+
+/// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/license", get(license_status))
+        .route("/v1/hands", get(list_hands).post(create_hand))
+        .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
+        .route("/v1/hands/{id}/navigate", post(navigate_hand))
+        .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
+        .route("/v1/hands/{id}/act", post(act_hand))
+        .route("/v1/hands/{id}/takeover", post(takeover_hand))
+        .route("/v1/hands/{id}/resume", post(resume_hand))
+        .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
+        .route("/v1/swarm/runs/{id}", get(get_swarm_run))
+        .route("/v1/audit", get(list_audit_records))
+        .route("/v1/events", get(events_ws_handler))
+        .fallback(fallback_handler)
+        .with_state(state)
+}
+
+async fn health(State(state): State<AppState>) -> ApiResult<HealthResponse> {
+    let response = state.backend().health().await?;
+    ok_json(response)
+}
+
+async fn license_status(State(state): State<AppState>) -> ApiResult<LicenseStatusResponse> {
+    let response = state.backend().license_status().await?;
+    ok_json(response)
+}
+
+async fn list_hands(
+    State(state): State<AppState>,
+    query: Result<Query<HandListFilter>, QueryRejection>,
+) -> ApiResult<Vec<HandSummary>> {
+    let filter = extract_query(query)?;
+    let hands = state.backend().list_hands(filter).await?;
+    ok_json(hands)
+}
+
+async fn create_hand(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<HandSummary> {
+    let bytes = extract_body(body)?;
+    let req: CreateHandRequest = parse_json_body(&bytes)?;
+    let hand = state.backend().create_hand(req).await?;
+    created_json(hand)
+}
+
+async fn get_hand(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<HandSummary> {
+    let hand_id = HandId::new(id);
+    let hand = state.backend().get_hand(&hand_id).await?;
+    ok_json(hand)
+}
+
+async fn delete_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<HandSummary> {
+    let hand_id = HandId::new(id);
+    let hand = state.backend().delete_hand(&hand_id).await?;
+    ok_json(hand)
+}
+
+async fn navigate_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<NavigateResponse> {
+    let bytes = extract_body(body)?;
+    let req: NavigateRequest = parse_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().navigate(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn snapshot_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<SnapshotResponse> {
+    let bytes = extract_body(body)?;
+    let req: SnapshotRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().snapshot(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn act_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ActResponse> {
+    let bytes = extract_body(body)?;
+    let req: ActRequest = parse_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().act(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn takeover_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<TakeoverResponse> {
+    let bytes = extract_body(body)?;
+    let req: TakeoverRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().takeover(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn resume_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ResumeResponse> {
+    let bytes = extract_body(body)?;
+    let req: ResumeRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().resume(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn start_swarm_run(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<SwarmRunStatus> {
+    let bytes = extract_body(body)?;
+    let req: SwarmRunRequest = parse_json_body(&bytes)?;
+    let status = state.backend().start_swarm_run(req).await?;
+    created_json(status)
+}
+
+async fn list_swarm_runs(State(state): State<AppState>) -> ApiResult<Vec<SwarmRunStatus>> {
+    let runs = state.backend().list_swarm_runs().await?;
+    ok_json(runs)
+}
+
+async fn get_swarm_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<SwarmRunStatus> {
+    let status = state.backend().get_swarm_run(&id).await?;
+    ok_json(status)
+}
+
+async fn list_audit_records(
+    State(state): State<AppState>,
+    query: Result<Query<AuditQuery>, QueryRejection>,
+) -> ApiResult<Vec<AuditRecord>> {
+    let filter = extract_query(query)?;
+    let records = state.backend().list_audit_records(filter).await?;
+    ok_json(records)
+}
+
+fn fallback_handler() -> future::Ready<ApiError> {
+    tracing::debug!("control-plane route not found");
+    future::ready(ApiError(SahasraError::HandNotFound(
+        "route not found".to_owned(),
+    )))
+}
+
+fn extract_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
+    query.map(|Query(inner)| inner).map_err(|err| {
+        ApiError(SahasraError::InvalidConfig(format!(
+            "invalid query parameters: {err}"
+        )))
+    })
+}
+
+fn extract_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+    body.map_err(|err| {
+        ApiError(SahasraError::InvalidConfig(format!(
+            "failed to read request body: {err}"
+        )))
+    })
+}
