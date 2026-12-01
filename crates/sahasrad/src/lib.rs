@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod cli;
 pub mod error;
+pub mod integrations;
 pub mod routes;
 pub mod state;
 pub mod uds;
@@ -18,11 +19,16 @@ pub use backend::{
 };
 pub use cli::{CliArgs, LogFormat};
 pub use error::{ApiError, ApiResult};
+pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, VaultPersistence};
 pub use routes::build_router;
 pub use state::AppState;
 pub use uds::ListenTarget;
 
-use sahasra_core::{SahasraPaths, SahasraResult};
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use sahasra_core::{EnclaveConfig, SahasraError, SahasraPaths, SahasraResult};
 use tokio_util::sync::CancellationToken;
 
 /// Resolves runtime paths and configuration, builds the control-plane router,
@@ -30,12 +36,13 @@ use tokio_util::sync::CancellationToken;
 pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraResult<()> {
     let paths = resolve_paths(&args)?;
     let config = args.load_config(&paths)?;
-    let target = args.resolve_listen_target(paths.socket_path);
+    let target = args.resolve_listen_target(paths.socket_path.clone());
     let listen_address = target.display_address();
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         listen = %listen_address,
+        db_path = %paths.db_path.display(),
         max_ram_mb = config.max_ram_mb,
         max_concurrent_hands = config.max_concurrent_hands,
         default_enclave = %config.default_enclave,
@@ -43,13 +50,71 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
         "starting sahasrad control plane"
     );
 
-    let state = AppState::local_default(config, listen_address);
+    let backend =
+        LocalDaemonBackend::open_with_vault(config, listen_address, &paths.db_path).await?;
+
+    for enclave in load_enclave_configs_from_dir(&paths.enclaves_dir)? {
+        let name = enclave.enclave.name.clone();
+        backend.register_enclave(enclave).await?;
+        tracing::info!(enclave = %name, "registered enclave policy from disk");
+    }
+
+    let state = AppState::from_local(backend);
     let router = build_router(state);
 
     uds::serve(target, router, shutdown).await?;
 
     tracing::info!("sahasrad control plane stopped cleanly");
     Ok(())
+}
+
+fn load_enclave_configs_from_dir(enclaves_dir: &Path) -> SahasraResult<Vec<EnclaveConfig>> {
+    if !enclaves_dir.exists() {
+        return Ok(Vec::new());
+    }
+
+    let entries = fs::read_dir(enclaves_dir).map_err(|err| {
+        SahasraError::InvalidConfig(format!(
+            "failed to read enclaves directory `{}`: {err}",
+            enclaves_dir.display()
+        ))
+    })?;
+
+    let mut toml_paths: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to inspect entry in `{}`: {err}",
+                enclaves_dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(OsStr::to_str) == Some("toml") {
+            toml_paths.push(path);
+        } else if path.is_dir() {
+            let nested = path.join("enclave.toml");
+            if nested.is_file() {
+                toml_paths.push(nested);
+            }
+        }
+    }
+
+    toml_paths.sort();
+
+    let mut configs = Vec::with_capacity(toml_paths.len());
+    for path in toml_paths {
+        let raw = fs::read_to_string(&path).map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to read enclave config `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        let enclave = EnclaveConfig::from_toml_str(&raw)?;
+        enclave.validate()?;
+        configs.push(enclave);
+    }
+
+    Ok(configs)
 }
 
 fn resolve_paths(args: &CliArgs) -> SahasraResult<SahasraPaths> {
