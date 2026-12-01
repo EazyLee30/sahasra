@@ -272,3 +272,25 @@ export interface ResumeResult {
   snapshot_rev: number;
   human_note?: string | null;
 }
+
+export interface EnclaveSummary {
+  name: string;
+  policy: EnclavePolicy;
+  description?: string | null;
+  active_hands?: number;
+  profile_dir?: string | null;
+  isolation_level?: string | null;
+}
+
+export interface HibernateResult {
+  hand_id: string;
+  state: HandState;
+  checkpoint_saved?: boolean;
+  freed_rss_mb?: number;
+}
+
+export interface CloseHandResult {
+  hand_id: string;
+  state: HandState;
+  freed_rss_mb?: number;
+}
