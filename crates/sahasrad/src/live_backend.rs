@@ -65,8 +65,8 @@ const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 
 const CDP_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
-const CDP_HTTP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(500);
+const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
+const CDP_HTTP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_000);
 const MAX_CDP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(15);
 const PAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -2080,6 +2080,26 @@ fn allocate_ephemeral_port() -> SahasraResult<u16> {
     Ok(port)
 }
 
+fn should_disable_linux_sandbox() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var("SAHASRA_CHROMIUM_NO_SANDBOX").ok().as_deref() == Some("1")
+}
+
+fn append_linux_ci_chromium_args(
+    extra_args: &mut Vec<String>,
+    is_linux: bool,
+    disable_sandbox: bool,
+) {
+    if !is_linux {
+        return;
+    }
+    extra_args.push("--disable-dev-shm-usage".to_owned());
+    if disable_sandbox {
+        extra_args.push("--no-sandbox".to_owned());
+        extra_args.push("--disable-setuid-sandbox".to_owned());
+    }
+}
+
 fn build_chromium_launch_spec(
     hand_id: &HandId,
     binary: PathBuf,
@@ -2096,6 +2116,11 @@ fn build_chromium_launch_spec(
     ));
     spec.extra_args
         .extend(HEADLESS_HYGIENE_ARGS.iter().map(|flag| (*flag).to_owned()));
+    append_linux_ci_chromium_args(
+        &mut spec.extra_args,
+        cfg!(target_os = "linux"),
+        should_disable_linux_sandbox(),
+    );
     if engine_mode == EngineMode::Eco {
         spec.extra_args.extend(
             LITE_PROFILE_CHROMIUM_ARGS
@@ -3039,6 +3064,28 @@ mod tests {
                 "expected Eco launch args to contain `{flag}`"
             );
         }
+    }
+
+    #[test]
+    fn linux_ci_args_include_dev_shm_and_sandbox_flags_when_requested() {
+        let mut non_linux = Vec::new();
+        append_linux_ci_chromium_args(&mut non_linux, false, true);
+        assert!(non_linux.is_empty());
+
+        let mut linux_default = Vec::new();
+        append_linux_ci_chromium_args(&mut linux_default, true, false);
+        assert_eq!(linux_default, vec!["--disable-dev-shm-usage"]);
+
+        let mut linux_ci = Vec::new();
+        append_linux_ci_chromium_args(&mut linux_ci, true, true);
+        assert_eq!(
+            linux_ci,
+            vec![
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+            ]
+        );
     }
 
     #[tokio::test]

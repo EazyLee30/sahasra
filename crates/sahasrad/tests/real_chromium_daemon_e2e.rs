@@ -42,7 +42,7 @@ mod unix_e2e {
     type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
     const CHROME_REQUIRED_ENV: &str = "SAHASRA_E2E_CHROME_REQUIRED";
-    const IO_TIMEOUT: Duration = Duration::from_secs(20);
+    const IO_TIMEOUT: Duration = Duration::from_secs(30);
     const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
     const PROCESS_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -672,6 +672,46 @@ mod unix_e2e {
         Ok(())
     }
 
+    async fn create_live_hand_with_stderr(
+        socket_path: &Path,
+        stderr_log: &Path,
+    ) -> TestResult<HandSummary> {
+        let create_req = CreateHandRequest {
+            name: "real-chrome-e2e".to_owned(),
+            enclave: "default".to_owned(),
+            url: None,
+            engine_mode: EngineMode::Full,
+            interaction_mode: InteractionMode::Headless,
+        };
+        let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) = match send_uds_json(
+            socket_path,
+            Method::POST,
+            "/v1/hands",
+            &create_req,
+        )
+        .await
+        {
+            Ok(res) => res,
+            Err(err) => {
+                let stderr_text = fs::read_to_string(stderr_log).unwrap_or_default();
+                return Err(fail(format!(
+                    "POST /v1/hands (chromium) failed: {err}; sahasrad.stderr.log:\n{stderr_text}"
+                )));
+            }
+        };
+        if status != StatusCode::CREATED {
+            let stderr_text = fs::read_to_string(stderr_log).unwrap_or_default();
+            return Err(fail(format!(
+                "POST /v1/hands (chromium) returned HTTP {status} (error={:?}); sahasrad.stderr.log:\n{stderr_text}",
+                create_env.error
+            )));
+        }
+        require_ok(create_env, "POST /v1/hands (chromium)").map_err(|err| {
+            let stderr_text = fs::read_to_string(stderr_log).unwrap_or_default();
+            fail(format!("{err}; sahasrad.stderr.log:\n{stderr_text}"))
+        })
+    }
+
     #[tokio::test]
     async fn real_chromium_daemon_e2e_full_lifecycle() -> TestResult {
         let browser = match discover_chromium(None) {
@@ -721,17 +761,7 @@ mod unix_e2e {
         assert_eq!(mode, 0o600);
 
         // Create live Chromium Hand
-        let create_req = CreateHandRequest {
-            name: "real-chrome-e2e".to_owned(),
-            enclave: "default".to_owned(),
-            url: None,
-            engine_mode: EngineMode::Full,
-            interaction_mode: InteractionMode::Headless,
-        };
-        let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) =
-            send_uds_json(&socket_path, Method::POST, "/v1/hands", &create_req).await?;
-        assert_eq!(status, StatusCode::CREATED);
-        let created = require_ok(create_env, "POST /v1/hands (chromium)")?;
+        let created = create_live_hand_with_stderr(&socket_path, &stderr_log).await?;
         assert_eq!(created.state, HandState::Running);
         let chrome_pid = created
             .pid

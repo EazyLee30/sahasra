@@ -38,14 +38,16 @@ type TestResult<T = ()> = Result<T, TestError>;
 
 const CHROMIUM_BIN_ENV: &str = "SAHASRA_CHROMIUM_BIN";
 const CHROME_REQUIRED_ENV: &str = "SAHASRA_E2E_CHROME_REQUIRED";
+const CHROMIUM_NO_SANDBOX_ENV: &str = "SAHASRA_CHROMIUM_NO_SANDBOX";
 const INITIAL_TITLE: &str = "Sahasra Real Chromium E2E Fixture";
 const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const TARGET_POLL_TIMEOUT: Duration = Duration::from_secs(10);
-const HTTP_POLL_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+const TARGET_POLL_TIMEOUT: Duration = Duration::from_secs(20);
+const HTTP_POLL_REQUEST_TIMEOUT: Duration = Duration::from_millis(2_000);
 const PAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PAGE_READY_TIMEOUT: Duration = Duration::from_secs(10);
-const SCREENCAST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SCREENCAST_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SCREENCAST_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+const STDERR_TAIL_BYTES: usize = 2_048;
 
 static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -353,32 +355,80 @@ fn http_response(status: &str, content_type: &str, body: &str) -> String {
     )
 }
 
+fn should_disable_linux_sandbox() -> bool {
+    std::env::var_os("CI").is_some()
+        || std::env::var(CHROMIUM_NO_SANDBOX_ENV).ok().as_deref() == Some("1")
+}
+
+fn build_chrome_args(
+    debug_port: u16,
+    user_data_dir: &Path,
+    is_linux: bool,
+    disable_sandbox: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        "--headless=new".to_owned(),
+        "--no-first-run".to_owned(),
+        "--no-default-browser-check".to_owned(),
+        "--disable-background-networking".to_owned(),
+        "--disable-component-extensions-with-background-pages".to_owned(),
+        "--disable-default-apps".to_owned(),
+        "--disable-sync".to_owned(),
+        "--metrics-recording-only".to_owned(),
+        "--password-store=basic".to_owned(),
+        "--use-mock-keychain".to_owned(),
+    ];
+    if is_linux {
+        args.push("--disable-dev-shm-usage".to_owned());
+        args.push("--disable-gpu".to_owned());
+        if disable_sandbox {
+            args.push("--no-sandbox".to_owned());
+            args.push("--disable-setuid-sandbox".to_owned());
+        }
+    }
+    args.push(format!("--remote-debugging-port={debug_port}"));
+    args.push(format!("--user-data-dir={}", user_data_dir.display()));
+    args.push("about:blank".to_owned());
+    args
+}
+
 #[derive(Debug)]
 struct ChromeProcessGuard {
     child: Option<Child>,
     pid: u32,
     debug_port: u16,
     user_data_dir: PathBuf,
+    stderr_log_path: PathBuf,
 }
 
 impl ChromeProcessGuard {
     fn spawn(chrome_bin: &Path) -> TestResult<Self> {
         let debug_port = allocate_ephemeral_port()?;
         let user_data_dir = create_isolated_user_data_dir()?;
+        let stderr_log_path = user_data_dir.join("chrome.stderr.log");
+        let stderr_file = match fs::File::create(&stderr_log_path) {
+            Ok(file) => file,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&user_data_dir);
+                return Err(format!(
+                    "failed to create Chrome stderr log `{}`: {err}",
+                    stderr_log_path.display()
+                )
+                .into());
+            }
+        };
 
+        let args = build_chrome_args(
+            debug_port,
+            &user_data_dir,
+            cfg!(target_os = "linux"),
+            should_disable_linux_sandbox(),
+        );
         let spawn_result = Command::new(chrome_bin)
-            .args([
-                "--headless=new",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-background-networking",
-                &format!("--remote-debugging-port={debug_port}"),
-                &format!("--user-data-dir={}", user_data_dir.display()),
-                "about:blank",
-            ])
+            .args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(Stdio::from(stderr_file))
             .spawn();
 
         match spawn_result {
@@ -389,6 +439,7 @@ impl ChromeProcessGuard {
                     pid,
                     debug_port,
                     user_data_dir,
+                    stderr_log_path,
                 })
             }
             Err(err) => {
@@ -412,6 +463,23 @@ impl ChromeProcessGuard {
 
     fn user_data_dir(&self) -> &Path {
         &self.user_data_dir
+    }
+
+    fn stderr_tail(&self, max_bytes: usize) -> String {
+        let Ok(bytes) = fs::read(&self.stderr_log_path) else {
+            return "<unreadable>".to_owned();
+        };
+        if bytes.is_empty() {
+            return "<empty>".to_owned();
+        }
+        let start = bytes.len().saturating_sub(max_bytes);
+        let text = String::from_utf8_lossy(&bytes[start..]);
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            "<empty>".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     }
 
     fn try_check_exit(&mut self) -> TestResult<Option<std::process::ExitStatus>> {
@@ -569,8 +637,9 @@ async fn poll_page_ws_debugger_url(chrome: &mut ChromeProcessGuard) -> TestResul
 
     loop {
         if let Some(status) = chrome.try_check_exit()? {
+            let stderr_tail = chrome.stderr_tail(STDERR_TAIL_BYTES);
             return Err(format!(
-                "Chrome (pid={}) exited early with status `{status}` before `{list_url}` exposed a page target",
+                "Chrome (pid={}) exited early with status `{status}` before `{list_url}` exposed a page target\nchrome stderr tail:\n{stderr_tail}",
                 chrome.pid()
             )
             .into());
@@ -590,8 +659,9 @@ async fn poll_page_ws_debugger_url(chrome: &mut ChromeProcessGuard) -> TestResul
         };
 
         if Instant::now() >= deadline {
+            let stderr_tail = chrome.stderr_tail(STDERR_TAIL_BYTES);
             return Err(format!(
-                "timed out after {}ms waiting for a non-devtools `page` target at `{list_url}` (last error: {last_err})",
+                "timed out after {}ms waiting for a non-devtools `page` target at `{list_url}` (last error: {last_err})\nchrome stderr tail:\n{stderr_tail}",
                 TARGET_POLL_TIMEOUT.as_millis()
             )
             .into());
@@ -1111,4 +1181,31 @@ fn chrome_resolution_skips_when_optional_and_fails_when_required() -> TestResult
         "missing Chrome must return Err when required=true"
     );
     Ok(())
+}
+
+#[test]
+fn chrome_launch_args_include_hygiene_and_linux_ci_sandbox_flags() {
+    let dir = Path::new("/tmp/sahasra-test-profile");
+    let mac_args = build_chrome_args(9222, dir, false, true);
+    assert!(mac_args.iter().any(|a| a == "--headless=new"));
+    assert!(
+        mac_args
+            .iter()
+            .any(|a| a == "--disable-component-extensions-with-background-pages")
+    );
+    assert!(mac_args.iter().any(|a| a == "--use-mock-keychain"));
+    assert!(!mac_args.iter().any(|a| a == "--disable-dev-shm-usage"));
+    assert!(!mac_args.iter().any(|a| a == "--no-sandbox"));
+
+    let linux_local = build_chrome_args(9222, dir, true, false);
+    assert!(linux_local.iter().any(|a| a == "--disable-dev-shm-usage"));
+    assert!(linux_local.iter().any(|a| a == "--disable-gpu"));
+    assert!(!linux_local.iter().any(|a| a == "--no-sandbox"));
+
+    let linux_ci = build_chrome_args(9222, dir, true, true);
+    assert!(linux_ci.iter().any(|a| a == "--disable-dev-shm-usage"));
+    assert!(linux_ci.iter().any(|a| a == "--disable-gpu"));
+    assert!(linux_ci.iter().any(|a| a == "--no-sandbox"));
+    assert!(linux_ci.iter().any(|a| a == "--disable-setuid-sandbox"));
+    assert_eq!(linux_ci.last().map(String::as_str), Some("about:blank"));
 }
