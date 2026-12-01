@@ -529,6 +529,16 @@ impl ChromiumCdpDriver {
         &self.client
     }
 
+    /// Invalidates all cached snapshot handles across tracked hands.
+    ///
+    /// Call this after out-of-band page transitions (such as `Page.reload` or
+    /// `Page.navigateToHistoryEntry`) that bypass [`BrowserDriver::navigate`] so
+    /// previously issued `@hN:eM` handles fail with `STALE_ELEMENT_REF` until a
+    /// fresh [`BrowserDriver::snapshot`] is captured.
+    pub async fn invalidate_snapshots(&self) {
+        self.snapshots.lock().await.invalidate_all();
+    }
+
     async fn enable_core_domains(&self) {
         for method in [
             "Page.enable",
@@ -1867,6 +1877,151 @@ mod tests {
         {
             let st = state.lock().await;
             assert!(st.key_events.iter().any(|e| e["key"] == "Enter"));
+        }
+
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    async fn assert_stale_action(driver: &ChromiumCdpDriver, hand: &HandId, action: ActKind) {
+        let err = driver
+            .act(
+                hand,
+                &ActRequest {
+                    actions: vec![action],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SahasraError::ProtocolError(_)));
+        assert!(err.to_string().contains(STALE_ELEMENT_REF_CODE));
+    }
+
+    async fn assert_stale_click(driver: &ChromiumCdpDriver, hand: &HandId, handle: &str) {
+        let action = ActKind::Click {
+            handle: handle.to_owned(),
+        };
+        assert_stale_action(driver, hand, action).await;
+    }
+
+    async fn assert_stale_type(
+        driver: &ChromiumCdpDriver,
+        hand: &HandId,
+        handle: &str,
+        text: &str,
+    ) {
+        let action = ActKind::Type {
+            handle: handle.to_owned(),
+            text: text.to_owned(),
+            submit: false,
+        };
+        assert_stale_action(driver, hand, action).await;
+    }
+
+    #[tokio::test]
+    async fn chromium_cdp_driver_invalidate_snapshots_marks_prior_handles_stale() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h7");
+        let other_hand = HandId::new("h8");
+
+        driver
+            .navigate("https://shop.example.com/checkout")
+            .await
+            .unwrap();
+
+        let snap1 = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(snap1.rev, 1);
+        let old_textbox = snap1.nodes[1].handle.clone();
+        let old_button = snap1.nodes[2].handle.clone();
+        assert_eq!(old_textbox, "@h7:e2");
+        assert_eq!(old_button, "@h7:e3");
+
+        let other_snap = driver
+            .snapshot(&other_hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        let other_button = other_snap.nodes[2].handle.clone();
+        assert_eq!(other_button, "@h8:e3");
+
+        // Prior handle succeeds before invalidation.
+        let initial_act = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: old_button.clone(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial_act.applied, 1);
+        assert_eq!(initial_act.snapshot_rev, 1);
+
+        let (mouse_before, keys_before) = {
+            let st = state.lock().await;
+            (st.mouse_events.len(), st.key_events.len())
+        };
+
+        // Out-of-band invalidation clears all active handles across tracked hands.
+        driver.invalidate_snapshots().await;
+
+        assert_stale_click(&driver, &hand, &old_button).await;
+        assert_stale_type(&driver, &hand, &old_textbox, "STALE").await;
+        assert_stale_click(&driver, &other_hand, &other_button).await;
+
+        // Rejected stale actions must not dispatch pointer or keyboard events.
+        {
+            let st = state.lock().await;
+            assert_eq!(st.mouse_events.len(), mouse_before);
+            assert_eq!(st.key_events.len(), keys_before);
+        }
+
+        // Capturing a fresh snapshot issues new handles; old ones stay stale.
+        let snap2 = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(snap2.rev, 2);
+        assert!(snap2.changed);
+        let new_textbox = snap2.nodes[1].handle.clone();
+        let new_button = snap2.nodes[2].handle.clone();
+        assert_ne!(new_textbox, old_textbox);
+        assert_ne!(new_button, old_button);
+
+        assert_stale_click(&driver, &hand, &old_button).await;
+
+        // Acting on the newly issued handles succeeds.
+        let fresh_act = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Type {
+                            handle: new_textbox,
+                            text: "FRESH".to_owned(),
+                            submit: false,
+                        },
+                        ActKind::Click { handle: new_button },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh_act.applied, 2);
+        assert_eq!(fresh_act.snapshot_rev, 2);
+
+        {
+            let st = state.lock().await;
+            assert!(st.mouse_events.len() > mouse_before);
+            assert!(st.key_events.len() > keys_before);
+            assert_eq!(st.promo_value, "FRESH");
         }
 
         driver.close().await.unwrap();
