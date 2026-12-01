@@ -287,7 +287,16 @@ export interface AuditRecordDto {
   metadata: Record<string, unknown>;
 }
 
-export type DaemonEventCategory = 'hand' | 'takeover' | 'swarm' | 'audit' | 'ram' | 'cursor';
+export type DaemonEventCategory =
+  | 'hand'
+  | 'takeover'
+  | 'swarm'
+  | 'audit'
+  | 'ram'
+  | 'cursor'
+  | 'dag'
+  | 'proxy'
+  | 'engine';
 
 export type DaemonEventLevel = 'info' | 'warn' | 'error';
 
@@ -384,4 +393,118 @@ export interface CreateHandRequestDto {
   url?: string;
   engine_mode?: EngineMode;
   interaction_mode?: InteractionMode;
+}
+
+export interface HibernateResultDto {
+  hand_id: string;
+  previous_state: HandState;
+  state: HandState;
+  checkpoint_rev: number;
+  reclaimed_mb: number;
+  rss_mb: number;
+  reason: string | null;
+  hibernated_at: string;
+}
+
+export interface MigrationReportDto {
+  hand_id: string;
+  from_mode: EngineMode;
+  to_mode: EngineMode;
+  from_engine: string;
+  to_engine: string;
+  url: string;
+  url_preserved: boolean;
+  cookies_migrated: number;
+  local_storage_keys_migrated: number;
+  form_fields_migrated: number;
+  runtime_rehydrated: boolean;
+  duration_ms: number;
+  previous_rss_mb: number;
+  new_rss_mb: number;
+  snapshot_rev: number;
+  degradations: string[];
+  warnings: string[];
+  migrated_at: string;
+}
+
+export type DagNodeKindDto = 'browser' | 'cli' | 'approval';
+
+export type DagNodeStatusValue =
+  | 'pending'
+  | 'running'
+  | 'waiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped';
+
+export interface DagNodeStatusDto {
+  node_id: string;
+  name: string;
+  kind: DagNodeKindDto;
+  status: DagNodeStatusValue;
+  depends_on: string[];
+  wave: number;
+  enclave?: string | null;
+  hand_id?: string | null;
+  command_or_url?: string | null;
+  prompt?: string | null;
+  upstream_preview?: string | null;
+  output?: string | null;
+  error?: string | null;
+  reviewer?: string | null;
+  approval_note?: string | null;
+  decided_at?: string | null;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+export type DagRunOverallStatus =
+  | 'running'
+  | 'paused_for_approval'
+  | 'completed'
+  | 'failed'
+  | 'rejected';
+
+export interface DagRunSummaryDto {
+  run_id: string;
+  workflow_name: string;
+  status: DagRunOverallStatus;
+  created_at: string;
+  updated_at: string;
+  total_nodes: number;
+  completed_nodes: number;
+  pending_approval_nodes: string[];
+  nodes: DagNodeStatusDto[];
+}
+
+export interface StartDagRunRequestDto {
+  workflow_name: string;
+  enclave?: string;
+  nodes?: Array<{
+    id: string;
+    name?: string;
+    kind: DagNodeKindDto;
+    depends_on?: string[];
+    enclave?: string;
+    url?: string;
+    command?: string[];
+    prompt?: string;
+  }>;
+}
+
+export interface EnclaveProxyStatusDto {
+  enclave: string;
+  running: boolean;
+  listen_addr: string | null;
+  routing_mode: 'direct' | 'proxy';
+  upstream_url: string | null;
+  fail_closed: boolean;
+  allowed_requests: number;
+  blocked_requests: number;
+  fail_closed_blocks: number;
+  active_tunnels: number;
+  last_checked_at: string;
+  last_error?: string | null;
 }

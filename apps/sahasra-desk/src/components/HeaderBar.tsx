@@ -17,6 +17,8 @@ export interface HeaderBarProps {
   takeoverCount: number;
   hibernatedCount: number;
   eventCount: number;
+  pendingApprovalCount: number;
+  activeProxyCount: number;
   edition: Edition;
   gridLayout: GridLayout;
   dataSourceMode: DataSourceMode;
@@ -29,6 +31,8 @@ export interface HeaderBarProps {
   onOpenCommercialDrawer: () => void;
   onOpenSwarmLauncher: () => void;
   onOpenEventTimeline: () => void;
+  onOpenDagDrawer: () => void;
+  onOpenEngineProxyDrawer: () => void;
 }
 
 const GRID_LAYOUTS: readonly GridLayout[] = ['2x2', '3x2', '3x3'];
@@ -94,6 +98,8 @@ export function HeaderBar({
   takeoverCount,
   hibernatedCount,
   eventCount,
+  pendingApprovalCount,
+  activeProxyCount,
   edition,
   gridLayout,
   dataSourceMode,
@@ -106,6 +112,8 @@ export function HeaderBar({
   onOpenCommercialDrawer,
   onOpenSwarmLauncher,
   onOpenEventTimeline,
+  onOpenDagDrawer,
+  onOpenEngineProxyDrawer,
 }: HeaderBarProps) {
   const ramPct = Math.round(health.ram_budget.ratio * 100);
   const ramWatermark = health.ram_budget.watermark;
@@ -231,6 +239,42 @@ export function HeaderBar({
             title="Launch a parallel Swarm Run"
           >
             + Swarm Run
+          </button>
+
+          <button
+            type="button"
+            className={`btn btn--xs header-action-btn ${
+              pendingApprovalCount > 0 ? 'header-action-btn--alert' : ''
+            }`}
+            onClick={onOpenDagDrawer}
+            title="Open Phase 4 DAG Workflows & Human Approval Gates"
+          >
+            <span>DAG Workflows</span>
+            <span
+              className={`header-count-badge ${
+                pendingApprovalCount > 0
+                  ? 'header-count-badge--alert'
+                  : 'header-count-badge--muted'
+              }`}
+            >
+              {pendingApprovalCount}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--xs header-action-btn"
+            onClick={onOpenEngineProxyDrawer}
+            title="Open Phase 5–6 Engines, Hibernation & Enclave Proxy Inspector"
+          >
+            <span>Engines &amp; Proxy</span>
+            <span
+              className={`header-count-badge ${
+                activeProxyCount > 0 ? '' : 'header-count-badge--muted'
+              }`}
+            >
+              {activeProxyCount}
+            </span>
           </button>
 
           <button

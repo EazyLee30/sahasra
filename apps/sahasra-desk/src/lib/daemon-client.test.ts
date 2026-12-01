@@ -9,6 +9,8 @@ import {
 } from './daemon-client';
 import {
   INITIAL_DEMO_AUDIT_RECORDS,
+  INITIAL_DEMO_DAG_RUNS,
+  INITIAL_DEMO_ENCLAVE_PROXIES,
   INITIAL_DEMO_EVENTS,
   INITIAL_DEMO_HANDS,
   INITIAL_DEMO_MULTI_CURSOR_GROUP,
@@ -659,5 +661,824 @@ describe('DaemonControlClient — Swarm Run launcher', () => {
     expect(emptyRun.status).toBe('Completed');
     expect(emptyRun.total).toBe(0);
     expect(emptyRun.running).toBe(0);
+  });
+});
+
+
+async function connectClientToMockTauri(
+  extraHandler: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>
+) {
+  const calls: { cmd: string; args: Record<string, unknown> | undefined }[] = [];
+
+  setMockTauriInvoke(async (cmd, args) => {
+    calls.push({ cmd, args });
+    switch (cmd) {
+      case 'daemon_health':
+        return {
+          daemon_connected: true,
+          status: 'ok',
+          daemon_version: '0.4.0',
+          pid: 5511,
+          uptime_sec: 120,
+          socket_path: '~/.sahasra/sahasrad.sock',
+          available_engines: ['full', 'eco', 'cli'],
+          active_hands: 2,
+          max_hands: 12,
+          ram_budget: { used_mb: 320, limit_mb: 2048, ratio: 0.156, watermark: 'normal' },
+          edition: 'pro',
+        };
+      case 'list_hands':
+        return { daemon_connected: true, hands: [] };
+      case 'license_status':
+        return { daemon_connected: true, edition: 'pro' };
+      case 'list_audit_events':
+        return { daemon_connected: true, events: [] };
+      default:
+        return extraHandler(cmd, args);
+    }
+  });
+
+  const client = createDaemonClient();
+  const snap = await client.fetchSnapshot(true);
+  expect(snap.mode).toBe('live-tauri');
+  return { client, calls };
+}
+
+async function connectClientToMockHttp(
+  extraHandler: (
+    url: string,
+    method: string,
+    body: Record<string, unknown> | null
+  ) => Response | Promise<Response>
+) {
+  const requests: { url: string; method: string; body: Record<string, unknown> | null }[] = [];
+
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url =
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? 'GET').toUpperCase();
+    let parsedBody: Record<string, unknown> | null = null;
+    if (typeof init?.body === 'string' && init.body.trim().length > 0) {
+      parsedBody = JSON.parse(init.body) as Record<string, unknown>;
+    }
+    requests.push({ url, method, body: parsedBody });
+
+    if (url.endsWith('/v1/health')) {
+      return makeJsonResponse({
+        ok: true,
+        data: {
+          status: 'ok',
+          version: '0.4.0-http',
+          pid: 8822,
+          uptime_secs: 60,
+          total_rss_mb: 256,
+          max_ram_mb: 2048,
+          active_hands: 2,
+          max_hands: 12,
+          edition: 'pro',
+        },
+        error: null,
+      });
+    }
+    if (url.endsWith('/v1/hands') && method === 'GET') {
+      return makeJsonResponse({ ok: true, data: { hands: [] }, error: null });
+    }
+    if (url.endsWith('/v1/license')) {
+      return makeJsonResponse({ ok: true, data: { edition: 'pro' }, error: null });
+    }
+    if (url.includes('/v1/audit')) {
+      return makeJsonResponse({ ok: true, data: { records: [] }, error: null });
+    }
+
+    return extraHandler(url, method, parsedBody);
+  }) as unknown as typeof fetch;
+
+  const client = createDaemonClient({ baseUrl: 'http://127.0.0.1:47821', bearerToken: 'tok' });
+  const snap = await client.fetchSnapshot(true);
+  expect(snap.mode).toBe('live-http');
+  return { client, requests };
+}
+
+describe('DaemonControlClient — Phase 5 hibernateHand', () => {
+  test('demo mode transitions hand to Hibernated at 0 MiB and emits hand.hibernated', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const targetHand = INITIAL_DEMO_HANDS[0]!; // h1: Running, 164 MiB, snapshot_rev 14
+    const result = await client.hibernateHand('h1', '  RAM governor eviction  ', targetHand);
+
+    expect(result.hand_id).toBe('h1');
+    expect(result.previous_state).toBe('Running');
+    expect(result.state).toBe('Hibernated');
+    expect(result.rss_mb).toBe(0);
+    expect(result.reclaimed_mb).toBe(164);
+    expect(result.checkpoint_rev).toBe(15);
+    expect(result.reason).toBe('RAM governor eviction');
+
+    expect(events.length).toBe(1);
+    expect(events[0]?.type).toBe('hand.hibernated');
+    expect(events[0]?.category).toBe('hand');
+    expect(events[0]?.level).toBe('warn');
+    expect(events[0]?.hand_id).toBe('h1');
+    expect(events[0]?.summary).toContain('0 MiB');
+  });
+
+  test('live-tauri invokes hibernate_hand and falls back cleanly when daemon_connected is false', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'hibernate_hand') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'socket disconnected',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            previous_state: 'Running',
+            state: 'Hibernated',
+            checkpoint_rev: 22,
+            reclaimed_mb: 190,
+            rss_mb: 0,
+            reason: 'Manual UDS hibernate',
+            hibernated_at: '2026-12-01T17:00:00Z',
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const liveRes = await client.hibernateHand('h1', 'Manual UDS hibernate');
+    expect(liveRes.state).toBe('Hibernated');
+    expect(liveRes.rss_mb).toBe(0);
+    expect(liveRes.checkpoint_rev).toBe(22);
+    expect(liveRes.reclaimed_mb).toBe(190);
+
+    const hibernateCall = calls.find((c) => c.cmd === 'hibernate_hand');
+    expect(hibernateCall?.args).toEqual({
+      handId: 'h1',
+      reason: 'Manual UDS hibernate',
+    });
+
+    returnOffline = true;
+    const fallbackRes = await client.hibernateHand('h2', 'Offline fallback');
+    expect(fallbackRes.state).toBe('Hibernated');
+    expect(fallbackRes.rss_mb).toBe(0);
+    expect(fallbackRes.hand_id).toBe('h2');
+  });
+
+  test('live-http sends POST /v1/hands/:id/hibernate and unwraps ApiEnvelope', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/hands/h5/hibernate') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h5',
+            previous_state: 'Running',
+            state: 'Hibernated',
+            checkpoint_rev: 12,
+            reclaimed_mb: 178,
+            rss_mb: 0,
+            reason: 'HTTP hibernate',
+            hibernated_at: '2026-12-01T17:01:00Z',
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const res = await client.hibernateHand('h5', 'HTTP hibernate');
+    expect(res.hand_id).toBe('h5');
+    expect(res.state).toBe('Hibernated');
+    expect(res.rss_mb).toBe(0);
+    expect(res.checkpoint_rev).toBe(12);
+
+    const req = requests.find((r) => r.url.endsWith('/v1/hands/h5/hibernate'));
+    expect(req?.method).toBe('POST');
+    expect(req?.body).toEqual({ reason: 'HTTP hibernate' });
+  });
+});
+
+describe('DaemonControlClient — Phase 5 migrateHand (Eco <-> Full)', () => {
+  test('demo mode swaps Eco <-> Full with realistic RSS, degradations, metrics, and emits engine.migrated', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const h1 = INITIAL_DEMO_HANDS[0]!; // full, 164 MiB
+    const toEco = await client.migrateHand('h1', 'eco', 'Save RAM', { currentHand: h1 });
+
+    expect(toEco.hand_id).toBe('h1');
+    expect(toEco.from_mode).toBe('full');
+    expect(toEco.to_mode).toBe('eco');
+    expect(toEco.from_engine).toBe('chromium-cdp');
+    expect(toEco.to_engine).toBe('lite-chromium');
+    expect(toEco.url).toBe(h1.url);
+    expect(toEco.url_preserved).toBe(true);
+    expect(toEco.runtime_rehydrated).toBe(true);
+    expect(toEco.previous_rss_mb).toBe(164);
+    expect(toEco.new_rss_mb).toBe(68);
+    expect(toEco.cookies_migrated).toBeGreaterThan(0);
+    expect(toEco.local_storage_keys_migrated).toBeGreaterThan(0);
+    expect(toEco.form_fields_migrated).toBeGreaterThan(0);
+    expect(toEco.degradations).toContain('js_heap_not_migrated');
+    expect(toEco.degradations).toContain('indexeddb_not_migrated');
+    expect(toEco.degradations).toContain('service_worker_restarted');
+    expect(toEco.warnings.length).toBeGreaterThan(0);
+
+    const backToFull = await client.migrateHand('h1', 'full', 'Need Takeover');
+    expect(backToFull.from_mode).toBe('eco');
+    expect(backToFull.to_mode).toBe('full');
+    expect(backToFull.from_engine).toBe('lite-chromium');
+    expect(backToFull.to_engine).toBe('chromium-cdp');
+    expect(backToFull.previous_rss_mb).toBe(68);
+    expect(backToFull.new_rss_mb).toBe(168);
+    expect(backToFull.snapshot_rev).toBe(toEco.snapshot_rev + 1);
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('engine.migrated');
+    expect(events[0]?.category).toBe('engine');
+    expect(events[0]?.hand_id).toBe('h1');
+    expect(events[1]?.summary).toContain('ECO');
+    expect(events[1]?.summary).toContain('FULL');
+  });
+
+  test('live-tauri invokes migrate_hand with exact camelCase arguments', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'migrate_hand') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h2',
+            from_mode: 'eco',
+            to_mode: 'full',
+            from_engine: 'lite-chromium',
+            to_engine: 'chromium-cdp',
+            url: 'https://arxiv.org/abs/2604.01942',
+            url_preserved: true,
+            cookies_migrated: 14,
+            local_storage_keys_migrated: 9,
+            form_fields_migrated: 2,
+            runtime_rehydrated: true,
+            duration_ms: 485,
+            previous_rss_mb: 68,
+            new_rss_mb: 172,
+            snapshot_rev: 12,
+            degradations: ['js_heap_not_migrated'],
+            warnings: ['JS heap reset on engine switch'],
+            migrated_at: '2026-12-01T17:02:00Z',
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const report = await client.migrateHand('h2', 'full', 'Promote to Full', {
+      targetEngine: 'chromium-cdp',
+    });
+    expect(report.to_mode).toBe('full');
+    expect(report.new_rss_mb).toBe(172);
+    expect(report.cookies_migrated).toBe(14);
+    expect(report.degradations).toEqual(['js_heap_not_migrated']);
+
+    const call = calls.find((c) => c.cmd === 'migrate_hand');
+    expect(call?.args).toEqual({
+      handId: 'h2',
+      targetMode: 'full',
+      targetEngine: 'chromium-cdp',
+      reason: 'Promote to Full',
+    });
+  });
+
+  test('live-http sends POST /v1/hands/:id/migrate and parses MigrationReportDto', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/hands/h1/migrate') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            from_mode: 'full',
+            to_mode: 'eco',
+            from_engine: 'chromium-cdp',
+            to_engine: 'lite-chromium',
+            url: 'https://github.com/EazyLee30/sahasra/pulls',
+            url_preserved: true,
+            cookies_migrated: 24,
+            local_storage_keys_migrated: 16,
+            form_fields_migrated: 1,
+            runtime_rehydrated: true,
+            duration_ms: 390,
+            previous_rss_mb: 164,
+            new_rss_mb: 64,
+            snapshot_rev: 16,
+            degradations: ['js_heap_not_migrated', 'indexeddb_not_migrated'],
+            warnings: ['IndexedDB not migrated'],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const report = await client.migrateHand('h1', 'eco', 'Budget save', {
+      targetEngine: 'lite-chromium',
+    });
+    expect(report.to_mode).toBe('eco');
+    expect(report.new_rss_mb).toBe(64);
+    expect(report.cookies_migrated).toBe(24);
+
+    const req = requests.find((r) => r.url.endsWith('/v1/hands/h1/migrate'));
+    expect(req?.method).toBe('POST');
+    expect(req?.body).toEqual({
+      target_mode: 'eco',
+      target_engine: 'lite-chromium',
+      reason: 'Budget save',
+    });
+  });
+});
+
+describe('DaemonControlClient — Phase 4 DAG Workflows & Approval Gates', () => {
+  test('demo mode lists runs, starts new run, approves gate to completed, and rejects gate to rejected/skipped', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const initialRuns = await client.listDagRuns();
+    expect(initialRuns.length).toBe(INITIAL_DEMO_DAG_RUNS.length);
+    const seedRun = initialRuns[0]!;
+    expect(seedRun.status).toBe('paused_for_approval');
+    expect(seedRun.pending_approval_nodes).toEqual(['release-approval-gate']);
+
+    // Approve initial seeded run -> advances Wave 2 pending node to succeeded & completes run
+    const approvedRun = await client.approveDagNode(
+      seedRun.run_id,
+      'release-approval-gate',
+      true,
+      'Verified staging diff & cargo tests'
+    );
+    expect(approvedRun.status).toBe('completed');
+    expect(approvedRun.pending_approval_nodes).toEqual([]);
+    expect(approvedRun.completed_nodes).toBe(approvedRun.total_nodes);
+    const gateNode = approvedRun.nodes.find((n) => n.node_id === 'release-approval-gate');
+    expect(gateNode?.status).toBe('approved');
+    expect(gateNode?.approval_note).toBe('Verified staging diff & cargo tests');
+    const downstreamNode = approvedRun.nodes.find((n) => n.node_id === 'staging-verify-browser');
+    expect(downstreamNode?.status).toBe('succeeded');
+
+    // Start a fresh demo DAG and reject its gate -> downstream becomes skipped and run becomes rejected
+    const launched = await client.startDagRun({
+      workflow_name: 'canary-release-dag',
+      enclave: 'staging',
+    });
+    expect(launched.workflow_name).toBe('canary-release-dag');
+    expect(launched.status).toBe('paused_for_approval');
+    expect(launched.pending_approval_nodes).toEqual(['operator-approval-gate']);
+
+    const afterStartRuns = await client.listDagRuns();
+    expect(afterStartRuns.length).toBe(INITIAL_DEMO_DAG_RUNS.length + 1);
+    expect(afterStartRuns[0]?.run_id).toBe(launched.run_id);
+
+    const rejectedRun = await client.approveDagNode(
+      launched.run_id,
+      'operator-approval-gate',
+      false,
+      'Hold release pending smoke fix'
+    );
+    expect(rejectedRun.status).toBe('rejected');
+    expect(rejectedRun.pending_approval_nodes).toEqual([]);
+    const rejectedGate = rejectedRun.nodes.find((n) => n.node_id === 'operator-approval-gate');
+    expect(rejectedGate?.status).toBe('rejected');
+    expect(rejectedGate?.approval_note).toBe('Hold release pending smoke fix');
+    const skippedDownstream = rejectedRun.nodes.find((n) => n.node_id === 'post-approval-verify');
+    expect(skippedDownstream?.status).toBe('skipped');
+
+    expect(events.map((e) => e.type)).toEqual([
+      'dag.gate_decided',
+      'dag.run_started',
+      'dag.gate_decided',
+    ]);
+    expect(events[0]?.category).toBe('dag');
+    expect(events[0]?.level).toBe('info');
+    expect(events[2]?.level).toBe('warn');
+  });
+
+  test('live-tauri invokes list_dag_runs, start_dag_run, and approve_dag_node', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'list_dag_runs') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            runs: [
+              {
+                run_id: 'dag_live_1',
+                workflow_name: 'uds-release-dag',
+                status: 'paused_for_approval',
+                total_nodes: 2,
+                completed_nodes: 1,
+                pending_approval_nodes: ['gate-1'],
+                nodes: [
+                  {
+                    node_id: 'check-1',
+                    name: 'Check',
+                    kind: 'cli',
+                    status: 'succeeded',
+                    depends_on: [],
+                    wave: 0,
+                  },
+                  {
+                    node_id: 'gate-1',
+                    name: 'Gate',
+                    kind: 'approval',
+                    status: 'waiting_approval',
+                    depends_on: ['check-1'],
+                    wave: 1,
+                  },
+                ],
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      if (cmd === 'start_dag_run') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            run_id: 'dag_live_2',
+            workflow_name: 'uds-new-dag',
+            status: 'paused_for_approval',
+            nodes: [
+              {
+                node_id: 'gate-new',
+                name: 'Gate New',
+                kind: 'approval',
+                status: 'waiting_approval',
+                depends_on: [],
+                wave: 0,
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      if (cmd === 'approve_dag_node') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            run_id: 'dag_live_1',
+            workflow_name: 'uds-release-dag',
+            status: 'completed',
+            total_nodes: 2,
+            completed_nodes: 2,
+            pending_approval_nodes: [],
+            nodes: [
+              {
+                node_id: 'check-1',
+                name: 'Check',
+                kind: 'cli',
+                status: 'succeeded',
+                depends_on: [],
+                wave: 0,
+              },
+              {
+                node_id: 'gate-1',
+                name: 'Gate',
+                kind: 'approval',
+                status: 'approved',
+                depends_on: ['check-1'],
+                wave: 1,
+                approval_note: 'Ship it',
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const runs = await client.listDagRuns();
+    expect(runs.length).toBe(1);
+    expect(runs[0]?.run_id).toBe('dag_live_1');
+
+    const started = await client.startDagRun({ workflow_name: 'uds-new-dag', enclave: 'work' });
+    expect(started.run_id).toBe('dag_live_2');
+    expect(calls.find((c) => c.cmd === 'start_dag_run')?.args).toEqual({
+      payload: { workflow_name: 'uds-new-dag', enclave: 'work' },
+    });
+
+    const decided = await client.approveDagNode('dag_live_1', 'gate-1', true, 'Ship it');
+    expect(decided.status).toBe('completed');
+    expect(calls.find((c) => c.cmd === 'approve_dag_node')?.args).toEqual({
+      runId: 'dag_live_1',
+      nodeId: 'gate-1',
+      approved: true,
+      note: 'Ship it',
+    });
+  });
+
+  test('live-http sends GET/POST /v1/dags/runs and POST /v1/dags/runs/:id/approve', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/dags/runs') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            runs: [
+              {
+                run_id: 'dag_http_1',
+                workflow_name: 'http-dag',
+                status: 'paused_for_approval',
+                nodes: [
+                  {
+                    node_id: 'gate-a',
+                    name: 'Gate A',
+                    kind: 'approval',
+                    status: 'waiting_approval',
+                    depends_on: [],
+                    wave: 0,
+                  },
+                ],
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/dags/runs') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            run_id: 'dag_http_2',
+            workflow_name: 'http-launched',
+            status: 'running',
+            nodes: [],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/dags/runs/dag_http_1/approve') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            run_id: 'dag_http_1',
+            workflow_name: 'http-dag',
+            status: 'rejected',
+            nodes: [
+              {
+                node_id: 'gate-a',
+                name: 'Gate A',
+                kind: 'approval',
+                status: 'rejected',
+                depends_on: [],
+                wave: 0,
+                approval_note: 'No go',
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const runs = await client.listDagRuns();
+    expect(runs[0]?.run_id).toBe('dag_http_1');
+
+    const started = await client.startDagRun({ workflow_name: 'http-launched', enclave: 'staging' });
+    expect(started.run_id).toBe('dag_http_2');
+
+    const decided = await client.approveDagNode('dag_http_1', 'gate-a', false, 'No go');
+    expect(decided.status).toBe('rejected');
+
+    const approveReq = requests.find((r) => r.url.endsWith('/v1/dags/runs/dag_http_1/approve'));
+    expect(approveReq?.method).toBe('POST');
+    expect(approveReq?.body).toEqual({
+      node_id: 'gate-a',
+      approved: false,
+      note: 'No go',
+    });
+  });
+});
+
+describe('DaemonControlClient — Phase 6 Enclave Proxy (Fail-Closed)', () => {
+  test('demo mode tracks fail_closed, telemetry counters, unknown enclaves, deduplication, and emits proxy.toggled', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const research = await client.getEnclaveProxyStatus('research');
+    expect(research.running).toBe(true);
+    expect(research.fail_closed).toBe(true);
+    expect(research.allowed_requests).toBe(INITIAL_DEMO_ENCLAVE_PROXIES.research!.allowed_requests);
+
+    const unknown = await client.getEnclaveProxyStatus('sandbox-new');
+    expect(unknown.enclave).toBe('sandbox-new');
+    expect(unknown.running).toBe(false);
+    expect(unknown.fail_closed).toBe(true);
+    expect(unknown.allowed_requests).toBe(0);
+
+    // Start proxy on default enclave (initially stopped)
+    const beforeDefault = await client.getEnclaveProxyStatus('default');
+    expect(beforeDefault.running).toBe(false);
+
+    const startedDefault = await client.toggleEnclaveProxy('default', true, {
+      upstreamUrl: 'vault://proxies/default-strict',
+      failClosed: true,
+    });
+    expect(startedDefault.running).toBe(true);
+    expect(startedDefault.listen_addr).toContain('127.0.0.1:');
+    expect(startedDefault.routing_mode).toBe('proxy');
+    expect(startedDefault.upstream_url).toBe('vault://proxies/default-strict');
+    expect(startedDefault.fail_closed).toBe(true);
+    expect(startedDefault.allowed_requests).toBeGreaterThan(beforeDefault.allowed_requests);
+    expect(startedDefault.blocked_requests).toBeGreaterThan(beforeDefault.blocked_requests);
+    expect(startedDefault.fail_closed_blocks).toBeGreaterThan(beforeDefault.fail_closed_blocks);
+    expect(startedDefault.active_tunnels).toBeGreaterThanOrEqual(1);
+
+    // Stop proxy on default enclave
+    const stoppedDefault = await client.toggleEnclaveProxy('default', false);
+    expect(stoppedDefault.running).toBe(false);
+    expect(stoppedDefault.listen_addr).toBeNull();
+    expect(stoppedDefault.routing_mode).toBe('direct');
+    expect(stoppedDefault.active_tunnels).toBe(0);
+    expect(stoppedDefault.fail_closed).toBe(true);
+
+    // Deduplicate and preserve order in listEnclaveProxyStatuses
+    const listed = await client.listEnclaveProxyStatuses([
+      'research',
+      ' work ',
+      'research',
+      '',
+      'default',
+    ]);
+    expect(listed.map((item) => item.enclave)).toEqual(['research', 'work', 'default']);
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('proxy.toggled');
+    expect(events[0]?.category).toBe('proxy');
+    expect(events[0]?.level).toBe('info');
+    expect(events[1]?.level).toBe('warn');
+  });
+
+  test('live-tauri invokes enclave_proxy_status and toggle_enclave_proxy', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'enclave_proxy_status') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            enclave: 'work',
+            running: true,
+            listen_addr: '127.0.0.1:49202',
+            routing_mode: 'proxy',
+            upstream_url: 'vault://proxies/work',
+            fail_closed: true,
+            allowed_requests: 500,
+            blocked_requests: 12,
+            fail_closed_blocks: 4,
+            active_tunnels: 3,
+          },
+          error_message: null,
+        };
+      }
+      if (cmd === 'toggle_enclave_proxy') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            enclave: 'work',
+            running: false,
+            listen_addr: null,
+            routing_mode: 'direct',
+            upstream_url: 'vault://proxies/work',
+            fail_closed: true,
+            allowed_requests: 500,
+            blocked_requests: 12,
+            fail_closed_blocks: 4,
+            active_tunnels: 0,
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const status = await client.getEnclaveProxyStatus('work');
+    expect(status.running).toBe(true);
+    expect(status.fail_closed_blocks).toBe(4);
+    expect(calls.find((c) => c.cmd === 'enclave_proxy_status')?.args).toEqual({
+      enclave: 'work',
+    });
+
+    const toggled = await client.toggleEnclaveProxy('work', false, {
+      upstreamUrl: 'vault://proxies/work',
+      failClosed: true,
+    });
+    expect(toggled.running).toBe(false);
+    expect(toggled.active_tunnels).toBe(0);
+    expect(calls.find((c) => c.cmd === 'toggle_enclave_proxy')?.args).toEqual({
+      enclave: 'work',
+      start: false,
+      upstreamUrl: 'vault://proxies/work',
+      failClosed: true,
+    });
+  });
+
+  test('live-http calls GET /proxy/status and POST /proxy/start & /proxy/stop', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/enclaves/staging/proxy/status') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'staging',
+            running: false,
+            listen_addr: null,
+            routing_mode: 'direct',
+            upstream_url: null,
+            fail_closed: true,
+            allowed_requests: 10,
+            blocked_requests: 1,
+            fail_closed_blocks: 1,
+            active_tunnels: 0,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/enclaves/staging/proxy/start') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'staging',
+            running: true,
+            listen_addr: '127.0.0.1:49303',
+            routing_mode: 'proxy',
+            upstream_url: 'http://127.0.0.1:8890',
+            fail_closed: true,
+            allowed_requests: 12,
+            blocked_requests: 2,
+            fail_closed_blocks: 2,
+            active_tunnels: 1,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/enclaves/staging/proxy/stop') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'staging',
+            running: false,
+            listen_addr: null,
+            routing_mode: 'direct',
+            upstream_url: 'http://127.0.0.1:8890',
+            fail_closed: true,
+            allowed_requests: 12,
+            blocked_requests: 2,
+            fail_closed_blocks: 2,
+            active_tunnels: 0,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const initial = await client.getEnclaveProxyStatus('staging');
+    expect(initial.running).toBe(false);
+
+    const started = await client.toggleEnclaveProxy('staging', true, {
+      upstreamUrl: 'http://127.0.0.1:8890',
+      failClosed: true,
+    });
+    expect(started.running).toBe(true);
+    expect(started.listen_addr).toBe('127.0.0.1:49303');
+
+    const stopped = await client.toggleEnclaveProxy('staging', false);
+    expect(stopped.running).toBe(false);
+    expect(stopped.active_tunnels).toBe(0);
+
+    const startReq = requests.find((r) => r.url.endsWith('/v1/enclaves/staging/proxy/start'));
+    expect(startReq?.method).toBe('POST');
+    expect(startReq?.body).toEqual({
+      upstream_url: 'http://127.0.0.1:8890',
+      fail_closed: true,
+    });
+
+    const stopReq = requests.find((r) => r.url.endsWith('/v1/enclaves/staging/proxy/stop'));
+    expect(stopReq?.method).toBe('POST');
+    expect(stopReq?.body).toEqual({});
   });
 });

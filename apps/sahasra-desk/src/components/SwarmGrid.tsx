@@ -18,6 +18,7 @@ export interface SwarmGridProps {
   page: number;
   totalPages: number;
   selectedHandId: string | null;
+  busyHandId?: string | null;
   allPaused: boolean;
   edition: Edition;
   multiCursorOpen: boolean;
@@ -29,6 +30,8 @@ export interface SwarmGridProps {
   onTakeover: (handId: string) => void;
   onResume: (handId: string, humanNote: string, refreshSnapshot: boolean) => void;
   onWakeHand: (handId: string) => void;
+  onHibernateHand: (handId: string) => void;
+  onMigrateHand: (handId: string, targetMode: 'eco' | 'full') => void;
   onTogglePauseAll: () => void;
   onToggleMultiCursor: () => void;
   onOpenSwarmLauncher: () => void;
@@ -136,6 +139,7 @@ export function SwarmGrid({
   page,
   totalPages,
   selectedHandId,
+  busyHandId = null,
   allPaused,
   edition,
   multiCursorOpen,
@@ -147,6 +151,8 @@ export function SwarmGrid({
   onTakeover,
   onResume,
   onWakeHand,
+  onHibernateHand,
+  onMigrateHand,
   onTogglePauseAll,
   onToggleMultiCursor,
   onOpenSwarmLauncher,
@@ -438,6 +444,43 @@ export function SwarmGrid({
                   </span>
 
                   <div className="card-actions">
+                    {!isHibernated && !isCli && hand.state !== 'Closed' && (
+                      <>
+                        {hand.engine_mode === 'full' || hand.engine_mode === 'eco' ? (
+                          <button
+                            type="button"
+                            className="btn btn--xs card-quick-btn card-quick-btn--migrate"
+                            disabled={busyHandId === hand.hand_id}
+                            title={
+                              hand.engine_mode === 'full'
+                                ? 'Migrate Hand to Eco engine (~68 MiB)'
+                                : 'Migrate Hand to Full Chromium CDP engine'
+                            }
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onMigrateHand(
+                                hand.hand_id,
+                                hand.engine_mode === 'full' ? 'eco' : 'full'
+                              );
+                            }}
+                          >
+                            {hand.engine_mode === 'full' ? '→ Eco' : '→ Full'}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn--xs card-quick-btn card-quick-btn--hib"
+                          disabled={busyHandId === hand.hand_id}
+                          title="Hibernate Hand to 0 MiB checkpoint"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onHibernateHand(hand.hand_id);
+                          }}
+                        >
+                          Hib
+                        </button>
+                      </>
+                    )}
                     {isHibernated ? (
                       <button
                         type="button"

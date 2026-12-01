@@ -76,7 +76,8 @@ pub struct HandsListDto {
     pub error_message: Option<String>,
 }
 
-/// Generic structured response for mutating UDS bridge commands (`create_hand`, `delete_hand`, `launch_swarm_run`).
+/// Generic structured response for UDS bridge commands (`create_hand`, `delete_hand`,
+/// `hibernate_hand`, `migrate_hand`, `launch_swarm_run`, DAG workflows, and enclave proxies).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeResponseDto {
     pub daemon_connected: bool,
@@ -119,13 +120,15 @@ pub struct AuditEventsDto {
     pub error_message: Option<String>,
 }
 
-fn validate_hand_id(hand_id: &str) -> Result<&str, String> {
-    let trimmed = hand_id.trim();
+fn validate_path_segment<'a>(field: &str, value: &'a str) -> Result<&'a str, String> {
+    let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Err("hand_id must not be empty".to_owned());
+        return Err(format!("{field} must not be empty"));
     }
-    if trimmed != hand_id {
-        return Err("hand_id must not contain leading or trailing whitespace".to_owned());
+    if trimmed != value {
+        return Err(format!(
+            "{field} must not contain leading or trailing whitespace"
+        ));
     }
     if trimmed == "."
         || trimmed.contains("..")
@@ -138,13 +141,53 @@ fn validate_hand_id(hand_id: &str) -> Result<&str, String> {
             .chars()
             .any(|ch| ch.is_whitespace() || ch.is_control())
     {
-        return Err(format!("invalid hand_id `{hand_id}`"));
+        return Err(format!("invalid {field} `{value}`"));
     }
     Ok(trimmed)
 }
 
+fn validate_hand_id(hand_id: &str) -> Result<&str, String> {
+    validate_path_segment("hand_id", hand_id)
+}
+
+fn validate_target_mode(target_mode: &str) -> Result<&'static str, String> {
+    match target_mode.trim().to_ascii_lowercase().as_str() {
+        "eco" => Ok("eco"),
+        "full" => Ok("full"),
+        _ => Err(format!(
+            "invalid target_mode `{target_mode}`: expected `eco` or `full`"
+        )),
+    }
+}
+
+fn clean_optional_str(value: Option<String>) -> Option<String> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 fn is_unreachable(err: &UdsError) -> bool {
     err.is_offline() || matches!(err, UdsError::Timeout(_))
+}
+
+fn map_bridge_result(result: Result<Value, UdsError>) -> Result<BridgeResponseDto, String> {
+    match result {
+        Ok(data) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(data),
+            error_message: None,
+        }),
+        Err(err) if is_unreachable(&err) => Ok(BridgeResponseDto {
+            daemon_connected: false,
+            ok: false,
+            data: None,
+            error_message: Some(err.to_string()),
+        }),
+        Err(err) => Err(err.to_string()),
+    }
 }
 
 fn value_as_u64(val: Option<&Value>) -> Option<u64> {
@@ -523,6 +566,45 @@ fn resume_hand_with_client(
     }
 }
 
+fn hibernate_hand_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    reason: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let path = format!("/v1/hands/{valid_id}/hibernate");
+    let cleaned_reason = clean_optional_str(reason);
+    let body = json!({ "reason": cleaned_reason });
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
+}
+
+fn migrate_hand_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    target_mode: String,
+    target_engine: Option<String>,
+    reason: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let normalized_mode = validate_target_mode(&target_mode)?;
+    let path = format!("/v1/hands/{valid_id}/migrate");
+
+    let mut body = Map::new();
+    body.insert(
+        "target_mode".to_owned(),
+        Value::String(normalized_mode.to_owned()),
+    );
+    if let Some(clean_engine) = clean_optional_str(target_engine) {
+        body.insert("target_engine".to_owned(), Value::String(clean_engine));
+    }
+    if let Some(clean_reason) = clean_optional_str(reason) {
+        body.insert("reason".to_owned(), Value::String(clean_reason));
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &Value::Object(body)))
+}
+
 fn launch_swarm_run_with_client(
     client: &UdsClient,
     payload: Value,
@@ -531,7 +613,90 @@ fn launch_swarm_run_with_client(
         return Err("swarm run payload must be a JSON object".to_owned());
     }
 
-    match client.post_json::<Value, Value>("/v1/swarms", &payload) {
+    map_bridge_result(client.post_json::<Value, Value>("/v1/swarms", &payload))
+}
+
+fn start_dag_run_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("dag run payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/dags/runs", &payload))
+}
+
+fn list_dag_runs_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    match client.get_json::<Value>("/v1/dags/runs") {
+        Ok(Value::Array(runs)) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "runs": runs })),
+            error_message: None,
+        }),
+        Ok(Value::Object(mut obj)) => {
+            if !obj.get("runs").is_some_and(Value::is_array) {
+                obj.insert("runs".to_owned(), Value::Array(Vec::new()));
+            }
+            Ok(BridgeResponseDto {
+                daemon_connected: true,
+                ok: true,
+                data: Some(Value::Object(obj)),
+                error_message: None,
+            })
+        }
+        Ok(Value::Null) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "runs": [] })),
+            error_message: None,
+        }),
+        Ok(_) => Err("unexpected non-array payload from GET /v1/dags/runs".to_owned()),
+        Err(err) if is_unreachable(&err) => Ok(BridgeResponseDto {
+            daemon_connected: false,
+            ok: false,
+            data: None,
+            error_message: Some(err.to_string()),
+        }),
+        Err(err) if err.is_http_not_found() => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "runs": [] })),
+            error_message: None,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn approve_dag_node_with_client(
+    client: &UdsClient,
+    run_id: String,
+    node_id: String,
+    approved: bool,
+    note: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_run_id = validate_path_segment("run_id", &run_id)?;
+    let valid_node_id = validate_path_segment("node_id", &node_id)?;
+    let path = format!("/v1/dags/runs/{valid_run_id}/approve");
+    let cleaned_note = clean_optional_str(note);
+    let body = json!({
+        "node_id": valid_node_id,
+        "approved": approved,
+        "note": cleaned_note,
+    });
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
+}
+
+fn enclave_proxy_status_with_client(
+    client: &UdsClient,
+    enclave: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_enclave = validate_path_segment("enclave", &enclave)?;
+    let path = format!("/v1/enclaves/{valid_enclave}/proxy/status");
+
+    match client.get_json::<Value>(&path) {
         Ok(data) => Ok(BridgeResponseDto {
             daemon_connected: true,
             ok: true,
@@ -544,8 +709,48 @@ fn launch_swarm_run_with_client(
             data: None,
             error_message: Some(err.to_string()),
         }),
+        Err(err) if err.is_http_not_found() => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({
+                "enclave": valid_enclave,
+                "running": false,
+                "fail_closed": true,
+                "allowed_requests": 0,
+                "blocked_requests": 0,
+                "fail_closed_blocks": 0,
+                "active_tunnels": 0,
+            })),
+            error_message: None,
+        }),
         Err(err) => Err(err.to_string()),
     }
+}
+
+fn toggle_enclave_proxy_with_client(
+    client: &UdsClient,
+    enclave: String,
+    start: bool,
+    upstream_url: Option<String>,
+    fail_closed: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_enclave = validate_path_segment("enclave", &enclave)?;
+    let (action, body) = if start {
+        let mut map = Map::new();
+        map.insert(
+            "fail_closed".to_owned(),
+            Value::Bool(fail_closed.unwrap_or(true)),
+        );
+        if let Some(clean_upstream) = clean_optional_str(upstream_url) {
+            map.insert("upstream_url".to_owned(), Value::String(clean_upstream));
+        }
+        ("start", Value::Object(map))
+    } else {
+        ("stop", json!({}))
+    };
+    let path = format!("/v1/enclaves/{valid_enclave}/proxy/{action}");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
 }
 
 fn list_audit_events_with_client(
@@ -660,8 +865,70 @@ fn resume_hand(
 }
 
 #[tauri::command]
+fn hibernate_hand(hand_id: String, reason: Option<String>) -> Result<BridgeResponseDto, String> {
+    hibernate_hand_with_client(&UdsClient::from_env(), hand_id, reason)
+}
+
+#[tauri::command]
+fn migrate_hand(
+    hand_id: String,
+    target_mode: String,
+    target_engine: Option<String>,
+    reason: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    migrate_hand_with_client(
+        &UdsClient::from_env(),
+        hand_id,
+        target_mode,
+        target_engine,
+        reason,
+    )
+}
+
+#[tauri::command]
 fn launch_swarm_run(payload: Value) -> Result<BridgeResponseDto, String> {
     launch_swarm_run_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn start_dag_run(payload: Value) -> Result<BridgeResponseDto, String> {
+    start_dag_run_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn list_dag_runs() -> Result<BridgeResponseDto, String> {
+    list_dag_runs_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn approve_dag_node(
+    run_id: String,
+    node_id: String,
+    approved: bool,
+    note: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    approve_dag_node_with_client(&UdsClient::from_env(), run_id, node_id, approved, note)
+}
+
+#[tauri::command]
+fn enclave_proxy_status(enclave: String) -> Result<BridgeResponseDto, String> {
+    enclave_proxy_status_with_client(&UdsClient::from_env(), enclave)
+}
+
+#[tauri::command]
+fn toggle_enclave_proxy(
+    enclave: String,
+    start: bool,
+    upstream_url: Option<String>,
+    fail_closed: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    toggle_enclave_proxy_with_client(
+        &UdsClient::from_env(),
+        enclave,
+        start,
+        upstream_url,
+        fail_closed,
+    )
 }
 
 #[tauri::command]
@@ -683,7 +950,14 @@ pub fn run() {
         delete_hand,
         takeover_hand,
         resume_hand,
+        hibernate_hand,
+        migrate_hand,
         launch_swarm_run,
+        start_dag_run,
+        list_dag_runs,
+        approve_dag_node,
+        enclave_proxy_status,
+        toggle_enclave_proxy,
         list_audit_events,
         license_status,
     ]);
@@ -1017,5 +1291,627 @@ mod tests {
         assert_eq!(lic_off["daemon_connected"], false);
         assert_eq!(lic_off["edition"], "community");
         assert_eq!(lic_off["offline_verified"], true);
+    }
+
+    const INVALID_PATH_SEGMENTS: [&str; 12] = [
+        "",
+        "   ",
+        " h1",
+        "h1 ",
+        ".",
+        "../etc",
+        "a..b",
+        "h1/extra",
+        "h1\\extra",
+        "h1?force=1",
+        "h1#frag",
+        "h1%20x",
+    ];
+
+    #[test]
+    fn hibernate_hand_validates_forwards_and_handles_offline() {
+        let missing = TestSocket::new("hibbad");
+        for bad in INVALID_PATH_SEGMENTS
+            .into_iter()
+            .chain(["h1 h2", "h1\nh2", "h1\th2"])
+        {
+            assert!(
+                hibernate_hand_with_client(&missing.client(), bad.to_owned(), None).is_err(),
+                "expected hand_id `{bad}` to be rejected"
+            );
+        }
+
+        // Online forwarding with trimmed reason
+        let sock = TestSocket::new("hib1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h4","previous_state":"Running","state":"Hibernated","checkpoint_rev":7,"reclaimed_mb":162,"rss_mb":0},"error":null}"#,
+        );
+        let res = hibernate_hand_with_client(
+            &sock.client(),
+            "h4".to_owned(),
+            Some("  idle eviction  ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h4/hibernate HTTP/1.1");
+        let sent: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(sent, json!({ "reason": "idle eviction" }));
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["state"], "Hibernated");
+        assert_eq!(data["checkpoint_rev"], 7);
+        assert_eq!(data["rss_mb"], 0);
+
+        // Whitespace-only reason normalizes to null
+        let sock2 = TestSocket::new("hib2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h4","state":"Hibernated"},"error":null}"#,
+        );
+        let res2 =
+            hibernate_hand_with_client(&sock2.client(), "h4".to_owned(), Some("   ".to_owned()))
+                .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h4/hibernate HTTP/1.1");
+        let sent2: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(sent2, json!({ "reason": null }));
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+
+        // Offline fallback
+        let offline = hibernate_hand_with_client(&missing.client(), "h4".to_owned(), None).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP error surfaces as Err
+        let sock3 = TestSocket::new("hiberr");
+        let handle = serve_once(
+            &sock3,
+            "409 Conflict",
+            r#"{"ok":false,"data":null,"error":{"code":"INVALID_STATE","message":"hand already closed","retryable":false}}"#,
+        );
+        let err = hibernate_hand_with_client(&sock3.client(), "h4".to_owned(), None).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("hand already closed"));
+    }
+
+    #[test]
+    fn migrate_hand_validates_mode_and_id_forwards_and_handles_offline() {
+        let missing = TestSocket::new("migbad");
+        for bad in INVALID_PATH_SEGMENTS {
+            assert!(
+                migrate_hand_with_client(
+                    &missing.client(),
+                    bad.to_owned(),
+                    "eco".to_owned(),
+                    None,
+                    None
+                )
+                .is_err(),
+                "expected hand_id `{bad}` to be rejected"
+            );
+        }
+        for bad_mode in ["", "   ", "cli", "turbo", "eco-mode", "full2"] {
+            assert!(
+                migrate_hand_with_client(
+                    &missing.client(),
+                    "h2".to_owned(),
+                    bad_mode.to_owned(),
+                    None,
+                    None
+                )
+                .is_err(),
+                "expected target_mode `{bad_mode}` to be rejected"
+            );
+        }
+
+        // Online forwarding normalizing mode + trimming optional fields
+        let sock = TestSocket::new("mig1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h2","from_mode":"full","to_mode":"eco","new_rss_mb":68},"error":null}"#,
+        );
+        let res = migrate_hand_with_client(
+            &sock.client(),
+            "h2".to_owned(),
+            " ECO ".to_owned(),
+            Some("  lite-chromium  ".to_owned()),
+            Some("  RAM pressure  ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h2/migrate HTTP/1.1");
+        let sent: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(
+            sent,
+            json!({
+                "target_mode": "eco",
+                "target_engine": "lite-chromium",
+                "reason": "RAM pressure",
+            })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["to_mode"], "eco");
+
+        // Optional empty/None target_engine and reason omitted from JSON body
+        let sock2 = TestSocket::new("mig2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h2","from_mode":"eco","to_mode":"full"},"error":null}"#,
+        );
+        let res2 = migrate_hand_with_client(
+            &sock2.client(),
+            "h2".to_owned(),
+            "Full".to_owned(),
+            Some("   ".to_owned()),
+            None,
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h2/migrate HTTP/1.1");
+        let sent2: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(sent2, json!({ "target_mode": "full" }));
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+
+        // Offline fallback
+        let offline = migrate_hand_with_client(
+            &missing.client(),
+            "h2".to_owned(),
+            "eco".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP error surfaces as Err
+        let sock3 = TestSocket::new("migerr");
+        let handle = serve_once(
+            &sock3,
+            "400 Bad Request",
+            r#"{"ok":false,"data":null,"error":{"code":"UNSUPPORTED","message":"eco engine unavailable","retryable":false}}"#,
+        );
+        let err = migrate_hand_with_client(
+            &sock3.client(),
+            "h2".to_owned(),
+            "eco".to_owned(),
+            None,
+            None,
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("eco engine unavailable"));
+    }
+
+    #[test]
+    fn start_dag_run_validates_object_forwards_and_handles_offline() {
+        let missing = TestSocket::new("dagstbad");
+        for bad in [
+            json!([]),
+            json!("workflow"),
+            json!(42),
+            json!(true),
+            Value::Null,
+        ] {
+            assert!(
+                start_dag_run_with_client(&missing.client(), bad).is_err(),
+                "expected non-object payload to be rejected"
+            );
+        }
+
+        // Online forwarding
+        let sock = TestSocket::new("dagst1");
+        let handle = serve_once(
+            &sock,
+            "201 Created",
+            r#"{"ok":true,"data":{"run_id":"dag_99","workflow_name":"release-check-dag","status":"paused_for_approval"},"error":null}"#,
+        );
+        let payload = json!({
+            "workflow_name": "release-check-dag",
+            "enclave": "work",
+            "nodes": [
+                { "id": "pr_check", "kind": "browser", "url": "https://github.com/org/repo/pull/1" },
+                { "id": "gate_1", "kind": "approval", "depends_on": ["pr_check"] }
+            ]
+        });
+        let res = start_dag_run_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/dags/runs HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["run_id"], "dag_99");
+
+        // Offline fallback
+        let offline =
+            start_dag_run_with_client(&missing.client(), json!({"workflow_name": "demo"})).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // HTTP error surfaces as Err
+        let sock2 = TestSocket::new("dagsterr");
+        let handle = serve_once(
+            &sock2,
+            "422 Unprocessable Entity",
+            r#"{"ok":false,"data":null,"error":{"code":"CYCLE","message":"dag contains cycle","retryable":false}}"#,
+        );
+        let err = start_dag_run_with_client(&sock2.client(), json!({"workflow_name": "bad"}))
+            .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("dag contains cycle"));
+    }
+
+    #[test]
+    fn list_dag_runs_normalizes_payloads_handles_404_and_offline() {
+        // Bare array -> { "runs": [...] }
+        let sock = TestSocket::new("dagls1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"[{"run_id":"dag_1"},{"run_id":"dag_2"}]"#,
+        );
+        let res = list_dag_runs_with_client(&sock.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/dags/runs HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(
+            res.data.unwrap(),
+            json!({ "runs": [{ "run_id": "dag_1" }, { "run_id": "dag_2" }] })
+        );
+
+        // Object with "runs" array -> kept as-is
+        let sock2 = TestSocket::new("dagls2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"runs":[{"run_id":"dag_3"}],"total":1},"error":null}"#,
+        );
+        let res2 = list_dag_runs_with_client(&sock2.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/dags/runs HTTP/1.1");
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert_eq!(
+            res2.data.unwrap(),
+            json!({ "runs": [{ "run_id": "dag_3" }], "total": 1 })
+        );
+
+        // Null payload -> { "runs": [] }
+        let sock3 = TestSocket::new("dagls3");
+        let handle = serve_once(&sock3, "200 OK", r#"{"ok":true,"data":null,"error":null}"#);
+        let res3 = list_dag_runs_with_client(&sock3.client()).unwrap();
+        let _ = handle.join().unwrap();
+        assert!(res3.daemon_connected);
+        assert!(res3.ok);
+        assert_eq!(res3.data.unwrap(), json!({ "runs": [] }));
+
+        // HTTP 404 -> online empty runs fallback
+        let sock4 = TestSocket::new("dagls404");
+        let handle = serve_once(
+            &sock4,
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"dag route unavailable","retryable":false}}"#,
+        );
+        let res404 = list_dag_runs_with_client(&sock4.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/dags/runs HTTP/1.1");
+        assert!(res404.daemon_connected);
+        assert!(res404.ok);
+        assert!(res404.error_message.is_none());
+        assert_eq!(res404.data.unwrap(), json!({ "runs": [] }));
+
+        // Offline fallback
+        let missing = TestSocket::new("daglsoff");
+        let offline = list_dag_runs_with_client(&missing.client()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Unexpected primitive payload -> Err
+        let sock5 = TestSocket::new("daglsbad");
+        let handle = serve_once(&sock5, "200 OK", r#"42"#);
+        assert!(list_dag_runs_with_client(&sock5.client()).is_err());
+        let _ = handle.join().unwrap();
+    }
+
+    #[test]
+    fn approve_dag_node_validates_segments_forwards_and_handles_offline() {
+        let missing = TestSocket::new("dagapbad");
+        for bad in INVALID_PATH_SEGMENTS {
+            assert!(
+                approve_dag_node_with_client(
+                    &missing.client(),
+                    bad.to_owned(),
+                    "gate_1".to_owned(),
+                    true,
+                    None
+                )
+                .is_err(),
+                "expected run_id `{bad}` to be rejected"
+            );
+            assert!(
+                approve_dag_node_with_client(
+                    &missing.client(),
+                    "dag_1".to_owned(),
+                    bad.to_owned(),
+                    true,
+                    None
+                )
+                .is_err(),
+                "expected node_id `{bad}` to be rejected"
+            );
+        }
+
+        // Online approve with trimmed note
+        let sock = TestSocket::new("dagap1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"dag_1","status":"completed"},"error":null}"#,
+        );
+        let res = approve_dag_node_with_client(
+            &sock.client(),
+            "dag_1".to_owned(),
+            "gate_prod".to_owned(),
+            true,
+            Some("  Verified diff and tests  ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/dags/runs/dag_1/approve HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "node_id": "gate_prod",
+                "approved": true,
+                "note": "Verified diff and tests",
+            })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["status"], "completed");
+
+        // Online reject with empty note -> null
+        let sock2 = TestSocket::new("dagap2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"dag_1","status":"rejected"},"error":null}"#,
+        );
+        let res2 = approve_dag_node_with_client(
+            &sock2.client(),
+            "dag_1".to_owned(),
+            "gate_prod".to_owned(),
+            false,
+            Some("   ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/dags/runs/dag_1/approve HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "node_id": "gate_prod",
+                "approved": false,
+                "note": null,
+            })
+        );
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert_eq!(res2.data.unwrap()["status"], "rejected");
+
+        // Offline fallback
+        let offline = approve_dag_node_with_client(
+            &missing.client(),
+            "dag_1".to_owned(),
+            "gate_prod".to_owned(),
+            true,
+            None,
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+    }
+
+    #[test]
+    fn enclave_proxy_status_validates_handles_404_and_offline() {
+        let missing = TestSocket::new("pxstbad");
+        for bad in INVALID_PATH_SEGMENTS {
+            assert!(
+                enclave_proxy_status_with_client(&missing.client(), bad.to_owned()).is_err(),
+                "expected enclave `{bad}` to be rejected"
+            );
+        }
+
+        // Online 200 OK
+        let sock = TestSocket::new("pxst1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"research","running":true,"listen_addr":"127.0.0.1:49101","fail_closed":true,"allowed_requests":42,"blocked_requests":3,"fail_closed_blocks":1,"active_tunnels":2},"error":null}"#,
+        );
+        let res = enclave_proxy_status_with_client(&sock.client(), "research".to_owned()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/enclaves/research/proxy/status HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        let data = res.data.unwrap();
+        assert_eq!(data["enclave"], "research");
+        assert_eq!(data["running"], true);
+        assert_eq!(data["allowed_requests"], 42);
+        assert_eq!(data["fail_closed_blocks"], 1);
+
+        // Online 404 Not Found -> default stopped fail-closed DTO
+        let sock404 = TestSocket::new("pxst404");
+        let handle = serve_once(
+            &sock404,
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"proxy not started","retryable":false}}"#,
+        );
+        let res404 =
+            enclave_proxy_status_with_client(&sock404.client(), "staging".to_owned()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/enclaves/staging/proxy/status HTTP/1.1");
+        assert!(res404.daemon_connected);
+        assert!(res404.ok);
+        assert!(res404.error_message.is_none());
+        assert_eq!(
+            res404.data.unwrap(),
+            json!({
+                "enclave": "staging",
+                "running": false,
+                "fail_closed": true,
+                "allowed_requests": 0,
+                "blocked_requests": 0,
+                "fail_closed_blocks": 0,
+                "active_tunnels": 0,
+            })
+        );
+
+        // Offline fallback
+        let offline =
+            enclave_proxy_status_with_client(&missing.client(), "research".to_owned()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-404 HTTP error surfaces as Err
+        let sock500 = TestSocket::new("pxst500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"INTERNAL","message":"proxy probe failed","retryable":true}}"#,
+        );
+        let err =
+            enclave_proxy_status_with_client(&sock500.client(), "research".to_owned()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err.contains("proxy probe failed"));
+    }
+
+    #[test]
+    fn toggle_enclave_proxy_validates_start_and_stop_and_handles_offline() {
+        let missing = TestSocket::new("pxtgbad");
+        for bad in INVALID_PATH_SEGMENTS {
+            assert!(
+                toggle_enclave_proxy_with_client(
+                    &missing.client(),
+                    bad.to_owned(),
+                    true,
+                    None,
+                    None
+                )
+                .is_err(),
+                "expected enclave `{bad}` to be rejected"
+            );
+        }
+
+        // Start with explicit upstream_url and fail_closed = Some(false)
+        let sock = TestSocket::new("pxtg1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"work","running":true,"fail_closed":false,"listen_addr":"127.0.0.1:49102"},"error":null}"#,
+        );
+        let res = toggle_enclave_proxy_with_client(
+            &sock.client(),
+            "work".to_owned(),
+            true,
+            Some("  http://127.0.0.1:8888  ".to_owned()),
+            Some(false),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/enclaves/work/proxy/start HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "fail_closed": false,
+                "upstream_url": "http://127.0.0.1:8888",
+            })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["running"], true);
+
+        // Start with default fail_closed (None -> true) and blank upstream_url omitted
+        let sock2 = TestSocket::new("pxtg2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"work","running":true,"fail_closed":true},"error":null}"#,
+        );
+        let res2 = toggle_enclave_proxy_with_client(
+            &sock2.client(),
+            "work".to_owned(),
+            true,
+            Some("   ".to_owned()),
+            None,
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/enclaves/work/proxy/start HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({ "fail_closed": true })
+        );
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+
+        // Stop ignores upstream_url / fail_closed and sends {}
+        let sock3 = TestSocket::new("pxtg3");
+        let handle = serve_once(
+            &sock3,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"work","running":false},"error":null}"#,
+        );
+        let res3 = toggle_enclave_proxy_with_client(
+            &sock3.client(),
+            "work".to_owned(),
+            false,
+            Some("http://ignored".to_owned()),
+            Some(false),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/enclaves/work/proxy/stop HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), json!({}));
+        assert!(res3.daemon_connected);
+        assert!(res3.ok);
+        assert_eq!(res3.data.unwrap()["running"], false);
+
+        // Offline fallback
+        let offline = toggle_enclave_proxy_with_client(
+            &missing.client(),
+            "work".to_owned(),
+            true,
+            None,
+            Some(true),
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
     }
 }
