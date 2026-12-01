@@ -1,0 +1,1134 @@
+//! End-to-end async integration tests for `DaemonClient`, CLI command execution,
+//! and the JSON-RPC 2.0 `stdio` MCP bridge against a real local HTTP/1.1-over-UDS mock daemon.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use chrono::Utc;
+use clap::Parser as _;
+use sahasra_cli::cli::Cli;
+use sahasra_cli::client::{DaemonClient, ResumeRequest};
+use sahasra_cli::error::{
+    CliError, EXIT_BUDGET_REJECTED, EXIT_DAEMON_UNREACHABLE, EXIT_ENGINE_TIMEOUT,
+    EXIT_LICENSE_REQUIRED, EXIT_NOT_FOUND, EXIT_OK, EXIT_POLICY_OR_TAKEOVER, EXIT_USAGE_OR_CONFIG,
+};
+use sahasra_cli::mcp::{MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, serve_io};
+use sahasra_cli::output::{OutputConfig, format_error};
+use sahasra_cli::top::TopSnapshot;
+use sahasra_core::{
+    ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature,
+    CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId, HandKind, HandState,
+    HandSummary, HealthResponse, InteractionMode, SahasraError, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
+    SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{Mutex, oneshot};
+
+static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempSocketDir {
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl TempSocketDir {
+    fn new(tag: &str) -> Self {
+        let seq = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        // Keep path short to stay well within macOS 104-byte Unix domain socket sun_path limit.
+        let dir = PathBuf::from(format!("/tmp/shcli-{pid}-{seq}-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        Self { dir, socket }
+    }
+
+    fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    fn dir_path(&self) -> &Path {
+        &self.dir
+    }
+}
+
+impl Drop for TempSocketDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    target: String,
+    headers: HashMap<String, String>,
+    #[allow(dead_code)]
+    body: String,
+}
+
+#[derive(Debug)]
+struct MockDaemonState {
+    next_hand_seq: u64,
+    next_swarm_seq: u64,
+    hands: HashMap<String, HandSummary>,
+    swarms: HashMap<String, SwarmRunStatus>,
+    requests: Vec<RecordedRequest>,
+    forced_error: Option<SahasraError>,
+    socket_label: String,
+}
+
+impl MockDaemonState {
+    fn new(socket_label: String) -> Self {
+        Self {
+            next_hand_seq: 1,
+            next_swarm_seq: 1,
+            hands: HashMap::new(),
+            swarms: HashMap::new(),
+            requests: Vec::new(),
+            forced_error: None,
+            socket_label,
+        }
+    }
+
+    fn insert_seed_hand(&mut self, id: &str, name: &str, enclave: &str) {
+        let now = Utc::now();
+        self.hands.insert(
+            id.to_owned(),
+            HandSummary {
+                hand_id: HandId::new(id),
+                name: name.to_owned(),
+                enclave: enclave.to_owned(),
+                kind: HandKind::Browser,
+                engine_mode: EngineMode::Full,
+                engine: BrowserEngine::Chromium,
+                interaction_mode: InteractionMode::Headless,
+                state: HandState::Running,
+                url: Some("https://example.com".to_owned()),
+                title: Some("Example Domain".to_owned()),
+                rss_mb: 140,
+                pid: Some(41_000),
+                snapshot_rev: 1,
+                created_at: now,
+                updated_at: now,
+            },
+        );
+    }
+}
+
+struct MockUdsServer {
+    temp: TempSocketDir,
+    socket: PathBuf,
+    state: Arc<Mutex<MockDaemonState>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+impl MockUdsServer {
+    fn start(tag: &str) -> Self {
+        let temp = TempSocketDir::new(tag);
+        let socket = temp.socket_path().to_path_buf();
+        let listener = UnixListener::bind(&socket).unwrap();
+        let state = Arc::new(Mutex::new(MockDaemonState::new(
+            socket.display().to_string(),
+        )));
+        let (tx, mut rx) = oneshot::channel::<()>();
+
+        let state_clone = Arc::clone(&state);
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = &mut rx => break,
+                    accepted = listener.accept() => {
+                        let Ok((stream, _)) = accepted else {
+                            break;
+                        };
+                        let st = Arc::clone(&state_clone);
+                        tokio::spawn(async move {
+                            let _ = handle_http1_connection(stream, st).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Self {
+            temp,
+            socket,
+            state,
+            shutdown_tx: Some(tx),
+        }
+    }
+
+    fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
+    fn dir_path(&self) -> &Path {
+        self.temp.dir_path()
+    }
+
+    fn client(&self) -> DaemonClient {
+        DaemonClient::new(&self.socket)
+    }
+}
+
+impl Drop for MockUdsServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+async fn handle_http1_connection(
+    mut stream: UnixStream,
+    state: Arc<Mutex<MockDaemonState>>,
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0_u8; 1024];
+    let header_end;
+
+    loop {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            header_end = pos;
+            break;
+        }
+    }
+
+    let head_str = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut req_parts = request_line.split_whitespace();
+    let method = req_parts.next().unwrap_or("GET").to_owned();
+    let target = req_parts.next().unwrap_or("/").to_owned();
+
+    let mut headers = HashMap::new();
+    let mut content_length: usize = 0;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if key == "content-length" {
+                content_length = val.parse().unwrap_or(0);
+            }
+            headers.insert(key, val);
+        }
+    }
+
+    let body_start = header_end + 4;
+    while buf.len() < body_start + content_length {
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body_bytes = &buf[body_start..(body_start + content_length).min(buf.len())];
+    let body = String::from_utf8_lossy(body_bytes).into_owned();
+
+    let (status_code, resp_json) = {
+        let mut guard = state.lock().await;
+        guard.requests.push(RecordedRequest {
+            method: method.clone(),
+            target: target.clone(),
+            headers,
+            body: body.clone(),
+        });
+        route_mock_request(&mut guard, &method, &target, &body)
+    };
+
+    let reason = match status_code {
+        200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        400 => "Bad Request",
+        402 => "Payment Required",
+        403 => "Forbidden",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        502 => "Bad Gateway",
+        _ => "Error",
+    };
+    let response = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+        resp_json.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn route_mock_request(
+    state: &mut MockDaemonState,
+    method: &str,
+    target: &str,
+    body: &str,
+) -> (u16, String) {
+    if let Some(err) = state.forced_error.take() {
+        let status = err.http_status();
+        let env: ApiEnvelope<Value> = ApiEnvelope::err(&err);
+        return (status, serde_json::to_string(&env).unwrap());
+    }
+
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    match (method, path) {
+        ("GET", "/v1/health") => {
+            let health = HealthResponse {
+                status: "ok".to_owned(),
+                version: "0.1.0".to_owned(),
+                pid: 48_210,
+                uptime_secs: 360,
+                edition: Edition::Community,
+                active_hands: state.hands.len(),
+                total_rss_mb: state.hands.values().map(|h| h.rss_mb).sum(),
+                max_ram_mb: 2048,
+                socket_path: state.socket_label.clone(),
+            };
+            ok_json(200, &health)
+        }
+        ("POST", "/v1/daemon/shutdown") => {
+            let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            ok_json(
+                202,
+                &json!({ "shutting_down": true, "force": parsed["force"] }),
+            )
+        }
+        ("GET", "/v1/enclaves") => {
+            let mut default_cfg = EnclaveConfig::default_for("default");
+            "Default workspace".clone_into(&mut default_cfg.enclave.description);
+            let list = vec![
+                serde_json::to_value(default_cfg).unwrap(),
+                json!({
+                    "name": "research",
+                    "description": "Research enclave",
+                    "mode": "supervised",
+                    "isolation_level": "l1",
+                    "active_hands": 1
+                }),
+            ];
+            ok_json(200, &list)
+        }
+        ("GET", "/v1/hands") => handle_list_hands(state, query),
+        ("POST", "/v1/hands") => handle_create_hand(state, body),
+        ("POST", "/v1/swarms") => handle_run_swarm(state, body),
+        ("GET", p) if p.starts_with("/v1/swarms/") => {
+            let swarm_id = &p["/v1/swarms/".len()..];
+            match state.swarms.get(swarm_id) {
+                Some(status) => ok_json(200, status),
+                None => err_json(&SahasraError::HandNotFound(swarm_id.to_owned())),
+            }
+        }
+        _ if path.starts_with("/v1/hands/") => handle_hand_subroute(state, method, path, body),
+        _ => err_json(&SahasraError::Internal(format!(
+            "unhandled mock route {method} {path}"
+        ))),
+    }
+}
+
+fn handle_list_hands(state: &MockDaemonState, query: &str) -> (u16, String) {
+    let mut enclave_filter = None;
+    let mut state_filter = None;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "enclave" {
+                enclave_filter = Some(v);
+            } else if k == "state" {
+                state_filter = Some(v);
+            }
+        }
+    }
+
+    let mut items: Vec<HandSummary> = state
+        .hands
+        .values()
+        .filter(|h| enclave_filter.is_none_or(|e| h.enclave == e))
+        .filter(|h| state_filter.is_none_or(|s| h.state.as_str().eq_ignore_ascii_case(s)))
+        .cloned()
+        .collect();
+    items.sort_by(|a, b| a.hand_id.cmp(&b.hand_id));
+    ok_json(200, &items)
+}
+
+fn handle_create_hand(state: &mut MockDaemonState, body: &str) -> (u16, String) {
+    let req: CreateHandRequest = serde_json::from_str(body).unwrap();
+    let seq = state.next_hand_seq;
+    state.next_hand_seq += 1;
+    let id = format!("h{seq}");
+    let now = Utc::now();
+    let summary = HandSummary {
+        hand_id: HandId::new(&id),
+        name: req.name,
+        enclave: req.enclave,
+        kind: HandKind::Browser,
+        engine_mode: req.engine_mode,
+        engine: BrowserEngine::Chromium,
+        interaction_mode: req.interaction_mode,
+        state: HandState::Running,
+        url: req.url.or_else(|| Some("about:blank".to_owned())),
+        title: Some("Loaded Page".to_owned()),
+        rss_mb: 148,
+        pid: Some(42_000 + u32::try_from(seq).unwrap_or(0)),
+        snapshot_rev: 1,
+        created_at: now,
+        updated_at: now,
+    };
+    state.hands.insert(id, summary.clone());
+    ok_json(201, &summary)
+}
+
+fn handle_run_swarm(state: &mut MockDaemonState, body: &str) -> (u16, String) {
+    let req: SwarmRunRequest = serde_json::from_str(body).unwrap();
+    let seq = state.next_swarm_seq;
+    state.next_swarm_seq += 1;
+    let swarm_id = format!("sw_{seq:02}");
+    let results: Vec<SwarmTaskResult> = req
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(i, task)| SwarmTaskResult {
+            task_id: task.id.clone(),
+            hand_id: Some(HandId::new(format!("h_sw_{i}"))),
+            state: SwarmTaskState::Succeeded,
+            url: Some(task.url.clone()),
+            elapsed_ms: 120,
+            snapshot_rev: Some(1),
+            output: Some("ok".to_owned()),
+            error: None,
+        })
+        .collect();
+    let status = SwarmRunStatus {
+        swarm_id: swarm_id.clone(),
+        total: results.len(),
+        completed: results.len(),
+        failed: 0,
+        running: 0,
+        results,
+    };
+    state.swarms.insert(swarm_id, status.clone());
+    ok_json(201, &status)
+}
+
+fn handle_hand_subroute(
+    state: &mut MockDaemonState,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> (u16, String) {
+    let rest = &path["/v1/hands/".len()..];
+    let (hand_id, sub) = rest.split_once('/').unwrap_or((rest, ""));
+
+    let Some(hand) = state.hands.get_mut(hand_id) else {
+        return err_json(&SahasraError::HandNotFound(hand_id.to_owned()));
+    };
+
+    match (method, sub) {
+        ("GET", "") => ok_json(200, hand),
+        ("DELETE", "") => {
+            hand.state = HandState::Closed;
+            hand.rss_mb = 0;
+            let closed = hand.clone();
+            state.hands.remove(hand_id);
+            ok_json(200, &closed)
+        }
+        ("POST", "snapshot") => {
+            let req: SnapshotRequest = serde_json::from_str(body).unwrap();
+            let snap = SnapshotResponse {
+                hand_id: hand.hand_id.clone(),
+                rev: hand.snapshot_rev,
+                url: hand.url.clone().unwrap_or_default(),
+                title: hand.title.clone().unwrap_or_default(),
+                changed: req.mode == SnapshotMode::Full || req.since_rev != Some(hand.snapshot_rev),
+                mode: req.mode,
+                nodes: vec![SnapshotNode {
+                    handle: format!("@{}:e1", hand.hand_id),
+                    role: "button".to_owned(),
+                    name: "Submit".to_owned(),
+                    value: None,
+                    focusable: true,
+                }],
+                removed_handles: Vec::new(),
+                text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
+            };
+            ok_json(200, &snap)
+        }
+        ("POST", "act" | "batch") => {
+            let req: ActRequest = serde_json::from_str(body).unwrap();
+            for action in &req.actions {
+                if let ActKind::Navigate { url } = action {
+                    hand.url = Some(url.clone());
+                }
+            }
+            hand.snapshot_rev += 1;
+            let act_response = ActResponse {
+                hand_id: hand.hand_id.clone(),
+                applied: req.actions.len(),
+                url: hand.url.clone().unwrap_or_default(),
+                snapshot_rev: hand.snapshot_rev,
+            };
+            ok_json(200, &act_response)
+        }
+        ("POST", "takeover") => {
+            let _req: TakeoverRequest = serde_json::from_str(body).unwrap_or_default();
+            hand.state = HandState::Paused;
+            hand.interaction_mode = InteractionMode::Takeover;
+            ok_json(200, hand)
+        }
+        ("POST", "resume") => {
+            let req: ResumeRequest = serde_json::from_str(body).unwrap_or_default();
+            hand.state = HandState::Running;
+            hand.interaction_mode = InteractionMode::Headless;
+            if req.snapshot {
+                hand.snapshot_rev += 1;
+            }
+            ok_json(200, hand)
+        }
+        ("POST", "hibernate") => {
+            hand.state = HandState::Hibernated;
+            hand.rss_mb = 0;
+            ok_json(200, hand)
+        }
+        _ => err_json(&SahasraError::Internal(format!(
+            "unknown hand route {method} {path}"
+        ))),
+    }
+}
+
+fn ok_json<T: serde::Serialize>(status: u16, data: &T) -> (u16, String) {
+    (
+        status,
+        serde_json::to_string(&ApiEnvelope::ok(data)).unwrap(),
+    )
+}
+
+fn err_json(err: &SahasraError) -> (u16, String) {
+    let env: ApiEnvelope<Value> = ApiEnvelope::err(err);
+    (err.http_status(), serde_json::to_string(&env).unwrap())
+}
+
+async fn run_mcp_session(
+    requests: &[Value],
+    config: McpConfig,
+    client: &DaemonClient,
+) -> Vec<Value> {
+    let mut input = String::new();
+    for frame in requests {
+        input.push_str(&serde_json::to_string(frame).unwrap());
+        input.push('\n');
+    }
+    let reader = BufReader::new(input.as_bytes());
+    let mut output = Vec::new();
+    serve_io(reader, &mut output, config, client).await.unwrap();
+    let out_str = String::from_utf8(output).unwrap();
+    out_str
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn daemon_client_hand_actions_and_lifecycle_over_real_uds() {
+    let server = MockUdsServer::start("client");
+    let client = server.client();
+
+    let health = client.health().await.unwrap();
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.edition, Edition::Community);
+    assert_eq!(health.active_hands, 0);
+
+    let enclaves = client.list_enclaves().await.unwrap();
+    assert_eq!(enclaves.len(), 2);
+    assert_eq!(enclaves[0].name, "default");
+    assert_eq!(enclaves[1].name, "research");
+
+    let created = client
+        .create_hand(&CreateHandRequest {
+            name: "smoke".to_owned(),
+            enclave: "default".to_owned(),
+            url: Some("https://example.com".to_owned()),
+            engine_mode: EngineMode::Full,
+            interaction_mode: InteractionMode::Headless,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.hand_id.as_str(), "h1");
+    assert_eq!(created.state, HandState::Running);
+    assert_eq!(client.get_hand("h1").await.unwrap().name, "smoke");
+    assert_eq!(
+        client
+            .list_hands(Some("running"), Some("default"))
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    let snap = client
+        .snapshot_hand("h1", &SnapshotRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(snap.rev, 1);
+    assert!(snap.changed);
+    assert_eq!(snap.nodes[0].handle, "@h1:e1");
+
+    let act = client
+        .act_hand(
+            "h1",
+            &ActRequest {
+                actions: vec![
+                    ActKind::Navigate {
+                        url: "https://docs.rs".to_owned(),
+                    },
+                    ActKind::Click {
+                        handle: "@h1:e1".to_owned(),
+                    },
+                ],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(act.applied, 2);
+    assert_eq!(act.url, "https://docs.rs");
+    assert_eq!(act.snapshot_rev, 2);
+
+    let taken = client
+        .takeover_hand(
+            "h1",
+            &TakeoverRequest {
+                reason: Some("2FA".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(taken.state, HandState::Paused);
+    assert_eq!(taken.interaction_mode, InteractionMode::Takeover);
+
+    let resumed = client
+        .resume_hand(
+            "h1",
+            &ResumeRequest {
+                note: Some("done".to_owned()),
+                snapshot: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, HandState::Running);
+    assert_eq!(resumed.snapshot_rev, 3);
+
+    assert_eq!(
+        client.hibernate_hand("h1").await.unwrap().state,
+        HandState::Hibernated
+    );
+    assert_eq!(
+        client.delete_hand("h1").await.unwrap().state,
+        HandState::Closed
+    );
+}
+
+#[tokio::test]
+async fn daemon_client_swarm_and_shutdown_over_real_uds() {
+    let server = MockUdsServer::start("swarm");
+    let client = server.client();
+
+    let swarm = client
+        .run_swarm(&SwarmRunRequest {
+            concurrency: 2,
+            enclave: "default".to_owned(),
+            tasks: vec![SwarmTaskSpec {
+                id: "t1".to_owned(),
+                name: None,
+                enclave: None,
+                url: "https://example.com".to_owned(),
+                actions: Vec::new(),
+                timeout_secs: Some(30),
+            }],
+        })
+        .await
+        .unwrap();
+    assert_eq!(swarm.swarm_id, "sw_01");
+    assert_eq!(swarm.completed, 1);
+    assert_eq!(client.get_swarm("sw_01").await.unwrap(), swarm);
+
+    let shutdown = client.shutdown(false).await.unwrap();
+    assert_eq!(shutdown["shutting_down"], true);
+}
+
+#[tokio::test]
+async fn daemon_client_maps_error_envelopes_and_unreachable_socket_exit_codes() {
+    let server = MockUdsServer::start("errs");
+    let client = server.client();
+
+    let cases: Vec<(SahasraError, i32, ErrorCode)> = vec![
+        (
+            SahasraError::InvalidConfig("bad".to_owned()),
+            EXIT_USAGE_OR_CONFIG,
+            ErrorCode::InvalidConfig,
+        ),
+        (
+            SahasraError::HandNotFound("h99".to_owned()),
+            EXIT_NOT_FOUND,
+            ErrorCode::HandNotFound,
+        ),
+        (
+            SahasraError::RamBudgetExceeded {
+                requested_mb: 512,
+                used_mb: 1900,
+                limit_mb: 2048,
+            },
+            EXIT_BUDGET_REJECTED,
+            ErrorCode::RamBudgetExceeded,
+        ),
+        (
+            SahasraError::PolicyDenied("human_only".to_owned()),
+            EXIT_POLICY_OR_TAKEOVER,
+            ErrorCode::PolicyDenied,
+        ),
+        (
+            SahasraError::ProtocolError("cdp timeout".to_owned()),
+            EXIT_ENGINE_TIMEOUT,
+            ErrorCode::ProtocolError,
+        ),
+        (
+            SahasraError::LicenseRequired {
+                feature: CommercialFeature::DeskAdvancedSwarmGrid,
+                required_edition: Edition::Pro,
+                current_edition: Edition::Community,
+                hint: "upgrade".to_owned(),
+            },
+            EXIT_LICENSE_REQUIRED,
+            ErrorCode::LicenseRequired,
+        ),
+    ];
+
+    for (injected, expected_exit, expected_code) in cases {
+        server.state.lock().await.forced_error = Some(injected);
+        let err = client.health().await.unwrap_err();
+        assert_eq!(err.exit_code(), expected_exit);
+        match err {
+            CliError::Server(body) => assert_eq!(body.code, expected_code),
+            other => panic!("expected CliError::Server, got {other:?}"),
+        }
+    }
+
+    // Missing socket -> DaemonUnreachable with exit code 3
+    let missing_client = DaemonClient::new("/tmp/sahasra-definitely-missing-socket-99999.sock");
+    let err = missing_client.health().await.unwrap_err();
+    assert_eq!(err.exit_code(), EXIT_DAEMON_UNREACHABLE);
+    assert!(matches!(err, CliError::DaemonUnreachable { .. }));
+}
+
+#[tokio::test]
+async fn cli_execute_handles_reserved_commands_eco_rejection_and_live_commands() {
+    let out_json = OutputConfig::new(true, false, true);
+
+    // Reserved Phase 4-6 commands exit with code 2 and structured NOT_IMPLEMENTED_IN_MVP JSON
+    for argv in [
+        &["sahasra", "--json", "orchestrate", "--dag", "wf.toml"][..],
+        &["sahasra", "--json", "exec", "--enclave", "dev", "--", "ls"][..],
+        &["sahasra", "--json", "env", "dev"][..],
+        &["sahasra", "--json", "sync", "--hands", "h1,h2"][..],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let err = sahasra_cli::execute(cli, out_json).await.unwrap_err();
+        assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+        let rendered = format_error(out_json, &err);
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "NOT_IMPLEMENTED_IN_MVP");
+    }
+
+    // `--engine eco` rejected with exit code 2 without contacting daemon
+    let server = MockUdsServer::start("cliexec");
+    let sock = server.socket_path().to_string_lossy().into_owned();
+    let eco_cli = Cli::try_parse_from([
+        "sahasra", "--socket", &sock, "--json", "hand", "create", "--name", "eco-test", "--engine",
+        "eco",
+    ])
+    .unwrap();
+    let eco_err = sahasra_cli::execute(eco_cli, out_json).await.unwrap_err();
+    assert_eq!(eco_err.exit_code(), EXIT_USAGE_OR_CONFIG);
+    assert_eq!(eco_err.to_error_body().code, "ENGINE_NOT_ENABLED_IN_MVP");
+    assert!(server.state.lock().await.requests.is_empty());
+
+    // Live `start` (idempotent when daemon already running), `hand create`, `top --json`, `swarm`, `mcp print-config`
+    let start_cli = Cli::try_parse_from(["sahasra", "--socket", &sock, "--json", "start"]).unwrap();
+    let start_res = sahasra_cli::execute(start_cli, out_json).await.unwrap();
+    assert_eq!(start_res.exit_code, EXIT_OK);
+    let start_env: ApiEnvelope<HealthResponse> = serde_json::from_str(&start_res.stdout).unwrap();
+    assert!(start_env.ok);
+
+    let create_cli = Cli::try_parse_from([
+        "sahasra",
+        "--socket",
+        &sock,
+        "--json",
+        "hand",
+        "create",
+        "--name",
+        "alpha",
+        "--url",
+        "https://example.com",
+    ])
+    .unwrap();
+    assert_eq!(
+        sahasra_cli::execute(create_cli, out_json)
+            .await
+            .unwrap()
+            .exit_code,
+        EXIT_OK
+    );
+
+    let top_cli = Cli::try_parse_from(["sahasra", "--socket", &sock, "--json", "top"]).unwrap();
+    let top_res = sahasra_cli::execute(top_cli, out_json).await.unwrap();
+    let top_env: ApiEnvelope<TopSnapshot> = serde_json::from_str(&top_res.stdout).unwrap();
+    assert!(top_env.ok);
+    assert_eq!(top_env.data.unwrap().hands.len(), 1);
+
+    let tasks_toml = server.dir_path().join("tasks.toml");
+    let swarm_out = server.dir_path().join("swarm-out.json");
+    std::fs::write(
+        &tasks_toml,
+        "[swarm]\nname = \"smoke-swarm\"\ndefault_enclave = \"default\"\nconcurrency = 2\n\n[[tasks]]\nid = \"t1\"\nurl = \"https://example.com\"\n",
+    )
+    .unwrap();
+    let swarm_cli = Cli::try_parse_from([
+        "sahasra",
+        "--socket",
+        &sock,
+        "--json",
+        "swarm",
+        "--task",
+        tasks_toml.to_str().unwrap(),
+        "--out",
+        swarm_out.to_str().unwrap(),
+    ])
+    .unwrap();
+    assert_eq!(
+        sahasra_cli::execute(swarm_cli, out_json)
+            .await
+            .unwrap()
+            .exit_code,
+        EXIT_OK
+    );
+    assert!(swarm_out.is_file());
+
+    let print_cfg_cli =
+        Cli::try_parse_from(["sahasra", "mcp", "print-config", "--client", "claude-code"]).unwrap();
+    let cfg_res = sahasra_cli::execute(print_cfg_cli, OutputConfig::new(false, false, true))
+        .await
+        .unwrap();
+    let cfg_val: Value = serde_json::from_str(&cfg_res.stdout).unwrap();
+    assert_eq!(cfg_val["mcpServers"]["sahasra"]["command"], "sahasra");
+    assert_eq!(
+        cfg_val["mcpServers"]["sahasra"]["args"],
+        json!(["mcp", "--client-name", "claude-code"])
+    );
+}
+
+fn mcp_call(id: i32, name: &str, arguments: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": { "name": name, "arguments": arguments }
+    })
+}
+
+fn build_all_10_mcp_tool_frames() -> Vec<Value> {
+    vec![
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "clientInfo": { "name": "claude-code", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "ping" }),
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" }),
+        mcp_call(
+            4,
+            "hand_create",
+            &json!({ "name": "mcp-hand", "enclave": "research", "url": "https://docs.rs" }),
+        ),
+        mcp_call(5, "hand_list", &json!({})),
+        mcp_call(
+            6,
+            "hand_navigate",
+            &json!({ "hand_id": "h1", "url": "https://example.com", "return_snapshot": true }),
+        ),
+        mcp_call(
+            7,
+            "hand_snapshot",
+            &json!({ "hand_id": "h1", "mode": "full" }),
+        ),
+        mcp_call(
+            8,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "click", "ref": "@h1:e1", "return_diff": true }),
+        ),
+        mcp_call(
+            9,
+            "hand_batch",
+            &json!({
+                "hand_id": "h1",
+                "steps": [
+                    { "action": "fill", "ref": "@h1:e1", "value": "hi" },
+                    { "action": "wait", "ms": 10 }
+                ]
+            }),
+        ),
+        mcp_call(
+            10,
+            "swarm_run",
+            &json!({
+                "concurrency": 2,
+                "enclave": "research",
+                "tasks": [{ "id": "t1", "url": "https://example.com" }]
+            }),
+        ),
+        mcp_call(11, "swarm_status", &json!({ "swarm_id": "sw_01" })),
+        mcp_call(
+            12,
+            "hand_request_takeover",
+            &json!({ "hand_id": "h1", "reason": "MFA required" }),
+        ),
+        mcp_call(
+            13,
+            "hand_close",
+            &json!({ "hand_id": "h1", "mode": "close" }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
+    let server = MockUdsServer::start("mcp10");
+    let client = server.client();
+    let frames = build_all_10_mcp_tool_frames();
+    let responses = run_mcp_session(&frames, McpConfig::default(), &client).await;
+
+    // 14 frames sent, 1 notification -> exactly 13 responses
+    assert_eq!(responses.len(), 13);
+    assert_eq!(
+        responses[0]["result"]["protocolVersion"],
+        MCP_PROTOCOL_VERSION
+    );
+    assert_eq!(responses[1]["result"], json!({}));
+
+    let tools = responses[2]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(tool_names, MVP_TOOL_NAMES);
+    for tool in tools {
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+
+    for resp in &responses[3..] {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
+    }
+
+    let recorded = server.state.lock().await;
+    assert!(!recorded.requests.is_empty());
+    for req in &recorded.requests {
+        assert_eq!(
+            req.headers.get("x-sahasra-client").map(String::as_str),
+            Some("claude-code")
+        );
+        assert_eq!(
+            req.headers.get("x-sahasra-caller").map(String::as_str),
+            Some("mcp_agent")
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_bridge_enforces_read_only_mode() {
+    let server = MockUdsServer::start("mcpro");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h_ok", "allowed-hand", "research");
+    let client = server.client();
+
+    let ro_config = McpConfig {
+        enclave_allow: Vec::new(),
+        read_only: true,
+        client_name: Some("codex".to_owned()),
+    };
+    let ro_resps = run_mcp_session(
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": { "name": "hand_create", "arguments": { "name": "nope" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "hand_act", "arguments": { "hand_id": "h_ok", "action": "click", "ref": "@h_ok:e1" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "hand_close", "arguments": { "hand_id": "h_ok" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "hand_snapshot", "arguments": { "hand_id": "h_ok" } }
+            }),
+        ],
+        ro_config,
+        &client,
+    )
+    .await;
+
+    for blocked in &ro_resps[0..3] {
+        assert_eq!(blocked["result"]["isError"], true);
+        let payload: Value =
+            serde_json::from_str(blocked["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(payload["code"], "POLICY_FORBIDDEN");
+    }
+    assert_eq!(ro_resps[3]["result"]["isError"], false);
+
+    let reqs = &server.state.lock().await.requests;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].target, "/v1/hands/h_ok/snapshot");
+}
+
+#[tokio::test]
+async fn mcp_bridge_enforces_enclave_allowlist() {
+    let server = MockUdsServer::start("mcpencl");
+    {
+        let mut st = server.state.lock().await;
+        st.insert_seed_hand("h_ok", "allowed-hand", "research");
+        st.insert_seed_hand("h_secret", "blocked-hand", "prod");
+    }
+    let client = server.client();
+
+    let allow_cfg = McpConfig {
+        enclave_allow: vec!["research".to_owned()],
+        read_only: false,
+        client_name: Some("codex".to_owned()),
+    };
+    let allow_resps = run_mcp_session(
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": { "name": "hand_create", "arguments": { "name": "bad", "enclave": "prod" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": { "name": "hand_act", "arguments": { "hand_id": "h_secret", "action": "click", "ref": "@h_secret:e1" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": { "name": "hand_list", "arguments": {} }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": { "name": "swarm_run", "arguments": { "enclave": "prod", "tasks": [{ "id": "t1", "url": "https://example.com" }] } }
+            }),
+        ],
+        allow_cfg,
+        &client,
+    )
+    .await;
+
+    for idx in [0, 1, 3] {
+        assert_eq!(allow_resps[idx]["result"]["isError"], true);
+        let payload: Value = serde_json::from_str(
+            allow_resps[idx]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(payload["code"], "POLICY_FORBIDDEN");
+    }
+
+    assert_eq!(allow_resps[2]["result"]["isError"], false);
+    let list_payload: Value = serde_json::from_str(
+        allow_resps[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let visible_hands = list_payload["hands"].as_array().unwrap();
+    assert_eq!(visible_hands.len(), 1);
+    assert_eq!(visible_hands[0]["hand_id"], "h_ok");
+
+    let reqs = &server.state.lock().await.requests;
+    assert!(!reqs.iter().any(|r| r.method == "POST"));
+}
+
+#[tokio::test]
+async fn mcp_bridge_handles_malformed_frames_unknown_methods_and_unreachable_daemon() {
+    let missing_client = DaemonClient::new("/tmp/sahasra-mcp-missing-sock-99998.sock");
+    let raw_input = concat!(
+        "{not valid json}\n",
+        "\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown/method\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"does_not_exist\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"hand_list\",\"arguments\":{}}}\n",
+    );
+
+    let mut out = Vec::new();
+    serve_io(
+        BufReader::new(raw_input.as_bytes()),
+        &mut out,
+        McpConfig::default(),
+        &missing_client,
+    )
+    .await
+    .unwrap();
+
+    let lines: Vec<Value> = String::from_utf8(out)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 4);
+    assert_eq!(lines[0]["error"]["code"], -32_700);
+    assert_eq!(lines[1]["error"]["code"], -32_601);
+    assert_eq!(lines[2]["error"]["code"], -32_602);
+    assert_eq!(lines[3]["result"]["isError"], true);
+    let err_payload: Value =
+        serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_payload["code"], "DAEMON_UNREACHABLE");
+}
