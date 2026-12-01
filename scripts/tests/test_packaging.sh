@@ -572,6 +572,299 @@ for kw in ("docker", "launchd", "systemd", "homebrew", "scripts/"):
   fi
 }
 
+# ------------------------------------------------------------------------------
+# 9. apps/sahasra-desk Tauri v2 packaging config, icons & optional macOS .app
+# ------------------------------------------------------------------------------
+test_tauri_desk_packaging() {
+  local pkg_json="${REPO_ROOT}/apps/sahasra-desk/package.json"
+  local tauri_conf="${REPO_ROOT}/apps/sahasra-desk/src-tauri/tauri.conf.json"
+  local default_cap="${REPO_ROOT}/apps/sahasra-desk/src-tauri/capabilities/default.json"
+  local tauri_cargo="${REPO_ROOT}/apps/sahasra-desk/src-tauri/Cargo.toml"
+  local app_bundle="${REPO_ROOT}/apps/sahasra-desk/src-tauri/target/release/bundle/macos/Sahasra Desk.app"
+
+  assert_file_nonempty "Tauri desk package.json" "apps/sahasra-desk/package.json"
+  if [ -f "${pkg_json}" ] && [ -s "${pkg_json}" ]; then
+    if python3 -c '
+import json
+import re
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+assert isinstance(data, dict), "package.json root must be a JSON object"
+assert data.get("version") == "0.1.0", "expected version=0.1.0, got %r" % (data.get("version"),)
+
+scripts = data.get("scripts")
+assert isinstance(scripts, dict), "scripts must be a JSON object"
+build_script = scripts.get("build")
+assert isinstance(build_script, str) and build_script.strip(), "scripts.build must be a non-empty string"
+tauri_script = scripts.get("tauri")
+assert isinstance(tauri_script, str) and tauri_script.strip(), "scripts.tauri must be a non-empty string"
+
+dev_deps = data.get("devDependencies")
+assert isinstance(dev_deps, dict), "devDependencies must be a JSON object"
+cli_ver = dev_deps.get("@tauri-apps/cli")
+assert isinstance(cli_ver, str) and cli_ver.strip(), "devDependencies must include @tauri-apps/cli"
+assert re.match(r"^(?:\^|~|=)?2(?:\.[0-9x*][0-9A-Za-z.*+-]*)?$", cli_ver.strip()), (
+    "@tauri-apps/cli must target v2 (e.g. ^2, ~2, or 2.x), got %r" % (cli_ver,)
+)
+' "${pkg_json}"; then
+      pass "Tauri desk package.json checks (version=0.1.0, scripts.build/tauri, @tauri-apps/cli v2)"
+    else
+      fail "Tauri desk package.json validation failed"
+    fi
+  fi
+
+  assert_file_nonempty "Tauri config" "apps/sahasra-desk/src-tauri/tauri.conf.json"
+  if [ -f "${tauri_conf}" ] && [ -s "${tauri_conf}" ]; then
+    if python3 -c '
+import json
+import re
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+assert isinstance(data, dict), "tauri.conf.json root must be a JSON object"
+assert data.get("version") == "0.1.0", "expected version=0.1.0, got %r" % (data.get("version"),)
+assert data.get("identifier") == "dev.sahasra.desk", (
+    "expected identifier=dev.sahasra.desk, got %r" % (data.get("identifier"),)
+)
+
+build = data.get("build")
+assert isinstance(build, dict), "build must be a JSON object"
+assert build.get("frontendDist") == "../dist", (
+    "expected build.frontendDist=../dist, got %r" % (build.get("frontendDist"),)
+)
+
+bundle = data.get("bundle")
+assert isinstance(bundle, dict), "bundle must be a JSON object"
+assert bundle.get("active") is True, "expected bundle.active=True, got %r" % (bundle.get("active"),)
+
+icons = bundle.get("icon")
+assert isinstance(icons, list), "bundle.icon must be a JSON list"
+required_icons = [
+    "icons/32x32.png",
+    "icons/128x128.png",
+    "icons/128x128@2x.png",
+    "icons/icon.icns",
+    "icons/icon.ico",
+]
+missing_icons = [ic for ic in required_icons if ic not in icons]
+assert not missing_icons, "bundle.icon missing required entries: %r" % (missing_icons,)
+
+app = data.get("app")
+assert isinstance(app, dict), "app must be a JSON object"
+security = app.get("security")
+assert isinstance(security, dict), "app.security must be a JSON object"
+csp = security.get("csp")
+assert isinstance(csp, str) and csp.strip(), "app.security.csp must be a non-empty string"
+
+localhost_port_re = re.compile(
+    r"^(?:https?|wss?)://(?:127\.0\.0\.1|localhost|\[::1\]):\*$",
+    re.IGNORECASE,
+)
+directives = [d.strip() for d in csp.split(";") if d.strip()]
+assert len(directives) >= 1 and any(len(d.split()) >= 2 for d in directives), (
+    "app.security.csp must contain at least one directive with a source expression"
+)
+for directive in directives:
+    for tok in directive.split():
+        if "*" in tok:
+            assert localhost_port_re.match(tok), (
+                "app.security.csp contains disallowed wildcard token: %r" % (tok,)
+            )
+' "${tauri_conf}"; then
+      pass "Tauri config checks (version=0.1.0, identifier, frontendDist, bundle.active/icon, strict CSP)"
+    else
+      fail "Tauri config validation failed"
+    fi
+  fi
+
+  assert_file_nonempty "Tauri default capability" "apps/sahasra-desk/src-tauri/capabilities/default.json"
+  if [ -f "${default_cap}" ] && [ -s "${default_cap}" ]; then
+    if python3 -c '
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+assert isinstance(data, dict), "capabilities/default.json root must be a JSON object"
+windows = data.get("windows")
+assert isinstance(windows, list), "capabilities/default.json windows must be a JSON list"
+assert "main" in windows, "capabilities/default.json windows must contain main, got %r" % (windows,)
+' "${default_cap}"; then
+      pass "Tauri default capability checks (valid JSON, windows includes main)"
+    else
+      fail "Tauri default capability validation failed"
+    fi
+  fi
+
+  local icon_name
+  for icon_name in \
+    "icon.png" \
+    "icon.icns" \
+    "icon.ico" \
+    "32x32.png" \
+    "128x128.png" \
+    "128x128@2x.png"
+  do
+    assert_file_nonempty "Tauri icon asset" "apps/sahasra-desk/src-tauri/icons/${icon_name}"
+  done
+
+  assert_file_nonempty "Tauri Cargo.toml" "apps/sahasra-desk/src-tauri/Cargo.toml"
+  if [ -f "${tauri_cargo}" ] && [ -s "${tauri_cargo}" ]; then
+    if python3 -c '
+import re
+import sys
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None
+
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read()
+
+text = raw.decode("utf-8")
+pkg_version = None
+pkg_license = None
+tauri_version = None
+
+if tomllib is not None:
+    data = tomllib.loads(text)
+    pkg = data.get("package")
+    assert isinstance(pkg, dict), "Cargo.toml missing [package] section"
+    pkg_version = pkg.get("version")
+    pkg_license = pkg.get("license")
+    deps = data.get("dependencies")
+    assert isinstance(deps, dict), "Cargo.toml missing [dependencies] section"
+    tauri_dep = deps.get("tauri")
+    if isinstance(tauri_dep, str):
+        tauri_version = tauri_dep
+    elif isinstance(tauri_dep, dict):
+        tauri_version = tauri_dep.get("version")
+else:
+    # Fallback parser for Python < 3.11 without tomllib.
+    current_section = None
+    saw_package = False
+    saw_deps = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        sec_m = re.match(r"^\[([^\]]+)\]\s*(?:#.*)?$", line)
+        if sec_m:
+            current_section = sec_m.group(1).strip()
+            if current_section == "package":
+                saw_package = True
+            elif current_section in ("dependencies", "dependencies.tauri"):
+                saw_deps = True
+            continue
+        if current_section == "package":
+            m = re.match(r"^version\s*=\s*\"([^\"]+)\"", line)
+            if m:
+                pkg_version = m.group(1).strip()
+                continue
+            m = re.match(r"^license\s*=\s*\"([^\"]+)\"", line)
+            if m:
+                pkg_license = m.group(1).strip()
+                continue
+        elif current_section == "dependencies":
+            m = re.match(r"^tauri\s*=\s*\"([^\"]+)\"", line)
+            if m:
+                tauri_version = m.group(1).strip()
+                continue
+            m = re.match(r"^tauri\s*=\s*\{.*\bversion\s*=\s*\"([^\"]+)\".*\}", line)
+            if m:
+                tauri_version = m.group(1).strip()
+                continue
+        elif current_section == "dependencies.tauri":
+            m = re.match(r"^version\s*=\s*\"([^\"]+)\"", line)
+            if m:
+                tauri_version = m.group(1).strip()
+                continue
+    assert saw_package, "Cargo.toml missing [package] section"
+    assert saw_deps, "Cargo.toml missing [dependencies] section"
+
+assert pkg_version == "0.1.0", "expected package.version=0.1.0, got %r" % (pkg_version,)
+assert pkg_license == "Apache-2.0", "expected package.license=Apache-2.0, got %r" % (pkg_license,)
+assert isinstance(tauri_version, str) and re.match(
+    r"^(?:\^|~|=)?2(?:\.[0-9x*][0-9A-Za-z.*+-]*)?$",
+    tauri_version.strip(),
+), "expected dependencies.tauri v2, got %r" % (tauri_version,)
+' "${tauri_cargo}"; then
+      pass "Tauri Cargo.toml checks (version=0.1.0, license=Apache-2.0, dependencies.tauri v2)"
+    else
+      fail "Tauri Cargo.toml validation failed"
+    fi
+  fi
+
+  if [ -d "${app_bundle}" ]; then
+    local info_plist="${app_bundle}/Contents/Info.plist"
+    if [ -f "${info_plist}" ] && [ -s "${info_plist}" ]; then
+      pass "Tauri macOS .app bundle: Contents/Info.plist exists and is non-empty"
+
+      if command -v plutil >/dev/null 2>&1; then
+        if plutil -lint "${info_plist}" >/dev/null; then
+          pass "Tauri macOS .app bundle: Contents/Info.plist passes plutil -lint"
+        else
+          fail "Tauri macOS .app bundle: Contents/Info.plist failed plutil -lint"
+        fi
+      else
+        skip "Tauri macOS .app bundle Info.plist plutil -lint" "plutil not available on this OS"
+      fi
+
+      if python3 -c '
+import plistlib
+import sys
+
+with open(sys.argv[1], "rb") as fh:
+    data = plistlib.load(fh)
+
+ver = data.get("CFBundleShortVersionString")
+assert ver == "0.1.0", "expected CFBundleShortVersionString=0.1.0, got %r" % (ver,)
+ident = data.get("CFBundleIdentifier")
+assert ident == "dev.sahasra.desk", "expected CFBundleIdentifier=dev.sahasra.desk, got %r" % (ident,)
+' "${info_plist}"; then
+        pass "Tauri macOS .app bundle: Info.plist plistlib checks (CFBundleShortVersionString=0.1.0, CFBundleIdentifier=dev.sahasra.desk)"
+      else
+        fail "Tauri macOS .app bundle: Info.plist plistlib assertions failed"
+      fi
+    else
+      fail "Tauri macOS .app bundle: Contents/Info.plist is missing or empty"
+    fi
+
+    local app_icon="${app_bundle}/Contents/Resources/icon.icns"
+    if [ -f "${app_icon}" ] && [ -s "${app_icon}" ]; then
+      pass "Tauri macOS .app bundle: Contents/Resources/icon.icns exists and is non-empty"
+    else
+      fail "Tauri macOS .app bundle: Contents/Resources/icon.icns is missing or empty"
+    fi
+
+    local macos_dir="${app_bundle}/Contents/MacOS"
+    local found_exec=0
+    local bin_file
+    if [ -d "${macos_dir}" ]; then
+      for bin_file in "${macos_dir}"/*; do
+        if [ -f "${bin_file}" ] && [ -x "${bin_file}" ]; then
+          found_exec=1
+          break
+        fi
+      done
+    fi
+    if [ "${found_exec}" -eq 1 ]; then
+      pass "Tauri macOS .app bundle: executable binary present under Contents/MacOS/"
+    else
+      fail "Tauri macOS .app bundle: no executable binary found under Contents/MacOS/"
+    fi
+  else
+    skip "Tauri macOS .app bundle checks" "pre-built Sahasra Desk.app not present"
+  fi
+}
+
 main() {
   printf 'Sahasra Packaging & Release Verification Suite\n'
   printf '  Repo root: %s\n\n' "${REPO_ROOT}"
@@ -584,6 +877,7 @@ main() {
   test_docker_packaging
   test_systemd_unit
   test_packaging_readme
+  test_tauri_desk_packaging
 
   printf '\n============================================================\n'
   printf 'Packaging Test Summary\n'
