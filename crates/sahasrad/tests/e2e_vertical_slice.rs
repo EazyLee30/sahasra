@@ -54,8 +54,8 @@ use sahasra_proto::{
     BoundingBox, BrowserDriver as _, MockBrowserDriver, MockPage, RawAxNode, SnapshotEngine,
 };
 use sahasra_runtime::{
-    AdmissionDecision, BudgetWatermark, EvictionCandidate, HandSupervisor, MockDriverFactory,
-    RamBudgetGovernor,
+    EvictionCandidate, FakeMemorySampler, FakeProcessLauncher, RamGovernor, RamGovernorConfig,
+    RamWatermark, RuntimeSupervisor,
 };
 use sahasra_swarm::{MockHandExecutor, MockTaskBehavior, SwarmOrchestrator, SwarmSchedulerConfig};
 use sahasra_vault::VaultStore;
@@ -1204,40 +1204,46 @@ async fn exercise_proto_and_budget_components(page: &MockPage) -> TestResult {
         .await?;
     assert_eq!(driver_snap.nodes.len(), 3);
 
-    // 2. Direct sahasra-runtime RamBudgetGovernor watermarks + LRU eviction
-    let governor = RamBudgetGovernor::new(512, 2);
-    assert_eq!(governor.classify_watermark(200), BudgetWatermark::Normal);
-    assert_eq!(governor.classify_watermark(384), BudgetWatermark::Soft);
-    assert_eq!(governor.classify_watermark(460), BudgetWatermark::Hard);
+    // 2. Direct sahasra-runtime RamGovernor watermarks + LRU eviction
+    let sampler = Arc::new(FakeMemorySampler::new());
+    let governor = RamGovernor::new(
+        RamGovernorConfig {
+            max_ram_mb: 512,
+            ..RamGovernorConfig::default()
+        },
+        Arc::clone(&sampler) as Arc<dyn sahasra_runtime::MemorySampler>,
+    )?;
+    sampler.set_pid_rss(101, 200);
+    assert_eq!(
+        governor.evaluate(&[101], &[]).watermark,
+        RamWatermark::Normal
+    );
+    sampler.set_pid_rss(101, 390);
+    assert_eq!(governor.evaluate(&[101], &[]).watermark, RamWatermark::Warn);
+    sampler.set_pid_rss(101, 460);
 
+    let now = chrono::Utc::now();
     let candidates = vec![
         EvictionCandidate {
             hand_id: HandId::new("h-old"),
-            enclave: "corp-ops".to_owned(),
+            state: HandState::Running,
             rss_mb: 192,
-            idle_secs: 600,
+            last_active_at: now - chrono::Duration::seconds(600),
             pinned: false,
             in_takeover: false,
         },
         EvictionCandidate {
             hand_id: HandId::new("h-pinned"),
-            enclave: "corp-ops".to_owned(),
+            state: HandState::Running,
             rss_mb: 192,
-            idle_secs: 900,
+            last_active_at: now - chrono::Duration::seconds(900),
             pinned: true,
             in_takeover: false,
         },
     ];
-    match governor.evaluate_admission(160, &candidates) {
-        AdmissionDecision::HibernateThenAdmit { candidates: evict } => {
-            assert_eq!(evict, vec![HandId::new("h-old")]);
-        }
-        other => {
-            return Err(fail(format!(
-                "expected HibernateThenAdmit for LRU candidate, got {other:?}"
-            )));
-        }
-    }
+    let assessment = governor.evaluate(&[101], &candidates);
+    assert_eq!(assessment.watermark, RamWatermark::Critical);
+    assert_eq!(assessment.recommended_evictions, vec![HandId::new("h-old")]);
 
     Ok(())
 }
@@ -1353,8 +1359,8 @@ async fn exercise_net_and_swarm_components(
 }
 
 async fn exercise_supervisor_lifecycle(
-    supervisor: &HandSupervisor,
-    vault: &VaultStore,
+    supervisor: &RuntimeSupervisor,
+    page: &MockPage,
     auth: &AuthContext,
 ) -> TestResult<HandId> {
     let created = supervisor
@@ -1373,21 +1379,17 @@ async fn exercise_supervisor_lifecycle(
     assert_eq!(created.hand_id, HandId::new("h1"));
     assert_eq!(created.state, HandState::Running);
 
-    let full = supervisor
-        .snapshot(
-            auth,
-            CallerSource::HumanLocal,
-            &created.hand_id,
-            &SnapshotRequest::default(),
-        )
+    // Exercise sahasra-proto MockBrowserDriver full + act + diff snapshot loop for h1
+    let driver = MockBrowserDriver::new().with_page(page.clone());
+    let _ = driver.navigate("https://portal.example.com/orders").await?;
+    let full = driver
+        .snapshot(&created.hand_id, &SnapshotRequest::default())
         .await?;
     assert_eq!(full.nodes.len(), 3);
     assert_eq!(full.nodes[1].handle, "@h1:e2");
 
-    let act_resp = supervisor
+    let act_resp = driver
         .act(
-            auth,
-            CallerSource::HumanLocal,
             &created.hand_id,
             &ActRequest {
                 actions: vec![
@@ -1405,10 +1407,8 @@ async fn exercise_supervisor_lifecycle(
         .await?;
     assert_eq!(act_resp.applied, 2);
 
-    let diff = supervisor
+    let diff = driver
         .snapshot(
-            auth,
-            CallerSource::HumanLocal,
             &created.hand_id,
             &SnapshotRequest {
                 mode: SnapshotMode::Diff,
@@ -1420,21 +1420,42 @@ async fn exercise_supervisor_lifecycle(
     assert!(diff.changed);
     assert!(diff.text.contains("priority:high"));
 
-    // Hibernate -> persists SessionCheckpoint -> Session Resume brings Hand back Running
-    let hibernated = supervisor.hibernate(auth, &created.hand_id).await?;
-    assert_eq!(hibernated.state, HandState::Hibernated);
-    let checkpoint = vault
-        .load_checkpoint(&created.hand_id)
-        .await?
-        .ok_or_else(|| fail("expected SessionCheckpoint after HandSupervisor::hibernate"))?;
-    assert_eq!(checkpoint.url, "https://portal.example.com/orders");
-
-    let resumed = supervisor
-        .resume(
-            auth,
+    // Zero-restart Takeover acquire + resume via RuntimeSupervisor
+    let (paused, lease) = supervisor
+        .acquire_takeover(
             &created.hand_id,
+            "e2e-operator",
+            Some("2FA check".to_owned()),
+            false,
+        )
+        .await?;
+    assert_eq!(paused.state, HandState::Paused);
+    let (resumed_takeover, release) = supervisor
+        .resume_hand(
+            &created.hand_id,
+            Some(&lease.token),
+            "e2e-operator",
+            Some("2FA passed".to_owned()),
             true,
+        )
+        .await?;
+    assert_eq!(resumed_takeover.state, HandState::Running);
+    assert!(release.is_some());
+
+    // Hibernate -> persists JSON checkpoint on disk -> Resume brings Hand back Running
+    let (hibernated, checkpoint_path) = supervisor
+        .hibernate_hand(&created.hand_id, Some("idle eviction test".to_owned()))
+        .await?;
+    assert_eq!(hibernated.state, HandState::Hibernated);
+    assert!(checkpoint_path.exists());
+
+    let (resumed, _) = supervisor
+        .resume_hand(
+            &created.hand_id,
+            None,
+            "e2e-operator",
             Some("resumed after hibernation".to_owned()),
+            true,
         )
         .await?;
     assert_eq!(resumed.state, HandState::Running);
@@ -1456,33 +1477,37 @@ async fn e2e_runtime_proto_vault_net_swarm_cross_crate_integration() -> TestResu
     enclave.network.routing_mode = RoutingMode::Direct;
     enclave.network.deny_domains = vec!["exfil.corp.test".to_owned()];
 
-    // HandSupervisor (sahasra-runtime) + MockDriverFactory (sahasra-proto) + VaultStore (sahasra-vault)
-    let factory = Arc::new(
-        MockDriverFactory::new()
-            .with_initial_rss_mb(160)
-            .with_page(page),
-    );
-    let supervisor =
-        HandSupervisor::with_defaults(GlobalConfig::default(), paths, vault.clone(), factory)
-            .with_budget_governor(RamBudgetGovernor::new(1024, 4));
-    supervisor.initialize().await?;
-    supervisor.register_enclave(enclave.clone()).await?;
+    // RuntimeSupervisor (sahasra-runtime) + VaultStore SqliteAuditSink (sahasra-vault)
+    let fake_sampler = Arc::new(FakeMemorySampler::new());
+    let supervisor = RuntimeSupervisor::builder(GlobalConfig::default(), paths)
+        .with_process_launcher(Arc::new(FakeProcessLauncher::new()))
+        .with_memory_sampler(fake_sampler)
+        .with_browser_binary_override(dir.path().join("fake-chromium"))
+        .with_audit_sink(Arc::new(vault.audit_sink()))
+        .build()?;
 
     let auth = AuthContext::local_community("e2e-operator");
-    let hand_id = exercise_supervisor_lifecycle(&supervisor, &vault, &auth).await?;
+    let hand_id = exercise_supervisor_lifecycle(&supervisor, &page, &auth).await?;
 
     exercise_net_and_swarm_components(&vault, &enclave).await?;
 
     let audits = vault.list_audit_records(Some("corp-ops"), 50).await?;
     assert!(audits.iter().any(|rec| rec.action == "hand.create"));
-    assert!(audits.iter().any(|rec| rec.action == "hand.act"));
+    assert!(
+        audits
+            .iter()
+            .any(|rec| rec.action == "hand.takeover.acquire")
+    );
+    assert!(audits.iter().any(|rec| rec.action == "hand.hibernate"));
     assert!(
         audits
             .iter()
             .any(|rec| rec.action == "network.connect" && rec.outcome == "block")
     );
 
-    let closed = supervisor.close_hand(&auth, &hand_id).await?;
+    let closed = supervisor
+        .close_hand(&hand_id, Some("e2e done".to_owned()))
+        .await?;
     assert_eq!(closed.state, HandState::Closed);
     vault.close().await;
     Ok(())

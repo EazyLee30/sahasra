@@ -189,7 +189,10 @@ impl fmt::Display for UdsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::UnsupportedPlatform => {
-                write!(f, "Unix Domain Socket transport is not supported on this platform")
+                write!(
+                    f,
+                    "Unix Domain Socket transport is not supported on this platform"
+                )
             }
             Self::NotFound(path) => {
                 write!(f, "sahasrad socket not found at {}", path.display())
@@ -632,9 +635,8 @@ fn parse_content_length(raw: &str) -> Result<usize, UdsError> {
             Some(_) => {}
         }
     }
-    parsed_len.ok_or_else(|| {
-        UdsError::InvalidResponse("empty Content-Length header value".to_owned())
-    })
+    parsed_len
+        .ok_or_else(|| UdsError::InvalidResponse("empty Content-Length header value".to_owned()))
 }
 
 fn read_chunked_body<R: BufRead>(reader: &mut R) -> Result<Vec<u8>, UdsError> {
@@ -879,7 +881,10 @@ mod tests {
         let captured = handle.join().unwrap();
 
         assert_eq!(captured.request_line, "GET /v1/health HTTP/1.1");
-        assert_eq!(captured.headers.get("host").map(String::as_str), Some("localhost"));
+        assert_eq!(
+            captured.headers.get("host").map(String::as_str),
+            Some("localhost")
+        );
         assert_eq!(
             captured.headers.get("accept").map(String::as_str),
             Some("application/json")
@@ -908,7 +913,10 @@ mod tests {
         let captured = handle.join().unwrap();
 
         assert_eq!(captured.request_line, "POST /v1/hands HTTP/1.1");
-        assert_eq!(captured.headers.get("host").map(String::as_str), Some("localhost"));
+        assert_eq!(
+            captured.headers.get("host").map(String::as_str),
+            Some("localhost")
+        );
         assert_eq!(
             captured.headers.get("content-type").map(String::as_str),
             Some("application/json")
@@ -936,7 +944,10 @@ mod tests {
         let captured = handle.join().unwrap();
 
         assert_eq!(captured.request_line, "DELETE /v1/hands/h7 HTTP/1.1");
-        assert_eq!(captured.headers.get("host").map(String::as_str), Some("localhost"));
+        assert_eq!(
+            captured.headers.get("host").map(String::as_str),
+            Some("localhost")
+        );
         assert_eq!(deleted["hand_id"], "h7");
         assert_eq!(deleted["deleted"], true);
     }
@@ -954,7 +965,9 @@ mod tests {
         let handle = spawn_single_response_server(&guard, raw_resp.into_bytes());
 
         let client = UdsClient::new(guard.path());
-        let err = client.get_json::<serde_json::Value>("/v1/hands/h99").unwrap_err();
+        let err = client
+            .get_json::<serde_json::Value>("/v1/hands/h99")
+            .unwrap_err();
         let _ = handle.join().unwrap();
 
         assert!(!err.is_offline());
@@ -1062,7 +1075,9 @@ mod tests {
         // 1. Missing socket path -> NotFound -> is_offline() == true
         let guard = TempSocketGuard::unique("missing");
         let client = UdsClient::new(guard.path());
-        let err = client.get_json::<serde_json::Value>("/v1/health").unwrap_err();
+        let err = client
+            .get_json::<serde_json::Value>("/v1/health")
+            .unwrap_err();
         assert!(matches!(err, UdsError::NotFound(_)));
         assert!(err.is_offline());
 
@@ -1073,7 +1088,9 @@ mod tests {
             // Listener drops at end of block while socket file remains on disk.
         }
         let client = UdsClient::new(stale_guard.path());
-        let err = client.get_json::<serde_json::Value>("/v1/health").unwrap_err();
+        let err = client
+            .get_json::<serde_json::Value>("/v1/health")
+            .unwrap_err();
         assert!(matches!(err, UdsError::ConnectionRefused(_)));
         assert!(err.is_offline());
 
