@@ -132,7 +132,6 @@ impl fmt::Debug for LiveHandEntry {
 #[derive(Debug, Default)]
 struct LiveStore {
     next_hand_seq: u64,
-    next_takeover_seq: u64,
     hands: BTreeMap<HandId, Arc<LiveHandEntry>>,
     swarms: BTreeMap<String, SwarmRunStatus>,
     audit_log: VecDeque<AuditRecord>,
@@ -146,16 +145,30 @@ struct ValidatedCreateHand {
     interaction_mode: InteractionMode,
 }
 
+struct AdmittedCreateHand {
+    validated: ValidatedCreateHand,
+    auth: AuthContext,
+    estimated_ram_mb: u64,
+    target: OverflowTarget,
+    spawn_guard: InFlightSpawnGuard,
+}
+
 struct LaunchedHandRegistration {
     hand_id: HandId,
     validated: ValidatedCreateHand,
+    estimated_ram_mb: u64,
+    target: OverflowTarget,
     profile_dir: PathBuf,
     driver: Arc<ChromiumCdpDriver>,
     process: Arc<dyn ManagedBrowserProcess>,
     summary_url: Option<String>,
     summary_title: Option<String>,
     rss_mb: u64,
-    current_ram_mb: u64,
+}
+
+struct BrowserNavOutcome {
+    result: SahasraResult<()>,
+    net_audit: Option<AuditRecord>,
 }
 
 /// RAII guard ensuring in-flight Hand spawn slots, child processes, and profile directories
@@ -236,6 +249,7 @@ pub struct LiveChromiumBackend {
     launcher: Arc<dyn ProcessLauncher>,
     memory_sampler: Arc<SysinfoMemorySampler>,
     in_flight_creates: Arc<AtomicUsize>,
+    next_takeover_seq: AtomicU64,
     shutting_down: AtomicBool,
     store: Arc<RwLock<LiveStore>>,
     cleanup_registry: Arc<StdMutex<BTreeMap<HandId, CleanupEntry>>>,
@@ -316,6 +330,7 @@ impl LiveChromiumBackend {
             launcher: Arc::new(TokioProcessLauncher::new()),
             memory_sampler: Arc::new(SysinfoMemorySampler::new()),
             in_flight_creates: Arc::new(AtomicUsize::new(0)),
+            next_takeover_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             store: Arc::new(RwLock::new(LiveStore::default())),
             cleanup_registry: Arc::new(StdMutex::new(BTreeMap::new())),
@@ -464,6 +479,12 @@ impl LiveChromiumBackend {
     pub fn with_net_guard(mut self, net_guard: Arc<NetPolicyGuard>) -> Self {
         self.net_guard = net_guard;
         self.rebuild_swarm_bridge();
+        self
+    }
+
+    #[cfg(test)]
+    fn with_launcher(mut self, launcher: Arc<dyn ProcessLauncher>) -> Self {
+        self.launcher = launcher;
         self
     }
 
@@ -737,10 +758,15 @@ impl LiveChromiumBackend {
             .join(format!("{hand_id}-p{}-{nonce}", std::process::id()))
     }
 
-    async fn admit_create_hand(
-        &self,
-        req: CreateHandRequest,
-    ) -> SahasraResult<(ValidatedCreateHand, AuthContext, u64)> {
+    fn next_takeover_token(&self) -> String {
+        let seq = self
+            .next_takeover_seq
+            .fetch_add(1, Ordering::SeqCst)
+            .saturating_add(1);
+        format!("tk_{seq}")
+    }
+
+    async fn admit_create_hand(&self, req: CreateHandRequest) -> SahasraResult<AdmittedCreateHand> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SahasraError::Internal(
                 "daemon is shutting down; cannot create new hands".to_owned(),
@@ -800,20 +826,42 @@ impl LiveChromiumBackend {
             )
             .await?;
 
-        self.check_capacity_limits(
-            active_hands.saturating_add(in_flight),
-            current_ram_mb,
-            estimated_ram_mb,
-            target == OverflowTarget::Local,
-        )?;
+        let spawn_guard = {
+            let store = self.store.write().await;
+            if self.shutting_down.load(Ordering::SeqCst) {
+                return Err(SahasraError::Internal(
+                    "daemon is shutting down; cannot create new hands".to_owned(),
+                ));
+            }
+            let (live_active_hands, live_ram_mb) = active_hands_and_ram(&store).await;
+            let live_in_flight = self.in_flight_creates.load(Ordering::SeqCst);
+            self.check_capacity_limits(
+                live_active_hands.saturating_add(live_in_flight),
+                live_ram_mb,
+                estimated_ram_mb,
+                target == OverflowTarget::Local,
+            )?;
+            InFlightSpawnGuard::new(Arc::clone(&self.in_flight_creates))
+        };
 
-        Ok((validated, auth, current_ram_mb))
+        Ok(AdmittedCreateHand {
+            validated,
+            auth,
+            estimated_ram_mb,
+            target,
+            spawn_guard,
+        })
     }
 
     async fn create_hand_inner(&self, req: CreateHandRequest) -> SahasraResult<HandSummary> {
-        let (validated, auth, current_ram_mb) = self.admit_create_hand(req).await?;
+        let AdmittedCreateHand {
+            validated,
+            auth,
+            estimated_ram_mb,
+            target,
+            mut spawn_guard,
+        } = self.admit_create_hand(req).await?;
         let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
-        let mut spawn_guard = InFlightSpawnGuard::new(Arc::clone(&self.in_flight_creates));
 
         let hand_id = {
             let mut store = self.store.write().await;
@@ -869,20 +917,32 @@ impl LiveChromiumBackend {
                 LaunchedHandRegistration {
                     hand_id,
                     validated,
+                    estimated_ram_mb,
+                    target,
                     profile_dir,
                     driver,
                     process,
                     summary_url,
                     summary_title,
                     rss_mb,
-                    current_ram_mb,
                 },
                 &mut spawn_guard,
             )
             .await?;
 
-        self.finalize_created_hand(&summary, ram_warning, &auth.principal)
-            .await?;
+        if let Err(err) = self
+            .finalize_created_hand(&summary, ram_warning, &auth.principal)
+            .await
+        {
+            let removed = {
+                let mut store = self.store.write().await;
+                store.hands.remove(&summary.hand_id)
+            };
+            if let Some(entry) = removed {
+                terminate_live_hand(entry, Arc::clone(&self.cleanup_registry)).await;
+            }
+            return Err(err);
+        }
         Ok(summary)
     }
 
@@ -907,24 +967,27 @@ impl LiveChromiumBackend {
         let mut store = self.store.write().await;
         if self.shutting_down.load(Ordering::SeqCst) {
             drop(store);
-            cleanup_unregistered_hand(
-                &reg_input.driver,
-                &reg_input.process,
-                &reg_input.profile_dir,
+            return Err(abort_unregistered_launch(
+                reg_input,
+                spawn_guard,
+                SahasraError::Internal("daemon shut down while hand was launching".to_owned()),
             )
-            .await;
-            spawn_guard.disarm();
-            return Err(SahasraError::Internal(
-                "daemon shut down while hand was launching".to_owned(),
-            ));
+            .await);
         }
 
-        let takeover_token = if reg_input.validated.interaction_mode == InteractionMode::Takeover {
-            store.next_takeover_seq = store.next_takeover_seq.saturating_add(1);
-            Some(format!("tk_{}", store.next_takeover_seq))
-        } else {
-            None
-        };
+        let (active_hands, current_ram_mb) = active_hands_and_ram(&store).await;
+        if let Err(err) = self.check_capacity_limits(
+            active_hands,
+            current_ram_mb,
+            reg_input.estimated_ram_mb,
+            reg_input.target == OverflowTarget::Local,
+        ) {
+            drop(store);
+            return Err(abort_unregistered_launch(reg_input, spawn_guard, err).await);
+        }
+
+        let takeover_token = (reg_input.validated.interaction_mode == InteractionMode::Takeover)
+            .then(|| self.next_takeover_token());
 
         let summary = HandSummary {
             hand_id: reg_input.hand_id.clone(),
@@ -975,10 +1038,14 @@ impl LiveChromiumBackend {
         store.hands.insert(reg_input.hand_id, entry);
         spawn_guard.disarm();
 
-        let total_rss_mb = reg_input.current_ram_mb.saturating_add(reg_input.rss_mb);
+        let total_rss_mb = current_ram_mb.saturating_add(reg_input.rss_mb);
         let affected_hands: Vec<HandId> = store.hands.keys().cloned().collect();
-        let warning =
-            self.build_ram_pressure_warning(total_rss_mb, store.hands.len(), affected_hands, now);
+        let warning = self.build_ram_pressure_warning(
+            total_rss_mb,
+            active_hands.saturating_add(1),
+            affected_hands,
+            now,
+        );
         Ok((summary, warning))
     }
 
@@ -1104,43 +1171,14 @@ impl LiveChromiumBackend {
                 .await?;
         }
 
-        let _op_guard = entry.op_lock.lock().await;
-        let previous_url = {
-            let meta = entry.meta.read().await;
-            require_running_state(meta.summary.state)?;
-            meta.summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned())
-        };
+        let (nav_outcome, deferred_net_audit) = self
+            .perform_locked_navigation(&entry, &enclave_name, &auth.principal, req.action, goto_url)
+            .await;
 
-        self.execute_browser_navigation(
-            &entry,
-            &enclave_name,
-            &auth.principal,
-            req.action,
-            goto_url.as_deref(),
-            &previous_url,
-        )
-        .await?;
-
-        let actual_url = entry
-            .driver
-            .current_url()
-            .await
-            .ok()
-            .filter(|u| !u.is_empty())
-            .or(goto_url)
-            .unwrap_or(previous_url);
-        let title = entry.driver.title().await.unwrap_or_default();
-
-        let summary = {
-            let mut meta = entry.meta.write().await;
-            meta.summary.url = Some(actual_url.clone());
-            meta.summary.title = Some(title.clone());
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
-        };
+        if let Some(net_audit) = deferred_net_audit {
+            self.record_audit(net_audit).await?;
+        }
+        let (actual_url, title, summary) = nav_outcome?;
         let snapshot_rev = summary.snapshot_rev;
 
         self.emit_event(DaemonEvent::HandStateChanged {
@@ -1189,6 +1227,66 @@ impl LiveChromiumBackend {
         })
     }
 
+    async fn perform_locked_navigation(
+        &self,
+        entry: &LiveHandEntry,
+        enclave_name: &str,
+        principal: &str,
+        action: NavigateAction,
+        goto_url: Option<String>,
+    ) -> (
+        SahasraResult<(String, String, HandSummary)>,
+        Option<AuditRecord>,
+    ) {
+        let _op_guard = entry.op_lock.lock().await;
+        let previous_url = {
+            let meta = entry.meta.read().await;
+            if let Err(err) = require_running_state(meta.summary.state) {
+                return (Err(err), None);
+            }
+            meta.summary
+                .url
+                .clone()
+                .unwrap_or_else(|| "about:blank".to_owned())
+        };
+
+        let BrowserNavOutcome { result, net_audit } = self
+            .execute_browser_navigation(
+                entry,
+                enclave_name,
+                principal,
+                action,
+                goto_url.as_deref(),
+                &previous_url,
+            )
+            .await;
+
+        let outcome = match result {
+            Ok(()) => {
+                let actual_url = entry
+                    .driver
+                    .current_url()
+                    .await
+                    .ok()
+                    .filter(|u| !u.is_empty())
+                    .or(goto_url)
+                    .unwrap_or(previous_url);
+                let title = entry.driver.title().await.unwrap_or_default();
+
+                let summary = {
+                    let mut meta = entry.meta.write().await;
+                    meta.summary.url = Some(actual_url.clone());
+                    meta.summary.title = Some(title.clone());
+                    meta.summary.updated_at = Utc::now();
+                    meta.summary.clone()
+                };
+                Ok((actual_url, title, summary))
+            }
+            Err(err) => Err(err),
+        };
+        (outcome, net_audit)
+    }
+
     async fn execute_browser_navigation(
         &self,
         entry: &LiveHandEntry,
@@ -1197,32 +1295,60 @@ impl LiveChromiumBackend {
         action: NavigateAction,
         goto_url: Option<&str>,
         previous_url: &str,
-    ) -> SahasraResult<()> {
+    ) -> BrowserNavOutcome {
         match action {
             NavigateAction::Goto => {
                 let target_url = goto_url.unwrap_or("about:blank");
                 let mut events = entry.driver.client().subscribe_events();
-                entry.driver.navigate(target_url).await?;
-                wait_for_page_ready(
-                    &entry.driver,
-                    &mut events,
-                    Some(previous_url),
-                    Some(target_url),
-                )
-                .await
+                let result = match entry.driver.navigate(target_url).await {
+                    Ok(_) => {
+                        wait_for_page_ready(
+                            &entry.driver,
+                            &mut events,
+                            Some(previous_url),
+                            Some(target_url),
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
             }
             NavigateAction::Reload => {
                 let mut events = entry.driver.client().subscribe_events();
-                entry.driver.client().call("Page.reload", json!({})).await?;
-                wait_for_page_ready(&entry.driver, &mut events, Some(previous_url), None).await
+                let result = match entry.driver.client().call("Page.reload", json!({})).await {
+                    Ok(_) => {
+                        entry.driver.invalidate_snapshots().await;
+                        wait_for_page_ready(&entry.driver, &mut events, Some(previous_url), None)
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
             }
             NavigateAction::Back => {
-                self.navigate_history_step(entry, enclave_name, principal, previous_url, -1)
-                    .await
+                let outcome = self
+                    .navigate_history_step(entry, enclave_name, principal, previous_url, -1)
+                    .await;
+                if outcome.result.is_ok() {
+                    entry.driver.invalidate_snapshots().await;
+                }
+                outcome
             }
             NavigateAction::Forward => {
-                self.navigate_history_step(entry, enclave_name, principal, previous_url, 1)
-                    .await
+                let outcome = self
+                    .navigate_history_step(entry, enclave_name, principal, previous_url, 1)
+                    .await;
+                if outcome.result.is_ok() {
+                    entry.driver.invalidate_snapshots().await;
+                }
+                outcome
             }
         }
     }
@@ -1234,33 +1360,60 @@ impl LiveChromiumBackend {
         principal: &str,
         previous_url: &str,
         delta: isize,
-    ) -> SahasraResult<()> {
-        let history = entry
+    ) -> BrowserNavOutcome {
+        let history = match entry
             .driver
             .client()
             .call("Page.getNavigationHistory", json!({}))
-            .await?;
+            .await
+        {
+            Ok(history) => history,
+            Err(err) => {
+                return BrowserNavOutcome {
+                    result: Err(err),
+                    net_audit: None,
+                };
+            }
+        };
 
         let Some(current_idx) = history.get("currentIndex").and_then(Value::as_i64) else {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         };
         let Some(entries) = history.get("entries").and_then(Value::as_array) else {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         };
 
         let target_idx = current_idx + (delta as i64);
         if target_idx < 0 {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         }
         let Ok(idx) = usize::try_from(target_idx) else {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         };
         let Some(target_entry) = entries.get(idx) else {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         };
 
         let Some(entry_id) = target_entry.get("id").and_then(Value::as_i64) else {
-            return Ok(());
+            return BrowserNavOutcome {
+                result: Ok(()),
+                net_audit: None,
+            };
         };
         let target_url = target_entry
             .get("url")
@@ -1268,21 +1421,43 @@ impl LiveChromiumBackend {
             .map(str::trim)
             .filter(|u| !u.is_empty());
 
+        let mut net_audit = None;
         if let Some(url) = target_url {
-            self.enforce_network_url(enclave_name, url, Some(entry.hand_id.clone()), principal)
-                .await?;
+            match self
+                .net_guard
+                .check_url(enclave_name, url, Some(entry.hand_id.clone()), principal)
+                .await
+            {
+                Ok((_, audit_record)) => {
+                    net_audit = Some(audit_record);
+                }
+                Err((blocked, audit_record)) => {
+                    return BrowserNavOutcome {
+                        result: Err(blocked),
+                        net_audit: Some(audit_record),
+                    };
+                }
+            }
         }
 
         let mut events = entry.driver.client().subscribe_events();
-        entry
+        let result = match entry
             .driver
             .client()
             .call(
                 "Page.navigateToHistoryEntry",
                 json!({ "entryId": entry_id }),
             )
-            .await?;
-        wait_for_page_ready(&entry.driver, &mut events, Some(previous_url), target_url).await
+            .await
+        {
+            Ok(_) => {
+                entry.driver.invalidate_snapshots().await;
+                wait_for_page_ready(&entry.driver, &mut events, Some(previous_url), target_url)
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+        BrowserNavOutcome { result, net_audit }
     }
 
     async fn snapshot_inner(
@@ -1348,33 +1523,36 @@ impl LiveChromiumBackend {
             }
         }
 
-        let _op_guard = entry.op_lock.lock().await;
-        let initial_rev = {
-            let meta = entry.meta.read().await;
-            require_running_state(meta.summary.state)?;
-            meta.summary.snapshot_rev
-        };
+        let (applied, last_snapshot_rev, final_url, summary) = {
+            let _op_guard = entry.op_lock.lock().await;
+            let initial_rev = {
+                let meta = entry.meta.read().await;
+                require_running_state(meta.summary.state)?;
+                meta.summary.snapshot_rev
+            };
 
-        let (applied, last_snapshot_rev) = self
-            .execute_act_batch(&entry, &hand_id, &auth.principal, &req.actions, initial_rev)
-            .await?;
+            let (applied, last_snapshot_rev) = self
+                .execute_act_batch(&entry, &hand_id, &auth.principal, &req.actions, initial_rev)
+                .await?;
 
-        let final_url = entry
-            .driver
-            .current_url()
-            .await
-            .ok()
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| "about:blank".to_owned());
-        let final_title = entry.driver.title().await.unwrap_or_default();
+            let final_url = entry
+                .driver
+                .current_url()
+                .await
+                .ok()
+                .filter(|u| !u.is_empty())
+                .unwrap_or_else(|| "about:blank".to_owned());
+            let final_title = entry.driver.title().await.unwrap_or_default();
 
-        let summary = {
-            let mut meta = entry.meta.write().await;
-            meta.summary.url = Some(final_url.clone());
-            meta.summary.title = Some(final_title);
-            meta.summary.snapshot_rev = last_snapshot_rev;
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
+            let summary = {
+                let mut meta = entry.meta.write().await;
+                meta.summary.url = Some(final_url.clone());
+                meta.summary.title = Some(final_title);
+                meta.summary.snapshot_rev = last_snapshot_rev;
+                meta.summary.updated_at = Utc::now();
+                meta.summary.clone()
+            };
+            (applied, last_snapshot_rev, final_url, summary)
         };
 
         self.persist_hand_and_checkpoint(
@@ -1479,12 +1657,7 @@ impl LiveChromiumBackend {
         }
         let previous_state = meta.summary.state;
         let next_state = previous_state.transition_to(HandState::Paused)?;
-
-        let takeover_token = {
-            let mut store = self.store.write().await;
-            store.next_takeover_seq = store.next_takeover_seq.saturating_add(1);
-            format!("tk_{}", store.next_takeover_seq)
-        };
+        let takeover_token = self.next_takeover_token();
 
         if meta.summary.interaction_mode != InteractionMode::Takeover {
             meta.previous_interaction_mode = meta.summary.interaction_mode;
@@ -1546,9 +1719,10 @@ impl LiveChromiumBackend {
             .unwrap_or("human takeover requested")
             .to_owned();
 
-        let _op_guard = entry.op_lock.lock().await;
-        let (previous_state, takeover_token, summary, effective_url) =
-            self.apply_takeover_state(&entry).await?;
+        let (previous_state, takeover_token, summary, effective_url) = {
+            let _op_guard = entry.op_lock.lock().await;
+            self.apply_takeover_state(&entry).await?
+        };
 
         let url = summary.url.clone();
         self.emit_event(DaemonEvent::TakeoverRequested {
@@ -1608,13 +1782,11 @@ impl LiveChromiumBackend {
         })
     }
 
-    async fn resume_inner(
-        &self,
-        hand_id: HandId,
-        req: ResumeRequest,
-    ) -> SahasraResult<ResumeResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
-        let entry = self.get_hand_entry(&hand_id).await?;
+    async fn apply_resume_state(
+        entry: &LiveHandEntry,
+        hand_id: &HandId,
+        req: &ResumeRequest,
+    ) -> SahasraResult<(HandState, HandSummary, String)> {
         let _op_guard = entry.op_lock.lock().await;
 
         let previous_state = {
@@ -1628,7 +1800,7 @@ impl LiveChromiumBackend {
             Some(
                 entry
                     .driver
-                    .snapshot(&hand_id, &SnapshotRequest::default())
+                    .snapshot(hand_id, &SnapshotRequest::default())
                     .await?,
             )
         } else {
@@ -1665,6 +1837,18 @@ impl LiveChromiumBackend {
                 .unwrap_or_else(|| "about:blank".to_owned());
             (meta.summary.clone(), eff_url)
         };
+        Ok((previous_state, summary, effective_url))
+    }
+
+    async fn resume_inner(
+        &self,
+        hand_id: HandId,
+        req: ResumeRequest,
+    ) -> SahasraResult<ResumeResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+        let (previous_state, summary, effective_url) =
+            Self::apply_resume_state(&entry, &hand_id, &req).await?;
 
         let enclave_name = summary.enclave.clone();
         let interaction_mode = summary.interaction_mode;
@@ -1738,10 +1922,10 @@ impl LiveChromiumBackend {
             (entry, from)
         };
 
-        let _op_guard = entry.op_lock.lock().await;
-        terminate_live_hand(Arc::clone(&entry), Arc::clone(&self.cleanup_registry)).await;
-
         let closed_summary = {
+            let _op_guard = entry.op_lock.lock().await;
+            terminate_live_hand(Arc::clone(&entry), Arc::clone(&self.cleanup_registry)).await;
+
             let mut meta = entry.meta.write().await;
             meta.summary.state = HandState::Closed;
             meta.summary.rss_mb = 0;
@@ -2055,6 +2239,34 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 // -----------------------------------------------------------------------------
 // Launch, CDP /json/list HTTP/1.1 polling, Load Readiness, Cleanup & RSS Helpers
 // -----------------------------------------------------------------------------
+
+async fn abort_unregistered_launch(
+    reg_input: LaunchedHandRegistration,
+    spawn_guard: &mut InFlightSpawnGuard,
+    err: SahasraError,
+) -> SahasraError {
+    cleanup_unregistered_hand(
+        &reg_input.driver,
+        &reg_input.process,
+        &reg_input.profile_dir,
+    )
+    .await;
+    spawn_guard.disarm();
+    err
+}
+
+async fn active_hands_and_ram(store: &LiveStore) -> (usize, u64) {
+    let mut active_hands = 0usize;
+    let mut total_ram_mb = 0_u64;
+    for entry in store.hands.values() {
+        let meta = entry.meta.read().await;
+        if !meta.summary.state.is_terminal() {
+            active_hands += 1;
+            total_ram_mb = total_ram_mb.saturating_add(meta.summary.rss_mb);
+        }
+    }
+    (active_hands, total_ram_mb)
+}
 
 fn default_temp_enclaves_dir() -> PathBuf {
     std::env::temp_dir()
@@ -3145,6 +3357,968 @@ mod tests {
         );
 
         server.abort();
+        Ok(())
+    }
+
+    // -------------------------------------------------------------------------
+    // Regression Tests for Lock Ordering, Capacity Admission, Snapshot
+    // Invalidation, and Finalization Rollback
+    // -------------------------------------------------------------------------
+
+    static MOCK_PID_COUNTER: AtomicU64 = AtomicU64::new(900_000_000);
+
+    #[derive(Debug)]
+    struct MockCdpPageState {
+        history: Vec<(i64, String, String)>,
+        current_index: usize,
+        next_entry_id: i64,
+        reload_count: usize,
+        click_count: usize,
+    }
+
+    impl Default for MockCdpPageState {
+        fn default() -> Self {
+            Self {
+                history: vec![(1, "about:blank".to_owned(), "Blank".to_owned())],
+                current_index: 0,
+                next_entry_id: 2,
+                reload_count: 0,
+                click_count: 0,
+            }
+        }
+    }
+
+    impl MockCdpPageState {
+        fn current(&self) -> (&str, &str) {
+            self.history
+                .get(self.current_index)
+                .map_or(("about:blank", "Blank"), |(_, url, title)| {
+                    (url.as_str(), title.as_str())
+                })
+        }
+    }
+
+    fn handle_mock_cdp_eval(state: &MockCdpPageState, id: u64, expr: &str) -> Value {
+        let (url, title) = state.current();
+        if expr == "window.location.href" {
+            json!({ "id": id, "result": { "result": { "value": url } } })
+        } else if expr == "document.title" {
+            json!({ "id": id, "result": { "result": { "value": title } } })
+        } else if expr.contains("document.readyState") {
+            let payload = json!({ "readyState": "complete", "href": url }).to_string();
+            json!({ "id": id, "result": { "result": { "value": payload } } })
+        } else {
+            json!({ "id": id, "result": { "result": { "value": "ok" } } })
+        }
+    }
+
+    fn mock_ax_tree_payload(state: &MockCdpPageState, id: u64) -> Value {
+        let (url, title) = state.current();
+        json!({
+            "id": id,
+            "result": {
+                "nodes": [
+                    {
+                        "nodeId": "1",
+                        "ignored": false,
+                        "role": { "type": "role", "value": "RootWebArea" },
+                        "name": { "type": "computedString", "value": title }
+                    },
+                    {
+                        "nodeId": "2",
+                        "ignored": false,
+                        "role": { "type": "role", "value": "button" },
+                        "name": { "type": "computedString", "value": format!("Action {url}") },
+                        "backendDOMNodeId": 101,
+                        "properties": [
+                            { "name": "focusable", "value": { "type": "boolean", "value": true } }
+                        ]
+                    }
+                ]
+            }
+        })
+    }
+
+    fn handle_mock_cdp_rpc(
+        state: &mut MockCdpPageState,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> (Value, Vec<Value>) {
+        let mut events = Vec::new();
+        let response = match method {
+            "Page.enable"
+            | "DOM.enable"
+            | "Accessibility.enable"
+            | "Runtime.enable"
+            | "Network.enable"
+            | "DOM.focus"
+            | "Browser.close"
+            | "Input.dispatchKeyEvent" => json!({ "id": id, "result": {} }),
+            "Page.navigate" => {
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("about:blank")
+                    .to_owned();
+                let title = format!("Title for {url}");
+                state.history.truncate(state.current_index + 1);
+                let entry_id = state.next_entry_id;
+                state.next_entry_id += 1;
+                state.history.push((entry_id, url, title));
+                state.current_index = state.history.len().saturating_sub(1);
+                events.push(json!({ "method": "Page.loadEventFired", "params": {} }));
+                json!({ "id": id, "result": { "frameId": "F1", "loaderId": "L1" } })
+            }
+            "Page.reload" => {
+                state.reload_count += 1;
+                events.push(json!({ "method": "Page.loadEventFired", "params": {} }));
+                json!({ "id": id, "result": {} })
+            }
+            "Page.getNavigationHistory" => {
+                let entries: Vec<Value> = state
+                    .history
+                    .iter()
+                    .map(|(entry_id, url, title)| {
+                        json!({ "id": entry_id, "url": url, "title": title })
+                    })
+                    .collect();
+                let current_index = i64::try_from(state.current_index).unwrap_or(0);
+                json!({
+                    "id": id,
+                    "result": { "currentIndex": current_index, "entries": entries }
+                })
+            }
+            "Page.navigateToHistoryEntry" => {
+                if let Some(target_id) = params.get("entryId").and_then(Value::as_i64)
+                    && let Some(pos) = state
+                        .history
+                        .iter()
+                        .position(|(entry_id, _, _)| *entry_id == target_id)
+                {
+                    state.current_index = pos;
+                }
+                events.push(json!({ "method": "Page.loadEventFired", "params": {} }));
+                json!({ "id": id, "result": {} })
+            }
+            "Runtime.evaluate" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                handle_mock_cdp_eval(state, id, expr)
+            }
+            "Accessibility.getFullAXTree" => mock_ax_tree_payload(state, id),
+            "DOM.getBoxModel" => json!({
+                "id": id,
+                "result": {
+                    "model": {
+                        "content": [10.0, 20.0, 110.0, 20.0, 110.0, 60.0, 10.0, 60.0]
+                    }
+                }
+            }),
+            "Input.dispatchMouseEvent" => {
+                if params.get("type").and_then(Value::as_str) == Some("mousePressed") {
+                    state.click_count += 1;
+                }
+                json!({ "id": id, "result": {} })
+            }
+            _ => json!({
+                "id": id,
+                "error": { "code": -32601, "message": format!("unsupported mock CDP method `{method}`") }
+            }),
+        };
+        (response, events)
+    }
+
+    async fn serve_mock_cdp_ws(
+        mut socket: axum::extract::ws::WebSocket,
+        state: Arc<TokioMutex<MockCdpPageState>>,
+    ) {
+        while let Some(Ok(msg)) = socket.recv().await {
+            let axum::extract::ws::Message::Text(text) = msg else {
+                if matches!(msg, axum::extract::ws::Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(req) = serde_json::from_str::<Value>(text.as_str()) else {
+                continue;
+            };
+            let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(method) = req.get("method").and_then(Value::as_str) else {
+                continue;
+            };
+            let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+            let (response, events) = {
+                let mut guard = state.lock().await;
+                handle_mock_cdp_rpc(&mut guard, id, method, &params)
+            };
+
+            if socket
+                .send(axum::extract::ws::Message::Text(
+                    response.to_string().into(),
+                ))
+                .await
+                .is_err()
+            {
+                break;
+            }
+            for event in events {
+                if socket
+                    .send(axum::extract::ws::Message::Text(event.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn spawn_mock_cdp_server(
+        port: u16,
+        state: Arc<TokioMutex<MockCdpPageState>>,
+    ) -> SahasraResult<tokio::task::JoinHandle<()>> {
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!("failed binding mock CDP port {port}: {err}"))
+            })?;
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
+        let list_body = json!([{
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": ws_url,
+        }])
+        .to_string();
+
+        let router = axum::Router::new()
+            .route(
+                "/json/list",
+                axum::routing::get({
+                    move || {
+                        let body = list_body.clone();
+                        async move {
+                            (
+                                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                                body,
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/devtools/page/mock",
+                axum::routing::get({
+                    move |ws: axum::extract::ws::WebSocketUpgrade| {
+                        let state = Arc::clone(&state);
+                        async move { ws.on_upgrade(move |socket| serve_mock_cdp_ws(socket, state)) }
+                    }
+                }),
+            );
+
+        Ok(tokio::spawn(async move {
+            let _ = axum::serve(listener, router).await;
+        }))
+    }
+
+    #[derive(Debug)]
+    struct MockManagedProcess {
+        pid: u32,
+        cdp_endpoint: String,
+        terminated: Arc<AtomicBool>,
+        terminate_count: Arc<AtomicUsize>,
+        server_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    }
+
+    impl Drop for MockManagedProcess {
+        fn drop(&mut self) {
+            if let Some(handle) = self
+                .server_handle
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                handle.abort();
+            }
+        }
+    }
+
+    impl ManagedBrowserProcess for MockManagedProcess {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn cdp_endpoint(&self) -> Option<&str> {
+            Some(&self.cdp_endpoint)
+        }
+
+        fn try_check_exit<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = SahasraResult<Option<sahasra_runtime::ProcessExitStatus>>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                if self.terminated.load(Ordering::SeqCst) {
+                    Ok(Some(sahasra_runtime::ProcessExitStatus {
+                        code: Some(0),
+                        terminated_gracefully: true,
+                        forced_kill: false,
+                        summary: format!("mock process {} exited", self.pid),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })
+        }
+
+        fn wait_for_exit<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<sahasra_runtime::ProcessExitStatus>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                Ok(sahasra_runtime::ProcessExitStatus {
+                    code: Some(0),
+                    terminated_gracefully: true,
+                    forced_kill: false,
+                    summary: format!("mock process {} exited", self.pid),
+                })
+            })
+        }
+
+        fn terminate<'life0, 'async_trait>(
+            &'life0 self,
+            _grace_timeout: Duration,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<sahasra_runtime::ProcessExitStatus>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async move {
+                self.terminated.store(true, Ordering::SeqCst);
+                self.terminate_count.fetch_add(1, Ordering::SeqCst);
+                if let Some(handle) = self
+                    .server_handle
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    handle.abort();
+                }
+                Ok(sahasra_runtime::ProcessExitStatus {
+                    code: Some(0),
+                    terminated_gracefully: true,
+                    forced_kill: false,
+                    summary: format!("mock process {} terminated", self.pid),
+                })
+            })
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct MockCdpLauncher {
+        launch_count: Arc<AtomicUsize>,
+        terminate_count: Arc<AtomicUsize>,
+        profile_dirs: Arc<StdMutex<Vec<PathBuf>>>,
+        launch_delay: Option<Duration>,
+        launch_barrier: Option<Arc<tokio::sync::Barrier>>,
+    }
+
+    impl MockCdpLauncher {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        const fn with_launch_delay(mut self, delay: Duration) -> Self {
+            self.launch_delay = Some(delay);
+            self
+        }
+
+        fn with_launch_barrier(mut self, barrier: Arc<tokio::sync::Barrier>) -> Self {
+            self.launch_barrier = Some(barrier);
+            self
+        }
+
+        fn launch_count(&self) -> usize {
+            self.launch_count.load(Ordering::SeqCst)
+        }
+
+        fn terminate_count(&self) -> usize {
+            self.terminate_count.load(Ordering::SeqCst)
+        }
+
+        fn profile_dirs(&self) -> Vec<PathBuf> {
+            self.profile_dirs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl ProcessLauncher for MockCdpLauncher {
+        fn launch<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            spec: &'life1 BrowserLaunchSpec,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<Box<dyn ManagedBrowserProcess>>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let port = spec.remote_debugging_port;
+            let profile_dir = spec.user_data_dir.clone();
+            Box::pin(async move {
+                self.launch_count.fetch_add(1, Ordering::SeqCst);
+                self.profile_dirs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(profile_dir);
+
+                if let Some(barrier) = &self.launch_barrier {
+                    let _ = barrier.wait().await;
+                }
+                if let Some(delay) = self.launch_delay {
+                    tokio::time::sleep(delay).await;
+                }
+
+                let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
+                let server_handle = spawn_mock_cdp_server(port, state).await?;
+                let pid = u32::try_from(MOCK_PID_COUNTER.fetch_add(1, Ordering::SeqCst))
+                    .unwrap_or(900_000_000);
+                let proc_handle = MockManagedProcess {
+                    pid,
+                    cdp_endpoint: format!("http://127.0.0.1:{port}"),
+                    terminated: Arc::new(AtomicBool::new(false)),
+                    terminate_count: Arc::clone(&self.terminate_count),
+                    server_handle: StdMutex::new(Some(server_handle)),
+                };
+                Ok(Box::new(proc_handle) as Box<dyn ManagedBrowserProcess>)
+            })
+        }
+    }
+
+    #[derive(Debug)]
+    struct FailingActionAuditSink {
+        failing_action: &'static str,
+    }
+
+    impl AuditSink for FailingActionAuditSink {
+        fn record<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            event: &'life1 AuditRecord,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SahasraError>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let matches_action = event.action == self.failing_action;
+            Box::pin(async move {
+                if matches_action {
+                    Err(SahasraError::Internal(format!(
+                        "simulated audit sink failure on `{}`",
+                        self.failing_action
+                    )))
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+
+    fn test_config_with_stub_chromium(
+        max_concurrent_hands: usize,
+        max_ram_mb: u64,
+    ) -> Result<GlobalConfig, Box<dyn std::error::Error>> {
+        let stub_bin = std::env::current_exe()?;
+        Ok(GlobalConfig {
+            chromium_bin: Some(stub_bin.to_string_lossy().into_owned()),
+            max_concurrent_hands,
+            max_ram_mb,
+            ..GlobalConfig::default()
+        })
+    }
+
+    fn create_req(name: &str, url: Option<&str>) -> CreateHandRequest {
+        CreateHandRequest {
+            name: name.to_owned(),
+            enclave: "default".to_owned(),
+            url: url.map(ToOwned::to_owned),
+            engine_mode: EngineMode::Full,
+            interaction_mode: InteractionMode::Headless,
+        }
+    }
+
+    fn assert_race_takeover_outcome(
+        iter: usize,
+        res: SahasraResult<TakeoverResponse>,
+    ) -> TestResult {
+        match res {
+            Ok(resp) => {
+                assert_eq!(resp.state, HandState::Paused);
+                assert!(resp.takeover_token.starts_with("tk_"));
+                Ok(())
+            }
+            Err(
+                SahasraError::HandNotFound(_)
+                | SahasraError::InvalidStateTransition {
+                    from: HandState::Closed,
+                    ..
+                },
+            ) => Ok(()),
+            Err(unexpected) => Err(format!(
+                "unexpected takeover error during race iteration {iter}: {unexpected}"
+            )
+            .into()),
+        }
+    }
+
+    fn assert_race_nav_outcome(iter: usize, res: SahasraResult<NavigateResponse>) -> TestResult {
+        match res {
+            Ok(_)
+            | Err(
+                SahasraError::HandNotFound(_)
+                | SahasraError::InvalidStateTransition { .. }
+                | SahasraError::ProtocolError(_),
+            ) => Ok(()),
+            Err(unexpected) => Err(format!(
+                "unexpected navigate error during race iteration {iter}: {unexpected}"
+            )
+            .into()),
+        }
+    }
+
+    async fn run_takeover_delete_race_iteration(
+        backend: &Arc<LiveChromiumBackend>,
+        iter: usize,
+    ) -> TestResult {
+        let summary = backend
+            .create_hand(create_req(
+                &format!("race-{iter}"),
+                Some("https://example.com/start"),
+            ))
+            .await?;
+        let hand_id = summary.hand_id;
+
+        let include_history_nav = iter.is_multiple_of(4);
+        if include_history_nav {
+            let _ = backend
+                .navigate(
+                    &hand_id,
+                    NavigateRequest {
+                        action: NavigateAction::Goto,
+                        url: Some("https://example.com/next".to_owned()),
+                    },
+                )
+                .await?;
+        }
+
+        let start_gate = Arc::new(tokio::sync::Barrier::new(if include_history_nav {
+            3
+        } else {
+            2
+        }));
+
+        let takeover_task = {
+            let b = Arc::clone(backend);
+            let id = hand_id.clone();
+            let gate = Arc::clone(&start_gate);
+            tokio::spawn(async move {
+                let _ = gate.wait().await;
+                b.takeover(
+                    &id,
+                    TakeoverRequest {
+                        reason: Some("concurrent stress".to_owned()),
+                    },
+                )
+                .await
+            })
+        };
+
+        let delete_task = {
+            let b = Arc::clone(backend);
+            let id = hand_id.clone();
+            let gate = Arc::clone(&start_gate);
+            tokio::spawn(async move {
+                let _ = gate.wait().await;
+                b.delete_hand(&id).await
+            })
+        };
+
+        let nav_task = include_history_nav.then(|| {
+            let b = Arc::clone(backend);
+            let id = hand_id.clone();
+            let gate = Arc::clone(&start_gate);
+            tokio::spawn(async move {
+                let _ = gate.wait().await;
+                b.navigate(
+                    &id,
+                    NavigateRequest {
+                        action: NavigateAction::Back,
+                        url: None,
+                    },
+                )
+                .await
+            })
+        });
+
+        let (takeover_res, delete_res) = tokio::join!(takeover_task, delete_task);
+        if let Some(task) = nav_task {
+            assert_race_nav_outcome(iter, task.await?)?;
+        }
+
+        let deleted = delete_res??;
+        assert_eq!(deleted.state, HandState::Closed);
+        assert_race_takeover_outcome(iter, takeover_res?)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_takeover_and_delete_hand_never_deadlocks() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(8, 4096)?;
+        let launcher = Arc::new(MockCdpLauncher::new());
+        let backend = Arc::new(
+            LiveChromiumBackend::new(cfg, "/tmp/live-deadlock-test.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves"))
+                .with_launcher(launcher),
+        );
+
+        let stress = async {
+            for iter in 0..40_usize {
+                run_takeover_delete_race_iteration(&backend, iter).await?;
+            }
+            Ok::<(), Box<dyn std::error::Error>>(())
+        };
+
+        tokio::time::timeout(Duration::from_secs(15), stress)
+            .await
+            .map_err(|_| "deadlock detected: concurrent takeover/delete_hand timed out")??;
+
+        assert!(backend.store.read().await.hands.is_empty());
+        assert!(
+            backend
+                .cleanup_registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_create_hand_respects_max_concurrent_hands_without_toctou() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(1, 4096)?;
+        let launcher =
+            Arc::new(MockCdpLauncher::new().with_launch_delay(Duration::from_millis(80)));
+        let backend = Arc::new(
+            LiveChromiumBackend::new(cfg, "/tmp/live-capacity-race.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves"))
+                .with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>),
+        );
+
+        let callers = 6_usize;
+        let gate = Arc::new(tokio::sync::Barrier::new(callers));
+        let mut tasks = Vec::with_capacity(callers);
+        for idx in 0..callers {
+            let b = Arc::clone(&backend);
+            let g = Arc::clone(&gate);
+            tasks.push(tokio::spawn(async move {
+                let _ = g.wait().await;
+                b.create_hand(create_req(&format!("worker-{idx}"), None))
+                    .await
+            }));
+        }
+
+        let mut successes = 0_usize;
+        let mut budget_errors = 0_usize;
+        for task in tasks {
+            match task.await? {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::RamBudgetExceeded);
+                    budget_errors += 1;
+                }
+            }
+        }
+
+        assert_eq!(successes, 1, "exactly one concurrent create_hand must win");
+        assert_eq!(budget_errors, callers - 1);
+        assert_eq!(launcher.launch_count(), 1);
+        assert_eq!(backend.store.read().await.hands.len(), 1);
+        assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn register_launched_hand_recheck_cleans_up_when_capacity_exceeded() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        // Allow 2 concurrent admissions while RAM is 0, but set max_ram_mb == single Full estimate
+        // (160 MiB) so once the first hand registers with rss_mb >= 1, the second hand exceeds the
+        // budget on the register_launched_hand re-check and must be cleaned up.
+        let cfg = test_config_with_stub_chromium(2, FULL_ENGINE_ESTIMATED_RAM_MB)?;
+        let launch_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let launcher = Arc::new(MockCdpLauncher::new().with_launch_barrier(launch_barrier));
+        let backend = Arc::new(
+            LiveChromiumBackend::new(cfg, "/tmp/live-register-recheck.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves"))
+                .with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>),
+        );
+
+        let b1 = Arc::clone(&backend);
+        let b2 = Arc::clone(&backend);
+        let t1 = tokio::spawn(async move { b1.create_hand(create_req("first", None)).await });
+        let t2 = tokio::spawn(async move { b2.create_hand(create_req("second", None)).await });
+
+        let (r1, r2) = tokio::join!(t1, t2);
+        let outcomes = [r1?, r2?];
+        let mut successes = 0_usize;
+        let mut rejected = 0_usize;
+        for outcome in outcomes {
+            match outcome {
+                Ok(_) => successes += 1,
+                Err(err) => {
+                    assert_eq!(err.code(), ErrorCode::RamBudgetExceeded);
+                    rejected += 1;
+                }
+            }
+        }
+
+        assert_eq!(successes, 1);
+        assert_eq!(rejected, 1);
+        assert_eq!(launcher.launch_count(), 2);
+        assert_eq!(
+            launcher.terminate_count(),
+            1,
+            "rejected launch must terminate its spawned process"
+        );
+        assert_eq!(backend.store.read().await.hands.len(), 1);
+        assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+
+        let dirs = launcher.profile_dirs();
+        assert_eq!(dirs.len(), 2);
+        let deleted_dirs = dirs.iter().filter(|dir| !dir.exists()).count();
+        assert_eq!(
+            deleted_dirs, 1,
+            "rejected launch must delete its isolated profile directory"
+        );
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    async fn assert_navigation_invalidates_handle(
+        backend: &LiveChromiumBackend,
+        hand_id: &HandId,
+        action: NavigateAction,
+        expected_url: &str,
+    ) -> TestResult {
+        let snap_before = backend
+            .snapshot(hand_id, SnapshotRequest::default())
+            .await?;
+        let stale_handle = snap_before
+            .nodes
+            .first()
+            .ok_or("expected button node before navigation")?
+            .handle
+            .clone();
+
+        let nav = backend
+            .navigate(hand_id, NavigateRequest { action, url: None })
+            .await?;
+        assert_eq!(nav.url, expected_url);
+
+        let Err(err) = backend
+            .act(
+                hand_id,
+                ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: stale_handle,
+                    }],
+                },
+            )
+            .await
+        else {
+            return Err(format!(
+                "expected prior handle to be invalidated after `{}`",
+                navigate_action_label(action)
+            )
+            .into());
+        };
+        assert!(
+            err.to_string()
+                .contains(sahasra_proto::STALE_ELEMENT_REF_CODE),
+            "expected STALE_ELEMENT_REF after `{}`, got: {err}",
+            navigate_action_label(action)
+        );
+
+        let snap_after = backend
+            .snapshot(hand_id, SnapshotRequest::default())
+            .await?;
+        let fresh_handle = snap_after
+            .nodes
+            .first()
+            .ok_or("expected button node after navigation")?
+            .handle
+            .clone();
+        let act_ok = backend
+            .act(
+                hand_id,
+                ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: fresh_handle,
+                    }],
+                },
+            )
+            .await?;
+        assert_eq!(act_ok.applied, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn navigate_reload_back_and_forward_invalidate_snapshot_handles() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(4, 4096)?;
+        let launcher = Arc::new(MockCdpLauncher::new());
+        let backend = LiveChromiumBackend::new(cfg, "/tmp/live-nav-invalidate.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(launcher);
+
+        let created = backend
+            .create_hand(create_req("nav-hand", Some("https://example.com/page1")))
+            .await?;
+        let hand_id = created.hand_id;
+
+        let _ = backend
+            .navigate(
+                &hand_id,
+                NavigateRequest {
+                    action: NavigateAction::Goto,
+                    url: Some("https://example.com/page2".to_owned()),
+                },
+            )
+            .await?;
+
+        let snap1 = backend
+            .snapshot(&hand_id, SnapshotRequest::default())
+            .await?;
+        let handle1 = snap1
+            .nodes
+            .first()
+            .ok_or("expected button node in snapshot 1")?
+            .handle
+            .clone();
+        let _ = backend
+            .act(
+                &hand_id,
+                ActRequest {
+                    actions: vec![ActKind::Click { handle: handle1 }],
+                },
+            )
+            .await?;
+
+        for (action, expected_url) in [
+            (NavigateAction::Reload, "https://example.com/page2"),
+            (NavigateAction::Back, "https://example.com/page1"),
+            (NavigateAction::Forward, "https://example.com/page2"),
+        ] {
+            assert_navigation_invalidates_handle(&backend, &hand_id, action, expected_url).await?;
+        }
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn create_hand_rolls_back_and_terminates_process_when_finalize_audit_fails() -> TestResult
+    {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(4, 4096)?;
+        let launcher = Arc::new(MockCdpLauncher::new());
+        let failing_sink: Arc<dyn AuditSink> = Arc::new(FailingActionAuditSink {
+            failing_action: "hand.create",
+        });
+        let backend = LiveChromiumBackend::new(cfg, "/tmp/live-finalize-rollback.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>)
+            .with_audit_sink(failing_sink);
+
+        let Err(err) = backend
+            .create_hand(create_req("rollback-hand", Some("https://example.com")))
+            .await
+        else {
+            return Err("expected create_hand to fail when hand.create audit fails".into());
+        };
+        assert!(
+            err.to_string()
+                .contains("simulated audit sink failure on `hand.create`"),
+            "unexpected error: {err}"
+        );
+
+        assert!(backend.store.read().await.hands.is_empty());
+        assert!(
+            backend
+                .cleanup_registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(launcher.launch_count(), 1);
+        assert_eq!(
+            launcher.terminate_count(),
+            1,
+            "terminate must be called on spawned process during rollback"
+        );
+
+        let dirs = launcher.profile_dirs();
+        assert_eq!(dirs.len(), 1);
+        assert!(
+            !dirs[0].exists(),
+            "profile directory `{}` must be deleted during rollback",
+            dirs[0].display()
+        );
+
+        backend.shutdown().await;
         Ok(())
     }
 }
