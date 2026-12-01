@@ -1,0 +1,85 @@
+# Sahasra Swarm Manifest — 6-Hand Parallel Competitor & Ecosystem Research
+# Copy to: ~/.sahasra/swarms/competitor-research.toml (or pass directly to `sahasra swarm --task`)
+# Schema validated by `sahasra_core::config::SwarmTaskFile` (deny_unknown_fields)
+# and `sahasra_core::protocol::ActKind` (`#[serde(tag = "kind", rename_all = "snake_case")]`).
+
+schema_version = 1
+
+[swarm]
+name = "competitor-research"
+description = "Parallel 6-Hand research sweep across browser automation runtimes, protocols, and desktop shells"
+default_enclave = "work"
+concurrency = 6
+engine_mode = "full"
+interaction_mode = "observe"
+policy = "autonomous"
+max_ram_budget_mb = 3072
+timeout_secs = 180
+retry_max = 1
+
+[[tasks]]
+id = "t1"
+name = "playwright-overview"
+url = "https://playwright.dev/"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "eval", expression = "({ title: document.title, h1: document.querySelector('h1')?.textContent?.trim() ?? '' })" },
+]
+
+[[tasks]]
+id = "t2"
+name = "puppeteer-docs"
+url = "https://pptr.dev/"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "key", key = "PageDown" },
+  { kind = "eval", expression = "({ title: document.title, url: location.href })" },
+]
+
+[[tasks]]
+id = "t3"
+name = "cdp-protocol-spec"
+url = "https://chromedevtools.github.io/devtools-protocol/"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "navigate", url = "https://chromedevtools.github.io/devtools-protocol/tot/Page/" },
+  { kind = "eval", expression = "document.title" },
+]
+
+[[tasks]]
+id = "t4"
+name = "tauri-v2-architecture"
+url = "https://tauri.app/"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "click", handle = "@h4:e1" },
+  { kind = "wait_ms", ms = 300 },
+  { kind = "eval", expression = "document.title" },
+]
+
+[[tasks]]
+id = "t5"
+name = "mcp-specification"
+url = "https://modelcontextprotocol.io/"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "type", handle = "@h5:e2", text = "tools", submit = true },
+  { kind = "wait_ms", ms = 400 },
+  { kind = "eval", expression = "({ title: document.title, url: location.href })" },
+]
+
+[[tasks]]
+id = "t6"
+name = "rust-tooling-reference"
+enclave = "supervised-ops"
+url = "https://www.rust-lang.org/tools"
+timeout_secs = 60
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "eval", expression = "({ title: document.title, links: document.querySelectorAll('a').length })" },
+]

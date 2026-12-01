@@ -12,6 +12,7 @@ import {
 import {
   defaultDaemonConfig,
   fetchLiveDaemonSnapshot,
+  isTauriRuntime,
   requestLiveResume,
   requestLiveTakeover,
   type DaemonClientConfig,
@@ -135,9 +136,12 @@ export function App() {
       setLiveError(null);
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to reach sahasrad';
+      const endpointLabel = isTauriRuntime()
+        ? 'local UDS socket'
+        : `${daemonConfig.baseUrl}/v1/health`;
       setConnectionState('offline');
       setLiveError(
-        `Daemon unreachable at ${daemonConfig.baseUrl}/v1/health (${message}). Showing cached state.`
+        `Daemon unreachable via ${endpointLabel} (${message}). Showing cached state.`
       );
     }
   }, [daemonConfig]);
@@ -389,7 +393,7 @@ export function App() {
   );
 
   const handleWakeHand = useCallback(
-    (handId: string) => {
+    async (handId: string) => {
       const target = hands.find((h) => h.hand_id === handId);
       if (!target) {
         return;
@@ -425,8 +429,18 @@ export function App() {
           reason: 'Session Resume checkpoint restored',
         },
       });
+
+      if (dataSourceMode === 'live' && connectionState === 'online') {
+        try {
+          await requestLiveResume(daemonConfig, handId, '', true);
+        } catch (err) {
+          setLiveError(
+            err instanceof Error ? `Wake API warning: ${err.message}` : 'Wake API failed'
+          );
+        }
+      }
     },
-    [hands, pushEvent]
+    [hands, dataSourceMode, connectionState, daemonConfig, pushEvent]
   );
 
   const handleTogglePauseAll = useCallback(() => {
@@ -613,7 +627,9 @@ export function App() {
             void handleResume(handId, note, refresh);
           }}
           onDismissTakeoverModal={() => setFocusedTakeoverHandId(null)}
-          onWakeHand={handleWakeHand}
+          onWakeHand={(handId) => {
+            void handleWakeHand(handId);
+          }}
           onTogglePauseAll={handleTogglePauseAll}
           onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
         />

@@ -1,0 +1,45 @@
+# Sahasra Enclave Configuration — Personal Human-Only Vault
+# Copy to: ~/.sahasra/enclaves/personal-human-only/enclave.toml
+# Schema validated by `sahasra_core::config::EnclaveConfig` (deny_unknown_fields).
+#
+# Security invariants enforced by `DefaultPolicyHook`:
+# 1. `mode = "human_only"` hides this Enclave completely from `CallerSource::McpAgent`
+#    and `CallerSource::ExternalApi` (invisible in `hand_list`, denied on direct access).
+# 2. `strict_isolation = true` unconditionally forces `effective_shared_asset_cache() == false`.
+# 3. `allow_multi_cursor = false` is mandatory for `human_only` Enclaves.
+
+schema_version = 1
+
+[enclave]
+name = "personal-human-only"
+description = "Strictly human-only enclave invisible to MCP agents and external automation APIs"
+tags = ["personal", "sensitive", "human-only"]
+locale = "en-US"
+timezone = "UTC"
+
+[engine]
+engine_mode = "full"
+driver = "chromium"
+interaction_mode = "takeover"
+migration_policy = "forbid"
+ram_limit_mb = 1024
+idle_hibernate_secs = 300
+pin = false
+
+[network]
+isolation_level = "l2"
+routing_mode = "direct"
+strict_isolation = true
+shared_asset_cache = false
+disable_non_proxied_udp = true
+preflight_check = false
+allow_domains = []
+deny_domains = []
+audit_log = "metadata"
+
+[policy]
+mode = "human_only"
+pause_on_urls = []
+pause_on_actions = []
+allow_multi_cursor = false
+allow_multi_cursor_under_strict_isolation = false
