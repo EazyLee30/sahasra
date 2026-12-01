@@ -805,10 +805,685 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.gates.find((g) => g.gateId === 'BG-03')?.status).toBe('SKIP');
       expect(report.gates.find((g) => g.gateId === 'BG-06')?.status).toBe('SKIP');
 
+      // BG-01 and BG-02 gracefully SKIP Eco metrics when daemon falls back to full engine
+      const bg01Mvp = report.gates.find((g) => g.gateId === 'BG-01');
+      expect(bg01Mvp?.status).toBe('PASS');
+      expect(bg01Mvp?.checks.find((c) => c.metric === 'eco_speedup_ratio')?.status).toBe('SKIP');
+      const bg02Mvp = report.gates.find((g) => g.gateId === 'BG-02');
+      expect(bg02Mvp?.status).toBe('PASS');
+      expect(bg02Mvp?.checks.find((c) => c.metric === 'eco_to_full_rss_ratio_pct')?.status).toBe(
+        'SKIP',
+      );
+
+      // BG-07 gracefully skips fail-closed when proxy endpoints return 404 while still measuring /v1/audit
+      const bg07Mvp = report.gates.find((g) => g.gateId === 'BG-07');
+      expect(bg07Mvp?.status).toBe('PASS');
+      expect(bg07Mvp?.metrics['audit_overhead_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg07Mvp?.metrics['fail_closed_block_rate_pct']).toBeUndefined();
+      expect(bg07Mvp?.metrics['fail_closed_escaped_bytes']).toBeUndefined();
+      expect(
+        bg07Mvp?.checks.find((c) => c.metric === 'fail_closed_block_rate_pct')?.status,
+      ).toBe('SKIP');
+      expect(
+        bg07Mvp?.checks.find((c) => c.metric === 'fail_closed_escaped_bytes')?.status,
+      ).toBe('SKIP');
+
       // All temporary Hands created during daemon probe were cleaned up
       expect(activeHands.size).toBe(0);
       expect(authSeenCount).toBeGreaterThan(10);
     } finally {
+      mockDaemon.stop(true);
+    }
+  });
+
+  test('end-to-end daemon mode runs all 7 gates BG-01..BG-07 against a full Phase 4–6 mock sahasrad with zero skips', async () => {
+    const daemonToken = 'daemon-phase456-token-02';
+    interface MockHandState {
+      handId: string;
+      name: string;
+      enclave: string;
+      engineMode: 'full' | 'eco';
+      engine: 'chromium' | 'lightpanda';
+      interactionMode: 'headless' | 'takeover';
+      state: 'running' | 'paused' | 'hibernated';
+      url: string;
+      rssMb: number;
+      pid: number | null;
+      rev: number;
+    }
+
+    const activeHands = new Map<string, MockHandState>();
+    const activeProxies = new Map<string, { server: BunServer; port: number; listenAddr: string }>();
+
+    let handSeq = 0;
+    let authSeenCount = 0;
+    let fullHandsCreated = 0;
+    let ecoHandsCreated = 0;
+    let hibernateCount = 0;
+    let resumeFromHibernateCount = 0;
+    let migrateEcoToFullCount = 0;
+    let migrateFullToEcoCount = 0;
+    let proxyStartCount = 0;
+    let proxyStatusCount = 0;
+    let proxyStopCount = 0;
+    let proxyLiveProbeCount = 0;
+
+    const toHandSummary = (hand: MockHandState) => ({
+      hand_id: hand.handId,
+      name: hand.name,
+      enclave: hand.enclave,
+      kind: 'browser' as const,
+      engine_mode: hand.engineMode,
+      engine: hand.engine,
+      interaction_mode: hand.interactionMode,
+      state: hand.state,
+      url: hand.url,
+      title: 'Fixture Page',
+      rss_mb: hand.rssMb,
+      pid: hand.pid,
+      snapshot_rev: hand.rev,
+      created_at: '2026-12-01T15:00:00.000Z',
+      updated_at: '2026-12-01T15:00:00.000Z',
+    });
+
+    const mockDaemon = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (req.headers.get('authorization') === `Bearer ${daemonToken}`) {
+          authSeenCount += 1;
+        }
+
+        const wrap = <T>(data: T, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_mock_phase456' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (req.method === 'GET' && url.pathname === '/v1/health') {
+          let handsRss = 0;
+          for (const h of activeHands.values()) {
+            handsRss += h.rssMb;
+          }
+          return wrap({
+            status: 'ok',
+            version: '0.5.0-mock',
+            pid: 9999,
+            uptime_secs: 120,
+            edition: 'community',
+            active_hands: activeHands.size,
+            total_rss_mb: 120 + handsRss,
+            max_ram_mb: 2048,
+            socket_path: '/tmp/mock-sahasrad-phase456.sock',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands') {
+          const body = (await req.json()) as {
+            name: string;
+            enclave?: string;
+            url?: string;
+            engine_mode?: 'full' | 'eco';
+            engine?: 'chromium' | 'lightpanda';
+          };
+          const engineMode: 'full' | 'eco' = body.engine_mode === 'eco' ? 'eco' : 'full';
+          if (engineMode === 'full') {
+            fullHandsCreated += 1;
+            // Realistic cold Chromium spawn delay so Eco vs Full speedup cleanly exceeds 3.5x.
+            await Bun.sleep(22);
+          } else {
+            ecoHandsCreated += 1;
+            await Bun.sleep(1);
+          }
+
+          handSeq += 1;
+          const handId = `h${handSeq}`;
+          const hand: MockHandState = {
+            handId,
+            name: body.name,
+            enclave: body.enclave ?? 'default',
+            engineMode,
+            engine: engineMode === 'eco' ? 'lightpanda' : 'chromium',
+            interactionMode: 'headless',
+            state: 'running',
+            url: body.url ?? 'about:blank',
+            rssMb: engineMode === 'eco' ? 32 : 160,
+            pid: 20000 + handSeq,
+            rev: 1,
+          };
+          activeHands.set(handId, hand);
+          return wrap(toHandSummary(hand), 201);
+        }
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          !url.pathname.slice('/v1/hands/'.length).includes('/')
+        ) {
+          const handId = url.pathname.slice('/v1/hands/'.length);
+          const hand = activeHands.get(handId);
+          if (hand) {
+            return wrap(toHandSummary(hand));
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/navigate')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/navigate'.length);
+          const body = (await req.json()) as { url: string };
+          const hand = activeHands.get(handId);
+          if (hand) {
+            hand.url = body.url;
+            hand.rev += 1;
+          }
+          return wrap({
+            hand_id: handId,
+            applied: 1,
+            url: body.url,
+            snapshot_rev: hand?.rev ?? 2,
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/act')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/act'.length);
+          const body = (await req.json()) as { actions?: unknown[] };
+          const hand = activeHands.get(handId);
+          if (hand) {
+            hand.rev += 1;
+          }
+          return wrap({
+            hand_id: handId,
+            applied: body.actions?.length ?? 0,
+            snapshot_rev: hand?.rev ?? 2,
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/snapshot')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/snapshot'.length);
+          const body = (await req.json()) as { mode?: 'full' | 'diff' };
+          const hand = activeHands.get(handId);
+          const pagePath =
+            hand && hand.url.startsWith('http') ? new URL(hand.url).pathname : '/docs';
+          const fixture = getFixtureByPath(pagePath) ?? getFixturePage('static-docs');
+          const isDiff = body.mode === 'diff';
+          return wrap({
+            hand_id: handId,
+            rev: hand?.rev ?? 2,
+            url: hand?.url ?? 'http://127.0.0.1/docs',
+            title: fixture.title,
+            changed: true,
+            mode: isDiff ? 'diff' : 'full',
+            nodes: fixture.interactiveNodes.map((n) => ({
+              handle: n.handle,
+              role: n.role,
+              name: n.name,
+              value: n.value ?? null,
+              focusable: n.focusable,
+            })),
+            removed_handles: [],
+            text: isDiff ? fixture.mutatedCompactDiffText : fixture.compactSnapshotText,
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/hibernate')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/hibernate'.length);
+          const hand = activeHands.get(handId);
+          hibernateCount += 1;
+          const previousState = hand?.state ?? 'running';
+          const freedRssMb = hand?.rssMb ?? 160;
+          if (hand) {
+            hand.state = 'hibernated';
+            hand.rssMb = 0;
+            hand.pid = null;
+          }
+          const origin =
+            hand && hand.url.startsWith('http') ? new URL(hand.url).origin : 'http://127.0.0.1';
+          const domain =
+            hand && hand.url.startsWith('http') ? new URL(hand.url).hostname : '127.0.0.1';
+          return wrap({
+            hand_id: handId,
+            state: 'hibernated',
+            previous_state: previousState,
+            rss_mb: 0,
+            pid: null,
+            child_processes: 0,
+            freed_rss_mb: freedRssMb,
+            checkpoint_saved: true,
+            checkpoint_path: `/tmp/checkpoints/${handId}.json`,
+            checkpoint: {
+              schema_version: 1,
+              hand_id: handId,
+              name: hand?.name ?? handId,
+              enclave: hand?.enclave ?? 'default',
+              engine_mode: hand?.engineMode ?? 'full',
+              engine: hand?.engine ?? 'chromium',
+              url: hand?.url ?? null,
+              title: 'Fixture Page',
+              snapshot_rev: hand?.rev ?? 1,
+              cookies_manifest: [
+                {
+                  domain,
+                  name: 'sahasra_bench_session',
+                  path: '/',
+                  secure: false,
+                  http_only: true,
+                  expires_at: null,
+                },
+                {
+                  domain,
+                  name: 'sahasra_csrf',
+                  path: '/',
+                  secure: false,
+                  http_only: false,
+                  expires_at: null,
+                },
+              ],
+              storage_manifest: [
+                {
+                  origin,
+                  local_storage_keys: ['sahasra_checkout_step', 'sahasra_promo_code', 'enclave'],
+                  session_storage_keys: ['mfa_nonce'],
+                },
+              ],
+              metadata: { reason: 'bench-bg03' },
+              hibernated_at: '2026-12-01T15:01:00.000Z',
+            },
+            url: hand?.url ?? null,
+            title: 'Fixture Page',
+            engine_mode: hand?.engineMode ?? 'full',
+            engine: hand?.engine ?? 'chromium',
+            hibernated_at: '2026-12-01T15:01:00.000Z',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/migrate')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/migrate'.length);
+          const body = (await req.json()) as {
+            target_mode: 'full' | 'eco';
+            target_engine?: 'chromium' | 'lightpanda';
+          };
+          const hand = activeHands.get(handId);
+          const sourceMode: 'full' | 'eco' = hand?.engineMode ?? 'eco';
+          const sourceEngine: 'chromium' | 'lightpanda' =
+            hand?.engine ?? (sourceMode === 'eco' ? 'lightpanda' : 'chromium');
+          const targetMode: 'full' | 'eco' = body.target_mode;
+          const targetEngine: 'chromium' | 'lightpanda' =
+            body.target_engine ?? (targetMode === 'eco' ? 'lightpanda' : 'chromium');
+
+          if (sourceMode === 'eco' && targetMode === 'full') {
+            migrateEcoToFullCount += 1;
+          } else if (sourceMode === 'full' && targetMode === 'eco') {
+            migrateFullToEcoCount += 1;
+          }
+
+          if (hand) {
+            hand.engineMode = targetMode;
+            hand.engine = targetEngine;
+            hand.rssMb = targetMode === 'eco' ? 32 : 160;
+            hand.rev += 1;
+          }
+
+          const currentUrl = hand?.url ?? 'http://127.0.0.1/docs';
+          const pathname = currentUrl.startsWith('http') ? new URL(currentUrl).pathname : '/docs';
+          const warnings: string[] = [];
+          const nonMigratable: string[] = [];
+          if (pathname === '/spa') {
+            warnings.push('js_heap_not_migrated');
+          } else if (pathname === '/stress') {
+            warnings.push(
+              'js_heap_not_migrated',
+              'indexeddb_not_migrated',
+              'service_worker_not_migrated',
+            );
+            nonMigratable.push('indexeddb_not_migrated', 'service_worker_not_migrated');
+          }
+
+          return wrap({
+            hand_id: handId,
+            source_mode: sourceMode,
+            target_mode: targetMode,
+            source_engine: sourceEngine,
+            target_engine: targetEngine,
+            migrated: true,
+            url: currentUrl,
+            url_preserved: true,
+            cookies_migrated: 2,
+            cookies_total: 2,
+            local_storage_keys_migrated: 3,
+            local_storage_keys_total: 3,
+            runtime_rehydrated: true,
+            warnings,
+            non_migratable_items: nonMigratable,
+            elapsed_ms: 4.2,
+            ...(hand ? { hand: toHandSummary(hand) } : {}),
+            migrated_at: '2026-12-01T15:02:00.000Z',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/takeover')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/takeover'.length);
+          const hand = activeHands.get(handId);
+          if (hand) {
+            hand.state = 'paused';
+            hand.interactionMode = 'takeover';
+          }
+          return wrap(
+            hand
+              ? toHandSummary(hand)
+              : {
+                  hand_id: handId,
+                  name: handId,
+                  enclave: 'default',
+                  kind: 'browser',
+                  engine_mode: 'full',
+                  engine: 'chromium',
+                  interaction_mode: 'takeover',
+                  state: 'paused',
+                  url: null,
+                  title: 'Takeover',
+                  rss_mb: 160,
+                  pid: 20001,
+                  snapshot_rev: 1,
+                  created_at: '2026-12-01T15:00:00.000Z',
+                  updated_at: '2026-12-01T15:00:00.000Z',
+                },
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/resume')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/resume'.length);
+          const body = (await req.json().catch(() => ({}))) as { from_hibernate?: boolean };
+          const hand = activeHands.get(handId);
+          const wasHibernated = hand?.state === 'hibernated' || body.from_hibernate === true;
+          const previousState = hand?.state ?? (wasHibernated ? 'hibernated' : 'paused');
+          if (wasHibernated) {
+            resumeFromHibernateCount += 1;
+          }
+          if (hand) {
+            hand.state = 'running';
+            hand.interactionMode = 'headless';
+            hand.rssMb = hand.engineMode === 'eco' ? 32 : 160;
+            hand.pid = 21000 + handSeq;
+            hand.rev += 1;
+          }
+          return wrap({
+            ...(hand
+              ? toHandSummary(hand)
+              : {
+                  hand_id: handId,
+                  name: handId,
+                  enclave: 'default',
+                  kind: 'browser',
+                  engine_mode: 'full',
+                  engine: 'chromium',
+                  interaction_mode: 'headless',
+                  state: 'running',
+                  url: null,
+                  title: 'Resumed',
+                  rss_mb: 160,
+                  pid: 21001,
+                  snapshot_rev: 2,
+                  created_at: '2026-12-01T15:00:00.000Z',
+                  updated_at: '2026-12-01T15:00:00.000Z',
+                }),
+            previous_state: previousState,
+            restored_from_checkpoint: wasHibernated,
+            ...(wasHibernated
+              ? {
+                  cookies_restored: 2,
+                  cookies_expected: 2,
+                  local_storage_restored: 3,
+                  local_storage_expected: 3,
+                  cookie_url_recovery_pct: 100,
+                  local_storage_recovery_pct: 100,
+                }
+              : {}),
+          });
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/hands/')) {
+          const handId = url.pathname.slice('/v1/hands/'.length);
+          const hand = activeHands.get(handId);
+          activeHands.delete(handId);
+          return wrap({
+            hand_id: handId,
+            state: 'closed',
+            closed: true,
+            freed_rss_mb: hand?.rssMb ?? 160,
+          });
+        }
+
+        const proxyMatch = /^\/v1\/enclaves\/([^/]+)\/proxy\/(start|stop|status)$/.exec(
+          url.pathname,
+        );
+        if (proxyMatch) {
+          const enclave = decodeURIComponent(proxyMatch[1] ?? 'default');
+          const action = proxyMatch[2];
+
+          if (req.method === 'POST' && action === 'start') {
+            proxyStartCount += 1;
+            const existing = activeProxies.get(enclave);
+            if (existing) {
+              existing.server.stop(true);
+              activeProxies.delete(enclave);
+            }
+            const proxyServer = Bun.serve({
+              hostname: '127.0.0.1',
+              port: 0,
+              fetch() {
+                proxyLiveProbeCount += 1;
+                return new Response('enclave-proxy-active', { status: 200 });
+              },
+            });
+            const port = proxyServer.port;
+            const listenAddr = `127.0.0.1:${port}`;
+            activeProxies.set(enclave, { server: proxyServer, port, listenAddr });
+            return wrap({
+              enclave,
+              running: true,
+              listen_addr: listenAddr,
+              port,
+              proxy_url: `http://${listenAddr}`,
+              routing_mode: 'proxy',
+              isolation_level: 'l2',
+              fail_closed: true,
+              upstream_endpoint: null,
+              upstream_healthy: true,
+              dns_mode: 'remote_socks5h',
+              webrtc_policy: 'disable_non_proxied_udp',
+              strict_isolation: true,
+              stats: {
+                allowed_requests: proxyLiveProbeCount,
+                blocked_requests: 0,
+                fail_closed_blocks: 0,
+                active_tunnels: 0,
+              },
+              started_at: '2026-12-01T15:03:00.000Z',
+              stopped_at: null,
+            });
+          }
+
+          if (req.method === 'GET' && action === 'status') {
+            proxyStatusCount += 1;
+            const active = activeProxies.get(enclave);
+            return wrap({
+              enclave,
+              running: Boolean(active),
+              listen_addr: active?.listenAddr ?? null,
+              port: active?.port ?? null,
+              proxy_url: active ? `http://${active.listenAddr}` : null,
+              routing_mode: 'proxy',
+              isolation_level: 'l2',
+              fail_closed: true,
+              upstream_endpoint: null,
+              upstream_healthy: Boolean(active),
+              dns_mode: 'remote_socks5h',
+              webrtc_policy: 'disable_non_proxied_udp',
+              strict_isolation: true,
+              stats: {
+                allowed_requests: proxyLiveProbeCount,
+                blocked_requests: 0,
+                fail_closed_blocks: 0,
+                active_tunnels: 0,
+              },
+              started_at: active ? '2026-12-01T15:03:00.000Z' : null,
+              stopped_at: active ? null : '2026-12-01T15:03:05.000Z',
+            });
+          }
+
+          if (req.method === 'POST' && action === 'stop') {
+            proxyStopCount += 1;
+            const active = activeProxies.get(enclave);
+            if (active) {
+              active.server.stop(true);
+              activeProxies.delete(enclave);
+            }
+            return wrap({
+              enclave,
+              running: false,
+              listen_addr: null,
+              port: null,
+              proxy_url: null,
+              routing_mode: 'proxy',
+              isolation_level: 'l2',
+              fail_closed: true,
+              upstream_endpoint: null,
+              upstream_healthy: false,
+              dns_mode: 'remote_socks5h',
+              webrtc_policy: 'disable_non_proxied_udp',
+              strict_isolation: true,
+              stats: {
+                allowed_requests: proxyLiveProbeCount,
+                blocked_requests: 0,
+                fail_closed_blocks: 0,
+                active_tunnels: 0,
+              },
+              started_at: null,
+              stopped_at: '2026-12-01T15:03:05.000Z',
+            });
+          }
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/audit') {
+          return wrap([
+            {
+              id: '019381a4-7b2c-7e11-9a10-4f88c2100a02',
+              timestamp: '2026-12-01T15:03:00.000Z',
+              enclave: 'default',
+              hand_id: 'h1',
+              actor: 'bench-runner',
+              action: 'enclave.proxy.start',
+              outcome: 'ok',
+              metadata: {},
+            },
+          ]);
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: 'HAND_NOT_FOUND', message: 'not found', retryable: false },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    try {
+      const report = await runBenchmarks({
+        mode: 'daemon',
+        gates: 'all',
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        bearerToken: daemonToken,
+        warmupRounds: 1,
+        sampleRounds: 2,
+      });
+
+      expect(report.mode).toBe('live-daemon');
+      expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
+      expect(report.gates).toHaveLength(7);
+      expect(report.summary.skipped).toBe(0);
+      expect(report.summary.failed).toBe(0);
+      expect(report.summary.warned).toBe(0);
+      expect(report.summary.passed).toBe(7);
+      expect(report.summary.overallStatus).toBe('PASS');
+
+      // BG-01: Full + Eco real speedup ratio >= 3.5x
+      const bg01 = report.gates.find((g) => g.gateId === 'BG-01');
+      expect(bg01?.status).toBe('PASS');
+      expect(bg01?.metrics['chromium_cdp_ready_p95_ms']?.value).toBeGreaterThan(0);
+      expect(bg01?.metrics['first_snapshot_p95_ms']?.value).toBeGreaterThan(0);
+      expect(bg01?.metrics['eco_speedup_ratio']?.value).toBeGreaterThanOrEqual(3.5);
+
+      // BG-02: Full (160 MiB) vs Eco (32 MiB) -> 20% <= 35%
+      const bg02 = report.gates.find((g) => g.gateId === 'BG-02');
+      expect(bg02?.status).toBe('PASS');
+      expect(bg02?.metrics['single_hand_delta_rss_mb']?.value).toBe(160);
+      expect(bg02?.metrics['eco_to_full_rss_ratio_pct']?.value).toBe(20);
+      expect(bg02?.metrics['oom_kills']?.value).toBe(0);
+
+      // BG-03: Zero-residual hibernate + checkpoint wake telemetry (Full + Eco)
+      const bg03 = report.gates.find((g) => g.gateId === 'BG-03');
+      expect(bg03?.status).toBe('PASS');
+      expect(bg03?.metrics['hibernated_child_processes']?.value).toBe(0);
+      expect(bg03?.metrics['hibernated_child_rss_mb']?.value).toBe(0);
+      expect(bg03?.metrics['resume_full_p95_ms']?.value).toBeGreaterThan(0);
+      expect(bg03?.metrics['resume_eco_p95_ms']?.value).toBeGreaterThan(0);
+      expect(bg03?.metrics['cookie_url_recovery_pct']?.value).toBe(100);
+      expect(bg03?.metrics['local_storage_recovery_pct']?.value).toBe(100);
+
+      // BG-04 & BG-05: Token compression & takeover responsiveness
+      expect(report.gates.find((g) => g.gateId === 'BG-04')?.status).toBe('PASS');
+      expect(report.gates.find((g) => g.gateId === 'BG-05')?.status).toBe('PASS');
+
+      // BG-06: Bidirectional Eco <-> Full migration matrix & IndexedDB/SW warning honesty
+      const bg06 = report.gates.find((g) => g.gateId === 'BG-06');
+      expect(bg06?.status).toBe('PASS');
+      expect(bg06?.metrics['static_migration_success_pct']?.value).toBe(100);
+      expect(bg06?.metrics['spa_route_fidelity_pct']?.value).toBe(100);
+      expect(bg06?.metrics['auth_session_retention_pct']?.value).toBe(100);
+      expect(bg06?.metrics['indexeddb_warning_emitted_pct']?.value).toBe(100);
+      expect(migrateEcoToFullCount).toBeGreaterThanOrEqual(2);
+      expect(migrateFullToEcoCount).toBeGreaterThanOrEqual(2);
+
+      // BG-07: Real ephemeral loopback proxy stop -> genuine connection-refused fail-closed + /v1/audit
+      const bg07 = report.gates.find((g) => g.gateId === 'BG-07');
+      expect(bg07?.status).toBe('PASS');
+      expect(bg07?.metrics['fail_closed_block_rate_pct']?.value).toBe(100);
+      expect(bg07?.metrics['fail_closed_escaped_bytes']?.value).toBe(0);
+      expect(bg07?.metrics['audit_overhead_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      // Kernel/packet-capture metrics remain honestly SKIPped (Iron Rule §4.1)
+      expect(bg07?.checks.find((c) => c.metric === 'dns_leak_queries')?.status).toBe('SKIP');
+      expect(bg07?.checks.find((c) => c.metric === 'webrtc_non_proxied_candidates')?.status).toBe(
+        'SKIP',
+      );
+      expect(
+        bg07?.checks.find((c) => c.metric === 'strict_isolation_shared_cache_hit_pct')?.status,
+      ).toBe('SKIP');
+
+      // Verify full lifecycle hygiene & exercise counts
+      expect(activeHands.size).toBe(0);
+      expect(activeProxies.size).toBe(0);
+      expect(fullHandsCreated).toBeGreaterThanOrEqual(5);
+      expect(ecoHandsCreated).toBeGreaterThanOrEqual(5);
+      expect(hibernateCount).toBeGreaterThanOrEqual(6);
+      expect(resumeFromHibernateCount).toBeGreaterThanOrEqual(6);
+      expect(proxyStartCount).toBe(1);
+      expect(proxyStatusCount).toBeGreaterThanOrEqual(1);
+      expect(proxyStopCount).toBe(1);
+      expect(proxyLiveProbeCount).toBeGreaterThanOrEqual(1);
+      expect(authSeenCount).toBeGreaterThan(25);
+    } finally {
+      for (const active of activeProxies.values()) {
+        active.server.stop(true);
+      }
+      activeProxies.clear();
       mockDaemon.stop(true);
     }
   });

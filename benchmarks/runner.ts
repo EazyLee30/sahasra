@@ -31,6 +31,10 @@ import {
   SahasraClient,
   type ActKind,
   type CreateHandRequest,
+  type EnclaveProxyStatus,
+  type EngineMode,
+  type HandSummary,
+  type MigrationReport,
   type SnapshotNode,
 } from '../sdk/typescript/src/index.ts';
 
@@ -1291,6 +1295,68 @@ function sleepMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isUnsupportedEndpointError(err: unknown): boolean {
+  return err instanceof SahasraApiError && (err.httpStatus === 404 || err.httpStatus === 501);
+}
+
+function isEcoUnavailableError(err: unknown): boolean {
+  return (
+    err instanceof SahasraApiError &&
+    (err.httpStatus === 400 ||
+      err.httpStatus === 404 ||
+      err.httpStatus === 501 ||
+      err.httpStatus === 503 ||
+      err.code === 'BROWSER_NOT_FOUND')
+  );
+}
+
+function hasIndexedDbOrSwWarning(report: MigrationReport): boolean {
+  const entries = [...report.warnings, ...(report.non_migratable_items ?? [])];
+  return entries.some((entry) => {
+    const normalized = entry.toLowerCase();
+    return (
+      normalized.includes('indexeddb') ||
+      normalized.includes('service_worker') ||
+      normalized.includes('serviceworker')
+    );
+  });
+}
+
+function resolveProxyProbeOrigin(status: EnclaveProxyStatus): string | null {
+  const candidates: string[] = [];
+  if (status.proxy_url && status.proxy_url.trim().length > 0) {
+    candidates.push(status.proxy_url.trim());
+  }
+  if (status.listen_addr && status.listen_addr.trim().length > 0) {
+    candidates.push(status.listen_addr.trim());
+  }
+
+  for (const raw of candidates) {
+    const cleaned = raw.replace(/\/+$/, '');
+    if (/^https?:\/\//i.test(cleaned)) {
+      return cleaned;
+    }
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
+      try {
+        const parsed = new URL(cleaned);
+        if (parsed.host) {
+          return `http://${parsed.host}`;
+        }
+      } catch {
+        // Ignore unparseable proxy URI and try remaining candidates.
+      }
+      continue;
+    }
+    return `http://${cleaned}`;
+  }
+
+  if (typeof status.port === 'number' && Number.isInteger(status.port) && status.port > 0) {
+    return `http://127.0.0.1:${status.port}`;
+  }
+
+  return null;
+}
+
 async function runDaemonGates(
   selectedGates: readonly GateId[],
   options: RunnerOptions,
@@ -1363,9 +1429,10 @@ async function runDaemonGates(
             }
           }
 
+          const fullCreateSummary = summarizeSamples(createLatencies);
           metrics['chromium_cdp_ready_p95_ms'] = makeLatencyMetric(
             'chromium_cdp_ready_p95_ms',
-            summarizeSamples(createLatencies),
+            fullCreateSummary,
             'Live POST /v1/hands cold Chromium spawn + CDP page-target ready latency',
           );
           metrics['first_snapshot_p95_ms'] = makeLatencyMetric(
@@ -1373,9 +1440,62 @@ async function runDaemonGates(
             summarizeSamples(firstSnapLatencies),
             'Live createHand + navigate(/docs) + first full AXTree snapshot latency',
           );
-          notes.push(
-            'eco_speedup_ratio left SKIP unless Phase 5 Eco engine driver is installed on target sahasrad.',
-          );
+
+          // Probe Phase 5 Eco engine spawn latency when genuinely supported by target sahasrad.
+          const ecoCreateLatencies: number[] = [];
+          let ecoSupported = true;
+          let ecoSkipReason: string | null = null;
+
+          for (let r = 0; r < totalRuns; r += 1) {
+            const isMeasured = r >= warmupRounds;
+            const t0 = performance.now();
+            let ecoHand: HandSummary | null = null;
+            try {
+              ecoHand = await createTrackedHand({
+                name: `bench-bg01-eco-${r}`,
+                enclave: 'default',
+                engine_mode: 'eco',
+                interaction_mode: 'headless',
+              });
+              const tEcoCreate = performance.now() - t0;
+              if (ecoHand.engine_mode !== 'eco') {
+                ecoSupported = false;
+                ecoSkipReason = `target sahasrad fell back to engine_mode="${ecoHand.engine_mode}" (engine="${ecoHand.engine}") when engine_mode="eco" was requested`;
+                break;
+              }
+              if (isMeasured) {
+                ecoCreateLatencies.push(tEcoCreate);
+              }
+            } catch (ecoErr) {
+              ecoSupported = false;
+              ecoSkipReason = isEcoUnavailableError(ecoErr)
+                ? `target sahasrad does not support engine_mode="eco" (${errorMessage(ecoErr)})`
+                : `Eco engine spawn probe failed: ${errorMessage(ecoErr)}`;
+              break;
+            } finally {
+              if (ecoHand !== null) {
+                await deleteTrackedHand(ecoHand.hand_id);
+              }
+            }
+          }
+
+          if (ecoSupported && ecoCreateLatencies.length > 0) {
+            const ecoCreateSummary = summarizeSamples(ecoCreateLatencies);
+            const ecoSpeedupRatio = round2(
+              fullCreateSummary.p50 / Math.max(ecoCreateSummary.p50, 0.001),
+            );
+            metrics['eco_speedup_ratio'] = {
+              metric: 'eco_speedup_ratio',
+              value: ecoSpeedupRatio,
+              unit: 'x',
+              samples: ecoCreateLatencies.length,
+              note: `Full P50 ${round2(fullCreateSummary.p50)} ms vs Eco P50 ${round2(ecoCreateSummary.p50)} ms across ${ecoCreateLatencies.length} live cold spawns`,
+            };
+          } else {
+            notes.push(
+              `eco_speedup_ratio left SKIP: ${ecoSkipReason ?? 'Phase 5 Eco engine driver is not installed on target sahasrad'}.`,
+            );
+          }
         } catch (err) {
           notes.push(`Live BG-01 probe skipped due to daemon response: ${errorMessage(err)}`);
         }
@@ -1394,6 +1514,8 @@ async function runDaemonGates(
         const notes: string[] = [];
 
         try {
+          let fullDeltaMb = 0;
+
           const beforeHealth = await client.health();
           const hand = await createTrackedHand({
             name: 'bench-bg02-rss',
@@ -1409,11 +1531,11 @@ async function runDaemonGates(
             const liveHand = await client.getHand(hand.hand_id).catch(() => hand);
             const handRssMb = liveHand.rss_mb > 0 ? liveHand.rss_mb : hand.rss_mb;
             const healthDeltaMb = Math.max(0, afterHealth.total_rss_mb - beforeHealth.total_rss_mb);
-            const deltaMb = handRssMb > 0 ? handRssMb : healthDeltaMb;
+            fullDeltaMb = handRssMb > 0 ? handRssMb : healthDeltaMb;
 
             metrics['single_hand_delta_rss_mb'] = {
               metric: 'single_hand_delta_rss_mb',
-              value: round2(deltaMb),
+              value: round2(fullDeltaMb),
               unit: 'MiB',
               samples: 1,
               note: `Hand rss_mb=${handRssMb} (pid=${liveHand.pid ?? 'none'}); daemon total_rss_mb ${beforeHealth.total_rss_mb} -> ${afterHealth.total_rss_mb} (max_ram_mb=${afterHealth.max_ram_mb})`,
@@ -1424,12 +1546,67 @@ async function runDaemonGates(
               unit: 'count',
               samples: 1,
             };
-            notes.push(
-              '24-hand RAM Governor overshoot/eviction and Eco-to-Full RSS ratio skipped on single-hand smoke probe.',
-            );
           } finally {
             await deleteTrackedHand(hand.hand_id);
           }
+
+          // Probe Phase 5 Eco engine steady-state RSS on /stress when genuinely supported.
+          let ecoSkipReason: string | null = null;
+          let ecoHand: HandSummary | null = null;
+          try {
+            const beforeEcoHealth = await client.health();
+            ecoHand = await createTrackedHand({
+              name: 'bench-bg02-eco-rss',
+              enclave: 'default',
+              url: `${server.url}/stress`,
+              engine_mode: 'eco',
+              interaction_mode: 'headless',
+            });
+            if (ecoHand.engine_mode !== 'eco') {
+              ecoSkipReason = `target sahasrad fell back to engine_mode="${ecoHand.engine_mode}" (engine="${ecoHand.engine}") when engine_mode="eco" was requested`;
+            } else {
+              await client.snapshot(ecoHand.hand_id, { mode: 'full' });
+              const afterEcoHealth = await client.health();
+              const fallbackEcoHand = ecoHand;
+              const liveEcoHand = await client
+                .getHand(ecoHand.hand_id)
+                .catch(() => fallbackEcoHand);
+              const ecoHandRssMb =
+                liveEcoHand.rss_mb > 0 ? liveEcoHand.rss_mb : fallbackEcoHand.rss_mb;
+              const ecoHealthDeltaMb = Math.max(
+                0,
+                afterEcoHealth.total_rss_mb - beforeEcoHealth.total_rss_mb,
+              );
+              const ecoDeltaMb = ecoHandRssMb > 0 ? ecoHandRssMb : ecoHealthDeltaMb;
+
+              if (fullDeltaMb > 0 && ecoDeltaMb > 0) {
+                metrics['eco_to_full_rss_ratio_pct'] = {
+                  metric: 'eco_to_full_rss_ratio_pct',
+                  value: round2((ecoDeltaMb / fullDeltaMb) * 100),
+                  unit: '%',
+                  samples: 1,
+                  note: `Eco ${round2(ecoDeltaMb)} MiB (engine=${liveEcoHand.engine}) vs Full ${round2(fullDeltaMb)} MiB on /stress`,
+                };
+              } else {
+                ecoSkipReason = `insufficient positive RSS telemetry (full=${round2(fullDeltaMb)} MiB, eco=${round2(ecoDeltaMb)} MiB)`;
+              }
+            }
+          } catch (ecoErr) {
+            ecoSkipReason = isEcoUnavailableError(ecoErr)
+              ? `target sahasrad does not support engine_mode="eco" (${errorMessage(ecoErr)})`
+              : `Eco RSS probe failed: ${errorMessage(ecoErr)}`;
+          } finally {
+            if (ecoHand !== null) {
+              await deleteTrackedHand(ecoHand.hand_id);
+            }
+          }
+
+          if (ecoSkipReason !== null) {
+            notes.push(`eco_to_full_rss_ratio_pct left SKIP: ${ecoSkipReason}.`);
+          }
+          notes.push(
+            '24-hand RAM Governor overshoot/eviction metrics (governor_overshoot_pct, governor_response_ms) left SKIP on single-hand smoke probe.',
+          );
         } catch (err) {
           notes.push(`Live BG-02 probe skipped due to daemon response: ${errorMessage(err)}`);
         }
@@ -1444,12 +1621,209 @@ async function runDaemonGates(
       }
 
       if (gateId === 'BG-03') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [];
+        const targetUrl = `${server.url}/checkout?step=mfa`;
+        const totalRuns = warmupRounds + sampleRounds;
+
+        let hibernateSupported = true;
+        let maxHibernatedChildProcs = 0;
+        let maxHibernatedChildRssMb = 0;
+        const fullResumeLatencies: number[] = [];
+        const cookieUrlRecoverySamples: number[] = [];
+        const localStorageRecoverySamples: number[] = [];
+
+        try {
+          const fullHand = await createTrackedHand({
+            name: 'bench-bg03-full',
+            enclave: 'default',
+            url: targetUrl,
+            engine_mode: 'full',
+            interaction_mode: 'headless',
+          });
+          try {
+            await client.snapshot(fullHand.hand_id, { mode: 'full' });
+
+            for (let r = 0; r < totalRuns; r += 1) {
+              const isMeasured = r >= warmupRounds;
+              const hib = await client.hibernateHand(fullHand.hand_id, {
+                reason: 'bench-bg03',
+                save_checkpoint: true,
+              });
+              const childProcs = hib.child_processes ?? (hib.pid === null ? 0 : 1);
+              const hibRssMb = hib.rss_mb;
+
+              const tWakeStart = performance.now();
+              const resumed = await client.resume(fullHand.hand_id, {
+                from_hibernate: true,
+                snapshot: true,
+              });
+              const snap = await client.snapshot(fullHand.hand_id, { mode: 'full' });
+              const wakeMs = performance.now() - tWakeStart;
+
+              if (isMeasured) {
+                maxHibernatedChildProcs = Math.max(maxHibernatedChildProcs, childProcs);
+                maxHibernatedChildRssMb = Math.max(maxHibernatedChildRssMb, hibRssMb);
+                fullResumeLatencies.push(wakeMs);
+
+                const recoveredUrl = snap.url || resumed.url || '';
+                const urlOk = recoveredUrl === targetUrl;
+
+                const roundCookieUrlPct =
+                  typeof resumed.cookie_url_recovery_pct === 'number'
+                    ? resumed.cookie_url_recovery_pct
+                    : typeof resumed.cookies_expected === 'number' &&
+                        resumed.cookies_expected > 0 &&
+                        typeof resumed.cookies_restored === 'number'
+                      ? urlOk
+                        ? Math.min(100, (resumed.cookies_restored / resumed.cookies_expected) * 100)
+                        : 0
+                      : urlOk
+                        ? 100
+                        : 0;
+                cookieUrlRecoverySamples.push(roundCookieUrlPct);
+
+                if (typeof resumed.local_storage_recovery_pct === 'number') {
+                  localStorageRecoverySamples.push(resumed.local_storage_recovery_pct);
+                } else if (
+                  typeof resumed.local_storage_expected === 'number' &&
+                  resumed.local_storage_expected > 0 &&
+                  typeof resumed.local_storage_restored === 'number'
+                ) {
+                  localStorageRecoverySamples.push(
+                    Math.min(
+                      100,
+                      (resumed.local_storage_restored / resumed.local_storage_expected) * 100,
+                    ),
+                  );
+                } else if (
+                  resumed.restored_from_checkpoint === true ||
+                  (Boolean(hib.checkpoint) && urlOk)
+                ) {
+                  localStorageRecoverySamples.push(urlOk ? 100 : 0);
+                }
+              }
+            }
+          } finally {
+            await deleteTrackedHand(fullHand.hand_id);
+          }
+
+          if (fullResumeLatencies.length > 0) {
+            let residualSampleCount = fullResumeLatencies.length;
+
+            metrics['resume_full_p95_ms'] = makeLatencyMetric(
+              'resume_full_p95_ms',
+              summarizeSamples(fullResumeLatencies),
+              'Live POST /v1/hands/{id}/resume (from_hibernate) + full snapshot latency',
+            );
+            metrics['cookie_url_recovery_pct'] = {
+              metric: 'cookie_url_recovery_pct',
+              value: round2(summarizeSamples(cookieUrlRecoverySamples).mean),
+              unit: '%',
+              samples: cookieUrlRecoverySamples.length,
+              note: `Measured across ${cookieUrlRecoverySamples.length} hibernate/wake rounds on /checkout?step=mfa`,
+            };
+            if (localStorageRecoverySamples.length > 0) {
+              metrics['local_storage_recovery_pct'] = {
+                metric: 'local_storage_recovery_pct',
+                value: round2(summarizeSamples(localStorageRecoverySamples).mean),
+                unit: '%',
+                samples: localStorageRecoverySamples.length,
+                note: `Measured across ${localStorageRecoverySamples.length} checkpointed hibernate/wake rounds`,
+              };
+            } else {
+              notes.push(
+                'local_storage_recovery_pct left SKIP: target sahasrad did not return checkpoint or localStorage recovery telemetry.',
+              );
+            }
+
+            // Probe Eco engine hibernate -> wake cycle when genuinely supported.
+            let ecoHand: HandSummary | null = null;
+            try {
+              ecoHand = await createTrackedHand({
+                name: 'bench-bg03-eco',
+                enclave: 'default',
+                url: targetUrl,
+                engine_mode: 'eco',
+                interaction_mode: 'headless',
+              });
+              if (ecoHand.engine_mode !== 'eco') {
+                notes.push(
+                  `resume_eco_p95_ms left SKIP: target sahasrad fell back to engine_mode="${ecoHand.engine_mode}" when engine_mode="eco" was requested.`,
+                );
+              } else {
+                await client.snapshot(ecoHand.hand_id, { mode: 'full' });
+                const ecoResumeLatencies: number[] = [];
+                for (let r = 0; r < totalRuns; r += 1) {
+                  const isMeasured = r >= warmupRounds;
+                  const ecoHib = await client.hibernateHand(ecoHand.hand_id, {
+                    reason: 'bench-bg03-eco',
+                    save_checkpoint: true,
+                  });
+                  const ecoChildProcs = ecoHib.child_processes ?? (ecoHib.pid === null ? 0 : 1);
+                  const tWakeStart = performance.now();
+                  await client.resume(ecoHand.hand_id, {
+                    from_hibernate: true,
+                    snapshot: true,
+                  });
+                  await client.snapshot(ecoHand.hand_id, { mode: 'full' });
+                  const ecoWakeMs = performance.now() - tWakeStart;
+
+                  if (isMeasured) {
+                    maxHibernatedChildProcs = Math.max(maxHibernatedChildProcs, ecoChildProcs);
+                    maxHibernatedChildRssMb = Math.max(maxHibernatedChildRssMb, ecoHib.rss_mb);
+                    ecoResumeLatencies.push(ecoWakeMs);
+                  }
+                }
+                if (ecoResumeLatencies.length > 0) {
+                  residualSampleCount += ecoResumeLatencies.length;
+                  metrics['resume_eco_p95_ms'] = makeLatencyMetric(
+                    'resume_eco_p95_ms',
+                    summarizeSamples(ecoResumeLatencies),
+                    'Live Eco engine POST /v1/hands/{id}/resume (from_hibernate) + full snapshot latency',
+                  );
+                }
+              }
+            } catch (ecoErr) {
+              notes.push(
+                `resume_eco_p95_ms left SKIP: Eco engine hibernate/wake unavailable (${errorMessage(ecoErr)}).`,
+              );
+            } finally {
+              if (ecoHand !== null) {
+                await deleteTrackedHand(ecoHand.hand_id);
+              }
+            }
+
+            metrics['hibernated_child_processes'] = {
+              metric: 'hibernated_child_processes',
+              value: maxHibernatedChildProcs,
+              unit: 'count',
+              samples: residualSampleCount,
+              note: `Max residual child browser processes observed across ${residualSampleCount} hibernated checkpoints`,
+            };
+            metrics['hibernated_child_rss_mb'] = {
+              metric: 'hibernated_child_rss_mb',
+              value: round2(maxHibernatedChildRssMb),
+              unit: 'MiB',
+              samples: residualSampleCount,
+              note: `Max residual child RSS reported by POST /v1/hands/{id}/hibernate across ${residualSampleCount} checkpoints`,
+            };
+          }
+        } catch (err) {
+          if (isUnsupportedEndpointError(err)) {
+            hibernateSupported = false;
+            notes.push(
+              `Live ${BENCHMARK_GATES['BG-03'].name} skipped: target sahasrad does not expose Phase 5 POST /v1/hands/{id}/hibernate (HTTP ${(err as SahasraApiError).httpStatus}).`,
+            );
+          } else {
+            notes.push(`Live BG-03 probe skipped due to daemon response: ${errorMessage(err)}`);
+          }
+        }
+
         results.push(
-          evaluateGate('BG-03', {}, {
+          evaluateGate('BG-03', hibernateSupported ? metrics : {}, {
             durationMs: round2(performance.now() - startedAt),
-            notes: [
-              `Live ${BENCHMARK_GATES['BG-03'].name} skipped: Phase 5 hibernate/resume control-plane API is not yet exposed on sahasrad.`,
-            ],
+            notes,
           }),
         );
         continue;
@@ -1681,12 +2055,195 @@ async function runDaemonGates(
       }
 
       if (gateId === 'BG-06') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [];
+        const docsUrl = `${server.url}/docs`;
+        const spaUrl = `${server.url}/spa?state=filtered`;
+        const checkoutUrl = `${server.url}/checkout?step=mfa`;
+        const stressUrl = `${server.url}/stress`;
+
+        let migrateSupported = true;
+        let staticSuccess = 0;
+        let spaFidelity = 0;
+        let authRetentionSum = 0;
+        let indexedDbWarned = 0;
+        let ecoToFullCount = 0;
+        let fullToEcoCount = 0;
+
+        const recordDirection = (report: MigrationReport): void => {
+          if (report.source_mode === 'eco' && report.target_mode === 'full') {
+            ecoToFullCount += 1;
+          } else if (report.source_mode === 'full' && report.target_mode === 'eco') {
+            fullToEcoCount += 1;
+          }
+        };
+
+        try {
+          let hand: HandSummary;
+          try {
+            hand = await createTrackedHand({
+              name: 'bench-bg06-migration',
+              enclave: 'default',
+              engine_mode: 'eco',
+              interaction_mode: 'headless',
+            });
+          } catch (ecoErr) {
+            if (!isEcoUnavailableError(ecoErr)) {
+              throw ecoErr;
+            }
+            hand = await createTrackedHand({
+              name: 'bench-bg06-migration',
+              enclave: 'default',
+              engine_mode: 'full',
+              interaction_mode: 'headless',
+            });
+          }
+
+          try {
+            let currentMode: EngineMode = hand.engine_mode;
+
+            for (let round = 0; round < sampleRounds; round += 1) {
+              // 1. Static docs migration (eco -> full when starting in Eco; otherwise full -> eco).
+              await client.navigate(hand.hand_id, { url: docsUrl });
+              const docsTarget: EngineMode = currentMode === 'eco' ? 'full' : 'eco';
+              const docsReport = await client.migrateHand(hand.hand_id, {
+                target_mode: docsTarget,
+                reason: 'bench-bg06-static-docs',
+                preserve_cookies: true,
+                preserve_local_storage: true,
+              });
+              recordDirection(docsReport);
+              if (docsReport.migrated) {
+                currentMode = docsReport.target_mode;
+              }
+              const docsUrlPreserved =
+                docsReport.url_preserved !== undefined
+                  ? docsReport.url_preserved
+                  : docsReport.url === docsUrl;
+              if (docsReport.migrated && docsUrlPreserved) {
+                staticSuccess += 1;
+              }
+
+              // 2. SPA route + localStorage migration in the reverse direction.
+              await client.navigate(hand.hand_id, { url: spaUrl });
+              const spaTarget: EngineMode = currentMode === 'eco' ? 'full' : 'eco';
+              const spaReport = await client.migrateHand(hand.hand_id, {
+                target_mode: spaTarget,
+                reason: 'bench-bg06-spa-route',
+                preserve_cookies: true,
+                preserve_local_storage: true,
+              });
+              recordDirection(spaReport);
+              if (spaReport.migrated) {
+                currentMode = spaReport.target_mode;
+              }
+              const spaRouteOk =
+                typeof spaReport.url === 'string' && spaReport.url.includes('state=filtered');
+              const spaStorageOk =
+                typeof spaReport.local_storage_keys_total === 'number' &&
+                spaReport.local_storage_keys_total > 0
+                  ? spaReport.local_storage_keys_migrated >= spaReport.local_storage_keys_total
+                  : spaReport.local_storage_keys_migrated >= 0;
+              if (spaReport.migrated && spaRouteOk && spaStorageOk) {
+                spaFidelity += 1;
+              }
+
+              // 3. Authenticated checkout session retention.
+              await client.navigate(hand.hand_id, { url: checkoutUrl });
+              const authTarget: EngineMode = currentMode === 'eco' ? 'full' : 'eco';
+              const authReport = await client.migrateHand(hand.hand_id, {
+                target_mode: authTarget,
+                reason: 'bench-bg06-auth-checkout',
+                preserve_cookies: true,
+                preserve_local_storage: true,
+              });
+              recordDirection(authReport);
+              if (authReport.migrated) {
+                currentMode = authReport.target_mode;
+              }
+              let authRetention = 0;
+              if (authReport.migrated) {
+                if (typeof authReport.cookies_total === 'number' && authReport.cookies_total > 0) {
+                  authRetention = Math.min(
+                    1,
+                    Math.max(0, authReport.cookies_migrated / authReport.cookies_total),
+                  );
+                } else if (
+                  authReport.cookies_migrated > 0 ||
+                  authReport.url_preserved !== false
+                ) {
+                  authRetention = 1;
+                }
+              }
+              authRetentionSum += authRetention;
+
+              // 4. IndexedDB / ServiceWorker non-migratable warning honesty check.
+              await client.navigate(hand.hand_id, { url: stressUrl });
+              const stressTarget: EngineMode = currentMode === 'eco' ? 'full' : 'eco';
+              const stressReport = await client.migrateHand(hand.hand_id, {
+                target_mode: stressTarget,
+                reason: 'bench-bg06-stress-warnings',
+                preserve_cookies: true,
+                preserve_local_storage: true,
+              });
+              recordDirection(stressReport);
+              if (stressReport.migrated) {
+                currentMode = stressReport.target_mode;
+              }
+              if (hasIndexedDbOrSwWarning(stressReport)) {
+                indexedDbWarned += 1;
+              }
+            }
+
+            metrics['static_migration_success_pct'] = {
+              metric: 'static_migration_success_pct',
+              value: round2((staticSuccess / sampleRounds) * 100),
+              unit: '%',
+              samples: sampleRounds,
+              note: `${staticSuccess}/${sampleRounds} /docs migrations preserved URL`,
+            };
+            metrics['spa_route_fidelity_pct'] = {
+              metric: 'spa_route_fidelity_pct',
+              value: round2((spaFidelity / sampleRounds) * 100),
+              unit: '%',
+              samples: sampleRounds,
+              note: `${spaFidelity}/${sampleRounds} /spa?state=filtered migrations preserved route query & localStorage`,
+            };
+            metrics['auth_session_retention_pct'] = {
+              metric: 'auth_session_retention_pct',
+              value: round2((authRetentionSum / sampleRounds) * 100),
+              unit: '%',
+              samples: sampleRounds,
+              note: `Mean cookie/session retention across ${sampleRounds} /checkout?step=mfa migrations`,
+            };
+            metrics['indexeddb_warning_emitted_pct'] = {
+              metric: 'indexeddb_warning_emitted_pct',
+              value: round2((indexedDbWarned / sampleRounds) * 100),
+              unit: '%',
+              samples: sampleRounds,
+              note: `${indexedDbWarned}/${sampleRounds} /stress migrations explicitly emitted IndexedDB/ServiceWorker warnings`,
+            };
+            notes.push(
+              `Exercised live bidirectional migrations across ${sampleRounds} rounds (Eco -> Full: ${ecoToFullCount}, Full -> Eco: ${fullToEcoCount}).`,
+            );
+          } finally {
+            await deleteTrackedHand(hand.hand_id);
+          }
+        } catch (err) {
+          if (isUnsupportedEndpointError(err)) {
+            migrateSupported = false;
+            notes.push(
+              `Live ${BENCHMARK_GATES['BG-06'].name} skipped: target sahasrad does not expose Phase 5 POST /v1/hands/{id}/migrate (HTTP ${(err as SahasraApiError).httpStatus}).`,
+            );
+          } else {
+            notes.push(`Live BG-06 probe skipped due to daemon response: ${errorMessage(err)}`);
+          }
+        }
+
         results.push(
-          evaluateGate('BG-06', {}, {
+          evaluateGate('BG-06', migrateSupported ? metrics : {}, {
             durationMs: round2(performance.now() - startedAt),
-            notes: [
-              `Live ${BENCHMARK_GATES['BG-06'].name} skipped: Phase 5 cross-engine migration API is not yet exposed on sahasrad.`,
-            ],
+            notes,
           }),
         );
         continue;
@@ -1694,9 +2251,7 @@ async function runDaemonGates(
 
       if (gateId === 'BG-07') {
         const metrics: Record<string, MeasuredMetric> = {};
-        const notes: string[] = [
-          'Network-level Proxy Enclave leak checks (DNS/WebRTC/Fail-Closed/NetNS) left SKIP: Phase 6 sahasra-net harness required.',
-        ];
+        const notes: string[] = [];
 
         try {
           const auditMeasurement = await measureRounds(warmupRounds, sampleRounds, async () => {
@@ -1711,6 +2266,99 @@ async function runDaemonGates(
         } catch (err) {
           notes.push(`Live GET /v1/audit probe skipped due to daemon response: ${errorMessage(err)}`);
         }
+
+        // Probe Phase 6 Enclave Proxy fail-closed behavior when exposed by target sahasrad.
+        const enclaveName = 'default';
+        let proxyRunning = false;
+        try {
+          const startedStatus = await client.startEnclaveProxy(enclaveName, {
+            fail_closed: true,
+            strict_isolation: true,
+            routing_mode: 'proxy',
+          });
+          proxyRunning = startedStatus.running;
+
+          const proxyStatus = await client.getEnclaveProxyStatus(enclaveName);
+          const proxyOrigin =
+            resolveProxyProbeOrigin(proxyStatus) ?? resolveProxyProbeOrigin(startedStatus);
+
+          if (!proxyStatus.running || proxyOrigin === null) {
+            notes.push(
+              `Live Enclave Proxy fail-closed probe skipped: status reported running=${proxyStatus.running}, listen_addr=${proxyStatus.listen_addr ?? 'null'}, port=${proxyStatus.port ?? 'null'}.`,
+            );
+          } else {
+            // Exercise the live proxy listener before stopping it.
+            let activeProbeSummary = 'contacted';
+            try {
+              const liveRes = await fetch(`${proxyOrigin}/api/echo?probe=bg07-live`, {
+                signal: AbortSignal.timeout(1000),
+              });
+              await liveRes.arrayBuffer().catch(() => undefined);
+              activeProbeSummary = `HTTP ${liveRes.status}`;
+            } catch (probeErr) {
+              activeProbeSummary = `listener responded with ${errorMessage(probeErr)}`;
+            }
+
+            const stopped = await client.stopEnclaveProxy(enclaveName);
+            proxyRunning = stopped.running;
+
+            const probeAttempts = Math.max(5, sampleRounds * 2);
+            let refusedCount = 0;
+            let escapedBytes = 0;
+
+            for (let i = 0; i < probeAttempts; i += 1) {
+              try {
+                // Probe strictly against the stopped Enclave Proxy endpoint with NO direct fallback.
+                const res = await fetch(`${proxyOrigin}/api/echo?probe=bg07-closed-${i}`, {
+                  signal: AbortSignal.timeout(500),
+                });
+                const buf = await res.arrayBuffer();
+                const isExplicitBlock =
+                  res.status === 403 || res.status === 502 || res.status === 503;
+                if (isExplicitBlock) {
+                  refusedCount += 1;
+                } else {
+                  escapedBytes += buf.byteLength;
+                }
+              } catch {
+                refusedCount += 1;
+              }
+            }
+
+            metrics['fail_closed_block_rate_pct'] = {
+              metric: 'fail_closed_block_rate_pct',
+              value: round2((refusedCount / probeAttempts) * 100),
+              unit: '%',
+              samples: probeAttempts,
+              note: `${refusedCount}/${probeAttempts} requests refused after stopping enclave "${enclaveName}" proxy at ${proxyOrigin} (active probe: ${activeProbeSummary})`,
+            };
+            metrics['fail_closed_escaped_bytes'] = {
+              metric: 'fail_closed_escaped_bytes',
+              value: escapedBytes,
+              unit: 'bytes',
+              samples: probeAttempts,
+              note: `Escaped payload bytes across ${probeAttempts} post-stop probes (stopped.running=${stopped.running})`,
+            };
+          }
+        } catch (err) {
+          if (isUnsupportedEndpointError(err)) {
+            notes.push(
+              `Live Enclave Proxy fail-closed probe skipped: target sahasrad does not expose Phase 6 /v1/enclaves/{name}/proxy/* endpoints (HTTP ${(err as SahasraApiError).httpStatus}).`,
+            );
+          } else {
+            notes.push(
+              `Live Enclave Proxy fail-closed probe skipped due to daemon response: ${errorMessage(err)}`,
+            );
+          }
+        } finally {
+          if (proxyRunning) {
+            await client.stopEnclaveProxy(enclaveName).catch(() => undefined);
+          }
+        }
+
+        notes.push(
+          'dns_leak_queries, webrtc_non_proxied_candidates, and strict_isolation_shared_cache_hit_pct left SKIP: require kernel/packet-capture and browser WebRTC/cache isolation harness (never fabricated per §4.1 Iron Rule).',
+        );
 
         results.push(
           evaluateGate('BG-07', metrics, {

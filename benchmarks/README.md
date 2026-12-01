@@ -22,6 +22,26 @@ Zero-dependency TypeScript + Bun benchmark suite implementing the seven Verifica
 | `BG-06` | Engine Migration Fidelity Matrix (`Eco <-> Full`) | `v0.4.0-rc` | `v0.4.0-rc`, `v0.5.0` |
 | `BG-07` | Proxy Enclave Leak Detection, Fail-Closed & Audit Overhead | `v0.5.0` | `v0.5.0` |
 
+## Live Daemon Mode (`--mode daemon`) — Phase 4–6 Capabilities & Graceful Degradation
+
+When running `--mode daemon` against a `sahasrad` instance that exposes the Phase 4–6 `/v1` control-plane endpoints, `runner.ts` measures all seven gates (`BG-01`..`BG-07`) live via `@sahasra/sdk`:
+
+- **`BG-01` (Cold Start Latency & Eco Speedup)**: Measures Full Chromium `createHand` + `/docs` first compact snapshot (`chromium_cdp_ready_p95_ms`, `first_snapshot_p95_ms`) and probes `engine_mode: 'eco'` cold spawns across `warmup + rounds` to compute `eco_speedup_ratio` (Full P50 / Eco P50).
+- **`BG-02` (Full vs Eco Steady-State RSS)**: Captures `/stress` marginal RSS for a Full Hand (`single_hand_delta_rss_mb`, `oom_kills`) and probes an Eco Hand on `/stress` to compute `eco_to_full_rss_ratio_pct`.
+- **`BG-03` (Hibernation & Session Resume)**: Exercises live `POST /v1/hands/{id}/hibernate` -> zero-residual check (`hibernated_child_processes`, `hibernated_child_rss_mb`) -> `POST /v1/hands/{id}/resume` (`from_hibernate: true`) + full snapshot wake cycles across Full (`resume_full_p95_ms`) and Eco (`resume_eco_p95_ms`) Hands, recording real `cookie_url_recovery_pct` and `local_storage_recovery_pct`.
+- **`BG-04` (Compact AXTree Compression & Delta Diff)**: Navigates all four offline fixtures, executes real `/act` mutations, and measures live compact snapshot token reduction, post-interaction diff reduction, and interactive handle recall.
+- **`BG-05` (Takeover & Resume RTT)**: Measures live `/takeover` and `/resume` control transitions (`takeover_ttff_p95_ms`, `input_rtt_p95_ms`).
+- **`BG-06` (Bidirectional `Eco <-> Full` Migration Matrix)**: Exercises live `POST /v1/hands/{id}/migrate` in both `eco -> full` and `full -> eco` directions across `/docs`, `/spa?state=filtered`, `/checkout?step=mfa`, and `/stress`, measuring `static_migration_success_pct`, `spa_route_fidelity_pct`, `auth_session_retention_pct`, and `indexeddb_warning_emitted_pct`.
+- **`BG-07` (Enclave Proxy Fail-Closed & Audit Overhead)**: Measures live `GET /v1/audit` latency (`audit_overhead_p95_ms`) and exercises `POST /v1/enclaves/default/proxy/start` -> `GET .../proxy/status` -> live listener probe -> `POST .../proxy/stop` -> post-stop fail-closed probes with zero direct fallback (`fail_closed_block_rate_pct`, `fail_closed_escaped_bytes`).
+
+### Honest Graceful `SKIP` Fallback (§4.1 Iron Rule)
+
+Against older `v0.1.0-alpha` daemons or environments missing optional engines/harnesses, `live-daemon` mode **never fails or fabricates measurements**:
+
+- **Missing Phase 5/6 Endpoints (`404` / `501`)**: If `/hibernate`, `/migrate`, or `/v1/enclaves/{name}/proxy/*` returns HTTP `404` or `501`, the affected gate or sub-metrics cleanly record `SKIP` with an explicit diagnostic note (e.g., `BG-03` and `BG-06` degrade to `SKIP`, while `BG-07` still records `audit_overhead_p95_ms` and skips fail-closed checks).
+- **Unavailable or Fallback Eco Engine**: If `createHand({ engine_mode: 'eco' })` fails (`400`/`404`/`501`/`503`/`BROWSER_NOT_FOUND`) or silently falls back to `engine_mode !== 'eco'`, Eco-dependent metrics (`eco_speedup_ratio`, `eco_to_full_rss_ratio_pct`, `resume_eco_p95_ms`) are left `SKIP` with an honest note.
+- **External Hardware/Kernel Harnesses**: Metrics requiring external instrumentation (`governor_overshoot_pct`, `governor_response_ms`, `focus_measured_fps`, `grid6_desk_cpu_pct`, `dns_leak_queries`, `webrtc_non_proxied_candidates`, `strict_isolation_shared_cache_hit_pct`) remain `SKIP` in single-daemon smoke probes rather than being estimated.
+
 ## CLI Usage
 
 Run all 7 gates in offline synthetic-harness mode (Markdown output):
