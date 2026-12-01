@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Sahasra macOS LaunchAgent for sahasrad (Runtime Supervisor / Control Plane).
+  Target install path: ~/Library/LaunchAgents/com.sahasra.daemon.plist
+
+  NOTE: launchd does NOT expand "~" in paths. Before loading, create the log
+  directory and expand "~" to "$HOME":
+    mkdir -p "$HOME/Library/Logs/Sahasra"
+    sed "s|~|$HOME|g" packaging/launchd/com.sahasra.daemon.plist \
+      > "$HOME/Library/LaunchAgents/com.sahasra.daemon.plist"
+    launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.sahasra.daemon.plist"
+-->
+<dict>
+    <key>Label</key>
+    <string>com.sahasra.daemon</string>
+
+    <!-- Default Apple Silicon Homebrew path. Adjust to /usr/local/bin/sahasrad (Intel macOS)
+         or ~/.local/bin/sahasrad (expanded to $HOME/.local/bin/sahasrad) if installed elsewhere. -->
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/homebrew/bin/sahasrad</string>
+    </array>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <!-- Restart automatically on crash (non-zero exit) while respecting a clean `sahasra stop`. -->
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>ThrottleInterval</key>
+    <integer>5</integer>
+
+    <key>ExitTimeOut</key>
+    <integer>15</integer>
+
+    <!-- Octal 0077 (decimal 63) for 0600 UDS socket and 0700 state directory hygiene -->
+    <key>Umask</key>
+    <integer>63</integer>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>RUST_LOG</key>
+        <string>info</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    </dict>
+
+    <!-- launchd does not expand "~"; installation instructions must expand "~" to "$HOME"
+         and create ~/Library/Logs/Sahasra before bootstrapping this LaunchAgent. -->
+    <key>StandardOutPath</key>
+    <string>~/Library/Logs/Sahasra/sahasrad.out.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>~/Library/Logs/Sahasra/sahasrad.err.log</string>
+</dict>
+</plist>

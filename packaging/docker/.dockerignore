@@ -1,0 +1,66 @@
+# Docker build context exclusions for Sahasra (`packaging/docker/Dockerfile`).
+#
+# Retained for the multi-stage cargo-chef workspace build:
+#   - Cargo.toml
+#   - Cargo.lock
+#   - rust-toolchain.toml
+#   - crates/
+#
+# Note: When building from the repository root with BuildKit, copy or symlink
+# this file to `.dockerignore` or `packaging/docker/Dockerfile.dockerignore`
+# (see packaging/docker/README.md).
+
+# Version control & CI/CD
+.git/
+.github/
+
+# Rust build artifacts
+target/
+**/target/
+
+# Desktop GUI (excluded from Cargo workspace) & JS artifacts
+apps/sahasra-desk/node_modules/
+apps/sahasra-desk/dist/
+apps/sahasra-desk/build/
+apps/sahasra-desk/.vite/
+apps/sahasra-desk/src-tauri/target/
+**/node_modules/
+
+# Documentation, media, benchmarks & repo automation
+docs/
+assets/
+benchmarks/
+scripts/
+
+# Local runtime state, databases & secrets
+.sahasra/
+.env
+.env.*
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# OS, editor, log & temporary files
+.DS_Store
+**/.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.log
+**/*.log
+*.tmp
+**/*.tmp
+*.swp
+*.swo
+*~
+**/*.rs.bk
+coverage/
+lcov.info
+
+# Explicitly ensure Cargo workspace manifests and crate sources stay included
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
