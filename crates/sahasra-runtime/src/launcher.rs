@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use sahasra_core::{HandId, SahasraError, SahasraResult};
+use sahasra_core::{BrowserEngine, HandId, SahasraError, SahasraResult};
+use sahasra_proto::LITE_CHROMIUM_PROFILE_FLAGS;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as TokioMutex, Notify};
@@ -18,7 +19,7 @@ const DEFAULT_GRACE_SHUTDOWN_SECS: u64 = 3;
 const FAKE_INITIAL_PID: u32 = 40_000;
 const DEFAULT_FAKE_CDP_PORT: u16 = 9222;
 
-/// Declarative process launch specification for a single Chromium-backed Hand.
+/// Declarative process launch specification for a single browser-backed Hand.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserLaunchSpec {
     pub hand_id: HandId,
@@ -30,10 +31,14 @@ pub struct BrowserLaunchSpec {
     pub extra_args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub grace_shutdown_timeout: Duration,
+    /// Target browser engine backing this launch specification.
+    pub engine: BrowserEngine,
+    /// Enables `R-11` Lite Profile Chromium resource-reduction flags when `engine == Chromium`.
+    pub lite_profile: bool,
 }
 
 impl BrowserLaunchSpec {
-    /// Constructs a [`BrowserLaunchSpec`] with safe headless defaults.
+    /// Constructs a [`BrowserLaunchSpec`] with safe headless Chromium defaults.
     pub fn new(hand_id: HandId, binary: PathBuf, user_data_dir: PathBuf) -> Self {
         Self {
             hand_id,
@@ -45,7 +50,16 @@ impl BrowserLaunchSpec {
             extra_args: Vec::new(),
             env: BTreeMap::new(),
             grace_shutdown_timeout: Duration::from_secs(DEFAULT_GRACE_SHUTDOWN_SECS),
+            engine: BrowserEngine::Chromium,
+            lite_profile: false,
         }
+    }
+
+    /// Configures the target [`BrowserEngine`] and whether `R-11` Lite Chromium flags apply.
+    pub const fn with_engine(mut self, engine: BrowserEngine, lite_profile: bool) -> Self {
+        self.engine = engine;
+        self.lite_profile = lite_profile;
+        self
     }
 
     /// Builds the ordered Chromium CLI argument list from this launch specification.
@@ -70,6 +84,81 @@ impl BrowserLaunchSpec {
             }
         }
         args
+    }
+
+    /// Builds engine-specific CLI arguments for [`Self::engine`] and [`Self::lite_profile`].
+    ///
+    /// - Full `Chromium` and `Camoufox` delegate directly to [`Self::build_args`].
+    /// - Lite Profile `Chromium` appends [`LITE_CHROMIUM_PROFILE_FLAGS`] for `R-11` Eco fallback.
+    /// - `Obscura`, `Moli`, and out-of-process BYOB `Lightpanda` emit their native CLI flags
+    ///   (and `Lightpanda` strictly avoids Chromium-only flags such as `--user-data-dir` or
+    ///   `--headless=new`).
+    pub fn build_args_for_engine(&self) -> Vec<String> {
+        match self.engine {
+            BrowserEngine::Chromium => {
+                if !self.lite_profile {
+                    return self.build_args();
+                }
+                let mut args = Vec::with_capacity(
+                    self.extra_args.len() + LITE_CHROMIUM_PROFILE_FLAGS.len() + 7,
+                );
+                args.push(format!("--user-data-dir={}", self.user_data_dir.display()));
+                args.push(format!(
+                    "--remote-debugging-port={}",
+                    self.remote_debugging_port
+                ));
+                args.push("--no-first-run".to_owned());
+                args.push("--no-default-browser-check".to_owned());
+                args.push("--disable-background-networking".to_owned());
+                for flag in LITE_CHROMIUM_PROFILE_FLAGS {
+                    args.push((*flag).to_owned());
+                }
+                if self.headless {
+                    args.push("--headless=new".to_owned());
+                }
+                args.extend_from_slice(&self.extra_args);
+                if let Some(url) = &self.initial_url {
+                    let trimmed = url.trim();
+                    if !trimmed.is_empty() {
+                        args.push(trimmed.to_owned());
+                    }
+                }
+                args
+            }
+            BrowserEngine::Obscura => {
+                let mut args = Vec::with_capacity(self.extra_args.len() + 7);
+                args.push("serve".to_owned());
+                args.push("--host".to_owned());
+                args.push("127.0.0.1".to_owned());
+                args.push("--port".to_owned());
+                args.push(self.remote_debugging_port.to_string());
+                args.push("--user-data-dir".to_owned());
+                args.push(self.user_data_dir.display().to_string());
+                args.extend_from_slice(&self.extra_args);
+                args
+            }
+            BrowserEngine::Moli => {
+                let mut args = Vec::with_capacity(self.extra_args.len() + 3);
+                if self.headless {
+                    args.push("--headless".to_owned());
+                }
+                args.push(format!(
+                    "--remote-debugging-port={}",
+                    self.remote_debugging_port
+                ));
+                args.push(format!("--user-data-dir={}", self.user_data_dir.display()));
+                args.extend_from_slice(&self.extra_args);
+                args
+            }
+            BrowserEngine::Lightpanda => vec![
+                "serve".to_owned(),
+                "--host".to_owned(),
+                "127.0.0.1".to_owned(),
+                "--port".to_owned(),
+                self.remote_debugging_port.to_string(),
+            ],
+            BrowserEngine::Camoufox => self.build_args(),
+        }
     }
 }
 
@@ -295,7 +384,7 @@ impl ProcessLauncher for TokioProcessLauncher {
         &self,
         spec: &BrowserLaunchSpec,
     ) -> SahasraResult<Box<dyn ManagedBrowserProcess>> {
-        let args = spec.build_args();
+        let args = spec.build_args_for_engine();
         let child = Command::new(&spec.binary)
             .args(&args)
             .envs(&spec.env)
@@ -334,6 +423,8 @@ impl ProcessLauncher for TokioProcessLauncher {
         debug!(
             hand_id = %spec.hand_id,
             pid,
+            engine = %spec.engine,
+            lite_profile = spec.lite_profile,
             binary = %spec.binary.display(),
             "launched managed browser process"
         );
@@ -659,7 +750,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use sahasra_core::HandId;
+    use sahasra_core::{BrowserEngine, HandId};
+    use sahasra_proto::LITE_CHROMIUM_PROFILE_FLAGS;
 
     use super::{BrowserLaunchSpec, FakeProcessLauncher, ProcessLauncher};
 
@@ -675,6 +767,8 @@ mod tests {
         assert!(spec.headless);
         assert_eq!(spec.remote_debugging_port, 0);
         assert_eq!(spec.grace_shutdown_timeout, Duration::from_secs(3));
+        assert_eq!(spec.engine, BrowserEngine::Chromium);
+        assert!(!spec.lite_profile);
 
         spec.remote_debugging_port = 9333;
         spec.extra_args.push("--window-size=1280,800".to_owned());
@@ -702,6 +796,103 @@ mod tests {
             headed_args.last().map(String::as_str),
             Some("--window-size=1280,800")
         );
+    }
+
+    #[test]
+    fn build_args_for_engine_handles_full_lite_and_eco_engines() {
+        let mut base = BrowserLaunchSpec::new(
+            HandId::new("h-eco"),
+            PathBuf::from("/usr/bin/browser"),
+            PathBuf::from("/tmp/sahasra/enclaves/eco/profile"),
+        );
+        base.remote_debugging_port = 9333;
+        base.extra_args.push("--custom-flag=1".to_owned());
+        base.initial_url = Some("https://example.com".to_owned());
+
+        // Full Chromium matches build_args() identically.
+        assert_eq!(base.build_args_for_engine(), base.build_args());
+
+        // Lite Profile Chromium emits LITE_CHROMIUM_PROFILE_FLAGS while build_args() stays unchanged.
+        let lite = base.clone().with_engine(BrowserEngine::Chromium, true);
+        assert_eq!(lite.build_args(), base.build_args());
+        let lite_args = lite.build_args_for_engine();
+        let mut expected_lite = vec![
+            "--user-data-dir=/tmp/sahasra/enclaves/eco/profile".to_owned(),
+            "--remote-debugging-port=9333".to_owned(),
+            "--no-first-run".to_owned(),
+            "--no-default-browser-check".to_owned(),
+            "--disable-background-networking".to_owned(),
+        ];
+        expected_lite.extend(LITE_CHROMIUM_PROFILE_FLAGS.iter().map(|s| (*s).to_owned()));
+        expected_lite.push("--headless=new".to_owned());
+        expected_lite.push("--custom-flag=1".to_owned());
+        expected_lite.push("https://example.com".to_owned());
+        assert_eq!(lite_args, expected_lite);
+
+        // Obscura CLI args.
+        let obscura = base.clone().with_engine(BrowserEngine::Obscura, false);
+        assert_eq!(
+            obscura.build_args_for_engine(),
+            vec![
+                "serve",
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "9333",
+                "--user-data-dir",
+                "/tmp/sahasra/enclaves/eco/profile",
+                "--custom-flag=1",
+            ]
+        );
+
+        // Moli CLI args (headless and headed).
+        let mut moli = base.clone().with_engine(BrowserEngine::Moli, false);
+        assert_eq!(
+            moli.build_args_for_engine(),
+            vec![
+                "--headless",
+                "--remote-debugging-port=9333",
+                "--user-data-dir=/tmp/sahasra/enclaves/eco/profile",
+                "--custom-flag=1",
+            ]
+        );
+        moli.headless = false;
+        assert_eq!(
+            moli.build_args_for_engine(),
+            vec![
+                "--remote-debugging-port=9333",
+                "--user-data-dir=/tmp/sahasra/enclaves/eco/profile",
+                "--custom-flag=1",
+            ]
+        );
+
+        // Lightpanda BYOB CLI args must NEVER emit Chromium flags.
+        let lp = base.clone().with_engine(BrowserEngine::Lightpanda, false);
+        let lp_args = lp.build_args_for_engine();
+        assert_eq!(
+            lp_args,
+            vec!["serve", "--host", "127.0.0.1", "--port", "9333"]
+        );
+        for forbidden_prefix in [
+            "--user-data-dir",
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-gpu",
+            "--disable-extensions",
+            "--mute-audio",
+            "--blink-settings=",
+        ] {
+            assert!(
+                !lp_args.iter().any(|arg| arg.starts_with(forbidden_prefix)),
+                "Lightpanda args must not contain `{forbidden_prefix}`: {lp_args:?}"
+            );
+        }
+
+        // Camoufox delegates to build_args().
+        let camoufox = base.with_engine(BrowserEngine::Camoufox, false);
+        assert_eq!(camoufox.build_args_for_engine(), camoufox.build_args());
     }
 
     #[tokio::test]
