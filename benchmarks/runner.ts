@@ -1311,7 +1311,7 @@ function isEcoUnavailableError(err: unknown): boolean {
 }
 
 function hasIndexedDbOrSwWarning(report: MigrationReport): boolean {
-  const entries = [...report.warnings, ...(report.non_migratable_items ?? [])];
+  const entries = [...(report.warnings ?? []), ...(report.non_migratable_items ?? [])];
   return entries.some((entry) => {
     const normalized = entry.toLowerCase();
     return (

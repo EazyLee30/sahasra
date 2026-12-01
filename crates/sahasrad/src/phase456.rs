@@ -115,6 +115,29 @@ pub struct MigrationReport {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fallback_reason: Option<String>,
+    /// Honest warnings describing non-migratable browser state (e.g. IndexedDB / ServiceWorker).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// Machine-readable identifiers for state classes that are not migrated across engines.
+    #[serde(default)]
+    pub non_migratable_items: Vec<String>,
+}
+
+impl MigrationReport {
+    /// Returns honest default `(warnings, non_migratable_items)` for a cross-engine migration.
+    pub fn default_non_migratable(noop: bool) -> (Vec<String>, Vec<String>) {
+        if noop {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                vec![
+                    "IndexedDB and ServiceWorker registrations are not migrated across browser engine transitions"
+                        .to_owned(),
+                ],
+                vec!["indexeddb".to_owned(), "service_worker".to_owned()],
+            )
+        }
+    }
 }
 
 // -----------------------------------------------------------------------------

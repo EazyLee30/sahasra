@@ -2916,6 +2916,8 @@ impl LiveChromiumBackend {
         let fallback_reason = (!outcome.noop && outcome.to_mode == EngineMode::Eco)
             .then(|| "lite_chromium_profile".to_owned());
 
+        let (warnings, non_migratable_items) =
+            MigrationReport::default_non_migratable(outcome.noop);
         Ok(MigrationReport {
             hand_id,
             from_mode: outcome.from_mode,
@@ -2931,6 +2933,8 @@ impl LiveChromiumBackend {
             dom_state_preserved: outcome.noop,
             duration_ms,
             fallback_reason,
+            warnings,
+            non_migratable_items,
         })
     }
 

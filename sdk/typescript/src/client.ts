@@ -444,12 +444,60 @@ export class SahasraClient {
     options?: CallSignalOrOptions,
   ): Promise<MigrationReport> {
     const id = encodePathSegment(handId, 'handId');
-    return this.request<MigrationReport>(
+    const raw = await this.request<Record<string, unknown>>(
       'POST',
       `/v1/hands/${id}/migrate`,
       { body: req },
       options,
     );
+    const sourceMode = (raw.source_mode ?? raw.from_mode ?? req.target_mode) as MigrationReport['source_mode'];
+    const targetMode = (raw.target_mode ?? raw.to_mode ?? req.target_mode) as MigrationReport['target_mode'];
+    const sourceEngine = (raw.source_engine ?? raw.from_engine ?? 'chromium') as MigrationReport['source_engine'];
+    const targetEngine = (raw.target_engine ?? raw.to_engine ?? 'chromium') as MigrationReport['target_engine'];
+    const migrated = typeof raw.migrated === 'boolean' ? raw.migrated : true;
+    const cookiesMigrated =
+      typeof raw.cookies_migrated === 'number' ? raw.cookies_migrated : 0;
+    const localStorageMigrated =
+      typeof raw.local_storage_keys_migrated === 'number'
+        ? raw.local_storage_keys_migrated
+        : typeof raw.local_storage_migrated === 'number'
+          ? raw.local_storage_migrated
+          : 0;
+    const localStorageTotal =
+      typeof raw.local_storage_keys_total === 'number'
+        ? raw.local_storage_keys_total
+        : typeof raw.local_storage_total === 'number'
+          ? raw.local_storage_total
+          : undefined;
+    const warnings = Array.isArray(raw.warnings)
+      ? raw.warnings.filter((w): w is string => typeof w === 'string')
+      : [];
+    const nonMigratableItems = Array.isArray(raw.non_migratable_items)
+      ? raw.non_migratable_items.filter((w): w is string => typeof w === 'string')
+      : undefined;
+    const elapsedMs =
+      typeof raw.elapsed_ms === 'number'
+        ? raw.elapsed_ms
+        : typeof raw.duration_ms === 'number'
+          ? raw.duration_ms
+          : undefined;
+
+    return {
+      ...(raw as unknown as MigrationReport),
+      hand_id: (typeof raw.hand_id === 'string' ? raw.hand_id : handId),
+      source_mode: sourceMode,
+      target_mode: targetMode,
+      source_engine: sourceEngine,
+      target_engine: targetEngine,
+      migrated,
+      url: typeof raw.url === 'string' ? raw.url : null,
+      cookies_migrated: cookiesMigrated,
+      local_storage_keys_migrated: localStorageMigrated,
+      ...(localStorageTotal !== undefined ? { local_storage_keys_total: localStorageTotal } : {}),
+      warnings,
+      ...(nonMigratableItems !== undefined ? { non_migratable_items: nonMigratableItems } : {}),
+      ...(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : {}),
+    };
   }
 
   /** `POST /v1/swarms` — Submits a concurrent Swarm scatter-gather run. */

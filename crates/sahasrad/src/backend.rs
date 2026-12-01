@@ -2068,6 +2068,8 @@ impl LocalDaemonBackend {
         .await?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (warnings, non_migratable_items) =
+            MigrationReport::default_non_migratable(dom_state_preserved);
         Ok(MigrationReport {
             hand_id,
             from_mode: migrated.from_mode,
@@ -2083,6 +2085,8 @@ impl LocalDaemonBackend {
             dom_state_preserved,
             duration_ms,
             fallback_reason: None,
+            warnings,
+            non_migratable_items,
         })
     }
 
