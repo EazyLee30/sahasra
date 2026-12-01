@@ -1,0 +1,32 @@
+[package]
+name = "sahasra-runtime"
+description = "Hand lifecycle supervisor, Chromium process discovery/management, RAM governor, and hibernation"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+dashmap.workspace = true
+sahasra-core.workspace = true
+sahasra-net.workspace = true
+sahasra-proto.workspace = true
+sahasra-vault.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

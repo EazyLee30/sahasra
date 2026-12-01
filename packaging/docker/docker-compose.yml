@@ -1,0 +1,62 @@
+# Sahasra Runtime Supervisor / Control Plane (`sahasrad`) Docker Compose stack.
+#
+# Start from the repository root:
+#   docker compose -f packaging/docker/docker-compose.yml up -d --build
+#
+# Transport security:
+#   - Zero TCP ports are published by default. Control-plane HTTP/1.1 + WS
+#     traffic stays exclusively on the Unix Domain Socket (`0600`) inside
+#     `/run/sahasra/sahasrad.sock`, owned by UID/GID 10001.
+
+services:
+  sahasrad:
+    image: ${SAHASRA_IMAGE:-sahasra:0.1.0}
+    build:
+      context: ../..
+      dockerfile: packaging/docker/Dockerfile
+    user: "10001:10001"
+    read_only: true
+    init: true
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      SAHASRA_HOME: /var/lib/sahasra
+      SAHASRA_SOCKET: /run/sahasra/sahasrad.sock
+      RUST_LOG: ${RUST_LOG:-info}
+      # Optional: point to a Chromium binary if baked into a derived image or bind-mounted.
+      # SAHASRA_CHROMIUM_BIN: /usr/bin/chromium
+    volumes:
+      # Shared UDS runtime volume (`/run/sahasra`, mode 0700, UID/GID 10001).
+      # `sahasrad` launches under `umask 0077`, creating `sahasrad.sock` with mode 0600.
+      #
+      # Sidecar containers (e.g. CLI/MCP bridge running as UID 10001) can mount
+      # `sahasra_run:/run/sahasra` to reach the daemon over UDS without exposing TCP.
+      # For direct host bind-mount access, replace with a pre-created host directory
+      # owned by 10001:10001 with mode 0700 (never chmod 0777), for example:
+      #   - /var/run/sahasra:/run/sahasra:rw
+      - sahasra_run:/run/sahasra
+      # Persistent vault and state home (`/var/lib/sahasra`, mode 0700, UID/GID 10001):
+      # stores `config.toml`, `state.db` (SQLite WAL), `sahasrad.pid`, `license.key`,
+      # and isolated `enclaves/` profiles.
+      - sahasra_data:/var/lib/sahasra
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - 'curl --unix-socket "$${SAHASRA_SOCKET:-/run/sahasra/sahasrad.sock}" -fsS http://localhost/v1/health || exit 1'
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+volumes:
+  # Shared local volume for the `0600` Unix Domain Socket (`/run/sahasra/sahasrad.sock`).
+  sahasra_run:
+    driver: local
+  # Persistent local volume for `SAHASRA_HOME` (`/var/lib/sahasra`).
+  sahasra_data:
+    driver: local

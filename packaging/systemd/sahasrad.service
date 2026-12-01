@@ -1,0 +1,41 @@
+# Sahasra Linux systemd --user unit for sahasrad (Runtime Supervisor / Control Plane).
+#
+# Install and enable:
+#   install -d -m 0700 "$HOME/.sahasra"
+#   install -d -m 0755 "$HOME/.config/systemd/user"
+#   install -m 0644 packaging/systemd/sahasrad.service "$HOME/.config/systemd/user/sahasrad.service"
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now sahasrad.service
+#
+# Inspect status and logs:
+#   systemctl --user status sahasrad.service
+#   journalctl --user -u sahasrad.service -f
+#
+# Optional: keep user daemon running across SSH/logout sessions:
+#   loginctl enable-linger "$USER"
+#
+# Note: adjust ExecStart if sahasrad is installed outside ~/.local/bin (e.g. /usr/local/bin/sahasrad).
+
+[Unit]
+Description=Sahasra Runtime Supervisor and Control Plane Daemon (sahasrad)
+Documentation=https://github.com/EazyLee30/sahasra
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sahasrad
+WorkingDirectory=%h
+Environment="RUST_LOG=info" "SAHASRA_HOME=%h/.sahasra"
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+KillMode=mixed
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.sahasra
+
+[Install]
+WantedBy=default.target

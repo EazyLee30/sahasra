@@ -1,0 +1,26 @@
+# Sahasra Global Configuration (~/.sahasra/config.toml)
+# Schema validated by `sahasra_core::config::GlobalConfig` (deny_unknown_fields).
+#
+# Copy to ~/.sahasra/config.toml (or $SAHASRA_HOME/config.toml) before starting `sahasrad`.
+
+schema_version = 1
+
+# Global RAM Budget Governor ceiling across all managed Hands (MiB, minimum 128).
+# Community Edition enforces only your configured physical memory budget — never an artificial concurrency paywall.
+max_ram_mb = 4096
+
+# Maximum simultaneously active (non-hibernated) Hands on this machine (minimum 1).
+max_concurrent_hands = 8
+
+# Optional override for local Chromium / Chrome discovery.
+# Leave commented to auto-detect system Chrome/Chromium (or override via SAHASRA_CHROMIUM_BIN).
+# chromium_bin = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+
+# Default Enclave loaded when `--enclave` is omitted (maps to ~/.sahasra/enclaves/<name>/enclave.toml).
+default_enclave = "work"
+
+# Placement policy for burst Hands:
+# - "local_only"        : Execute strictly on this host (Community default)
+# - "cloud_on_pressure" : Overflow to Cloud Hybrid pool when local RAM budget is exceeded (CloudHybrid tier)
+# - "cloud_only"        : Schedule eligible Hands directly to Cloud Hybrid pool (CloudHybrid tier)
+overflow_mode = "local_only"

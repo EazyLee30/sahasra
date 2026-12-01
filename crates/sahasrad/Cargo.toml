@@ -1,0 +1,36 @@
+[package]
+name = "sahasrad"
+description = "Sahasra local Runtime Supervisor / Control Plane daemon (UDS + Axum HTTP/WS)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+axum.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+sahasra-core.workspace = true
+sahasra-net.workspace = true
+sahasra-proto.workspace = true
+sahasra-runtime.workspace = true
+sahasra-swarm.workspace = true
+sahasra-vault.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tempfile.workspace = true

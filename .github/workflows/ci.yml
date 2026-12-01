@@ -1,0 +1,118 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "feat/**"]
+  pull_request:
+    branches: [main, "feat/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust Check, Clippy & Tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        run: cargo test --workspace
+      - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
+        run: cargo test -p sahasra-proto --test w2_token_compression_gate -- --nocapture
+      - name: Check rustdoc
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+
+  license-audit:
+    name: License & Supply Chain Audit (cargo-deny)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check advisories licenses bans sources
+          arguments: --all-features
+
+  desk-frontend:
+    name: Control Deck Frontend Build & Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/sahasra-desk
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: Install dependencies
+        run: bun install --frozen-lockfile || bun install
+      - name: Typecheck & Build
+        run: bun run build
+      - name: Unit tests
+        run: bun test
+
+  desk-tauri-rust:
+    name: Control Deck Tauri Rust Check, Clippy & Tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux Tauri v2 system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desk-tauri-rust
+          workspaces: "apps/sahasra-desk/src-tauri -> target"
+      - name: Check formatting
+        run: cargo fmt --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --lib
+
+  sdk-benchmarks-packaging:
+    name: TypeScript SDK, Benchmarks & Packaging Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - name: SDK & Benchmark Gate unit tests
+        run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests/benchmarks.test.ts
+      - name: Benchmark Gate harness smoke run
+        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
+      - name: Packaging & release scripts verification
+        run: bash scripts/tests/test_packaging.sh
