@@ -17,11 +17,15 @@ use sahasra_core::{
     PlacementRequest, PolicyAction, PolicyEnforcementHook, SahasraError, SahasraPaths,
     SahasraResult,
 };
+use sahasra_proto::{EcoPageSignals, EcoRoutingPolicy};
 use serde_json::json;
 use tokio::sync::broadcast;
 use tracing::{debug, warn};
 
-use crate::discovery::discover_chromium;
+use crate::discovery::{discover_chromium, discover_chromium_with};
+use crate::eco_engine::{
+    EcoDiscoveryEnv, discover_eco_binary, discover_eco_binary_with, resolve_eco_engine_target_with,
+};
 use crate::enclave::{EnclaveLayout, EnclaveManager};
 use crate::governor::{
     EvictionCandidate, MemorySampler, RamAssessment, RamGovernor, RamGovernorConfig, RamWatermark,
@@ -36,7 +40,8 @@ use crate::takeover::{
     QueuedAgentCommand, TakeoverCoordinator, TakeoverLease, TakeoverReleaseResult, TakeoverToken,
 };
 use crate::traits::{
-    NoopDriverHook, NoopNetHook, NoopVaultHook, RuntimeDriverHook, RuntimeNetHook, RuntimeVaultHook,
+    DriverCheckpointState, NoopDriverHook, NoopNetHook, NoopVaultHook, RuntimeDriverHook,
+    RuntimeNetHook, RuntimeVaultHook,
 };
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -53,6 +58,10 @@ pub struct RuntimeSupervisorConfig {
     pub ram_governor: RamGovernorConfig,
     /// Optional browser executable override bypassing host Chromium discovery (useful in tests).
     pub browser_binary_override: Option<PathBuf>,
+    /// Optional injectable Eco + Chromium discovery environment (useful for deterministic tests).
+    pub eco_discovery_env: Option<EcoDiscoveryEnv>,
+    /// Routing policy governing Eco lightweight engine selection and `R-11` Lite Chromium fallback.
+    pub eco_routing_policy: EcoRoutingPolicy,
     /// Capacity of the `tokio::sync::broadcast` [`DaemonEvent`] bus.
     pub event_channel_capacity: usize,
     /// Graceful termination timeout before escalating to forced kill.
@@ -71,6 +80,8 @@ impl RuntimeSupervisorConfig {
             paths,
             ram_governor,
             browser_binary_override: None,
+            eco_discovery_env: None,
+            eco_routing_policy: EcoRoutingPolicy::default(),
             event_channel_capacity: DEFAULT_EVENT_CHANNEL_CAPACITY,
             grace_shutdown_timeout: Duration::from_secs(DEFAULT_GRACE_SHUTDOWN_SECS),
         }
@@ -194,6 +205,18 @@ impl RuntimeSupervisorBuilder {
         self
     }
 
+    /// Injects a deterministic [`EcoDiscoveryEnv`] overriding process environment lookups.
+    pub fn with_eco_discovery_env(mut self, env: EcoDiscoveryEnv) -> Self {
+        self.config.eco_discovery_env = Some(env);
+        self
+    }
+
+    /// Configures the [`EcoRoutingPolicy`] used for Eco engine resolution and fallback.
+    pub fn with_eco_routing_policy(mut self, policy: EcoRoutingPolicy) -> Self {
+        self.config.eco_routing_policy = policy;
+        self
+    }
+
     /// Sets the broadcast channel capacity for [`DaemonEvent`] subscribers.
     pub const fn with_event_channel_capacity(mut self, capacity: usize) -> Self {
         self.config.event_channel_capacity = capacity;
@@ -249,6 +272,8 @@ impl RuntimeSupervisorBuilder {
             vault_hook: self.vault_hook,
             net_hook: self.net_hook,
             browser_binary_override: self.config.browser_binary_override,
+            eco_discovery_env: self.config.eco_discovery_env,
+            eco_routing_policy: self.config.eco_routing_policy,
             grace_shutdown_timeout: self.config.grace_shutdown_timeout,
             events_tx,
             hands: DashMap::new(),
@@ -257,11 +282,23 @@ impl RuntimeSupervisorBuilder {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ResolvedLaunchTarget {
+    requested_engine: BrowserEngine,
+    resolved_engine: BrowserEngine,
+    binary: PathBuf,
+    lite_profile_fallback: bool,
+    byob_agpl_external: bool,
+}
+
 #[derive(Debug)]
 struct HandEntry {
     lifecycle: HandLifecycle,
     enclave_config: EnclaveConfig,
     process: Option<Arc<dyn ManagedBrowserProcess>>,
+    requested_engine: BrowserEngine,
+    lite_profile_fallback: bool,
+    byob_agpl_external: bool,
 }
 
 #[derive(Debug)]
@@ -270,6 +307,9 @@ struct HibernateSnapshot {
     enclave: String,
     engine_mode: EngineMode,
     engine: BrowserEngine,
+    requested_engine: BrowserEngine,
+    lite_profile_fallback: bool,
+    byob_agpl_external: bool,
     url: Option<String>,
     title: Option<String>,
     snapshot_rev: u64,
@@ -295,6 +335,8 @@ pub struct RuntimeSupervisor {
     vault_hook: Arc<dyn RuntimeVaultHook>,
     net_hook: Arc<dyn RuntimeNetHook>,
     browser_binary_override: Option<PathBuf>,
+    eco_discovery_env: Option<EcoDiscoveryEnv>,
+    eco_routing_policy: EcoRoutingPolicy,
     grace_shutdown_timeout: Duration,
     events_tx: broadcast::Sender<DaemonEvent>,
     hands: DashMap<HandId, HandEntry>,
@@ -312,6 +354,8 @@ impl fmt::Debug for RuntimeSupervisor {
             .field("takeover", &self.takeover)
             .field("entitlement_gate", &self.entitlement_gate)
             .field("browser_binary_override", &self.browser_binary_override)
+            .field("has_eco_discovery_env", &self.eco_discovery_env.is_some())
+            .field("eco_routing_policy", &self.eco_routing_policy)
             .field("tracked_hands", &self.hands.len())
             .finish_non_exhaustive()
     }
@@ -378,14 +422,14 @@ impl RuntimeSupervisor {
         source: CallerSource,
         req: CreateHandRequest,
     ) -> SahasraResult<HandSummary> {
-        let (layout, engine, placement, binary) =
+        let (layout, target, placement) =
             self.validate_and_admit_create(auth, source, &req).await?;
 
         let hand_id = self.allocate_hand_id();
-        self.register_starting_hand(&hand_id, &req, &layout, engine)?;
+        self.register_starting_hand(&hand_id, &req, &layout, &target)?;
 
         let process = match self
-            .launch_and_attach_process(&hand_id, &layout, binary, req.url.as_deref(), None)
+            .launch_and_attach_process(&hand_id, &layout, &target, req.url.as_deref(), None)
             .await
         {
             Ok(process) => process,
@@ -435,8 +479,12 @@ impl RuntimeSupervisor {
             "hand.create",
             "ok",
             json!({
-                "engine": engine.as_str(),
+                "requested_engine": target.requested_engine.as_str(),
+                "resolved_engine": target.resolved_engine.as_str(),
+                "engine": target.resolved_engine.as_str(),
                 "engine_mode": req.engine_mode.as_str(),
+                "lite_profile_fallback": target.lite_profile_fallback,
+                "byob_agpl_external": target.byob_agpl_external,
                 "placement": match placement {
                     OverflowTarget::Local => "local",
                     OverflowTarget::Cloud => "cloud",
@@ -454,7 +502,7 @@ impl RuntimeSupervisor {
         auth: &AuthContext,
         source: CallerSource,
         req: &CreateHandRequest,
-    ) -> SahasraResult<(EnclaveLayout, BrowserEngine, OverflowTarget, PathBuf)> {
+    ) -> SahasraResult<(EnclaveLayout, ResolvedLaunchTarget, OverflowTarget)> {
         if req.name.trim().is_empty() {
             return Err(SahasraError::InvalidConfig(
                 "hand name must not be empty".to_owned(),
@@ -474,12 +522,29 @@ impl RuntimeSupervisor {
             .enforce(auth, source, &layout.config, &PolicyAction::CreateHand)
             .await?;
 
-        let engine = resolve_browser_engine(req.engine_mode, &layout.config)?;
+        if req.engine_mode == EngineMode::Eco
+            && layout.config.engine.migration_policy == MigrationPolicy::RequireFullFromStart
+        {
+            return Err(SahasraError::InvalidConfig(format!(
+                "enclave `{}` requires a full browser engine (`migration_policy = require_full_from_start`)",
+                layout.config.enclave.name
+            )));
+        }
+
+        // Reject Eco + Takeover BEFORE any R-11 Lite Chromium fallback can substitute Chromium.
+        if req.engine_mode == EngineMode::Eco && req.interaction_mode == InteractionMode::Takeover {
+            return Err(SahasraError::PolicyDenied(format!(
+                "eco engine mode does not support takeover interaction mode in enclave `{}`",
+                layout.config.enclave.name
+            )));
+        }
+
+        let requested_engine = resolve_browser_engine(req.engine_mode, &layout.config)?;
         if req.interaction_mode == InteractionMode::Takeover
-            && !engine.supports_zero_restart_takeover()
+            && !requested_engine.supports_zero_restart_takeover()
         {
             return Err(SahasraError::PolicyDenied(format!(
-                "engine `{engine}` ({}) does not support takeover interaction mode",
+                "engine `{requested_engine}` ({}) does not support takeover interaction mode",
                 req.engine_mode
             )));
         }
@@ -488,9 +553,54 @@ impl RuntimeSupervisor {
         let placement = self
             .ensure_admission_capacity(&layout.name, estimated_ram_mb)
             .await?;
-        let binary = self.resolve_browser_binary(engine)?;
+        let target = self.resolve_create_launch_target(req, &layout.config, requested_engine)?;
 
-        Ok((layout, engine, placement, binary))
+        Ok((layout, target, placement))
+    }
+
+    fn resolve_create_launch_target(
+        &self,
+        req: &CreateHandRequest,
+        enclave: &EnclaveConfig,
+        requested_engine: BrowserEngine,
+    ) -> SahasraResult<ResolvedLaunchTarget> {
+        if let Some(override_path) = &self.browser_binary_override {
+            return Ok(ResolvedLaunchTarget {
+                requested_engine,
+                resolved_engine: requested_engine,
+                binary: override_path.clone(),
+                lite_profile_fallback: false,
+                byob_agpl_external: requested_engine == BrowserEngine::Lightpanda,
+            });
+        }
+
+        if req.engine_mode == EngineMode::Eco {
+            let env = self.effective_eco_discovery_env();
+            let signals = EcoPageSignals::default();
+            let resolved = resolve_eco_engine_target_with(
+                enclave,
+                req.interaction_mode,
+                &signals,
+                &self.eco_routing_policy,
+                &env,
+            )?;
+            return Ok(ResolvedLaunchTarget {
+                requested_engine: resolved.requested_engine,
+                resolved_engine: resolved.resolved_engine,
+                binary: resolved.binary,
+                lite_profile_fallback: resolved.lite_profile_fallback,
+                byob_agpl_external: resolved.byob_agpl_external,
+            });
+        }
+
+        let binary = self.resolve_browser_binary(requested_engine)?;
+        Ok(ResolvedLaunchTarget {
+            requested_engine,
+            resolved_engine: requested_engine,
+            binary,
+            lite_profile_fallback: false,
+            byob_agpl_external: false,
+        })
     }
 
     fn register_starting_hand(
@@ -498,7 +608,7 @@ impl RuntimeSupervisor {
         hand_id: &HandId,
         req: &CreateHandRequest,
         layout: &EnclaveLayout,
-        engine: BrowserEngine,
+        target: &ResolvedLaunchTarget,
     ) -> SahasraResult<()> {
         let now = Utc::now();
         let mut lifecycle = HandLifecycle::new(
@@ -506,7 +616,7 @@ impl RuntimeSupervisor {
             req.name.clone(),
             layout.name.clone(),
             req.engine_mode,
-            engine,
+            target.resolved_engine,
             req.interaction_mode,
             req.url.clone(),
         );
@@ -522,6 +632,9 @@ impl RuntimeSupervisor {
                 lifecycle,
                 enclave_config: layout.config.clone(),
                 process: None,
+                requested_engine: target.requested_engine,
+                lite_profile_fallback: target.lite_profile_fallback,
+                byob_agpl_external: target.byob_agpl_external,
             },
         );
         self.emit_state_change(
@@ -847,6 +960,9 @@ impl RuntimeSupervisor {
                 enclave: entry.lifecycle.enclave().to_owned(),
                 engine_mode: entry.lifecycle.engine_mode(),
                 engine: entry.lifecycle.engine(),
+                requested_engine: entry.requested_engine,
+                lite_profile_fallback: entry.lite_profile_fallback,
+                byob_agpl_external: entry.byob_agpl_external,
                 url: entry.lifecycle.url().map(str::to_owned),
                 title: entry.lifecycle.title().map(str::to_owned),
                 snapshot_rev: entry.lifecycle.snapshot_rev(),
@@ -856,34 +972,17 @@ impl RuntimeSupervisor {
 
         let driver_state = self.driver_hook.capture_checkpoint_state(hand_id).await?;
         let now = Utc::now();
-        let mut metadata = driver_state.metadata;
-        if let Some(reason_text) = &reason {
-            metadata
-                .entry("reason".to_owned())
-                .or_insert_with(|| reason_text.clone());
-        }
-
-        let checkpoint = HandCheckpoint::new(
-            hand_id.clone(),
-            snapshot.name,
-            snapshot.enclave.clone(),
-            snapshot.engine_mode,
-            snapshot.engine,
-            now,
-        )
-        .with_url(driver_state.url.or(snapshot.url))
-        .with_title(driver_state.title.or(snapshot.title))
-        .with_snapshot_rev(snapshot.snapshot_rev)
-        .with_cookies_manifest(driver_state.cookies_manifest)
-        .with_storage_manifest(driver_state.storage_manifest)
-        .with_metadata(metadata);
+        let enclave_name = snapshot.enclave.clone();
+        let process = snapshot.process.clone();
+        let checkpoint =
+            build_hibernate_checkpoint(hand_id, snapshot, driver_state, reason.as_deref(), now);
 
         let checkpoint_path = self.hibernation.save_checkpoint(&checkpoint)?;
         self.vault_hook
             .record_checkpoint_saved(hand_id, &checkpoint_path)
             .await?;
 
-        if let Some(process) = snapshot.process {
+        if let Some(process) = process {
             if let Err(err) = self.driver_hook.on_detach(hand_id).await {
                 warn!(
                     hand_id = %hand_id,
@@ -917,7 +1016,7 @@ impl RuntimeSupervisor {
         self.vault_hook.persist_hand_summary(&summary).await?;
         self.emit_state_change(&summary, record.from, record.to, record.reason, now);
         self.record_audit(
-            &snapshot.enclave,
+            &enclave_name,
             Some(hand_id.clone()),
             "supervisor",
             "hand.hibernate",
@@ -1248,14 +1347,14 @@ impl RuntimeSupervisor {
             .await?;
 
         let layout = self.enclave_manager.ensure_enclave(&checkpoint.enclave)?;
-        let binary = self.resolve_browser_binary(checkpoint.engine)?;
-        self.transition_hibernated_to_starting(hand_id, &checkpoint, &layout)?;
+        let target = self.resolve_resume_target(hand_id, &checkpoint, &layout)?;
+        self.transition_hibernated_to_starting(hand_id, &checkpoint, &layout, &target)?;
 
         let process = match self
             .launch_and_attach_process(
                 hand_id,
                 &layout,
-                binary,
+                &target,
                 checkpoint.url.as_deref(),
                 Some(&checkpoint),
             )
@@ -1311,6 +1410,12 @@ impl RuntimeSupervisor {
             "hand.resume.hibernated",
             "ok",
             json!({
+                "requested_engine": target.requested_engine.as_str(),
+                "resolved_engine": target.resolved_engine.as_str(),
+                "engine": target.resolved_engine.as_str(),
+                "engine_mode": checkpoint.engine_mode.as_str(),
+                "lite_profile_fallback": target.lite_profile_fallback,
+                "byob_agpl_external": target.byob_agpl_external,
                 "pid": running_summary.pid,
                 "url": running_summary.url,
                 "snapshot_rev": running_summary.snapshot_rev,
@@ -1321,15 +1426,131 @@ impl RuntimeSupervisor {
         Ok(running_summary)
     }
 
+    fn resolve_resume_target(
+        &self,
+        hand_id: &HandId,
+        checkpoint: &HandCheckpoint,
+        layout: &EnclaveLayout,
+    ) -> SahasraResult<ResolvedLaunchTarget> {
+        let prior_entry = self
+            .hands
+            .get(hand_id)
+            .map(|entry| (entry.requested_engine, entry.lite_profile_fallback));
+
+        let prior_requested_engine = prior_entry
+            .map(|(requested, _)| requested)
+            .or_else(|| {
+                checkpoint
+                    .metadata
+                    .get("requested_engine")
+                    .and_then(|raw| parse_browser_engine(raw))
+            })
+            .unwrap_or_else(|| {
+                if checkpoint.engine_mode == EngineMode::Eco
+                    && checkpoint.engine == BrowserEngine::Chromium
+                {
+                    if layout.config.engine.driver.engine_mode() == EngineMode::Eco {
+                        layout.config.engine.driver
+                    } else {
+                        BrowserEngine::Obscura
+                    }
+                } else {
+                    checkpoint.engine
+                }
+            });
+
+        let prior_lite_fallback = prior_entry.map_or_else(
+            || {
+                checkpoint
+                    .metadata
+                    .get("lite_profile_fallback")
+                    .is_some_and(|val| val == "true")
+                    || (checkpoint.engine_mode == EngineMode::Eco
+                        && checkpoint.engine == BrowserEngine::Chromium)
+            },
+            |(_, lite)| lite,
+        );
+
+        if let Some(override_path) = &self.browser_binary_override {
+            return Ok(ResolvedLaunchTarget {
+                requested_engine: prior_requested_engine,
+                resolved_engine: checkpoint.engine,
+                binary: override_path.clone(),
+                lite_profile_fallback: prior_lite_fallback,
+                byob_agpl_external: checkpoint.engine == BrowserEngine::Lightpanda,
+            });
+        }
+
+        if checkpoint.engine_mode == EngineMode::Full {
+            let binary = self.resolve_browser_binary(checkpoint.engine)?;
+            return Ok(ResolvedLaunchTarget {
+                requested_engine: checkpoint.engine,
+                resolved_engine: checkpoint.engine,
+                binary,
+                lite_profile_fallback: false,
+                byob_agpl_external: false,
+            });
+        }
+
+        if layout.config.engine.migration_policy == MigrationPolicy::RequireFullFromStart {
+            return Err(SahasraError::InvalidConfig(format!(
+                "enclave `{}` requires a full browser engine (`migration_policy = require_full_from_start`)",
+                layout.config.enclave.name
+            )));
+        }
+
+        if prior_lite_fallback
+            && self.eco_routing_policy.allow_lite_chromium_fallback
+            && let Ok(binary) = self.resolve_browser_binary(BrowserEngine::Chromium)
+        {
+            return Ok(ResolvedLaunchTarget {
+                requested_engine: prior_requested_engine,
+                resolved_engine: BrowserEngine::Chromium,
+                binary,
+                lite_profile_fallback: true,
+                byob_agpl_external: false,
+            });
+        }
+
+        let mut effective_enclave = layout.config.clone();
+        if checkpoint.engine.engine_mode() == EngineMode::Eco {
+            effective_enclave.engine.engine_mode = EngineMode::Eco;
+            effective_enclave.engine.driver = checkpoint.engine;
+        }
+        let env = self.effective_eco_discovery_env();
+        let resolved = resolve_eco_engine_target_with(
+            &effective_enclave,
+            InteractionMode::Headless,
+            &EcoPageSignals::default(),
+            &self.eco_routing_policy,
+            &env,
+        )?;
+        Ok(ResolvedLaunchTarget {
+            requested_engine: if prior_lite_fallback {
+                prior_requested_engine
+            } else {
+                resolved.requested_engine
+            },
+            resolved_engine: resolved.resolved_engine,
+            binary: resolved.binary,
+            lite_profile_fallback: resolved.lite_profile_fallback,
+            byob_agpl_external: resolved.byob_agpl_external,
+        })
+    }
+
     fn transition_hibernated_to_starting(
         &self,
         hand_id: &HandId,
         checkpoint: &HandCheckpoint,
         layout: &EnclaveLayout,
+        target: &ResolvedLaunchTarget,
     ) -> SahasraResult<()> {
         let start_now = Utc::now();
         let (starting_summary, start_record) = if let Some(mut entry) = self.hands.get_mut(hand_id)
         {
+            entry.requested_engine = target.requested_engine;
+            entry.lite_profile_fallback = target.lite_profile_fallback;
+            entry.byob_agpl_external = target.byob_agpl_external;
             let rec = entry
                 .lifecycle
                 .start(Some("session_resume".to_owned()), start_now)?;
@@ -1340,7 +1561,7 @@ impl RuntimeSupervisor {
                 checkpoint.name.clone(),
                 checkpoint.enclave.clone(),
                 checkpoint.engine_mode,
-                checkpoint.engine,
+                target.resolved_engine,
                 layout.config.engine.interaction_mode,
                 checkpoint.url.clone(),
             );
@@ -1355,6 +1576,9 @@ impl RuntimeSupervisor {
                     lifecycle,
                     enclave_config: layout.config.clone(),
                     process: None,
+                    requested_engine: target.requested_engine,
+                    lite_profile_fallback: target.lite_profile_fallback,
+                    byob_agpl_external: target.byob_agpl_external,
                 },
             );
             (summary, rec)
@@ -1374,7 +1598,7 @@ impl RuntimeSupervisor {
         &self,
         hand_id: &HandId,
         layout: &EnclaveLayout,
-        binary: PathBuf,
+        target: &ResolvedLaunchTarget,
         initial_url: Option<&str>,
         restore_checkpoint: Option<&HandCheckpoint>,
     ) -> SahasraResult<Arc<dyn ManagedBrowserProcess>> {
@@ -1383,7 +1607,12 @@ impl RuntimeSupervisor {
             .prepare_enclave_network(&layout.config)
             .await?;
 
-        let mut spec = BrowserLaunchSpec::new(hand_id.clone(), binary, layout.profile_dir.clone());
+        let mut spec = BrowserLaunchSpec::new(
+            hand_id.clone(),
+            target.binary.clone(),
+            layout.profile_dir.clone(),
+        )
+        .with_engine(target.resolved_engine, target.lite_profile_fallback);
         spec.initial_url = initial_url.map(str::to_owned);
         spec.extra_args = extra_args;
         spec.grace_shutdown_timeout = self.grace_shutdown_timeout;
@@ -1526,17 +1755,53 @@ impl RuntimeSupervisor {
         Ok(())
     }
 
+    fn effective_eco_discovery_env(&self) -> EcoDiscoveryEnv {
+        self.eco_discovery_env.clone().unwrap_or_else(|| {
+            EcoDiscoveryEnv::from_process(self.global_config.chromium_bin.as_deref())
+        })
+    }
+
     fn resolve_browser_binary(&self, engine: BrowserEngine) -> SahasraResult<PathBuf> {
         if let Some(override_path) = &self.browser_binary_override {
             return Ok(override_path.clone());
         }
-        if engine == BrowserEngine::Chromium {
-            let discovered = discover_chromium(self.global_config.chromium_bin.as_deref())?;
-            return Ok(discovered.path);
+        if let Some(env) = &self.eco_discovery_env {
+            return match engine {
+                BrowserEngine::Chromium => {
+                    let discovered = discover_chromium_with(
+                        env.chromium_bin_env.as_deref(),
+                        env.chromium_bin_config.as_deref(),
+                        &env.chromium_standard_candidates,
+                        env.path_env.as_deref(),
+                    )?;
+                    Ok(discovered.path)
+                }
+                BrowserEngine::Obscura | BrowserEngine::Moli | BrowserEngine::Lightpanda => {
+                    let discovered = discover_eco_binary_with(
+                        engine,
+                        env.env_override_for(engine),
+                        env.path_env.as_deref(),
+                    )?;
+                    Ok(discovered.path)
+                }
+                BrowserEngine::Camoufox => Err(SahasraError::BrowserNotFound(format!(
+                    "no browser executable configured for engine `{engine}`"
+                ))),
+            };
         }
-        Err(SahasraError::BrowserNotFound(format!(
-            "no browser executable configured for engine `{engine}`"
-        )))
+        match engine {
+            BrowserEngine::Chromium => {
+                let discovered = discover_chromium(self.global_config.chromium_bin.as_deref())?;
+                Ok(discovered.path)
+            }
+            BrowserEngine::Obscura | BrowserEngine::Moli | BrowserEngine::Lightpanda => {
+                let discovered = discover_eco_binary(engine)?;
+                Ok(discovered.path)
+            }
+            BrowserEngine::Camoufox => Err(SahasraError::BrowserNotFound(format!(
+                "no browser executable configured for engine `{engine}`"
+            ))),
+        }
     }
 
     fn allocate_hand_id(&self) -> HandId {
@@ -1687,20 +1952,75 @@ fn resolve_browser_engine(
     requested_mode: EngineMode,
     enclave: &EnclaveConfig,
 ) -> SahasraResult<BrowserEngine> {
+    if requested_mode == EngineMode::Eco
+        && enclave.engine.migration_policy == MigrationPolicy::RequireFullFromStart
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "enclave `{}` requires a full browser engine (`migration_policy = require_full_from_start`)",
+            enclave.enclave.name
+        )));
+    }
     if enclave.engine.driver.engine_mode() == requested_mode {
         return Ok(enclave.engine.driver);
     }
     match requested_mode {
         EngineMode::Full => Ok(BrowserEngine::Chromium),
-        EngineMode::Eco => {
-            if enclave.engine.migration_policy == MigrationPolicy::RequireFullFromStart {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "enclave `{}` requires a full browser engine (`migration_policy = require_full_from_start`)",
-                    enclave.enclave.name
-                )));
-            }
-            Ok(BrowserEngine::Obscura)
-        }
+        EngineMode::Eco => Ok(BrowserEngine::Obscura),
+    }
+}
+
+fn build_hibernate_checkpoint(
+    hand_id: &HandId,
+    snapshot: HibernateSnapshot,
+    driver_state: DriverCheckpointState,
+    reason: Option<&str>,
+    now: DateTime<Utc>,
+) -> HandCheckpoint {
+    let mut metadata = driver_state.metadata;
+    if let Some(reason_text) = reason {
+        metadata
+            .entry("reason".to_owned())
+            .or_insert_with(|| reason_text.to_owned());
+    }
+    if snapshot.engine_mode == EngineMode::Eco
+        || snapshot.lite_profile_fallback
+        || snapshot.byob_agpl_external
+    {
+        metadata
+            .entry("requested_engine".to_owned())
+            .or_insert_with(|| snapshot.requested_engine.as_str().to_owned());
+        metadata
+            .entry("lite_profile_fallback".to_owned())
+            .or_insert_with(|| snapshot.lite_profile_fallback.to_string());
+        metadata
+            .entry("byob_agpl_external".to_owned())
+            .or_insert_with(|| snapshot.byob_agpl_external.to_string());
+    }
+
+    HandCheckpoint::new(
+        hand_id.clone(),
+        snapshot.name,
+        snapshot.enclave,
+        snapshot.engine_mode,
+        snapshot.engine,
+        now,
+    )
+    .with_url(driver_state.url.or(snapshot.url))
+    .with_title(driver_state.title.or(snapshot.title))
+    .with_snapshot_rev(snapshot.snapshot_rev)
+    .with_cookies_manifest(driver_state.cookies_manifest)
+    .with_storage_manifest(driver_state.storage_manifest)
+    .with_metadata(metadata)
+}
+
+fn parse_browser_engine(raw: &str) -> Option<BrowserEngine> {
+    match raw {
+        "chromium" => Some(BrowserEngine::Chromium),
+        "obscura" => Some(BrowserEngine::Obscura),
+        "moli" => Some(BrowserEngine::Moli),
+        "lightpanda" => Some(BrowserEngine::Lightpanda),
+        "camoufox" => Some(BrowserEngine::Camoufox),
+        _ => None,
     }
 }
 

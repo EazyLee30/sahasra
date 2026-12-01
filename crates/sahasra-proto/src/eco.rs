@@ -1,0 +1,1584 @@
+//! Lightweight Eco engine CDP drivers, Lite Profile Chromium (`R-11`) fallback,
+//! capability probing, DOM-to-AXTree fallback extraction, and deterministic routing policy.
+
+use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use sahasra_core::{
+    ActKind, ActRequest, ActResponse, BrowserEngine, EnclaveConfig, EngineMode, HandId,
+    InteractionMode, MigrationPolicy, SahasraError, SahasraResult, SnapshotRequest,
+    SnapshotResponse,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
+use tracing::debug;
+
+use crate::axtree::{BoundingBox, RawAxNode, ResolvedElement, SnapshotEngine, parse_cdp_ax_tree};
+use crate::cdp::{CdpClient, ChromiumCdpDriver, discover_ws_debugger_url};
+use crate::driver::{
+    BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
+    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+};
+
+/// Canonical headless launch flags for Lite Profile Chromium (`R-11` resilient Eco fallback).
+pub const LITE_CHROMIUM_ARGS: &[&str] = &[
+    "--headless=new",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--mute-audio",
+    "--blink-settings=imagesEnabled=false",
+    "--disable-background-networking",
+    "--no-first-run",
+    "--no-default-browser-check",
+];
+
+/// Incremental Lite Profile flags appended onto a standard Chromium launch spec.
+pub const LITE_CHROMIUM_PROFILE_FLAGS: &[&str] = &[
+    "--disable-gpu",
+    "--disable-extensions",
+    "--mute-audio",
+    "--blink-settings=imagesEnabled=false",
+];
+
+/// Default image, font, and media URL glob patterns blocked by [`LiteChromiumDriver`]
+/// via CDP `Network.setBlockedURLs`.
+pub const DEFAULT_LITE_BLOCKED_URL_PATTERNS: &[&str] = &[
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico", "*.woff", "*.woff2", "*.ttf",
+    "*.otf", "*.mp4", "*.webm", "*.mp3", "*.wav",
+];
+
+/// Compliance boundary notice documenting strict BYOB out-of-process isolation for Lightpanda.
+pub const LIGHTPANDA_BYOB_NOTICE: &str = "Lightpanda (AGPL-3.0-only) is strictly supported as an out-of-process BYOB (Bring Your Own Binary) external engine over CDP WebSocket. Sahasra never links, vendors, or bundles Lightpanda code or binaries.";
+
+/// JavaScript DOM-to-[`RawAxNode`] extractor used when a minimal Eco CDP server does not
+/// implement `Accessibility.getFullAXTree` (e.g., returns JSON-RPC `-32601`).
+const DOM_AX_EXTRACTION_JS: &str = r#"(() => {
+  if (typeof document === 'undefined') { return []; }
+  const selector = [
+    'a[href]', 'button', 'input', 'textarea', 'select',
+    'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'img[alt]', 'label', 'dialog', '[role]', '[tabindex]'
+  ].join(',');
+  const elements = Array.from(document.querySelectorAll(selector));
+  let nextId = typeof window !== 'undefined' && typeof window.__sahasraEcoNextId === 'number'
+    ? window.__sahasraEcoNextId
+    : 1;
+  const mapRole = (el) => {
+    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
+    if (explicit) return explicit;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'a') return 'link';
+    if (tag === 'button') return 'button';
+    if (tag === 'textarea') return 'textarea';
+    if (tag === 'select') return 'combobox';
+    if (tag === 'img') return 'img';
+    if (tag === 'label') return 'label';
+    if (tag === 'dialog') return 'dialog';
+    if (/^h[1-6]$/.test(tag)) return 'heading';
+    if (tag === 'input') {
+      const t = (el.getAttribute('type') || 'text').toLowerCase();
+      if (t === 'button' || t === 'submit' || t === 'reset') return 'button';
+      if (t === 'checkbox') return 'checkbox';
+      if (t === 'radio') return 'radio';
+      if (t === 'search') return 'searchbox';
+      if (t === 'range') return 'slider';
+      if (t === 'number') return 'spinbutton';
+      return 'textbox';
+    }
+    return tag || 'generic';
+  };
+  const isHidden = (el) => {
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      try {
+        const st = window.getComputedStyle(el);
+        if (st && (st.display === 'none' || st.visibility === 'hidden')) return true;
+      } catch (_) {}
+    }
+    return false;
+  };
+  const getName = (el) => {
+    const aria = el.getAttribute('aria-label');
+    if (aria && aria.trim()) return aria.trim();
+    if (el.id) {
+      const lbl = document.querySelector('label[for="' + el.id.replace(/"/g, '\\"') + '"]');
+      if (lbl && lbl.textContent && lbl.textContent.trim()) return lbl.textContent.trim();
+    }
+    const ph = el.getAttribute('placeholder');
+    if (ph && ph.trim()) return ph.trim();
+    const alt = el.getAttribute('alt');
+    if (alt && alt.trim()) return alt.trim();
+    const title = el.getAttribute('title');
+    if (title && title.trim()) return title.trim();
+    const txt = (el.innerText || el.textContent || '').trim();
+    return txt.slice(0, 200);
+  };
+  const out = [];
+  for (const el of elements) {
+    let ecoId = Number(el.getAttribute('data-sahasra-eco-id'));
+    if (!Number.isFinite(ecoId) || ecoId <= 0) {
+      ecoId = nextId++;
+      try { el.setAttribute('data-sahasra-eco-id', String(ecoId)); } catch (_) {}
+    }
+    const tag = (el.tagName || '').toLowerCase();
+    const value = (tag === 'input' || tag === 'textarea' || tag === 'select')
+      ? (typeof el.value === 'string' ? el.value : '')
+      : null;
+    let bounds = null;
+    if (typeof el.getBoundingClientRect === 'function') {
+      try {
+        const r = el.getBoundingClientRect();
+        if (r && (r.width > 0 || r.height > 0)) {
+          bounds = { x: r.x, y: r.y, width: r.width, height: r.height };
+        }
+      } catch (_) {}
+    }
+    const focusable = typeof el.tabIndex === 'number'
+      ? el.tabIndex >= 0
+      : (tag === 'button' || tag === 'a' || tag === 'input' || tag === 'textarea' || tag === 'select');
+    out.push({
+      role: mapRole(el),
+      name: getName(el),
+      value,
+      focusable,
+      hidden: isHidden(el),
+      ignored: false,
+      backend_dom_node_id: ecoId,
+      bounds
+    });
+  }
+  if (typeof window !== 'undefined') { window.__sahasraEcoNextId = nextId; }
+  return out;
+})()"#;
+
+const CORE_CDP_ENABLE_METHODS: &[&str] = &[
+    "Page.enable",
+    "DOM.enable",
+    "Accessibility.enable",
+    "Runtime.enable",
+    "Network.enable",
+];
+
+/// Configuration for [`LiteChromiumDriver`] (`R-11` resilient Eco fallback).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiteChromiumConfig {
+    pub block_media_and_fonts: bool,
+    pub blocked_url_patterns: Vec<String>,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for LiteChromiumConfig {
+    fn default() -> Self {
+        Self {
+            block_media_and_fonts: true,
+            blocked_url_patterns: DEFAULT_LITE_BLOCKED_URL_PATTERNS
+                .iter()
+                .map(|pattern| (*pattern).to_owned())
+                .collect(),
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl LiteChromiumConfig {
+    /// Returns the complete Chromium CLI argument list for this Lite Profile configuration.
+    pub fn launch_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = LITE_CHROMIUM_ARGS
+            .iter()
+            .map(|arg| (*arg).to_owned())
+            .collect();
+        args.extend(self.extra_args.iter().cloned());
+        args
+    }
+
+    /// Returns the static Eco-fallback [`DriverCapabilities`] advertised by [`LiteChromiumDriver`].
+    pub fn capabilities() -> DriverCapabilities {
+        DriverCapabilities {
+            engine: BrowserEngine::Chromium,
+            supports_js: true,
+            supports_screencast: false,
+            supports_input_dispatch: true,
+            supports_zero_restart_takeover: false,
+            supports_cookies_storage: true,
+            license: "BSD-3-Clause".to_owned(),
+        }
+    }
+}
+
+/// Lite Profile Chromium [`BrowserDriver`] (`R-11` resilient Eco fallback).
+///
+/// Wraps [`ChromiumCdpDriver`] with screencast and zero-restart takeover disabled,
+/// and optionally blocks images, fonts, and media via CDP `Network.setBlockedURLs`.
+pub struct LiteChromiumDriver {
+    inner: ChromiumCdpDriver,
+    config: LiteChromiumConfig,
+}
+
+impl fmt::Debug for LiteChromiumDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LiteChromiumDriver")
+            .field("ws_url", &self.inner.client().ws_url())
+            .field("capabilities", &self.inner.capabilities())
+            .field("config", &self.config)
+            .finish()
+    }
+}
+
+impl LiteChromiumDriver {
+    /// Connects to a CDP WebSocket URL with a custom [`LiteChromiumConfig`], enables core
+    /// domains best-effort, and applies media/font URL blocking best-effort.
+    pub async fn connect(
+        ws_url: impl Into<String>,
+        config: LiteChromiumConfig,
+    ) -> SahasraResult<Self> {
+        let client = CdpClient::connect(ws_url).await?;
+        let driver = Self::from_client(client, config);
+        enable_domains_best_effort(driver.client()).await;
+        if let Err(err) = driver.apply_network_blocking().await {
+            debug!("optional Lite Chromium network URL blocking unavailable: {err}");
+        }
+        Ok(driver)
+    }
+
+    /// Connects to a CDP WebSocket URL using [`LiteChromiumConfig::default`].
+    pub async fn connect_default(ws_url: impl Into<String>) -> SahasraResult<Self> {
+        Self::connect(ws_url, LiteChromiumConfig::default()).await
+    }
+
+    /// Discovers the page WebSocket debugger URL from an HTTP debugging endpoint and connects
+    /// with `config`.
+    pub async fn connect_http(
+        http_endpoint: &str,
+        config: LiteChromiumConfig,
+    ) -> SahasraResult<Self> {
+        let ws_url = discover_ws_debugger_url(http_endpoint).await?;
+        Self::connect(ws_url, config).await
+    }
+
+    /// Wraps an already-connected [`CdpClient`] with Lite Profile capabilities and `config`.
+    pub fn from_client(client: CdpClient, config: LiteChromiumConfig) -> Self {
+        Self {
+            inner: ChromiumCdpDriver::with_capabilities(client, LiteChromiumConfig::capabilities()),
+            config,
+        }
+    }
+
+    /// Best-effort enables `Network` and installs `Network.setBlockedURLs` when
+    /// `config.block_media_and_fonts` is enabled and patterns are non-empty.
+    pub async fn apply_network_blocking(&self) -> SahasraResult<()> {
+        if !self.config.block_media_and_fonts || self.config.blocked_url_patterns.is_empty() {
+            return Ok(());
+        }
+        if let Err(err) = self.client().call("Network.enable", json!({})).await {
+            debug!("Network.enable unavailable before Network.setBlockedURLs: {err}");
+        }
+        self.client()
+            .call(
+                "Network.setBlockedURLs",
+                json!({ "urls": self.config.blocked_url_patterns }),
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Returns a reference to the underlying [`CdpClient`].
+    pub fn client(&self) -> &CdpClient {
+        self.inner.client()
+    }
+
+    /// Returns the active [`LiteChromiumConfig`].
+    pub const fn config(&self) -> &LiteChromiumConfig {
+        &self.config
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for LiteChromiumDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
+        self.inner.navigate(url).await
+    }
+
+    async fn current_url(&self) -> SahasraResult<String> {
+        self.inner.current_url().await
+    }
+
+    async fn title(&self) -> SahasraResult<String> {
+        self.inner.title().await
+    }
+
+    async fn snapshot(
+        &self,
+        hand_id: &HandId,
+        req: &SnapshotRequest,
+    ) -> SahasraResult<SnapshotResponse> {
+        self.inner.snapshot(hand_id, req).await
+    }
+
+    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        self.inner.act(hand_id, req).await
+    }
+
+    async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
+        self.inner.export_storage().await
+    }
+
+    async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
+        self.inner.import_storage(snapshot).await
+    }
+
+    async fn start_screencast(
+        &self,
+        _cfg: ScreencastConfig,
+    ) -> SahasraResult<broadcast::Receiver<ScreencastFrameData>> {
+        Err(SahasraError::ProtocolError(
+            "screencast is not supported by LiteChromiumDriver (Eco R-11 profile)".to_owned(),
+        ))
+    }
+
+    async fn stop_screencast(&self) -> SahasraResult<()> {
+        Err(SahasraError::ProtocolError(
+            "screencast is not supported by LiteChromiumDriver (Eco R-11 profile)".to_owned(),
+        ))
+    }
+
+    async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
+        self.inner.dispatch_pointer_input(event).await
+    }
+
+    async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
+        self.inner.dispatch_key_input(event).await
+    }
+
+    async fn close(&self) -> SahasraResult<()> {
+        self.inner.close().await
+    }
+}
+
+/// Runtime CDP capability probe results for an Eco browser endpoint.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EcoCapabilityProbe {
+    pub runtime_evaluate: bool,
+    pub accessibility_tree: bool,
+    pub dom_fallback_ready: bool,
+    pub network_cookies: bool,
+    pub page_screencast: bool,
+}
+
+/// Probes lightweight CDP method availability on `client` without starting any persistent streams.
+pub async fn probe_cdp_capabilities(client: &CdpClient) -> EcoCapabilityProbe {
+    let runtime_evaluate = evaluate_cdp_js(client, "1 + 1").await.is_ok();
+
+    let accessibility_tree = match client.call("Accessibility.getFullAXTree", json!({})).await {
+        Ok(_) => true,
+        Err(err) => {
+            if is_cdp_method_unsupported(&err) {
+                debug!("Accessibility.getFullAXTree not supported by endpoint: {err}");
+            } else {
+                debug!("Accessibility.getFullAXTree probe failed: {err}");
+            }
+            false
+        }
+    };
+
+    let dom_fallback_ready = if runtime_evaluate {
+        matches!(
+            evaluate_cdp_js(client, "typeof document !== 'undefined'").await,
+            Ok(Value::Bool(true))
+        )
+    } else {
+        false
+    };
+
+    let network_cookies = client.call("Network.getCookies", json!({})).await.is_ok();
+
+    EcoCapabilityProbe {
+        runtime_evaluate,
+        accessibility_tree,
+        dom_fallback_ready,
+        network_cookies,
+        // Conservative: never call Page.startScreencast during capability probing.
+        page_screencast: false,
+    }
+}
+
+/// CDP-compatible Eco [`BrowserDriver`] supporting graceful `Accessibility.getFullAXTree`
+/// fallback to DOM-to-[`RawAxNode`] JS extraction and JS-backed actions when raw input
+/// dispatch is unsupported.
+pub struct EcoCdpDriver {
+    inner: ChromiumCdpDriver,
+    snapshots: Mutex<SnapshotEngine>,
+    last_url: Mutex<String>,
+    last_title: Mutex<String>,
+    ax_tree_supported: AtomicBool,
+    cached_probe: Mutex<Option<EcoCapabilityProbe>>,
+}
+
+impl fmt::Debug for EcoCdpDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EcoCdpDriver")
+            .field("ws_url", &self.inner.client().ws_url())
+            .field("capabilities", &self.inner.capabilities())
+            .field(
+                "ax_tree_supported",
+                &self.ax_tree_supported.load(Ordering::SeqCst),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl EcoCdpDriver {
+    /// Connects to a CDP WebSocket URL with `capabilities` and enables core domains best-effort.
+    pub async fn connect(
+        ws_url: impl Into<String>,
+        capabilities: DriverCapabilities,
+    ) -> SahasraResult<Self> {
+        let client = CdpClient::connect(ws_url).await?;
+        let driver = Self::with_capabilities(client, capabilities);
+        enable_domains_best_effort(driver.client()).await;
+        Ok(driver)
+    }
+
+    /// Discovers the page WebSocket debugger URL from an HTTP debugging endpoint and connects.
+    pub async fn connect_http(
+        http_endpoint: &str,
+        capabilities: DriverCapabilities,
+    ) -> SahasraResult<Self> {
+        let ws_url = discover_ws_debugger_url(http_endpoint).await?;
+        Self::connect(ws_url, capabilities).await
+    }
+
+    /// Wraps an already-connected [`CdpClient`] with explicit [`DriverCapabilities`].
+    pub fn with_capabilities(client: CdpClient, capabilities: DriverCapabilities) -> Self {
+        Self {
+            inner: ChromiumCdpDriver::with_capabilities(client, capabilities),
+            snapshots: Mutex::new(SnapshotEngine::new()),
+            last_url: Mutex::new("about:blank".to_owned()),
+            last_title: Mutex::new(String::new()),
+            ax_tree_supported: AtomicBool::new(true),
+            cached_probe: Mutex::new(None),
+        }
+    }
+
+    /// Exposes the underlying [`CdpClient`].
+    pub fn client(&self) -> &CdpClient {
+        self.inner.client()
+    }
+
+    /// Probes CDP capabilities (caching the result after the first probe) and updates
+    /// [`Self::is_ax_tree_supported`].
+    pub async fn probe_capabilities(&self) -> EcoCapabilityProbe {
+        if let Some(cached) = self.cached_probe.lock().await.clone() {
+            return cached;
+        }
+        let probe = probe_cdp_capabilities(self.client()).await;
+        self.ax_tree_supported
+            .store(probe.accessibility_tree, Ordering::SeqCst);
+        *self.cached_probe.lock().await = Some(probe.clone());
+        probe
+    }
+
+    /// Returns whether `Accessibility.getFullAXTree` is currently believed to be supported.
+    pub fn is_ax_tree_supported(&self) -> bool {
+        self.ax_tree_supported.load(Ordering::SeqCst)
+    }
+
+    fn ensure_open(&self) -> SahasraResult<()> {
+        if self.client().is_closed() {
+            return Err(SahasraError::ProtocolError(format!(
+                "EcoCdpDriver ({}) is closed",
+                self.inner.capabilities().engine
+            )));
+        }
+        Ok(())
+    }
+
+    async fn evaluate_js(&self, expression: &str) -> SahasraResult<Value> {
+        evaluate_cdp_js(self.client(), expression).await
+    }
+
+    async fn extract_dom_fallback_nodes(&self) -> SahasraResult<Vec<RawAxNode>> {
+        let value = self.evaluate_js(DOM_AX_EXTRACTION_JS).await?;
+        parse_dom_fallback_nodes(&value)
+    }
+
+    async fn resolve_click_coordinates(&self, resolved: &ResolvedElement) -> Option<(f64, f64)> {
+        if let Some(backend_node_id) = resolved.backend_dom_node_id
+            && let Ok(val) = self
+                .client()
+                .call(
+                    "DOM.getBoxModel",
+                    json!({ "backendNodeId": backend_node_id }),
+                )
+                .await
+            && let Some(center) = extract_box_model_center(&val)
+        {
+            return Some(center);
+        }
+        resolved.bounds.map(BoundingBox::center)
+    }
+
+    async fn execute_click(&self, resolved: &ResolvedElement) -> SahasraResult<()> {
+        if self.inner.capabilities().supports_input_dispatch
+            && let Some((x, y)) = self.resolve_click_coordinates(resolved).await
+        {
+            self.inner
+                .dispatch_pointer_input(PointerInputEvent::move_to(x, y))
+                .await?;
+            self.inner
+                .dispatch_pointer_input(PointerInputEvent::down(x, y, MouseButton::Left))
+                .await?;
+            self.inner
+                .dispatch_pointer_input(PointerInputEvent::up(x, y, MouseButton::Left))
+                .await?;
+            return Ok(());
+        }
+
+        let script = build_js_click_script(resolved)?;
+        let result = self.evaluate_js(&script).await?;
+        check_js_action_outcome(&result, "click", &resolved.handle)
+    }
+
+    async fn execute_type(
+        &self,
+        resolved: &ResolvedElement,
+        text: &str,
+        submit: bool,
+    ) -> SahasraResult<()> {
+        if self.inner.capabilities().supports_input_dispatch {
+            let mut focused = false;
+            if let Some(backend_id) = resolved.backend_dom_node_id
+                && self
+                    .client()
+                    .call("DOM.focus", json!({ "backendNodeId": backend_id }))
+                    .await
+                    .is_ok()
+            {
+                focused = true;
+            }
+            if !focused && let Some((x, y)) = self.resolve_click_coordinates(resolved).await {
+                self.inner
+                    .dispatch_pointer_input(PointerInputEvent::move_to(x, y))
+                    .await?;
+                self.inner
+                    .dispatch_pointer_input(PointerInputEvent::down(x, y, MouseButton::Left))
+                    .await?;
+                self.inner
+                    .dispatch_pointer_input(PointerInputEvent::up(x, y, MouseButton::Left))
+                    .await?;
+            }
+            for ch in text.chars() {
+                let s = ch.to_string();
+                let mut down = KeyInputEvent::key_down(&s);
+                down.text = Some(s.clone());
+                self.inner.dispatch_key_input(down).await?;
+                self.inner
+                    .dispatch_key_input(KeyInputEvent::key_up(&s))
+                    .await?;
+            }
+            if submit {
+                self.inner
+                    .dispatch_key_input(KeyInputEvent::key_down("Enter"))
+                    .await?;
+                self.inner
+                    .dispatch_key_input(KeyInputEvent::key_up("Enter"))
+                    .await?;
+            }
+            return Ok(());
+        }
+
+        let script = build_js_type_script(resolved, text, submit)?;
+        let result = self.evaluate_js(&script).await?;
+        check_js_action_outcome(&result, "type", &resolved.handle)
+    }
+
+    async fn execute_key(&self, key: &str) -> SahasraResult<()> {
+        if self.inner.capabilities().supports_input_dispatch {
+            self.inner
+                .dispatch_key_input(KeyInputEvent::key_down(key))
+                .await?;
+            self.inner
+                .dispatch_key_input(KeyInputEvent::key_up(key))
+                .await?;
+            return Ok(());
+        }
+
+        let script = build_js_key_script(key)?;
+        let result = self.evaluate_js(&script).await?;
+        check_js_action_outcome(&result, "key", key)
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for EcoCdpDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        self.inner.capabilities()
+    }
+
+    async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
+        self.ensure_open()?;
+        let nav = self.inner.navigate(url).await?;
+        self.snapshots.lock().await.invalidate_all();
+        *self.last_url.lock().await = nav.url.clone();
+        *self.last_title.lock().await = nav.title.clone();
+        Ok(nav)
+    }
+
+    async fn current_url(&self) -> SahasraResult<String> {
+        self.ensure_open()?;
+        let url = self.inner.current_url().await?;
+        if !url.is_empty() {
+            *self.last_url.lock().await = url.clone();
+        }
+        Ok(url)
+    }
+
+    async fn title(&self) -> SahasraResult<String> {
+        self.ensure_open()?;
+        let title = self.inner.title().await?;
+        *self.last_title.lock().await = title.clone();
+        Ok(title)
+    }
+
+    async fn snapshot(
+        &self,
+        hand_id: &HandId,
+        req: &SnapshotRequest,
+    ) -> SahasraResult<SnapshotResponse> {
+        self.ensure_open()?;
+        let url = match self.current_url().await {
+            Ok(u) if !u.is_empty() => u,
+            _ => self.last_url.lock().await.clone(),
+        };
+        let title = match self.title().await {
+            Ok(t) => t,
+            Err(_) => self.last_title.lock().await.clone(),
+        };
+
+        let raw_nodes = if self.ax_tree_supported.load(Ordering::SeqCst) {
+            match self
+                .client()
+                .call("Accessibility.getFullAXTree", json!({}))
+                .await
+            {
+                Ok(ax_payload) => parse_cdp_ax_tree(&ax_payload),
+                Err(err) if is_cdp_method_unsupported(&err) => {
+                    debug!(
+                        "Accessibility.getFullAXTree unsupported on `{}` ({err}); switching to DOM extraction fallback",
+                        self.inner.capabilities().engine
+                    );
+                    self.ax_tree_supported.store(false, Ordering::SeqCst);
+                    self.extract_dom_fallback_nodes().await?
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            self.extract_dom_fallback_nodes().await?
+        };
+
+        let response = self
+            .snapshots
+            .lock()
+            .await
+            .capture(hand_id, &url, &title, &raw_nodes, req);
+        Ok(response)
+    }
+
+    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        self.ensure_open()?;
+        let mut applied = 0usize;
+
+        for action in &req.actions {
+            match action {
+                ActKind::Navigate { url } => {
+                    self.navigate(url).await?;
+                }
+                ActKind::Click { handle } => {
+                    let resolved = self
+                        .snapshots
+                        .lock()
+                        .await
+                        .resolve_handle_for_hand(hand_id, handle, None)?;
+                    self.execute_click(&resolved).await?;
+                }
+                ActKind::Type {
+                    handle,
+                    text,
+                    submit,
+                } => {
+                    let resolved = self
+                        .snapshots
+                        .lock()
+                        .await
+                        .resolve_handle_for_hand(hand_id, handle, None)?;
+                    self.execute_type(&resolved, text, *submit).await?;
+                }
+                ActKind::Key { key } => {
+                    self.execute_key(key).await?;
+                }
+                ActKind::WaitMs { ms } => {
+                    if *ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                }
+                ActKind::Eval { expression } => {
+                    self.evaluate_js(expression).await?;
+                }
+            }
+            applied += 1;
+        }
+
+        let url = match self.current_url().await {
+            Ok(u) if !u.is_empty() => u,
+            _ => self.last_url.lock().await.clone(),
+        };
+        let snapshot_rev = self.snapshots.lock().await.current_rev(hand_id);
+
+        Ok(ActResponse {
+            hand_id: hand_id.clone(),
+            applied,
+            url,
+            snapshot_rev,
+        })
+    }
+
+    async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_cookies_storage {
+            return Err(SahasraError::ProtocolError(format!(
+                "cookie/storage export is not supported by engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.export_storage().await
+    }
+
+    async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_cookies_storage {
+            return Err(SahasraError::ProtocolError(format!(
+                "cookie/storage import is not supported by engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.import_storage(snapshot).await?;
+        if !snapshot.url.is_empty() {
+            self.snapshots.lock().await.invalidate_all();
+            *self.last_url.lock().await = snapshot.url.clone();
+        }
+        Ok(())
+    }
+
+    async fn start_screencast(
+        &self,
+        cfg: ScreencastConfig,
+    ) -> SahasraResult<broadcast::Receiver<ScreencastFrameData>> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_screencast {
+            return Err(SahasraError::ProtocolError(format!(
+                "screencast is not supported by Eco engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.start_screencast(cfg).await
+    }
+
+    async fn stop_screencast(&self) -> SahasraResult<()> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_screencast {
+            return Err(SahasraError::ProtocolError(format!(
+                "screencast is not supported by Eco engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.stop_screencast().await
+    }
+
+    async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_input_dispatch {
+            return Err(SahasraError::ProtocolError(format!(
+                "pointer input dispatch is not supported by Eco engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.dispatch_pointer_input(event).await
+    }
+
+    async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
+        self.ensure_open()?;
+        if !self.inner.capabilities().supports_input_dispatch {
+            return Err(SahasraError::ProtocolError(format!(
+                "keyboard input dispatch is not supported by Eco engine `{}`",
+                self.inner.capabilities().engine
+            )));
+        }
+        self.inner.dispatch_key_input(event).await
+    }
+
+    async fn close(&self) -> SahasraResult<()> {
+        self.inner.close().await
+    }
+}
+
+macro_rules! impl_eco_driver_delegation {
+    ($wrapper:ty) => {
+        #[async_trait]
+        impl BrowserDriver for $wrapper {
+            fn capabilities(&self) -> DriverCapabilities {
+                self.0.capabilities()
+            }
+
+            async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
+                self.0.navigate(url).await
+            }
+
+            async fn current_url(&self) -> SahasraResult<String> {
+                self.0.current_url().await
+            }
+
+            async fn title(&self) -> SahasraResult<String> {
+                self.0.title().await
+            }
+
+            async fn snapshot(
+                &self,
+                hand_id: &HandId,
+                req: &SnapshotRequest,
+            ) -> SahasraResult<SnapshotResponse> {
+                self.0.snapshot(hand_id, req).await
+            }
+
+            async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+                self.0.act(hand_id, req).await
+            }
+
+            async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
+                self.0.export_storage().await
+            }
+
+            async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
+                self.0.import_storage(snapshot).await
+            }
+
+            async fn start_screencast(
+                &self,
+                cfg: ScreencastConfig,
+            ) -> SahasraResult<broadcast::Receiver<ScreencastFrameData>> {
+                self.0.start_screencast(cfg).await
+            }
+
+            async fn stop_screencast(&self) -> SahasraResult<()> {
+                self.0.stop_screencast().await
+            }
+
+            async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
+                self.0.dispatch_pointer_input(event).await
+            }
+
+            async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
+                self.0.dispatch_key_input(event).await
+            }
+
+            async fn close(&self) -> SahasraResult<()> {
+                self.0.close().await
+            }
+        }
+    };
+}
+
+/// CDP driver for the lightweight Apache-2.0 `Obscura` Eco engine.
+#[derive(Debug)]
+pub struct ObscuraCdpDriver(EcoCdpDriver);
+
+impl ObscuraCdpDriver {
+    /// Connects directly to an Obscura CDP WebSocket URL.
+    pub async fn connect(ws_url: impl Into<String>) -> SahasraResult<Self> {
+        let inner = EcoCdpDriver::connect(
+            ws_url,
+            DriverCapabilities::for_engine(BrowserEngine::Obscura),
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    /// Discovers the Obscura page WebSocket URL from `http_endpoint` and connects.
+    pub async fn connect_http(http_endpoint: &str) -> SahasraResult<Self> {
+        let inner = EcoCdpDriver::connect_http(
+            http_endpoint,
+            DriverCapabilities::for_engine(BrowserEngine::Obscura),
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    /// Wraps an already-connected [`CdpClient`] with Obscura capabilities.
+    pub fn from_client(client: CdpClient) -> Self {
+        Self(EcoCdpDriver::with_capabilities(
+            client,
+            DriverCapabilities::for_engine(BrowserEngine::Obscura),
+        ))
+    }
+
+    /// Returns a reference to the underlying [`CdpClient`].
+    pub fn client(&self) -> &CdpClient {
+        self.0.client()
+    }
+
+    /// Probes CDP capabilities supported by this Obscura endpoint.
+    pub async fn probe_capabilities(&self) -> EcoCapabilityProbe {
+        self.0.probe_capabilities().await
+    }
+
+    /// Returns a reference to the wrapped [`EcoCdpDriver`].
+    pub const fn inner(&self) -> &EcoCdpDriver {
+        &self.0
+    }
+}
+
+impl_eco_driver_delegation!(ObscuraCdpDriver);
+
+/// CDP driver for the lightweight `MIT OR Apache-2.0` `Moli` Eco engine.
+#[derive(Debug)]
+pub struct MoliCdpDriver(EcoCdpDriver);
+
+impl MoliCdpDriver {
+    /// Connects directly to a Moli CDP WebSocket URL.
+    pub async fn connect(ws_url: impl Into<String>) -> SahasraResult<Self> {
+        let inner =
+            EcoCdpDriver::connect(ws_url, DriverCapabilities::for_engine(BrowserEngine::Moli))
+                .await?;
+        Ok(Self(inner))
+    }
+
+    /// Discovers the Moli page WebSocket URL from `http_endpoint` and connects.
+    pub async fn connect_http(http_endpoint: &str) -> SahasraResult<Self> {
+        let inner = EcoCdpDriver::connect_http(
+            http_endpoint,
+            DriverCapabilities::for_engine(BrowserEngine::Moli),
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    /// Wraps an already-connected [`CdpClient`] with Moli capabilities.
+    pub fn from_client(client: CdpClient) -> Self {
+        Self(EcoCdpDriver::with_capabilities(
+            client,
+            DriverCapabilities::for_engine(BrowserEngine::Moli),
+        ))
+    }
+
+    /// Returns a reference to the underlying [`CdpClient`].
+    pub fn client(&self) -> &CdpClient {
+        self.0.client()
+    }
+
+    /// Probes CDP capabilities supported by this Moli endpoint.
+    pub async fn probe_capabilities(&self) -> EcoCapabilityProbe {
+        self.0.probe_capabilities().await
+    }
+
+    /// Returns a reference to the wrapped [`EcoCdpDriver`].
+    pub const fn inner(&self) -> &EcoCdpDriver {
+        &self.0
+    }
+}
+
+impl_eco_driver_delegation!(MoliCdpDriver);
+
+/// Out-of-process BYOB CDP driver for external `Lightpanda` (`AGPL-3.0-only`).
+///
+/// Communicates exclusively over CDP WebSocket without linking or bundling Lightpanda code.
+#[derive(Debug)]
+pub struct LightpandaExternalDriver(EcoCdpDriver);
+
+impl LightpandaExternalDriver {
+    /// Connects directly to a user-provided external Lightpanda CDP WebSocket URL.
+    pub async fn connect(ws_url: impl Into<String>) -> SahasraResult<Self> {
+        let inner = EcoCdpDriver::connect(
+            ws_url,
+            DriverCapabilities::for_engine(BrowserEngine::Lightpanda),
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    /// Discovers the Lightpanda page WebSocket URL from `http_endpoint` and connects.
+    pub async fn connect_http(http_endpoint: &str) -> SahasraResult<Self> {
+        let inner = EcoCdpDriver::connect_http(
+            http_endpoint,
+            DriverCapabilities::for_engine(BrowserEngine::Lightpanda),
+        )
+        .await?;
+        Ok(Self(inner))
+    }
+
+    /// Wraps an already-connected [`CdpClient`] with Lightpanda BYOB capabilities.
+    pub fn from_client(client: CdpClient) -> Self {
+        Self(EcoCdpDriver::with_capabilities(
+            client,
+            DriverCapabilities::for_engine(BrowserEngine::Lightpanda),
+        ))
+    }
+
+    /// Returns a reference to the underlying [`CdpClient`].
+    pub fn client(&self) -> &CdpClient {
+        self.0.client()
+    }
+
+    /// Probes CDP capabilities supported by this external Lightpanda endpoint.
+    pub async fn probe_capabilities(&self) -> EcoCapabilityProbe {
+        self.0.probe_capabilities().await
+    }
+
+    /// Returns a reference to the wrapped [`EcoCdpDriver`].
+    pub const fn inner(&self) -> &EcoCdpDriver {
+        &self.0
+    }
+
+    /// Returns the compliance notice confirming strict out-of-process BYOB CDP isolation.
+    pub const fn byob_isolation_notice() -> &'static str {
+        LIGHTPANDA_BYOB_NOTICE
+    }
+
+    /// Always returns `true`, confirming this driver operates strictly out-of-process (BYOB).
+    pub const fn is_byob_external() -> bool {
+        true
+    }
+}
+
+impl_eco_driver_delegation!(LightpandaExternalDriver);
+
+/// Host availability flags used by [`EcoRoutingPolicy::decide`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct AvailableEngines {
+    pub obscura: bool,
+    pub moli: bool,
+    pub lightpanda_byob: bool,
+    pub chromium: bool,
+    pub camoufox: bool,
+}
+
+impl AvailableEngines {
+    /// Returns `true` if `engine` is available on the host.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn supports(&self, engine: BrowserEngine) -> bool {
+        match engine {
+            BrowserEngine::Obscura => self.obscura,
+            BrowserEngine::Moli => self.moli,
+            BrowserEngine::Lightpanda => self.lightpanda_byob,
+            BrowserEngine::Chromium => self.chromium,
+            BrowserEngine::Camoufox => self.camoufox,
+        }
+    }
+}
+
+/// Page/runtime signals influencing Eco routing, fallback, or Full-engine upgrades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EcoPageSignals {
+    pub requires_takeover: bool,
+    pub heavy_spa: bool,
+    pub eco_probe_failed: bool,
+}
+
+/// Structured reason explaining why [`EcoRoutingPolicy::decide`] selected a fallback or upgrade.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EcoFallbackReason {
+    NoNativeEcoBinary,
+    EcoProbeOrRenderFailed,
+    TakeoverUpgradeToFull,
+    HeavySpaUpgradeToFull,
+}
+
+impl EcoFallbackReason {
+    /// Returns the canonical `snake_case` wire label for this fallback reason.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNativeEcoBinary => "no_native_eco_binary",
+            Self::EcoProbeOrRenderFailed => "eco_probe_or_render_failed",
+            Self::TakeoverUpgradeToFull => "takeover_upgrade_to_full",
+            Self::HeavySpaUpgradeToFull => "heavy_spa_upgrade_to_full",
+        }
+    }
+}
+
+impl fmt::Display for EcoFallbackReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Deterministic engine selection outcome produced by [`EcoRoutingPolicy::decide`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EcoRouteDecision {
+    pub requested_mode: EngineMode,
+    pub resolved_engine: BrowserEngine,
+    pub effective_mode: EngineMode,
+    pub lite_chromium_fallback: bool,
+    pub byob_agpl_external: bool,
+    pub fallback_reason: Option<EcoFallbackReason>,
+}
+
+/// Pure, deterministic routing and fallback policy for Eco vs Full engine selection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EcoRoutingPolicy {
+    pub allow_lite_chromium_fallback: bool,
+    pub allow_byob_lightpanda: bool,
+}
+
+impl Default for EcoRoutingPolicy {
+    fn default() -> Self {
+        Self {
+            allow_lite_chromium_fallback: true,
+            allow_byob_lightpanda: true,
+        }
+    }
+}
+
+impl EcoRoutingPolicy {
+    /// Evaluates the requested engine mode, enclave policy, interaction mode, available binaries,
+    /// and page signals to produce a deterministic [`EcoRouteDecision`].
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub fn decide(
+        &self,
+        requested_engine_mode: EngineMode,
+        enclave: &EnclaveConfig,
+        interaction_mode: InteractionMode,
+        available: &AvailableEngines,
+        signals: &EcoPageSignals,
+    ) -> SahasraResult<EcoRouteDecision> {
+        match requested_engine_mode {
+            EngineMode::Full => Self::decide_full(enclave, available),
+            EngineMode::Eco => self.decide_eco(enclave, interaction_mode, available, signals),
+        }
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn decide_full(
+        enclave: &EnclaveConfig,
+        available: &AvailableEngines,
+    ) -> SahasraResult<EcoRouteDecision> {
+        let resolved_engine = if enclave.engine.driver.engine_mode() == EngineMode::Full
+            && available.supports(enclave.engine.driver)
+        {
+            enclave.engine.driver
+        } else if available.chromium {
+            BrowserEngine::Chromium
+        } else {
+            return Err(SahasraError::BrowserNotFound(
+                "no Full browser engine available; install Chromium/Chrome or set SAHASRA_CHROMIUM_BIN"
+                    .to_owned(),
+            ));
+        };
+
+        Ok(EcoRouteDecision {
+            requested_mode: EngineMode::Full,
+            resolved_engine,
+            effective_mode: EngineMode::Full,
+            lite_chromium_fallback: false,
+            byob_agpl_external: false,
+            fallback_reason: None,
+        })
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn decide_eco(
+        &self,
+        enclave: &EnclaveConfig,
+        interaction_mode: InteractionMode,
+        available: &AvailableEngines,
+        signals: &EcoPageSignals,
+    ) -> SahasraResult<EcoRouteDecision> {
+        if enclave.engine.migration_policy == MigrationPolicy::RequireFullFromStart {
+            return Err(SahasraError::InvalidConfig(
+                "enclave migration_policy is `require_full_from_start`, which forbids Eco mode"
+                    .to_owned(),
+            ));
+        }
+
+        if interaction_mode == InteractionMode::Takeover || signals.requires_takeover {
+            if enclave.engine.migration_policy == MigrationPolicy::Forbid {
+                return Err(SahasraError::PolicyDenied(
+                    "Eco mode cannot upgrade to Full engine for takeover when migration_policy is `forbid`"
+                        .to_owned(),
+                ));
+            }
+            if !available.chromium {
+                return Err(SahasraError::BrowserNotFound(
+                    "takeover upgrade from Eco to Full requires Chromium (set SAHASRA_CHROMIUM_BIN)"
+                        .to_owned(),
+                ));
+            }
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Chromium,
+                effective_mode: EngineMode::Full,
+                lite_chromium_fallback: false,
+                byob_agpl_external: false,
+                fallback_reason: Some(EcoFallbackReason::TakeoverUpgradeToFull),
+            });
+        }
+
+        if signals.heavy_spa && enclave.engine.migration_policy != MigrationPolicy::Forbid {
+            if !available.chromium {
+                return Err(SahasraError::BrowserNotFound(
+                    "heavy SPA upgrade from Eco to Full requires Chromium (set SAHASRA_CHROMIUM_BIN)"
+                        .to_owned(),
+                ));
+            }
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Chromium,
+                effective_mode: EngineMode::Full,
+                lite_chromium_fallback: false,
+                byob_agpl_external: false,
+                fallback_reason: Some(EcoFallbackReason::HeavySpaUpgradeToFull),
+            });
+        }
+
+        if signals.eco_probe_failed {
+            if self.allow_lite_chromium_fallback && available.chromium {
+                return Ok(EcoRouteDecision {
+                    requested_mode: EngineMode::Eco,
+                    resolved_engine: BrowserEngine::Chromium,
+                    effective_mode: EngineMode::Eco,
+                    lite_chromium_fallback: true,
+                    byob_agpl_external: false,
+                    fallback_reason: Some(EcoFallbackReason::EcoProbeOrRenderFailed),
+                });
+            }
+            return Err(SahasraError::BrowserNotFound(
+                "Eco engine probe/render failed and Lite Chromium fallback is unavailable (set SAHASRA_CHROMIUM_BIN)"
+                    .to_owned(),
+            ));
+        }
+
+        self.pick_eco_engine(enclave.engine.driver, available)
+    }
+
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    fn pick_eco_engine(
+        &self,
+        configured_driver: BrowserEngine,
+        available: &AvailableEngines,
+    ) -> SahasraResult<EcoRouteDecision> {
+        if configured_driver.engine_mode() == EngineMode::Eco {
+            let configured_available = match configured_driver {
+                BrowserEngine::Lightpanda => {
+                    self.allow_byob_lightpanda && available.lightpanda_byob
+                }
+                other => available.supports(other),
+            };
+            if configured_available {
+                return Ok(EcoRouteDecision {
+                    requested_mode: EngineMode::Eco,
+                    resolved_engine: configured_driver,
+                    effective_mode: EngineMode::Eco,
+                    lite_chromium_fallback: false,
+                    byob_agpl_external: configured_driver == BrowserEngine::Lightpanda,
+                    fallback_reason: None,
+                });
+            }
+        }
+
+        if available.obscura {
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Obscura,
+                effective_mode: EngineMode::Eco,
+                lite_chromium_fallback: false,
+                byob_agpl_external: false,
+                fallback_reason: None,
+            });
+        }
+
+        if available.moli {
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Moli,
+                effective_mode: EngineMode::Eco,
+                lite_chromium_fallback: false,
+                byob_agpl_external: false,
+                fallback_reason: None,
+            });
+        }
+
+        if self.allow_byob_lightpanda && available.lightpanda_byob {
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Lightpanda,
+                effective_mode: EngineMode::Eco,
+                lite_chromium_fallback: false,
+                byob_agpl_external: true,
+                fallback_reason: None,
+            });
+        }
+
+        if self.allow_lite_chromium_fallback && available.chromium {
+            return Ok(EcoRouteDecision {
+                requested_mode: EngineMode::Eco,
+                resolved_engine: BrowserEngine::Chromium,
+                effective_mode: EngineMode::Eco,
+                lite_chromium_fallback: true,
+                byob_agpl_external: false,
+                fallback_reason: Some(EcoFallbackReason::NoNativeEcoBinary),
+            });
+        }
+
+        Err(SahasraError::BrowserNotFound(
+            "no Eco browser engine or Lite Chromium fallback available; set SAHASRA_OBSCURA_BIN, SAHASRA_MOLI_BIN, SAHASRA_LIGHTPANDA_BIN, or SAHASRA_CHROMIUM_BIN"
+                .to_owned(),
+        ))
+    }
+}
+
+async fn enable_domains_best_effort(client: &CdpClient) {
+    for method in CORE_CDP_ENABLE_METHODS {
+        if let Err(err) = client.call(method, json!({})).await {
+            debug!("optional CDP domain `{method}` unavailable: {err}");
+        }
+    }
+}
+
+async fn evaluate_cdp_js(client: &CdpClient, expression: &str) -> SahasraResult<Value> {
+    let res = client
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        )
+        .await?;
+
+    if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
+        let msg = exc
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                exc.get("exception")
+                    .and_then(|e| e.get("description"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("JavaScript evaluation threw an exception");
+        return Err(SahasraError::ProtocolError(format!(
+            "Runtime.evaluate exception: {msg}"
+        )));
+    }
+
+    Ok(res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+fn is_cdp_method_unsupported(err: &SahasraError) -> bool {
+    let SahasraError::ProtocolError(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("-32601")
+        || lower.contains("method not found")
+        || lower.contains("wasn't found")
+        || lower.contains("not implemented")
+        || lower.contains("unsupported")
+}
+
+fn parse_dom_fallback_nodes(value: &Value) -> SahasraResult<Vec<RawAxNode>> {
+    let decoded: Value = match value {
+        Value::String(raw_json) => serde_json::from_str(raw_json).map_err(|err| {
+            SahasraError::ProtocolError(format!(
+                "failed to parse DOM fallback AX JSON payload: {err}"
+            ))
+        })?,
+        other => other.clone(),
+    };
+
+    if decoded.is_null() {
+        return Ok(Vec::new());
+    }
+
+    if decoded.is_object() && decoded.get("nodes").and_then(Value::as_array).is_some() {
+        return Ok(parse_cdp_ax_tree(&decoded));
+    }
+
+    let Some(items) = decoded.as_array() else {
+        return Err(SahasraError::ProtocolError(
+            "DOM fallback extraction returned non-array payload".to_owned(),
+        ));
+    };
+
+    let mut nodes = Vec::with_capacity(items.len());
+    for item in items {
+        let role = extract_string_or_value(item.get("role")).unwrap_or_default();
+        let name = extract_string_or_value(item.get("name")).unwrap_or_default();
+        let val = extract_string_or_value(item.get("value"));
+        let focusable = item
+            .get("focusable")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let hidden = item.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+        let ignored = item
+            .get("ignored")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let backend_dom_node_id = item
+            .get("backend_dom_node_id")
+            .or_else(|| item.get("backendDOMNodeId"))
+            .and_then(Value::as_i64);
+        let bounds = item.get("bounds").and_then(|b| {
+            Some(BoundingBox {
+                x: b.get("x")?.as_f64()?,
+                y: b.get("y")?.as_f64()?,
+                width: b.get("width")?.as_f64()?,
+                height: b.get("height")?.as_f64()?,
+            })
+        });
+
+        nodes.push(RawAxNode {
+            role,
+            name,
+            value: val,
+            focusable,
+            hidden,
+            ignored,
+            backend_dom_node_id,
+            bounds,
+        });
+    }
+
+    Ok(nodes)
+}
+
+fn extract_string_or_value(field: Option<&Value>) -> Option<String> {
+    let field = field?;
+    if let Some(s) = field.as_str() {
+        return Some(s.to_owned());
+    }
+    let inner = field.get("value")?;
+    match inner {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+fn extract_box_model_center(val: &Value) -> Option<(f64, f64)> {
+    let quad = val
+        .get("model")
+        .and_then(|m| m.get("content").or_else(|| m.get("border")))
+        .and_then(Value::as_array)?;
+    if quad.len() < 8 {
+        return None;
+    }
+    let xs = [
+        quad[0].as_f64()?,
+        quad[2].as_f64()?,
+        quad[4].as_f64()?,
+        quad[6].as_f64()?,
+    ];
+    let ys = [
+        quad[1].as_f64()?,
+        quad[3].as_f64()?,
+        quad[5].as_f64()?,
+        quad[7].as_f64()?,
+    ];
+    Some((xs.iter().sum::<f64>() / 4.0, ys.iter().sum::<f64>() / 4.0))
+}
+
+fn serialize_js_literal<T: Serialize>(value: &T, label: &str) -> SahasraResult<String> {
+    serde_json::to_string(value).map_err(|err| {
+        SahasraError::ProtocolError(format!("failed to serialize JS {label}: {err}"))
+    })
+}
+
+fn build_js_target_descriptor(resolved: &ResolvedElement) -> SahasraResult<String> {
+    let center = resolved.bounds.map(BoundingBox::center);
+    let descriptor = json!({
+        "handle": resolved.handle,
+        "backendId": resolved.backend_dom_node_id,
+        "role": resolved.node.role,
+        "name": resolved.node.name,
+        "cx": center.map(|(x, _)| x),
+        "cy": center.map(|(_, y)| y),
+    });
+    serialize_js_literal(&descriptor, "target descriptor")
+}
+
+const JS_FIND_TARGET_FN: &str = r#"const findTarget = (target) => {
+  if (typeof document === 'undefined') { return null; }
+  if (target.backendId !== null && target.backendId !== undefined) {
+    const byId = document.querySelector('[data-sahasra-eco-id="' + target.backendId + '"]');
+    if (byId) { return byId; }
+  }
+  if (typeof target.cx === 'number' && typeof target.cy === 'number' && typeof document.elementFromPoint === 'function') {
+    const atPoint = document.elementFromPoint(target.cx, target.cy);
+    if (atPoint) { return atPoint; }
+  }
+  const role = String(target.role || '').toLowerCase();
+  const name = String(target.name || '').trim().toLowerCase();
+  const candidates = Array.from(document.querySelectorAll('button,a,input,textarea,select,[role],[tabindex]'));
+  for (const el of candidates) {
+    const elRole = (el.getAttribute('role') || el.tagName || '').toLowerCase();
+    const label = (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.innerText || el.textContent || '').trim().toLowerCase();
+    const roleMatch = !role || elRole === role || (role === 'textbox' && elRole === 'input') || (role === 'link' && elRole === 'a');
+    if (roleMatch && (!name || label === name || label.includes(name))) {
+      return el;
+    }
+  }
+  return null;
+};"#;
+
+fn build_js_click_script(resolved: &ResolvedElement) -> SahasraResult<String> {
+    let target = build_js_target_descriptor(resolved)?;
+    Ok(format!(
+        "(() => {{ const target = {target}; {JS_FIND_TARGET_FN} const el = findTarget(target); if (!el) {{ return {{ ok: false, error: 'element not found' }}; }} if (typeof el.focus === 'function') {{ el.focus(); }} if (typeof el.click === 'function') {{ el.click(); }} else {{ el.dispatchEvent(new MouseEvent('click', {{ bubbles: true, cancelable: true }})); }} return {{ ok: true }}; }})()"
+    ))
+}
+
+fn build_js_type_script(
+    resolved: &ResolvedElement,
+    text: &str,
+    submit: bool,
+) -> SahasraResult<String> {
+    let target = build_js_target_descriptor(resolved)?;
+    let encoded_text = serialize_js_literal(&text, "type text")?;
+    Ok(format!(
+        "(() => {{ const target = {target}; const text = {encoded_text}; const submit = {submit}; {JS_FIND_TARGET_FN} const el = findTarget(target); if (!el) {{ return {{ ok: false, error: 'element not found' }}; }} if (typeof el.focus === 'function') {{ el.focus(); }} if ('value' in el) {{ el.value = text; }} else if (el.isContentEditable) {{ el.textContent = text; }} el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); if (submit) {{ el.dispatchEvent(new KeyboardEvent('keydown', {{ key: 'Enter', bubbles: true, cancelable: true }})); el.dispatchEvent(new KeyboardEvent('keyup', {{ key: 'Enter', bubbles: true, cancelable: true }})); if (el.form) {{ if (typeof el.form.requestSubmit === 'function') {{ el.form.requestSubmit(); }} else if (typeof el.form.submit === 'function') {{ el.form.submit(); }} }} }} return {{ ok: true }}; }})()"
+    ))
+}
+
+fn build_js_key_script(key: &str) -> SahasraResult<String> {
+    let encoded_key = serialize_js_literal(&key, "key name")?;
+    Ok(format!(
+        "(() => {{ const key = {encoded_key}; const el = (typeof document !== 'undefined' && (document.activeElement || document.body || document)) || null; if (!el) {{ return {{ ok: false, error: 'no active DOM target' }}; }} el.dispatchEvent(new KeyboardEvent('keydown', {{ key, bubbles: true, cancelable: true }})); el.dispatchEvent(new KeyboardEvent('keyup', {{ key, bubbles: true, cancelable: true }})); return {{ ok: true }}; }})()"
+    ))
+}
+
+fn check_js_action_outcome(result: &Value, action: &str, target: &str) -> SahasraResult<()> {
+    if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        let reason = result
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("DOM action failed");
+        return Err(SahasraError::ProtocolError(format!(
+            "Eco JS fallback `{action}` failed for `{target}`: {reason}"
+        )));
+    }
+    Ok(())
+}

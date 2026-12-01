@@ -2,6 +2,7 @@
 //! and zero-restart takeover coordination for Sahasra.
 
 pub mod discovery;
+pub mod eco_engine;
 pub mod enclave;
 pub mod governor;
 pub mod hibernation;
@@ -14,6 +15,11 @@ pub mod traits;
 pub use discovery::{
     DiscoveredBrowser, DiscoverySource, SAHASRA_CHROMIUM_BIN_ENV, discover_chromium,
     discover_chromium_with, standard_chromium_candidates,
+};
+pub use eco_engine::{
+    DiscoveredEcoBinary, EcoDiscoveryEnv, ResolvedEcoEngineTarget, SAHASRA_LIGHTPANDA_BIN_ENV,
+    SAHASRA_MOLI_BIN_ENV, SAHASRA_OBSCURA_BIN_ENV, discover_eco_binary, discover_eco_binary_with,
+    resolve_eco_engine_target, resolve_eco_engine_target_with,
 };
 pub use enclave::{EnclaveLayout, EnclaveManager};
 pub use governor::{
