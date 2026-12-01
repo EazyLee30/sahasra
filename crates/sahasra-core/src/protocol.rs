@@ -1,0 +1,526 @@
+//! Shared Control Plane HTTP, WebSocket, and MCP Data Transfer Objects.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::commercial::Edition;
+use crate::config::SwarmTaskSpec;
+use crate::domain::{EngineMode, HandId, HandState, InteractionMode};
+use crate::error::{ErrorCode, SahasraError};
+use crate::ext::AuditRecord;
+
+fn default_enclave_name() -> String {
+    "default".to_owned()
+}
+
+/// Structured error payload nested inside [`ApiEnvelope`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiErrorBody {
+    pub code: ErrorCode,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+    pub retryable: bool,
+}
+
+impl From<&SahasraError> for ApiErrorBody {
+    fn from(err: &SahasraError) -> Self {
+        Self {
+            code: err.code(),
+            message: err.to_string(),
+            hint: err.hint(),
+            retryable: err.is_retryable(),
+        }
+    }
+}
+
+/// Canonical JSON envelope for all `/v1/*` control-plane HTTP and CLI `--json` responses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApiEnvelope<T> {
+    pub ok: bool,
+    pub data: Option<T>,
+    pub error: Option<ApiErrorBody>,
+}
+
+impl<T> ApiEnvelope<T> {
+    /// Constructs a successful response envelope wrapping `data`.
+    pub const fn ok(data: T) -> Self {
+        Self {
+            ok: true,
+            data: Some(data),
+            error: None,
+        }
+    }
+
+    /// Constructs a failure response envelope from a [`SahasraError`].
+    pub fn err(err: &SahasraError) -> Self {
+        Self {
+            ok: false,
+            data: None,
+            error: Some(ApiErrorBody::from(err)),
+        }
+    }
+}
+
+/// Response DTO for `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+    pub pid: u32,
+    pub uptime_secs: u64,
+    pub edition: Edition,
+    pub active_hands: usize,
+    pub total_rss_mb: u64,
+    pub max_ram_mb: u64,
+    pub socket_path: String,
+}
+
+/// Request DTO for `POST /v1/hands` and MCP `hand_create`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateHandRequest {
+    pub name: String,
+    #[serde(default = "default_enclave_name")]
+    pub enclave: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub engine_mode: EngineMode,
+    #[serde(default)]
+    pub interaction_mode: InteractionMode,
+}
+
+/// Compact AXTree snapshot retrieval mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotMode {
+    /// Complete pruned accessibility tree with `@hN:eM` handles.
+    #[default]
+    Full,
+    /// Incremental delta relative to `since_rev` or previous cursor.
+    Diff,
+}
+
+/// Request DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct SnapshotRequest {
+    #[serde(default)]
+    pub mode: SnapshotMode,
+    #[serde(default)]
+    pub since_rev: Option<u64>,
+    #[serde(default)]
+    pub max_nodes: Option<usize>,
+}
+
+/// Single interactive or semantically significant node inside a compact snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotNode {
+    pub handle: String,
+    pub role: String,
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub focusable: bool,
+}
+
+/// Response DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotResponse {
+    pub hand_id: HandId,
+    pub rev: u64,
+    pub url: String,
+    pub title: String,
+    pub changed: bool,
+    pub mode: SnapshotMode,
+    pub nodes: Vec<SnapshotNode>,
+    pub removed_handles: Vec<String>,
+    pub text: String,
+}
+
+/// Atomic browser action step used in `hand_act`, `hand_batch`, and Swarm manifests.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ActKind {
+    Navigate {
+        url: String,
+    },
+    Click {
+        handle: String,
+    },
+    Type {
+        handle: String,
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    Key {
+        key: String,
+    },
+    WaitMs {
+        ms: u64,
+    },
+    Eval {
+        expression: String,
+    },
+}
+
+/// Request DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActRequest {
+    pub actions: Vec<ActKind>,
+}
+
+/// Response DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActResponse {
+    pub hand_id: HandId,
+    pub applied: usize,
+    pub url: String,
+    pub snapshot_rev: u64,
+}
+
+/// Request DTO for `POST /v1/hands/{id}/takeover`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct TakeoverRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Request DTO for `POST /v1/swarms` and MCP `swarm_run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmRunRequest {
+    pub concurrency: usize,
+    #[serde(default = "default_enclave_name")]
+    pub enclave: String,
+    pub tasks: Vec<SwarmTaskSpec>,
+}
+
+/// Lifecycle state of an individual task within a Swarm run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmTaskState {
+    #[default]
+    Queued,
+    Running,
+    Paused,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+/// Per-task execution outcome reported inside [`SwarmRunStatus`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmTaskResult {
+    pub task_id: String,
+    #[serde(default)]
+    pub hand_id: Option<HandId>,
+    pub state: SwarmTaskState,
+    #[serde(default)]
+    pub url: Option<String>,
+    pub elapsed_ms: u64,
+    #[serde(default)]
+    pub snapshot_rev: Option<u64>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Aggregated status DTO returned by `GET /v1/swarms/{id}` and MCP `swarm_status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmRunStatus {
+    pub swarm_id: String,
+    pub total: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub running: usize,
+    pub results: Vec<SwarmTaskResult>,
+}
+
+/// Tagged WebSocket event stream message broadcast by `sahasrad` over `/v1/events`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    HandStateChanged {
+        hand_id: HandId,
+        from: HandState,
+        to: HandState,
+        interaction_mode: InteractionMode,
+        url: Option<String>,
+        rss_mb: u64,
+        reason: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    CursorMoved {
+        hand_id: HandId,
+        actor: String,
+        color_token: String,
+        x: f64,
+        y: f64,
+        viewport_width: u32,
+        viewport_height: u32,
+        target_handle: Option<String>,
+        label: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    ScreencastFrame {
+        hand_id: HandId,
+        frame_id: u64,
+        format: String,
+        width: u32,
+        height: u32,
+        data_b64: String,
+        timestamp: DateTime<Utc>,
+    },
+    TakeoverRequested {
+        hand_id: HandId,
+        requested_by: String,
+        reason: String,
+        url: Option<String>,
+        timestamp: DateTime<Utc>,
+    },
+    RamPressureWarning {
+        used_mb: u64,
+        limit_mb: u64,
+        active_hands: usize,
+        watermark: String,
+        affected_hands: Vec<HandId>,
+        timestamp: DateTime<Utc>,
+    },
+    AuditLogged {
+        record: AuditRecord,
+    },
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_envelope_ok_and_err_roundtrip() {
+        let health = HealthResponse {
+            status: "ok".to_owned(),
+            version: "0.1.0".to_owned(),
+            pid: 48210,
+            uptime_secs: 120,
+            edition: Edition::Community,
+            active_hands: 3,
+            total_rss_mb: 480,
+            max_ram_mb: 2048,
+            socket_path: "/Users/dev/.sahasra/sahasrad.sock".to_owned(),
+        };
+        let env = ApiEnvelope::ok(health.clone());
+        assert!(env.ok);
+        assert_eq!(env.data, Some(health));
+        assert!(env.error.is_none());
+
+        let json = serde_json::to_string(&env).unwrap();
+        let parsed: ApiEnvelope<HealthResponse> = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, env);
+
+        let err = SahasraError::HandNotFound("h99".to_owned());
+        let err_env: ApiEnvelope<HealthResponse> = ApiEnvelope::err(&err);
+        assert!(!err_env.ok);
+        assert!(err_env.data.is_none());
+        let body = err_env.error.as_ref().unwrap();
+        assert_eq!(body.code, ErrorCode::HandNotFound);
+        assert!(!body.retryable);
+    }
+
+    #[test]
+    fn act_and_snapshot_dto_roundtrip() {
+        let req = ActRequest {
+            actions: vec![
+                ActKind::Navigate {
+                    url: "https://example.com".to_owned(),
+                },
+                ActKind::Type {
+                    handle: "@h1:e4".to_owned(),
+                    text: "SAVE10".to_owned(),
+                    submit: true,
+                },
+                ActKind::Key {
+                    key: "Enter".to_owned(),
+                },
+                ActKind::WaitMs { ms: 250 },
+                ActKind::Eval {
+                    expression: "document.title".to_owned(),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&req).unwrap();
+        let decoded: ActRequest = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, req);
+
+        let snap = SnapshotResponse {
+            hand_id: HandId::new("h1"),
+            rev: 4,
+            url: "https://example.com".to_owned(),
+            title: "Example".to_owned(),
+            changed: true,
+            mode: SnapshotMode::Diff,
+            nodes: vec![SnapshotNode {
+                handle: "@h1:e1".to_owned(),
+                role: "button".to_owned(),
+                name: "Submit".to_owned(),
+                value: None,
+                focusable: true,
+            }],
+            removed_handles: vec!["@h1:e0".to_owned()],
+            text: "+ @h1:e1 button \"Submit\"".to_owned(),
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let snap_parsed: SnapshotResponse = serde_json::from_str(&snap_json).unwrap();
+        assert_eq!(snap_parsed, snap);
+    }
+
+    #[test]
+    fn daemon_event_tagged_serialization() {
+        let now = Utc::now();
+        let event = DaemonEvent::CursorMoved {
+            hand_id: HandId::new("h3"),
+            actor: "claude-code".to_owned(),
+            color_token: "cyan-500".to_owned(),
+            x: 642.5,
+            y: 418.0,
+            viewport_width: 1280,
+            viewport_height: 800,
+            target_handle: Some("@h3:e14".to_owned()),
+            label: Some("Place Order".to_owned()),
+            timestamp: now,
+        };
+        let val = serde_json::to_value(&event).unwrap();
+        assert_eq!(val["type"], "cursor_moved");
+        let back: DaemonEvent = serde_json::from_value(val).unwrap();
+        assert_eq!(back, event);
+
+        let audit_evt = DaemonEvent::AuditLogged {
+            record: AuditRecord::new(
+                "default",
+                Some(HandId::new("h1")),
+                "local-user",
+                "hand.create",
+                "ok",
+                serde_json::json!({ "url": "https://example.com" }),
+            ),
+        };
+        let audit_val = serde_json::to_value(&audit_evt).unwrap();
+        assert_eq!(audit_val["type"], "audit_logged");
+        let audit_back: DaemonEvent = serde_json::from_value(audit_val).unwrap();
+        assert_eq!(audit_back, audit_evt);
+
+        // Verify all remaining DaemonEvent variants serialize with expected tags
+        let all_events = vec![
+            DaemonEvent::HandStateChanged {
+                hand_id: HandId::new("h1"),
+                from: HandState::Starting,
+                to: HandState::Running,
+                interaction_mode: InteractionMode::Headless,
+                url: Some("https://example.com".to_owned()),
+                rss_mb: 140,
+                reason: None,
+                timestamp: now,
+            },
+            DaemonEvent::ScreencastFrame {
+                hand_id: HandId::new("h1"),
+                frame_id: 7,
+                format: "jpeg".to_owned(),
+                width: 640,
+                height: 360,
+                data_b64: "AAAA".to_owned(),
+                timestamp: now,
+            },
+            DaemonEvent::TakeoverRequested {
+                hand_id: HandId::new("h3"),
+                requested_by: "claude-code".to_owned(),
+                reason: "MFA challenge".to_owned(),
+                url: Some("https://app.example.com/2fa".to_owned()),
+                timestamp: now,
+            },
+            DaemonEvent::RamPressureWarning {
+                used_mb: 1850,
+                limit_mb: 2048,
+                active_hands: 6,
+                watermark: "hard".to_owned(),
+                affected_hands: vec![HandId::new("h4")],
+                timestamp: now,
+            },
+        ];
+
+        let expected_tags = [
+            "hand_state_changed",
+            "screencast_frame",
+            "takeover_requested",
+            "ram_pressure_warning",
+        ];
+
+        for (evt, expected_tag) in all_events.into_iter().zip(expected_tags) {
+            let v = serde_json::to_value(&evt).unwrap();
+            assert_eq!(v["type"], expected_tag);
+            let roundtrip: DaemonEvent = serde_json::from_value(v).unwrap();
+            assert_eq!(roundtrip, evt);
+        }
+    }
+
+    #[test]
+    fn create_takeover_and_swarm_dto_defaults_and_roundtrip() {
+        let create: CreateHandRequest = serde_json::from_str(r#"{"name":"smoke"}"#).unwrap();
+        assert_eq!(create.name, "smoke");
+        assert_eq!(create.enclave, "default");
+        assert_eq!(create.url, None);
+        assert_eq!(create.engine_mode, EngineMode::Full);
+        assert_eq!(create.interaction_mode, InteractionMode::Headless);
+
+        let snap_req: SnapshotRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(snap_req.mode, SnapshotMode::Full);
+        assert_eq!(snap_req.since_rev, None);
+
+        let takeover: TakeoverRequest = serde_json::from_str(r#"{"reason":"solve MFA"}"#).unwrap();
+        assert_eq!(takeover.reason.as_deref(), Some("solve MFA"));
+
+        let swarm_req = SwarmRunRequest {
+            concurrency: 3,
+            enclave: "research".to_owned(),
+            tasks: vec![SwarmTaskSpec {
+                id: "t1".to_owned(),
+                name: None,
+                enclave: None,
+                url: "https://example.com".to_owned(),
+                actions: vec![ActKind::WaitMs { ms: 100 }],
+                timeout_secs: Some(30),
+            }],
+        };
+        let swarm_req_json = serde_json::to_string(&swarm_req).unwrap();
+        let swarm_req_back: SwarmRunRequest = serde_json::from_str(&swarm_req_json).unwrap();
+        assert_eq!(swarm_req_back, swarm_req);
+
+        let status = SwarmRunStatus {
+            swarm_id: "sw_01".to_owned(),
+            total: 1,
+            completed: 1,
+            failed: 0,
+            running: 0,
+            results: vec![SwarmTaskResult {
+                task_id: "t1".to_owned(),
+                hand_id: Some(HandId::new("h1")),
+                state: SwarmTaskState::Succeeded,
+                url: Some("https://example.com".to_owned()),
+                elapsed_ms: 420,
+                snapshot_rev: Some(2),
+                output: Some("ok".to_owned()),
+                error: None,
+            }],
+        };
+        let status_json = serde_json::to_string(&status).unwrap();
+        let status_back: SwarmRunStatus = serde_json::from_str(&status_json).unwrap();
+        assert_eq!(status_back, status);
+
+        // ApiEnvelope deserializes cleanly even when omitted Option field is absent
+        let minimal_ok: ApiEnvelope<TakeoverRequest> =
+            serde_json::from_str(r#"{"ok":true,"data":{"reason":null}}"#).unwrap();
+        assert!(minimal_ok.ok);
+        assert!(minimal_ok.error.is_none());
+    }
+}
