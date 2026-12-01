@@ -1,0 +1,618 @@
+import { apiErrorFromResponse, extractRequestId, SahasraApiError } from './errors.ts';
+import { subscribeEvents, type SubscribeEventsOptions } from './events.ts';
+import type {
+  ActRequest,
+  ActResponse,
+  ApiEnvelope,
+  AuditRecord,
+  CreateHandRequest,
+  DaemonEvent,
+  DeleteHandResponse,
+  HandId,
+  HandSummary,
+  HealthResponse,
+  LicenseStatusResponse,
+  ListAuditQuery,
+  ListHandsQuery,
+  NavigateRequest,
+  ResumeRequest,
+  SnapshotRequest,
+  SnapshotResponse,
+  SwarmRunRequest,
+  SwarmRunStatus,
+  TakeoverRequest,
+} from './types.ts';
+
+/** Configuration options for {@link SahasraClient}. */
+export interface SahasraClientOptions {
+  /**
+   * Path to the local `sahasrad` Unix Domain Socket (e.g. `~/.sahasra/sahasrad.sock`).
+   * Uses Bun's native UDS `fetch(url, { unix: socketPath })` against `http://localhost`.
+   */
+  socketPath?: string;
+  /** HTTP base URL for `sahasrad` (e.g. `http://127.0.0.1:8787`). */
+  baseUrl?: string;
+  /** Optional bearer token sent as `Authorization: Bearer <token>`. */
+  bearerToken?: string;
+  /** Optional default request timeout in milliseconds. */
+  timeoutMs?: number;
+  /** Default headers merged into every request. */
+  headers?: Record<string, string>;
+  /** Custom `fetch` implementation (defaults to `globalThis.fetch`). */
+  fetch?: typeof fetch;
+}
+
+/** Per-call request overrides accepted as the optional trailing argument to client methods. */
+export interface RequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  headers?: Record<string, string>;
+}
+
+/** Trailing call argument accepting either an `AbortSignal` directly or {@link RequestOptions}. */
+export type CallSignalOrOptions = AbortSignal | RequestOptions;
+
+/** Options for {@link SahasraClient.subscribeEvents} (inherits client URL, token, and headers). */
+export type ClientSubscribeEventsOptions = Omit<SubscribeEventsOptions, 'baseUrl'> & {
+  baseUrl?: string;
+};
+
+type BunRequestInit = RequestInit & {
+  unix?: string;
+};
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isApiEnvelope(value: unknown): value is ApiEnvelope<unknown> {
+  return isRecord(value) && typeof value['ok'] === 'boolean';
+}
+
+function isAbortSignal(value: CallSignalOrOptions): value is AbortSignal {
+  return typeof (value as AbortSignal).aborted === 'boolean';
+}
+
+function normalizeRequestOptions(arg?: CallSignalOrOptions): RequestOptions {
+  if (arg === undefined) {
+    return {};
+  }
+  return isAbortSignal(arg) ? { signal: arg } : arg;
+}
+
+function normalizeBaseUrl(url: string): string {
+  return url.replace(/\/+$/, '');
+}
+
+function readProcessEnv(): Record<string, string | undefined> | undefined {
+  const maybeGlobal = globalThis as {
+    process?: { env?: Record<string, string | undefined> };
+  };
+  return maybeGlobal.process?.env;
+}
+
+function resolveDefaultTransport(): {
+  socketPath?: string;
+  baseUrl: string;
+  wsBaseUrl?: string;
+} {
+  const env = readProcessEnv();
+  const envSocket = env?.['SAHASRA_SOCKET']?.trim();
+  if (envSocket) {
+    return { socketPath: envSocket, baseUrl: 'http://localhost' };
+  }
+
+  const envBaseUrl = env?.['SAHASRA_BASE_URL']?.trim();
+  if (envBaseUrl) {
+    const normalized = normalizeBaseUrl(envBaseUrl);
+    return { baseUrl: normalized, wsBaseUrl: normalized };
+  }
+
+  const envDebugHttp = env?.['SAHASRA_DEBUG_HTTP']?.trim();
+  if (envDebugHttp) {
+    const withScheme = /^https?:\/\//i.test(envDebugHttp)
+      ? envDebugHttp
+      : `http://${envDebugHttp}`;
+    const normalized = normalizeBaseUrl(withScheme);
+    return { baseUrl: normalized, wsBaseUrl: normalized };
+  }
+
+  const envHome = env?.['SAHASRA_HOME']?.trim();
+  if (envHome) {
+    return {
+      socketPath: `${envHome.replace(/\/+$/, '')}/sahasrad.sock`,
+      baseUrl: 'http://localhost',
+    };
+  }
+
+  const userHome = env?.['HOME']?.trim();
+  if (userHome) {
+    return {
+      socketPath: `${userHome.replace(/\/+$/, '')}/.sahasra/sahasrad.sock`,
+      baseUrl: 'http://localhost',
+    };
+  }
+
+  return {
+    baseUrl: 'http://127.0.0.1:8787',
+    wsBaseUrl: 'http://127.0.0.1:8787',
+  };
+}
+
+function createCombinedSignal(
+  timeoutMs: number | undefined,
+  externalSignal: AbortSignal | undefined,
+): {
+  signal: AbortSignal | undefined;
+  cleanup: () => void;
+  didTimeout: () => boolean;
+} {
+  if (timeoutMs === undefined && externalSignal === undefined) {
+    return { signal: undefined, cleanup: () => {}, didTimeout: () => false };
+  }
+  if (timeoutMs === undefined) {
+    return { signal: externalSignal, cleanup: () => {}, didTimeout: () => false };
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = (): void => {
+    controller.abort(externalSignal?.reason);
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+      return { signal: controller.signal, cleanup: () => {}, didTimeout: () => false };
+    }
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error(`Sahasra API request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+    didTimeout: () => timedOut,
+  };
+}
+
+function encodePathSegment(value: string, label: string): string {
+  if (value.length === 0) {
+    throw new SahasraApiError({
+      code: 'INVALID_CONFIG',
+      message: `${label} must not be empty`,
+      httpStatus: 0,
+      retryable: false,
+    });
+  }
+  return encodeURIComponent(value);
+}
+
+function buildUrl(
+  baseUrl: string,
+  path: string,
+  query?: Record<string, string | number | boolean | null | undefined>,
+): string {
+  const url = new URL(`${baseUrl}${path}`);
+  if (query) {
+    for (const [key, value] of Object.entries(query)) {
+      if (value !== undefined && value !== null) {
+        url.searchParams.set(key, String(value));
+      }
+    }
+  }
+  return url.toString();
+}
+
+function unwrapCollection<T>(
+  data: unknown,
+  wrappedKey: string,
+  endpoint: string,
+): T[] {
+  if (Array.isArray(data)) {
+    return data as T[];
+  }
+  if (isRecord(data) && Array.isArray(data[wrappedKey])) {
+    return data[wrappedKey] as T[];
+  }
+  throw new SahasraApiError({
+    code: 'PROTOCOL_ERROR',
+    message: `Expected array or { ${wrappedKey}: [...] } payload from ${endpoint}`,
+    httpStatus: 502,
+    retryable: false,
+    details: data,
+  });
+}
+
+/**
+ * Zero-dependency TypeScript client for the Sahasra Control Plane (`sahasrad`).
+ *
+ * Supports local Unix Domain Sockets (via Bun native `fetch(..., { unix })`),
+ * loopback/remote HTTP with optional Bearer authentication, and live WebSocket
+ * event streaming over `/v1/events`.
+ */
+export class SahasraClient {
+  readonly socketPath?: string;
+  readonly baseUrl: string;
+  readonly timeoutMs?: number;
+
+  private readonly wsBaseUrl?: string;
+  private readonly bearerToken?: string;
+  private readonly defaultHeaders?: Record<string, string>;
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: SahasraClientOptions = {}) {
+    if (options.socketPath && options.socketPath.trim().length > 0) {
+      this.socketPath = options.socketPath.trim();
+      this.baseUrl = options.baseUrl ? normalizeBaseUrl(options.baseUrl) : 'http://localhost';
+      this.wsBaseUrl = options.baseUrl ? normalizeBaseUrl(options.baseUrl) : undefined;
+    } else if (options.baseUrl && options.baseUrl.trim().length > 0) {
+      this.baseUrl = normalizeBaseUrl(options.baseUrl.trim());
+      this.wsBaseUrl = this.baseUrl;
+    } else {
+      const defaults = resolveDefaultTransport();
+      this.socketPath = defaults.socketPath;
+      this.baseUrl = defaults.baseUrl;
+      this.wsBaseUrl = defaults.wsBaseUrl;
+    }
+
+    if (options.bearerToken !== undefined) {
+      this.bearerToken = options.bearerToken;
+    }
+    if (options.timeoutMs !== undefined) {
+      this.timeoutMs = options.timeoutMs;
+    }
+    if (options.headers !== undefined) {
+      this.defaultHeaders = { ...options.headers };
+    }
+    this.fetchImpl = options.fetch ?? globalThis.fetch;
+  }
+
+  /** `GET /v1/health` — Daemon health, uptime, RAM budget, and active Hand counts. */
+  async health(options?: CallSignalOrOptions): Promise<HealthResponse> {
+    return this.request<HealthResponse>('GET', '/v1/health', undefined, options);
+  }
+
+  /** `GET /v1/license` — Active Open-Core edition, license claims, and entitled features. */
+  async license(options?: CallSignalOrOptions): Promise<LicenseStatusResponse> {
+    return this.request<LicenseStatusResponse>('GET', '/v1/license', undefined, options);
+  }
+
+  /** `GET /v1/hands` — Lists managed Hands, with optional state/enclave filters. */
+  async listHands(
+    query?: ListHandsQuery,
+    options?: CallSignalOrOptions,
+  ): Promise<HandSummary[]> {
+    const data = await this.request<HandSummary[] | { hands: HandSummary[] }>(
+      'GET',
+      '/v1/hands',
+      {
+        query: query
+          ? {
+              state: query.state,
+              enclave: query.enclave,
+              include_hibernated: query.include_hibernated,
+            }
+          : undefined,
+      },
+      options,
+    );
+    return unwrapCollection<HandSummary>(data, 'hands', 'GET /v1/hands');
+  }
+
+  /** `POST /v1/hands` — Creates and launches a new managed Hand. */
+  async createHand(
+    req: CreateHandRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandSummary> {
+    return this.request<HandSummary>('POST', '/v1/hands', { body: req }, options);
+  }
+
+  /** `GET /v1/hands/{id}` — Fetches the current summary for a single Hand. */
+  async getHand(handId: HandId, options?: CallSignalOrOptions): Promise<HandSummary> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandSummary>('GET', `/v1/hands/${id}`, undefined, options);
+  }
+
+  /** `DELETE /v1/hands/{id}` — Closes a Hand and terminates its backing process. */
+  async deleteHand(
+    handId: HandId,
+    options?: CallSignalOrOptions,
+  ): Promise<DeleteHandResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<DeleteHandResponse>('DELETE', `/v1/hands/${id}`, undefined, options);
+  }
+
+  /** `POST /v1/hands/{id}/navigate` — Navigates a Hand to a URL or history step. */
+  async navigate(
+    handId: HandId,
+    req: NavigateRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ActResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ActResponse>('POST', `/v1/hands/${id}/navigate`, { body: req }, options);
+  }
+
+  /** `POST /v1/hands/{id}/snapshot` — Captures a compact AXTree full snapshot or delta diff. */
+  async snapshot(
+    handId: HandId,
+    req?: SnapshotRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<SnapshotResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<SnapshotResponse>(
+      'POST',
+      `/v1/hands/${id}/snapshot`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/act` — Executes an action payload on a Hand. */
+  async act(
+    handId: HandId,
+    req: ActRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ActResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ActResponse>('POST', `/v1/hands/${id}/act`, { body: req }, options);
+  }
+
+  /** `POST /v1/hands/{id}/batch` — Executes a batched macro sequence of actions on a Hand. */
+  async batch(
+    handId: HandId,
+    req: ActRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ActResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ActResponse>('POST', `/v1/hands/${id}/batch`, { body: req }, options);
+  }
+
+  /** `POST /v1/hands/{id}/takeover` — Triggers Zero-restart Takeover, freezing the agent queue. */
+  async takeover(
+    handId: HandId,
+    req?: TakeoverRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandSummary> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandSummary>(
+      'POST',
+      `/v1/hands/${id}/takeover`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/resume` — Releases takeover lock or wakes a hibernated Hand. */
+  async resume(
+    handId: HandId,
+    req?: ResumeRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandSummary> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandSummary>(
+      'POST',
+      `/v1/hands/${id}/resume`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/swarms` — Submits a concurrent Swarm scatter-gather run. */
+  async startSwarmRun(
+    req: SwarmRunRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<SwarmRunStatus> {
+    return this.request<SwarmRunStatus>('POST', '/v1/swarms', { body: req }, options);
+  }
+
+  /** `GET /v1/swarms/{id}` — Fetches aggregated status and per-task results for a Swarm run. */
+  async getSwarmRun(
+    swarmId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<SwarmRunStatus> {
+    const id = encodePathSegment(swarmId, 'swarmId');
+    return this.request<SwarmRunStatus>('GET', `/v1/swarms/${id}`, undefined, options);
+  }
+
+  /** `GET /v1/swarms` — Lists active and recent Swarm runs. */
+  async listSwarmRuns(options?: CallSignalOrOptions): Promise<SwarmRunStatus[]> {
+    const data = await this.request<SwarmRunStatus[] | { swarms: SwarmRunStatus[] }>(
+      'GET',
+      '/v1/swarms',
+      undefined,
+      options,
+    );
+    return unwrapCollection<SwarmRunStatus>(data, 'swarms', 'GET /v1/swarms');
+  }
+
+  /** `GET /v1/audit` — Queries structured control-plane audit records. */
+  async listAudit(
+    query?: ListAuditQuery,
+    options?: CallSignalOrOptions,
+  ): Promise<AuditRecord[]> {
+    const data = await this.request<AuditRecord[] | { records: AuditRecord[] }>(
+      'GET',
+      '/v1/audit',
+      {
+        query: query
+          ? {
+              enclave: query.enclave,
+              hand_id: query.hand_id,
+              actor: query.actor,
+              action: query.action,
+              outcome: query.outcome,
+              limit: query.limit,
+              since: query.since,
+            }
+          : undefined,
+      },
+      options,
+    );
+    return unwrapCollection<AuditRecord>(data, 'records', 'GET /v1/audit');
+  }
+
+  /** `WS /v1/events` — Subscribes to the live `DaemonEvent` WebSocket stream. */
+  subscribeEvents(options: ClientSubscribeEventsOptions = {}): AsyncIterable<DaemonEvent> {
+    const mergedHeaders: Record<string, string> = {
+      ...(this.defaultHeaders ?? {}),
+      ...(options.headers ?? {}),
+    };
+    const effectiveBaseUrl = options.baseUrl ?? this.wsBaseUrl;
+
+    if (!options.url && !effectiveBaseUrl && !options.webSocketFactory) {
+      throw new SahasraApiError({
+        code: 'INVALID_CONFIG',
+        message:
+          'WebSocket event subscription requires an HTTP/WS `baseUrl` or `url` (WebSocket over Unix Domain Socket is not supported by standard WebSocket clients)',
+        httpStatus: 0,
+        retryable: false,
+        hint: 'Pass `baseUrl` to SahasraClient or pass `url`/`baseUrl` directly to `subscribeEvents(...)`.',
+      });
+    }
+
+    return subscribeEvents({
+      ...options,
+      baseUrl: effectiveBaseUrl,
+      bearerToken: options.bearerToken ?? this.bearerToken,
+      headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
+    });
+  }
+
+  private async request<T>(
+    method: 'GET' | 'POST' | 'DELETE' | 'PATCH' | 'PUT',
+    path: string,
+    payload?: {
+      query?: Record<string, string | number | boolean | null | undefined>;
+      body?: unknown;
+    },
+    callOptions?: CallSignalOrOptions,
+  ): Promise<T> {
+    const reqOptions = normalizeRequestOptions(callOptions);
+    const url = buildUrl(this.baseUrl, path, payload?.query);
+    const headers = new Headers();
+    headers.set('Accept', 'application/json');
+
+    if (this.defaultHeaders) {
+      for (const [key, value] of Object.entries(this.defaultHeaders)) {
+        headers.set(key, value);
+      }
+    }
+    if (this.bearerToken) {
+      headers.set('Authorization', `Bearer ${this.bearerToken}`);
+    }
+    if (reqOptions.headers) {
+      for (const [key, value] of Object.entries(reqOptions.headers)) {
+        headers.set(key, value);
+      }
+    }
+
+    const hasBody = payload?.body !== undefined;
+    if (hasBody && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+
+    const effectiveTimeout = reqOptions.timeoutMs ?? this.timeoutMs;
+    const { signal, cleanup, didTimeout } = createCombinedSignal(
+      effectiveTimeout,
+      reqOptions.signal,
+    );
+
+    const init: BunRequestInit = {
+      method,
+      headers,
+      ...(hasBody ? { body: JSON.stringify(payload.body) } : {}),
+      ...(signal ? { signal } : {}),
+      ...(this.socketPath ? { unix: this.socketPath } : {}),
+    };
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, init);
+    } catch (err) {
+      if (didTimeout()) {
+        throw new SahasraApiError({
+          code: 'PROTOCOL_ERROR',
+          message: `Sahasra API request ${method} ${path} timed out after ${effectiveTimeout}ms`,
+          httpStatus: 504,
+          retryable: true,
+          cause: err,
+        });
+      }
+      if (reqOptions.signal?.aborted) {
+        throw err;
+      }
+      throw new SahasraApiError({
+        code: 'PROTOCOL_ERROR',
+        message: `Sahasra API transport error on ${method} ${path}: ${err instanceof Error ? err.message : String(err)}`,
+        httpStatus: 0,
+        retryable: true,
+        hint: this.socketPath
+          ? `Verify sahasrad is running and listening on Unix socket "${this.socketPath}".`
+          : `Verify sahasrad is reachable at "${this.baseUrl}".`,
+        cause: err,
+      });
+    } finally {
+      cleanup();
+    }
+
+    const rawText = await response.text();
+    let parsed: unknown = undefined;
+    let jsonValid = false;
+
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+        jsonValid = true;
+      } catch {
+        jsonValid = false;
+      }
+    }
+
+    const envelope = jsonValid && isApiEnvelope(parsed) ? parsed : null;
+
+    if (!response.ok) {
+      throw apiErrorFromResponse(response, envelope, rawText);
+    }
+
+    if (!envelope) {
+      throw new SahasraApiError({
+        code: 'PROTOCOL_ERROR',
+        message: `Invalid ApiEnvelope JSON returned by ${method} ${path}`,
+        httpStatus: response.status,
+        retryable: false,
+        requestId: extractRequestId(null, response.headers),
+        details: rawText,
+      });
+    }
+
+    if (!envelope.ok) {
+      throw apiErrorFromResponse(response, envelope, rawText);
+    }
+
+    if (envelope.data === null || envelope.data === undefined) {
+      throw new SahasraApiError({
+        code: 'PROTOCOL_ERROR',
+        message: `Control plane returned ok=true with empty data payload for ${method} ${path}`,
+        httpStatus: response.status,
+        retryable: false,
+        requestId: extractRequestId(envelope, response.headers),
+      });
+    }
+
+    return envelope.data as T;
+  }
+}
+
+/** Factory helper constructing a configured {@link SahasraClient}. */
+export function createSahasraClient(options?: SahasraClientOptions): SahasraClient {
+  return new SahasraClient(options);
+}
