@@ -22,3 +22,9 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+sahasra-proto.workspace = true
+sahasra-vault.workspace = true
+tempfile.workspace = true
