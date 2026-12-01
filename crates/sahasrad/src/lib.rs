@@ -9,6 +9,7 @@ pub mod cli;
 pub mod error;
 pub mod integrations;
 pub mod live_backend;
+pub mod phase456;
 pub mod routes;
 pub mod state;
 pub mod uds;
@@ -22,6 +23,14 @@ pub use cli::{CliArgs, DaemonDriverKind, LogFormat};
 pub use error::{ApiError, ApiResult};
 pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, VaultPersistence};
 pub use live_backend::LiveChromiumBackend;
+pub use phase456::{
+    CreateMultiCursorGroupRequest, DagApproveRequest, DagNodeSpecDto, DagNodeStatusDto,
+    DagRunRequest, DagRunSummary, DagService, EnclaveProxyManager, EnclaveProxyStatus,
+    HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
+    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorDeliveryDto,
+    MultiCursorFollowerSpec, MultiCursorGroupInfo, MultiCursorService, Phase456Manager,
+    ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
 pub use routes::build_router;
 pub use state::AppState;
 pub use uds::ListenTarget;
@@ -57,16 +66,22 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
 
     match args.driver {
         DaemonDriverKind::Simulated => {
-            let backend =
-                LocalDaemonBackend::open_with_vault(config, listen_address, &paths.db_path).await?;
+            let local = Arc::new(
+                LocalDaemonBackend::open_with_vault(config, listen_address, &paths.db_path).await?,
+            );
             for enclave in enclaves {
                 let name = enclave.enclave.name.clone();
-                backend.register_enclave(enclave).await?;
+                local.register_enclave(enclave).await?;
                 tracing::info!(enclave = %name, "registered enclave policy from disk");
             }
-            let state = AppState::from_local(backend);
+            let backend: Arc<dyn ControlPlaneBackend> =
+                Arc::clone(&local) as Arc<dyn ControlPlaneBackend>;
+            let state = AppState::new(backend).with_shutdown_token(shutdown.clone());
             let router = build_router(state);
-            uds::serve(target, router, shutdown).await?;
+
+            let serve_result = uds::serve(target, router, shutdown).await;
+            let _ = local.shutdown().await;
+            serve_result?;
         }
         DaemonDriverKind::Chromium => {
             let live = Arc::new(
@@ -81,7 +96,7 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
             }
             let backend: Arc<dyn ControlPlaneBackend> =
                 Arc::clone(&live) as Arc<dyn ControlPlaneBackend>;
-            let state = AppState::new(backend);
+            let state = AppState::new(backend).with_shutdown_token(shutdown.clone());
             let router = build_router(state);
 
             let serve_result = uds::serve(target, router, shutdown).await;

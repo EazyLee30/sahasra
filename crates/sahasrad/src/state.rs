@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use sahasra_core::{DaemonEvent, GlobalConfig, SahasraResult};
 use tokio::sync::broadcast;
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{ControlPlaneBackend, LocalDaemonBackend};
 
@@ -12,12 +13,16 @@ use crate::backend::{ControlPlaneBackend, LocalDaemonBackend};
 #[derive(Clone, Debug)]
 pub struct AppState {
     backend: Arc<dyn ControlPlaneBackend>,
+    shutdown_token: Option<CancellationToken>,
 }
 
 impl AppState {
     /// Creates an [`AppState`] backed by any [`ControlPlaneBackend`] implementation.
     pub fn new(backend: Arc<dyn ControlPlaneBackend>) -> Self {
-        Self { backend }
+        Self {
+            backend,
+            shutdown_token: None,
+        }
     }
 
     /// Creates an [`AppState`] backed by a default [`LocalDaemonBackend`].
@@ -48,8 +53,24 @@ impl AppState {
 
     /// Wraps a configured [`LocalDaemonBackend`] in an [`AppState`].
     pub fn from_local(backend: LocalDaemonBackend) -> Self {
-        Self {
-            backend: Arc::new(backend),
+        Self::new(Arc::new(backend))
+    }
+
+    /// Attaches a shutdown [`CancellationToken`] cancelled when `POST /v1/shutdown` succeeds.
+    pub fn with_shutdown_token(mut self, token: CancellationToken) -> Self {
+        self.shutdown_token = Some(token);
+        self
+    }
+
+    /// Returns the attached shutdown [`CancellationToken`], if configured.
+    pub const fn shutdown_token(&self) -> Option<&CancellationToken> {
+        self.shutdown_token.as_ref()
+    }
+
+    /// Cancels the attached shutdown [`CancellationToken`], if configured.
+    pub fn trigger_shutdown(&self) {
+        if let Some(token) = &self.shutdown_token {
+            token.cancel();
         }
     }
 

@@ -19,11 +19,19 @@ use sahasra_core::{
     SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
     SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
+use sahasra_proto::{CookieRecord, StorageSnapshot};
 use sahasra_swarm::SwarmSchedulerConfig;
+use sahasra_vault::SessionCheckpoint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast};
 
 use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
+use crate::phase456::{
+    CreateMultiCursorGroupRequest, DagApproveRequest, DagRunRequest, DagRunSummary,
+    EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
+    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
+    Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
 
 /// Boxed `Send` future type used for dyn-compatible async methods on [`ControlPlaneBackend`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -125,6 +133,12 @@ pub struct ResumeResponse {
     pub snapshot_rev: u64,
     pub human_note: Option<String>,
     pub agent_queue_frozen: bool,
+    #[serde(default)]
+    pub restored_from_checkpoint: bool,
+    #[serde(default)]
+    pub cookies_restored: usize,
+    #[serde(default)]
+    pub local_storage_restored: usize,
 }
 
 /// Optional query filter for `GET /v1/hands`.
@@ -189,6 +203,18 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         req: ResumeRequest,
     ) -> BoxFuture<'_, SahasraResult<ResumeResponse>>;
 
+    fn hibernate_hand(
+        &self,
+        hand_id: &HandId,
+        req: HibernateRequest,
+    ) -> BoxFuture<'_, SahasraResult<HibernateResponse>>;
+
+    fn migrate_hand(
+        &self,
+        hand_id: &HandId,
+        req: MigrateRequest,
+    ) -> BoxFuture<'_, SahasraResult<MigrationReport>>;
+
     fn start_swarm_run(&self, req: SwarmRunRequest)
     -> BoxFuture<'_, SahasraResult<SwarmRunStatus>>;
 
@@ -196,10 +222,54 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
 
     fn get_swarm_run(&self, swarm_id: &str) -> BoxFuture<'_, SahasraResult<SwarmRunStatus>>;
 
+    fn start_dag_run(&self, req: DagRunRequest) -> BoxFuture<'_, SahasraResult<DagRunSummary>>;
+
+    fn list_dag_runs(&self) -> BoxFuture<'_, SahasraResult<Vec<DagRunSummary>>>;
+
+    fn get_dag_run(&self, run_id: &str) -> BoxFuture<'_, SahasraResult<DagRunSummary>>;
+
+    fn approve_dag_node(
+        &self,
+        run_id: &str,
+        req: DagApproveRequest,
+    ) -> BoxFuture<'_, SahasraResult<DagRunSummary>>;
+
+    fn create_multicursor_group(
+        &self,
+        req: CreateMultiCursorGroupRequest,
+    ) -> BoxFuture<'_, SahasraResult<MultiCursorGroupInfo>>;
+
+    fn list_multicursor_groups(&self) -> BoxFuture<'_, SahasraResult<Vec<MultiCursorGroupInfo>>>;
+
+    fn broadcast_multicursor(
+        &self,
+        group_id: &str,
+        req: MultiCursorBroadcastRequest,
+    ) -> BoxFuture<'_, SahasraResult<MultiCursorBroadcastSummary>>;
+
+    fn start_enclave_proxy(
+        &self,
+        enclave: &str,
+        req: StartProxyRequest,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>>;
+
+    fn stop_enclave_proxy(&self, enclave: &str)
+    -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>>;
+
+    fn enclave_proxy_status(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>>;
+
     fn list_audit_records(
         &self,
         query: AuditQuery,
     ) -> BoxFuture<'_, SahasraResult<Vec<AuditRecord>>>;
+
+    fn request_shutdown(
+        &self,
+        req: ShutdownRequest,
+    ) -> BoxFuture<'_, SahasraResult<ShutdownResponse>>;
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent>;
 }
@@ -236,6 +306,9 @@ struct HandRecord {
     previous_interaction_mode: InteractionMode,
     takeover_token: Option<String>,
     human_note: Option<String>,
+    cookies: Vec<CookieRecord>,
+    local_storage: BTreeMap<String, String>,
+    hibernated_checkpoint: Option<StorageSnapshot>,
 }
 
 impl HandRecord {
@@ -295,6 +368,9 @@ impl HandRecord {
             previous_interaction_mode,
             takeover_token: params.takeover_token,
             human_note: None,
+            cookies: Vec::new(),
+            local_storage: BTreeMap::new(),
+            hibernated_checkpoint: None,
         }
     }
 
@@ -521,6 +597,7 @@ impl DaemonStore {
     fn total_rss_mb(&self) -> u64 {
         self.hands
             .values()
+            .filter(|hand| hand.summary.state.is_live())
             .map(|hand| hand.summary.rss_mb)
             .fold(0_u64, u64::saturating_add)
     }
@@ -528,7 +605,7 @@ impl DaemonStore {
     fn active_hands_count(&self) -> usize {
         self.hands
             .values()
-            .filter(|hand| !hand.summary.state.is_terminal())
+            .filter(|hand| hand.summary.state.is_live())
             .count()
     }
 }
@@ -539,6 +616,16 @@ struct ValidatedCreateHand {
     url: Option<String>,
     engine_mode: EngineMode,
     interaction_mode: InteractionMode,
+}
+
+struct LocalMigrationState {
+    prev_state: HandState,
+    from_mode: EngineMode,
+    to_mode: EngineMode,
+    from_engine: BrowserEngine,
+    to_engine: BrowserEngine,
+    summary: HandSummary,
+    storage: StorageSnapshot,
 }
 
 /// Local [`ControlPlaneBackend`] implementing Hand lifecycle, snapshots, zero-restart
@@ -561,6 +648,7 @@ pub struct LocalDaemonBackend {
     vault_owns_audit_sink: bool,
     net_guard: Arc<NetPolicyGuard>,
     swarm_bridge: SwarmRunnerBridge,
+    phase456: Phase456Manager,
 }
 
 impl fmt::Debug for LocalDaemonBackend {
@@ -595,6 +683,13 @@ impl LocalDaemonBackend {
             Arc::clone(&auth_provider),
             Arc::clone(&audit_sink),
         );
+        let phase456 = Phase456Manager::new(
+            events.clone(),
+            Arc::clone(&policy_hook),
+            Arc::clone(&net_guard),
+            Arc::clone(&auth_provider),
+            Arc::clone(&audit_sink),
+        );
 
         Self {
             config,
@@ -613,6 +708,7 @@ impl LocalDaemonBackend {
             vault_owns_audit_sink: false,
             net_guard,
             swarm_bridge,
+            phase456,
         }
     }
 
@@ -662,6 +758,13 @@ impl LocalDaemonBackend {
         self.swarm_bridge = SwarmRunnerBridge::new(
             self.entitlement_gate.clone(),
             SwarmSchedulerConfig::default(),
+            self.events.clone(),
+            Arc::clone(&self.policy_hook),
+            Arc::clone(&self.net_guard),
+            Arc::clone(&self.auth_provider),
+            Arc::clone(&self.audit_sink),
+        );
+        self.phase456 = Phase456Manager::new(
             self.events.clone(),
             Arc::clone(&self.policy_hook),
             Arc::clone(&self.net_guard),
@@ -761,6 +864,58 @@ impl LocalDaemonBackend {
         self.events.clone()
     }
 
+    /// Gracefully closes all non-closed Hands and shuts down active Phase 4–6 services
+    /// (including enclave loopback proxies). Returns the number of Hands closed.
+    pub async fn shutdown(&self) -> usize {
+        let now = Utc::now();
+        let closed_entries: Vec<(HandState, HandSummary)> = {
+            let mut store = self.store.write().await;
+            let mut drained = Vec::new();
+            let all_hands = std::mem::take(&mut store.hands);
+            for (_, mut record) in all_hands {
+                let previous_state = record.summary.state;
+                if previous_state.is_terminal() {
+                    continue;
+                }
+                record.summary.state = HandState::Closed;
+                record.summary.rss_mb = 0;
+                record.summary.pid = None;
+                record.summary.updated_at = now;
+                record.agent_queue_frozen = false;
+                record.takeover_token = None;
+                record.hibernated_checkpoint = None;
+                drained.push((previous_state, record.summary));
+            }
+            drained
+        };
+
+        let closed_hands = closed_entries.len();
+        for (previous_state, summary) in closed_entries {
+            self.emit_event(DaemonEvent::HandStateChanged {
+                hand_id: summary.hand_id.clone(),
+                from: previous_state,
+                to: HandState::Closed,
+                interaction_mode: summary.interaction_mode,
+                url: summary.url.clone(),
+                rss_mb: 0,
+                reason: Some("daemon shutting down".to_owned()),
+                timestamp: summary.updated_at,
+            });
+            if let Some(vault) = &self.vault
+                && let Err(err) = vault.persist_hand(&summary).await
+            {
+                tracing::warn!(
+                    hand_id = %summary.hand_id,
+                    error = %err,
+                    "failed to persist closed hand during shutdown"
+                );
+            }
+        }
+
+        self.phase456.shutdown_all().await;
+        closed_hands
+    }
+
     async fn record_audit(&self, record: AuditRecord) -> SahasraResult<()> {
         if self.audit_capacity > 0 {
             let mut store = self.store.write().await;
@@ -809,6 +964,36 @@ impl LocalDaemonBackend {
             vault
                 .save_hand_checkpoint(&summary.hand_id, &summary.enclave, effective_url, metadata)
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_storage_checkpoint(
+        &self,
+        summary: &HandSummary,
+        storage: &StorageSnapshot,
+        metadata: serde_json::Value,
+    ) -> SahasraResult<()> {
+        if let Some(vault) = &self.vault {
+            vault.persist_hand(summary).await?;
+            let cookies_json = serde_json::to_value(&storage.cookies).map_err(|err| {
+                SahasraError::Internal(format!("failed to serialize checkpoint cookies: {err}"))
+            })?;
+            let local_storage_json =
+                serde_json::to_value(&storage.local_storage).map_err(|err| {
+                    SahasraError::Internal(format!(
+                        "failed to serialize checkpoint localStorage: {err}"
+                    ))
+                })?;
+            let checkpoint = SessionCheckpoint::new(
+                summary.hand_id.clone(),
+                &summary.enclave,
+                &storage.url,
+                cookies_json,
+                local_storage_json,
+                metadata,
+            );
+            vault.store().save_checkpoint(&checkpoint).await?;
         }
         Ok(())
     }
@@ -872,7 +1057,12 @@ impl LocalDaemonBackend {
             limit_mb,
             active_hands: store.active_hands_count(),
             watermark: watermark.to_owned(),
-            affected_hands: store.hands.keys().cloned().collect(),
+            affected_hands: store
+                .hands
+                .values()
+                .filter(|hand| hand.summary.state.is_live())
+                .map(|hand| hand.summary.hand_id.clone())
+                .collect(),
             timestamp,
         })
     }
@@ -1365,12 +1555,202 @@ impl LocalDaemonBackend {
         })
     }
 
+    async fn apply_wake_from_hibernation(
+        &self,
+        hand_id: &HandId,
+        req: &ResumeRequest,
+        vault_checkpoint: Option<&SessionCheckpoint>,
+    ) -> SahasraResult<(HandSummary, StorageSnapshot, usize, usize)> {
+        let mut store = self.store.write().await;
+        let (current_state, engine_mode) = {
+            let hand = store
+                .hands
+                .get(hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            (hand.summary.state, hand.summary.engine_mode)
+        };
+        let starting = current_state.transition_to(HandState::Starting)?;
+        let running = starting.transition_to(HandState::Running)?;
+        let estimated_ram_mb = estimated_ram_mb_for(engine_mode);
+        self.check_capacity_limits(
+            store.active_hands_count(),
+            store.total_rss_mb(),
+            estimated_ram_mb,
+            true,
+        )?;
+
+        store.next_hand_seq = store.next_hand_seq.saturating_add(1);
+        let next_pid =
+            std::process::id().saturating_add(u32::try_from(store.next_hand_seq).unwrap_or(1));
+
+        let hand = store
+            .hands
+            .get_mut(hand_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+        let fallback_url = hand.effective_url();
+        let restored = vault_checkpoint
+            .map(decode_checkpoint_storage)
+            .or_else(|| hand.hibernated_checkpoint.take())
+            .unwrap_or_else(|| StorageSnapshot {
+                url: fallback_url,
+                cookies: hand.cookies.clone(),
+                local_storage: hand.local_storage.clone(),
+            });
+
+        let cookies_restored = restored.cookies.len();
+        let local_storage_restored = restored.local_storage.len();
+        hand.cookies.clone_from(&restored.cookies);
+        hand.local_storage.clone_from(&restored.local_storage);
+        hand.hibernated_checkpoint = None;
+
+        if !restored.url.is_empty() && restored.url != "about:blank" {
+            let title = derive_page_title(&restored.url, &hand.summary.name);
+            hand.summary.url = Some(restored.url.clone());
+            hand.summary.title = Some(title.clone());
+            hand.refresh_page_nodes(&restored.url, &title);
+        }
+
+        let restored_mode = match hand.previous_interaction_mode {
+            InteractionMode::Takeover => InteractionMode::Headless,
+            other => other,
+        };
+        hand.summary.state = running;
+        hand.summary.interaction_mode = restored_mode;
+        hand.summary.pid = Some(next_pid);
+        hand.summary.rss_mb = estimated_ram_mb;
+        hand.agent_queue_frozen = false;
+        hand.takeover_token = None;
+        hand.human_note.clone_from(&req.human_note);
+        hand.summary.updated_at = Utc::now();
+
+        if req.snapshot {
+            hand.summary.snapshot_rev = hand.summary.snapshot_rev.saturating_add(1);
+            let status_note = req
+                .human_note
+                .as_deref()
+                .map_or_else(|| "woken".to_owned(), |note| format!("resumed:{note}"));
+            hand.upsert_status_node(status_note);
+            let eff_url = hand.effective_url();
+            let eff_title = hand.effective_title();
+            hand.push_snapshot_revision(eff_url, eff_title);
+        }
+
+        let storage_after = StorageSnapshot {
+            url: hand.effective_url(),
+            cookies: hand.cookies.clone(),
+            local_storage: hand.local_storage.clone(),
+        };
+        Ok((
+            hand.summary.clone(),
+            storage_after,
+            cookies_restored,
+            local_storage_restored,
+        ))
+    }
+
+    async fn resume_hibernated_hand(
+        &self,
+        hand_id: HandId,
+        req: ResumeRequest,
+        auth: &AuthContext,
+    ) -> SahasraResult<ResumeResponse> {
+        let vault_checkpoint = if let Some(vault) = &self.vault {
+            vault.load_hand_checkpoint(&hand_id).await?
+        } else {
+            None
+        };
+
+        let (summary, storage_after, cookies_restored, local_storage_restored) = self
+            .apply_wake_from_hibernation(&hand_id, &req, vault_checkpoint.as_ref())
+            .await?;
+
+        let enclave_name = summary.enclave.clone();
+        let interaction_mode = summary.interaction_mode;
+        let url = summary.url.clone();
+        let snapshot_rev = summary.snapshot_rev;
+
+        self.emit_event(DaemonEvent::HandStateChanged {
+            hand_id: hand_id.clone(),
+            from: HandState::Hibernated,
+            to: HandState::Running,
+            interaction_mode,
+            url: url.clone(),
+            rss_mb: summary.rss_mb,
+            reason: req
+                .human_note
+                .clone()
+                .or_else(|| Some("woken from hibernation".to_owned())),
+            timestamp: summary.updated_at,
+        });
+
+        self.persist_storage_checkpoint(
+            &summary,
+            &storage_after,
+            serde_json::json!({
+                "event": "resume",
+                "previous_state": HandState::Hibernated,
+                "state": summary.state,
+                "restored_from_checkpoint": true,
+                "cookies_restored": cookies_restored,
+                "local_storage_restored": local_storage_restored,
+                "human_note": req.human_note,
+                "snapshot_rev": snapshot_rev,
+            }),
+        )
+        .await?;
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(hand_id.clone()),
+            &auth.principal,
+            "hand.resume",
+            "ok",
+            serde_json::json!({
+                "previous_state": HandState::Hibernated,
+                "interaction_mode": interaction_mode,
+                "snapshot_rev": snapshot_rev,
+                "restored_from_checkpoint": true,
+                "cookies_restored": cookies_restored,
+                "local_storage_restored": local_storage_restored,
+                "human_note": req.human_note,
+            }),
+        ))
+        .await?;
+
+        Ok(ResumeResponse {
+            hand_id,
+            previous_state: HandState::Hibernated,
+            state: HandState::Running,
+            interaction_mode,
+            url,
+            snapshot_rev,
+            human_note: req.human_note,
+            agent_queue_frozen: false,
+            restored_from_checkpoint: true,
+            cookies_restored,
+            local_storage_restored,
+        })
+    }
+
     async fn resume_inner(
         &self,
         hand_id: HandId,
         req: ResumeRequest,
     ) -> SahasraResult<ResumeResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
+        let current_state = {
+            let store = self.store.read().await;
+            let hand = store
+                .hands
+                .get(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            hand.summary.state
+        };
+
+        if current_state == HandState::Hibernated {
+            return self.resume_hibernated_hand(hand_id, req, &auth).await;
+        }
+
         let (previous_state, summary, effective_url) = {
             let mut store = self.store.write().await;
             let hand = store
@@ -1459,6 +1839,431 @@ impl LocalDaemonBackend {
             snapshot_rev,
             human_note: req.human_note,
             agent_queue_frozen: false,
+            restored_from_checkpoint: false,
+            cookies_restored: 0,
+            local_storage_restored: 0,
+        })
+    }
+
+    async fn hibernate_hand_inner(
+        &self,
+        hand_id: HandId,
+        req: HibernateRequest,
+    ) -> SahasraResult<HibernateResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToOwned::to_owned);
+
+        let (previous_state, summary, storage) = {
+            let mut store = self.store.write().await;
+            let hand = store
+                .hands
+                .get_mut(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+
+            let previous_state = hand.summary.state;
+            let next_state = previous_state.transition_to(HandState::Hibernated)?;
+            let storage = StorageSnapshot {
+                url: hand.effective_url(),
+                cookies: hand.cookies.clone(),
+                local_storage: hand.local_storage.clone(),
+            };
+
+            hand.hibernated_checkpoint = Some(storage.clone());
+            hand.summary.state = next_state;
+            hand.summary.pid = None;
+            hand.summary.rss_mb = 0;
+            hand.agent_queue_frozen = false;
+            hand.takeover_token = None;
+            hand.summary.updated_at = Utc::now();
+
+            (previous_state, hand.summary.clone(), storage)
+        };
+
+        let cookies_saved = storage.cookies.len();
+        let local_storage_keys = storage.local_storage.len();
+
+        self.persist_storage_checkpoint(
+            &summary,
+            &storage,
+            serde_json::json!({
+                "event": "hibernate",
+                "previous_state": previous_state,
+                "state": HandState::Hibernated,
+                "reason": reason,
+                "cookies_saved": cookies_saved,
+                "local_storage_keys": local_storage_keys,
+                "snapshot_rev": summary.snapshot_rev,
+            }),
+        )
+        .await?;
+
+        self.emit_event(DaemonEvent::HandStateChanged {
+            hand_id: hand_id.clone(),
+            from: previous_state,
+            to: HandState::Hibernated,
+            interaction_mode: summary.interaction_mode,
+            url: summary.url.clone(),
+            rss_mb: 0,
+            reason: reason
+                .clone()
+                .or_else(|| Some("hand hibernated".to_owned())),
+            timestamp: summary.updated_at,
+        });
+
+        self.record_audit(AuditRecord::new(
+            &summary.enclave,
+            Some(hand_id.clone()),
+            &auth.principal,
+            "hand.hibernate",
+            "ok",
+            serde_json::json!({
+                "previous_state": previous_state,
+                "reason": reason,
+                "cookies_saved": cookies_saved,
+                "local_storage_keys": local_storage_keys,
+                "checkpoint_saved": true,
+            }),
+        ))
+        .await?;
+
+        Ok(HibernateResponse {
+            hand_id,
+            previous_state,
+            state: HandState::Hibernated,
+            child_processes: 0,
+            rss_mb: 0,
+            checkpoint_saved: true,
+            url: summary.url,
+            cookies_saved,
+            local_storage_keys,
+        })
+    }
+
+    async fn apply_local_migration(
+        &self,
+        hand_id: &HandId,
+        req: &MigrateRequest,
+    ) -> SahasraResult<LocalMigrationState> {
+        let mut store = self.store.write().await;
+        let hand = store
+            .hands
+            .get_mut(hand_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+
+        let prev_state = hand.summary.state;
+        if !matches!(prev_state, HandState::Running | HandState::Paused) {
+            return Err(SahasraError::InvalidStateTransition {
+                from: prev_state,
+                to: HandState::Running,
+            });
+        }
+
+        let from_mode = hand.summary.engine_mode;
+        let from_engine = hand.summary.engine;
+        let to_mode = req.target_mode;
+        let to_engine = req
+            .target_engine
+            .unwrap_or_else(|| default_browser_engine(to_mode));
+
+        hand.summary.engine_mode = to_mode;
+        hand.summary.engine = to_engine;
+        hand.summary.rss_mb = estimated_ram_mb_for(to_mode);
+        if to_mode == EngineMode::Eco && hand.summary.interaction_mode == InteractionMode::Takeover
+        {
+            hand.summary.interaction_mode = InteractionMode::Headless;
+            hand.summary.state = HandState::Running;
+            hand.agent_queue_frozen = false;
+            hand.takeover_token = None;
+        }
+        hand.summary.updated_at = Utc::now();
+
+        let storage = StorageSnapshot {
+            url: hand.effective_url(),
+            cookies: hand.cookies.clone(),
+            local_storage: hand.local_storage.clone(),
+        };
+        Ok(LocalMigrationState {
+            prev_state,
+            from_mode,
+            to_mode,
+            from_engine,
+            to_engine,
+            summary: hand.summary.clone(),
+            storage,
+        })
+    }
+
+    async fn migrate_hand_inner(
+        &self,
+        hand_id: HandId,
+        req: MigrateRequest,
+    ) -> SahasraResult<MigrationReport> {
+        let started = Instant::now();
+        let auth = self.auth_provider.authenticate(None).await?;
+        let reason = req
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(ToOwned::to_owned);
+
+        let migrated = self.apply_local_migration(&hand_id, &req).await?;
+        let cookies_total = migrated.storage.cookies.len();
+        let local_storage_total = migrated.storage.local_storage.len();
+        let dom_state_preserved =
+            migrated.from_mode == migrated.to_mode && migrated.from_engine == migrated.to_engine;
+
+        self.persist_storage_checkpoint(
+            &migrated.summary,
+            &migrated.storage,
+            serde_json::json!({
+                "event": "migrate",
+                "from_mode": migrated.from_mode,
+                "to_mode": migrated.to_mode,
+                "from_engine": migrated.from_engine,
+                "to_engine": migrated.to_engine,
+                "reason": reason,
+                "snapshot_rev": migrated.summary.snapshot_rev,
+            }),
+        )
+        .await?;
+
+        self.emit_event(DaemonEvent::HandStateChanged {
+            hand_id: hand_id.clone(),
+            from: migrated.prev_state,
+            to: migrated.summary.state,
+            interaction_mode: migrated.summary.interaction_mode,
+            url: migrated.summary.url.clone(),
+            rss_mb: migrated.summary.rss_mb,
+            reason: reason.clone().or_else(|| {
+                Some(format!(
+                    "migrate:{:?}->{:?}",
+                    migrated.from_mode, migrated.to_mode
+                ))
+            }),
+            timestamp: migrated.summary.updated_at,
+        });
+
+        self.record_audit(AuditRecord::new(
+            &migrated.summary.enclave,
+            Some(hand_id.clone()),
+            &auth.principal,
+            "hand.migrate",
+            "ok",
+            serde_json::json!({
+                "from_mode": migrated.from_mode,
+                "to_mode": migrated.to_mode,
+                "from_engine": migrated.from_engine,
+                "to_engine": migrated.to_engine,
+                "cookies_migrated": cookies_total,
+                "local_storage_migrated": local_storage_total,
+                "reason": reason,
+            }),
+        ))
+        .await?;
+
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(MigrationReport {
+            hand_id,
+            from_mode: migrated.from_mode,
+            to_mode: migrated.to_mode,
+            from_engine: migrated.from_engine,
+            to_engine: migrated.to_engine,
+            url: migrated.summary.url,
+            url_preserved: true,
+            cookies_migrated: cookies_total,
+            cookies_total,
+            local_storage_migrated: local_storage_total,
+            local_storage_total,
+            dom_state_preserved,
+            duration_ms,
+            fallback_reason: None,
+        })
+    }
+
+    async fn start_dag_run_inner(&self, req: DagRunRequest) -> SahasraResult<DagRunSummary> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let audit_enclave = req
+            .enclave
+            .clone()
+            .unwrap_or_else(|| self.config.default_enclave.clone());
+        let summary = self
+            .phase456
+            .start_dag_run(req, &self.config.default_enclave)
+            .await?;
+
+        self.record_audit(AuditRecord::new(
+            &audit_enclave,
+            None,
+            &auth.principal,
+            "dag.run",
+            "ok",
+            serde_json::json!({
+                "run_id": summary.run_id,
+                "workflow_name": summary.workflow_name,
+                "state": summary.state,
+                "total_nodes": summary.total_nodes,
+                "completed_nodes": summary.completed_nodes,
+            }),
+        ))
+        .await?;
+        Ok(summary)
+    }
+
+    async fn approve_dag_node_inner(
+        &self,
+        run_id: String,
+        req: DagApproveRequest,
+    ) -> SahasraResult<DagRunSummary> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let node_id = req.node_id.clone();
+        let approved = req.approved;
+        let summary = self
+            .phase456
+            .approve_dag_node(&run_id, req, &auth.principal)
+            .await?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "dag.approve",
+            "ok",
+            serde_json::json!({
+                "run_id": summary.run_id,
+                "node_id": node_id,
+                "approved": approved,
+                "state": summary.state,
+            }),
+        ))
+        .await?;
+        Ok(summary)
+    }
+
+    async fn create_multicursor_group_inner(
+        &self,
+        req: CreateMultiCursorGroupRequest,
+    ) -> SahasraResult<MultiCursorGroupInfo> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let info = self.phase456.create_multicursor_group(req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            Some(info.leader.clone()),
+            &auth.principal,
+            "multicursor.group.create",
+            "ok",
+            serde_json::json!({
+                "group_id": info.group_id,
+                "leader": info.leader,
+                "follower_count": info.followers.len(),
+            }),
+        ))
+        .await?;
+        Ok(info)
+    }
+
+    async fn broadcast_multicursor_inner(
+        &self,
+        group_id: String,
+        req: MultiCursorBroadcastRequest,
+    ) -> SahasraResult<MultiCursorBroadcastSummary> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let summary = self.phase456.broadcast_multicursor(&group_id, req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            Some(summary.leader.clone()),
+            &auth.principal,
+            "multicursor.broadcast",
+            "ok",
+            serde_json::json!({
+                "group_id": summary.group_id,
+                "seq": summary.seq,
+                "total_followers": summary.total_followers,
+                "delivered": summary.delivered,
+                "skipped": summary.skipped,
+                "failed": summary.failed,
+            }),
+        ))
+        .await?;
+        Ok(summary)
+    }
+
+    async fn start_enclave_proxy_inner(
+        &self,
+        enclave: String,
+        req: StartProxyRequest,
+    ) -> SahasraResult<EnclaveProxyStatus> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let status = self.phase456.start_enclave_proxy(&enclave, req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &status.enclave,
+            None,
+            &auth.principal,
+            "enclave.proxy.start",
+            "ok",
+            serde_json::json!({
+                "listen_addr": status.listen_addr,
+                "routing_mode": status.routing_mode,
+                "fail_closed": status.fail_closed,
+                "upstream_configured": status.upstream_configured,
+            }),
+        ))
+        .await?;
+        Ok(status)
+    }
+
+    async fn stop_enclave_proxy_inner(&self, enclave: String) -> SahasraResult<EnclaveProxyStatus> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let status = self.phase456.stop_enclave_proxy(&enclave).await?;
+
+        self.record_audit(AuditRecord::new(
+            &status.enclave,
+            None,
+            &auth.principal,
+            "enclave.proxy.stop",
+            "ok",
+            serde_json::json!({
+                "requests_allowed": status.requests_allowed,
+                "requests_blocked": status.requests_blocked,
+                "fail_closed_blocks": status.fail_closed_blocks,
+            }),
+        ))
+        .await?;
+        Ok(status)
+    }
+
+    async fn request_shutdown_inner(
+        &self,
+        req: ShutdownRequest,
+    ) -> SahasraResult<ShutdownResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let closed_hands = self.shutdown().await;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "daemon.shutdown",
+            "ok",
+            serde_json::json!({
+                "closed_hands": closed_hands,
+                "force": req.force,
+                "reason": req.reason,
+            }),
+        ))
+        .await?;
+
+        Ok(ShutdownResponse {
+            shutting_down: true,
+            closed_hands,
         })
     }
 
@@ -1665,6 +2470,12 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 .hands
                 .get_mut(&hand_id)
                 .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            if !hand.summary.state.is_live() {
+                return Err(SahasraError::InvalidStateTransition {
+                    from: hand.summary.state,
+                    to: HandState::Running,
+                });
+            }
 
             Ok(build_snapshot_response(hand, &req))
         })
@@ -1691,6 +2502,24 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     ) -> BoxFuture<'_, SahasraResult<ResumeResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.resume_inner(hand_id, req))
+    }
+
+    fn hibernate_hand(
+        &self,
+        hand_id: &HandId,
+        req: HibernateRequest,
+    ) -> BoxFuture<'_, SahasraResult<HibernateResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.hibernate_hand_inner(hand_id, req))
+    }
+
+    fn migrate_hand(
+        &self,
+        hand_id: &HandId,
+        req: MigrateRequest,
+    ) -> BoxFuture<'_, SahasraResult<MigrationReport>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.migrate_hand_inner(hand_id, req))
     }
 
     fn start_swarm_run(
@@ -1733,6 +2562,85 @@ impl ControlPlaneBackend for LocalDaemonBackend {
             Err(SahasraError::HandNotFound(format!(
                 "swarm run `{swarm_id}`"
             )))
+        })
+    }
+
+    fn start_dag_run(&self, req: DagRunRequest) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
+        Box::pin(self.start_dag_run_inner(req))
+    }
+
+    fn list_dag_runs(&self) -> BoxFuture<'_, SahasraResult<Vec<DagRunSummary>>> {
+        Box::pin(async move {
+            let _auth = self.auth_provider.authenticate(None).await?;
+            Ok(self.phase456.list_dag_runs().await)
+        })
+    }
+
+    fn get_dag_run(&self, run_id: &str) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
+        let run_id = run_id.to_owned();
+        Box::pin(async move {
+            let _auth = self.auth_provider.authenticate(None).await?;
+            self.phase456.get_dag_run(&run_id).await
+        })
+    }
+
+    fn approve_dag_node(
+        &self,
+        run_id: &str,
+        req: DagApproveRequest,
+    ) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
+        let run_id = run_id.to_owned();
+        Box::pin(self.approve_dag_node_inner(run_id, req))
+    }
+
+    fn create_multicursor_group(
+        &self,
+        req: CreateMultiCursorGroupRequest,
+    ) -> BoxFuture<'_, SahasraResult<MultiCursorGroupInfo>> {
+        Box::pin(self.create_multicursor_group_inner(req))
+    }
+
+    fn list_multicursor_groups(&self) -> BoxFuture<'_, SahasraResult<Vec<MultiCursorGroupInfo>>> {
+        Box::pin(async move {
+            let _auth = self.auth_provider.authenticate(None).await?;
+            Ok(self.phase456.list_multicursor_groups().await)
+        })
+    }
+
+    fn broadcast_multicursor(
+        &self,
+        group_id: &str,
+        req: MultiCursorBroadcastRequest,
+    ) -> BoxFuture<'_, SahasraResult<MultiCursorBroadcastSummary>> {
+        let group_id = group_id.to_owned();
+        Box::pin(self.broadcast_multicursor_inner(group_id, req))
+    }
+
+    fn start_enclave_proxy(
+        &self,
+        enclave: &str,
+        req: StartProxyRequest,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>> {
+        let enclave = enclave.to_owned();
+        Box::pin(self.start_enclave_proxy_inner(enclave, req))
+    }
+
+    fn stop_enclave_proxy(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>> {
+        let enclave = enclave.to_owned();
+        Box::pin(self.stop_enclave_proxy_inner(enclave))
+    }
+
+    fn enclave_proxy_status(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let _auth = self.auth_provider.authenticate(None).await?;
+            self.phase456.enclave_proxy_status(&enclave).await
         })
     }
 
@@ -1800,8 +2708,28 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         })
     }
 
+    fn request_shutdown(
+        &self,
+        req: ShutdownRequest,
+    ) -> BoxFuture<'_, SahasraResult<ShutdownResponse>> {
+        Box::pin(self.request_shutdown_inner(req))
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
+    }
+}
+
+fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> StorageSnapshot {
+    let cookies =
+        serde_json::from_value::<Vec<CookieRecord>>(checkpoint.cookies.clone()).unwrap_or_default();
+    let local_storage =
+        serde_json::from_value::<BTreeMap<String, String>>(checkpoint.local_storage.clone())
+            .unwrap_or_default();
+    StorageSnapshot {
+        url: checkpoint.url.clone(),
+        cookies,
+        local_storage,
     }
 }
 
@@ -2609,6 +3537,119 @@ mod tests {
             .await?;
         assert!(audits.iter().any(|rec| rec.outcome == "block"));
         assert!(audits.iter().any(|rec| rec.action == "swarm.run"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn hibernate_resume_migrate_and_shutdown_roundtrip() -> TestResult {
+        let cfg = GlobalConfig {
+            max_concurrent_hands: 1,
+            ..GlobalConfig::default()
+        };
+        let backend = LocalDaemonBackend::in_memory_with_vault(cfg, "/tmp/test-p456.sock").await?;
+
+        let created = backend
+            .create_hand(CreateHandRequest {
+                name: "hib-worker".to_owned(),
+                enclave: "default".to_owned(),
+                url: Some("https://example.com/app".to_owned()),
+                engine_mode: EngineMode::Eco,
+                interaction_mode: InteractionMode::Headless,
+            })
+            .await?;
+        assert_eq!(created.engine_mode, EngineMode::Eco);
+        assert_eq!(created.engine, BrowserEngine::Obscura);
+
+        // Seed simulated cookies and localStorage to verify checkpoint round-trip.
+        {
+            let mut store = backend.store.write().await;
+            let hand = store
+                .hands
+                .get_mut(&created.hand_id)
+                .ok_or("missing created hand")?;
+            hand.cookies.push(CookieRecord {
+                name: "sid".to_owned(),
+                value: "tok123".to_owned(),
+                domain: "example.com".to_owned(),
+                path: "/".to_owned(),
+                secure: true,
+                http_only: true,
+                same_site: Some("Lax".to_owned()),
+                expires: None,
+            });
+            hand.local_storage
+                .insert("theme".to_owned(), "dark".to_owned());
+        }
+
+        // Migrate Eco -> Full preserves URL, cookies, and localStorage.
+        let report = backend
+            .migrate_hand(
+                &created.hand_id,
+                MigrateRequest {
+                    target_mode: EngineMode::Full,
+                    target_engine: None,
+                    reason: Some("upgrade to full".to_owned()),
+                },
+            )
+            .await?;
+        assert_eq!(report.from_mode, EngineMode::Eco);
+        assert_eq!(report.to_mode, EngineMode::Full);
+        assert_eq!(report.from_engine, BrowserEngine::Obscura);
+        assert_eq!(report.to_engine, BrowserEngine::Chromium);
+        assert!(report.url_preserved);
+        assert_eq!(report.cookies_migrated, 1);
+        assert_eq!(report.local_storage_migrated, 1);
+        assert!(!report.dom_state_preserved);
+
+        // Hibernate reclaims active hand slot & RSS.
+        let hib = backend
+            .hibernate_hand(
+                &created.hand_id,
+                HibernateRequest {
+                    reason: Some("idle".to_owned()),
+                },
+            )
+            .await?;
+        assert_eq!(hib.previous_state, HandState::Running);
+        assert_eq!(hib.state, HandState::Hibernated);
+        assert_eq!(hib.child_processes, 0);
+        assert_eq!(hib.rss_mb, 0);
+        assert!(hib.checkpoint_saved);
+        assert_eq!(hib.cookies_saved, 1);
+        assert_eq!(hib.local_storage_keys, 1);
+
+        let health = backend.health().await?;
+        assert_eq!(health.active_hands, 0);
+        assert_eq!(health.total_rss_mb, 0);
+
+        // Hibernated hand rejects navigate/snapshot/migrate cleanly.
+        let snap_err = backend
+            .snapshot(&created.hand_id, SnapshotRequest::default())
+            .await
+            .err()
+            .ok_or("expected hibernated snapshot error")?;
+        assert_eq!(snap_err.code(), ErrorCode::InvalidStateTransition);
+
+        // Resume wakes from checkpoint via Hibernated -> Starting -> Running.
+        let woken = backend
+            .resume(&created.hand_id, ResumeRequest::default())
+            .await?;
+        assert_eq!(woken.previous_state, HandState::Hibernated);
+        assert_eq!(woken.state, HandState::Running);
+        assert!(woken.restored_from_checkpoint);
+        assert_eq!(woken.cookies_restored, 1);
+        assert_eq!(woken.local_storage_restored, 1);
+        assert_eq!(woken.url.as_deref(), Some("https://example.com/app"));
+
+        let shutdown = backend
+            .request_shutdown(ShutdownRequest {
+                reason: Some("test done".to_owned()),
+                force: false,
+            })
+            .await?;
+        assert!(shutdown.shutting_down);
+        assert_eq!(shutdown.closed_hands, 1);
+        assert_eq!(backend.health().await?.active_hands, 0);
         Ok(())
     }
 }
