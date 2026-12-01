@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommercialDrawer } from './components/CommercialDrawer';
+import { DagWorkflowDrawer } from './components/DagWorkflowDrawer';
+import { EngineProxyDrawer } from './components/EngineProxyDrawer';
 import { EventTimeline } from './components/EventTimeline';
 import { HeaderBar } from './components/HeaderBar';
 import { MultiCursorBar } from './components/MultiCursorBar';
@@ -10,6 +12,8 @@ import {
   buildLicenseStatus,
   computeDemoHealth,
   INITIAL_DEMO_AUDIT_RECORDS,
+  INITIAL_DEMO_DAG_RUNS,
+  INITIAL_DEMO_ENCLAVE_PROXIES,
   INITIAL_DEMO_EVENTS,
   INITIAL_DEMO_HANDS,
   INITIAL_DEMO_MULTI_CURSOR_GROUP,
@@ -28,12 +32,15 @@ import type {
   ConnectionMode,
   DaemonConnectionState,
   DaemonEventDto,
+  DagRunSummaryDto,
   DataSourceMode,
   Edition,
+  EnclaveProxyStatusDto,
   GridLayout,
   HandSummary,
   HealthResponse,
   LicenseStatusResponse,
+  MigrationReportDto,
   MultiCursorActionKind,
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
@@ -48,6 +55,25 @@ const LAYOUT_CAPACITY: Record<GridLayout, number> = {
 };
 
 const LAYOUT_SEQUENCE: readonly GridLayout[] = ['2x2', '3x2', '3x3'];
+
+const DEFAULT_ENCLAVES: readonly string[] = ['research', 'work', 'staging', 'default'];
+
+function collectTrackedEnclaves(handList: HandSummary[]): string[] {
+  const seen = new Set<string>();
+  const enclaves: string[] = [];
+  for (const name of DEFAULT_ENCLAVES) {
+    seen.add(name);
+    enclaves.push(name);
+  }
+  for (const hand of handList) {
+    const cleaned = hand.enclave.trim();
+    if (cleaned.length > 0 && !seen.has(cleaned)) {
+      seen.add(cleaned);
+      enclaves.push(cleaned);
+    }
+  }
+  return enclaves;
+}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) {
@@ -95,6 +121,17 @@ export function App() {
   const [commercialDrawerOpen, setCommercialDrawerOpen] = useState(false);
   const [eventTimelineOpen, setEventTimelineOpen] = useState(false);
   const [swarmLauncherOpen, setSwarmLauncherOpen] = useState(false);
+
+  const [dagRuns, setDagRuns] = useState<DagRunSummaryDto[]>(INITIAL_DEMO_DAG_RUNS);
+  const [enclaveProxies, setEnclaveProxies] = useState<EnclaveProxyStatusDto[]>(() =>
+    Object.values(INITIAL_DEMO_ENCLAVE_PROXIES)
+  );
+  const [latestMigration, setLatestMigration] = useState<MigrationReportDto | null>(null);
+  const [dagDrawerOpen, setDagDrawerOpen] = useState(false);
+  const [engineProxyDrawerOpen, setEngineProxyDrawerOpen] = useState(false);
+  const [dagBusy, setDagBusy] = useState(false);
+  const [busyHandId, setBusyHandId] = useState<string | null>(null);
+  const [busyEnclave, setBusyEnclave] = useState<string | null>(null);
 
   const [gridLayout, setGridLayout] = useState<GridLayout>('3x2');
   const [filter, setFilter] = useState<HandFilter>('all');
@@ -161,6 +198,22 @@ export function App() {
         if (snapshot.auditRecords.length > 0 && auditRecordsRef.current.length === 0) {
           setAuditRecords(snapshot.auditRecords);
         }
+      }
+
+      const effectiveHands =
+        snapshot.daemonConnected && snapshot.hands.length > 0
+          ? snapshot.hands
+          : handsRef.current;
+      const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
+      const [runsResult, proxiesResult] = await Promise.allSettled([
+        daemonClient.listDagRuns(),
+        daemonClient.listEnclaveProxyStatuses(trackedEnclaves),
+      ]);
+      if (runsResult.status === 'fulfilled') {
+        setDagRuns(runsResult.value);
+      }
+      if (proxiesResult.status === 'fulfilled') {
+        setEnclaveProxies(proxiesResult.value);
       }
     },
     [daemonClient]
@@ -279,6 +332,19 @@ export function App() {
   const hibernatedCount = useMemo(
     () => hands.filter((h) => h.state === 'Hibernated').length,
     [hands]
+  );
+
+  const pendingApprovalCount = useMemo(() => {
+    let total = 0;
+    for (const run of dagRuns) {
+      total += run.nodes.filter((node) => node.status === 'waiting_approval').length;
+    }
+    return total;
+  }, [dagRuns]);
+
+  const activeProxyCount = useMemo(
+    () => enclaveProxies.filter((proxy) => proxy.running).length,
+    [enclaveProxies]
   );
 
   const mergedEventCount = useMemo(() => {
@@ -581,6 +647,159 @@ export function App() {
     []
   );
 
+  const handleHibernateHand = useCallback(
+    async (handId: string, reason?: string) => {
+      const targetHand = handsRef.current.find((h) => h.hand_id === handId);
+      if (!targetHand) {
+        return;
+      }
+      setBusyHandId(handId);
+      try {
+        const result = await daemonClient.hibernateHand(handId, reason, targetHand);
+        setHands((prev) =>
+          prev.map((h) =>
+            h.hand_id === handId
+              ? {
+                  ...h,
+                  state: 'Hibernated',
+                  rss_mb: 0,
+                  pause_reason: null,
+                  takeover_token: null,
+                  takeover_reason: null,
+                  checkpoint_rev: result.checkpoint_rev,
+                  chromium_pid: null,
+                  cursor: null,
+                  last_action: 'hibernated (0 MiB)',
+                  updated_at: result.hibernated_at,
+                }
+              : h
+          )
+        );
+        setFocusedTakeoverHandId((current) => (current === handId ? null : current));
+      } finally {
+        setBusyHandId((current) => (current === handId ? null : current));
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleMigrateHand = useCallback(
+    async (handId: string, targetMode: 'eco' | 'full', reason?: string) => {
+      const targetHand = handsRef.current.find((h) => h.hand_id === handId);
+      if (!targetHand) {
+        return;
+      }
+      setBusyHandId(handId);
+      try {
+        const report = await daemonClient.migrateHand(handId, targetMode, reason, {
+          currentHand: targetHand,
+        });
+        setHands((prev) =>
+          prev.map((h) =>
+            h.hand_id === handId
+              ? {
+                  ...h,
+                  engine_mode: report.to_mode,
+                  rss_mb: report.new_rss_mb,
+                  snapshot_rev: report.snapshot_rev,
+                  last_action: `migrated → ${report.to_mode.toUpperCase()}`,
+                  updated_at: report.migrated_at,
+                }
+              : h
+          )
+        );
+        setLatestMigration(report);
+      } finally {
+        setBusyHandId((current) => (current === handId ? null : current));
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleRefreshDagRuns = useCallback(async () => {
+    setDagBusy(true);
+    try {
+      const runs = await daemonClient.listDagRuns();
+      setDagRuns(runs);
+    } finally {
+      setDagBusy(false);
+    }
+  }, [daemonClient]);
+
+  const handleStartDemoDag = useCallback(
+    async (workflowName?: string) => {
+      setDagBusy(true);
+      try {
+        const started = await daemonClient.startDagRun({
+          workflow_name: workflowName?.trim() || 'release-check-dag',
+          enclave: 'staging',
+        });
+        setDagRuns((prev) => [started, ...prev.filter((r) => r.run_id !== started.run_id)]);
+      } finally {
+        setDagBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleDecideDagApproval = useCallback(
+    async (runId: string, nodeId: string, approved: boolean, note: string) => {
+      setDagBusy(true);
+      try {
+        const updatedRun = await daemonClient.approveDagNode(runId, nodeId, approved, note);
+        setDagRuns((prev) => {
+          const exists = prev.some((r) => r.run_id === updatedRun.run_id);
+          if (!exists) {
+            return [updatedRun, ...prev];
+          }
+          return prev.map((r) => (r.run_id === updatedRun.run_id ? updatedRun : r));
+        });
+      } finally {
+        setDagBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleRefreshProxies = useCallback(async () => {
+    const enclaves = collectTrackedEnclaves(handsRef.current);
+    const statuses = await daemonClient.listEnclaveProxyStatuses(enclaves);
+    setEnclaveProxies(statuses);
+  }, [daemonClient]);
+
+  const handleToggleProxy = useCallback(
+    async (
+      enclave: string,
+      start: boolean,
+      options?: { upstreamUrl?: string; failClosed?: boolean }
+    ) => {
+      setBusyEnclave(enclave);
+      try {
+        const updated = await daemonClient.toggleEnclaveProxy(enclave, start, options);
+        setEnclaveProxies((prev) => {
+          const exists = prev.some((p) => p.enclave === updated.enclave);
+          if (!exists) {
+            return [...prev, updated];
+          }
+          return prev.map((p) => (p.enclave === updated.enclave ? updated : p));
+        });
+      } finally {
+        setBusyEnclave((current) => (current === enclave ? null : current));
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleOpenDagDrawer = useCallback(() => {
+    setDagDrawerOpen(true);
+    void handleRefreshDagRuns();
+  }, [handleRefreshDagRuns]);
+
+  const handleOpenEngineProxyDrawer = useCallback(() => {
+    setEngineProxyDrawerOpen(true);
+    void handleRefreshProxies();
+  }, [handleRefreshProxies]);
+
   // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, e events, Space pause)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -589,6 +808,16 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
+        if (dagDrawerOpen) {
+          event.preventDefault();
+          setDagDrawerOpen(false);
+          return;
+        }
+        if (engineProxyDrawerOpen) {
+          event.preventDefault();
+          setEngineProxyDrawerOpen(false);
+          return;
+        }
         if (commercialDrawerOpen) {
           event.preventDefault();
           setCommercialDrawerOpen(false);
@@ -614,6 +843,8 @@ export function App() {
 
       if (
         event.key.toLowerCase() === 'e' &&
+        !dagDrawerOpen &&
+        !engineProxyDrawerOpen &&
         !commercialDrawerOpen &&
         !swarmLauncherOpen &&
         !focusedTakeoverHandId &&
@@ -625,6 +856,8 @@ export function App() {
       }
 
       if (
+        dagDrawerOpen ||
+        engineProxyDrawerOpen ||
         commercialDrawerOpen ||
         eventTimelineOpen ||
         swarmLauncherOpen ||
@@ -690,6 +923,8 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    dagDrawerOpen,
+    engineProxyDrawerOpen,
     commercialDrawerOpen,
     eventTimelineOpen,
     swarmLauncherOpen,
@@ -715,6 +950,8 @@ export function App() {
         takeoverCount={takeoverCount}
         hibernatedCount={hibernatedCount}
         eventCount={mergedEventCount}
+        pendingApprovalCount={pendingApprovalCount}
+        activeProxyCount={activeProxyCount}
         edition={licenseStatus.edition}
         gridLayout={gridLayout}
         dataSourceMode={dataSourceMode}
@@ -732,6 +969,8 @@ export function App() {
         onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
         onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
         onOpenEventTimeline={() => setEventTimelineOpen(true)}
+        onOpenDagDrawer={handleOpenDagDrawer}
+        onOpenEngineProxyDrawer={handleOpenEngineProxyDrawer}
       />
 
       <main className="desk-main">
@@ -743,6 +982,7 @@ export function App() {
           page={safePage}
           totalPages={totalPages}
           selectedHandId={selectedHandId}
+          busyHandId={busyHandId}
           allPaused={allPaused}
           edition={licenseStatus.edition}
           multiCursorOpen={multiCursorOpen}
@@ -773,6 +1013,12 @@ export function App() {
             void handleResume(handId, note, refresh);
           }}
           onWakeHand={handleWakeHand}
+          onHibernateHand={(handId) => {
+            void handleHibernateHand(handId, 'Quick hibernation from Swarm Grid');
+          }}
+          onMigrateHand={(handId, targetMode) => {
+            void handleMigrateHand(handId, targetMode, 'Quick engine migration from Swarm Grid');
+          }}
           onTogglePauseAll={handleTogglePauseAll}
           onToggleMultiCursor={() => setMultiCursorOpen((prev) => !prev)}
           onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
@@ -860,6 +1106,33 @@ export function App() {
         licenseStatus={licenseStatus}
         onClose={() => setCommercialDrawerOpen(false)}
         onPreviewEdition={handlePreviewEdition}
+      />
+
+      <DagWorkflowDrawer
+        open={dagDrawerOpen}
+        runs={dagRuns}
+        connectionMode={connectionMode}
+        busy={dagBusy}
+        onClose={() => setDagDrawerOpen(false)}
+        onRefresh={handleRefreshDagRuns}
+        onStartDemoDag={handleStartDemoDag}
+        onDecideApproval={handleDecideDagApproval}
+      />
+
+      <EngineProxyDrawer
+        open={engineProxyDrawerOpen}
+        hands={hands}
+        proxies={enclaveProxies}
+        latestMigration={latestMigration}
+        connectionMode={connectionMode}
+        busyHandId={busyHandId}
+        busyEnclave={busyEnclave}
+        onClose={() => setEngineProxyDrawerOpen(false)}
+        onHibernateHand={handleHibernateHand}
+        onWakeHand={handleWakeHand}
+        onMigrateHand={handleMigrateHand}
+        onToggleProxy={handleToggleProxy}
+        onRefreshProxies={handleRefreshProxies}
       />
     </div>
   );
