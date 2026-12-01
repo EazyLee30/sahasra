@@ -1,0 +1,1270 @@
+//! End-to-end integration tests for `sahasrad`:
+//! 1. Full `/v1` REST API via `tower::ServiceExt::oneshot`
+//! 2. Real Unix Domain Socket (`0600`) HTTP server lifecycle (`#[cfg(unix)]`)
+//! 3. Live RFC 6455 WebSocket `/v1/events` stream over loopback TCP
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::http::{Method, Request, StatusCode, header};
+use chrono::Utc;
+use http_body_util::{BodyExt as _, Full};
+use hyper_util::rt::TokioIo;
+use sahasra_core::{
+    ActKind, ActRequest, ActResponse, ApiEnvelope, AuditRecord, CommercialFeature,
+    CreateHandRequest, DaemonEvent, Edition, EngineMode, EntitlementGate, ErrorCode, GlobalConfig,
+    HandId, HandState, HandSummary, HealthResponse, InteractionMode, LicenseClaims,
+    LicenseStatusResponse, OverflowMode, SnapshotMode, SnapshotRequest, SnapshotResponse,
+    SwarmRunRequest, SwarmRunStatus, SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
+};
+use sahasrad::{
+    AppState, LocalDaemonBackend, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
+    ResumeResponse, TakeoverResponse, build_router,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn fail(message: impl Into<String>) -> Box<dyn std::error::Error> {
+    std::io::Error::other(message.into()).into()
+}
+
+fn default_test_router() -> Router {
+    let state = AppState::local_default(GlobalConfig::default(), "/tmp/sahasrad-test.sock");
+    build_router(state)
+}
+
+async fn send_json<Req: Serialize, Resp: DeserializeOwned>(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    payload: Option<&Req>,
+) -> TestResult<(StatusCode, ApiEnvelope<Resp>)> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let body = if let Some(value) = payload {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(serde_json::to_vec(value)?)
+    } else {
+        Body::empty()
+    };
+
+    let request = builder.body(body)?;
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let envelope: ApiEnvelope<Resp> = serde_json::from_slice(&bytes)?;
+    Ok((status, envelope))
+}
+
+async fn send_raw<Resp: DeserializeOwned>(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    raw_body: Option<&str>,
+) -> TestResult<(StatusCode, ApiEnvelope<Resp>)> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let body = if let Some(text) = raw_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(text.to_owned())
+    } else {
+        Body::empty()
+    };
+
+    let request = builder.body(body)?;
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let envelope: ApiEnvelope<Resp> = serde_json::from_slice(&bytes)?;
+    Ok((status, envelope))
+}
+
+fn unwrap_ok_data<T>(envelope: ApiEnvelope<T>, context: &str) -> TestResult<T> {
+    if !envelope.ok {
+        return Err(fail(format!(
+            "{context}: expected ok=true, got error={:?}",
+            envelope.error
+        )));
+    }
+    if envelope.error.is_some() {
+        return Err(fail(format!("{context}: expected error=None when ok=true")));
+    }
+    envelope
+        .data
+        .ok_or_else(|| fail(format!("{context}: expected data=Some(_)")))
+}
+
+fn unwrap_err_code<T>(envelope: ApiEnvelope<T>, context: &str) -> TestResult<(ErrorCode, bool)> {
+    if envelope.ok {
+        return Err(fail(format!("{context}: expected ok=false")));
+    }
+    if envelope.data.is_some() {
+        return Err(fail(format!("{context}: expected data=None when ok=false")));
+    }
+    let body = envelope
+        .error
+        .ok_or_else(|| fail(format!("{context}: expected error=Some(_)")))?;
+    Ok((body.code, body.retryable))
+}
+
+async fn create_hand(
+    router: &Router,
+    name: &str,
+    enclave: &str,
+    url: Option<&str>,
+) -> TestResult<(StatusCode, ApiEnvelope<HandSummary>)> {
+    let req = CreateHandRequest {
+        name: name.to_owned(),
+        enclave: enclave.to_owned(),
+        url: url.map(ToOwned::to_owned),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    };
+    send_json(router, Method::POST, "/v1/hands", Some(&req)).await
+}
+
+async fn snapshot_hand(
+    router: &Router,
+    hand_id: &str,
+    req: &SnapshotRequest,
+) -> TestResult<SnapshotResponse> {
+    let uri = format!("/v1/hands/{hand_id}/snapshot");
+    let (status, env): (StatusCode, ApiEnvelope<SnapshotResponse>) =
+        send_json(router, Method::POST, &uri, Some(req)).await?;
+    assert_eq!(status, StatusCode::OK);
+    unwrap_ok_data(env, &uri)
+}
+
+async fn navigate_hand(
+    router: &Router,
+    hand_id: &str,
+    action: NavigateAction,
+    url: Option<&str>,
+) -> TestResult<NavigateResponse> {
+    let uri = format!("/v1/hands/{hand_id}/navigate");
+    let req = NavigateRequest {
+        url: url.map(ToOwned::to_owned),
+        action,
+    };
+    let (status, env): (StatusCode, ApiEnvelope<NavigateResponse>) =
+        send_json(router, Method::POST, &uri, Some(&req)).await?;
+    assert_eq!(status, StatusCode::OK);
+    unwrap_ok_data(env, &uri)
+}
+
+// ============================================================================
+// Area 1 — Full /v1 REST API via tower::ServiceExt::oneshot
+// ============================================================================
+
+#[tokio::test]
+async fn rest_health_and_license_community_and_pro() -> TestResult {
+    let router = default_test_router();
+
+    let (status, health_env): (StatusCode, ApiEnvelope<HealthResponse>) =
+        send_raw(&router, Method::GET, "/v1/health", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let health = unwrap_ok_data(health_env, "GET /v1/health")?;
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
+    assert_eq!(health.edition, Edition::Community);
+    assert_eq!(health.active_hands, 0);
+    assert_eq!(health.socket_path, "/tmp/sahasrad-test.sock");
+
+    let (status, lic_env): (StatusCode, ApiEnvelope<LicenseStatusResponse>) =
+        send_raw(&router, Method::GET, "/v1/license", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let lic = unwrap_ok_data(lic_env, "GET /v1/license community")?;
+    assert_eq!(lic.edition, Edition::Community);
+    assert!(lic.valid);
+    assert!(lic.license_id.is_none());
+    assert!(
+        lic.enabled_features
+            .contains(&CommercialFeature::CoreRuntime)
+    );
+    assert!(
+        lic.enabled_features
+            .contains(&CommercialFeature::LocalEnclaveAndSwarm)
+    );
+    assert!(
+        !lic.enabled_features
+            .contains(&CommercialFeature::DeskAdvancedSwarmGrid)
+    );
+
+    // Verified Pro EntitlementGate
+    let pro_claims = LicenseClaims {
+        license_id: "lic_pro_verify_01".to_owned(),
+        edition: Edition::Pro,
+        holder: "verifier@sahasra.dev".to_owned(),
+        seats: 1,
+        issued_at: Utc::now(),
+        expires_at: None,
+        allowed_features: Vec::new(),
+        major_version_cap: Some(1),
+    };
+    let pro_backend = LocalDaemonBackend::new(GlobalConfig::default(), "/tmp/sahasrad-pro.sock")
+        .with_entitlement_gate(EntitlementGate::from_verified_claims(pro_claims))
+        .with_license_path(Some("/tmp/sahasra-pro.lic".to_owned()));
+    let pro_router = build_router(AppState::from_local(pro_backend));
+
+    let (status, pro_lic_env): (StatusCode, ApiEnvelope<LicenseStatusResponse>) =
+        send_raw(&pro_router, Method::GET, "/v1/license", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let pro_lic = unwrap_ok_data(pro_lic_env, "GET /v1/license pro")?;
+    assert_eq!(pro_lic.edition, Edition::Pro);
+    assert!(pro_lic.valid);
+    assert_eq!(pro_lic.license_id.as_deref(), Some("lic_pro_verify_01"));
+    assert_eq!(pro_lic.holder.as_deref(), Some("verifier@sahasra.dev"));
+    assert_eq!(
+        pro_lic.license_path.as_deref(),
+        Some("/tmp/sahasra-pro.lic")
+    );
+    assert!(
+        pro_lic
+            .enabled_features
+            .contains(&CommercialFeature::DeskAdvancedSwarmGrid)
+    );
+    assert!(
+        pro_lic
+            .enabled_features
+            .contains(&CommercialFeature::NetworkAuditReplay)
+    );
+    assert!(
+        !pro_lic
+            .enabled_features
+            .contains(&CommercialFeature::RbacIsolation)
+    );
+
+    let (status, pro_health_env): (StatusCode, ApiEnvelope<HealthResponse>) =
+        send_raw(&pro_router, Method::GET, "/v1/health", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let pro_health = unwrap_ok_data(pro_health_env, "GET /v1/health pro")?;
+    assert_eq!(pro_health.edition, Edition::Pro);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_hand_crud_and_query_filters() -> TestResult {
+    let router = default_test_router();
+
+    let (status, env1) =
+        create_hand(&router, "alpha", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let h1 = unwrap_ok_data(env1, "create h1")?;
+    assert_eq!(h1.hand_id, HandId::new("h1"));
+    assert_eq!(h1.name, "alpha");
+    assert_eq!(h1.enclave, "default");
+    assert_eq!(h1.state, HandState::Running);
+    assert_eq!(h1.url.as_deref(), Some("https://example.com"));
+    assert!(h1.pid.is_some());
+
+    let (status, env2) = create_hand(&router, "beta", "qa", Some("https://qa.example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let h2 = unwrap_ok_data(env2, "create h2")?;
+    assert_eq!(h2.hand_id, HandId::new("h2"));
+
+    let (status, list_env): (StatusCode, ApiEnvelope<Vec<HandSummary>>) =
+        send_raw(&router, Method::GET, "/v1/hands", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let all = unwrap_ok_data(list_env, "GET /v1/hands")?;
+    assert_eq!(all.len(), 2);
+    assert_eq!(all[0].hand_id, HandId::new("h1"));
+    assert_eq!(all[1].hand_id, HandId::new("h2"));
+
+    let (status, qa_env): (StatusCode, ApiEnvelope<Vec<HandSummary>>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands?enclave=qa&state=running",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let qa = unwrap_ok_data(qa_env, "GET /v1/hands?enclave=qa")?;
+    assert_eq!(qa.len(), 1);
+    assert_eq!(qa[0].hand_id, HandId::new("h2"));
+
+    let (status, get_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_raw(&router, Method::GET, "/v1/hands/h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let fetched = unwrap_ok_data(get_env, "GET /v1/hands/h1")?;
+    assert_eq!(fetched.hand_id, HandId::new("h1"));
+    assert_eq!(fetched.name, "alpha");
+
+    let (status, del_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_raw(&router, Method::DELETE, "/v1/hands/h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let closed = unwrap_ok_data(del_env, "DELETE /v1/hands/h1")?;
+    assert_eq!(closed.hand_id, HandId::new("h1"));
+    assert_eq!(closed.state, HandState::Closed);
+    assert_eq!(closed.rss_mb, 0);
+    assert_eq!(closed.pid, None);
+
+    let (status, missing_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::GET, "/v1/hands/h1", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (code, _) = unwrap_err_code(missing_env, "GET deleted hand")?;
+    assert_eq!(code, ErrorCode::HandNotFound);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_budget_limits_and_cloud_overflow_entitlement() -> TestResult {
+    // 1. max_concurrent_hands under LocalOnly -> 429 RAM_BUDGET_EXCEEDED
+    let limited_hands_cfg = GlobalConfig {
+        max_concurrent_hands: 1,
+        max_ram_mb: 2048,
+        overflow_mode: OverflowMode::LocalOnly,
+        ..GlobalConfig::default()
+    };
+    let limited_router = build_router(AppState::local_default(
+        limited_hands_cfg,
+        "/tmp/limit-hands.sock",
+    ));
+
+    let (status, first) = create_hand(&limited_router, "first", "default", None).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(first, "first hand within max_concurrent_hands")?;
+
+    let (status, second) = create_hand(&limited_router, "second", "default", None).await?;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let (code, retryable) = unwrap_err_code(second, "second hand exceeds max_concurrent_hands")?;
+    assert_eq!(code, ErrorCode::RamBudgetExceeded);
+    assert!(retryable);
+
+    // 2. Tight max_ram_mb under LocalOnly -> 429 RAM_BUDGET_EXCEEDED
+    let tight_ram_cfg = GlobalConfig {
+        max_concurrent_hands: 16,
+        max_ram_mb: 256,
+        overflow_mode: OverflowMode::LocalOnly,
+        ..GlobalConfig::default()
+    };
+    let ram_router = build_router(AppState::local_default(
+        tight_ram_cfg,
+        "/tmp/limit-ram.sock",
+    ));
+
+    let mut hit_ram_limit = false;
+    for idx in 0..16 {
+        let name = format!("ram-hand-{idx}");
+        let (resp_status, resp_env) = create_hand(&ram_router, &name, "default", None).await?;
+        if resp_status == StatusCode::TOO_MANY_REQUESTS {
+            let (err_code, is_retryable) = unwrap_err_code(resp_env, "RAM limit exceeded")?;
+            assert_eq!(err_code, ErrorCode::RamBudgetExceeded);
+            assert!(is_retryable);
+            hit_ram_limit = true;
+            break;
+        }
+        assert_eq!(resp_status, StatusCode::CREATED);
+    }
+    assert!(
+        hit_ram_limit,
+        "expected tight max_ram_mb=256 to trigger 429 RAM_BUDGET_EXCEEDED"
+    );
+
+    // 3. CloudOnPressure in Community edition -> 402 LICENSE_REQUIRED
+    let cloud_cfg = GlobalConfig {
+        max_concurrent_hands: 1,
+        max_ram_mb: 2048,
+        overflow_mode: OverflowMode::CloudOnPressure,
+        ..GlobalConfig::default()
+    };
+    let cloud_router = build_router(AppState::local_default(
+        cloud_cfg,
+        "/tmp/cloud-pressure.sock",
+    ));
+
+    let (status, c1) = create_hand(&cloud_router, "local-slot", "default", None).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(c1, "first slot under CloudOnPressure")?;
+
+    let (status, c2) = create_hand(&cloud_router, "burst-slot", "default", None).await?;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED);
+    let (code, _) = unwrap_err_code(c2, "burst under CloudOnPressure in Community")?;
+    assert_eq!(code, ErrorCode::LicenseRequired);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_navigate_history_and_snapshot_diff() -> TestResult {
+    let router = default_test_router();
+
+    let (status, created_env) =
+        create_hand(&router, "nav", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let created = unwrap_ok_data(created_env, "create hand for navigate")?;
+
+    // Empty body on snapshot defaults to SnapshotMode::Full with @h1:e1 handles
+    let (status, default_env): (StatusCode, ApiEnvelope<SnapshotResponse>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/snapshot", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let full = unwrap_ok_data(default_env, "default snapshot")?;
+    assert_eq!(full.mode, SnapshotMode::Full);
+    assert!(full.nodes.iter().any(|n| n.handle == "@h1:e1"));
+
+    // Navigate Goto updates URL, title, and bumps snapshot_rev
+    let goto = navigate_hand(
+        &router,
+        "h1",
+        NavigateAction::Goto,
+        Some("https://docs.sahasra.dev/quickstart"),
+    )
+    .await?;
+    assert_eq!(goto.hand_id, HandId::new("h1"));
+    assert_eq!(goto.url, "https://docs.sahasra.dev/quickstart");
+    assert!(!goto.title.is_empty());
+    assert!(goto.snapshot_rev > created.snapshot_rev);
+
+    // Diff snapshot after navigate returns changed == true with delta lines
+    let nav_diff = snapshot_hand(
+        &router,
+        "h1",
+        &SnapshotRequest {
+            mode: SnapshotMode::Diff,
+            since_rev: None,
+            max_nodes: None,
+        },
+    )
+    .await?;
+    assert!(nav_diff.changed);
+    assert_eq!(nav_diff.url, "https://docs.sahasra.dev/quickstart");
+    assert!(
+        nav_diff.text.contains('+') || nav_diff.text.contains('~') || nav_diff.text.contains('-'),
+        "expected delta markers in diff text, got: {}",
+        nav_diff.text
+    );
+
+    // Back -> Forward -> Reload
+    let back = navigate_hand(&router, "h1", NavigateAction::Back, None).await?;
+    assert_eq!(back.url, "https://example.com");
+    let fwd = navigate_hand(&router, "h1", NavigateAction::Forward, None).await?;
+    assert_eq!(fwd.url, "https://docs.sahasra.dev/quickstart");
+    let reloaded = navigate_hand(&router, "h1", NavigateAction::Reload, None).await?;
+    assert_eq!(reloaded.url, "https://docs.sahasra.dev/quickstart");
+    assert!(reloaded.snapshot_rev > fwd.snapshot_rev);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_snapshot_full_diff_and_act() -> TestResult {
+    let router = default_test_router();
+
+    let (status, created_env) =
+        create_hand(&router, "actor", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for act")?;
+
+    let full_snap = snapshot_hand(
+        &router,
+        "h1",
+        &SnapshotRequest {
+            mode: SnapshotMode::Full,
+            since_rev: None,
+            max_nodes: None,
+        },
+    )
+    .await?;
+    assert_eq!(full_snap.mode, SnapshotMode::Full);
+    assert!(full_snap.changed);
+    assert!(full_snap.nodes.iter().any(|n| n.handle == "@h1:e1"));
+    assert!(full_snap.text.contains("@h1:e1"));
+
+    // Immediate diff snapshot returns changed == false
+    let diff_req = SnapshotRequest {
+        mode: SnapshotMode::Diff,
+        since_rev: None,
+        max_nodes: None,
+    };
+    let same_diff = snapshot_hand(&router, "h1", &diff_req).await?;
+    assert_eq!(same_diff.mode, SnapshotMode::Diff);
+    assert!(!same_diff.changed);
+
+    // Select valid handles from snapshot for Type and Click
+    let type_handle = full_snap
+        .nodes
+        .iter()
+        .find(|n| {
+            let role = n.role.to_ascii_lowercase();
+            role.contains("text") || role.contains("input") || role.contains("search")
+        })
+        .or_else(|| full_snap.nodes.first())
+        .map(|n| n.handle.clone())
+        .ok_or_else(|| fail("full snapshot returned zero nodes"))?;
+    let click_handle = full_snap
+        .nodes
+        .iter()
+        .find(|n| {
+            let role = n.role.to_ascii_lowercase();
+            role.contains("button") || role.contains("link")
+        })
+        .or_else(|| full_snap.nodes.last())
+        .map(|n| n.handle.clone())
+        .ok_or_else(|| fail("full snapshot returned zero nodes"))?;
+
+    let act_req = ActRequest {
+        actions: vec![
+            ActKind::Type {
+                handle: type_handle,
+                text: "sahasra".to_owned(),
+                submit: false,
+            },
+            ActKind::Click {
+                handle: click_handle,
+            },
+            ActKind::Key {
+                key: "Enter".to_owned(),
+            },
+            ActKind::WaitMs { ms: 1 },
+            ActKind::Eval {
+                expression: "document.title".to_owned(),
+            },
+        ],
+    };
+    let (status, act_env): (StatusCode, ApiEnvelope<ActResponse>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&act_req)).await?;
+    assert_eq!(status, StatusCode::OK);
+    let act_resp = unwrap_ok_data(act_env, "POST /v1/hands/h1/act")?;
+    assert_eq!(act_resp.hand_id, HandId::new("h1"));
+    assert_eq!(act_resp.applied, 5);
+    assert!(act_resp.snapshot_rev > full_snap.rev);
+
+    // Diff snapshot after act reports changed == true with delta lines
+    let act_diff = snapshot_hand(&router, "h1", &diff_req).await?;
+    assert_eq!(act_diff.mode, SnapshotMode::Diff);
+    assert!(act_diff.changed);
+    assert!(act_diff.rev >= act_resp.snapshot_rev);
+    assert!(!act_diff.text.trim().is_empty());
+
+    // max_nodes limits returned nodes
+    let capped = snapshot_hand(
+        &router,
+        "h1",
+        &SnapshotRequest {
+            mode: SnapshotMode::Full,
+            since_rev: None,
+            max_nodes: Some(1),
+        },
+    )
+    .await?;
+    assert!(capped.nodes.len() <= 1);
+
+    Ok(())
+}
+
+async fn assert_paused_mutations_rejected(
+    router: &Router,
+    takeover_req: &TakeoverRequest,
+    act_req: &ActRequest,
+) -> TestResult {
+    let (status, dup): (StatusCode, ApiEnvelope<serde_json::Value>) = send_json(
+        router,
+        Method::POST,
+        "/v1/hands/h1/takeover",
+        Some(takeover_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        unwrap_err_code(dup, "duplicate takeover")?.0,
+        ErrorCode::InvalidStateTransition
+    );
+
+    let (status, blocked_act): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_json(router, Method::POST, "/v1/hands/h1/act", Some(act_req)).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        unwrap_err_code(blocked_act, "act while paused")?.0,
+        ErrorCode::InvalidStateTransition
+    );
+
+    let nav_req = NavigateRequest {
+        url: Some("https://app.example.com/dashboard".to_owned()),
+        action: NavigateAction::Goto,
+    };
+    let (status, blocked_nav): (StatusCode, ApiEnvelope<serde_json::Value>) = send_json(
+        router,
+        Method::POST,
+        "/v1/hands/h1/navigate",
+        Some(&nav_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        unwrap_err_code(blocked_nav, "navigate while paused")?.0,
+        ErrorCode::InvalidStateTransition
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_zero_restart_takeover_and_resume_lifecycle() -> TestResult {
+    let router = default_test_router();
+
+    let (status, created_env) = create_hand(
+        &router,
+        "auth-flow",
+        "default",
+        Some("https://app.example.com/2fa"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let hand = unwrap_ok_data(created_env, "create hand for takeover")?;
+
+    // 1. Zero-restart takeover -> 200 OK, preserves PID and freezes agent queue
+    let takeover_req = TakeoverRequest {
+        reason: Some("MFA challenge".to_owned()),
+    };
+    let (status, takeover_env): (StatusCode, ApiEnvelope<TakeoverResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/takeover",
+        Some(&takeover_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let takeover = unwrap_ok_data(takeover_env, "takeover")?;
+    assert_eq!(takeover.hand_id, HandId::new("h1"));
+    assert_eq!(takeover.state, HandState::Paused);
+    assert_eq!(takeover.interaction_mode, InteractionMode::Takeover);
+    assert!(takeover.agent_queue_frozen);
+    assert!(takeover.zero_restart);
+    assert!(!takeover.takeover_token.is_empty());
+
+    let (status, paused_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_raw(&router, Method::GET, "/v1/hands/h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let paused = unwrap_ok_data(paused_env, "GET paused hand")?;
+    assert_eq!(paused.pid, hand.pid);
+
+    // 2. Duplicate takeover, act, and navigate all return 409 Conflict while paused
+    let act_req = ActRequest {
+        actions: vec![ActKind::Key {
+            key: "Tab".to_owned(),
+        }],
+    };
+    assert_paused_mutations_rejected(&router, &takeover_req, &act_req).await?;
+
+    // 3. Resume refreshes snapshot_rev, records human_note, unfreezes queue
+    let resume_req = ResumeRequest {
+        human_note: Some("MFA solved".to_owned()),
+        snapshot: true,
+    };
+    let (status, resume_env): (StatusCode, ApiEnvelope<ResumeResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/resume",
+        Some(&resume_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let resumed = unwrap_ok_data(resume_env, "resume")?;
+    assert_eq!(resumed.previous_state, HandState::Paused);
+    assert_eq!(resumed.state, HandState::Running);
+    assert_eq!(resumed.human_note.as_deref(), Some("MFA solved"));
+    assert!(!resumed.agent_queue_frozen);
+    assert!(resumed.snapshot_rev > hand.snapshot_rev);
+
+    // 4. act succeeds after resume; second resume returns 409 Conflict
+    let (status, post_act_env): (StatusCode, ApiEnvelope<ActResponse>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&act_req)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unwrap_ok_data(post_act_env, "act after resume")?.applied, 1);
+
+    let (status, dup_resume): (StatusCode, ApiEnvelope<serde_json::Value>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/resume",
+        Some(&resume_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        unwrap_err_code(dup_resume, "duplicate resume")?.0,
+        ErrorCode::InvalidStateTransition
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_swarm_runs_lifecycle() -> TestResult {
+    let router = default_test_router();
+
+    let swarm_req = SwarmRunRequest {
+        concurrency: 2,
+        enclave: "default".to_owned(),
+        tasks: vec![
+            SwarmTaskSpec {
+                id: "t1".to_owned(),
+                name: Some("fetch-1".to_owned()),
+                enclave: None,
+                url: "https://example.com/1".to_owned(),
+                actions: vec![ActKind::WaitMs { ms: 1 }],
+                timeout_secs: Some(10),
+            },
+            SwarmTaskSpec {
+                id: "t2".to_owned(),
+                name: Some("fetch-2".to_owned()),
+                enclave: None,
+                url: "https://example.com/2".to_owned(),
+                actions: vec![ActKind::Key {
+                    key: "Enter".to_owned(),
+                }],
+                timeout_secs: Some(10),
+            },
+            SwarmTaskSpec {
+                id: "t3".to_owned(),
+                name: None,
+                enclave: None,
+                url: "https://example.com/3".to_owned(),
+                actions: Vec::new(),
+                timeout_secs: None,
+            },
+        ],
+    };
+
+    let (status, run_env): (StatusCode, ApiEnvelope<SwarmRunStatus>) =
+        send_json(&router, Method::POST, "/v1/swarm/runs", Some(&swarm_req)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let run = unwrap_ok_data(run_env, "POST /v1/swarm/runs")?;
+    assert!(!run.swarm_id.is_empty());
+    assert_eq!(run.total, 3);
+    assert_eq!(run.completed, 3);
+    assert_eq!(run.failed, 0);
+    assert_eq!(run.running, 0);
+    assert_eq!(run.results.len(), 3);
+    assert!(
+        run.results
+            .iter()
+            .all(|task| task.state == SwarmTaskState::Succeeded)
+    );
+
+    let (status, list_env): (StatusCode, ApiEnvelope<Vec<SwarmRunStatus>>) =
+        send_raw(&router, Method::GET, "/v1/swarm/runs", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let runs = unwrap_ok_data(list_env, "GET /v1/swarm/runs")?;
+    assert!(runs.iter().any(|item| item.swarm_id == run.swarm_id));
+
+    let get_uri = format!("/v1/swarm/runs/{}", run.swarm_id);
+    let (status, single_env): (StatusCode, ApiEnvelope<SwarmRunStatus>) =
+        send_raw(&router, Method::GET, &get_uri, None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let single = unwrap_ok_data(single_env, "GET /v1/swarm/runs/{id}")?;
+    assert_eq!(single.swarm_id, run.swarm_id);
+
+    let (status, unknown_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::GET, "/v1/swarm/runs/sw_unknown", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (code, _) = unwrap_err_code(unknown_env, "unknown swarm id")?;
+    assert_eq!(code, ErrorCode::HandNotFound);
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_audit_records_and_filters() -> TestResult {
+    let router = default_test_router();
+
+    let (status, _) =
+        create_hand(&router, "audited", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let _ = navigate_hand(
+        &router,
+        "h1",
+        NavigateAction::Goto,
+        Some("https://example.com/next"),
+    )
+    .await?;
+
+    let (status, audit_env): (StatusCode, ApiEnvelope<Vec<AuditRecord>>) =
+        send_raw(&router, Method::GET, "/v1/audit", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let records = unwrap_ok_data(audit_env, "GET /v1/audit")?;
+    assert!(records.len() >= 2);
+    assert!(records.iter().all(|rec| rec.actor == "local-user"));
+
+    let (status, filtered_env): (StatusCode, ApiEnvelope<Vec<AuditRecord>>) =
+        send_raw(&router, Method::GET, "/v1/audit?hand_id=h1&limit=1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let filtered = unwrap_ok_data(filtered_env, "GET /v1/audit?hand_id=h1&limit=1")?;
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].hand_id, Some(HandId::new("h1")));
+    assert_eq!(filtered[0].actor, "local-user");
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_error_envelopes() -> TestResult {
+    let router = default_test_router();
+
+    // 400 INVALID_CONFIG on malformed JSON
+    let (status, bad_json): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::POST, "/v1/hands", Some("{not valid json")).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (code, _) = unwrap_err_code(bad_json, "invalid JSON")?;
+    assert_eq!(code, ErrorCode::InvalidConfig);
+
+    // 400 INVALID_CONFIG on empty name
+    let (status, empty_name) = create_hand(&router, "   ", "default", None).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (code, _) = unwrap_err_code(empty_name, "empty hand name")?;
+    assert_eq!(code, ErrorCode::InvalidConfig);
+
+    // 404 HAND_NOT_FOUND on missing hand and unknown route
+    let (status, missing_hand): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::GET, "/v1/hands/h999", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (code, _) = unwrap_err_code(missing_hand, "missing hand")?;
+    assert_eq!(code, ErrorCode::HandNotFound);
+
+    let (status, unknown_route): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::GET, "/v1/nonexistent", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (code, _) = unwrap_err_code(unknown_route, "unknown route")?;
+    assert_eq!(code, ErrorCode::HandNotFound);
+
+    // 409 INVALID_STATE_TRANSITION on resume of a running hand
+    let (status, _) = create_hand(&router, "running", "default", None).await?;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, bad_resume): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/resume", Some("{}")).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (code, _) = unwrap_err_code(bad_resume, "resume running hand")?;
+    assert_eq!(code, ErrorCode::InvalidStateTransition);
+
+    // 502 PROTOCOL_ERROR on stale/missing handle in act
+    let stale_act = ActRequest {
+        actions: vec![ActKind::Click {
+            handle: "@h1:e9999".to_owned(),
+        }],
+    };
+    let (status, stale_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&stale_act)).await?;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (code, retryable) = unwrap_err_code(stale_env, "stale handle click")?;
+    assert_eq!(code, ErrorCode::ProtocolError);
+    assert!(retryable);
+
+    Ok(())
+}
+
+// ============================================================================
+// Area 2 — Real Unix Domain Socket server test (#[cfg(unix)])
+// ============================================================================
+
+#[cfg(unix)]
+async fn send_http_over_unix<Resp: DeserializeOwned>(
+    socket_path: &std::path::Path,
+    method: Method,
+    uri: &str,
+    json_body: Option<&str>,
+) -> TestResult<(StatusCode, ApiEnvelope<Resp>)> {
+    let stream = tokio::net::UnixStream::connect(socket_path).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, "localhost");
+    let body = if let Some(text) = json_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Full::new(Bytes::from(text.to_owned()))
+    } else {
+        Full::new(Bytes::new())
+    };
+
+    let req = builder.body(body)?;
+    let resp = timeout(IO_TIMEOUT, sender.send_request(req)).await??;
+    let status = resp.status();
+    let bytes = timeout(IO_TIMEOUT, resp.into_body().collect())
+        .await??
+        .to_bytes();
+
+    drop(sender);
+    let _ = timeout(IO_TIMEOUT, conn_task).await;
+
+    let envelope: ApiEnvelope<Resp> = serde_json::from_slice(&bytes)?;
+    Ok((status, envelope))
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_domain_socket_server_lifecycle_and_permissions() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp_dir = tempfile::tempdir()?;
+    let socket_path = temp_dir.path().join("sahasrad.sock");
+
+    // 1. Refuse to overwrite a regular file
+    let regular_file = temp_dir.path().join("not-a-socket.txt");
+    std::fs::write(&regular_file, b"keep-me")?;
+    let non_sock_err = sahasrad::uds::bind_unix_listener(&regular_file)
+        .err()
+        .ok_or_else(|| fail("expected bind_unix_listener to reject regular file"))?;
+    assert_eq!(non_sock_err.code(), ErrorCode::InvalidConfig);
+    assert!(regular_file.exists());
+
+    // 2. Create a stale socket file on disk and verify bind_unix_listener cleans it up
+    let stale_listener = std::os::unix::net::UnixListener::bind(&socket_path)?;
+    drop(stale_listener);
+    assert!(socket_path.exists());
+
+    let listener = sahasrad::uds::bind_unix_listener(&socket_path)?;
+
+    // Verify strict 0o600 permissions on the bound socket
+    let mode = std::fs::metadata(&socket_path)?.permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    let socket_display = socket_path.display().to_string();
+    let app_state = AppState::local_default(GlobalConfig::default(), socket_display.clone());
+    let router = build_router(app_state);
+    let shutdown = CancellationToken::new();
+
+    let server_socket = socket_path.clone();
+    let server_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        sahasrad::uds::serve_unix_listener(listener, server_socket, router, server_shutdown).await
+    });
+
+    // 3. Send real HTTP GET /v1/health over UDS
+    let (status, health_env): (StatusCode, ApiEnvelope<HealthResponse>) =
+        send_http_over_unix(&socket_path, Method::GET, "/v1/health", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let health = unwrap_ok_data(health_env, "UDS GET /v1/health")?;
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.edition, Edition::Community);
+    assert_eq!(health.socket_path, socket_display);
+
+    // 4. Send real HTTP POST /v1/hands over UDS
+    let payload = serde_json::to_string(&CreateHandRequest {
+        name: "uds-hand".to_owned(),
+        enclave: "default".to_owned(),
+        url: Some("https://uds.example.com".to_owned()),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    })?;
+    let (status, hand_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_http_over_unix(&socket_path, Method::POST, "/v1/hands", Some(&payload)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let hand = unwrap_ok_data(hand_env, "UDS POST /v1/hands")?;
+    assert_eq!(hand.hand_id, HandId::new("h1"));
+    assert_eq!(hand.name, "uds-hand");
+
+    // 5. Graceful shutdown removes socket file cleanly
+    shutdown.cancel();
+    let server_res = timeout(IO_TIMEOUT, server_task).await??;
+    server_res?;
+    assert!(
+        !socket_path.exists(),
+        "expected socket file to be removed after graceful shutdown"
+    );
+
+    Ok(())
+}
+
+// ============================================================================
+// Area 3 — Live WebSocket /v1/events stream test over TCP loopback
+// ============================================================================
+
+async fn send_http_over_tcp<Resp: DeserializeOwned>(
+    addr: SocketAddr,
+    method: Method,
+    uri: &str,
+    json_body: Option<&str>,
+) -> TestResult<(StatusCode, ApiEnvelope<Resp>)> {
+    let stream = TcpStream::connect(addr).await?;
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::HOST, addr.to_string());
+    let body = if let Some(text) = json_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Full::new(Bytes::from(text.to_owned()))
+    } else {
+        Full::new(Bytes::new())
+    };
+
+    let req = builder.body(body)?;
+    let resp = timeout(IO_TIMEOUT, sender.send_request(req)).await??;
+    let status = resp.status();
+    let bytes = timeout(IO_TIMEOUT, resp.into_body().collect())
+        .await??
+        .to_bytes();
+
+    drop(sender);
+    let _ = timeout(IO_TIMEOUT, conn_task).await;
+
+    let envelope: ApiEnvelope<Resp> = serde_json::from_slice(&bytes)?;
+    Ok((status, envelope))
+}
+
+struct RawWsClient {
+    stream: TcpStream,
+    buf: Vec<u8>,
+}
+
+impl RawWsClient {
+    async fn connect(addr: SocketAddr, path: &str) -> TestResult<Self> {
+        let mut stream = timeout(IO_TIMEOUT, TcpStream::connect(addr)).await??;
+        let upgrade_req = format!(
+            "GET {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             \r\n"
+        );
+        timeout(IO_TIMEOUT, stream.write_all(upgrade_req.as_bytes())).await??;
+        timeout(IO_TIMEOUT, stream.flush()).await??;
+
+        let mut buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 512];
+        let header_end = loop {
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos;
+            }
+            let read_len = timeout(IO_TIMEOUT, stream.read(&mut chunk)).await??;
+            if read_len == 0 {
+                return Err(fail("EOF while reading WebSocket handshake response"));
+            }
+            buf.extend_from_slice(&chunk[..read_len]);
+        };
+
+        let header_text = std::str::from_utf8(&buf[..header_end])?;
+        if !header_text.starts_with("HTTP/1.1 101") {
+            return Err(fail(format!(
+                "expected HTTP 101 Switching Protocols, got:\n{header_text}"
+            )));
+        }
+        let has_accept = header_text.lines().any(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("sec-websocket-accept:")
+                && line.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        });
+        if !has_accept {
+            return Err(fail(format!(
+                "missing or invalid Sec-WebSocket-Accept header:\n{header_text}"
+            )));
+        }
+
+        let leftover = buf.split_off(header_end + 4);
+        Ok(Self {
+            stream,
+            buf: leftover,
+        })
+    }
+
+    async fn read_exact(&mut self, len: usize) -> TestResult<Vec<u8>> {
+        let mut chunk = [0u8; 512];
+        while self.buf.len() < len {
+            let read_len = timeout(IO_TIMEOUT, self.stream.read(&mut chunk)).await??;
+            if read_len == 0 {
+                return Err(fail("unexpected EOF while reading WebSocket frame"));
+            }
+            self.buf.extend_from_slice(&chunk[..read_len]);
+        }
+        Ok(self.buf.drain(..len).collect())
+    }
+
+    async fn next_text_frame(&mut self) -> TestResult<String> {
+        let mut message_bytes = Vec::new();
+        loop {
+            let header = self.read_exact(2).await?;
+            let fin = (header[0] & 0x80) != 0;
+            let opcode = header[0] & 0x0F;
+            let masked = (header[1] & 0x80) != 0;
+            let len_code = header[1] & 0x7F;
+
+            let payload_len = match len_code {
+                0..=125 => usize::from(len_code),
+                126 => {
+                    let ext = self.read_exact(2).await?;
+                    usize::from(u16::from_be_bytes([ext[0], ext[1]]))
+                }
+                127 => {
+                    let ext = self.read_exact(8).await?;
+                    let raw = u64::from_be_bytes([
+                        ext[0], ext[1], ext[2], ext[3], ext[4], ext[5], ext[6], ext[7],
+                    ]);
+                    usize::try_from(raw)?
+                }
+                _ => return Err(fail("invalid WebSocket frame length code")),
+            };
+
+            let mask_key = if masked {
+                let raw = self.read_exact(4).await?;
+                Some([raw[0], raw[1], raw[2], raw[3]])
+            } else {
+                None
+            };
+
+            let mut payload = self.read_exact(payload_len).await?;
+            if let Some(mask) = mask_key {
+                for (idx, byte) in payload.iter_mut().enumerate() {
+                    *byte ^= mask[idx % 4];
+                }
+            }
+
+            match opcode {
+                0x1 | 0x0 => {
+                    message_bytes.extend_from_slice(&payload);
+                    if fin {
+                        return Ok(String::from_utf8(message_bytes)?);
+                    }
+                }
+                0x9 => self.send_masked_frame(0xA, &payload).await?,
+                0xA => {}
+                0x8 => return Err(fail("received WebSocket Close frame unexpectedly")),
+                other => return Err(fail(format!("unsupported WebSocket opcode {other:#x}"))),
+            }
+        }
+    }
+
+    async fn send_masked_frame(&mut self, opcode: u8, payload: &[u8]) -> TestResult {
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(6 + payload.len());
+        frame.push(0x80 | (opcode & 0x0F));
+        let len_u8 = u8::try_from(payload.len())
+            .map_err(|_| fail("control frame payload exceeds 125 bytes"))?;
+        if len_u8 > 125 {
+            return Err(fail("control frame payload exceeds 125 bytes"));
+        }
+        frame.push(0x80 | len_u8);
+        frame.extend_from_slice(&mask);
+        for (idx, byte) in payload.iter().enumerate() {
+            frame.push(byte ^ mask[idx % 4]);
+        }
+        timeout(IO_TIMEOUT, self.stream.write_all(&frame)).await??;
+        timeout(IO_TIMEOUT, self.stream.flush()).await??;
+        Ok(())
+    }
+
+    async fn close(mut self) {
+        let _ = self.send_masked_frame(0x8, &[]).await;
+        let _ = self.stream.shutdown().await;
+    }
+}
+
+async fn assert_live_events_received(
+    ws: &mut RawWsClient,
+    expected_hand_id: &HandId,
+    expected_reason: &str,
+) -> TestResult {
+    let mut saw_running_state = false;
+    let mut saw_paused_state = false;
+    let mut saw_takeover_requested = false;
+
+    for _ in 0..16 {
+        let frame_text = timeout(IO_TIMEOUT, ws.next_text_frame()).await??;
+        let event: DaemonEvent = serde_json::from_str(&frame_text)?;
+        match event {
+            DaemonEvent::HandStateChanged { hand_id, to, .. } if &hand_id == expected_hand_id => {
+                if to == HandState::Running {
+                    saw_running_state = true;
+                }
+                if to == HandState::Paused {
+                    saw_paused_state = true;
+                }
+            }
+            DaemonEvent::TakeoverRequested {
+                hand_id, reason, ..
+            } if &hand_id == expected_hand_id => {
+                assert_eq!(reason, expected_reason);
+                saw_takeover_requested = true;
+            }
+            _ => {}
+        }
+
+        if saw_running_state && saw_paused_state && saw_takeover_requested {
+            return Ok(());
+        }
+    }
+
+    Err(fail(format!(
+        "missing expected WebSocket events (running={saw_running_state}, paused={saw_paused_state}, takeover={saw_takeover_requested})"
+    )))
+}
+
+#[tokio::test]
+async fn websocket_events_stream_live_over_tcp_loopback() -> TestResult {
+    // Reject non-loopback TCP bind safely
+    let non_loopback = SocketAddr::from(([0, 0, 0, 0], 0));
+    let reject_err = sahasrad::uds::bind_tcp_listener(non_loopback)
+        .await
+        .err()
+        .ok_or_else(|| fail("expected bind_tcp_listener to reject 0.0.0.0"))?;
+    assert_eq!(reject_err.code(), ErrorCode::InvalidConfig);
+
+    // Bind loopback TCP on ephemeral port 0
+    let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let (listener, local_addr) = sahasrad::uds::bind_tcp_listener(loopback).await?;
+
+    let state = AppState::local_default(GlobalConfig::default(), format!("http://{local_addr}"));
+    let router = build_router(state);
+    let shutdown = CancellationToken::new();
+
+    let server_shutdown = shutdown.clone();
+    let server_task = tokio::spawn(async move {
+        sahasrad::uds::serve_tcp_listener(listener, router, server_shutdown).await
+    });
+
+    // Connect WebSocket client to /v1/events before issuing mutations
+    let mut ws = RawWsClient::connect(local_addr, "/v1/events").await?;
+
+    let create_payload = serde_json::to_string(&CreateHandRequest {
+        name: "ws-live".to_owned(),
+        enclave: "default".to_owned(),
+        url: Some("https://ws.example.com/2fa".to_owned()),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    })?;
+    let (status, hand_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_http_over_tcp(local_addr, Method::POST, "/v1/hands", Some(&create_payload)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let hand = unwrap_ok_data(hand_env, "TCP POST /v1/hands")?;
+
+    let takeover_payload = serde_json::to_string(&TakeoverRequest {
+        reason: Some("live MFA takeover".to_owned()),
+    })?;
+    let takeover_uri = format!("/v1/hands/{}/takeover", hand.hand_id);
+    let (status, takeover_env): (StatusCode, ApiEnvelope<TakeoverResponse>) = send_http_over_tcp(
+        local_addr,
+        Method::POST,
+        &takeover_uri,
+        Some(&takeover_payload),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(takeover_env, "TCP POST /v1/hands/{id}/takeover")?;
+
+    assert_live_events_received(&mut ws, &hand.hand_id, "live MFA takeover").await?;
+
+    ws.close().await;
+    shutdown.cancel();
+    let server_res = timeout(IO_TIMEOUT, server_task).await??;
+    server_res?;
+
+    Ok(())
+}
