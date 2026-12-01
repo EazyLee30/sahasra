@@ -8,9 +8,9 @@ use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
 use axum::routing::{get, post};
 use sahasra_core::{
-    ActRequest, ActResponse, AuditRecord, CreateHandRequest, HandId, HandSummary, HealthResponse,
-    LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
-    SwarmRunStatus, TakeoverRequest,
+    ActRequest, ActResponse, AuditRecord, CreateHandRequest, EnclaveConfig, HandId, HandSummary,
+    HealthResponse, LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse,
+    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 
 use crate::backend::{
@@ -28,15 +28,19 @@ pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/license", get(license_status))
+        .route("/v1/enclaves", get(list_enclaves))
         .route("/v1/hands", get(list_hands).post(create_hand))
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
         .route("/v1/hands/{id}/act", post(act_hand))
+        .route("/v1/hands/{id}/batch", post(act_hand))
         .route("/v1/hands/{id}/takeover", post(takeover_hand))
         .route("/v1/hands/{id}/resume", post(resume_hand))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
         .route("/v1/swarm/runs/{id}", get(get_swarm_run))
+        .route("/v1/swarms", get(list_swarm_runs).post(start_swarm_run))
+        .route("/v1/swarms/{id}", get(get_swarm_run))
         .route("/v1/audit", get(list_audit_records))
         .route("/v1/events", get(events_ws_handler))
         .fallback(fallback_handler)
@@ -51,6 +55,11 @@ async fn health(State(state): State<AppState>) -> ApiResult<HealthResponse> {
 async fn license_status(State(state): State<AppState>) -> ApiResult<LicenseStatusResponse> {
     let response = state.backend().license_status().await?;
     ok_json(response)
+}
+
+async fn list_enclaves(State(state): State<AppState>) -> ApiResult<Vec<EnclaveConfig>> {
+    let enclaves = state.backend().list_enclaves().await?;
+    ok_json(enclaves)
 }
 
 async fn list_hands(

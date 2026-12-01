@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::future::Future;
+use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -16,12 +17,13 @@ use sahasra_core::{
     LocalOnlyOverflowScheduler, LocalUidAuthProvider, NoopAuditSink, OverflowMode,
     OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction, PolicyEnforcementHook,
     SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskResult, SwarmTaskSpec, SwarmTaskState,
-    TakeoverRequest,
+    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
+use sahasra_swarm::SwarmSchedulerConfig;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, Semaphore, broadcast};
-use tokio::task::JoinSet;
+use tokio::sync::{RwLock, broadcast};
+
+use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
 
 /// Boxed `Send` future type used for dyn-compatible async methods on [`ControlPlaneBackend`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -97,7 +99,7 @@ pub struct TakeoverResponse {
 /// Request DTO for `POST /v1/hands/{id}/resume`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeRequest {
-    #[serde(default)]
+    #[serde(default, alias = "note")]
     pub human_note: Option<String>,
     #[serde(default = "default_resume_snapshot")]
     pub snapshot: bool,
@@ -150,6 +152,8 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
     fn health(&self) -> BoxFuture<'_, SahasraResult<HealthResponse>>;
 
     fn license_status(&self) -> BoxFuture<'_, SahasraResult<LicenseStatusResponse>>;
+
+    fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>>;
 
     fn list_hands(&self, filter: HandListFilter) -> BoxFuture<'_, SahasraResult<Vec<HandSummary>>>;
 
@@ -508,7 +512,6 @@ impl HandRecord {
 struct DaemonStore {
     next_hand_seq: u64,
     next_takeover_seq: u64,
-    next_swarm_seq: u64,
     hands: BTreeMap<HandId, HandRecord>,
     swarms: BTreeMap<String, SwarmRunStatus>,
     audit_log: VecDeque<AuditRecord>,
@@ -533,14 +536,14 @@ impl DaemonStore {
 struct ValidatedCreateHand {
     name: String,
     enclave: String,
-    enclave_cfg: EnclaveConfig,
     url: Option<String>,
     engine_mode: EngineMode,
     interaction_mode: InteractionMode,
 }
 
-/// Local in-memory [`ControlPlaneBackend`] implementing Hand lifecycle, snapshots,
-/// zero-restart takeover/resume, bounded Swarm execution, audit ring buffer, and event bus.
+/// Local [`ControlPlaneBackend`] implementing Hand lifecycle, snapshots, zero-restart
+/// takeover/resume, enclave network policy enforcement, SQLite WAL persistence,
+/// bounded Swarm execution, audit logging, and live event streaming.
 pub struct LocalDaemonBackend {
     config: GlobalConfig,
     socket_path: String,
@@ -554,6 +557,10 @@ pub struct LocalDaemonBackend {
     events: broadcast::Sender<DaemonEvent>,
     audit_capacity: usize,
     store: Arc<RwLock<DaemonStore>>,
+    vault: Option<VaultPersistence>,
+    vault_owns_audit_sink: bool,
+    net_guard: Arc<NetPolicyGuard>,
+    swarm_bridge: SwarmRunnerBridge,
 }
 
 impl fmt::Debug for LocalDaemonBackend {
@@ -564,6 +571,7 @@ impl fmt::Debug for LocalDaemonBackend {
             .field("edition", &self.entitlement_gate.edition())
             .field("license_path", &self.license_path)
             .field("audit_capacity", &self.audit_capacity)
+            .field("has_vault", &self.vault.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -572,25 +580,100 @@ impl LocalDaemonBackend {
     /// Creates a new [`LocalDaemonBackend`] configured with Community Edition defaults.
     pub fn new(config: GlobalConfig, socket_path: impl Into<String>) -> Self {
         let (events, _) = broadcast::channel(DEFAULT_EVENT_CHANNEL_CAPACITY);
+        let entitlement_gate = EntitlementGate::community();
+        let auth_provider: Arc<dyn AuthProvider> =
+            Arc::new(LocalUidAuthProvider::community_default());
+        let audit_sink: Arc<dyn AuditSink> = Arc::new(NoopAuditSink);
+        let policy_hook: Arc<dyn PolicyEnforcementHook> = Arc::new(DefaultPolicyHook);
+        let net_guard = Arc::new(NetPolicyGuard::new());
+        let swarm_bridge = SwarmRunnerBridge::new(
+            entitlement_gate.clone(),
+            SwarmSchedulerConfig::default(),
+            events.clone(),
+            Arc::clone(&policy_hook),
+            Arc::clone(&net_guard),
+            Arc::clone(&auth_provider),
+            Arc::clone(&audit_sink),
+        );
+
         Self {
             config,
             socket_path: socket_path.into(),
             started_at: Instant::now(),
-            entitlement_gate: EntitlementGate::community(),
+            entitlement_gate,
             license_path: None,
-            auth_provider: Arc::new(LocalUidAuthProvider::community_default()),
-            audit_sink: Arc::new(NoopAuditSink),
-            policy_hook: Arc::new(DefaultPolicyHook),
+            auth_provider,
+            audit_sink,
+            policy_hook,
             overflow_scheduler: Arc::new(LocalOnlyOverflowScheduler),
             events,
             audit_capacity: DEFAULT_AUDIT_CAPACITY,
             store: Arc::new(RwLock::new(DaemonStore::default())),
+            vault: None,
+            vault_owns_audit_sink: false,
+            net_guard,
+            swarm_bridge,
         }
+    }
+
+    /// Opens a file-backed SQLite WAL vault at `vault_path`, loads persisted enclave policies
+    /// into [`NetPolicyGuard`], ensures `config.default_enclave` is persisted and registered,
+    /// and returns a vault-backed [`LocalDaemonBackend`].
+    pub async fn open_with_vault(
+        config: GlobalConfig,
+        socket_path: impl Into<String>,
+        vault_path: &Path,
+    ) -> SahasraResult<Self> {
+        let vault = VaultPersistence::open(vault_path).await?;
+        Self::init_with_vault(config, socket_path.into(), vault).await
+    }
+
+    /// Opens an in-memory SQLite vault, ensures `config.default_enclave` is persisted and
+    /// registered, and returns a vault-backed [`LocalDaemonBackend`].
+    pub async fn in_memory_with_vault(
+        config: GlobalConfig,
+        socket_path: impl Into<String>,
+    ) -> SahasraResult<Self> {
+        let vault = VaultPersistence::open_in_memory().await?;
+        Self::init_with_vault(config, socket_path.into(), vault).await
+    }
+
+    async fn init_with_vault(
+        config: GlobalConfig,
+        socket_path: String,
+        vault: VaultPersistence,
+    ) -> SahasraResult<Self> {
+        let persisted = vault.list_enclaves().await?;
+        let net_guard = Arc::new(NetPolicyGuard::with_enclaves(persisted)?);
+
+        if vault.get_enclave(&config.default_enclave).await?.is_none() {
+            let default_cfg = EnclaveConfig::default_for(&config.default_enclave);
+            default_cfg.validate()?;
+            vault.persist_enclave(&default_cfg).await?;
+            net_guard.register_enclave(default_cfg).await?;
+        }
+
+        Ok(Self::new(config, socket_path)
+            .with_net_guard(net_guard)
+            .with_vault(vault))
+    }
+
+    fn rebuild_swarm_bridge(&mut self) {
+        self.swarm_bridge = SwarmRunnerBridge::new(
+            self.entitlement_gate.clone(),
+            SwarmSchedulerConfig::default(),
+            self.events.clone(),
+            Arc::clone(&self.policy_hook),
+            Arc::clone(&self.net_guard),
+            Arc::clone(&self.auth_provider),
+            Arc::clone(&self.audit_sink),
+        );
     }
 
     /// Overrides the active [`EntitlementGate`].
     pub fn with_entitlement_gate(mut self, gate: EntitlementGate) -> Self {
         self.entitlement_gate = gate;
+        self.rebuild_swarm_bridge();
         self
     }
 
@@ -603,18 +686,22 @@ impl LocalDaemonBackend {
     /// Overrides the [`AuthProvider`] extension hook.
     pub fn with_auth_provider(mut self, auth_provider: Arc<dyn AuthProvider>) -> Self {
         self.auth_provider = auth_provider;
+        self.rebuild_swarm_bridge();
         self
     }
 
     /// Overrides the [`AuditSink`] extension hook.
     pub fn with_audit_sink(mut self, audit_sink: Arc<dyn AuditSink>) -> Self {
         self.audit_sink = audit_sink;
+        self.vault_owns_audit_sink = false;
+        self.rebuild_swarm_bridge();
         self
     }
 
     /// Overrides the [`PolicyEnforcementHook`] extension hook.
     pub fn with_policy_hook(mut self, policy_hook: Arc<dyn PolicyEnforcementHook>) -> Self {
         self.policy_hook = policy_hook;
+        self.rebuild_swarm_bridge();
         self
     }
 
@@ -631,6 +718,42 @@ impl LocalDaemonBackend {
     pub fn with_audit_capacity(mut self, capacity: usize) -> Self {
         self.audit_capacity = capacity;
         self
+    }
+
+    /// Attaches a [`VaultPersistence`] store and wires its SQLite-backed [`AuditSink`].
+    pub fn with_vault(mut self, vault: VaultPersistence) -> Self {
+        self.audit_sink = vault.audit_sink();
+        self.vault = Some(vault);
+        self.vault_owns_audit_sink = true;
+        self.rebuild_swarm_bridge();
+        self
+    }
+
+    /// Overrides the active [`NetPolicyGuard`] registry.
+    pub fn with_net_guard(mut self, net_guard: Arc<NetPolicyGuard>) -> Self {
+        self.net_guard = net_guard;
+        self.rebuild_swarm_bridge();
+        self
+    }
+
+    /// Returns a reference to the attached [`VaultPersistence`] store, if configured.
+    pub const fn vault(&self) -> Option<&VaultPersistence> {
+        self.vault.as_ref()
+    }
+
+    /// Returns a reference to the active [`NetPolicyGuard`] enclave policy registry.
+    pub const fn net_guard(&self) -> &Arc<NetPolicyGuard> {
+        &self.net_guard
+    }
+
+    /// Validates and registers `enclave` in [`NetPolicyGuard`] and persists it to [`VaultPersistence`]
+    /// when vault persistence is enabled.
+    pub async fn register_enclave(&self, enclave: EnclaveConfig) -> SahasraResult<()> {
+        self.net_guard.register_enclave(enclave.clone()).await?;
+        if let Some(vault) = &self.vault {
+            vault.persist_enclave(&enclave).await?;
+        }
+        Ok(())
     }
 
     /// Returns a clone of the broadcast sender for daemon events.
@@ -654,6 +777,40 @@ impl LocalDaemonBackend {
 
     fn emit_event(&self, event: DaemonEvent) {
         let _ = self.events.send(event);
+    }
+
+    async fn enforce_network_url(
+        &self,
+        enclave: &str,
+        url: &str,
+        hand_id: Option<HandId>,
+        actor: &str,
+    ) -> SahasraResult<()> {
+        match self.net_guard.check_url(enclave, url, hand_id, actor).await {
+            Ok((_, net_audit)) => {
+                self.record_audit(net_audit).await?;
+                Ok(())
+            }
+            Err((blocked, net_audit)) => {
+                self.record_audit(net_audit).await?;
+                Err(blocked)
+            }
+        }
+    }
+
+    async fn persist_hand_and_checkpoint(
+        &self,
+        summary: &HandSummary,
+        effective_url: &str,
+        metadata: serde_json::Value,
+    ) -> SahasraResult<()> {
+        if let Some(vault) = &self.vault {
+            vault.persist_hand(summary).await?;
+            vault
+                .save_hand_checkpoint(&summary.hand_id, &summary.enclave, effective_url, metadata)
+                .await?;
+        }
+        Ok(())
     }
 
     fn check_capacity_limits(
@@ -764,15 +921,21 @@ impl LocalDaemonBackend {
         self.entitlement_gate
             .require(CommercialFeature::CoreRuntime)?;
         let auth = self.auth_provider.authenticate(None).await?;
+        let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
         let _ = self
             .policy_hook
             .enforce(
                 &auth,
                 CallerSource::HumanLocal,
-                &validated.enclave_cfg,
+                &enclave_cfg,
                 &PolicyAction::CreateHand,
             )
             .await?;
+
+        if let Some(ref url) = validated.url {
+            self.enforce_network_url(&validated.enclave, url, None, &auth.principal)
+                .await?;
+        }
 
         let estimated_ram_mb = estimated_ram_mb_for(validated.engine_mode);
         let (active_hands, current_ram_mb) = {
@@ -812,6 +975,21 @@ impl LocalDaemonBackend {
         if let Some(warning) = ram_warning {
             self.emit_event(warning);
         }
+
+        let effective_url = summary
+            .url
+            .clone()
+            .unwrap_or_else(|| "about:blank".to_owned());
+        self.persist_hand_and_checkpoint(
+            &summary,
+            &effective_url,
+            serde_json::json!({
+                "event": "create",
+                "state": summary.state,
+                "snapshot_rev": summary.snapshot_rev,
+            }),
+        )
+        .await?;
 
         self.record_audit(AuditRecord::new(
             &summary.enclave,
@@ -883,7 +1061,7 @@ impl LocalDaemonBackend {
         let enclave_name = self.require_running_hand_enclave(&hand_id).await?;
 
         if let Some(ref url) = goto_url {
-            let enclave_cfg = EnclaveConfig::default_for(&enclave_name);
+            let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
             let _ = self
                 .policy_hook
                 .enforce(
@@ -893,35 +1071,43 @@ impl LocalDaemonBackend {
                     &PolicyAction::Navigate { url: url.clone() },
                 )
                 .await?;
+            self.enforce_network_url(&enclave_name, url, Some(hand_id.clone()), &auth.principal)
+                .await?;
         }
 
-        let (url, title, snapshot_rev, interaction_mode, rss_mb, updated_at) = {
+        let (summary, url, title) = {
             let mut store = self.store.write().await;
             let hand = require_running_hand_mut(&mut store, &hand_id)?;
             let (url, title) = hand.apply_navigation(req.action, goto_url);
             hand.summary.snapshot_rev = hand.summary.snapshot_rev.saturating_add(1);
             hand.summary.updated_at = Utc::now();
             hand.push_snapshot_revision(url.clone(), title.clone());
-            (
-                url,
-                title,
-                hand.summary.snapshot_rev,
-                hand.summary.interaction_mode,
-                hand.summary.rss_mb,
-                hand.summary.updated_at,
-            )
+            (hand.summary.clone(), url, title)
         };
+        let snapshot_rev = summary.snapshot_rev;
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
             from: HandState::Running,
             to: HandState::Running,
-            interaction_mode,
+            interaction_mode: summary.interaction_mode,
             url: Some(url.clone()),
-            rss_mb,
+            rss_mb: summary.rss_mb,
             reason: Some(format!("navigate:{}", req.action.as_str())),
-            timestamp: updated_at,
+            timestamp: summary.updated_at,
         });
+
+        self.persist_hand_and_checkpoint(
+            &summary,
+            &url,
+            serde_json::json!({
+                "event": "navigate",
+                "action": req.action,
+                "state": summary.state,
+                "snapshot_rev": snapshot_rev,
+            }),
+        )
+        .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -960,9 +1146,27 @@ impl LocalDaemonBackend {
             ));
         }
 
-        let enclave_cfg = EnclaveConfig::default_for(&enclave_name);
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         self.enforce_action_policies(&auth, &enclave_cfg, current_url, &req.actions)
             .await?;
+
+        for action in &req.actions {
+            if let ActKind::Navigate { url } = action {
+                let trimmed = url.trim();
+                if trimmed.is_empty() {
+                    return Err(SahasraError::InvalidConfig(
+                        "navigate action requires a non-empty url".to_owned(),
+                    ));
+                }
+                self.enforce_network_url(
+                    &enclave_name,
+                    trimmed,
+                    Some(hand_id.clone()),
+                    &auth.principal,
+                )
+                .await?;
+            }
+        }
 
         let mut applied = 0usize;
         for action in &req.actions {
@@ -982,7 +1186,7 @@ impl LocalDaemonBackend {
             applied += 1;
         }
 
-        let (url, snapshot_rev) = {
+        let (summary, url) = {
             let mut store = self.store.write().await;
             let hand = store
                 .hands
@@ -993,8 +1197,21 @@ impl LocalDaemonBackend {
             let url = hand.effective_url();
             let title = hand.effective_title();
             hand.push_snapshot_revision(url.clone(), title);
-            (url, hand.summary.snapshot_rev)
+            (hand.summary.clone(), url)
         };
+        let snapshot_rev = summary.snapshot_rev;
+
+        self.persist_hand_and_checkpoint(
+            &summary,
+            &url,
+            serde_json::json!({
+                "event": "act",
+                "applied": applied,
+                "state": summary.state,
+                "snapshot_rev": snapshot_rev,
+            }),
+        )
+        .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -1018,6 +1235,41 @@ impl LocalDaemonBackend {
         })
     }
 
+    async fn apply_takeover_transition(
+        &self,
+        hand_id: &HandId,
+    ) -> SahasraResult<(HandState, String, HandSummary, String)> {
+        let mut store = self.store.write().await;
+        let next_seq = store.next_takeover_seq.saturating_add(1);
+        let token = format!("tk_{next_seq}");
+        let result = {
+            let hand = store
+                .hands
+                .get_mut(hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            let previous_state = hand.summary.state;
+            let next_state = previous_state.transition_to(HandState::Paused)?;
+
+            if hand.summary.interaction_mode != InteractionMode::Takeover {
+                hand.previous_interaction_mode = hand.summary.interaction_mode;
+            }
+            hand.summary.state = next_state;
+            hand.summary.interaction_mode = InteractionMode::Takeover;
+            hand.agent_queue_frozen = true;
+            hand.takeover_token = Some(token.clone());
+            hand.summary.updated_at = Utc::now();
+
+            (
+                previous_state,
+                token,
+                hand.summary.clone(),
+                hand.effective_url(),
+            )
+        };
+        store.next_takeover_seq = next_seq;
+        Ok(result)
+    }
+
     async fn takeover_inner(
         &self,
         hand_id: HandId,
@@ -1033,7 +1285,7 @@ impl LocalDaemonBackend {
             hand.summary.enclave.clone()
         };
 
-        let enclave_cfg = EnclaveConfig::default_for(&enclave_name);
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         let _ = self
             .policy_hook
             .enforce(
@@ -1052,45 +1304,16 @@ impl LocalDaemonBackend {
             .unwrap_or("human takeover requested")
             .to_owned();
 
-        let (previous_state, takeover_token, url, rss_mb, updated_at) = {
-            let mut store = self.store.write().await;
-            let next_seq = store.next_takeover_seq.saturating_add(1);
-            let token = format!("tk_{next_seq}");
-            let result = {
-                let hand = store
-                    .hands
-                    .get_mut(&hand_id)
-                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
-                let previous_state = hand.summary.state;
-                let next_state = previous_state.transition_to(HandState::Paused)?;
-
-                if hand.summary.interaction_mode != InteractionMode::Takeover {
-                    hand.previous_interaction_mode = hand.summary.interaction_mode;
-                }
-                hand.summary.state = next_state;
-                hand.summary.interaction_mode = InteractionMode::Takeover;
-                hand.agent_queue_frozen = true;
-                hand.takeover_token = Some(token.clone());
-                hand.summary.updated_at = Utc::now();
-
-                (
-                    previous_state,
-                    token,
-                    hand.summary.url.clone(),
-                    hand.summary.rss_mb,
-                    hand.summary.updated_at,
-                )
-            };
-            store.next_takeover_seq = next_seq;
-            result
-        };
+        let (previous_state, takeover_token, summary, effective_url) =
+            self.apply_takeover_transition(&hand_id).await?;
+        let url = summary.url.clone();
 
         self.emit_event(DaemonEvent::TakeoverRequested {
             hand_id: hand_id.clone(),
             requested_by: auth.principal.clone(),
             reason: reason.clone(),
             url: url.clone(),
-            timestamp: updated_at,
+            timestamp: summary.updated_at,
         });
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -1098,10 +1321,23 @@ impl LocalDaemonBackend {
             to: HandState::Paused,
             interaction_mode: InteractionMode::Takeover,
             url: url.clone(),
-            rss_mb,
+            rss_mb: summary.rss_mb,
             reason: Some(reason.clone()),
-            timestamp: updated_at,
+            timestamp: summary.updated_at,
         });
+
+        self.persist_hand_and_checkpoint(
+            &summary,
+            &effective_url,
+            serde_json::json!({
+                "event": "takeover",
+                "state": summary.state,
+                "reason": reason,
+                "takeover_token": takeover_token,
+                "snapshot_rev": summary.snapshot_rev,
+            }),
+        )
+        .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -1135,7 +1371,7 @@ impl LocalDaemonBackend {
         req: ResumeRequest,
     ) -> SahasraResult<ResumeResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
-        let (enclave_name, previous_state, interaction_mode, url, snapshot_rev, rss_mb, updated_at) = {
+        let (previous_state, summary, effective_url) = {
             let mut store = self.store.write().await;
             let hand = store
                 .hands
@@ -1168,16 +1404,12 @@ impl LocalDaemonBackend {
                 hand.push_snapshot_revision(eff_url, eff_title);
             }
 
-            (
-                hand.summary.enclave.clone(),
-                previous_state,
-                restored_mode,
-                hand.summary.url.clone(),
-                hand.summary.snapshot_rev,
-                hand.summary.rss_mb,
-                hand.summary.updated_at,
-            )
+            (previous_state, hand.summary.clone(), hand.effective_url())
         };
+        let enclave_name = summary.enclave.clone();
+        let interaction_mode = summary.interaction_mode;
+        let url = summary.url.clone();
+        let snapshot_rev = summary.snapshot_rev;
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -1185,10 +1417,23 @@ impl LocalDaemonBackend {
             to: HandState::Running,
             interaction_mode,
             url: url.clone(),
-            rss_mb,
+            rss_mb: summary.rss_mb,
             reason: req.human_note.clone(),
-            timestamp: updated_at,
+            timestamp: summary.updated_at,
         });
+
+        self.persist_hand_and_checkpoint(
+            &summary,
+            &effective_url,
+            serde_json::json!({
+                "event": "resume",
+                "previous_state": previous_state,
+                "state": summary.state,
+                "human_note": req.human_note,
+                "snapshot_rev": snapshot_rev,
+            }),
+        )
+        .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -1223,66 +1468,31 @@ impl LocalDaemonBackend {
             .require(CommercialFeature::LocalEnclaveAndSwarm)?;
         let auth = self.auth_provider.authenticate(None).await?;
 
-        let swarm_id = {
-            let mut store = self.store.write().await;
-            store.next_swarm_seq = store.next_swarm_seq.saturating_add(1);
-            format!("sw_{}", store.next_swarm_seq)
-        };
-
-        let semaphore = Arc::new(Semaphore::new(req.concurrency));
-        let mut join_set: JoinSet<(usize, SwarmTaskResult)> = JoinSet::new();
-        let total = req.tasks.len();
-
-        for (idx, task) in req.tasks.into_iter().enumerate() {
-            let ctx = SwarmTaskContext {
-                semaphore: Arc::clone(&semaphore),
-                policy_hook: Arc::clone(&self.policy_hook),
-                auth: auth.clone(),
-                swarm_id: swarm_id.clone(),
-                default_enclave: req.enclave.clone(),
-            };
-            join_set.spawn(async move {
-                let result = execute_swarm_task(ctx, idx, task).await;
-                (idx, result)
-            });
-        }
-
-        let results = collect_swarm_results(join_set, total).await;
-        let completed = results
-            .iter()
-            .filter(|r| r.state == SwarmTaskState::Succeeded)
-            .count();
-        let failed = results
-            .iter()
-            .filter(|r| r.state != SwarmTaskState::Succeeded)
-            .count();
-
-        let status = SwarmRunStatus {
-            swarm_id: swarm_id.clone(),
-            total,
-            completed,
-            failed,
-            running: 0,
-            results,
-        };
+        let enclave = req.enclave.clone();
+        let concurrency = req.concurrency;
+        let status = self.swarm_bridge.run(req).await?;
 
         {
             let mut store = self.store.write().await;
-            store.swarms.insert(swarm_id.clone(), status.clone());
+            store.swarms.insert(status.swarm_id.clone(), status.clone());
+        }
+
+        if let Some(vault) = &self.vault {
+            vault.persist_swarm_status(&status).await?;
         }
 
         self.record_audit(AuditRecord::new(
-            &req.enclave,
+            &enclave,
             None,
             &auth.principal,
             "swarm.run",
             "ok",
             serde_json::json!({
-                "swarm_id": swarm_id,
+                "swarm_id": status.swarm_id,
                 "total": status.total,
                 "completed": status.completed,
                 "failed": status.failed,
-                "concurrency": req.concurrency,
+                "concurrency": concurrency,
             }),
         ))
         .await?;
@@ -1321,6 +1531,20 @@ impl ControlPlaneBackend for LocalDaemonBackend {
 
     fn license_status(&self) -> BoxFuture<'_, SahasraResult<LicenseStatusResponse>> {
         Box::pin(async move { Ok(self.entitlement_gate.status(self.license_path.clone())) })
+    }
+
+    fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>> {
+        Box::pin(async move {
+            let mut enclaves = self.net_guard.list_enclaves().await;
+            if !enclaves
+                .iter()
+                .any(|cfg| cfg.enclave.name == self.config.default_enclave)
+            {
+                enclaves.push(EnclaveConfig::default_for(&self.config.default_enclave));
+                enclaves.sort_by(|left, right| left.enclave.name.cmp(&right.enclave.name));
+            }
+            Ok(enclaves)
+        })
     }
 
     fn list_hands(&self, filter: HandListFilter) -> BoxFuture<'_, SahasraResult<Vec<HandSummary>>> {
@@ -1400,6 +1624,10 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 timestamp: closed_summary.updated_at,
             });
 
+            if let Some(vault) = &self.vault {
+                vault.persist_hand(&closed_summary).await?;
+            }
+
             self.record_audit(AuditRecord::new(
                 &closed_summary.enclave,
                 Some(closed_summary.hand_id.clone()),
@@ -1474,20 +1702,37 @@ impl ControlPlaneBackend for LocalDaemonBackend {
 
     fn list_swarm_runs(&self) -> BoxFuture<'_, SahasraResult<Vec<SwarmRunStatus>>> {
         Box::pin(async move {
-            let store = self.store.read().await;
-            Ok(store.swarms.values().cloned().collect())
+            let runs: Vec<SwarmRunStatus> = {
+                let store = self.store.read().await;
+                store.swarms.values().cloned().collect()
+            };
+            if !runs.is_empty() {
+                return Ok(runs);
+            }
+            if let Some(vault) = &self.vault {
+                return vault.list_swarm_statuses(1_000).await;
+            }
+            Ok(runs)
         })
     }
 
     fn get_swarm_run(&self, swarm_id: &str) -> BoxFuture<'_, SahasraResult<SwarmRunStatus>> {
         let swarm_id = swarm_id.to_owned();
         Box::pin(async move {
-            let store = self.store.read().await;
-            store
-                .swarms
-                .get(&swarm_id)
-                .cloned()
-                .ok_or_else(|| SahasraError::HandNotFound(format!("swarm run `{swarm_id}`")))
+            {
+                let store = self.store.read().await;
+                if let Some(status) = store.swarms.get(&swarm_id) {
+                    return Ok(status.clone());
+                }
+            }
+            if let Some(vault) = &self.vault
+                && let Some(status) = vault.get_swarm_status(&swarm_id).await?
+            {
+                return Ok(status);
+            }
+            Err(SahasraError::HandNotFound(format!(
+                "swarm run `{swarm_id}`"
+            )))
         })
     }
 
@@ -1496,6 +1741,34 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         query: AuditQuery,
     ) -> BoxFuture<'_, SahasraResult<Vec<AuditRecord>>> {
         Box::pin(async move {
+            if let Some(vault) = &self.vault
+                && self.vault_owns_audit_sink
+            {
+                let fetch_limit = if query.hand_id.is_none() {
+                    query.limit.unwrap_or(usize::MAX)
+                } else {
+                    usize::MAX
+                };
+                let mut records = vault
+                    .list_audit_records(query.enclave.as_deref(), fetch_limit)
+                    .await?;
+                records.reverse();
+                if let Some(expected_hand_id) = query.hand_id.as_deref() {
+                    records.retain(|rec| {
+                        rec.hand_id
+                            .as_ref()
+                            .is_some_and(|id| id.as_str() == expected_hand_id)
+                    });
+                }
+                if let Some(limit) = query.limit
+                    && records.len() > limit
+                {
+                    let drop_count = records.len() - limit;
+                    records.drain(..drop_count);
+                }
+                return Ok(records);
+            }
+
             let store = self.store.read().await;
             let mut records: Vec<AuditRecord> = store
                 .audit_log
@@ -1539,8 +1812,7 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
             "hand name must not be empty".to_owned(),
         ));
     }
-    let enclave_cfg = EnclaveConfig::default_for(&req.enclave);
-    enclave_cfg.validate()?;
+    EnclaveConfig::default_for(&req.enclave).validate()?;
 
     let url = if let Some(raw) = req.url {
         let trimmed = raw.trim();
@@ -1557,7 +1829,6 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
     Ok(ValidatedCreateHand {
         name: name.to_owned(),
         enclave: req.enclave,
-        enclave_cfg,
         url,
         engine_mode: req.engine_mode,
         interaction_mode: req.interaction_mode,
@@ -1921,178 +2192,10 @@ fn validate_swarm_request(req: &SwarmRunRequest) -> SahasraResult<()> {
     Ok(())
 }
 
-struct SwarmTaskContext {
-    semaphore: Arc<Semaphore>,
-    policy_hook: Arc<dyn PolicyEnforcementHook>,
-    auth: AuthContext,
-    swarm_id: String,
-    default_enclave: String,
-}
-
-async fn collect_swarm_results(
-    mut join_set: JoinSet<(usize, SwarmTaskResult)>,
-    total: usize,
-) -> Vec<SwarmTaskResult> {
-    let mut indexed_results: Vec<(usize, SwarmTaskResult)> = Vec::with_capacity(total);
-    while let Some(joined) = join_set.join_next().await {
-        match joined {
-            Ok(item) => indexed_results.push(item),
-            Err(err) => {
-                indexed_results.push((
-                    usize::MAX,
-                    SwarmTaskResult {
-                        task_id: "unknown".to_owned(),
-                        hand_id: None,
-                        state: SwarmTaskState::Failed,
-                        url: None,
-                        elapsed_ms: 0,
-                        snapshot_rev: None,
-                        output: None,
-                        error: Some(format!("swarm task join error: {err}")),
-                    },
-                ));
-            }
-        }
-    }
-    indexed_results.sort_by_key(|(idx, _)| *idx);
-    indexed_results
-        .into_iter()
-        .map(|(_, result)| result)
-        .collect()
-}
-
-async fn execute_swarm_task(
-    ctx: SwarmTaskContext,
-    idx: usize,
-    task: SwarmTaskSpec,
-) -> SwarmTaskResult {
-    let task_id = task.id.clone();
-    let hand_id = HandId::new(format!("{}-h{}", ctx.swarm_id, idx + 1));
-    let start = Instant::now();
-
-    let Ok(_permit) = ctx.semaphore.acquire_owned().await else {
-        return SwarmTaskResult {
-            task_id,
-            hand_id: Some(hand_id),
-            state: SwarmTaskState::Cancelled,
-            url: Some(task.url),
-            elapsed_ms: elapsed_millis(start),
-            snapshot_rev: None,
-            output: None,
-            error: Some("swarm semaphore closed".to_owned()),
-        };
-    };
-
-    let task_url = task.url.clone();
-    let timeout_secs = task.timeout_secs.filter(|secs| *secs > 0);
-    let run_future = run_swarm_task_inner(
-        ctx.policy_hook,
-        &ctx.auth,
-        hand_id.clone(),
-        ctx.default_enclave,
-        task,
-    );
-
-    let outcome = if let Some(secs) = timeout_secs {
-        tokio::time::timeout(Duration::from_secs(secs), run_future)
-            .await
-            .unwrap_or_else(|_| {
-                Err(SahasraError::ProtocolError(format!(
-                    "swarm task `{task_id}` timed out after {secs}s"
-                )))
-            })
-    } else {
-        run_future.await
-    };
-
-    match outcome {
-        Ok((url, rev, output)) => SwarmTaskResult {
-            task_id,
-            hand_id: Some(hand_id),
-            state: SwarmTaskState::Succeeded,
-            url: Some(url),
-            elapsed_ms: elapsed_millis(start),
-            snapshot_rev: Some(rev),
-            output: Some(output),
-            error: None,
-        },
-        Err(err) => SwarmTaskResult {
-            task_id,
-            hand_id: Some(hand_id),
-            state: SwarmTaskState::Failed,
-            url: Some(task_url),
-            elapsed_ms: elapsed_millis(start),
-            snapshot_rev: None,
-            output: None,
-            error: Some(err.to_string()),
-        },
-    }
-}
-
-async fn run_swarm_task_inner(
-    policy_hook: Arc<dyn PolicyEnforcementHook>,
-    auth: &AuthContext,
-    hand_id: HandId,
-    default_enclave: String,
-    task: SwarmTaskSpec,
-) -> SahasraResult<(String, u64, String)> {
-    let enclave = task.enclave.unwrap_or(default_enclave);
-    let enclave_cfg = EnclaveConfig::default_for(&enclave);
-    let _ = policy_hook
-        .enforce(
-            auth,
-            CallerSource::HumanLocal,
-            &enclave_cfg,
-            &PolicyAction::CreateHand,
-        )
-        .await?;
-    let _ = policy_hook
-        .enforce(
-            auth,
-            CallerSource::HumanLocal,
-            &enclave_cfg,
-            &PolicyAction::Navigate {
-                url: task.url.clone(),
-            },
-        )
-        .await?;
-
-    let hand_name = task.name.unwrap_or_else(|| task.id.clone());
-    let mut record = HandRecord::new(NewHandParams {
-        hand_id,
-        name: hand_name,
-        enclave,
-        url: Some(task.url.trim().to_owned()),
-        engine_mode: EngineMode::Full,
-        interaction_mode: InteractionMode::Headless,
-        takeover_token: None,
-        pid: std::process::id(),
-    });
-
-    for action in &task.actions {
-        if let ActKind::WaitMs { ms } = action
-            && *ms > 0
-        {
-            tokio::time::sleep(Duration::from_millis((*ms).min(MAX_WAIT_ACTION_MS))).await;
-        }
-        let _ = record.apply_single_action(action, &auth.principal)?;
-        record.summary.snapshot_rev = record.summary.snapshot_rev.saturating_add(1);
-    }
-
-    let final_url = record.effective_url();
-    let final_title = record.effective_title();
-    let final_rev = record.summary.snapshot_rev;
-    Ok((final_url, final_rev, format!("ok: {final_title}")))
-}
-
-fn elapsed_millis(start: Instant) -> u64 {
-    u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sahasra_core::{Edition, ErrorCode};
+    use sahasra_core::{Edition, ErrorCode, SwarmTaskSpec};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -2109,6 +2212,10 @@ mod tests {
             serde_json::from_str(r#"{"human_note":"solved","snapshot":false}"#)?;
         assert_eq!(custom.human_note.as_deref(), Some("solved"));
         assert!(!custom.snapshot);
+
+        let cli_alias: ResumeRequest = serde_json::from_str(r#"{"note":"cli-solved"}"#)?;
+        assert_eq!(cli_alias.human_note.as_deref(), Some("cli-solved"));
+        assert!(cli_alias.snapshot);
         Ok(())
     }
 
@@ -2390,15 +2497,118 @@ mod tests {
                 ],
             })
             .await?;
-        assert_eq!(status.swarm_id, "sw_1");
+        assert!(status.swarm_id.starts_with("sw-"));
         assert_eq!(status.total, 2);
         assert_eq!(status.completed, 2);
         assert_eq!(status.failed, 0);
         assert_eq!(status.running, 0);
 
-        let fetched = backend.get_swarm_run("sw_1").await?;
+        let fetched = backend.get_swarm_run(&status.swarm_id).await?;
         assert_eq!(fetched, status);
         assert_eq!(backend.list_swarm_runs().await?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn vault_net_guard_and_swarm_bridge_integration() -> TestResult {
+        let backend =
+            LocalDaemonBackend::in_memory_with_vault(GlobalConfig::default(), "/tmp/test-v.sock")
+                .await?;
+        assert!(backend.vault().is_some());
+
+        let mut strict = EnclaveConfig::default_for("strict");
+        strict.network.deny_domains = vec!["blocked.example.test".to_owned()];
+        backend.register_enclave(strict).await?;
+
+        let enclaves = backend.list_enclaves().await?;
+        assert!(enclaves.iter().any(|cfg| cfg.enclave.name == "default"));
+        assert!(enclaves.iter().any(|cfg| cfg.enclave.name == "strict"));
+
+        let created = backend
+            .create_hand(CreateHandRequest {
+                name: "guarded".to_owned(),
+                enclave: "strict".to_owned(),
+                url: Some("https://allowed.example.com".to_owned()),
+                engine_mode: EngineMode::Full,
+                interaction_mode: InteractionMode::Headless,
+            })
+            .await?;
+
+        let nav_err = backend
+            .navigate(
+                &created.hand_id,
+                NavigateRequest {
+                    url: Some("https://blocked.example.test/path".to_owned()),
+                    action: NavigateAction::Goto,
+                },
+            )
+            .await
+            .err()
+            .ok_or("expected blocked navigate error")?;
+        assert_eq!(nav_err.code(), ErrorCode::NetworkBlocked);
+
+        let act_err = backend
+            .act(
+                &created.hand_id,
+                ActRequest {
+                    actions: vec![ActKind::Navigate {
+                        url: "https://blocked.example.test/via-act".to_owned(),
+                    }],
+                },
+            )
+            .await
+            .err()
+            .ok_or("expected blocked act navigate error")?;
+        assert_eq!(act_err.code(), ErrorCode::NetworkBlocked);
+
+        let swarm = backend
+            .start_swarm_run(SwarmRunRequest {
+                concurrency: 2,
+                enclave: "strict".to_owned(),
+                tasks: vec![
+                    SwarmTaskSpec {
+                        id: "ok-1".to_owned(),
+                        name: None,
+                        enclave: None,
+                        url: "https://allowed.example.com/a".to_owned(),
+                        actions: Vec::new(),
+                        timeout_secs: Some(5),
+                    },
+                    SwarmTaskSpec {
+                        id: "blocked-1".to_owned(),
+                        name: None,
+                        enclave: None,
+                        url: "https://blocked.example.test/b".to_owned(),
+                        actions: Vec::new(),
+                        timeout_secs: Some(5),
+                    },
+                ],
+            })
+            .await?;
+        assert!(swarm.swarm_id.starts_with("sw-"));
+        assert_eq!(swarm.total, 2);
+        assert_eq!(swarm.completed, 1);
+        assert_eq!(swarm.failed, 1);
+
+        let vault = backend.vault().ok_or("expected attached vault")?;
+        assert!(vault.get_hand(&created.hand_id).await?.is_some());
+        assert!(
+            vault
+                .load_hand_checkpoint(&created.hand_id)
+                .await?
+                .is_some()
+        );
+        assert!(vault.get_swarm_status(&swarm.swarm_id).await?.is_some());
+
+        let audits = backend
+            .list_audit_records(AuditQuery {
+                limit: None,
+                enclave: Some("strict".to_owned()),
+                hand_id: None,
+            })
+            .await?;
+        assert!(audits.iter().any(|rec| rec.outcome == "block"));
+        assert!(audits.iter().any(|rec| rec.action == "swarm.run"));
         Ok(())
     }
 }
