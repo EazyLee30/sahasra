@@ -3,7 +3,7 @@
 Zero-dependency TypeScript SDK for the **Sahasra Control Plane** (`sahasrad`).
 
 - **Zero runtime npm dependencies** — pure TypeScript using Bun / Web standard `fetch`, `WebSocket`, `AbortController`, and `URL`.
-- **1:1 Rust `sahasra-core` wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), and `DaemonEvent` discriminated unions.
+- **1:1 Rust wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), Phase 4–6 hibernation/migration/DAG/Multi-Cursor/proxy contracts, and `DaemonEvent` discriminated unions mirroring `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net`.
 - **Dual transport** — native Unix Domain Socket (`~/.sahasra/sahasrad.sock` via Bun `fetch(..., { unix })`) and HTTP + Bearer token (`SAHASRA_DEBUG_HTTP` / remote control planes).
 - **Live WebSocket events** — typed `AsyncIterable<DaemonEvent>` over `/v1/events` with clean `AbortSignal` and `break` teardown.
 
@@ -66,6 +66,75 @@ try {
 }
 ```
 
+## Phase 4–6 Workflows (Hibernation, Migration, DAGs, Multi-Cursor & Enclave Proxy)
+
+```ts
+import { createSahasraClient } from './src/index.ts';
+
+const client = createSahasraClient({ baseUrl: 'http://127.0.0.1:8787' });
+
+// 1. Hibernate & Wake with checkpoint recovery
+const hibernated = await client.hibernateHand('h1', {
+  reason: 'idle-reclaim',
+  save_checkpoint: true,
+});
+console.log(hibernated.state, hibernated.rss_mb, hibernated.checkpoint_saved);
+
+const woken = await client.resume('h1', { from_hibernate: true });
+console.log(woken.state, woken.cookie_url_recovery_pct, woken.local_storage_recovery_pct);
+
+// 2. Eco <-> Full engine migration
+const migration = await client.migrateHand('h1', {
+  target_mode: 'full',
+  preserve_cookies: true,
+  preserve_local_storage: true,
+});
+console.log(migration.migrated, migration.cookies_migrated, migration.warnings);
+
+// 3. Workflow DAG runs & human approval gates
+const dag = await client.startDagRun({
+  workflow_name: 'checkout-review',
+  nodes: [
+    { id: 'open', kind: { kind: 'browser', enclave: 'default', url: 'https://example.com' } },
+    {
+      id: 'approve',
+      depends_on: ['open'],
+      kind: { kind: 'approval_gate', prompt: 'Approve purchase?', required_reviewers: 1 },
+    },
+  ],
+});
+if (dag.state.state === 'paused_for_approval') {
+  await client.approveDagNode(dag.run_id, {
+    node_id: 'approve',
+    approved: true,
+    reviewer: 'alice',
+    resume: true,
+  });
+}
+
+// 4. Multi-Cursor semantic broadcast
+await client.createMultiCursorGroup({ group_id: 'sync-1', leader: 'h1', followers: ['h2', 'h3'] });
+const receipt = await client.broadcastMultiCursor('sync-1', {
+  action: {
+    kind: 'type',
+    target: { role: 'textbox', name: 'Email' },
+    text_template: '{{email}}',
+  },
+  variables: { h2: { email: 'a@example.com' }, h3: { email: 'b@example.com' } },
+});
+console.log(receipt.delivered, receipt.skipped, receipt.failed);
+
+// 5. Enclave Proxy lifecycle & graceful daemon shutdown
+const proxy = await client.startEnclaveProxy('default', {
+  routing_mode: 'proxy',
+  fail_closed: true,
+  strict_isolation: true,
+});
+console.log(proxy.running, proxy.listen_addr, proxy.stats);
+await client.stopEnclaveProxy('default');
+await client.shutdownDaemon({ reason: 'maintenance' });
+```
+
 ## Client API Surface
 
 | Method | Endpoint | Return Type |
@@ -81,10 +150,23 @@ try {
 | `act(handId, req, signal?)` | `POST /v1/hands/{id}/act` | `ActResponse` |
 | `batch(handId, req, signal?)` | `POST /v1/hands/{id}/batch` | `ActResponse` |
 | `takeover(handId, req?, signal?)` | `POST /v1/hands/{id}/takeover` | `HandSummary` |
-| `resume(handId, req?, signal?)` | `POST /v1/hands/{id}/resume` | `HandSummary` |
+| `resume(handId, req?, signal?)` | `POST /v1/hands/{id}/resume` | `ResumeHandResponse` |
+| `hibernateHand(handId, req?, signal?)` | `POST /v1/hands/{id}/hibernate` | `HibernateHandResponse` |
+| `migrateHand(handId, req, signal?)` | `POST /v1/hands/{id}/migrate` | `MigrationReport` |
 | `startSwarmRun(req, signal?)` | `POST /v1/swarms` | `SwarmRunStatus` |
 | `getSwarmRun(swarmId, signal?)` | `GET /v1/swarms/{id}` | `SwarmRunStatus` |
 | `listSwarmRuns(signal?)` | `GET /v1/swarms` | `SwarmRunStatus[]` |
+| `startDagRun(req, signal?)` | `POST /v1/dags/runs` | `DagRunOutcome` |
+| `listDagRuns(signal?)` | `GET /v1/dags/runs` | `DagRunOutcome[]` |
+| `getDagRun(runId, signal?)` | `GET /v1/dags/runs/{id}` | `DagRunOutcome` |
+| `approveDagNode(runId, req, signal?)` | `POST /v1/dags/runs/{id}/approve` | `DagRunOutcome` |
+| `createMultiCursorGroup(req, signal?)` | `POST /v1/multicursor/groups` | `MultiCursorGroupSummary` |
+| `listMultiCursorGroups(signal?)` | `GET /v1/multicursor/groups` | `MultiCursorGroupSummary[]` |
+| `broadcastMultiCursor(groupId, req, signal?)` | `POST /v1/multicursor/groups/{id}/broadcast` | `BroadcastReceipt` |
+| `startEnclaveProxy(enclave, req?, signal?)` | `POST /v1/enclaves/{name}/proxy/start` | `EnclaveProxyStatus` |
+| `stopEnclaveProxy(enclave, signal?)` | `POST /v1/enclaves/{name}/proxy/stop` | `EnclaveProxyStatus` |
+| `getEnclaveProxyStatus(enclave, signal?)` | `GET /v1/enclaves/{name}/proxy/status` | `EnclaveProxyStatus` |
+| `shutdownDaemon(req?, signal?)` | `POST /v1/shutdown` | `ShutdownDaemonResponse` |
 | `listAudit(query?, signal?)` | `GET /v1/audit` | `AuditRecord[]` |
 | `subscribeEvents(options?)` | `WS /v1/events` | `AsyncIterable<DaemonEvent>` |
 

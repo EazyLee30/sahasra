@@ -4,20 +4,36 @@ import type {
   ActRequest,
   ActResponse,
   ApiEnvelope,
+  ApproveDagNodeRequest,
   AuditRecord,
+  BroadcastMultiCursorRequest,
+  BroadcastReceipt,
   CreateHandRequest,
+  CreateMultiCursorGroupRequest,
   DaemonEvent,
+  DagRunOutcome,
   DeleteHandResponse,
+  EnclaveProxyStatus,
   HandId,
   HandSummary,
   HealthResponse,
+  HibernateHandRequest,
+  HibernateHandResponse,
   LicenseStatusResponse,
   ListAuditQuery,
   ListHandsQuery,
+  MigrateHandRequest,
+  MigrationReport,
+  MultiCursorGroupSummary,
   NavigateRequest,
+  ResumeHandResponse,
   ResumeRequest,
+  ShutdownDaemonRequest,
+  ShutdownDaemonResponse,
   SnapshotRequest,
   SnapshotResponse,
+  StartDagRunRequest,
+  StartEnclaveProxyRequest,
   SwarmRunRequest,
   SwarmRunStatus,
   TakeoverRequest,
@@ -396,12 +412,42 @@ export class SahasraClient {
     handId: HandId,
     req?: ResumeRequest,
     options?: CallSignalOrOptions,
-  ): Promise<HandSummary> {
+  ): Promise<ResumeHandResponse> {
     const id = encodePathSegment(handId, 'handId');
-    return this.request<HandSummary>(
+    return this.request<ResumeHandResponse>(
       'POST',
       `/v1/hands/${id}/resume`,
       { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/hibernate` — Hibernates a Hand, persisting a checkpoint and releasing child processes. */
+  async hibernateHand(
+    handId: HandId,
+    req?: HibernateHandRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HibernateHandResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HibernateHandResponse>(
+      'POST',
+      `/v1/hands/${id}/hibernate`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/migrate` — Migrates a Hand between `eco` and `full` engine modes. */
+  async migrateHand(
+    handId: HandId,
+    req: MigrateHandRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<MigrationReport> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<MigrationReport>(
+      'POST',
+      `/v1/hands/${id}/migrate`,
+      { body: req },
       options,
     );
   }
@@ -432,6 +478,144 @@ export class SahasraClient {
       options,
     );
     return unwrapCollection<SwarmRunStatus>(data, 'swarms', 'GET /v1/swarms');
+  }
+
+  /** `POST /v1/dags/runs` — Starts a workflow DAG run with topological waves and optional approval gates. */
+  async startDagRun(
+    req: StartDagRunRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<DagRunOutcome> {
+    return this.request<DagRunOutcome>('POST', '/v1/dags/runs', { body: req }, options);
+  }
+
+  /** `GET /v1/dags/runs` — Lists active and historical workflow DAG runs. */
+  async listDagRuns(options?: CallSignalOrOptions): Promise<DagRunOutcome[]> {
+    const data = await this.request<DagRunOutcome[] | { runs: DagRunOutcome[] }>(
+      'GET',
+      '/v1/dags/runs',
+      undefined,
+      options,
+    );
+    return unwrapCollection<DagRunOutcome>(data, 'runs', 'GET /v1/dags/runs');
+  }
+
+  /** `GET /v1/dags/runs/{id}` — Fetches the latest outcome and checkpoint for a workflow DAG run. */
+  async getDagRun(runId: string, options?: CallSignalOrOptions): Promise<DagRunOutcome> {
+    const id = encodePathSegment(runId, 'runId');
+    return this.request<DagRunOutcome>('GET', `/v1/dags/runs/${id}`, undefined, options);
+  }
+
+  /** `POST /v1/dags/runs/{id}/approve` — Records a reviewer approval or rejection for a paused DAG gate. */
+  async approveDagNode(
+    runId: string,
+    req: ApproveDagNodeRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<DagRunOutcome> {
+    const id = encodePathSegment(runId, 'runId');
+    return this.request<DagRunOutcome>(
+      'POST',
+      `/v1/dags/runs/${id}/approve`,
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/multicursor/groups` — Creates a Multi-Cursor semantic broadcast sync group. */
+  async createMultiCursorGroup(
+    req: CreateMultiCursorGroupRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<MultiCursorGroupSummary> {
+    return this.request<MultiCursorGroupSummary>(
+      'POST',
+      '/v1/multicursor/groups',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `GET /v1/multicursor/groups` — Lists registered Multi-Cursor sync groups. */
+  async listMultiCursorGroups(
+    options?: CallSignalOrOptions,
+  ): Promise<MultiCursorGroupSummary[]> {
+    const data = await this.request<
+      MultiCursorGroupSummary[] | { groups: MultiCursorGroupSummary[] }
+    >('GET', '/v1/multicursor/groups', undefined, options);
+    return unwrapCollection<MultiCursorGroupSummary>(
+      data,
+      'groups',
+      'GET /v1/multicursor/groups',
+    );
+  }
+
+  /** `POST /v1/multicursor/groups/{id}/broadcast` — Broadcasts a templated semantic action to group followers. */
+  async broadcastMultiCursor(
+    groupId: string,
+    req: BroadcastMultiCursorRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<BroadcastReceipt> {
+    const id = encodePathSegment(groupId, 'groupId');
+    return this.request<BroadcastReceipt>(
+      'POST',
+      `/v1/multicursor/groups/${id}/broadcast`,
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/enclaves/{name}/proxy/start` — Starts an enclave-scoped loopback proxy listener. */
+  async startEnclaveProxy(
+    enclave: string,
+    req?: StartEnclaveProxyRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<EnclaveProxyStatus> {
+    const name = encodePathSegment(enclave, 'enclave');
+    return this.request<EnclaveProxyStatus>(
+      'POST',
+      `/v1/enclaves/${name}/proxy/start`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/enclaves/{name}/proxy/stop` — Stops an active enclave loopback proxy listener. */
+  async stopEnclaveProxy(
+    enclave: string,
+    options?: CallSignalOrOptions,
+  ): Promise<EnclaveProxyStatus> {
+    const name = encodePathSegment(enclave, 'enclave');
+    return this.request<EnclaveProxyStatus>(
+      'POST',
+      `/v1/enclaves/${name}/proxy/stop`,
+      { body: {} },
+      options,
+    );
+  }
+
+  /** `GET /v1/enclaves/{name}/proxy/status` — Retrieves status and telemetry counters for an enclave proxy. */
+  async getEnclaveProxyStatus(
+    enclave: string,
+    options?: CallSignalOrOptions,
+  ): Promise<EnclaveProxyStatus> {
+    const name = encodePathSegment(enclave, 'enclave');
+    return this.request<EnclaveProxyStatus>(
+      'GET',
+      `/v1/enclaves/${name}/proxy/status`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `POST /v1/shutdown` — Requests graceful or forced shutdown of the `sahasrad` daemon. */
+  async shutdownDaemon(
+    req?: ShutdownDaemonRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ShutdownDaemonResponse> {
+    return this.request<ShutdownDaemonResponse>(
+      'POST',
+      '/v1/shutdown',
+      { body: req ?? {} },
+      options,
+    );
   }
 
   /** `GET /v1/audit` — Queries structured control-plane audit records. */

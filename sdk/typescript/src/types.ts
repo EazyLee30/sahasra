@@ -1,6 +1,7 @@
 /**
- * Canonical TypeScript domain, protocol, error, licensing, configuration, and
- * WebSocket event types mirroring `crates/sahasra-core/src/*.rs` 1:1.
+ * Canonical TypeScript domain, protocol, error, licensing, configuration, Phase 4–6
+ * runtime/swarm/network, and WebSocket event types mirroring `sahasra-core`,
+ * `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net` 1:1.
  *
  * Every wire field uses exact `snake_case` naming matching Rust `serde` output.
  */
@@ -413,6 +414,430 @@ export interface ListAuditQuery {
   outcome?: string;
   limit?: number;
   since?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Hibernation, Checkpoints & Session Resume (`crates/sahasra-runtime/src/hibernation.rs`)
+// ---------------------------------------------------------------------------
+
+/** Metadata summary of a cookie captured when hibernating a Hand (never stores raw secret values). */
+export interface CookieManifestEntry {
+  domain: string;
+  name: string;
+  path: string;
+  secure: boolean;
+  http_only: boolean;
+  expires_at?: string | null;
+}
+
+/** Metadata summary of web storage keys present for a single origin at hibernation time. */
+export interface StorageOriginManifest {
+  origin: string;
+  local_storage_keys: string[];
+  session_storage_keys: string[];
+}
+
+/** Durable checkpoint describing a hibernated Hand so it can be restored via Session Resume. */
+export interface HandCheckpoint {
+  schema_version: number;
+  hand_id: HandId;
+  name: string;
+  enclave: string;
+  engine_mode: EngineMode;
+  engine: BrowserEngine;
+  url: string | null;
+  title: string | null;
+  snapshot_rev: number;
+  cookies_manifest: CookieManifestEntry[];
+  storage_manifest: StorageOriginManifest[];
+  metadata: Record<string, string>;
+  hibernated_at: string;
+}
+
+/** Request DTO for `POST /v1/hands/{id}/hibernate`. */
+export interface HibernateHandRequest {
+  reason?: string | null;
+  save_checkpoint?: boolean;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/hibernate`. */
+export interface HibernateHandResponse {
+  hand_id: HandId;
+  state: HandState;
+  previous_state?: HandState;
+  rss_mb: number;
+  pid: number | null;
+  child_processes?: number;
+  freed_rss_mb?: number;
+  checkpoint_saved?: boolean;
+  checkpoint_path?: string | null;
+  checkpoint?: HandCheckpoint | null;
+  url?: string | null;
+  title?: string | null;
+  engine_mode?: EngineMode;
+  engine?: BrowserEngine;
+  hibernated_at?: string;
+}
+
+/**
+ * Response DTO for `POST /v1/hands/{id}/resume`.
+ *
+ * Extends {@link HandSummary} with optional takeover release and hibernation
+ * checkpoint wake-recovery telemetry fields.
+ */
+export interface ResumeHandResponse extends HandSummary {
+  previous_state?: HandState;
+  restored_from_checkpoint?: boolean;
+  cookies_restored?: number;
+  cookies_expected?: number;
+  local_storage_restored?: number;
+  local_storage_expected?: number;
+  cookie_url_recovery_pct?: number;
+  local_storage_recovery_pct?: number;
+  human_note?: string | null;
+  agent_queue_frozen?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Eco <-> Full Engine Migration (`POST /v1/hands/{id}/migrate`)
+// ---------------------------------------------------------------------------
+
+/** Request DTO for `POST /v1/hands/{id}/migrate`. */
+export interface MigrateHandRequest {
+  target_mode: EngineMode;
+  target_engine?: BrowserEngine;
+  reason?: string | null;
+  preserve_cookies?: boolean;
+  preserve_local_storage?: boolean;
+}
+
+/** Structured fidelity report returned when migrating a Hand between `eco` and `full` engines. */
+export interface MigrationReport {
+  hand_id: HandId;
+  source_mode: EngineMode;
+  target_mode: EngineMode;
+  source_engine: BrowserEngine;
+  target_engine: BrowserEngine;
+  migrated: boolean;
+  url: string | null;
+  url_preserved?: boolean;
+  cookies_migrated: number;
+  cookies_total?: number;
+  local_storage_keys_migrated: number;
+  local_storage_keys_total?: number;
+  runtime_rehydrated?: boolean;
+  warnings: string[];
+  non_migratable_items?: string[];
+  elapsed_ms?: number;
+  hand?: HandSummary;
+  migrated_at?: string;
+}
+
+/** Response DTO alias for `POST /v1/hands/{id}/migrate`. */
+export type MigrateHandResponse = MigrationReport;
+
+// ---------------------------------------------------------------------------
+// Workflow DAG Runs & Approval Gates (`crates/sahasra-swarm/src/{dag,checkpoint}.rs`)
+// ---------------------------------------------------------------------------
+
+/** Execution behavior and payload of an individual workflow DAG node. */
+export type DagNodeKind =
+  | {
+      kind: 'browser';
+      enclave: string;
+      url: string;
+      actions?: ActKind[];
+    }
+  | {
+      kind: 'cli';
+      enclave: string;
+      command: string[];
+      env?: Record<string, string>;
+    }
+  | {
+      kind: 'approval_gate';
+      prompt: string;
+      required_reviewers?: number;
+    };
+
+/** Declarative specification of a single node inside a workflow DAG. */
+export interface DagNodeSpec {
+  id: string;
+  name?: string | null;
+  kind: DagNodeKind;
+  depends_on?: string[];
+  timeout_ms?: number | null;
+  retry_max?: number;
+}
+
+/** Execution lifecycle state of a single node within a DAG run. */
+export type DagNodeStatus =
+  | 'pending'
+  | 'running'
+  | 'waiting_approval'
+  | 'approved'
+  | 'rejected'
+  | 'succeeded'
+  | 'failed'
+  | 'skipped';
+
+/** Persisted execution state, outputs, and artifacts for a single DAG node. */
+export interface DagNodeCheckpoint {
+  node_id: string;
+  status: DagNodeStatus;
+  hand_id?: HandId | null;
+  output?: string | null;
+  artifacts?: Record<string, unknown>;
+  error?: string | null;
+  attempts: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+/** Recorded human reviewer decision for a workflow approval gate node. */
+export interface ApprovalDecisionRecord {
+  node_id: string;
+  approved: boolean;
+  reviewer: string;
+  note?: string | null;
+  decided_at: string;
+}
+
+/** Serializable crash-recovery checkpoint capturing the full state of a workflow DAG run. */
+export interface DagCheckpoint {
+  schema_version: number;
+  run_id: string;
+  workflow_name: string;
+  created_at: string;
+  updated_at: string;
+  nodes: Record<string, DagNodeCheckpoint>;
+  approvals: Record<string, ApprovalDecisionRecord>;
+}
+
+/** Terminal or paused outcome state of a workflow DAG execution pass. */
+export type DagRunState =
+  | {
+      state: 'completed';
+    }
+  | {
+      state: 'paused_for_approval';
+      pending_gates: string[];
+    }
+  | {
+      state: 'failed';
+      failed_nodes: string[];
+    }
+  | {
+      state: 'rejected';
+      gate_id: string;
+      reason: string;
+    };
+
+/** Full structured report returned by `POST/GET /v1/dags/runs` and approval endpoints. */
+export interface DagRunOutcome {
+  run_id: string;
+  workflow_name: string;
+  state: DagRunState;
+  executed_waves: string[][];
+  skipped_nodes: string[];
+  checkpoint: DagCheckpoint;
+}
+
+/** Request DTO for `POST /v1/dags/runs`. */
+export interface StartDagRunRequest {
+  workflow_name: string;
+  nodes: DagNodeSpec[];
+  concurrency?: number;
+  enclave?: string;
+  run_id?: string | null;
+}
+
+/** Request DTO for `POST /v1/dags/runs/{id}/approve`. */
+export interface ApproveDagNodeRequest {
+  node_id: string;
+  approved: boolean;
+  reviewer: string;
+  note?: string | null;
+  resume?: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Multi-Cursor Semantic Broadcast (`crates/sahasra-swarm/src/multicursor.rs`)
+// ---------------------------------------------------------------------------
+
+/** Semantic locator describing the target UI element for a broadcast action. */
+export interface SemanticTarget {
+  role?: string | null;
+  name?: string | null;
+  handle?: string | null;
+  selector?: string | null;
+}
+
+/** Semantic leader action fanned out across active followers in a Multi-Cursor sync group. */
+export type SemanticAction =
+  | {
+      kind: 'click';
+      target: SemanticTarget;
+    }
+  | {
+      kind: 'type';
+      target: SemanticTarget;
+      text_template: string;
+      submit?: boolean;
+    }
+  | {
+      kind: 'navigate';
+      url_template: string;
+    }
+  | {
+      kind: 'scroll';
+      delta_x: number;
+      delta_y: number;
+      target?: SemanticTarget | null;
+    }
+  | {
+      kind: 'key';
+      key: string;
+    };
+
+/** Participation state of an individual follower hand within a Multi-Cursor sync group. */
+export type FollowerState = 'active' | 'paused' | 'takeover';
+
+/** Per-follower delivery outcome recorded inside a {@link BroadcastReceipt}. */
+export type FollowerDeliveryStatus =
+  | 'delivered'
+  | 'skipped_paused'
+  | 'skipped_takeover'
+  | 'template_error'
+  | 'no_subscribers';
+
+/** Structured delivery receipt for one follower hand in a Multi-Cursor broadcast. */
+export interface FollowerReceipt {
+  hand_id: HandId;
+  status: FollowerDeliveryStatus;
+  redacted_summary: string | null;
+  error: string | null;
+}
+
+/** Aggregated delivery receipt returned by `POST /v1/multicursor/groups/{id}/broadcast`. */
+export interface BroadcastReceipt {
+  seq: number;
+  group_id: string;
+  leader: HandId;
+  total_followers: number;
+  delivered: number;
+  skipped: number;
+  failed: number;
+  followers: FollowerReceipt[];
+  timestamp: string;
+}
+
+/** Per-follower enrollment specification for creating a Multi-Cursor sync group. */
+export interface MultiCursorFollowerSpec {
+  hand_id: HandId;
+  variables?: Record<string, string>;
+  state?: FollowerState;
+}
+
+/** Request DTO for `POST /v1/multicursor/groups`. */
+export interface CreateMultiCursorGroupRequest {
+  group_id: string;
+  leader: HandId;
+  followers?: Array<HandId | MultiCursorFollowerSpec>;
+  jitter_min_ms?: number;
+  jitter_max_ms?: number;
+  channel_capacity?: number;
+}
+
+/** Summary DTO returned by `POST /v1/multicursor/groups` and `GET /v1/multicursor/groups`. */
+export interface MultiCursorGroupSummary {
+  group_id: string;
+  leader: HandId;
+  followers: HandId[];
+  follower_states?: Record<string, FollowerState>;
+  jitter_min_ms: number;
+  jitter_max_ms: number;
+  channel_capacity?: number;
+  seq?: number;
+  created_at?: string;
+}
+
+/** Request DTO for `POST /v1/multicursor/groups/{id}/broadcast`. */
+export interface BroadcastMultiCursorRequest {
+  action: SemanticAction;
+  variables?: Record<string, Record<string, string>>;
+}
+
+// ---------------------------------------------------------------------------
+// Enclave Proxy Management (`crates/sahasra-net/src/proxy.rs`)
+// ---------------------------------------------------------------------------
+
+/** Optional HTTP Basic authentication credentials for an upstream proxy. */
+export interface ProxyBasicAuth {
+  username: string;
+  password: string;
+}
+
+/** Live atomic telemetry counters exposed by an enclave loopback proxy server. */
+export interface ProxyStats {
+  allowed_requests: number;
+  blocked_requests: number;
+  fail_closed_blocks: number;
+  active_tunnels: number;
+}
+
+/** Request DTO for `POST /v1/enclaves/{name}/proxy/start`. */
+export interface StartEnclaveProxyRequest {
+  port?: number;
+  upstream_endpoint?: string | null;
+  basic_auth?: ProxyBasicAuth | null;
+  fail_closed?: boolean;
+  connect_timeout_ms?: number;
+  routing_mode?: RoutingMode;
+  strict_isolation?: boolean;
+  isolation_level?: IsolationLevel;
+  allow_domains?: string[];
+  deny_domains?: string[];
+}
+
+/** Status DTO returned by Enclave Proxy start, stop, and status endpoints. */
+export interface EnclaveProxyStatus {
+  enclave: string;
+  running: boolean;
+  listen_addr: string | null;
+  port: number | null;
+  proxy_url?: string | null;
+  routing_mode: RoutingMode;
+  isolation_level: IsolationLevel;
+  fail_closed: boolean;
+  upstream_endpoint?: string | null;
+  upstream_healthy: boolean;
+  dns_mode?: string | null;
+  webrtc_policy?: string | null;
+  strict_isolation?: boolean;
+  stats: ProxyStats;
+  started_at?: string | null;
+  stopped_at?: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Daemon Lifecycle Control (`POST /v1/shutdown`)
+// ---------------------------------------------------------------------------
+
+/** Request DTO for `POST /v1/shutdown`. */
+export interface ShutdownDaemonRequest {
+  force?: boolean;
+  reason?: string | null;
+  timeout_ms?: number;
+}
+
+/** Response DTO for `POST /v1/shutdown`. */
+export interface ShutdownDaemonResponse {
+  status: string;
+  shutting_down?: boolean;
+  force?: boolean;
+  active_hands_closed?: number;
+  message?: string | null;
 }
 
 // ---------------------------------------------------------------------------
