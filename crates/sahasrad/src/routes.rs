@@ -20,6 +20,12 @@ use crate::backend::{
 use crate::error::{
     ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
 };
+use crate::phase456::{
+    CreateMultiCursorGroupRequest, DagApproveRequest, DagRunRequest, DagRunSummary,
+    EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
+    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
+    ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
 use crate::state::AppState;
 use crate::ws::events_ws_handler;
 
@@ -29,6 +35,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/license", get(license_status))
         .route("/v1/enclaves", get(list_enclaves))
+        .route("/v1/enclaves/{name}/proxy/start", post(start_enclave_proxy))
+        .route("/v1/enclaves/{name}/proxy/stop", post(stop_enclave_proxy))
+        .route(
+            "/v1/enclaves/{name}/proxy/status",
+            get(enclave_proxy_status),
+        )
         .route("/v1/hands", get(list_hands).post(create_hand))
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
@@ -37,12 +49,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}/batch", post(act_hand))
         .route("/v1/hands/{id}/takeover", post(takeover_hand))
         .route("/v1/hands/{id}/resume", post(resume_hand))
+        .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
+        .route("/v1/hands/{id}/migrate", post(migrate_hand))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
         .route("/v1/swarm/runs/{id}", get(get_swarm_run))
         .route("/v1/swarms", get(list_swarm_runs).post(start_swarm_run))
         .route("/v1/swarms/{id}", get(get_swarm_run))
+        .route("/v1/dags/runs", get(list_dag_runs).post(start_dag_run))
+        .route("/v1/dags/runs/{id}", get(get_dag_run))
+        .route("/v1/dags/runs/{id}/approve", post(approve_dag_node))
+        .route(
+            "/v1/multicursor/groups",
+            get(list_multicursor_groups).post(create_multicursor_group),
+        )
+        .route(
+            "/v1/multicursor/groups/{id}/broadcast",
+            post(broadcast_multicursor),
+        )
         .route("/v1/audit", get(list_audit_records))
         .route("/v1/events", get(events_ws_handler))
+        .route("/v1/shutdown", post(shutdown_daemon))
         .fallback(fallback_handler)
         .with_state(state)
 }
@@ -156,6 +182,30 @@ async fn resume_hand(
     ok_json(response)
 }
 
+async fn hibernate_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<HibernateResponse> {
+    let bytes = extract_body(body)?;
+    let req: HibernateRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().hibernate_hand(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn migrate_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<MigrationReport> {
+    let bytes = extract_body(body)?;
+    let req: MigrateRequest = parse_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let report = state.backend().migrate_hand(&hand_id, req).await?;
+    ok_json(report)
+}
+
 async fn start_swarm_run(
     State(state): State<AppState>,
     body: Result<Bytes, BytesRejection>,
@@ -179,6 +229,95 @@ async fn get_swarm_run(
     ok_json(status)
 }
 
+async fn list_dag_runs(State(state): State<AppState>) -> ApiResult<Vec<DagRunSummary>> {
+    let runs = state.backend().list_dag_runs().await?;
+    ok_json(runs)
+}
+
+async fn start_dag_run(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<DagRunSummary> {
+    let bytes = extract_body(body)?;
+    let req: DagRunRequest = parse_json_body(&bytes)?;
+    let summary = state.backend().start_dag_run(req).await?;
+    created_json(summary)
+}
+
+async fn get_dag_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<DagRunSummary> {
+    let summary = state.backend().get_dag_run(&id).await?;
+    ok_json(summary)
+}
+
+async fn approve_dag_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<DagRunSummary> {
+    let bytes = extract_body(body)?;
+    let req: DagApproveRequest = parse_json_body(&bytes)?;
+    let summary = state.backend().approve_dag_node(&id, req).await?;
+    ok_json(summary)
+}
+
+async fn list_multicursor_groups(
+    State(state): State<AppState>,
+) -> ApiResult<Vec<MultiCursorGroupInfo>> {
+    let groups = state.backend().list_multicursor_groups().await?;
+    ok_json(groups)
+}
+
+async fn create_multicursor_group(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<MultiCursorGroupInfo> {
+    let bytes = extract_body(body)?;
+    let req: CreateMultiCursorGroupRequest = parse_json_body(&bytes)?;
+    let group = state.backend().create_multicursor_group(req).await?;
+    created_json(group)
+}
+
+async fn broadcast_multicursor(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<MultiCursorBroadcastSummary> {
+    let bytes = extract_body(body)?;
+    let req: MultiCursorBroadcastRequest = parse_json_body(&bytes)?;
+    let summary = state.backend().broadcast_multicursor(&id, req).await?;
+    ok_json(summary)
+}
+
+async fn start_enclave_proxy(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<EnclaveProxyStatus> {
+    let bytes = extract_body(body)?;
+    let req: StartProxyRequest = parse_optional_json_body(&bytes)?;
+    let status = state.backend().start_enclave_proxy(&name, req).await?;
+    ok_json(status)
+}
+
+async fn stop_enclave_proxy(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<EnclaveProxyStatus> {
+    let status = state.backend().stop_enclave_proxy(&name).await?;
+    ok_json(status)
+}
+
+async fn enclave_proxy_status(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<EnclaveProxyStatus> {
+    let status = state.backend().enclave_proxy_status(&name).await?;
+    ok_json(status)
+}
+
 async fn list_audit_records(
     State(state): State<AppState>,
     query: Result<Query<AuditQuery>, QueryRejection>,
@@ -186,6 +325,17 @@ async fn list_audit_records(
     let filter = extract_query(query)?;
     let records = state.backend().list_audit_records(filter).await?;
     ok_json(records)
+}
+
+async fn shutdown_daemon(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ShutdownResponse> {
+    let bytes = extract_body(body)?;
+    let req: ShutdownRequest = parse_optional_json_body(&bytes)?;
+    let response = state.backend().request_shutdown(req).await?;
+    state.trigger_shutdown();
+    ok_json(response)
 }
 
 fn fallback_handler() -> future::Ready<ApiError> {
