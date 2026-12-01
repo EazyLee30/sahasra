@@ -8,7 +8,10 @@ use sahasra_core::{
 };
 use serde::Serialize;
 
-use crate::client::EnclaveInfo;
+use crate::client::{
+    DagRunSummary, EnclaveInfo, MigrateHandResponse, SyncBroadcastResponse, SyncGroupSummary,
+};
+use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
 
 /// Runtime output presentation settings derived from global CLI flags and environment.
@@ -267,6 +270,225 @@ pub fn format_license_status(status: &LicenseStatusResponse) -> String {
     out
 }
 
+/// Formats a [`MigrateHandResponse`] for `sahasra hand migrate`.
+pub fn format_migrate_response(resp: &MigrateHandResponse) -> String {
+    let transition = match resp.from_mode {
+        Some(from) => format!("{from} -> {}", resp.to_mode),
+        None => format!("-> {}", resp.to_mode),
+    };
+    let mut out = format!(
+        "migrated hand {} ({transition})\n  to_mode      : {}",
+        resp.hand_id, resp.to_mode
+    );
+    if let Some(engine) = &resp.target_engine {
+        let _ = write!(out, "\n  engine       : {engine}");
+    }
+    let _ = write!(
+        out,
+        "\n  cookies      : {}\n  storage_keys : {}",
+        resp.migrated_cookies, resp.migrated_storage_keys
+    );
+    if let Some(hand) = &resp.hand {
+        let _ = write!(
+            out,
+            "\n  state        : {}\n  rss          : {} MiB",
+            hand.state, hand.rss_mb
+        );
+    }
+    if !resp.warnings.is_empty() {
+        out.push_str("\n  warnings     :");
+        for warning in &resp.warnings {
+            let _ = write!(out, "\n    - {warning}");
+        }
+    }
+    out
+}
+
+fn effective_pending_gates(run: &DagRunSummary) -> Vec<&str> {
+    if !run.pending_gates.is_empty() {
+        return run.pending_gates.iter().map(String::as_str).collect();
+    }
+    let Some(arr) = run
+        .state
+        .get("pending_gates")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    arr.iter().filter_map(serde_json::Value::as_str).collect()
+}
+
+/// Formats a single [`DagRunSummary`] for `sahasra dag run`, `status`, and `approve`.
+pub fn format_dag_run(run: &DagRunSummary) -> String {
+    let total = run.total_nodes.max(run.nodes.len());
+    let workflow = if run.workflow_name.trim().is_empty() {
+        "-"
+    } else {
+        run.workflow_name.as_str()
+    };
+    let state_label = run.state_label();
+    let mut out = format!(
+        "dag run {} (workflow: {workflow})\n  state    : {state_label}\n  progress : {}/{total} nodes",
+        run.run_id, run.completed_nodes
+    );
+
+    let pending = effective_pending_gates(run);
+    if !pending.is_empty() {
+        let _ = write!(out, "\n  gates    : {}", pending.join(", "));
+    }
+    if !run.nodes.is_empty() {
+        out.push_str("\n  nodes    :");
+        for node in &run.nodes {
+            let status = if node.status.is_empty() {
+                "unknown"
+            } else {
+                node.status.as_str()
+            };
+            match &node.kind {
+                Some(kind) if !kind.is_empty() => {
+                    let _ = write!(out, "\n    - {} [{kind}] {status}", node.id);
+                }
+                _ => {
+                    let _ = write!(out, "\n    - {} {status}", node.id);
+                }
+            }
+            if let Some(err) = &node.error {
+                let _ = write!(out, "  error={err}");
+            }
+        }
+    }
+    out
+}
+
+/// Formats a tabular list of [`DagRunSummary`] rows for `sahasra dag list`.
+pub fn format_dag_runs_table(runs: &[DagRunSummary]) -> String {
+    if runs.is_empty() {
+        return "No DAG runs found.".to_owned();
+    }
+    let mut out =
+        String::from("RUN_ID           WORKFLOW         STATE                NODES    GATES\n");
+    for run in runs {
+        let total = run.total_nodes.max(run.nodes.len());
+        let workflow = if run.workflow_name.trim().is_empty() {
+            "-"
+        } else {
+            run.workflow_name.as_str()
+        };
+        let progress = format!("{}/{total}", run.completed_nodes);
+        let pending = effective_pending_gates(run);
+        let gates = if pending.is_empty() {
+            "-".to_owned()
+        } else {
+            pending.join(",")
+        };
+        let _ = writeln!(
+            out,
+            "{:<16} {:<16} {:<20} {:<8} {}",
+            run.run_id,
+            workflow,
+            run.state_label(),
+            progress,
+            gates
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a single [`SyncGroupSummary`] for `sahasra sync create`.
+pub fn format_sync_group(group: &SyncGroupSummary) -> String {
+    let followers = if group.followers.is_empty() {
+        "-".to_owned()
+    } else {
+        group.followers.join(", ")
+    };
+    let status = if group.active { "active" } else { "inactive" };
+    format!(
+        "sync group {} ({status})\n  leader    : {}\n  followers : {}\n  jitter_ms : {}",
+        group.group_id, group.leader, followers, group.jitter_ms
+    )
+}
+
+/// Formats a tabular list of [`SyncGroupSummary`] rows for `sahasra sync list`.
+pub fn format_sync_groups_table(groups: &[SyncGroupSummary]) -> String {
+    if groups.is_empty() {
+        return "No sync groups found.".to_owned();
+    }
+    let mut out = String::from("GROUP_ID         LEADER   STATUS    JITTER   FOLLOWERS\n");
+    for group in groups {
+        let status = if group.active { "active" } else { "inactive" };
+        let jitter = format!("{}ms", group.jitter_ms);
+        let followers = if group.followers.is_empty() {
+            "-".to_owned()
+        } else {
+            group.followers.join(",")
+        };
+        let _ = writeln!(
+            out,
+            "{:<16} {:<8} {:<9} {:<8} {}",
+            group.group_id, group.leader, status, jitter, followers
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a [`SyncBroadcastResponse`] for `sahasra sync broadcast`.
+pub fn format_sync_broadcast(resp: &SyncBroadcastResponse) -> String {
+    format!(
+        "broadcast seq {} to sync group {}\n  delivered : {}/{}\n  skipped   : {}\n  failed    : {}",
+        resp.seq, resp.group_id, resp.delivered, resp.total_followers, resp.skipped, resp.failed
+    )
+}
+
+/// Formats an [`ExecResult`] for `sahasra exec`.
+///
+/// For `dry_run == true`, renders a structured preview of the target enclave, command, arguments,
+/// and injected environment variables. For real executions, renders captured stdout along with
+/// stderr and timeout notices when present.
+pub fn format_exec_result(result: &ExecResult) -> String {
+    if result.dry_run {
+        let full_cmd = if result.args.is_empty() {
+            result.command.clone()
+        } else {
+            format!("{} {}", result.command, result.args.join(" "))
+        };
+        let mut out = format!("[dry-run] enclave={} command={full_cmd}", result.enclave);
+        if !result.env.is_empty() {
+            out.push_str("\nenv:");
+            for (key, value) in &result.env {
+                let _ = write!(out, "\n  {key}={value}");
+            }
+        }
+        return out;
+    }
+
+    let mut out = result.stdout.trim_end_matches('\n').to_owned();
+    let stderr_trimmed = result.stderr.trim_end_matches('\n');
+    if !stderr_trimmed.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = write!(out, "[stderr]\n{stderr_trimmed}");
+    }
+    if result.timed_out {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let _ = write!(
+            out,
+            "timed out: command `{}` in enclave `{}` after {}ms (exit_code={})",
+            result.command, result.enclave, result.elapsed_ms, result.exit_code
+        );
+    }
+    out
+}
+
+/// Formats an [`EnvExportOutput`] for `sahasra env`.
+///
+/// Returns the raw shell script so `eval "$(sahasra env ...)"` works directly in shells.
+pub fn format_env_export(export: &EnvExportOutput) -> String {
+    export.script.clone()
+}
+
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
@@ -287,9 +509,13 @@ pub fn format_uptime(secs: u64) -> String {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use sahasra_core::{Edition, EntitlementGate};
+    use std::collections::BTreeMap;
+
+    use sahasra_core::{Edition, EngineMode, EntitlementGate};
 
     use super::*;
+    use crate::client::DagNodeSummary;
+    use crate::enclave_exec::ShellKind;
 
     #[test]
     fn formats_uptime_and_json_envelopes_consistently() {
@@ -318,5 +544,141 @@ mod tests {
         let val: serde_json::Value = serde_json::from_str(&err_json).unwrap();
         assert_eq!(val["ok"], false);
         assert_eq!(val["error"]["code"], "ENGINE_NOT_ENABLED_IN_MVP");
+    }
+
+    #[test]
+    fn formats_migrate_and_dag_outputs() {
+        let migrate = MigrateHandResponse {
+            hand_id: "h1".to_owned(),
+            from_mode: Some(EngineMode::Full),
+            to_mode: EngineMode::Eco,
+            target_engine: Some("obscura".to_owned()),
+            migrated_cookies: 7,
+            migrated_storage_keys: 3,
+            warnings: vec!["canvas state cleared".to_owned()],
+            hand: None,
+        };
+        let rendered_mig = format_migrate_response(&migrate);
+        assert!(rendered_mig.contains("migrated hand h1 (full -> eco)"));
+        assert!(rendered_mig.contains("engine       : obscura"));
+        assert!(rendered_mig.contains("cookies      : 7"));
+        assert!(rendered_mig.contains("storage_keys : 3"));
+        assert!(rendered_mig.contains("canvas state cleared"));
+
+        let dag = DagRunSummary {
+            run_id: "dag-01".to_owned(),
+            workflow_name: "deploy".to_owned(),
+            state: serde_json::json!({"state": "paused_for_approval", "pending_gates": ["gate-1"]}),
+            pending_gates: vec!["gate-1".to_owned()],
+            completed_nodes: 1,
+            total_nodes: 3,
+            nodes: vec![
+                DagNodeSummary {
+                    id: "fetch".to_owned(),
+                    status: "succeeded".to_owned(),
+                    kind: Some("browser".to_owned()),
+                    error: None,
+                },
+                DagNodeSummary {
+                    id: "gate-1".to_owned(),
+                    status: "waiting_approval".to_owned(),
+                    kind: Some("approval_gate".to_owned()),
+                    error: None,
+                },
+            ],
+        };
+        let rendered_dag = format_dag_run(&dag);
+        assert!(rendered_dag.contains("dag run dag-01 (workflow: deploy)"));
+        assert!(rendered_dag.contains("state    : paused_for_approval"));
+        assert!(rendered_dag.contains("progress : 1/3 nodes"));
+        assert!(rendered_dag.contains("gates    : gate-1"));
+        assert!(rendered_dag.contains("fetch [browser] succeeded"));
+
+        assert_eq!(format_dag_runs_table(&[]), "No DAG runs found.");
+        let table = format_dag_runs_table(&[dag]);
+        assert!(table.contains("RUN_ID"));
+        assert!(table.contains("dag-01"));
+        assert!(table.contains("paused_for_approval"));
+        assert!(table.contains("1/3"));
+    }
+
+    #[test]
+    fn formats_sync_exec_and_env_outputs() {
+        let group = SyncGroupSummary {
+            group_id: "grp-1".to_owned(),
+            leader: "h1".to_owned(),
+            followers: vec!["h2".to_owned(), "h3".to_owned()],
+            jitter_ms: 85,
+            active: true,
+        };
+        let rendered_group = format_sync_group(&group);
+        assert!(rendered_group.contains("sync group grp-1 (active)"));
+        assert!(rendered_group.contains("leader    : h1"));
+        assert!(rendered_group.contains("h2, h3"));
+
+        assert_eq!(format_sync_groups_table(&[]), "No sync groups found.");
+        let groups_table = format_sync_groups_table(&[group]);
+        assert!(groups_table.contains("GROUP_ID"));
+        assert!(groups_table.contains("grp-1"));
+        assert!(groups_table.contains("85ms"));
+
+        let bc = SyncBroadcastResponse {
+            group_id: "grp-1".to_owned(),
+            seq: 4,
+            delivered: 2,
+            skipped: 0,
+            failed: 0,
+            total_followers: 2,
+        };
+        let rendered_bc = format_sync_broadcast(&bc);
+        assert!(rendered_bc.contains("broadcast seq 4 to sync group grp-1"));
+        assert!(rendered_bc.contains("delivered : 2/2"));
+
+        let mut env = BTreeMap::new();
+        env.insert("SAHASRA_ENCLAVE".to_owned(), "dev".to_owned());
+        env.insert("HTTP_PROXY".to_owned(), "http://127.0.0.1:8888".to_owned());
+        let dry = ExecResult {
+            enclave: "dev".to_owned(),
+            command: "curl".to_owned(),
+            args: vec!["-I".to_owned(), "https://example.com".to_owned()],
+            dry_run: true,
+            timed_out: false,
+            exit_code: 0,
+            stdout: String::new(),
+            stderr: String::new(),
+            elapsed_ms: 0,
+            env: env.clone(),
+        };
+        let dry_out = format_exec_result(&dry);
+        assert!(dry_out.contains("[dry-run] enclave=dev command=curl -I https://example.com"));
+        assert!(dry_out.contains("SAHASRA_ENCLAVE=dev"));
+        assert!(dry_out.contains("HTTP_PROXY=http://127.0.0.1:8888"));
+
+        let timed = ExecResult {
+            enclave: "dev".to_owned(),
+            command: "sleep".to_owned(),
+            args: vec!["10".to_owned()],
+            dry_run: false,
+            timed_out: true,
+            exit_code: 7,
+            stdout: "partial\n".to_owned(),
+            stderr: "killed\n".to_owned(),
+            elapsed_ms: 1005,
+            env: env.clone(),
+        };
+        let timed_out_str = format_exec_result(&timed);
+        assert!(timed_out_str.contains("partial"));
+        assert!(timed_out_str.contains("[stderr]\nkilled"));
+        assert!(timed_out_str.contains("timed out: command `sleep`"));
+
+        let export = EnvExportOutput {
+            enclave: "dev".to_owned(),
+            shell: ShellKind::Bash,
+            isolation_level: "l1".to_owned(),
+            proxy_addr: Some("http://127.0.0.1:8888".to_owned()),
+            vars: env,
+            script: "export SAHASRA_ENCLAVE='dev'".to_owned(),
+        };
+        assert_eq!(format_env_export(&export), "export SAHASRA_ENCLAVE='dev'");
     }
 }

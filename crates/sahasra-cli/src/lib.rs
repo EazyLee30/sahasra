@@ -1,14 +1,16 @@
-//! Library-testable core of the `sahasra` CLI, UDS HTTP client, MCP stdio bridge,
-//! offline license verifier, and Ratatui terminal dashboard (`sahasra top`).
+//! Library-testable core of the `sahasra` CLI, UDS HTTP client, Enclave CLI executor,
+//! MCP stdio bridge, offline license verifier, and Ratatui terminal dashboard (`sahasra top`).
 
 pub mod cli;
 pub mod client;
+pub mod enclave_exec;
 pub mod error;
 pub mod license;
 pub mod mcp;
 pub mod output;
 pub mod top;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
@@ -21,11 +23,16 @@ use sahasra_core::{
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
-    Cli, CliEngineMode, Command, EnclaveCommand, HandCommand, HandCreateArgs, LicenseCommand,
-    McpArgs, McpSubcommand, StartArgs, SwarmArgs,
+    Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs, EnclaveCommand, EnvArgs,
+    ExecArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand, StartArgs,
+    SwarmArgs, SyncCommand,
 };
-use crate::client::{DaemonClient, ResumeRequest};
-use crate::error::{CliError, EXIT_OK, EXIT_RUNTIME_ERR};
+use crate::client::{
+    CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest, MigrateHandRequest,
+    ResumeRequest, SyncBroadcastRequest,
+};
+use crate::enclave_exec::ShellKind;
+use crate::error::{CliError, EXIT_ENGINE_TIMEOUT, EXIT_OK, EXIT_RUNTIME_ERR};
 use crate::mcp::McpConfig;
 use crate::output::OutputConfig;
 
@@ -111,26 +118,8 @@ impl CommandOutcome {
 /// Dispatches a parsed [`Cli`] command and returns its [`CommandOutcome`] or [`CliError`].
 pub async fn execute(cli: Cli, out_cfg: OutputConfig) -> Result<CommandOutcome, CliError> {
     match cli.command {
-        Command::Orchestrate(_) => Err(CliError::reserved_command(
-            "orchestrate",
-            "Phase 4 (Weeks 7-8)",
-            "petgraph DAG Browser + CLI workflow orchestration",
-        )),
-        Command::Exec(_) => Err(CliError::reserved_command(
-            "exec",
-            "Phase 4 (Weeks 7-8)",
-            "Enclave-bound CLI Hand execution",
-        )),
-        Command::Env(_) => Err(CliError::reserved_command(
-            "env",
-            "Phase 4 (Weeks 7-8)",
-            "Enclave shell environment export",
-        )),
-        Command::Sync(_) => Err(CliError::reserved_command(
-            "sync",
-            "Phase 6 (Weeks 11-12+)",
-            "semantic Human Multi-Cursor multi-window sync",
-        )),
+        Command::Exec(exec_args) => execute_exec(&exec_args, cli.socket.as_deref(), out_cfg).await,
+        Command::Env(env_args) => execute_env(&env_args, cli.socket.as_deref(), out_cfg).await,
         Command::License(license_args) => execute_license(license_args.command, out_cfg),
         Command::Mcp(mcp_args) => execute_mcp(mcp_args, cli.socket.as_deref(), out_cfg).await,
         Command::Start(start_args) => {
@@ -143,6 +132,107 @@ pub async fn execute(cli: Cli, out_cfg: OutputConfig) -> Result<CommandOutcome, 
             execute_daemon_command(other, &client, out_cfg).await
         }
     }
+}
+
+const fn to_exec_shell(shell: CliShellKind) -> ShellKind {
+    match shell {
+        CliShellKind::Bash => ShellKind::Bash,
+        CliShellKind::Zsh => ShellKind::Zsh,
+        CliShellKind::Fish => ShellKind::Fish,
+        CliShellKind::Powershell => ShellKind::Powershell,
+    }
+}
+
+async fn resolve_enclave_proxy_addr(
+    enclave: &str,
+    explicit_proxy: Option<&str>,
+    socket: Option<&Path>,
+) -> Option<String> {
+    if let Some(raw) = explicit_proxy {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_owned());
+        }
+    }
+
+    let Ok(socket_path) = resolve_socket_path(socket) else {
+        return None;
+    };
+    let client = DaemonClient::new(socket_path);
+    match client.enclave_proxy_status(enclave).await {
+        Ok(status) if status.running => status
+            .listen_addr
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+            .map(ToOwned::to_owned),
+        Ok(_) | Err(_) => None,
+    }
+}
+
+async fn execute_exec(
+    args: &ExecArgs,
+    socket: Option<&Path>,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let Some((program, rest_args)) = args.command.split_first() else {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`sahasra exec` requires a command after `--`",
+            Some("Example: `sahasra exec --enclave dev -- env`".to_owned()),
+        ));
+    };
+    if program.trim().is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`sahasra exec` command must not be empty",
+            None,
+        ));
+    }
+    if args.timeout_secs == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--timeout-secs` must be at least 1",
+            None,
+        ));
+    }
+
+    let proxy_addr = resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket).await;
+    let result = enclave_exec::run_enclave_exec(
+        &args.enclave,
+        program,
+        rest_args,
+        proxy_addr.as_deref(),
+        args.timeout_secs,
+        args.dry_run,
+    )
+    .await?;
+
+    let rendered = output::format_success(out_cfg, &result, output::format_exec_result);
+    let exit_code = if result.timed_out {
+        EXIT_ENGINE_TIMEOUT
+    } else {
+        result.exit_code
+    };
+    Ok(CommandOutcome {
+        stdout: rendered,
+        exit_code,
+    })
+}
+
+async fn execute_env(
+    args: &EnvArgs,
+    socket: Option<&Path>,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let proxy_addr = resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket).await;
+    let export = enclave_exec::build_env_export(
+        &args.enclave,
+        to_exec_shell(args.shell),
+        proxy_addr.as_deref(),
+    )?;
+    let rendered = output::format_success(out_cfg, &export, output::format_env_export);
+    Ok(CommandOutcome::ok(rendered))
 }
 
 fn execute_license(cmd: LicenseCommand, out_cfg: OutputConfig) -> Result<CommandOutcome, CliError> {
@@ -226,6 +316,8 @@ async fn execute_daemon_command(
         },
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
+        Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
+        Command::Sync(args) => execute_sync_command(args.command, client, out_cfg).await,
         Command::Top(args) => execute_top(&args, client, out_cfg).await,
         Command::Open(_)
         | Command::Snapshot(_)
@@ -235,10 +327,8 @@ async fn execute_daemon_command(
         Command::Start(_)
         | Command::License(_)
         | Command::Mcp(_)
-        | Command::Orchestrate(_)
         | Command::Exec(_)
-        | Command::Env(_)
-        | Command::Sync(_) => Err(CliError::Runtime(
+        | Command::Env(_) => Err(CliError::Runtime(
             "unexpected command dispatched to daemon handler".to_owned(),
         )),
     }
@@ -373,12 +463,34 @@ async fn execute_hand_command(
                 |h| output::format_hand_detail("inspected", h),
             )))
         }
-        HandCommand::Hibernate { hand } => {
-            let summary = client.hibernate_hand(&hand).await?;
+        HandCommand::Hibernate { hand, reason } => {
+            let summary = client
+                .hibernate_hand_with_reason(&hand, reason.as_deref())
+                .await?;
             Ok(CommandOutcome::ok(output::format_success(
                 out_cfg,
                 &summary,
                 |h| output::format_hand_detail("hibernated", h),
+            )))
+        }
+        HandCommand::Migrate(args) => {
+            if args.hand.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "hand identifier must not be empty",
+                    None,
+                ));
+            }
+            let req = MigrateHandRequest {
+                target_mode: args.to.into(),
+                target_engine: args.engine,
+                reason: args.reason,
+            };
+            let resp = client.migrate_hand(&args.hand, &req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_migrate_response,
             )))
         }
         HandCommand::Close { hand } => {
@@ -387,6 +499,323 @@ async fn execute_hand_command(
                 out_cfg,
                 &summary,
                 |h| output::format_hand_detail("closed", h),
+            )))
+        }
+    }
+}
+
+async fn execute_dag_command(
+    cmd: DagCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        DagCommand::Run(run_args) => {
+            let req = load_dag_run_request(&run_args)?;
+            let summary = client.create_dag_run(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &summary,
+                output::format_dag_run,
+            )))
+        }
+        DagCommand::Status { run_id } => {
+            if run_id.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "DAG `run_id` must not be empty",
+                    None,
+                ));
+            }
+            let summary = client.get_dag_run(&run_id).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &summary,
+                output::format_dag_run,
+            )))
+        }
+        DagCommand::List => {
+            let runs = client.list_dag_runs().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &runs,
+                |list| output::format_dag_runs_table(list),
+            )))
+        }
+        DagCommand::Approve(app_args) => {
+            if app_args.run_id.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "DAG `run_id` must not be empty",
+                    None,
+                ));
+            }
+            if app_args.node.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "DAG `--node` must not be empty",
+                    None,
+                ));
+            }
+            let req = DagApproveRequest {
+                node_id: app_args.node,
+                approved: !app_args.reject,
+                note: app_args.note,
+            };
+            let summary = client.approve_dag_node(&app_args.run_id, &req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &summary,
+                output::format_dag_run,
+            )))
+        }
+    }
+}
+
+fn load_dag_run_request(args: &DagRunArgs) -> Result<DagRunRequest, CliError> {
+    if args.max_parallel == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--max-parallel` must be at least 1",
+            None,
+        ));
+    }
+    if let Some(enclave) = &args.enclave
+        && enclave.trim().is_empty()
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--enclave` must not be empty",
+            None,
+        ));
+    }
+
+    let raw = std::fs::read_to_string(&args.manifest).map_err(|err| {
+        CliError::usage(
+            "INVALID_CONFIG",
+            format!(
+                "failed to read DAG manifest `{}`: {err}",
+                args.manifest.display()
+            ),
+            Some("Check the manifest path passed to `sahasra dag run <FILE>`.".to_owned()),
+        )
+    })?;
+
+    let val = parse_dag_manifest_value(&args.manifest, &raw)?;
+    let workflow = val.get("workflow");
+
+    let name = manifest_str_field(&val, workflow, "name")
+        .or_else(|| {
+            args.manifest
+                .file_stem()
+                .and_then(OsStr::to_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("workflow")
+        .to_owned();
+
+    let enclave = args
+        .enclave
+        .clone()
+        .or_else(|| manifest_str_field(&val, workflow, "enclave").map(ToOwned::to_owned));
+
+    let max_parallel = match args.max_parallel {
+        Some(override_mp) => Some(override_mp),
+        None => parse_manifest_max_parallel(&val, workflow)?,
+    };
+
+    let nodes = val
+        .get("nodes")
+        .and_then(serde_json::Value::as_array)
+        .filter(|arr| !arr.is_empty())
+        .cloned()
+        .ok_or_else(|| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                "DAG manifest requires a non-empty `nodes` array",
+                Some(
+                    "Define at least one node in `[[nodes]]` (TOML) or `\"nodes\": [...]` (JSON)."
+                        .to_owned(),
+                ),
+            )
+        })?;
+
+    Ok(DagRunRequest {
+        name,
+        enclave,
+        max_parallel,
+        nodes,
+    })
+}
+
+fn parse_manifest_max_parallel(
+    val: &serde_json::Value,
+    workflow: Option<&serde_json::Value>,
+) -> Result<Option<usize>, CliError> {
+    let Some(raw_mp) = val
+        .get("max_parallel")
+        .or_else(|| workflow.and_then(|wf| wf.get("max_parallel")))
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let parsed = raw_mp
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                "DAG manifest `max_parallel` must be a positive integer",
+                None,
+            )
+        })?;
+    if parsed == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "DAG manifest `max_parallel` must be at least 1",
+            None,
+        ));
+    }
+    Ok(Some(parsed))
+}
+
+fn manifest_str_field<'a>(
+    val: &'a serde_json::Value,
+    workflow: Option<&'a serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    val.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            workflow
+                .and_then(|wf| wf.get(key))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn parse_dag_manifest_value(path: &Path, raw: &str) -> Result<serde_json::Value, CliError> {
+    let is_json_ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+
+    if is_json_ext {
+        return serde_json::from_str::<serde_json::Value>(raw).map_err(|err| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                format!(
+                    "failed to parse JSON DAG manifest `{}`: {err}",
+                    path.display()
+                ),
+                Some("Ensure the file is valid JSON matching the Sahasra DAG schema.".to_owned()),
+            )
+        });
+    }
+
+    match toml::from_str::<toml::Value>(raw) {
+        Ok(toml_val) => serde_json::to_value(toml_val).map_err(|err| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                format!(
+                    "failed to convert TOML DAG manifest `{}` to JSON: {err}",
+                    path.display()
+                ),
+                None,
+            )
+        }),
+        Err(toml_err) => serde_json::from_str::<serde_json::Value>(raw).map_err(|_| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                format!(
+                    "failed to parse TOML DAG manifest `{}`: {toml_err}",
+                    path.display()
+                ),
+                Some("Provide a valid `.toml` or `.json` DAG workflow manifest.".to_owned()),
+            )
+        }),
+    }
+}
+
+async fn execute_sync_command(
+    cmd: SyncCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        SyncCommand::Create(create_args) => {
+            let leader = create_args.leader.trim();
+            if leader.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--leader` must not be empty",
+                    None,
+                ));
+            }
+            let followers: Vec<String> = create_args
+                .followers
+                .into_iter()
+                .map(|item| item.trim().to_owned())
+                .filter(|item| !item.is_empty())
+                .collect();
+            if followers.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--followers` must contain at least one non-empty Hand ID",
+                    None,
+                ));
+            }
+            let req = CreateSyncGroupRequest {
+                leader: leader.to_owned(),
+                followers,
+                jitter_ms: create_args.jitter_ms,
+            };
+            let group = client.create_sync_group(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &group,
+                output::format_sync_group,
+            )))
+        }
+        SyncCommand::List => {
+            let groups = client.list_sync_groups().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &groups,
+                |list| output::format_sync_groups_table(list),
+            )))
+        }
+        SyncCommand::Broadcast(bc_args) => {
+            let group_id = bc_args.group_id.trim();
+            if group_id.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "sync `group_id` must not be empty",
+                    None,
+                ));
+            }
+            let action = bc_args.action.trim();
+            if action.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--action` must not be empty",
+                    None,
+                ));
+            }
+            let req = SyncBroadcastRequest {
+                action: action.to_owned(),
+                target: bc_args.target,
+                template: bc_args.template,
+            };
+            let resp = client.broadcast_sync_action(group_id, &req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_sync_broadcast,
             )))
         }
     }

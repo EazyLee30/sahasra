@@ -42,7 +42,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level `sahasra` subcommands (MVP + Phase 4–6 reserved placeholders).
+/// Top-level `sahasra` subcommands (MVP + Phase 4–6 workflow, enclave CLI, and sync commands).
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// Start the local `sahasrad` Runtime Supervisor / Control Plane daemon.
@@ -57,7 +57,7 @@ pub enum Command {
     /// Manage isolated Sahasra Enclaves.
     Enclave(EnclaveArgs),
 
-    /// Create, inspect, hibernate, and close managed browser Hands.
+    /// Create, inspect, hibernate, migrate, and close managed browser Hands.
     Hand(HandArgs),
 
     /// Navigate an existing Hand to a URL.
@@ -87,16 +87,17 @@ pub enum Command {
     /// Run the Agent-Agnostic JSON-RPC 2.0 stdio MCP bridge or print client config.
     Mcp(McpArgs),
 
-    /// [Phase 4 — Reserved] Run a petgraph DAG hybrid Browser + CLI workflow.
-    Orchestrate(OrchestrateArgs),
+    /// Run and manage petgraph hybrid Browser + CLI workflow DAGs.
+    #[command(visible_alias = "orchestrate")]
+    Dag(DagArgs),
 
-    /// [Phase 4 — Reserved] Execute a CLI Hand / subprocess inside an Enclave.
+    /// Execute a CLI Hand / subprocess inside an Enclave.
     Exec(ExecArgs),
 
-    /// [Phase 4 — Reserved] Print shell environment exports bound to an Enclave.
+    /// Print shell environment exports bound to an Enclave.
     Env(EnvArgs),
 
-    /// [Phase 6 — Reserved] Launch semantic Human Multi-Cursor multi-window sync.
+    /// Manage semantic Human Multi-Cursor multi-window sync groups.
     Sync(SyncArgs),
 }
 
@@ -168,13 +169,38 @@ pub enum HandCommand {
     Hibernate {
         /// Hand ID (e.g. `h1`) or unique Hand name.
         hand: String,
+        /// Optional human-readable hibernation reason recorded in audit logs.
+        #[arg(long, value_name = "TEXT")]
+        reason: Option<String>,
     },
+
+    /// Migrate a Hand's browser engine mode (`eco` or `full`) and optional target engine driver.
+    Migrate(HandMigrateArgs),
 
     /// Close a Hand and terminate its backing process.
     Close {
         /// Hand ID (e.g. `h1`) or unique Hand name.
         hand: String,
     },
+}
+
+/// Arguments for `sahasra hand migrate`.
+#[derive(Args, Debug, Clone)]
+pub struct HandMigrateArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+
+    /// Target engine mode (`eco` or `full`).
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub to: CliEngineMode,
+
+    /// Optional target browser engine driver (`chromium`, `obscura`, `moli`, `lightpanda`, `camoufox`).
+    #[arg(long, value_name = "ENGINE")]
+    pub engine: Option<String>,
+
+    /// Optional human-readable migration reason recorded in audit logs.
+    #[arg(long, value_name = "TEXT")]
+    pub reason: Option<String>,
 }
 
 /// Engine mode flag accepted by `sahasra hand create`.
@@ -506,67 +532,174 @@ pub struct McpPrintConfigArgs {
     pub client: McpClientKind,
 }
 
-/// Reserved Phase 4 arguments for `sahasra orchestrate`.
+/// Arguments for `sahasra dag` (visible alias: `sahasra orchestrate`).
 #[derive(Args, Debug, Clone)]
-pub struct OrchestrateArgs {
-    /// Path to a workflow DAG TOML definition.
-    #[arg(long, value_name = "FILE")]
-    pub dag: Option<PathBuf>,
-
-    /// Resume a previously checkpointed workflow run ID.
-    #[arg(long, value_name = "RUN_ID")]
-    pub resume: Option<String>,
-
-    /// Approve a pending human-in-the-loop DAG node ID.
-    #[arg(long, value_name = "NODE_ID")]
-    pub approve: Option<String>,
+pub struct DagArgs {
+    #[command(subcommand)]
+    pub command: DagCommand,
 }
 
-/// Reserved Phase 4 arguments for `sahasra exec`.
+/// Subcommands under `sahasra dag`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum DagCommand {
+    /// Execute a petgraph workflow DAG manifest (`.toml` or `.json`).
+    Run(DagRunArgs),
+
+    /// Inspect the current status of a workflow DAG run.
+    Status {
+        /// Workflow DAG run identifier.
+        run_id: String,
+    },
+
+    /// List workflow DAG runs known to `sahasrad`.
+    List,
+
+    /// Approve or reject a pending human-in-the-loop approval gate node.
+    Approve(DagApproveArgs),
+}
+
+/// Arguments for `sahasra dag run`.
 #[derive(Args, Debug, Clone)]
-pub struct ExecArgs {
-    /// Target Enclave name.
+pub struct DagRunArgs {
+    /// Path to a workflow DAG manifest file (`.toml` or `.json`).
+    pub manifest: PathBuf,
+
+    /// Override default Enclave for nodes that do not specify one.
     #[arg(long, value_name = "ENCLAVE")]
     pub enclave: Option<String>,
 
-    /// Optional existing Hand ID.
-    #[arg(long, value_name = "HAND")]
-    pub hand: Option<String>,
+    /// Maximum number of DAG nodes executed concurrently.
+    #[arg(long, value_name = "N")]
+    pub max_parallel: Option<usize>,
+}
+
+/// Arguments for `sahasra dag approve`.
+#[derive(Args, Debug, Clone)]
+pub struct DagApproveArgs {
+    /// Workflow DAG run identifier.
+    pub run_id: String,
+
+    /// Pending approval gate node identifier.
+    #[arg(long, value_name = "NODE_ID")]
+    pub node: String,
+
+    /// Reject the pending approval gate instead of approving it.
+    #[arg(long)]
+    pub reject: bool,
+
+    /// Optional reviewer note recorded in audit logs.
+    #[arg(long, value_name = "TEXT")]
+    pub note: Option<String>,
+}
+
+/// Arguments for `sahasra exec`.
+#[derive(Args, Debug, Clone)]
+pub struct ExecArgs {
+    /// Target Enclave name (defaults to `default`).
+    #[arg(long, default_value = "default", value_name = "ENCLAVE")]
+    pub enclave: String,
+
+    /// Maximum execution time in seconds before terminating the subprocess.
+    #[arg(long, value_name = "SECS")]
+    pub timeout_secs: Option<u64>,
+
+    /// Preview the resolved command and Enclave environment without spawning a process.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Explicit HTTP/SOCKS proxy address overriding daemon discovery.
+    #[arg(long, value_name = "ADDR")]
+    pub proxy: Option<String>,
 
     /// Command and arguments executed inside the Enclave (`-- <cmd> [args...]`).
-    #[arg(last = true)]
+    #[arg(last = true, required = true)]
     pub command: Vec<String>,
 }
 
-/// Reserved Phase 4 arguments for `sahasra env`.
-#[derive(Args, Debug, Clone)]
-pub struct EnvArgs {
-    /// Target Enclave name.
-    pub name: Option<String>,
-
-    /// Target shell dialect (`zsh`, `bash`, `fish`).
-    #[arg(long, value_name = "SHELL")]
-    pub shell: Option<String>,
+/// Supported target shell dialects for `sahasra env`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliShellKind {
+    /// POSIX Bash (`export KEY='...'`).
+    #[default]
+    Bash,
+    /// Zsh (`export KEY='...'`).
+    Zsh,
+    /// Fish shell (`set -gx KEY '...'`).
+    Fish,
+    /// PowerShell (`$env:KEY = '...'`).
+    #[value(name = "powershell", alias = "pwsh")]
+    Powershell,
 }
 
-/// Reserved Phase 6 arguments for `sahasra sync`.
+/// Arguments for `sahasra env`.
+#[derive(Args, Debug, Clone)]
+pub struct EnvArgs {
+    /// Target Enclave name (defaults to `default`).
+    #[arg(long, default_value = "default", value_name = "ENCLAVE")]
+    pub enclave: String,
+
+    /// Target shell dialect (`bash`, `zsh`, `fish`, or `powershell`).
+    #[arg(long, value_enum, default_value_t = CliShellKind::Bash)]
+    pub shell: CliShellKind,
+
+    /// Explicit HTTP/SOCKS proxy address overriding daemon discovery.
+    #[arg(long, value_name = "ADDR")]
+    pub proxy: Option<String>,
+}
+
+/// Arguments for `sahasra sync`.
 #[derive(Args, Debug, Clone)]
 pub struct SyncArgs {
-    /// Comma-separated Hand IDs to synchronize.
-    #[arg(long, value_delimiter = ',', value_name = "HANDS")]
-    pub hands: Vec<String>,
+    #[command(subcommand)]
+    pub command: SyncCommand,
+}
 
+/// Subcommands under `sahasra sync`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum SyncCommand {
+    /// Create a Multi-Cursor synchronization group.
+    Create(SyncCreateArgs),
+
+    /// List Multi-Cursor synchronization groups.
+    List,
+
+    /// Broadcast a semantic action across a synchronization group.
+    Broadcast(SyncBroadcastArgs),
+}
+
+/// Arguments for `sahasra sync create`.
+#[derive(Args, Debug, Clone)]
+pub struct SyncCreateArgs {
     /// Leader Hand ID broadcasting human input events.
-    #[arg(long, value_name = "HAND")]
-    pub leader: Option<String>,
+    #[arg(long, value_name = "HAND_ID")]
+    pub leader: String,
+
+    /// Comma-separated follower Hand IDs to synchronize.
+    #[arg(long, value_delimiter = ',', required = true, value_name = "HANDS")]
+    pub followers: Vec<String>,
 
     /// Randomized action jitter in milliseconds.
     #[arg(long, value_name = "MS")]
-    pub jitter: Option<u64>,
+    pub jitter_ms: Option<u64>,
+}
 
-    /// Template variables TOML file for per-Hand expansion.
-    #[arg(long, value_name = "FILE")]
-    pub vars: Option<PathBuf>,
+/// Arguments for `sahasra sync broadcast`.
+#[derive(Args, Debug, Clone)]
+pub struct SyncBroadcastArgs {
+    /// Target synchronization group identifier.
+    pub group_id: String,
+
+    /// Semantic action to broadcast (e.g. `click`, `type`, `navigate`).
+    #[arg(long, value_name = "ACTION")]
+    pub action: String,
+
+    /// Optional target selector or compact element handle.
+    #[arg(long, value_name = "SELECTOR")]
+    pub target: Option<String>,
+
+    /// Optional per-follower template payload.
+    #[arg(long, value_name = "TEMPLATE")]
+    pub template: Option<String>,
 }
 
 /// Parses `--ram-budget` values specified as raw MiB (`2048`) or unit-suffixed (`2048MiB`, `4GiB`).
@@ -731,7 +864,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_mcp_and_print_config_and_reserved_commands() {
+    fn parses_mcp_and_print_config() {
         let mcp_run = Cli::try_parse_from([
             "sahasra",
             "mcp",
@@ -766,18 +899,271 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
 
-        // All 4 reserved Phase 4-6 commands parse cleanly with global --json
-        for argv in [
-            &["sahasra", "--json", "orchestrate", "--dag", "wf.toml"][..],
-            &["sahasra", "exec", "--enclave", "dev", "--json", "--", "ls"][..],
-            &["sahasra", "env", "dev", "--shell", "zsh", "--json"][..],
-            &[
-                "sahasra", "sync", "--hands", "h1,h2", "--leader", "h1", "--json",
-            ][..],
-        ] {
-            let parsed = Cli::try_parse_from(argv).unwrap();
-            assert!(parsed.json);
+    #[test]
+    fn parses_hand_hibernate_and_migrate_flags() {
+        let hib = Cli::try_parse_from([
+            "sahasra",
+            "hand",
+            "hibernate",
+            "h1",
+            "--reason",
+            "memory pressure",
+        ])
+        .unwrap();
+        match hib.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Hibernate { hand, reason },
+            }) => {
+                assert_eq!(hand, "h1");
+                assert_eq!(reason.as_deref(), Some("memory pressure"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let hib_plain = Cli::try_parse_from(["sahasra", "hand", "hibernate", "h2"]).unwrap();
+        match hib_plain.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Hibernate { hand, reason },
+            }) => {
+                assert_eq!(hand, "h2");
+                assert!(reason.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mig = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "hand",
+            "migrate",
+            "h1",
+            "--to",
+            "eco",
+            "--engine",
+            "obscura",
+            "--reason",
+            "idle savings",
+        ])
+        .unwrap();
+        assert!(mig.json);
+        match mig.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Migrate(args),
+            }) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.to, CliEngineMode::Eco);
+                assert_eq!(args.engine.as_deref(), Some("obscura"));
+                assert_eq!(args.reason.as_deref(), Some("idle savings"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_dag_subcommands_and_orchestrate_alias() {
+        let run = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "dag",
+            "run",
+            "workflow.toml",
+            "--enclave",
+            "research",
+            "--max-parallel",
+            "4",
+        ])
+        .unwrap();
+        assert!(run.json);
+        match run.command {
+            Command::Dag(DagArgs {
+                command: DagCommand::Run(args),
+            }) => {
+                assert_eq!(args.manifest, PathBuf::from("workflow.toml"));
+                assert_eq!(args.enclave.as_deref(), Some("research"));
+                assert_eq!(args.max_parallel, Some(4));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `orchestrate` remains a visible alias for `dag`.
+        let alias =
+            Cli::try_parse_from(["sahasra", "orchestrate", "run", "workflow.json"]).unwrap();
+        match alias.command {
+            Command::Dag(DagArgs {
+                command: DagCommand::Run(args),
+            }) => {
+                assert_eq!(args.manifest, PathBuf::from("workflow.json"));
+                assert!(args.enclave.is_none());
+                assert!(args.max_parallel.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let status = Cli::try_parse_from(["sahasra", "dag", "status", "run-42"]).unwrap();
+        match status.command {
+            Command::Dag(DagArgs {
+                command: DagCommand::Status { run_id },
+            }) => assert_eq!(run_id, "run-42"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let list = Cli::try_parse_from(["sahasra", "dag", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Dag(DagArgs {
+                command: DagCommand::List
+            })
+        ));
+
+        let approve = Cli::try_parse_from([
+            "sahasra",
+            "dag",
+            "approve",
+            "run-42",
+            "--node",
+            "gate-1",
+            "--reject",
+            "--note",
+            "manual deny",
+        ])
+        .unwrap();
+        match approve.command {
+            Command::Dag(DagArgs {
+                command: DagCommand::Approve(args),
+            }) => {
+                assert_eq!(args.run_id, "run-42");
+                assert_eq!(args.node, "gate-1");
+                assert!(args.reject);
+                assert_eq!(args.note.as_deref(), Some("manual deny"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_exec_and_env_subcommands() {
+        let exec_cmd = Cli::try_parse_from([
+            "sahasra",
+            "exec",
+            "--enclave",
+            "dev",
+            "--timeout-secs",
+            "30",
+            "--dry-run",
+            "--proxy",
+            "127.0.0.1:8888",
+            "--json",
+            "--",
+            "curl",
+            "-s",
+            "https://example.com",
+        ])
+        .unwrap();
+        assert!(exec_cmd.json);
+        match exec_cmd.command {
+            Command::Exec(args) => {
+                assert_eq!(args.enclave, "dev");
+                assert_eq!(args.timeout_secs, Some(30));
+                assert!(args.dry_run);
+                assert_eq!(args.proxy.as_deref(), Some("127.0.0.1:8888"));
+                assert_eq!(args.command, vec!["curl", "-s", "https://example.com"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let env_fish = Cli::try_parse_from([
+            "sahasra",
+            "env",
+            "--enclave",
+            "staging",
+            "--shell",
+            "fish",
+            "--proxy",
+            "http://127.0.0.1:9000",
+            "--json",
+        ])
+        .unwrap();
+        assert!(env_fish.json);
+        match env_fish.command {
+            Command::Env(args) => {
+                assert_eq!(args.enclave, "staging");
+                assert_eq!(args.shell, CliShellKind::Fish);
+                assert_eq!(args.proxy.as_deref(), Some("http://127.0.0.1:9000"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let env_pwsh = Cli::try_parse_from(["sahasra", "env", "--shell", "pwsh"]).unwrap();
+        match env_pwsh.command {
+            Command::Env(args) => {
+                assert_eq!(args.enclave, "default");
+                assert_eq!(args.shell, CliShellKind::Powershell);
+                assert!(args.proxy.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_sync_subcommands() {
+        let sync_create = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "sync",
+            "create",
+            "--leader",
+            "h1",
+            "--followers",
+            "h2,h3",
+            "--jitter-ms",
+            "120",
+        ])
+        .unwrap();
+        assert!(sync_create.json);
+        match sync_create.command {
+            Command::Sync(SyncArgs {
+                command: SyncCommand::Create(args),
+            }) => {
+                assert_eq!(args.leader, "h1");
+                assert_eq!(args.followers, vec!["h2", "h3"]);
+                assert_eq!(args.jitter_ms, Some(120));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let sync_list = Cli::try_parse_from(["sahasra", "sync", "list"]).unwrap();
+        assert!(matches!(
+            sync_list.command,
+            Command::Sync(SyncArgs {
+                command: SyncCommand::List
+            })
+        ));
+
+        let sync_bc = Cli::try_parse_from([
+            "sahasra",
+            "sync",
+            "broadcast",
+            "grp-1",
+            "--action",
+            "type",
+            "--target",
+            "@h1:e4",
+            "--template",
+            "{{email}}",
+        ])
+        .unwrap();
+        match sync_bc.command {
+            Command::Sync(SyncArgs {
+                command: SyncCommand::Broadcast(args),
+            }) => {
+                assert_eq!(args.group_id, "grp-1");
+                assert_eq!(args.action, "type");
+                assert_eq!(args.target.as_deref(), Some("@h1:e4"));
+                assert_eq!(args.template.as_deref(), Some("{{email}}"));
+            }
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 }

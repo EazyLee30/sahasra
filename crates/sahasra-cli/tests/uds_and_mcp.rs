@@ -16,7 +16,9 @@ use sahasra_cli::error::{
     CliError, EXIT_BUDGET_REJECTED, EXIT_DAEMON_UNREACHABLE, EXIT_ENGINE_TIMEOUT,
     EXIT_LICENSE_REQUIRED, EXIT_NOT_FOUND, EXIT_OK, EXIT_POLICY_OR_TAKEOVER, EXIT_USAGE_OR_CONFIG,
 };
-use sahasra_cli::mcp::{MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, serve_io};
+use sahasra_cli::mcp::{
+    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE456_TOOL_NAMES, serve_io,
+};
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_cli::top::TopSnapshot;
 use sahasra_core::{
@@ -734,24 +736,8 @@ async fn daemon_client_maps_error_envelopes_and_unreachable_socket_exit_codes() 
 }
 
 #[tokio::test]
-async fn cli_execute_handles_reserved_commands_eco_rejection_and_live_commands() {
+async fn cli_execute_handles_eco_rejection_and_live_commands() {
     let out_json = OutputConfig::new(true, false, true);
-
-    // Reserved Phase 4-6 commands exit with code 2 and structured NOT_IMPLEMENTED_IN_MVP JSON
-    for argv in [
-        &["sahasra", "--json", "orchestrate", "--dag", "wf.toml"][..],
-        &["sahasra", "--json", "exec", "--enclave", "dev", "--", "ls"][..],
-        &["sahasra", "--json", "env", "dev"][..],
-        &["sahasra", "--json", "sync", "--hands", "h1,h2"][..],
-    ] {
-        let cli = Cli::try_parse_from(argv).unwrap();
-        let err = sahasra_cli::execute(cli, out_json).await.unwrap_err();
-        assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
-        let rendered = format_error(out_json, &err);
-        let parsed: Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(parsed["ok"], false);
-        assert_eq!(parsed["error"]["code"], "NOT_IMPLEMENTED_IN_MVP");
-    }
 
     // `--engine eco` rejected with exit code 2 without contacting daemon
     let server = MockUdsServer::start("cliexec");
@@ -764,6 +750,10 @@ async fn cli_execute_handles_reserved_commands_eco_rejection_and_live_commands()
     let eco_err = sahasra_cli::execute(eco_cli, out_json).await.unwrap_err();
     assert_eq!(eco_err.exit_code(), EXIT_USAGE_OR_CONFIG);
     assert_eq!(eco_err.to_error_body().code, "ENGINE_NOT_ENABLED_IN_MVP");
+    let eco_rendered = format_error(out_json, &eco_err);
+    let eco_parsed: Value = serde_json::from_str(&eco_rendered).unwrap();
+    assert_eq!(eco_parsed["ok"], false);
+    assert_eq!(eco_parsed["error"]["code"], "ENGINE_NOT_ENABLED_IN_MVP");
     assert!(server.state.lock().await.requests.is_empty());
 
     // Live `start` (idempotent when daemon already running), `hand create`, `top --json`, `swarm`, `mcp print-config`
@@ -935,9 +925,18 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 14);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(tool_names, MVP_TOOL_NAMES);
+    assert_eq!(tool_names, ALL_TOOL_NAMES);
+    for name in MVP_TOOL_NAMES {
+        assert!(tool_names.contains(&name), "missing MVP tool `{name}`");
+    }
+    for name in PHASE456_TOOL_NAMES {
+        assert!(
+            tool_names.contains(&name),
+            "missing Phase 4-6 tool `{name}`"
+        );
+    }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
     }

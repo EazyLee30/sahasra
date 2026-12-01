@@ -1,4 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 10 Sahasra MVP tools (`docs/05` §3).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 14 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::cli::McpClientKind;
-use crate::client::DaemonClient;
+use crate::client::{DaemonClient, DagApproveRequest, DagRunRequest, MigrateHandRequest};
 use crate::error::CliError;
 
 /// MCP JSON-RPC protocol revision negotiated during `initialize`.
@@ -32,6 +33,28 @@ pub const MVP_TOOL_NAMES: [&str; 10] = [
     "swarm_status",
     "hand_request_takeover",
     "hand_close",
+];
+
+/// Canonical names of the 4 Phase 4–6 MCP tools.
+pub const PHASE456_TOOL_NAMES: [&str; 4] =
+    ["hand_hibernate", "hand_migrate", "dag_run", "dag_approve"];
+
+/// Canonical names of all 14 Sahasra MCP tools (10 MVP + 4 Phase 4–6).
+pub const ALL_TOOL_NAMES: [&str; 14] = [
+    "hand_create",
+    "hand_list",
+    "hand_navigate",
+    "hand_snapshot",
+    "hand_act",
+    "hand_batch",
+    "swarm_run",
+    "swarm_status",
+    "hand_request_takeover",
+    "hand_close",
+    "hand_hibernate",
+    "hand_migrate",
+    "dag_run",
+    "dag_approve",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -205,7 +228,7 @@ async fn handle_raw_frame(
     let response = match req.method.as_str() {
         "initialize" => handle_initialize(&id, &req.params, config, client),
         "ping" => jsonrpc_ok(&id, &json!({})),
-        "tools/list" => jsonrpc_ok(&id, &json!({ "tools": mvp_tool_definitions() })),
+        "tools/list" => jsonrpc_ok(&id, &json!({ "tools": all_tool_definitions() })),
         "tools/call" => handle_tools_call(&id, &req.params, config, client).await,
         other => jsonrpc_error(&id, -32_601, &format!("Method not found: `{other}`")),
     };
@@ -254,7 +277,7 @@ async fn handle_tools_call(
     let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, -32_602, "tools/call requires string `params.name`");
     };
-    if !MVP_TOOL_NAMES.contains(&tool_name) {
+    if !ALL_TOOL_NAMES.contains(&tool_name) {
         return jsonrpc_error(id, -32_602, &format!("Unknown MCP tool `{tool_name}`"));
     }
 
@@ -291,6 +314,10 @@ async fn handle_tools_call(
         "swarm_status" => call_swarm_status(&args, client).await,
         "hand_request_takeover" => call_hand_request_takeover(&args, config, client).await,
         "hand_close" => call_hand_close(&args, config, client).await,
+        "hand_hibernate" => call_hand_hibernate(&args, config, client).await,
+        "hand_migrate" => call_hand_migrate(&args, config, client).await,
+        "dag_run" => call_dag_run(&args, config, client).await,
+        "dag_approve" => call_dag_approve(&args, client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -787,6 +814,212 @@ async fn call_hand_close(
     serde_json::to_value(hand).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
 }
 
+async fn call_hand_hibernate(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let hand_id = required_str(args, "hand_id", None)?;
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let hand = client
+        .hibernate_hand_with_reason(hand_id, reason)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    serde_json::to_value(hand).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+}
+
+async fn call_hand_migrate(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let hand_id = required_str(args, "hand_id", None)?;
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+
+    let mode_str = args
+        .get("to")
+        .or_else(|| args.get("target_mode"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error(
+                "missing required string argument `to` (or `target_mode`); expected `eco` or `full`",
+                Some(hand_id),
+            )
+        })?;
+    let target_mode = match mode_str.to_ascii_lowercase().as_str() {
+        "eco" => EngineMode::Eco,
+        "full" => EngineMode::Full,
+        other => {
+            return Err(invalid_arg_error(
+                &format!("invalid target engine mode `{other}`; expected `eco` or `full`"),
+                Some(hand_id),
+            ));
+        }
+    };
+
+    let target_engine = args
+        .get("engine")
+        .or_else(|| args.get("target_engine"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let reason = args
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let req = MigrateHandRequest {
+        target_mode,
+        target_engine,
+        reason,
+    };
+    let resp = client
+        .migrate_hand(hand_id, &req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+}
+
+async fn call_dag_run(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let enclave = args
+        .get("enclave")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    if !config.is_enclave_allowed(&enclave) {
+        return Err(policy_forbidden_enclave(&enclave, None));
+    }
+
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp-dag")
+        .to_owned();
+
+    let max_parallel = match args.get("max_parallel") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    invalid_arg_error("`max_parallel` must be a positive integer", None)
+                })?;
+            if parsed == 0 {
+                return Err(invalid_arg_error("`max_parallel` must be at least 1", None));
+            }
+            Some(parsed)
+        }
+    };
+
+    let nodes = args
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| invalid_arg_error("`dag_run` requires a `nodes` array", None))?;
+    if nodes.is_empty() {
+        return Err(invalid_arg_error(
+            "`nodes` must contain at least one DAG node",
+            None,
+        ));
+    }
+
+    for node in nodes {
+        if let Some(node_enclave) = node
+            .get("enclave")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !config.is_enclave_allowed(node_enclave)
+        {
+            return Err(policy_forbidden_enclave(node_enclave, None));
+        }
+        if let Some(kind_enclave) = node
+            .get("kind")
+            .and_then(|kind| kind.get("enclave"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && !config.is_enclave_allowed(kind_enclave)
+        {
+            return Err(policy_forbidden_enclave(kind_enclave, None));
+        }
+    }
+
+    let req = DagRunRequest {
+        name,
+        enclave: Some(enclave),
+        max_parallel,
+        nodes: nodes.clone(),
+    };
+    let run = client
+        .create_dag_run(&req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(run).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+async fn call_dag_approve(
+    args: &Value,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let run_id = required_str(args, "run_id", None)?;
+    let node_id = args
+        .get("node_id")
+        .or_else(|| args.get("node"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error(
+                "missing required string argument `node_id` (or `node`)",
+                None,
+            )
+        })?
+        .to_owned();
+    let approved = match args.get("approved") {
+        None | Some(Value::Null) => true,
+        Some(raw) => raw
+            .as_bool()
+            .ok_or_else(|| invalid_arg_error("`approved` must be a boolean", None))?,
+    };
+    let note = args
+        .get("note")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let req = DagApproveRequest {
+        node_id,
+        approved,
+        note,
+    };
+    let run = client
+        .approve_dag_node(run_id, &req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(run).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
 fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpToolErrorPayload> {
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
@@ -1064,6 +1297,80 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     let mut defs = hand_core_tool_definitions();
     defs.extend(action_and_swarm_tool_definitions());
     defs
+}
+
+/// Returns the JSON Schema definitions for all 14 Sahasra MCP tools (10 MVP + 4 Phase 4–6).
+pub fn all_tool_definitions() -> Vec<Value> {
+    let mut defs = mvp_tool_definitions();
+    defs.extend(phase456_tool_definitions());
+    defs
+}
+
+fn phase456_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "hand_hibernate",
+            "description": "Save a Session Resume checkpoint and hibernate an active Hand to reclaim memory.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "reason": { "type": "string", "description": "Optional human-readable hibernation reason recorded in audit logs" }
+                },
+                "required": ["hand_id"]
+            }
+        }),
+        json!({
+            "name": "hand_migrate",
+            "description": "Live-migrate a Hand between browser engine modes (`eco` / `full`) while preserving session state.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "to": { "type": "string", "enum": ["eco", "full"], "description": "Target engine mode (`eco` or `full`)" },
+                    "target_mode": { "type": "string", "enum": ["eco", "full"], "description": "Alias for `to`" },
+                    "engine": { "type": "string", "description": "Optional target browser engine driver (chromium, obscura, moli, lightpanda, camoufox)" },
+                    "target_engine": { "type": "string", "description": "Alias for `engine`" },
+                    "reason": { "type": "string", "description": "Optional human-readable migration reason recorded in audit logs" }
+                },
+                "required": ["hand_id", "to"]
+            }
+        }),
+        json!({
+            "name": "dag_run",
+            "description": "Submit a petgraph hybrid Browser + CLI DAG workflow run for bounded parallel execution.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "default": "mcp-dag", "description": "Human-readable workflow run name" },
+                    "enclave": { "type": "string", "default": "default", "description": "Default Enclave name for workflow nodes" },
+                    "max_parallel": { "type": "integer", "minimum": 1, "description": "Maximum concurrently executing DAG nodes" },
+                    "nodes": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "object" },
+                        "description": "Ordered DAG node specifications"
+                    }
+                },
+                "required": ["nodes"]
+            }
+        }),
+        json!({
+            "name": "dag_approve",
+            "description": "Approve or reject a paused human-in-the-loop gate node in a DAG workflow run.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string", "description": "Target DAG workflow run identifier" },
+                    "node_id": { "type": "string", "description": "Target pending gate node identifier" },
+                    "node": { "type": "string", "description": "Alias for `node_id`" },
+                    "approved": { "type": "boolean", "default": true, "description": "Whether to approve (true) or reject (false) the gate node" },
+                    "note": { "type": "string", "description": "Optional approval or rejection note recorded in audit logs" }
+                },
+                "required": ["run_id", "node_id"]
+            }
+        }),
+    ]
 }
 
 fn hand_core_tool_definitions() -> Vec<Value> {
