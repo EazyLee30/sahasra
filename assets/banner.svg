@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1440" height="460" viewBox="0 0 1440 460" role="img" aria-labelledby="title desc">
+<title id="title">Sahasra — One calm central mind. A thousand isolated hands.</title>
+<desc id="desc">Local-first agent browser runtime and control plane written in Rust. A golden central-mind emblem beside a live 3x2 Swarm Grid showing concurrent browser and CLI hands with virtual cursors and zero-restart human takeover.</desc>
+<defs>
+  <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+    <path d="M32 0H0V32" fill="none" stroke="#252c36" stroke-opacity=".55"/>
+  </pattern>
+  <radialGradient id="glow" cx="0.52" cy="0.48" r="0.52">
+    <stop offset="0" stop-color="#e8b65a" stop-opacity=".13"/>
+    <stop offset="0.6" stop-color="#58c7bc" stop-opacity=".05"/>
+    <stop offset="1" stop-color="#0b0d11" stop-opacity="0"/>
+  </radialGradient>
+  <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0" stop-color="#f6d88b"/>
+    <stop offset="1" stop-color="#c9923d"/>
+  </linearGradient>
+</defs>
+
+<!-- Background & architectural frame -->
+<rect width="1440" height="460" fill="#0b0d11"/>
+<rect x="720" width="720" height="460" fill="url(#grid)"/>
+<path d="M64 56h1312M64 404h1312" stroke="#1e242e"/>
+
+<!-- Eyebrow -->
+<text x="66" y="38" fill="#8b96a6" font-family="sans-serif" font-size="12" letter-spacing="3">LOCAL-FIRST · MULTI-ENGINE · AGENT-AGNOSTIC</text>
+
+<!-- Brand emblem (78x78) + Wordmark -->
+<g transform="translate(64 84)">
+  <rect width="78" height="78" rx="18" fill="#131720" stroke="#2e3644"/>
+  <!-- Outer fanning rays (Thousand Hands) -->
+  <g stroke="url(#gold)" stroke-linecap="round" stroke-width="2.2" opacity=".78">
+    <path d="M39 11v8"/>
+    <path d="M39 59v8"/>
+    <path d="M11 39h8"/>
+    <path d="M59 39h8"/>
+    <path d="M19.2 19.2l5.7 5.7"/>
+    <path d="M53.1 53.1l5.7 5.7"/>
+    <path d="M58.8 19.2l-5.7 5.7"/>
+    <path d="M24.9 53.1l-5.7 5.7"/>
+  </g>
+  <!-- Secondary finer hand-rays -->
+  <g stroke="#e8b65a" stroke-linecap="round" stroke-width="1.3" opacity=".42">
+    <path d="M28.3 13.1l2.4 5.9"/>
+    <path d="M49.7 13.1l-2.4 5.9"/>
+    <path d="M13.1 28.3l5.9 2.4"/>
+    <path d="M64.9 28.3l-5.9 2.4"/>
+    <path d="M13.1 49.7l5.9-2.4"/>
+    <path d="M64.9 49.7l-5.9-2.4"/>
+    <path d="M28.3 64.9l2.4-5.9"/>
+    <path d="M49.7 64.9l-2.4-5.9"/>
+  </g>
+  <!-- Calm Central Mind + Eye in Palm -->
+  <circle cx="39" cy="39" r="15" fill="#0d1117" stroke="url(#gold)" stroke-width="2"/>
+  <path d="M27.5 39c3.2-5.4 7.4-8 11.5-8s8.3 2.6 11.5 8c-3.2 5.4-7.4 8-11.5 8s-8.3-2.6-11.5-8Z" fill="none" stroke="#f6d88b" stroke-width="1.6"/>
+  <circle cx="39" cy="39" r="3.6" fill="#58c7bc"/>
+</g>
+
+<text x="162" y="140" fill="#f1efe9" font-family="sans-serif" font-size="58" font-weight="600" letter-spacing="-2">Sahasra</text>
+<text x="394" y="138" fill="#8b96a6" font-family="sans-serif" font-size="22" font-weight="400" letter-spacing="2">千手</text>
+
+<!-- Editorial Serif Headline -->
+<text x="68" y="222" fill="#e6e4dc" font-family="Georgia,serif" font-size="37">One calm central mind.</text>
+<text x="68" y="268" fill="#e6e4dc" font-family="Georgia,serif" font-size="37">A thousand isolated hands.</text>
+<text x="70" y="325" fill="#8f9aa9" font-family="sans-serif" font-size="16">Local-first agent browser runtime, swarm control deck, and unified CLI execution.</text>
+
+<!-- Right schematic: Live Swarm Grid Control Deck -->
+<g transform="translate(766 72)">
+  <rect x="-16" y="-8" width="636" height="324" fill="url(#glow)"/>
+
+  <!-- Control Deck shell -->
+  <rect x="0" y="0" width="610" height="316" rx="10" fill="#11151d" stroke="#29313e"/>
+  <path d="M0 38h610M0 280h610" stroke="#222935"/>
+
+  <!-- Top telemetry header -->
+  <circle cx="20" cy="19" r="4" fill="#58c7bc"/>
+  <text x="32" y="23" fill="#cfd6e0" font-family="monospace" font-size="11" letter-spacing="1.2">SAHASRAD ONLINE</text>
+  <text x="278" y="23" fill="#8b96a6" font-family="monospace" font-size="10.5">HANDS <tspan fill="#f1efe9">06/12</tspan></text>
+  <text x="394" y="23" fill="#8b96a6" font-family="monospace" font-size="10.5">RAM <tspan fill="#58c7bc">486 MB</tspan></text>
+  <rect x="506" y="10" width="88" height="18" rx="4" fill="#18212b" stroke="#2c3a49"/>
+  <text x="550" y="22" fill="#9fb0c4" font-family="monospace" font-size="9.5" text-anchor="middle">MCP · UDS</text>
+
+  <!-- Row 1: H01, H02, H03 (TAKEOVER) -->
+  <!-- H01 GitHub -->
+  <g transform="translate(16 52)">
+    <rect width="184" height="100" rx="6" fill="#0d1118" stroke="#273140"/>
+    <path d="M0 22h184" stroke="#1e2632"/>
+    <circle cx="12" cy="11" r="2.8" fill="#58c7bc"/>
+    <text x="22" y="14.5" fill="#d9e0ea" font-family="monospace" font-size="10">H01 · GitHub</text>
+    <text x="174" y="14.5" fill="#6d7a8c" font-family="monospace" font-size="9" text-anchor="end">FULL</text>
+    <path d="M14 38h92M14 52h132M14 66h78" stroke="#263345" stroke-width="3" stroke-linecap="round"/>
+    <!-- Virtual cursor 1 -->
+    <circle cx="118" cy="52" r="9" fill="none" stroke="#58c7bc" stroke-opacity=".35"/>
+    <path d="M118 52l4 13 3-4.5 5-1.5-12-7Z" fill="#58c7bc"/>
+    <rect x="14" y="78" width="70" height="13" rx="3" fill="#132629"/>
+    <text x="20" y="87.5" fill="#58c7bc" font-family="monospace" font-size="8.5">@h1:e14 act</text>
+  </g>
+
+  <!-- H02 arXiv -->
+  <g transform="translate(213 52)">
+    <rect width="184" height="100" rx="6" fill="#0d1118" stroke="#273140"/>
+    <path d="M0 22h184" stroke="#1e2632"/>
+    <circle cx="12" cy="11" r="2.8" fill="#7aa6f7"/>
+    <text x="22" y="14.5" fill="#d9e0ea" font-family="monospace" font-size="10">H02 · arXiv</text>
+    <text x="174" y="14.5" fill="#6d7a8c" font-family="monospace" font-size="9" text-anchor="end">ECO</text>
+    <path d="M14 38h120M14 52h104M14 66h140" stroke="#263345" stroke-width="3" stroke-linecap="round"/>
+    <!-- Virtual cursor 2 -->
+    <circle cx="136" cy="64" r="9" fill="none" stroke="#7aa6f7" stroke-opacity=".35"/>
+    <path d="M136 64l4 13 3-4.5 5-1.5-12-7Z" fill="#7aa6f7"/>
+    <rect x="14" y="78" width="76" height="13" rx="3" fill="#162136"/>
+    <text x="20" y="87.5" fill="#7aa6f7" font-family="monospace" font-size="8.5">extract diff</text>
+  </g>
+
+  <!-- H03 Notion (Highlighted TAKEOVER) -->
+  <g transform="translate(410 52)">
+    <rect width="184" height="100" rx="6" fill="#17140d" stroke="#e8b65a" stroke-width="1.5"/>
+    <path d="M0 22h184" stroke="#3c3019"/>
+    <circle cx="12" cy="11" r="2.8" fill="#e8b65a"/>
+    <text x="22" y="14.5" fill="#f6d88b" font-family="monospace" font-size="10">H03 · Notion</text>
+    <rect x="122" y="4.5" width="56" height="13" rx="3" fill="#3a2d13"/>
+    <text x="150" y="13.8" fill="#f6d88b" font-family="monospace" font-size="8" text-anchor="middle">TAKEOVER</text>
+    <path d="M14 38h112M14 52h86" stroke="#47381f" stroke-width="3" stroke-linecap="round"/>
+    <rect x="14" y="59" width="74" height="16" rx="3" fill="#2c2210" stroke="#e8b65a" stroke-opacity=".8"/>
+    <text x="51" y="70" fill="#f6d88b" font-family="monospace" font-size="8.5" text-anchor="middle">Approve</text>
+    <!-- Human cursor -->
+    <circle cx="88" cy="70" r="10" fill="none" stroke="#f6d88b" stroke-opacity=".45"/>
+    <path d="M88 70l4 13 3-4.5 5-1.5-12-7Z" fill="#f6d88b"/>
+    <text x="14" y="91" fill="#c7a25a" font-family="monospace" font-size="8.5">Esc to hand back</text>
+  </g>
+
+  <!-- Row 2: H04, H05, H06 (CLI Hand) -->
+  <!-- H04 Docs -->
+  <g transform="translate(16 164)">
+    <rect width="184" height="100" rx="6" fill="#0d1118" stroke="#273140"/>
+    <path d="M0 22h184" stroke="#1e2632"/>
+    <circle cx="12" cy="11" r="2.8" fill="#7cd992"/>
+    <text x="22" y="14.5" fill="#d9e0ea" font-family="monospace" font-size="10">H04 · API Spec</text>
+    <text x="174" y="14.5" fill="#6d7a8c" font-family="monospace" font-size="9" text-anchor="end">ECO</text>
+    <path d="M14 38h136M14 52h94M14 66h118" stroke="#263345" stroke-width="3" stroke-linecap="round"/>
+    <path d="M104 42l4 13 3-4.5 5-1.5-12-7Z" fill="#7cd992"/>
+    <rect x="14" y="78" width="76" height="13" rx="3" fill="#13271a"/>
+    <text x="20" y="87.5" fill="#7cd992" font-family="monospace" font-size="8.5">snapshot ok</text>
+  </g>
+
+  <!-- H05 Deploy -->
+  <g transform="translate(213 164)">
+    <rect width="184" height="100" rx="6" fill="#0d1118" stroke="#273140"/>
+    <path d="M0 22h184" stroke="#1e2632"/>
+    <circle cx="12" cy="11" r="2.8" fill="#c792ea"/>
+    <text x="22" y="14.5" fill="#d9e0ea" font-family="monospace" font-size="10">H05 · Staging</text>
+    <text x="174" y="14.5" fill="#6d7a8c" font-family="monospace" font-size="9" text-anchor="end">FULL</text>
+    <path d="M14 38h86M14 52h138M14 66h102" stroke="#263345" stroke-width="3" stroke-linecap="round"/>
+    <path d="M142 50l4 13 3-4.5 5-1.5-12-7Z" fill="#c792ea"/>
+    <rect x="14" y="78" width="76" height="13" rx="3" fill="#23192e"/>
+    <text x="20" y="87.5" fill="#c792ea" font-family="monospace" font-size="8.5">observe 3fps</text>
+  </g>
+
+  <!-- H06 CLI Hand -->
+  <g transform="translate(410 164)">
+    <rect width="184" height="100" rx="6" fill="#0d1118" stroke="#314252"/>
+    <path d="M0 22h184" stroke="#1e2632"/>
+    <circle cx="12" cy="11" r="2.8" fill="#58c7bc"/>
+    <text x="22" y="14.5" fill="#d9e0ea" font-family="monospace" font-size="10">H06 · CLI Hand</text>
+    <text x="174" y="14.5" fill="#58c7bc" font-family="monospace" font-size="9" text-anchor="end">EXEC</text>
+    <text x="14" y="40" fill="#8b96a6" font-family="monospace" font-size="9.5">$ sahasra exec</text>
+    <text x="24" y="54" fill="#cfd6e0" font-family="monospace" font-size="9.5">--enclave work</text>
+    <text x="24" y="68" fill="#58c7bc" font-family="monospace" font-size="9.5">-- claude -p …</text>
+    <rect x="14" y="78" width="84" height="13" rx="3" fill="#132629"/>
+    <text x="20" y="87.5" fill="#58c7bc" font-family="monospace" font-size="8.5">shared enclave</text>
+  </g>
+
+  <!-- Bottom Swarm progress strip -->
+  <text x="16" y="302" fill="#9fb0c4" font-family="monospace" font-size="10.5" letter-spacing="1">SWARM / market-brief</text>
+  <rect x="206" y="295" width="328" height="6" rx="3" fill="#1e2633"/>
+  <rect x="206" y="295" width="262" height="6" rx="3" fill="url(#gold)"/>
+  <text x="594" y="302" fill="#f6d88b" font-family="monospace" font-size="10.5" text-anchor="end">24 / 30</text>
+</g>
+
+<!-- Footer meta bar -->
+<text x="68" y="434" fill="#8591a1" font-family="sans-serif" font-size="11" letter-spacing="1.5">RUST 2024 + TAURI 2</text>
+<text x="282" y="434" fill="#8591a1" font-family="sans-serif" font-size="11" letter-spacing="1.5">SWARM GRID + MULTI-CURSOR</text>
+<text x="546" y="434" fill="#8591a1" font-family="sans-serif" font-size="11" letter-spacing="1.5">ZERO-RESTART TAKEOVER</text>
+<text x="1376" y="434" fill="#e8b65a" font-family="sans-serif" font-size="12" text-anchor="end">Sahasra · 千手</text>
+</svg>
