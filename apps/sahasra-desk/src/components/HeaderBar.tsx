@@ -1,4 +1,5 @@
 import type {
+  ConnectionMode,
   DaemonConnectionState,
   DataSourceMode,
   Edition,
@@ -11,9 +12,11 @@ import { isTauriRuntime, type DaemonClientConfig } from '../lib/daemon-client';
 export interface HeaderBarProps {
   health: HealthResponse;
   connectionState: DaemonConnectionState;
+  connectionMode: ConnectionMode;
   runningCount: number;
   takeoverCount: number;
   hibernatedCount: number;
+  eventCount: number;
   edition: Edition;
   gridLayout: GridLayout;
   dataSourceMode: DataSourceMode;
@@ -24,6 +27,8 @@ export interface HeaderBarProps {
   onDaemonConfigChange: (config: DaemonClientConfig) => void;
   onRetryLive: () => void;
   onOpenCommercialDrawer: () => void;
+  onOpenSwarmLauncher: () => void;
+  onOpenEventTimeline: () => void;
 }
 
 const GRID_LAYOUTS: readonly GridLayout[] = ['2x2', '3x2', '3x3'];
@@ -84,9 +89,11 @@ function SahasraEmblem() {
 export function HeaderBar({
   health,
   connectionState,
+  connectionMode,
   runningCount,
   takeoverCount,
   hibernatedCount,
+  eventCount,
   edition,
   gridLayout,
   dataSourceMode,
@@ -97,43 +104,57 @@ export function HeaderBar({
   onDaemonConfigChange,
   onRetryLive,
   onOpenCommercialDrawer,
+  onOpenSwarmLauncher,
+  onOpenEventTimeline,
 }: HeaderBarProps) {
   const ramPct = Math.round(health.ram_budget.ratio * 100);
   const ramWatermark = health.ram_budget.watermark;
   const activeTotal = runningCount + takeoverCount;
+  const isTauri = isTauriRuntime();
 
   const statusMeta = (() => {
-    switch (connectionState) {
-      case 'online':
-        return {
-          pillClass: 'status-pill--online',
-          dotClass: 'status-dot--jade',
-          label: `SAHASRAD ONLINE · ${health.latency_ms.toFixed(1)}ms`,
-          transport: health.transport === 'tauri_ipc' ? 'UDS · IPC' : 'LOOPBACK',
-        };
-      case 'reconnecting':
-        return {
-          pillClass: 'status-pill--reconnecting',
-          dotClass: 'status-dot--amber',
-          label: 'SAHASRAD CONNECTING…',
-          transport: isTauriRuntime() ? 'UDS · IPC' : 'LOOPBACK',
-        };
-      case 'offline':
-        return {
-          pillClass: 'status-pill--offline',
-          dotClass: 'status-dot--crimson',
-          label: 'SAHASRAD OFFLINE',
-          transport: 'NO LINK',
-        };
-      case 'demo':
-      default:
-        return {
-          pillClass: 'status-pill--demo',
-          dotClass: 'status-dot--jade',
-          label: 'SAHASRAD DEMO · 0.4ms',
-          transport: 'MCP · UDS',
-        };
+    if (connectionMode === 'live-tauri') {
+      return {
+        pillClass: 'status-pill--online',
+        dotClass: 'status-dot--jade',
+        label: `LIVE · TAURI UDS · ${health.latency_ms.toFixed(1)}ms`,
+        transport: 'UDS · IPC',
+      };
     }
+
+    if (connectionMode === 'live-http') {
+      return {
+        pillClass: 'status-pill--online',
+        dotClass: 'status-dot--jade',
+        label: `LIVE · HTTP · ${health.latency_ms.toFixed(1)}ms`,
+        transport: 'LOOPBACK',
+      };
+    }
+
+    if (connectionState === 'reconnecting') {
+      return {
+        pillClass: 'status-pill--reconnecting',
+        dotClass: 'status-dot--amber',
+        label: 'CONNECTING…',
+        transport: isTauri ? 'TAURI UDS' : 'HTTP',
+      };
+    }
+
+    if (dataSourceMode === 'live' && connectionState === 'offline') {
+      return {
+        pillClass: 'status-pill--fallback',
+        dotClass: 'status-dot--amber',
+        label: 'DEMO · SIM',
+        transport: 'OFFLINE FALLBACK',
+      };
+    }
+
+    return {
+      pillClass: 'status-pill--demo',
+      dotClass: 'status-dot--jade',
+      label: `DEMO · SIM · ${health.latency_ms.toFixed(1)}ms`,
+      transport: 'LOCAL FIXTURE',
+    };
   })();
 
   return (
@@ -205,6 +226,25 @@ export function HeaderBar({
         <div className="header-controls">
           <button
             type="button"
+            className="btn btn--gold btn--xs header-action-btn"
+            onClick={onOpenSwarmLauncher}
+            title="Launch a parallel Swarm Run"
+          >
+            + Swarm Run
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--xs header-action-btn"
+            onClick={onOpenEventTimeline}
+            title="Open Event & Audit Timeline (shortcut: e)"
+          >
+            <span>Events</span>
+            <span className="header-count-badge">{eventCount}</span>
+          </button>
+
+          <button
+            type="button"
             className={`edition-pill edition-pill--${edition}`}
             onClick={onOpenCommercialDrawer}
             title="Inspect Open-Core edition capabilities and offline license status"
@@ -253,7 +293,7 @@ export function HeaderBar({
       {dataSourceMode === 'live' && (
         <div className="live-config-bar">
           <div className="live-config-fields">
-            {isTauriRuntime() ? (
+            {isTauri ? (
               <span className="live-config-label">
                 Native Tauri UDS Bridge → <code>{health.socket_path}</code>
               </span>
@@ -289,18 +329,24 @@ export function HeaderBar({
 
           {liveError ? (
             <div className="live-config-fields">
-              <span className="live-error-note">{liveError}</span>
+              <span className="live-fallback-note" role="status">
+                Daemon offline — running interactive DEMO · SIM fallback ({liveError})
+              </span>
               <button
                 type="button"
                 className="btn btn--xs"
                 onClick={() => onDataSourceModeChange('demo')}
               >
-                Return to Demo
+                Stay in Demo
               </button>
             </div>
           ) : (
             <span className="live-config-label">
-              Connected to local control plane (zero public TCP exposure).
+              {connectionMode === 'live-tauri'
+                ? 'Connected via local Tauri UDS IPC (zero public TCP exposure).'
+                : connectionMode === 'live-http'
+                  ? 'Connected via local loopback HTTP + WebSocket event stream.'
+                  : 'Probing local sahasrad control plane…'}
             </span>
           )}
         </div>

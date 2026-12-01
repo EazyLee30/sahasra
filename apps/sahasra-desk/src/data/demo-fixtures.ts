@@ -1,10 +1,13 @@
 import type {
+  AuditRecordDto,
   DaemonEvent,
   Edition,
   EntitlementCapability,
   HandSummary,
   HealthResponse,
   LicenseStatusResponse,
+  MultiCursorGroupDto,
+  SwarmRunDto,
   SwarmSummary,
 } from '../types/control-plane';
 
@@ -148,6 +151,19 @@ export function editionDisplayName(edition: Edition): string {
       return 'Team';
     case 'cloud_hybrid':
       return 'Cloud Hybrid';
+  }
+}
+
+export function editionMaxSwarmConcurrency(edition: Edition): number {
+  switch (edition) {
+    case 'community':
+      return 6;
+    case 'pro':
+      return 12;
+    case 'team':
+      return 24;
+    case 'cloud_hybrid':
+      return 64;
   }
 }
 
@@ -533,6 +549,7 @@ export function computeDemoHealth(hands: HandSummary[], edition: Edition): Healt
 
   return {
     status: 'ok',
+    daemon_connected: false,
     daemon_version: '0.1.0-alpha',
     pid: 48210,
     uptime_sec: 4328,
@@ -602,3 +619,223 @@ export const INITIAL_DEMO_EVENTS: DaemonEvent[] = [
     },
   },
 ];
+
+/**
+ * Non-secret demo placeholders per enclave used by Multi-Cursor template preview.
+ * Real Vault secrets are resolved only inside `sahasrad` and redacted in UI telemetry.
+ */
+export const DEMO_ENCLAVE_TEMPLATE_VARS: Record<string, Record<string, string>> = {
+  default: {
+    email: 'demo-user@default.sahasra.local',
+    totp: '482910',
+    env: 'local-default',
+    handle: '@default-op',
+  },
+  research: {
+    email: 'researcher@research.sahasra.local',
+    totp: '731904',
+    env: 'research-sandbox',
+    handle: '@research-bot',
+  },
+  work: {
+    email: 'operator@work.sahasra.local',
+    totp: '604218',
+    env: 'work-supervised',
+    handle: '@work-lead',
+  },
+  staging: {
+    email: 'qa-runner@staging.sahasra.local',
+    totp: '918345',
+    env: 'staging-canary',
+    handle: '@staging-qa',
+  },
+};
+
+export const INITIAL_DEMO_AUDIT_RECORDS: AuditRecordDto[] = [
+  {
+    id: '019381a4-7b2c-7e11-9b01-4f88c2100b01',
+    timestamp: '2026-12-01T15:21:04.120Z',
+    enclave: 'research',
+    hand_id: 'h1',
+    actor: 'claude-code',
+    action: 'hand.create',
+    outcome: 'ok',
+    metadata: {
+      engine_mode: 'full',
+      interaction_mode: 'observe',
+      url: 'https://github.com/EazyLee30/sahasra/pulls',
+    },
+  },
+  {
+    id: '019381a4-7b2c-7e11-9b02-4f88c2100b02',
+    timestamp: '2026-12-01T15:22:18.450Z',
+    enclave: 'research',
+    hand_id: null,
+    actor: 'sahasra-desk',
+    action: 'swarm.launch',
+    outcome: 'ok',
+    metadata: {
+      swarm_id: 'sw_01JEV7P2',
+      name: 'market-brief',
+      concurrency: 6,
+      total_tasks: 30,
+      engine_mode: 'full',
+    },
+  },
+  {
+    id: '019381a4-7b2c-7e11-9b03-4f88c2100b03',
+    timestamp: '2026-12-01T15:24:00.890Z',
+    enclave: 'work',
+    hand_id: 'h8',
+    actor: 'ram-governor',
+    action: 'ram.hibernate',
+    outcome: 'hibernated',
+    metadata: {
+      checkpoint_rev: 8,
+      reclaimed_mb: 168,
+      watermark: 'soft',
+      reason: 'Idle hand evicted below 70% RAM soft watermark',
+    },
+  },
+  {
+    id: '019381a4-7b2c-7e11-9b04-4f88c2100b04',
+    timestamp: '2026-12-01T15:26:42.310Z',
+    enclave: 'research',
+    hand_id: null,
+    actor: 'sahasra-desk',
+    action: 'multi_cursor.policy_check',
+    outcome: 'allowed',
+    metadata: {
+      group_id: 'mcg_01JEV7R4',
+      follower_count: 3,
+      blocked_count: 0,
+      redacted_vars: ['email', 'totp'],
+    },
+  },
+  {
+    id: '019381a4-7b2c-7e11-9b05-4f88c2100b05',
+    timestamp: '2026-12-01T15:28:11.400Z',
+    enclave: 'work',
+    hand_id: 'h3',
+    actor: 'policy-engine',
+    action: 'policy.require_approval',
+    outcome: 'require_approval',
+    metadata: {
+      policy: 'supervised',
+      url: 'https://www.notion.so/sahasra/release-approval',
+      category: 'approval',
+      gate_rule: '*/release-approval*',
+    },
+  },
+  {
+    id: '019381a4-7b2c-7e11-9b06-4f88c2100b06',
+    timestamp: '2026-12-01T15:28:12.015Z',
+    enclave: 'work',
+    hand_id: 'h3',
+    actor: 'local-user',
+    action: 'takeover.acquire',
+    outcome: 'ok',
+    metadata: {
+      takeover_token: 'tk_01JEV8A3',
+      zero_restart: true,
+      agent_queue_depth: 2,
+    },
+  },
+];
+
+export const INITIAL_DEMO_SWARM_RUN: SwarmRunDto = {
+  swarm_id: INITIAL_DEMO_SWARM.swarm_id,
+  name: INITIAL_DEMO_SWARM.name,
+  status: INITIAL_DEMO_SWARM.status,
+  engine_mode: 'full',
+  enclave: 'research',
+  concurrency: INITIAL_DEMO_SWARM.concurrency,
+  total: INITIAL_DEMO_SWARM.total,
+  completed: INITIAL_DEMO_SWARM.completed,
+  running: INITIAL_DEMO_SWARM.running,
+  paused: INITIAL_DEMO_SWARM.paused,
+  failed: INITIAL_DEMO_SWARM.failed,
+  created_at: '2026-12-01T15:20:00Z',
+  results: [
+    {
+      task_id: 'task-24',
+      hand_id: 'h1',
+      state: 'succeeded',
+      url: 'https://github.com/EazyLee30/sahasra/pulls',
+      elapsed_ms: 4120,
+      snapshot_rev: 14,
+      output: 'Captured 12 open PR diffs and CI statuses',
+      error: null,
+    },
+    {
+      task_id: 'task-25',
+      hand_id: 'h2',
+      state: 'running',
+      url: 'https://arxiv.org/abs/2604.01942',
+      elapsed_ms: 2890,
+      snapshot_rev: 9,
+      output: 'Extracting benchmark tables from section 4',
+      error: null,
+    },
+    {
+      task_id: 'task-26',
+      hand_id: 'h3',
+      state: 'paused',
+      url: 'https://www.notion.so/sahasra/release-approval',
+      elapsed_ms: 5340,
+      snapshot_rev: 18,
+      output: 'Paused at supervised 2FA approval gate',
+      error: null,
+    },
+    {
+      task_id: 'task-27',
+      hand_id: 'h4',
+      state: 'running',
+      url: 'https://docs.rs/rmcp/latest/rmcp/',
+      elapsed_ms: 1940,
+      snapshot_rev: 11,
+      output: 'Indexing ToolRouter trait signatures',
+      error: null,
+    },
+    {
+      task_id: 'task-28',
+      hand_id: 'h5',
+      state: 'running',
+      url: 'https://staging.sahasra.internal/deploy/checks',
+      elapsed_ms: 3180,
+      snapshot_rev: 7,
+      output: 'Monitoring staging smoke check pipeline',
+      error: null,
+    },
+    {
+      task_id: 'task-29',
+      hand_id: 'h7',
+      state: 'running',
+      url: 'https://vendor-a.example.com/pricing',
+      elapsed_ms: 2410,
+      snapshot_rev: 6,
+      output: 'Comparing annual enterprise seat tiers',
+      error: null,
+    },
+    {
+      task_id: 'task-30',
+      hand_id: 'h9',
+      state: 'running',
+      url: 'https://tauri.app/release/tauri-2/',
+      elapsed_ms: 1620,
+      snapshot_rev: 4,
+      output: 'Scanning Tauri v2 IPC security notes',
+      error: null,
+    },
+  ],
+};
+
+export const INITIAL_DEMO_MULTI_CURSOR_GROUP: MultiCursorGroupDto = {
+  group_id: 'mcg_01JEV7R4',
+  leader_hand_id: 'h1',
+  follower_hand_ids: ['h1', 'h2', 'h4'],
+  sync_enabled: false,
+  jitter_ms: 60,
+  last_broadcast_at: null,
+  last_action_template: null,
+};

@@ -1,9 +1,10 @@
-import { useState, type MouseEvent } from 'react';
+import type { ReactNode } from 'react';
 import type {
   CursorColorToken,
   Edition,
   GridLayout,
   HandSummary,
+  MultiCursorGroupDto,
 } from '../types/control-plane';
 import { editionRank } from '../data/demo-fixtures';
 
@@ -17,24 +18,21 @@ export interface SwarmGridProps {
   page: number;
   totalPages: number;
   selectedHandId: string | null;
-  focusedTakeoverHand: HandSummary | null;
   allPaused: boolean;
   edition: Edition;
+  multiCursorOpen: boolean;
+  multiCursorGroup: MultiCursorGroupDto;
+  multiCursorBar?: ReactNode;
   onFilterChange: (filter: HandFilter) => void;
   onPageChange: (page: number) => void;
   onSelectHand: (handId: string) => void;
   onTakeover: (handId: string) => void;
   onResume: (handId: string, humanNote: string, refreshSnapshot: boolean) => void;
-  onDismissTakeoverModal: () => void;
   onWakeHand: (handId: string) => void;
   onTogglePauseAll: () => void;
+  onToggleMultiCursor: () => void;
+  onOpenSwarmLauncher: () => void;
   onOpenCommercialDrawer: () => void;
-}
-
-interface StageClickBurst {
-  id: number;
-  xPct: number;
-  yPct: number;
 }
 
 function formatHostPath(url: string): string {
@@ -51,7 +49,10 @@ function formatHostPath(url: string): string {
 }
 
 function statusDotClass(hand: HandSummary): string {
-  if (hand.state === 'Paused' && (hand.pause_reason === 'Takeover' || hand.pause_reason === 'Approval')) {
+  if (
+    hand.state === 'Paused' &&
+    (hand.pause_reason === 'Takeover' || hand.pause_reason === 'Approval')
+  ) {
     return 'status-dot--amber';
   }
   if (hand.state === 'Running') {
@@ -127,235 +128,6 @@ function VirtualCursor({
   );
 }
 
-interface TakeoverModalProps {
-  hand: HandSummary;
-  onResume: (handId: string, humanNote: string, refreshSnapshot: boolean) => void;
-  onDismiss: () => void;
-}
-
-function FocusedTakeoverModal({ hand, onResume, onDismiss }: TakeoverModalProps) {
-  const [humanNote, setHumanNote] = useState('');
-  const [refreshSnapshot, setRefreshSnapshot] = useState(true);
-  const [humanCursor, setHumanCursor] = useState({ xPct: 54, yPct: 56 });
-  const [bursts, setBursts] = useState<StageClickBurst[]>([]);
-  const [inputLog, setInputLog] = useState<string[]>([
-    `takeover.acquired token=${hand.takeover_token ?? 'tk_live'} zero_restart=true`,
-    `CDP Page.startScreencast profile=focus (24fps, q=80)`,
-  ]);
-
-  const appendInputEvent = (entry: string) => {
-    setInputLog((prev) => [entry, ...prev].slice(0, 10));
-  };
-
-  const handleStageMove = (event: MouseEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const xPct = ((event.clientX - rect.left) / rect.width) * 100;
-    const yPct = ((event.clientY - rect.top) / rect.height) * 100;
-    setHumanCursor({ xPct, yPct });
-  };
-
-  const handleStageClick = (event: MouseEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    const xPct = ((event.clientX - rect.left) / rect.width) * 100;
-    const yPct = ((event.clientY - rect.top) / rect.height) * 100;
-    const vx = Math.round((xPct / 100) * 1280);
-    const vy = Math.round((yPct / 100) * 720);
-    const burstId = Date.now() + Math.random();
-
-    setBursts((prev) => [...prev.slice(-4), { id: burstId, xPct, yPct }]);
-    appendInputEvent(`Input.dispatchMouseEvent click (${vx}, ${vy})`);
-  };
-
-  const handleSimulatedPageAction = (label: string, suggestedNote: string) => {
-    appendInputEvent(`human action -> "${label}" (${hand.hand_id})`);
-    if (!humanNote.trim()) {
-      setHumanNote(suggestedNote);
-    }
-  };
-
-  return (
-    <div
-      className="modal-backdrop"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="takeover-modal-title"
-    >
-      <div className="takeover-modal">
-        <div className="takeover-banner">
-          <div className="takeover-banner-left">
-            <span className="status-dot status-dot--amber" />
-            <span id="takeover-modal-title" className="takeover-banner-title">
-              HUMAN TAKEOVER ACTIVE — {hand.hand_id.toUpperCase()} · {hand.name}
-            </span>
-            <span className="takeover-banner-meta">
-              Zero-restart · {hand.chromium_pid ? `PID ${hand.chromium_pid} preserved` : 'Session preserved'} ·{' '}
-              Agent queue frozen ({hand.agent_queue_depth ?? 1} held)
-            </span>
-          </div>
-          <span className="takeover-banner-meta">
-            <span className="kbd">Esc</span> to hand back control
-          </span>
-        </div>
-
-        <div className="takeover-body">
-          <div className="takeover-canvas-pane">
-            <div className="takeover-address-bar">
-              <span>{hand.url}</span>
-              <span>
-                rev #{hand.snapshot_rev} · {engineBadgeLabel(hand.engine_mode)} · {hand.enclave}
-              </span>
-            </div>
-
-            <div
-              className="takeover-interactive-stage"
-              onMouseMove={handleStageMove}
-              onClick={handleStageClick}
-            >
-              <div className="stage-mock-page">
-                <span className="stage-mock-eyebrow">
-                  Live CDP Screencast Focus Viewport ({hand.policy})
-                </span>
-                <h3 className="stage-mock-heading">{hand.title}</h3>
-                <p className="stage-mock-desc">
-                  {hand.takeover_reason ||
-                    'Move pointer or click anywhere on this focus canvas to verify zero-restart human input forwarding while the external Agent command queue stays cleanly frozen.'}
-                </p>
-                <div className="stage-mock-actions">
-                  <button
-                    type="button"
-                    className="btn btn--gold"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSimulatedPageAction(
-                        'Approve & Confirm',
-                        'Approval completed in focus viewport; safe to continue'
-                      );
-                    }}
-                  >
-                    Approve &amp; Continue
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--jade"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSimulatedPageAction(
-                        'Complete 2FA Verification',
-                        '2FA login verified; redirected to workspace'
-                      );
-                    }}
-                  >
-                    Simulate 2FA Passed
-                  </button>
-                </div>
-              </div>
-
-              {bursts.map((burst) => (
-                <span
-                  key={burst.id}
-                  className="stage-click-ripple"
-                  style={{ left: `${burst.xPct}%`, top: `${burst.yPct}%` }}
-                />
-              ))}
-
-              <VirtualCursor
-                xPct={humanCursor.xPct}
-                yPct={humanCursor.yPct}
-                colorToken="amber"
-                label={`Human · ${hand.hand_id}`}
-              />
-            </div>
-          </div>
-
-          <aside className="takeover-inspector" aria-label="Takeover session telemetry">
-            <div>
-              <h4 className="inspector-section-title">Session Invariants</h4>
-              <div className="inspector-kv-list">
-                <div className="inspector-kv">
-                  <span className="inspector-k">Hand ID</span>
-                  <span className="inspector-v">{hand.hand_id}</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">State</span>
-                  <span className="inspector-v">Paused (Takeover)</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">Engine</span>
-                  <span className="inspector-v">{engineBadgeLabel(hand.engine_mode)}</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">Enclave</span>
-                  <span className="inspector-v">{hand.enclave}</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">RSS Footprint</span>
-                  <span className="inspector-v">{hand.rss_mb} MB</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">Snapshot Rev</span>
-                  <span className="inspector-v">rev #{hand.snapshot_rev}</span>
-                </div>
-                <div className="inspector-kv">
-                  <span className="inspector-k">Agent Owner</span>
-                  <span className="inspector-v">{hand.agent_label ?? 'mcp-client'}</span>
-                </div>
-              </div>
-            </div>
-
-            <div>
-              <h4 className="inspector-section-title">Input Forward Telemetry</h4>
-              <div className="cdp-log">
-                {inputLog.map((line, index) => (
-                  <div
-                    key={`${line}-${index}`}
-                    className={index === 0 ? 'cdp-log-entry' : undefined}
-                  >
-                    {line}
-                  </div>
-                ))}
-              </div>
-            </div>
-          </aside>
-        </div>
-
-        <div className="takeover-footer">
-          <div className="handoff-input-group">
-            <input
-              type="text"
-              className="handoff-input"
-              value={humanNote}
-              onChange={(e) => setHumanNote(e.target.value)}
-              placeholder='Optional handoff note for Agent (e.g. "2FA completed, now on dashboard")'
-              aria-label="Handoff note for agent"
-            />
-            <label className="checkbox-label">
-              <input
-                type="checkbox"
-                checked={refreshSnapshot}
-                onChange={(e) => setRefreshSnapshot(e.target.checked)}
-              />
-              <span>Refresh AXTree (+1 rev)</span>
-            </label>
-          </div>
-
-          <div className="card-actions">
-            <button type="button" className="btn" onClick={onDismiss}>
-              Keep Frozen
-            </button>
-            <button
-              type="button"
-              className="btn btn--gold"
-              onClick={() => onResume(hand.hand_id, humanNote, refreshSnapshot)}
-            >
-              Resume Agent (Esc)
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 export function SwarmGrid({
   hands,
   visibleHands,
@@ -364,17 +136,20 @@ export function SwarmGrid({
   page,
   totalPages,
   selectedHandId,
-  focusedTakeoverHand,
   allPaused,
   edition,
+  multiCursorOpen,
+  multiCursorGroup,
+  multiCursorBar,
   onFilterChange,
   onPageChange,
   onSelectHand,
   onTakeover,
   onResume,
-  onDismissTakeoverModal,
   onWakeHand,
   onTogglePauseAll,
+  onToggleMultiCursor,
+  onOpenSwarmLauncher,
   onOpenCommercialDrawer,
 }: SwarmGridProps) {
   const takeoverTotal = hands.filter(
@@ -385,6 +160,8 @@ export function SwarmGrid({
 
   const hasPro = editionRank(edition) >= editionRank('pro');
   const hasTeam = editionRank(edition) >= editionRank('team');
+  const syncEnabled = multiCursorGroup.sync_enabled;
+  const showSyncMarkers = multiCursorOpen || syncEnabled;
 
   return (
     <>
@@ -429,14 +206,23 @@ export function SwarmGrid({
         <div className="toolbar-right">
           <button
             type="button"
-            className="tier-preview-chip"
-            onClick={onOpenCommercialDrawer}
-            title="Semantic multi-cursor sync preview (Pro edition)"
+            className={`tier-preview-chip ${
+              multiCursorOpen || syncEnabled ? 'tier-preview-chip--active' : ''
+            }`}
+            onClick={onToggleMultiCursor}
+            aria-expanded={multiCursorOpen}
+            title="Toggle Semantic Multi-Cursor broadcast toolbar"
           >
             <span>Multi-Cursor Sync</span>
-            <span className={`tier-tag ${hasPro ? 'tier-tag--unlocked' : 'tier-tag--pro'}`}>
-              {hasPro ? 'READY' : 'PRO'}
-            </span>
+            {syncEnabled ? (
+              <span className="tier-tag tier-tag--sync-on">
+                SYNC · {multiCursorGroup.follower_hand_ids.length}
+              </span>
+            ) : (
+              <span className={`tier-tag ${hasPro ? 'tier-tag--unlocked' : 'tier-tag--pro'}`}>
+                {hasPro ? 'READY' : 'PRO'}
+              </span>
+            )}
           </button>
 
           <button
@@ -485,20 +271,31 @@ export function SwarmGrid({
         </div>
       </section>
 
+      {multiCursorBar}
+
       {visibleHands.length === 0 ? (
         <div className="empty-grid-state">
           <h3 className="empty-grid-title">No Hands match the current filter</h3>
           <p className="empty-grid-desc">
-            Switch back to All Hands or launch a new Hand via{' '}
+            Switch back to All Hands, launch a parallel Swarm Run, or create a Hand via{' '}
             <code>sahasra hand create --name research</code>.
           </p>
-          <button
-            type="button"
-            className="btn btn--gold"
-            onClick={() => onFilterChange('all')}
-          >
-            Show All Hands
-          </button>
+          <div className="card-actions">
+            <button
+              type="button"
+              className="btn btn--gold"
+              onClick={() => onFilterChange('all')}
+            >
+              Show All Hands
+            </button>
+            <button
+              type="button"
+              className="btn btn--jade"
+              onClick={onOpenSwarmLauncher}
+            >
+              + Launch Swarm Run
+            </button>
+          </div>
         </div>
       ) : (
         <section
@@ -513,6 +310,10 @@ export function SwarmGrid({
             const isHibernated = hand.state === 'Hibernated';
             const isCli = hand.engine_mode === 'cli';
             const isSelected = selectedHandId === hand.hand_id;
+            const isSyncLeader =
+              showSyncMarkers && multiCursorGroup.leader_hand_id === hand.hand_id;
+            const isSyncFollower =
+              showSyncMarkers && multiCursorGroup.follower_hand_ids.includes(hand.hand_id);
 
             return (
               <article
@@ -541,6 +342,11 @@ export function SwarmGrid({
                   </div>
 
                   <div className="hand-card-badges">
+                    {isSyncLeader ? (
+                      <span className="sync-member-pill sync-member-pill--leader">LEADER</span>
+                    ) : isSyncFollower ? (
+                      <span className="sync-member-pill">SYNC</span>
+                    ) : null}
                     {isTakeover && <span className="takeover-pill">TAKEOVER</span>}
                     <span className={`engine-badge engine-badge--${hand.engine_mode}`}>
                       {engineBadgeLabel(hand.engine_mode)}
@@ -586,7 +392,9 @@ export function SwarmGrid({
                   ) : isHibernated ? (
                     <div className="hibernated-viewport">
                       <span className="hibernated-badge">HIBERNATED</span>
-                      <span>Session Resume checkpoint rev #{hand.checkpoint_rev ?? hand.snapshot_rev}</span>
+                      <span>
+                        Session Resume checkpoint rev #{hand.checkpoint_rev ?? hand.snapshot_rev}
+                      </span>
                       <span style={{ fontSize: '10px', color: 'var(--text-dim)' }}>
                         Process terminated · RAM freed
                       </span>
@@ -682,14 +490,6 @@ export function SwarmGrid({
             );
           })}
         </section>
-      )}
-
-      {focusedTakeoverHand && (
-        <FocusedTakeoverModal
-          hand={focusedTakeoverHand}
-          onResume={onResume}
-          onDismiss={onDismissTakeoverModal}
-        />
       )}
     </>
   );
