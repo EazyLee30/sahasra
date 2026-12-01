@@ -1,0 +1,75 @@
+# Sahasra Enclave Configuration — Autonomous Work & Research
+# Copy to: ~/.sahasra/enclaves/work/enclave.toml
+# Schema validated by `sahasra_core::config::EnclaveConfig` (deny_unknown_fields).
+
+schema_version = 1
+
+[enclave]
+name = "work"
+description = "Autonomous research and engineering enclave with L2 domain allow/deny controls and metadata-only audit logging"
+tags = ["work", "research", "autonomous"]
+locale = "en-US"
+timezone = "UTC"
+# Optional APFS/FICLONE copy-on-write base profile to clone on first bootstrap:
+# cow_clone_from = "default"
+
+[engine]
+# Two-dimensional execution: Engine Mode ("full" | "eco") x Interaction Mode ("headless" | "observe" | "takeover")
+engine_mode = "full"
+driver = "chromium"
+interaction_mode = "headless"
+# Cross-engine migration policy (Phase 5 Eco <-> Full): "allow_best_effort" | "require_full_from_start" | "forbid"
+migration_policy = "allow_best_effort"
+ram_limit_mb = 1024
+idle_hibernate_secs = 600
+pin = false
+
+[network]
+# Honest layered isolation:
+# - "l1"           : Loopback proxy multiplexer + unified CLI env injection (application layer)
+# - "l2"           : L1 + remote DNS, WebRTC non-proxied UDP restriction, domain gates, metadata audit (application/proxy layer)
+# - "l3_linux"     : Linux Network Namespace + nftables fail-closed containment (Linux only)
+# - "l3_container" : Container network isolation with UDS proxy bridge
+isolation_level = "l2"
+routing_mode = "direct"
+# When routing_mode = "proxy", upstream_proxy_ref is required and must use a `vault://...` secret reference:
+# upstream_proxy_ref = "vault://proxies/work-egress"
+strict_isolation = false
+# Public static asset cache (`Cache-Control: public, immutable` only); automatically disabled when strict_isolation = true.
+shared_asset_cache = true
+disable_non_proxied_udp = true
+preflight_check = false
+allow_domains = [
+  "example.com",
+  "*.example.com",
+  "github.com",
+  "*.github.com",
+  "*.github.io",
+  "docs.rs",
+  "*.docs.rs",
+  "rust-lang.org",
+  "*.rust-lang.org",
+  "playwright.dev",
+  "pptr.dev",
+  "modelcontextprotocol.io",
+  "tauri.app",
+]
+# deny_domains always takes precedence over allow_domains (case-insensitive glob match).
+deny_domains = [
+  "*.internal.local",
+  "metadata.google.internal",
+  "169.254.169.254",
+]
+# Metadata-only audit logging ("metadata" | "off") — never performs HTTPS MITM payload interception.
+audit_log = "metadata"
+
+[policy]
+# Authorized external MCP agents and Swarm workers may operate freely within RAM and network rules.
+mode = "autonomous"
+pause_on_urls = []
+pause_on_actions = []
+allow_multi_cursor = false
+allow_multi_cursor_under_strict_isolation = false
+# Optional secret slot bindings (plaintext secrets are rejected; only `vault://...` references are valid):
+# [policy.vault_slots]
+# api_token = "vault://enclaves/work/api-token"

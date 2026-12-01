@@ -1,0 +1,62 @@
+# Sahasra Enclave Configuration — Supervised Production Operations
+# Copy to: ~/.sahasra/enclaves/supervised-ops/enclave.toml
+# Schema validated by `sahasra_core::config::EnclaveConfig` (deny_unknown_fields).
+#
+# In `supervised` mode, external agents run autonomously until navigating to a URL matching
+# `pause_on_urls` or attempting an action in `pause_on_actions`, at which point `sahasrad`
+# pauses the Hand for Zero-restart Takeover or explicit human approval.
+
+schema_version = 1
+
+[enclave]
+name = "supervised-ops"
+description = "Supervised operations enclave pausing external agents before checkout, billing, auth, or destructive actions"
+tags = ["ops", "supervised", "human-in-the-loop"]
+locale = "en-US"
+timezone = "UTC"
+
+[engine]
+# Require Full Chromium from launch so Zero-restart Takeover is immediately available without engine migration.
+engine_mode = "full"
+driver = "chromium"
+interaction_mode = "observe"
+migration_policy = "require_full_from_start"
+ram_limit_mb = 1024
+idle_hibernate_secs = 900
+pin = false
+
+[network]
+isolation_level = "l2"
+routing_mode = "direct"
+strict_isolation = true
+# Always effectively disabled while strict_isolation = true.
+shared_asset_cache = false
+disable_non_proxied_udp = true
+preflight_check = false
+allow_domains = []
+deny_domains = [
+  "*.internal.local",
+  "metadata.google.internal",
+  "169.254.169.254",
+]
+audit_log = "metadata"
+
+[policy]
+mode = "supervised"
+# `*` / `?` glob patterns triggering PolicyDecision::RequireApproval for non-human callers.
+pause_on_urls = [
+  "*checkout*",
+  "*billing*",
+  "*login*",
+  "*2fa*",
+]
+pause_on_actions = [
+  "submit",
+  "delete",
+]
+# Keep multi-cursor broadcast disabled for sensitive operations enclaves.
+allow_multi_cursor = false
+allow_multi_cursor_under_strict_isolation = false
+
+[policy.vault_slots]
+ops_email = "vault://enclaves/supervised-ops/email"
