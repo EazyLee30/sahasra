@@ -1,0 +1,716 @@
+{
+  "schemaVersion": 1,
+  "mode": "synthetic-harness",
+  "disclaimer": "IRON RULE WARNING (docs/04-project-plan-and-roadmap.md §4.1): Measurements in synthetic-harness mode come from an offline local fixture server and protocol microbenchmark harness — NOT a real Chromium, Obscura, Moli, or Lightpanda browser engine. These results validate harness determinism, offline token-compression fixtures, and gate-evaluation logic only, and MUST NOT be quoted externally as real browser engine performance claims.",
+  "gitSha": "10ea487f51ef",
+  "measuredAt": "2026-12-01T14:12:28.098Z",
+  "environment": {
+    "os": "darwin 27.0.0",
+    "arch": "arm64",
+    "bunVersion": "1.3.11",
+    "cpuCount": 10,
+    "totalMemoryMb": 24576
+  },
+  "summary": {
+    "total": 7,
+    "passed": 7,
+    "warned": 0,
+    "failed": 0,
+    "skipped": 0,
+    "overallStatus": "PASS"
+  },
+  "gates": [
+    {
+      "gateId": "BG-01",
+      "name": "Cold Start Latency",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "chromium_cdp_ready_p95_ms",
+          "label": "Chromium CDP Ready (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 1500,
+          "warnTarget": 1200,
+          "measured": 0.11,
+          "status": "PASS",
+          "message": "PASS: measured 0.11 ms meets target (<= 1500 ms)."
+        },
+        {
+          "metric": "eco_speedup_ratio",
+          "label": "Eco Engine Speedup Ratio",
+          "unit": "x",
+          "comparator": "gte",
+          "target": 3,
+          "warnTarget": 3.5,
+          "measured": 1100.79,
+          "status": "PASS",
+          "message": "PASS: measured 1100.79 x meets target (>= 3 x)."
+        },
+        {
+          "metric": "first_snapshot_p95_ms",
+          "label": "First Compact Snapshot (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 2500,
+          "warnTarget": 2000,
+          "measured": 0.38,
+          "status": "PASS",
+          "message": "PASS: measured 0.38 ms meets target (<= 2500 ms)."
+        }
+      ],
+      "metrics": {
+        "chromium_cdp_ready_p95_ms": {
+          "metric": "chromium_cdp_ready_p95_ms",
+          "value": 0.11,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.1,
+          "p95": 0.11,
+          "p99": 0.11,
+          "note": "Offline fixture /health + synthetic CDP handshake parse"
+        },
+        "eco_speedup_ratio": {
+          "metric": "eco_speedup_ratio",
+          "value": 1100.79,
+          "unit": "x",
+          "samples": 5,
+          "note": "Synthetic full-AXTree pipeline (21.02 ms) vs eco compact-line scan (0.02 ms)"
+        },
+        "first_snapshot_p95_ms": {
+          "metric": "first_snapshot_p95_ms",
+          "value": 0.38,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.29,
+          "p95": 0.38,
+          "p99": 0.39,
+          "note": "Offline /docs + /spa fetch + AXTree parse + handle extraction"
+        }
+      },
+      "notes": [
+        "Synthetic harness (Chromium Full vs Eco Engine spawn & first snapshot latency): offline fixture HTTP + JSON protocol handshake only; does not launch real Chromium/Obscura/Moli processes."
+      ],
+      "durationMs": 137.15
+    },
+    {
+      "gateId": "BG-02",
+      "name": "Concurrent Hand Memory & RAM Governor",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "single_hand_delta_rss_mb",
+          "label": "Single Hand Marginal RSS",
+          "unit": "MiB",
+          "comparator": "lte",
+          "target": 350,
+          "warnTarget": 250,
+          "measured": 0.33,
+          "status": "PASS",
+          "message": "PASS: measured 0.33 MiB meets target (<= 350 MiB)."
+        },
+        {
+          "metric": "governor_overshoot_pct",
+          "label": "RAM Governor Peak Overshoot",
+          "unit": "%",
+          "comparator": "lte",
+          "target": 15,
+          "warnTarget": 10,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 % meets target (<= 15 %)."
+        },
+        {
+          "metric": "governor_response_ms",
+          "label": "RAM Governor Intervention Latency",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 5000,
+          "warnTarget": 3000,
+          "measured": 0.04,
+          "status": "PASS",
+          "message": "PASS: measured 0.04 ms meets target (<= 5000 ms)."
+        },
+        {
+          "metric": "eco_to_full_rss_ratio_pct",
+          "label": "Eco vs Full Steady-State RSS Ratio",
+          "unit": "%",
+          "comparator": "lte",
+          "target": 35,
+          "warnTarget": 30,
+          "measured": 0.27,
+          "status": "PASS",
+          "message": "PASS: measured 0.27 % meets target (<= 35 %)."
+        },
+        {
+          "metric": "oom_kills",
+          "label": "OOM Kill Count",
+          "unit": "count",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 count meets target (== 0 count)."
+        }
+      ],
+      "metrics": {
+        "single_hand_delta_rss_mb": {
+          "metric": "single_hand_delta_rss_mb",
+          "value": 0.33,
+          "unit": "MiB",
+          "samples": 6,
+          "note": "Harness state buffer footprint across 6 simulated hands"
+        },
+        "governor_overshoot_pct": {
+          "metric": "governor_overshoot_pct",
+          "value": 0,
+          "unit": "%",
+          "samples": 5,
+          "note": "24-task admission queue under 2048 MiB simulated cap"
+        },
+        "governor_response_ms": {
+          "metric": "governor_response_ms",
+          "value": 0.04,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.04,
+          "p95": 0.04,
+          "p99": 0.04,
+          "note": "Simulated RAM Governor queue admission & idle eviction decision loop"
+        },
+        "eco_to_full_rss_ratio_pct": {
+          "metric": "eco_to_full_rss_ratio_pct",
+          "value": 0.27,
+          "unit": "%",
+          "samples": 6,
+          "note": "Compact Eco state (5589 B) vs Full DOM/AX/Frame state (2055068 B)"
+        },
+        "oom_kills": {
+          "metric": "oom_kills",
+          "value": 0,
+          "unit": "count",
+          "samples": 5
+        }
+      },
+      "notes": [
+        "Synthetic harness: measures Bun process RSS delta, in-memory state footprints, and simulated RAM Governor admission control (not real Chromium multi-process trees)."
+      ],
+      "durationMs": 6.75
+    },
+    {
+      "gateId": "BG-03",
+      "name": "Session Resume — Hibernation & Wake Cycle",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "hibernated_child_processes",
+          "label": "Hibernated Child Process Count",
+          "unit": "count",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 count meets target (== 0 count)."
+        },
+        {
+          "metric": "hibernated_child_rss_mb",
+          "label": "Hibernated Child Residual RSS",
+          "unit": "MiB",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 MiB meets target (== 0 MiB)."
+        },
+        {
+          "metric": "resume_full_p95_ms",
+          "label": "Full Engine Resume Latency (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 2500,
+          "warnTarget": 2000,
+          "measured": 0.29,
+          "status": "PASS",
+          "message": "PASS: measured 0.29 ms meets target (<= 2500 ms)."
+        },
+        {
+          "metric": "resume_eco_p95_ms",
+          "label": "Eco Engine Resume Latency (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 800,
+          "warnTarget": 600,
+          "measured": 0.13,
+          "status": "PASS",
+          "message": "PASS: measured 0.13 ms meets target (<= 800 ms)."
+        },
+        {
+          "metric": "cookie_url_recovery_pct",
+          "label": "Cookie & URL Recovery Rate",
+          "unit": "%",
+          "comparator": "eq",
+          "target": 100,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (== 100 %)."
+        },
+        {
+          "metric": "local_storage_recovery_pct",
+          "label": "localStorage Recovery Rate",
+          "unit": "%",
+          "comparator": "eq",
+          "target": 100,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (== 100 %)."
+        }
+      ],
+      "metrics": {
+        "hibernated_child_processes": {
+          "metric": "hibernated_child_processes",
+          "value": 0,
+          "unit": "count",
+          "samples": 5,
+          "note": "Zero child browser processes retained while checkpointed in harness"
+        },
+        "hibernated_child_rss_mb": {
+          "metric": "hibernated_child_rss_mb",
+          "value": 0,
+          "unit": "MiB",
+          "samples": 5,
+          "note": "Serialized checkpoint size: 977 bytes"
+        },
+        "resume_full_p95_ms": {
+          "metric": "resume_full_p95_ms",
+          "value": 0.29,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.27,
+          "p95": 0.29,
+          "p99": 0.29,
+          "note": "Checkpoint deserialize + /api/session cookie echo + /checkout full AXTree restore"
+        },
+        "resume_eco_p95_ms": {
+          "metric": "resume_eco_p95_ms",
+          "value": 0.13,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.08,
+          "p95": 0.13,
+          "p99": 0.14,
+          "note": "Checkpoint deserialize + /api/session cookie echo + compact snapshot restore"
+        },
+        "cookie_url_recovery_pct": {
+          "metric": "cookie_url_recovery_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5
+        },
+        "local_storage_recovery_pct": {
+          "metric": "local_storage_recovery_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5
+        }
+      },
+      "notes": [
+        "Synthetic harness: validates checkpoint serialization/deserialization and HttpOnly Set-Cookie echo against local /api/session endpoint."
+      ],
+      "durationMs": 3.42
+    },
+    {
+      "gateId": "BG-04",
+      "name": "AXTree Token Compression & Delta Diff",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "axtree_token_reduction_pct",
+          "label": "Token Reduction vs Full AXTree",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 60,
+          "warnTarget": 65,
+          "measured": 98.81,
+          "status": "PASS",
+          "message": "PASS: measured 98.81 % meets target (>= 60 %)."
+        },
+        {
+          "metric": "raw_html_token_reduction_pct",
+          "label": "Token Reduction vs Raw HTML",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 85,
+          "warnTarget": 88,
+          "measured": 94.18,
+          "status": "PASS",
+          "message": "PASS: measured 94.18 % meets target (>= 85 %)."
+        },
+        {
+          "metric": "delta_diff_reduction_pct",
+          "label": "Delta Diff Reduction vs Compact Snapshot",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 70,
+          "warnTarget": 75,
+          "measured": 82.09,
+          "status": "PASS",
+          "message": "PASS: measured 82.09 % meets target (>= 70 %)."
+        },
+        {
+          "metric": "interactive_recall_pct",
+          "label": "Interactive Element Recall",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 98,
+          "warnTarget": 99,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (>= 98 %)."
+        }
+      ],
+      "metrics": {
+        "axtree_token_reduction_pct": {
+          "metric": "axtree_token_reduction_pct",
+          "value": 98.81,
+          "unit": "%",
+          "samples": 4,
+          "p50": 98.64,
+          "p95": 99.26,
+          "note": "Mean across 4 fixture pages"
+        },
+        "raw_html_token_reduction_pct": {
+          "metric": "raw_html_token_reduction_pct",
+          "value": 94.18,
+          "unit": "%",
+          "samples": 4,
+          "p50": 94.17,
+          "p95": 96.08,
+          "note": "Mean across 4 fixture pages"
+        },
+        "delta_diff_reduction_pct": {
+          "metric": "delta_diff_reduction_pct",
+          "value": 82.09,
+          "unit": "%",
+          "samples": 4,
+          "p50": 80.19,
+          "p95": 89.73,
+          "note": "Post-interaction delta diff vs full compact snapshot"
+        },
+        "interactive_recall_pct": {
+          "metric": "interactive_recall_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 90,
+          "note": "90/90 expected interactive handles recalled"
+        }
+      },
+      "notes": [
+        "Tokenizer: approx-bpe-4char-offline (deterministic offline approximation of tiktoken o200k_base).",
+        "static-docs: HTML=4771 tok, AXTree=18855 tok, Compact=254 tok, Diff=48 tok (AX -98.65%, HTML -94.68%, Diff -81.1%, Recall 16/16)",
+        "interactive-spa: HTML=5490 tok, AXTree=25439 tok, Compact=348 tok, Diff=81 tok (AX -98.63%, HTML -93.66%, Diff -76.72%, Recall 24/24)",
+        "auth-checkout: HTML=3151 tok, AXTree=17851 tok, Compact=251 tok, Diff=52 tok (AX -98.59%, HTML -92.03%, Diff -79.28%, Recall 14/14)",
+        "high-dom-stress: HTML=17446 tok, AXTree=101569 tok, Compact=640 tok, Diff=56 tok (AX -99.37%, HTML -96.33%, Diff -91.25%, Recall 36/36)"
+      ],
+      "durationMs": 7.28
+    },
+    {
+      "gateId": "BG-05",
+      "name": "Zero-restart Takeover Frame Rate & Pause/Resume Latency",
+      "primaryMilestone": "v0.2.0-mvp",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "takeover_ttff_p95_ms",
+          "label": "Takeover Time-To-First-Frame (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 400,
+          "warnTarget": 300,
+          "measured": 0.22,
+          "status": "PASS",
+          "message": "PASS: measured 0.22 ms meets target (<= 400 ms)."
+        },
+        {
+          "metric": "focus_measured_fps",
+          "label": "Focus Takeover Measured FPS",
+          "unit": "fps",
+          "comparator": "gte",
+          "target": 20,
+          "warnTarget": 24,
+          "measured": 60,
+          "status": "PASS",
+          "message": "PASS: measured 60 fps meets target (>= 20 fps)."
+        },
+        {
+          "metric": "input_rtt_p95_ms",
+          "label": "Input Round-Trip Latency (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 120,
+          "warnTarget": 80,
+          "measured": 0.64,
+          "status": "PASS",
+          "message": "PASS: measured 0.64 ms meets target (<= 120 ms)."
+        },
+        {
+          "metric": "grid6_desk_cpu_pct",
+          "label": "6-Hand Grid Desk CPU Usage",
+          "unit": "%",
+          "comparator": "lte",
+          "target": 25,
+          "warnTarget": 20,
+          "measured": 0.14,
+          "status": "PASS",
+          "message": "PASS: measured 0.14 % meets target (<= 25 %)."
+        }
+      ],
+      "metrics": {
+        "takeover_ttff_p95_ms": {
+          "metric": "takeover_ttff_p95_ms",
+          "value": 0.22,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.2,
+          "p95": 0.22,
+          "p99": 0.23,
+          "note": "Local loopback pause + synthetic frame decode + ack roundtrip"
+        },
+        "focus_measured_fps": {
+          "metric": "focus_measured_fps",
+          "value": 60,
+          "unit": "fps",
+          "samples": 12,
+          "note": "Loopback frame pipeline raw throughput 12000 fps (capped at 60 fps display budget)"
+        },
+        "input_rtt_p95_ms": {
+          "metric": "input_rtt_p95_ms",
+          "value": 0.64,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0.13,
+          "p95": 0.64,
+          "p99": 0.64,
+          "note": "Local loopback key/pointer event dispatch + echo roundtrip"
+        },
+        "grid6_desk_cpu_pct": {
+          "metric": "grid6_desk_cpu_pct",
+          "value": 0.14,
+          "unit": "%",
+          "samples": 6,
+          "note": "Normalized across 10 CPU cores for 6-tile loopback decode pass"
+        }
+      },
+      "notes": [
+        "Synthetic harness: measures local loopback pause/resume/frame-ack transport and CPU overhead (not real CDP Page.startScreencast + Tauri WebView rendering)."
+      ],
+      "durationMs": 4.87
+    },
+    {
+      "gateId": "BG-06",
+      "name": "Engine Migration Fidelity Matrix (Eco <-> Full)",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "static_migration_success_pct",
+          "label": "Static Page Migration Success",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 98,
+          "warnTarget": 99,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (>= 98 %)."
+        },
+        {
+          "metric": "spa_route_fidelity_pct",
+          "label": "SPA Route & Storage Fidelity",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 90,
+          "warnTarget": 95,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (>= 90 %)."
+        },
+        {
+          "metric": "auth_session_retention_pct",
+          "label": "Authenticated Session Retention",
+          "unit": "%",
+          "comparator": "gte",
+          "target": 85,
+          "warnTarget": 90,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (>= 85 %)."
+        },
+        {
+          "metric": "indexeddb_warning_emitted_pct",
+          "label": "IndexedDB/SW Warning Emission Rate",
+          "unit": "%",
+          "comparator": "eq",
+          "target": 100,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (== 100 %)."
+        }
+      ],
+      "metrics": {
+        "static_migration_success_pct": {
+          "metric": "static_migration_success_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5
+        },
+        "spa_route_fidelity_pct": {
+          "metric": "spa_route_fidelity_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5,
+          "note": "Verified route query preservation + explicit js_heap_not_migrated warning"
+        },
+        "auth_session_retention_pct": {
+          "metric": "auth_session_retention_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5,
+          "note": "Verified HttpOnly session cookie roundtrip via /api/session"
+        },
+        "indexeddb_warning_emitted_pct": {
+          "metric": "indexeddb_warning_emitted_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 5,
+          "note": "Verified explicit indexeddb_not_migrated + service_worker_not_migrated warnings"
+        }
+      },
+      "notes": [
+        "Synthetic harness: exercises migration envelope serialization/restore and honest warning contracts across all 4 fixture classes (not real Eco <-> Chromium engine transfer)."
+      ],
+      "durationMs": 2.39
+    },
+    {
+      "gateId": "BG-07",
+      "name": "Proxy Enclave Leak Detection, Fail-Closed & Audit Overhead",
+      "primaryMilestone": "v0.5.0",
+      "status": "PASS",
+      "checks": [
+        {
+          "metric": "fail_closed_block_rate_pct",
+          "label": "Fail-Closed Block Rate",
+          "unit": "%",
+          "comparator": "eq",
+          "target": 100,
+          "measured": 100,
+          "status": "PASS",
+          "message": "PASS: measured 100 % meets target (== 100 %)."
+        },
+        {
+          "metric": "fail_closed_escaped_bytes",
+          "label": "Fail-Closed Escaped Direct Bytes",
+          "unit": "bytes",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 bytes meets target (== 0 bytes)."
+        },
+        {
+          "metric": "dns_leak_queries",
+          "label": "Local Plaintext DNS Leak Queries",
+          "unit": "count",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 count meets target (== 0 count)."
+        },
+        {
+          "metric": "webrtc_non_proxied_candidates",
+          "label": "WebRTC Non-Proxied ICE Candidates",
+          "unit": "count",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 count meets target (== 0 count)."
+        },
+        {
+          "metric": "strict_isolation_shared_cache_hit_pct",
+          "label": "Strict-Isolation Shared Cache Hit Rate",
+          "unit": "%",
+          "comparator": "eq",
+          "target": 0,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 % meets target (== 0 %)."
+        },
+        {
+          "metric": "audit_overhead_p95_ms",
+          "label": "Audit Pipeline Overhead (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 5,
+          "warnTarget": 3,
+          "measured": 0,
+          "status": "PASS",
+          "message": "PASS: measured 0 ms meets target (<= 5 ms)."
+        }
+      ],
+      "metrics": {
+        "fail_closed_block_rate_pct": {
+          "metric": "fail_closed_block_rate_pct",
+          "value": 100,
+          "unit": "%",
+          "samples": 10,
+          "note": "10/10 requests refused after loopback proxy stop"
+        },
+        "fail_closed_escaped_bytes": {
+          "metric": "fail_closed_escaped_bytes",
+          "value": 0,
+          "unit": "bytes",
+          "samples": 10
+        },
+        "dns_leak_queries": {
+          "metric": "dns_leak_queries",
+          "value": 0,
+          "unit": "count",
+          "samples": 1,
+          "note": "Synthetic L2 policy invariant check (remote_socks5h)"
+        },
+        "webrtc_non_proxied_candidates": {
+          "metric": "webrtc_non_proxied_candidates",
+          "value": 0,
+          "unit": "count",
+          "samples": 1,
+          "note": "Synthetic L2 policy invariant check (disable_non_proxied_udp)"
+        },
+        "strict_isolation_shared_cache_hit_pct": {
+          "metric": "strict_isolation_shared_cache_hit_pct",
+          "value": 0,
+          "unit": "%",
+          "samples": 1,
+          "note": "Verified strict_isolation=true bypasses shared public asset cache"
+        },
+        "audit_overhead_p95_ms": {
+          "metric": "audit_overhead_p95_ms",
+          "value": 0,
+          "unit": "ms",
+          "samples": 5,
+          "p50": 0,
+          "p95": 0,
+          "p99": 0,
+          "note": "JSONL audit record serialize + buffer append (6 records)"
+        }
+      },
+      "notes": [
+        "Synthetic harness: verifies local closed-port fail-closed refusal, L2 policy invariants, strict cache bypass, and JSONL audit serialization latency (not Linux NetNS/nftables packet capture)."
+      ],
+      "durationMs": 1.98
+    }
+  ]
+}

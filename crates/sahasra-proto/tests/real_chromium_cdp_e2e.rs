@@ -1,0 +1,1114 @@
+//! Real Chromium Chrome DevTools Protocol (CDP) end-to-end integration test.
+//!
+//! Spawns a genuine headless Chromium/Chrome binary with an isolated temporary
+//! `--user-data-dir`, connects [`ChromiumCdpDriver`] to a non-`devtools://`
+//! `"page"` target discovered via `/json/list`, and exercises the full
+//! [`BrowserDriver`] contract against an ephemeral local HTTP fixture server.
+//!
+//! Behavior when no Chrome/Chromium binary is installed:
+//! - If `SAHASRA_E2E_CHROME_REQUIRED=1`, the test fails loudly.
+//! - Otherwise, it prints `SKIP real_chromium_cdp_e2e: no Chrome/Chromium binary found`
+//!   and exits cleanly so browser-less CI runners remain green.
+
+use std::ffi::OsStr;
+use std::fs;
+use std::net::{SocketAddr, TcpListener as StdTcpListener};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use http_body_util::{BodyExt, Empty};
+use hyper::body::Bytes;
+use hyper_util::client::legacy::Client;
+use hyper_util::rt::TokioExecutor;
+use sahasra_core::{ActKind, ActRequest, HandId, SnapshotMode, SnapshotRequest, SnapshotResponse};
+use sahasra_proto::{
+    BrowserDriver, ChromiumCdpDriver, KeyInputEvent, MouseButton, PointerInputEvent,
+    ScreencastConfig, ScreencastFrameData,
+};
+use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+type TestError = Box<dyn std::error::Error + Send + Sync>;
+type TestResult<T = ()> = Result<T, TestError>;
+
+const CHROMIUM_BIN_ENV: &str = "SAHASRA_CHROMIUM_BIN";
+const CHROME_REQUIRED_ENV: &str = "SAHASRA_E2E_CHROME_REQUIRED";
+const INITIAL_TITLE: &str = "Sahasra Real Chromium E2E Fixture";
+const TARGET_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const TARGET_POLL_TIMEOUT: Duration = Duration::from_secs(10);
+const HTTP_POLL_REQUEST_TIMEOUT: Duration = Duration::from_millis(500);
+const PAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const PAGE_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const SCREENCAST_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+const SCREENCAST_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+
+static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+const FIXTURE_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Sahasra Real Chromium E2E Fixture</title>
+  <style>
+    body { font-family: sans-serif; margin: 24px; background: #ffffff; color: #111827; }
+    .row { margin: 12px 0; }
+    input { width: 240px; height: 32px; font-size: 14px; padding: 4px 8px; }
+    button { width: 140px; height: 36px; font-size: 14px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <h1 id="main-heading">Sahasra CDP Control Fixture</h1>
+  <div class="row">
+    <label for="promo-input">Promo Code</label>
+    <input id="promo-input" type="text" aria-label="Promo Code" placeholder="Enter code" />
+  </div>
+  <div class="row">
+    <button id="apply-btn" type="button">Apply Code</button>
+    <a id="secondary-link" href="/secondary">Secondary Page</a>
+  </div>
+  <div id="status" role="status" aria-label="Status: idle">Status: idle</div>
+  <h2 id="eval-heading">Eval Pending</h2>
+  <script>
+    (function () {
+      window.__clickCount = 0;
+      window.__pointerEvents = [];
+      window.__keyEvents = [];
+
+      const input = document.getElementById("promo-input");
+      const button = document.getElementById("apply-btn");
+      const statusEl = document.getElementById("status");
+
+      input.addEventListener("input", function () {
+        const current = input.value;
+        window.localStorage.setItem("sahasra_e2e_draft", current);
+        document.cookie = "sahasra_draft=" + encodeURIComponent(current) + "; path=/; SameSite=Lax";
+      });
+
+      button.addEventListener("click", function () {
+        window.__clickCount += 1;
+        const code = input.value || "EMPTY";
+        const msg = "Applied: " + code;
+        statusEl.textContent = msg;
+        statusEl.setAttribute("aria-label", msg);
+        document.title = msg;
+        window.localStorage.setItem("sahasra_e2e_code", code);
+        window.localStorage.setItem("sahasra_e2e_clicks", String(window.__clickCount));
+        document.cookie = "sahasra_e2e_cookie=" + encodeURIComponent(code) + "; path=/; SameSite=Lax";
+      });
+
+      document.addEventListener("mousedown", function (ev) {
+        window.__pointerEvents.push("down:" + ev.button);
+      });
+      document.addEventListener("mouseup", function (ev) {
+        window.__pointerEvents.push("up:" + ev.button);
+      });
+      document.addEventListener("wheel", function () {
+        window.__pointerEvents.push("wheel");
+      });
+      document.addEventListener("keydown", function (ev) {
+        window.__keyEvents.push("down:" + ev.key);
+      });
+    })();
+  </script>
+</body>
+</html>
+"#;
+
+const SECONDARY_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Sahasra Secondary Fixture</title>
+</head>
+<body>
+  <h1>Secondary Fixture Page</h1>
+  <a href="/">Back Home</a>
+</body>
+</html>
+"#;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChromeResolution {
+    Found(PathBuf),
+    Skip,
+}
+
+fn standard_chrome_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if cfg!(target_os = "macos") {
+        candidates.extend([
+            PathBuf::from("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+            PathBuf::from("/Applications/Chromium.app/Contents/MacOS/Chromium"),
+            PathBuf::from("/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"),
+            PathBuf::from("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
+        ]);
+    }
+    candidates.extend([
+        PathBuf::from("/usr/bin/google-chrome"),
+        PathBuf::from("/usr/bin/google-chrome-stable"),
+        PathBuf::from("/usr/bin/chromium"),
+        PathBuf::from("/usr/bin/chromium-browser"),
+        PathBuf::from("/snap/bin/chromium"),
+    ]);
+    candidates
+}
+
+const fn path_binary_names() -> &'static [&'static str] {
+    #[cfg(windows)]
+    {
+        &[
+            "chrome.exe",
+            "google-chrome.exe",
+            "chromium.exe",
+            "chromium-browser.exe",
+        ]
+    }
+    #[cfg(not(windows))]
+    {
+        &[
+            "google-chrome",
+            "google-chrome-stable",
+            "chromium",
+            "chromium-browser",
+        ]
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn discover_chrome_with(
+    env_override: Option<&OsStr>,
+    standard_candidates: &[PathBuf],
+    path_env: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(raw_env) = env_override
+        && !raw_env.to_string_lossy().trim().is_empty()
+    {
+        let candidate = PathBuf::from(raw_env);
+        return is_executable_file(&candidate).then_some(candidate);
+    }
+
+    for candidate in standard_candidates {
+        if is_executable_file(candidate) {
+            return Some(candidate.clone());
+        }
+    }
+
+    if let Some(path_var) = path_env {
+        for dir in std::env::split_paths(path_var) {
+            if dir.as_os_str().is_empty() {
+                continue;
+            }
+            for name in path_binary_names() {
+                let candidate = dir.join(name);
+                if is_executable_file(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_chrome_or_skip_with(
+    env_override: Option<&OsStr>,
+    standard_candidates: &[PathBuf],
+    path_env: Option<&OsStr>,
+    required: bool,
+) -> TestResult<ChromeResolution> {
+    if let Some(bin) = discover_chrome_with(env_override, standard_candidates, path_env) {
+        return Ok(ChromeResolution::Found(bin));
+    }
+
+    if required {
+        return Err(format!(
+            "{CHROME_REQUIRED_ENV}=1 is set, but no executable Chrome/Chromium binary was found \
+             (checked {CHROMIUM_BIN_ENV}, standard macOS/Linux paths, and PATH)"
+        )
+        .into());
+    }
+
+    Ok(ChromeResolution::Skip)
+}
+
+fn resolve_chrome_for_test() -> TestResult<ChromeResolution> {
+    let env_override = std::env::var_os(CHROMIUM_BIN_ENV);
+    let standard = standard_chrome_candidates();
+    let path_env = std::env::var_os("PATH");
+    let required = std::env::var(CHROME_REQUIRED_ENV).ok().as_deref() == Some("1");
+    resolve_chrome_or_skip_with(
+        env_override.as_deref(),
+        &standard,
+        path_env.as_deref(),
+        required,
+    )
+}
+
+fn allocate_ephemeral_port() -> TestResult<u16> {
+    let listener = StdTcpListener::bind("127.0.0.1:0")?;
+    let port = listener.local_addr()?.port();
+    drop(listener);
+    Ok(port)
+}
+
+fn create_isolated_user_data_dir() -> TestResult<PathBuf> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let seq = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("sahasra-proto-cdp-e2e-{pid}-{nanos}-{seq}"));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+#[derive(Debug)]
+struct FixtureServerGuard {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl FixtureServerGuard {
+    async fn start() -> TestResult<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr: SocketAddr = listener.local_addr()?;
+        let base_url = format!("http://{addr}/");
+
+        let task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let read_res =
+                        tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await;
+                    let Ok(Ok(n)) = read_res else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+
+                    let response = match path {
+                        "/" | "/index.html" => http_response("200 OK", "text/html; charset=utf-8", FIXTURE_HTML),
+                        "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
+                        "/favicon.ico" => {
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                .to_owned()
+                        }
+                        _ => http_response("404 Not Found", "text/plain; charset=utf-8", "not found"),
+                    };
+
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Ok(Self { base_url, task })
+    }
+
+    fn base_url(&self) -> &str {
+        &self.base_url
+    }
+}
+
+impl Drop for FixtureServerGuard {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn http_response(status: &str, content_type: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+}
+
+#[derive(Debug)]
+struct ChromeProcessGuard {
+    child: Option<Child>,
+    pid: u32,
+    debug_port: u16,
+    user_data_dir: PathBuf,
+}
+
+impl ChromeProcessGuard {
+    fn spawn(chrome_bin: &Path) -> TestResult<Self> {
+        let debug_port = allocate_ephemeral_port()?;
+        let user_data_dir = create_isolated_user_data_dir()?;
+
+        let spawn_result = Command::new(chrome_bin)
+            .args([
+                "--headless=new",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-background-networking",
+                &format!("--remote-debugging-port={debug_port}"),
+                &format!("--user-data-dir={}", user_data_dir.display()),
+                "about:blank",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn();
+
+        match spawn_result {
+            Ok(child) => {
+                let pid = child.id();
+                Ok(Self {
+                    child: Some(child),
+                    pid,
+                    debug_port,
+                    user_data_dir,
+                })
+            }
+            Err(err) => {
+                let _ = fs::remove_dir_all(&user_data_dir);
+                Err(format!(
+                    "failed to spawn Chrome at `{}`: {err}",
+                    chrome_bin.display()
+                )
+                .into())
+            }
+        }
+    }
+
+    const fn debug_port(&self) -> u16 {
+        self.debug_port
+    }
+
+    const fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn user_data_dir(&self) -> &Path {
+        &self.user_data_dir
+    }
+
+    fn try_check_exit(&mut self) -> TestResult<Option<std::process::ExitStatus>> {
+        let Some(child) = self.child.as_mut() else {
+            return Ok(None);
+        };
+        Ok(child.try_wait()?)
+    }
+
+    fn terminate_and_cleanup(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !already_exited {
+                request_graceful_term(self.pid);
+                let deadline = Instant::now() + Duration::from_millis(1500);
+                let mut exited = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        exited = true;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                if !exited {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        reap_straggling_helpers(&self.user_data_dir);
+        let remove_deadline = Instant::now() + Duration::from_millis(500);
+        while self.user_data_dir.exists() {
+            if fs::remove_dir_all(&self.user_data_dir).is_ok() || Instant::now() >= remove_deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+
+    fn shutdown(&mut self) {
+        self.terminate_and_cleanup();
+    }
+}
+
+impl Drop for ChromeProcessGuard {
+    fn drop(&mut self) {
+        self.terminate_and_cleanup();
+    }
+}
+
+fn request_graceful_term(pid: u32) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+    }
+}
+
+fn reap_straggling_helpers(user_data_dir: &Path) {
+    #[cfg(unix)]
+    {
+        let flag = format!("--user-data-dir={}", user_data_dir.display());
+        let grace_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < grace_deadline {
+            if find_residual_chrome_processes(&flag).is_empty() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let stragglers = find_residual_chrome_processes(&flag);
+        let pids: Vec<String> = stragglers
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .filter(|pid_str| {
+                pid_str
+                    .parse::<u32>()
+                    .is_ok_and(|p| p != std::process::id())
+            })
+            .map(ToOwned::to_owned)
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+
+        let _ = Command::new("kill")
+            .arg("-KILL")
+            .args(&pids)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+
+        let kill_deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < kill_deadline {
+            if find_residual_chrome_processes(&flag).is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = user_data_dir;
+    }
+}
+
+fn extract_page_ws_url_from_targets(targets: &[Value]) -> Option<String> {
+    targets.iter().find_map(|target| {
+        let is_page = target.get("type").and_then(Value::as_str) == Some("page");
+        let is_devtools = target
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|u| u.starts_with("devtools://"));
+        if !is_page || is_devtools {
+            return None;
+        }
+        target
+            .get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .filter(|ws| !ws.is_empty())
+            .map(ToOwned::to_owned)
+    })
+}
+
+async fn fetch_json_list(url: &str) -> TestResult<Vec<Value>> {
+    let uri: hyper::Uri = url.parse()?;
+    let client = Client::builder(TokioExecutor::new()).build_http::<Empty<Bytes>>();
+    let response = tokio::time::timeout(HTTP_POLL_REQUEST_TIMEOUT, client.get(uri)).await??;
+    if !response.status().is_success() {
+        return Err(format!("GET `{url}` returned HTTP {}", response.status()).into());
+    }
+    let body = tokio::time::timeout(HTTP_POLL_REQUEST_TIMEOUT, response.into_body().collect())
+        .await??
+        .to_bytes();
+    let parsed: Value = serde_json::from_slice(&body)?;
+    match parsed {
+        Value::Array(targets) => Ok(targets),
+        _ => Err(format!("expected JSON array from `{url}`").into()),
+    }
+}
+
+async fn poll_page_ws_debugger_url(chrome: &mut ChromeProcessGuard) -> TestResult<String> {
+    let list_url = format!("http://127.0.0.1:{}/json/list", chrome.debug_port());
+    let deadline = Instant::now() + TARGET_POLL_TIMEOUT;
+
+    loop {
+        if let Some(status) = chrome.try_check_exit()? {
+            return Err(format!(
+                "Chrome (pid={}) exited early with status `{status}` before `{list_url}` exposed a page target",
+                chrome.pid()
+            )
+            .into());
+        }
+
+        let last_err = match fetch_json_list(&list_url).await {
+            Ok(targets) => {
+                if let Some(ws_url) = extract_page_ws_url_from_targets(&targets) {
+                    return Ok(ws_url);
+                }
+                format!(
+                    "received {} target(s) from `{list_url}`, none was a non-devtools `page` target with `webSocketDebuggerUrl`",
+                    targets.len()
+                )
+            }
+            Err(err) => err.to_string(),
+        };
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out after {}ms waiting for a non-devtools `page` target at `{list_url}` (last error: {last_err})",
+                TARGET_POLL_TIMEOUT.as_millis()
+            )
+            .into());
+        }
+
+        tokio::time::sleep(TARGET_POLL_INTERVAL).await;
+    }
+}
+
+async fn eval_js_value(driver: &ChromiumCdpDriver, expression: &str) -> TestResult<Value> {
+    let res = driver
+        .client()
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        )
+        .await?;
+
+    if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
+        return Err(format!("Runtime.evaluate threw an exception: {exc}").into());
+    }
+
+    Ok(res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .cloned()
+        .unwrap_or(Value::Null))
+}
+
+async fn wait_for_page_load_complete(
+    driver: &ChromiumCdpDriver,
+    expected_url: &str,
+) -> TestResult<()> {
+    let deadline = Instant::now() + PAGE_READY_TIMEOUT;
+    loop {
+        let probe = eval_js_value(
+            driver,
+            "JSON.stringify({ ready: document.readyState, href: window.location.href, hasBtn: Boolean(document.getElementById('apply-btn')) })",
+        )
+        .await;
+
+        if let Ok(Value::String(raw)) = probe
+            && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
+        {
+            let ready = parsed.get("ready").and_then(Value::as_str);
+            let href = parsed.get("href").and_then(Value::as_str);
+            let has_btn = parsed
+                .get("hasBtn")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if ready == Some("complete") && href == Some(expected_url) && has_btn {
+                return Ok(());
+            }
+        }
+
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "timed out waiting for `document.readyState === \"complete\"` at `{expected_url}`"
+            )
+            .into());
+        }
+
+        tokio::time::sleep(PAGE_READY_POLL_INTERVAL).await;
+    }
+}
+
+fn find_handle_by_role_and_name(
+    snap: &SnapshotResponse,
+    role: &str,
+    name_substr: &str,
+) -> TestResult<String> {
+    snap.nodes
+        .iter()
+        .find(|node| node.role == role && node.name.contains(name_substr))
+        .map(|node| node.handle.clone())
+        .ok_or_else(|| {
+            format!(
+                "expected node with role=`{role}` and name containing `{name_substr}` in snapshot:\n{}",
+                snap.text
+            )
+            .into()
+        })
+}
+
+async fn verify_storage_roundtrip(driver: &ChromiumCdpDriver, fixture_url: &str) -> TestResult<()> {
+    let exported = driver.export_storage().await?;
+    assert_eq!(exported.url, fixture_url);
+    assert!(
+        exported
+            .cookies
+            .iter()
+            .any(|c| c.name == "sahasra_e2e_cookie" && c.value == "SAHASRA42"),
+        "expected `sahasra_e2e_cookie=SAHASRA42` in exported cookies: {:?}",
+        exported.cookies
+    );
+    assert_eq!(
+        exported
+            .local_storage
+            .get("sahasra_e2e_code")
+            .map(String::as_str),
+        Some("SAHASRA42")
+    );
+    assert_eq!(
+        exported
+            .local_storage
+            .get("sahasra_e2e_clicks")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    driver
+        .client()
+        .call("Network.clearBrowserCookies", json!({}))
+        .await?;
+    let _ = eval_js_value(driver, "window.localStorage.clear(); true").await?;
+
+    let cleared = driver.export_storage().await?;
+    assert!(
+        !cleared
+            .cookies
+            .iter()
+            .any(|c| c.name == "sahasra_e2e_cookie"),
+        "cookie should be cleared before import_storage"
+    );
+    assert!(
+        !cleared.local_storage.contains_key("sahasra_e2e_code"),
+        "localStorage should be cleared before import_storage"
+    );
+
+    driver.import_storage(&exported).await?;
+
+    let restored = driver.export_storage().await?;
+    assert!(
+        restored
+            .cookies
+            .iter()
+            .any(|c| c.name == "sahasra_e2e_cookie" && c.value == "SAHASRA42"),
+        "expected `sahasra_e2e_cookie=SAHASRA42` after import_storage: {:?}",
+        restored.cookies
+    );
+    assert_eq!(
+        restored
+            .local_storage
+            .get("sahasra_e2e_code")
+            .map(String::as_str),
+        Some("SAHASRA42")
+    );
+    assert_eq!(
+        restored
+            .local_storage
+            .get("sahasra_e2e_clicks")
+            .map(String::as_str),
+        Some("1")
+    );
+
+    let js_cookie = eval_js_value(driver, "document.cookie").await?;
+    assert!(
+        js_cookie
+            .as_str()
+            .is_some_and(|c| c.contains("sahasra_e2e_cookie=SAHASRA42")),
+        "document.cookie did not reflect imported cookie: {js_cookie:?}"
+    );
+    let js_ls = eval_js_value(driver, "window.localStorage.getItem('sahasra_e2e_code')").await?;
+    assert_eq!(js_ls.as_str(), Some("SAHASRA42"));
+    Ok(())
+}
+
+async fn receive_screencast_frame(
+    driver: &ChromiumCdpDriver,
+    frame_rx: &mut broadcast::Receiver<ScreencastFrameData>,
+) -> TestResult<ScreencastFrameData> {
+    let deadline = Instant::now() + SCREENCAST_WAIT_TIMEOUT;
+    let mut repaint_tick: u32 = 0;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("timed out waiting for real Chromium Page.screencastFrame".into());
+        }
+        let step = remaining.min(SCREENCAST_REPAINT_INTERVAL);
+
+        match tokio::time::timeout(step, frame_rx.recv()).await {
+            Ok(Ok(frame)) => return Ok(frame),
+            Ok(Err(broadcast::error::RecvError::Lagged(_))) => {}
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                return Err("screencast frame channel closed unexpectedly".into());
+            }
+            Err(_) => {
+                // `ScreencastConfig::grid_preset()` sets `every_nth_frame = 3`, so headless
+                // Chromium needs multiple compositor frames before emitting the first frame.
+                repaint_tick = repaint_tick.saturating_add(1);
+                let color = if repaint_tick.is_multiple_of(2) {
+                    "#f8fafc"
+                } else {
+                    "#eef2ff"
+                };
+                let expr = format!(
+                    "(() => {{ document.body.style.backgroundColor = '{color}'; document.getElementById('status').dataset.frameTick = '{repaint_tick}'; return true; }})()"
+                );
+                let _ = eval_js_value(driver, &expr).await;
+            }
+        }
+    }
+}
+
+async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<(u32, u32, usize)> {
+    let mut frame_rx = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    let frame = receive_screencast_frame(driver, &mut frame_rx).await?;
+    assert!(
+        !frame.data_b64.is_empty(),
+        "screencast frame data_b64 must be non-empty"
+    );
+    assert!(frame.width > 0, "screencast frame width must be > 0");
+    assert!(frame.height > 0, "screencast frame height must be > 0");
+    assert!(frame.frame_id >= 1, "screencast frame_id must be >= 1");
+    assert_eq!(frame.format, "jpeg");
+    let frame_stats = (frame.width, frame.height, frame.data_b64.len());
+    driver.stop_screencast().await?;
+
+    driver
+        .dispatch_pointer_input(PointerInputEvent::move_to(16.0, 16.0))
+        .await?;
+    driver
+        .dispatch_pointer_input(PointerInputEvent::down(16.0, 16.0, MouseButton::Left))
+        .await?;
+    driver
+        .dispatch_pointer_input(PointerInputEvent::up(16.0, 16.0, MouseButton::Left))
+        .await?;
+    driver
+        .dispatch_pointer_input(PointerInputEvent::wheel(16.0, 16.0, 0.0, 60.0))
+        .await?;
+    driver
+        .dispatch_key_input(KeyInputEvent::key_down("Escape"))
+        .await?;
+    driver
+        .dispatch_key_input(KeyInputEvent::key_up("Escape"))
+        .await?;
+
+    let recorded_pointer = eval_js_value(driver, "JSON.stringify(window.__pointerEvents)").await?;
+    let pointer_str = recorded_pointer.as_str().unwrap_or_default();
+    assert!(
+        pointer_str.contains("down:0")
+            && pointer_str.contains("up:0")
+            && pointer_str.contains("wheel"),
+        "expected real DOM pointer events to be recorded, got: {pointer_str}"
+    );
+
+    let recorded_keys = eval_js_value(driver, "JSON.stringify(window.__keyEvents)").await?;
+    let keys_str = recorded_keys.as_str().unwrap_or_default();
+    assert!(
+        keys_str.contains("down:Escape"),
+        "expected real DOM Escape keydown to be recorded, got: {keys_str}"
+    );
+    Ok(frame_stats)
+}
+
+fn find_residual_chrome_processes(marker: &str) -> Vec<String> {
+    #[cfg(unix)]
+    {
+        let Ok(output) = Command::new("ps").args(["-axo", "pid=,command="]).output() else {
+            return Vec::new();
+        };
+        if !output.status.success() {
+            return Vec::new();
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        stdout
+            .lines()
+            .filter(|line| line.contains(marker))
+            .map(str::trim)
+            .map(ToOwned::to_owned)
+            .collect()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = marker;
+        Vec::new()
+    }
+}
+
+async fn assert_zero_residual_chrome_processes(marker: &str) -> TestResult<()> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let residual = find_residual_chrome_processes(marker);
+        if residual.is_empty() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "found residual Chrome process(es) still matching `{marker}`: {residual:?}"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn verify_snapshot_act_and_diff(
+    driver: &ChromiumCdpDriver,
+    hand_id: &HandId,
+    fixture_url: &str,
+) -> TestResult<(usize, usize)> {
+    let full_snap = driver
+        .snapshot(hand_id, &SnapshotRequest::default())
+        .await?;
+    assert_eq!(full_snap.rev, 1);
+    assert_eq!(full_snap.mode, SnapshotMode::Full);
+    assert!(full_snap.changed);
+    assert_eq!(full_snap.url, fixture_url);
+    assert_eq!(full_snap.title, INITIAL_TITLE);
+    assert!(
+        !full_snap.nodes.is_empty()
+            && full_snap
+                .nodes
+                .iter()
+                .all(|node| node.handle.starts_with("@h1:e")),
+        "expected `@h1:e*` handles in real Chromium AXTree snapshot:\n{}",
+        full_snap.text
+    );
+
+    let input_handle = find_handle_by_role_and_name(&full_snap, "textbox", "Promo Code")?;
+    let button_handle = find_handle_by_role_and_name(&full_snap, "button", "Apply Code")?;
+    let _link_handle = find_handle_by_role_and_name(&full_snap, "link", "Secondary Page")?;
+    let _heading_handle =
+        find_handle_by_role_and_name(&full_snap, "heading", "Sahasra CDP Control Fixture")?;
+
+    let act_res = driver
+        .act(
+            hand_id,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Type {
+                        handle: input_handle,
+                        text: "SAHASRA42".to_owned(),
+                        submit: false,
+                    },
+                    ActKind::Click {
+                        handle: button_handle,
+                    },
+                    ActKind::Eval {
+                        expression: "(() => { const h = document.getElementById('eval-heading'); h.textContent = 'Eval Confirmed'; document.title = document.title + ' [eval]'; return document.title; })()".to_owned(),
+                    },
+                ],
+            },
+        )
+        .await?;
+    assert_eq!(act_res.applied, 3);
+    assert_eq!(driver.title().await?, "Applied: SAHASRA42 [eval]");
+
+    let status_text =
+        eval_js_value(driver, "document.getElementById('status').textContent").await?;
+    assert_eq!(status_text.as_str(), Some("Applied: SAHASRA42"));
+
+    let diff_snap = driver
+        .snapshot(
+            hand_id,
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(full_snap.rev),
+                max_nodes: None,
+            },
+        )
+        .await?;
+    assert!(
+        diff_snap.changed,
+        "expected SnapshotMode::Diff to detect DOM mutations"
+    );
+    assert!(diff_snap.rev > full_snap.rev);
+    assert_eq!(diff_snap.mode, SnapshotMode::Diff);
+    let delta_lines = diff_snap
+        .text
+        .lines()
+        .filter(|line| line.starts_with("~ ") || line.starts_with("+ ") || line.starts_with("- "))
+        .count();
+    assert!(
+        delta_lines > 0,
+        "expected delta lines in diff snapshot text:\n{}",
+        diff_snap.text
+    );
+    assert!(
+        diff_snap.text.contains("SAHASRA42") && diff_snap.text.contains("Eval Confirmed"),
+        "expected diff snapshot to reflect both Type/Click (`SAHASRA42`) and Eval (`Eval Confirmed`) DOM updates:\n{}",
+        diff_snap.text
+    );
+    Ok((full_snap.nodes.len(), delta_lines))
+}
+
+#[tokio::test]
+async fn real_chromium_cdp_e2e_full_lifecycle() -> TestResult {
+    let chrome_bin = match resolve_chrome_for_test()? {
+        ChromeResolution::Found(path) => path,
+        ChromeResolution::Skip => {
+            eprintln!("SKIP real_chromium_cdp_e2e: no Chrome/Chromium binary found");
+            return Ok(());
+        }
+    };
+
+    let server = FixtureServerGuard::start().await?;
+    let fixture_url = server.base_url().to_owned();
+    let spawn_start = Instant::now();
+    let mut chrome = ChromeProcessGuard::spawn(&chrome_bin)?;
+    let user_data_marker = chrome.user_data_dir().to_string_lossy().into_owned();
+
+    let page_ws_url = poll_page_ws_debugger_url(&mut chrome).await?;
+    let cdp_ready_ms = spawn_start.elapsed().as_millis();
+    assert!(
+        page_ws_url.contains("/devtools/page/"),
+        "expected a page target WebSocket URL, got `{page_ws_url}`"
+    );
+
+    let driver = ChromiumCdpDriver::connect(&page_ws_url).await?;
+    let hand_id = HandId::new("h1");
+
+    let _nav = driver.navigate(&fixture_url).await?;
+    wait_for_page_load_complete(&driver, &fixture_url).await?;
+
+    assert_eq!(driver.current_url().await?, fixture_url);
+    assert_eq!(driver.title().await?, INITIAL_TITLE);
+
+    let (full_nodes, delta_lines) =
+        verify_snapshot_act_and_diff(&driver, &hand_id, &fixture_url).await?;
+    verify_storage_roundtrip(&driver, &fixture_url).await?;
+    let (frame_w, frame_h, frame_b64_len) = verify_screencast_and_inputs(&driver).await?;
+
+    driver.close().await?;
+    assert!(
+        driver.current_url().await.is_err(),
+        "closed driver must reject subsequent CDP calls"
+    );
+
+    chrome.shutdown();
+    drop(chrome);
+    drop(server);
+
+    assert!(
+        !Path::new(&user_data_marker).exists(),
+        "isolated temporary user-data-dir should be removed on cleanup"
+    );
+    assert_zero_residual_chrome_processes(&user_data_marker).await?;
+
+    eprintln!(
+        "PASS real_chromium_cdp_e2e: bin={} cdp_ready_ms={} full_nodes={} diff_delta_lines={} screencast={}x{}({} b64 bytes)",
+        chrome_bin.display(),
+        cdp_ready_ms,
+        full_nodes,
+        delta_lines,
+        frame_w,
+        frame_h,
+        frame_b64_len
+    );
+    Ok(())
+}
+
+#[test]
+fn target_filter_selects_only_non_devtools_page_targets() {
+    let targets = vec![
+        json!({
+            "type": "service_worker",
+            "url": "http://127.0.0.1:8080/sw.js",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/target/sw-1"
+        }),
+        json!({
+            "type": "page",
+            "url": "devtools://devtools/bundled/inspector.html",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/devtools-1"
+        }),
+        json!({
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": ""
+        }),
+        json!({
+            "type": "page",
+            "url": "about:blank",
+            "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/page/REAL-1"
+        }),
+    ];
+
+    assert_eq!(
+        extract_page_ws_url_from_targets(&targets).as_deref(),
+        Some("ws://127.0.0.1:9222/devtools/page/REAL-1")
+    );
+
+    let without_page = vec![json!({
+        "type": "browser",
+        "url": "",
+        "webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/B1"
+    })];
+    assert_eq!(extract_page_ws_url_from_targets(&without_page), None);
+}
+
+#[test]
+fn chrome_resolution_skips_when_optional_and_fails_when_required() -> TestResult {
+    let nonexistent = PathBuf::from("/nonexistent/sahasra/chrome-binary-missing");
+    let optional = resolve_chrome_or_skip_with(
+        None,
+        std::slice::from_ref(&nonexistent),
+        Some(OsStr::new("")),
+        false,
+    )?;
+    assert_eq!(optional, ChromeResolution::Skip);
+
+    let required = resolve_chrome_or_skip_with(
+        None,
+        std::slice::from_ref(&nonexistent),
+        Some(OsStr::new("")),
+        true,
+    );
+    assert!(
+        required.is_err(),
+        "missing Chrome must return Err when required=true"
+    );
+    Ok(())
+}

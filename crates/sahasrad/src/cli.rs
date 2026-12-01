@@ -19,6 +19,16 @@ pub enum LogFormat {
     Json,
 }
 
+/// Control-plane browser backend driver selected via `--driver` or `SAHASRA_DRIVER`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum DaemonDriverKind {
+    /// Deterministic in-memory simulated backend (does not launch browser subprocesses).
+    #[default]
+    Simulated,
+    /// Live Chromium backend spawning real headless browser processes over CDP.
+    Chromium,
+}
+
 /// Command-line options for the `sahasrad` control-plane daemon.
 #[derive(Debug, Clone, PartialEq, Eq, clap::Parser)]
 #[command(
@@ -47,6 +57,15 @@ pub struct CliArgs {
         default_value_t = LogFormat::Pretty
     )]
     pub log_format: LogFormat,
+
+    /// Control-plane browser execution driver (`SAHASRA_DRIVER`).
+    #[arg(
+        long,
+        env = "SAHASRA_DRIVER",
+        value_enum,
+        default_value_t = DaemonDriverKind::Simulated
+    )]
+    pub driver: DaemonDriverKind,
 }
 
 impl CliArgs {
@@ -115,6 +134,14 @@ mod tests {
         assert_eq!(parsed.socket, Some(PathBuf::from("/tmp/custom.sock")));
         assert_eq!(parsed.config, Some(PathBuf::from("/tmp/sahasra.toml")));
         assert_eq!(parsed.log_format, LogFormat::Json);
+        assert_eq!(parsed.driver, DaemonDriverKind::Simulated);
+        assert_eq!(DaemonDriverKind::default(), DaemonDriverKind::Simulated);
+
+        let chromium_args = CliArgs::try_parse_from(["sahasrad", "--driver", "chromium"])?;
+        assert_eq!(chromium_args.driver, DaemonDriverKind::Chromium);
+
+        let simulated_args = CliArgs::try_parse_from(["sahasrad", "--driver", "simulated"])?;
+        assert_eq!(simulated_args.driver, DaemonDriverKind::Simulated);
 
         let tcp_args = CliArgs::try_parse_from(["sahasrad", "--listen-tcp", "127.0.0.1:9191"])?;
         let expected_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9191);
@@ -130,6 +157,7 @@ mod tests {
                 listen_tcp: None,
                 config: None,
                 log_format: LogFormat::Pretty,
+                driver: DaemonDriverKind::Simulated,
             };
             assert_eq!(
                 defaults.resolve_listen_target(PathBuf::from("/tmp/default.sock")),
@@ -155,6 +183,7 @@ mod tests {
             listen_tcp: None,
             config: None,
             log_format: LogFormat::Pretty,
+            driver: DaemonDriverKind::Simulated,
         };
 
         // Missing default config falls back to GlobalConfig::default()
@@ -175,6 +204,7 @@ mod tests {
         fs::write(&explicit_path, "schema_version = 1\nmax_ram_mb = 512\n")?;
         let explicit_args = CliArgs {
             config: Some(explicit_path),
+            driver: DaemonDriverKind::Simulated,
             ..base_args.clone()
         };
         let from_explicit = explicit_args.load_config(&paths)?;
@@ -183,6 +213,7 @@ mod tests {
         // Missing explicit --config returns InvalidConfig
         let missing_args = CliArgs {
             config: Some(dir.path().join("does-not-exist.toml")),
+            driver: DaemonDriverKind::Simulated,
             ..base_args
         };
         let Err(err) = missing_args.load_config(&paths) else {

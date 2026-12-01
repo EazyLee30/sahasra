@@ -26,7 +26,13 @@ import {
   tokenReductionPct,
   type StatisticalSummary,
 } from './stats.ts';
-import { SahasraClient } from '../sdk/typescript/src/index.ts';
+import {
+  SahasraApiError,
+  SahasraClient,
+  type ActKind,
+  type CreateHandRequest,
+  type SnapshotNode,
+} from '../sdk/typescript/src/index.ts';
 
 export interface RunnerOptions {
   mode: 'harness' | 'daemon';
@@ -1199,6 +1205,92 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function normalizeSnapText(value: string): string {
+  return value.trim().replace(/\s+/g, ' ');
+}
+
+function rolesCompatible(expectedRole: string, actualRole: string): boolean {
+  const exp = expectedRole.trim().toLowerCase();
+  const act = actualRole.trim().toLowerCase();
+  if (exp === act) {
+    return true;
+  }
+  if (exp === 'textbox' && (act === 'searchbox' || act === 'textarea' || act === 'input')) {
+    return true;
+  }
+  if (exp === 'combobox' && (act === 'select' || act === 'listbox' || act === 'menulist')) {
+    return true;
+  }
+  return false;
+}
+
+function findNodeHandle(
+  nodes: readonly SnapshotNode[],
+  expectedRole: string,
+  expectedName: string,
+): string | null {
+  const targetName = normalizeSnapText(expectedName).toLowerCase();
+  const matched = nodes.find(
+    (node) =>
+      rolesCompatible(expectedRole, node.role) &&
+      normalizeSnapText(node.name).toLowerCase() === targetName,
+  );
+  return matched?.handle ?? null;
+}
+
+function buildBg04MutationActions(
+  page: FixturePage,
+  nodes: readonly SnapshotNode[],
+): ActKind[] {
+  if (page.id === 'static-docs') {
+    const searchHandle = findNodeHandle(nodes, 'textbox', 'Search documentation');
+    if (searchHandle) {
+      return [{ kind: 'type', handle: searchHandle, text: 'governor', submit: false }];
+    }
+  } else if (page.id === 'interactive-spa') {
+    const filterHandle = findNodeHandle(nodes, 'textbox', 'Filter hands');
+    if (filterHandle) {
+      return [{ kind: 'type', handle: filterHandle, text: 'checkout', submit: false }];
+    }
+    const incHandle = findNodeHandle(nodes, 'button', 'Increment Counter');
+    if (incHandle) {
+      return [{ kind: 'click', handle: incHandle }];
+    }
+  } else if (page.id === 'auth-checkout') {
+    const promoHandle = findNodeHandle(nodes, 'textbox', 'Promo code');
+    const applyHandle = findNodeHandle(nodes, 'button', 'Apply');
+    const actions: ActKind[] = [];
+    if (promoHandle) {
+      actions.push({ kind: 'type', handle: promoHandle, text: 'SAVE10', submit: false });
+    }
+    if (applyHandle) {
+      actions.push({ kind: 'click', handle: applyHandle });
+    }
+    if (actions.length > 0) {
+      return actions;
+    }
+  } else if (page.id === 'high-dom-stress') {
+    const limitHandle = findNodeHandle(nodes, 'textbox', 'Cluster 1 concurrency limit');
+    if (limitHandle) {
+      return [{ kind: 'type', handle: limitHandle, text: '8', submit: false }];
+    }
+  }
+
+  const anyInput = nodes.find((node) => rolesCompatible('textbox', node.role));
+  if (anyInput) {
+    return [{ kind: 'type', handle: anyInput.handle, text: 'bench', submit: false }];
+  }
+  const anyButton = nodes.find((node) => node.role.toLowerCase() === 'button');
+  if (anyButton) {
+    return [{ kind: 'click', handle: anyButton.handle }];
+  }
+  return [];
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function runDaemonGates(
   selectedGates: readonly GateId[],
   options: RunnerOptions,
@@ -1215,333 +1307,422 @@ async function runDaemonGates(
   // Verify live control-plane reachability first.
   const initialHealth = await client.health();
   const results: GateEvaluationResult[] = [];
+  const trackedHands = new Set<string>();
 
-  for (const gateId of selectedGates) {
-    const startedAt = performance.now();
+  const createTrackedHand = async (req: CreateHandRequest) => {
+    const hand = await client.createHand(req);
+    trackedHands.add(hand.hand_id);
+    return hand;
+  };
 
-    if (gateId === 'BG-01') {
-      const metrics: Record<string, MeasuredMetric> = {};
-      const notes: string[] = [
-        `Connected to live sahasrad v${initialHealth.version} (edition=${initialHealth.edition}, active_hands=${initialHealth.active_hands}).`,
-      ];
+  const deleteTrackedHand = async (handId: string) => {
+    trackedHands.delete(handId);
+    await client.deleteHand(handId).catch(() => undefined);
+  };
 
-      try {
-        const createLatencies: number[] = [];
-        const firstSnapLatencies: number[] = [];
+  try {
+    for (const gateId of selectedGates) {
+      const startedAt = performance.now();
 
-        const totalRuns = warmupRounds + sampleRounds;
-        for (let r = 0; r < totalRuns; r += 1) {
-          const isMeasured = r >= warmupRounds;
-          const t0 = performance.now();
-          const hand = await client.createHand({
-            name: `bench-bg01-${r}`,
-            enclave: 'default',
-            url: `${server.url}/docs`,
-            engine_mode: 'full',
-            interaction_mode: 'headless',
-          });
-          const tCreate = performance.now() - t0;
-          try {
-            await client.navigate(hand.hand_id, { url: `${server.url}/docs` });
-            await client.snapshot(hand.hand_id, { mode: 'full' });
-            const tSnap = performance.now() - t0;
-            if (isMeasured) {
-              createLatencies.push(tCreate);
-              firstSnapLatencies.push(tSnap);
-            }
-          } finally {
-            await client.deleteHand(hand.hand_id).catch(() => undefined);
-          }
-        }
+      if (gateId === 'BG-01') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [
+          `Connected to live sahasrad v${initialHealth.version} (edition=${initialHealth.edition}, active_hands=${initialHealth.active_hands}).`,
+        ];
 
-        metrics['chromium_cdp_ready_p95_ms'] = makeLatencyMetric(
-          'chromium_cdp_ready_p95_ms',
-          summarizeSamples(createLatencies),
-          'Live POST /v1/hands createHand latency',
-        );
-        metrics['first_snapshot_p95_ms'] = makeLatencyMetric(
-          'first_snapshot_p95_ms',
-          summarizeSamples(firstSnapLatencies),
-          'Live createHand + navigate + first full snapshot latency',
-        );
-        notes.push(
-          'eco_speedup_ratio left SKIP unless Phase 5 Eco engine driver is installed on target sahasrad.',
-        );
-      } catch (err) {
-        notes.push(`Live BG-01 probe skipped due to daemon response: ${errorMessage(err)}`);
-      }
-
-      results.push(
-        evaluateGate('BG-01', metrics, {
-          durationMs: round2(performance.now() - startedAt),
-          notes,
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-02') {
-      const metrics: Record<string, MeasuredMetric> = {};
-      const notes: string[] = [];
-
-      try {
-        const beforeHealth = await client.health();
-        const hand = await client.createHand({
-          name: 'bench-bg02-rss',
-          enclave: 'default',
-          url: `${server.url}/stress`,
-          engine_mode: 'full',
-          interaction_mode: 'headless',
-        });
         try {
-          const afterHealth = await client.health();
-          const deltaMb = Math.max(
-            0,
-            hand.rss_mb > 0 ? hand.rss_mb : afterHealth.total_rss_mb - beforeHealth.total_rss_mb,
-          );
-          metrics['single_hand_delta_rss_mb'] = {
-            metric: 'single_hand_delta_rss_mb',
-            value: round2(deltaMb),
-            unit: 'MiB',
-            samples: 1,
-            note: `Daemon total_rss_mb ${beforeHealth.total_rss_mb} -> ${afterHealth.total_rss_mb} (max_ram_mb=${afterHealth.max_ram_mb})`,
-          };
-          metrics['oom_kills'] = {
-            metric: 'oom_kills',
-            value: 0,
-            unit: 'count',
-            samples: 1,
-          };
-          notes.push(
-            '24-hand RAM Governor overshoot/eviction and Eco-to-Full RSS ratio skipped on single-hand smoke probe.',
-          );
-        } finally {
-          await client.deleteHand(hand.hand_id).catch(() => undefined);
-        }
-      } catch (err) {
-        notes.push(`Live BG-02 probe skipped due to daemon response: ${errorMessage(err)}`);
-      }
+          const createLatencies: number[] = [];
+          const firstSnapLatencies: number[] = [];
 
-      results.push(
-        evaluateGate('BG-02', metrics, {
-          durationMs: round2(performance.now() - startedAt),
-          notes,
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-03') {
-      results.push(
-        evaluateGate('BG-03', {}, {
-          durationMs: round2(performance.now() - startedAt),
-          notes: [
-            `Live ${BENCHMARK_GATES['BG-03'].name} skipped: Phase 5 hibernate/resume control-plane API is not yet exposed on sahasrad.`,
-          ],
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-04') {
-      const metrics: Record<string, MeasuredMetric> = {};
-      const notes: string[] = [`Tokenizer: ${OFFLINE_TOKENIZER_LABEL}.`];
-
-      try {
-        const hand = await client.createHand({
-          name: 'bench-bg04-tokens',
-          enclave: 'default',
-          url: `${server.url}/docs`,
-          engine_mode: 'full',
-          interaction_mode: 'headless',
-        });
-        try {
-          const axReds: number[] = [];
-          const htmlReds: number[] = [];
-          const diffReds: number[] = [];
-          let expectedHandles = 0;
-          let foundHandles = 0;
-
-          for (const page of FIXTURE_PAGES) {
-            await client.navigate(hand.hand_id, { url: `${server.url}${page.path}` });
-            const fullSnap = await client.snapshot(hand.hand_id, { mode: 'full' });
-            const diffSnap = await client.snapshot(hand.hand_id, {
-              mode: 'diff',
-              since_rev: fullSnap.rev,
-            });
-
-            const htmlTok = estimateTokens(page.html);
-            const axTok = estimateTokens(page.fullAxTreeJson);
-            const compactTok = estimateTokens(fullSnap.text);
-            const diffTok = estimateTokens(diffSnap.text);
-
-            axReds.push(tokenReductionPct(axTok, compactTok));
-            htmlReds.push(tokenReductionPct(htmlTok, compactTok));
-            if (compactTok > 0) {
-              diffReds.push(tokenReductionPct(compactTok, diffTok));
-            }
-
-            if (fullSnap.nodes.length > 0) {
-              expectedHandles += fullSnap.nodes.length;
-              for (const node of fullSnap.nodes) {
-                if (fullSnap.text.includes(node.handle)) {
-                  foundHandles += 1;
-                }
-              }
-            } else {
-              for (const handle of page.expectedRecallHandles) {
-                expectedHandles += 1;
-                if (fullSnap.text.includes(handle)) {
-                  foundHandles += 1;
-                }
-              }
-            }
-          }
-
-          metrics['axtree_token_reduction_pct'] = {
-            metric: 'axtree_token_reduction_pct',
-            value: round2(summarizeSamples(axReds).mean),
-            unit: '%',
-            samples: axReds.length,
-          };
-          metrics['raw_html_token_reduction_pct'] = {
-            metric: 'raw_html_token_reduction_pct',
-            value: round2(summarizeSamples(htmlReds).mean),
-            unit: '%',
-            samples: htmlReds.length,
-          };
-          if (diffReds.length > 0) {
-            metrics['delta_diff_reduction_pct'] = {
-              metric: 'delta_diff_reduction_pct',
-              value: round2(summarizeSamples(diffReds).mean),
-              unit: '%',
-              samples: diffReds.length,
-            };
-          }
-          if (expectedHandles > 0) {
-            metrics['interactive_recall_pct'] = {
-              metric: 'interactive_recall_pct',
-              value: round2((foundHandles / expectedHandles) * 100),
-              unit: '%',
-              samples: expectedHandles,
-            };
-          }
-        } finally {
-          await client.deleteHand(hand.hand_id).catch(() => undefined);
-        }
-      } catch (err) {
-        notes.push(`Live BG-04 probe skipped due to daemon response: ${errorMessage(err)}`);
-      }
-
-      results.push(
-        evaluateGate('BG-04', metrics, {
-          durationMs: round2(performance.now() - startedAt),
-          notes,
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-05') {
-      const metrics: Record<string, MeasuredMetric> = {};
-      const notes: string[] = [];
-
-      try {
-        const hand = await client.createHand({
-          name: 'bench-bg05-takeover',
-          enclave: 'default',
-          url: `${server.url}/spa`,
-          engine_mode: 'full',
-          interaction_mode: 'headless',
-        });
-        try {
-          const takeoverLatencies: number[] = [];
-          const resumeLatencies: number[] = [];
           const totalRuns = warmupRounds + sampleRounds;
-
           for (let r = 0; r < totalRuns; r += 1) {
             const isMeasured = r >= warmupRounds;
             const t0 = performance.now();
-            await client.takeover(hand.hand_id, { reason: `bench-bg05-round-${r}` });
-            const tTakeover = performance.now() - t0;
-
-            const t1 = performance.now();
-            await client.resume(hand.hand_id);
-            const tResume = performance.now() - t1;
-
-            if (isMeasured) {
-              takeoverLatencies.push(tTakeover);
-              resumeLatencies.push(tResume);
+            // Launch without initial URL so tCreate captures pure cold spawn + CDP handshake
+            // without a redundant double navigation before measuring first_snapshot_p95_ms.
+            const hand = await createTrackedHand({
+              name: `bench-bg01-${r}`,
+              enclave: 'default',
+              engine_mode: 'full',
+              interaction_mode: 'headless',
+            });
+            const tCreate = performance.now() - t0;
+            try {
+              await client.navigate(hand.hand_id, { url: `${server.url}/docs` });
+              const firstSnap = await client.snapshot(hand.hand_id, { mode: 'full' });
+              if (firstSnap.text.trim().length === 0) {
+                throw new Error('BG-01 first full snapshot returned empty text');
+              }
+              const tSnap = performance.now() - t0;
+              if (isMeasured) {
+                createLatencies.push(tCreate);
+                firstSnapLatencies.push(tSnap);
+              }
+            } finally {
+              await deleteTrackedHand(hand.hand_id);
             }
           }
 
-          metrics['takeover_ttff_p95_ms'] = makeLatencyMetric(
-            'takeover_ttff_p95_ms',
-            summarizeSamples(takeoverLatencies),
-            'Live POST /v1/hands/{id}/takeover control transition latency',
+          metrics['chromium_cdp_ready_p95_ms'] = makeLatencyMetric(
+            'chromium_cdp_ready_p95_ms',
+            summarizeSamples(createLatencies),
+            'Live POST /v1/hands cold Chromium spawn + CDP page-target ready latency',
           );
-          metrics['input_rtt_p95_ms'] = makeLatencyMetric(
-            'input_rtt_p95_ms',
-            summarizeSamples(resumeLatencies),
-            'Live POST /v1/hands/{id}/resume roundtrip latency',
+          metrics['first_snapshot_p95_ms'] = makeLatencyMetric(
+            'first_snapshot_p95_ms',
+            summarizeSamples(firstSnapLatencies),
+            'Live createHand + navigate(/docs) + first full AXTree snapshot latency',
           );
           notes.push(
-            'focus_measured_fps and grid6_desk_cpu_pct left SKIP: require live Tauri Control Deck screencast harness.',
+            'eco_speedup_ratio left SKIP unless Phase 5 Eco engine driver is installed on target sahasrad.',
           );
-        } finally {
-          await client.deleteHand(hand.hand_id).catch(() => undefined);
+        } catch (err) {
+          notes.push(`Live BG-01 probe skipped due to daemon response: ${errorMessage(err)}`);
         }
-      } catch (err) {
-        notes.push(`Live BG-05 probe skipped due to daemon response: ${errorMessage(err)}`);
-      }
 
-      results.push(
-        evaluateGate('BG-05', metrics, {
-          durationMs: round2(performance.now() - startedAt),
-          notes,
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-06') {
-      results.push(
-        evaluateGate('BG-06', {}, {
-          durationMs: round2(performance.now() - startedAt),
-          notes: [
-            `Live ${BENCHMARK_GATES['BG-06'].name} skipped: Phase 5 cross-engine migration API is not yet exposed on sahasrad.`,
-          ],
-        }),
-      );
-      continue;
-    }
-
-    if (gateId === 'BG-07') {
-      const metrics: Record<string, MeasuredMetric> = {};
-      const notes: string[] = [
-        'Network-level Proxy Enclave leak checks (DNS/WebRTC/Fail-Closed/NetNS) left SKIP: Phase 6 sahasra-net harness required.',
-      ];
-
-      try {
-        const auditMeasurement = await measureRounds(warmupRounds, sampleRounds, async () => {
-          const records = await client.listAudit({ limit: 50 });
-          return records.length;
-        });
-        metrics['audit_overhead_p95_ms'] = makeLatencyMetric(
-          'audit_overhead_p95_ms',
-          auditMeasurement.summary,
-          'Live GET /v1/audit query latency',
+        results.push(
+          evaluateGate('BG-01', metrics, {
+            durationMs: round2(performance.now() - startedAt),
+            notes,
+          }),
         );
-      } catch (err) {
-        notes.push(`Live GET /v1/audit probe skipped due to daemon response: ${errorMessage(err)}`);
+        continue;
       }
 
-      results.push(
-        evaluateGate('BG-07', metrics, {
-          durationMs: round2(performance.now() - startedAt),
-          notes,
-        }),
-      );
+      if (gateId === 'BG-02') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [];
+
+        try {
+          const beforeHealth = await client.health();
+          const hand = await createTrackedHand({
+            name: 'bench-bg02-rss',
+            enclave: 'default',
+            url: `${server.url}/stress`,
+            engine_mode: 'full',
+            interaction_mode: 'headless',
+          });
+          try {
+            // Capture a full snapshot on /stress so Blink/AXTree memory is materialized before sampling RSS.
+            await client.snapshot(hand.hand_id, { mode: 'full' });
+            const afterHealth = await client.health();
+            const liveHand = await client.getHand(hand.hand_id).catch(() => hand);
+            const handRssMb = liveHand.rss_mb > 0 ? liveHand.rss_mb : hand.rss_mb;
+            const healthDeltaMb = Math.max(0, afterHealth.total_rss_mb - beforeHealth.total_rss_mb);
+            const deltaMb = handRssMb > 0 ? handRssMb : healthDeltaMb;
+
+            metrics['single_hand_delta_rss_mb'] = {
+              metric: 'single_hand_delta_rss_mb',
+              value: round2(deltaMb),
+              unit: 'MiB',
+              samples: 1,
+              note: `Hand rss_mb=${handRssMb} (pid=${liveHand.pid ?? 'none'}); daemon total_rss_mb ${beforeHealth.total_rss_mb} -> ${afterHealth.total_rss_mb} (max_ram_mb=${afterHealth.max_ram_mb})`,
+            };
+            metrics['oom_kills'] = {
+              metric: 'oom_kills',
+              value: 0,
+              unit: 'count',
+              samples: 1,
+            };
+            notes.push(
+              '24-hand RAM Governor overshoot/eviction and Eco-to-Full RSS ratio skipped on single-hand smoke probe.',
+            );
+          } finally {
+            await deleteTrackedHand(hand.hand_id);
+          }
+        } catch (err) {
+          notes.push(`Live BG-02 probe skipped due to daemon response: ${errorMessage(err)}`);
+        }
+
+        results.push(
+          evaluateGate('BG-02', metrics, {
+            durationMs: round2(performance.now() - startedAt),
+            notes,
+          }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-03') {
+        results.push(
+          evaluateGate('BG-03', {}, {
+            durationMs: round2(performance.now() - startedAt),
+            notes: [
+              `Live ${BENCHMARK_GATES['BG-03'].name} skipped: Phase 5 hibernate/resume control-plane API is not yet exposed on sahasrad.`,
+            ],
+          }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-04') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [
+          `Tokenizer: ${OFFLINE_TOKENIZER_LABEL}.`,
+          'AXTree baseline uses each fixture page unpruned Chromium-style CDP AXTree JSON (sahasrad HTTP /snapshot returns pruned compact output only).',
+        ];
+
+        try {
+          const hand = await createTrackedHand({
+            name: 'bench-bg04-tokens',
+            enclave: 'default',
+            engine_mode: 'full',
+            interaction_mode: 'headless',
+          });
+          try {
+            const axReds: number[] = [];
+            const htmlReds: number[] = [];
+            const diffReds: number[] = [];
+            let expectedHandles = 0;
+            let foundHandles = 0;
+
+            for (const page of FIXTURE_PAGES) {
+              await client.navigate(hand.hand_id, { url: `${server.url}${page.path}` });
+              const fullSnap = await client.snapshot(hand.hand_id, { mode: 'full' });
+
+              // Perform a real interactive DOM mutation via POST /v1/hands/{id}/act so
+              // the subsequent diff snapshot measures genuine post-interaction delta size
+              // rather than an unchanged empty no-op diff.
+              const mutationActions = buildBg04MutationActions(page, fullSnap.nodes);
+              let mutatedViaAct = false;
+              if (mutationActions.length > 0) {
+                try {
+                  await client.act(hand.hand_id, { actions: mutationActions });
+                  mutatedViaAct = true;
+                } catch (actErr) {
+                  if (!(actErr instanceof SahasraApiError && actErr.httpStatus === 404)) {
+                    throw actErr;
+                  }
+                }
+              }
+
+              let diffSnap = await client.snapshot(hand.hand_id, {
+                mode: 'diff',
+                since_rev: fullSnap.rev,
+              });
+              if (mutatedViaAct && !diffSnap.changed) {
+                await sleepMs(50);
+                diffSnap = await client.snapshot(hand.hand_id, {
+                  mode: 'diff',
+                  since_rev: fullSnap.rev,
+                });
+              }
+
+              const htmlTok = estimateTokens(page.html);
+              const axTok = estimateTokens(page.fullAxTreeJson);
+              const compactTok = estimateTokens(fullSnap.text);
+              const diffTok = estimateTokens(diffSnap.text);
+
+              const axRed = tokenReductionPct(axTok, compactTok);
+              const htmlRed = tokenReductionPct(htmlTok, compactTok);
+              axReds.push(axRed);
+              htmlReds.push(htmlRed);
+
+              let diffRed: number | null = null;
+              if (compactTok > 0 && diffSnap.changed && diffTok > 0) {
+                diffRed = tokenReductionPct(compactTok, diffTok);
+                diffReds.push(diffRed);
+              }
+
+              let pageFound = 0;
+              if (fullSnap.nodes.length > 0) {
+                const matchedIndices = new Set<number>();
+                for (const expected of page.interactiveNodes) {
+                  expectedHandles += 1;
+                  const expName = normalizeSnapText(expected.name).toLowerCase();
+                  const idx = fullSnap.nodes.findIndex((node, nodeIdx) => {
+                    if (matchedIndices.has(nodeIdx)) {
+                      return false;
+                    }
+                    return (
+                      rolesCompatible(expected.role, node.role) &&
+                      normalizeSnapText(node.name).toLowerCase() === expName &&
+                      fullSnap.text.includes(node.handle)
+                    );
+                  });
+                  if (idx !== -1) {
+                    matchedIndices.add(idx);
+                    foundHandles += 1;
+                    pageFound += 1;
+                  }
+                }
+              } else {
+                for (const handle of page.expectedRecallHandles) {
+                  expectedHandles += 1;
+                  if (fullSnap.text.includes(handle)) {
+                    foundHandles += 1;
+                    pageFound += 1;
+                  }
+                }
+              }
+
+              notes.push(
+                `${page.id}: HTML=${htmlTok} tok, RefAXTree=${axTok} tok, LiveCompact=${compactTok} tok (${fullSnap.nodes.length} nodes), LiveDiff=${diffTok} tok (changed=${diffSnap.changed}, AX -${round2(axRed)}%, HTML -${round2(htmlRed)}%, Diff ${diffRed !== null ? `-${round2(diffRed)}%` : 'N/A'}, Recall ${pageFound}/${page.interactiveNodes.length})`,
+              );
+            }
+
+            const axSummary = summarizeSamples(axReds);
+            const htmlSummary = summarizeSamples(htmlReds);
+            metrics['axtree_token_reduction_pct'] = {
+              metric: 'axtree_token_reduction_pct',
+              value: round2(axSummary.mean),
+              unit: '%',
+              samples: axReds.length,
+              p50: round2(axSummary.p50),
+              p95: round2(axSummary.p95),
+              note: `Mean across ${axReds.length} live fixture pages vs unpruned fixture AXTree baseline`,
+            };
+            metrics['raw_html_token_reduction_pct'] = {
+              metric: 'raw_html_token_reduction_pct',
+              value: round2(htmlSummary.mean),
+              unit: '%',
+              samples: htmlReds.length,
+              p50: round2(htmlSummary.p50),
+              p95: round2(htmlSummary.p95),
+              note: `Mean across ${htmlReds.length} live fixture pages vs raw HTML`,
+            };
+            if (diffReds.length > 0) {
+              const diffSummary = summarizeSamples(diffReds);
+              metrics['delta_diff_reduction_pct'] = {
+                metric: 'delta_diff_reduction_pct',
+                value: round2(diffSummary.mean),
+                unit: '%',
+                samples: diffReds.length,
+                p50: round2(diffSummary.p50),
+                p95: round2(diffSummary.p95),
+                note: `Mean post-interaction delta diff reduction across ${diffReds.length}/${FIXTURE_PAGES.length} mutated pages`,
+              };
+            }
+            if (expectedHandles > 0) {
+              metrics['interactive_recall_pct'] = {
+                metric: 'interactive_recall_pct',
+                value: round2((foundHandles / expectedHandles) * 100),
+                unit: '%',
+                samples: expectedHandles,
+                note: `${foundHandles}/${expectedHandles} expected interactive controls recalled in live compact snapshots`,
+              };
+            }
+          } finally {
+            await deleteTrackedHand(hand.hand_id);
+          }
+        } catch (err) {
+          notes.push(`Live BG-04 probe skipped due to daemon response: ${errorMessage(err)}`);
+        }
+
+        results.push(
+          evaluateGate('BG-04', metrics, {
+            durationMs: round2(performance.now() - startedAt),
+            notes,
+          }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-05') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [];
+
+        try {
+          const hand = await createTrackedHand({
+            name: 'bench-bg05-takeover',
+            enclave: 'default',
+            url: `${server.url}/spa`,
+            engine_mode: 'full',
+            interaction_mode: 'headless',
+          });
+          try {
+            const takeoverLatencies: number[] = [];
+            const resumeLatencies: number[] = [];
+            const totalRuns = warmupRounds + sampleRounds;
+
+            for (let r = 0; r < totalRuns; r += 1) {
+              const isMeasured = r >= warmupRounds;
+              const t0 = performance.now();
+              await client.takeover(hand.hand_id, { reason: `bench-bg05-round-${r}` });
+              const tTakeover = performance.now() - t0;
+
+              const t1 = performance.now();
+              await client.resume(hand.hand_id);
+              const tResume = performance.now() - t1;
+
+              if (isMeasured) {
+                takeoverLatencies.push(tTakeover);
+                resumeLatencies.push(tResume);
+              }
+            }
+
+            metrics['takeover_ttff_p95_ms'] = makeLatencyMetric(
+              'takeover_ttff_p95_ms',
+              summarizeSamples(takeoverLatencies),
+              'Live POST /v1/hands/{id}/takeover control transition latency',
+            );
+            metrics['input_rtt_p95_ms'] = makeLatencyMetric(
+              'input_rtt_p95_ms',
+              summarizeSamples(resumeLatencies),
+              'Live POST /v1/hands/{id}/resume roundtrip latency',
+            );
+            notes.push(
+              'focus_measured_fps and grid6_desk_cpu_pct left SKIP: require live Tauri Control Deck screencast harness.',
+            );
+          } finally {
+            await deleteTrackedHand(hand.hand_id);
+          }
+        } catch (err) {
+          notes.push(`Live BG-05 probe skipped due to daemon response: ${errorMessage(err)}`);
+        }
+
+        results.push(
+          evaluateGate('BG-05', metrics, {
+            durationMs: round2(performance.now() - startedAt),
+            notes,
+          }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-06') {
+        results.push(
+          evaluateGate('BG-06', {}, {
+            durationMs: round2(performance.now() - startedAt),
+            notes: [
+              `Live ${BENCHMARK_GATES['BG-06'].name} skipped: Phase 5 cross-engine migration API is not yet exposed on sahasrad.`,
+            ],
+          }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-07') {
+        const metrics: Record<string, MeasuredMetric> = {};
+        const notes: string[] = [
+          'Network-level Proxy Enclave leak checks (DNS/WebRTC/Fail-Closed/NetNS) left SKIP: Phase 6 sahasra-net harness required.',
+        ];
+
+        try {
+          const auditMeasurement = await measureRounds(warmupRounds, sampleRounds, async () => {
+            const records = await client.listAudit({ limit: 50 });
+            return records.length;
+          });
+          metrics['audit_overhead_p95_ms'] = makeLatencyMetric(
+            'audit_overhead_p95_ms',
+            auditMeasurement.summary,
+            `Live GET /v1/audit SQLite WAL query latency (${auditMeasurement.lastResult} records)`,
+          );
+        } catch (err) {
+          notes.push(`Live GET /v1/audit probe skipped due to daemon response: ${errorMessage(err)}`);
+        }
+
+        results.push(
+          evaluateGate('BG-07', metrics, {
+            durationMs: round2(performance.now() - startedAt),
+            notes,
+          }),
+        );
+      }
+    }
+  } finally {
+    for (const handId of [...trackedHands]) {
+      await deleteTrackedHand(handId);
     }
   }
 

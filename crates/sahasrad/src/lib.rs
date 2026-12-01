@@ -8,6 +8,7 @@ pub mod backend;
 pub mod cli;
 pub mod error;
 pub mod integrations;
+pub mod live_backend;
 pub mod routes;
 pub mod state;
 pub mod uds;
@@ -17,9 +18,10 @@ pub use backend::{
     AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, LocalDaemonBackend, NavigateAction,
     NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse, TakeoverResponse,
 };
-pub use cli::{CliArgs, LogFormat};
+pub use cli::{CliArgs, DaemonDriverKind, LogFormat};
 pub use error::{ApiError, ApiResult};
 pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, VaultPersistence};
+pub use live_backend::LiveChromiumBackend;
 pub use routes::build_router;
 pub use state::AppState;
 pub use uds::ListenTarget;
@@ -27,6 +29,7 @@ pub use uds::ListenTarget;
 use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use sahasra_core::{EnclaveConfig, SahasraError, SahasraPaths, SahasraResult};
 use tokio_util::sync::CancellationToken;
@@ -38,9 +41,11 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
     let config = args.load_config(&paths)?;
     let target = args.resolve_listen_target(paths.socket_path.clone());
     let listen_address = target.display_address();
+    let enclaves = load_enclave_configs_from_dir(&paths.enclaves_dir)?;
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
+        driver = ?args.driver,
         listen = %listen_address,
         db_path = %paths.db_path.display(),
         max_ram_mb = config.max_ram_mb,
@@ -50,19 +55,40 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
         "starting sahasrad control plane"
     );
 
-    let backend =
-        LocalDaemonBackend::open_with_vault(config, listen_address, &paths.db_path).await?;
+    match args.driver {
+        DaemonDriverKind::Simulated => {
+            let backend =
+                LocalDaemonBackend::open_with_vault(config, listen_address, &paths.db_path).await?;
+            for enclave in enclaves {
+                let name = enclave.enclave.name.clone();
+                backend.register_enclave(enclave).await?;
+                tracing::info!(enclave = %name, "registered enclave policy from disk");
+            }
+            let state = AppState::from_local(backend);
+            let router = build_router(state);
+            uds::serve(target, router, shutdown).await?;
+        }
+        DaemonDriverKind::Chromium => {
+            let live = Arc::new(
+                LiveChromiumBackend::open_with_vault(config, listen_address, &paths.db_path)
+                    .await?
+                    .with_enclaves_dir(paths.enclaves_dir.clone()),
+            );
+            for enclave in enclaves {
+                let name = enclave.enclave.name.clone();
+                live.register_enclave(enclave).await?;
+                tracing::info!(enclave = %name, "registered enclave policy from disk");
+            }
+            let backend: Arc<dyn ControlPlaneBackend> =
+                Arc::clone(&live) as Arc<dyn ControlPlaneBackend>;
+            let state = AppState::new(backend);
+            let router = build_router(state);
 
-    for enclave in load_enclave_configs_from_dir(&paths.enclaves_dir)? {
-        let name = enclave.enclave.name.clone();
-        backend.register_enclave(enclave).await?;
-        tracing::info!(enclave = %name, "registered enclave policy from disk");
+            let serve_result = uds::serve(target, router, shutdown).await;
+            live.shutdown().await;
+            serve_result?;
+        }
     }
-
-    let state = AppState::from_local(backend);
-    let router = build_router(state);
-
-    uds::serve(target, router, shutdown).await?;
 
     tracing::info!("sahasrad control plane stopped cleanly");
     Ok(())
