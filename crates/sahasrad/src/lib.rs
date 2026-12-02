@@ -30,7 +30,8 @@ pub use phase7_control::{
     DesktopHandActionRequest, EnclaveIsolationReport, FleetManager, FleetPlanRequest,
     L3HostCapabilities, LicenseKeyRequest, LicenseManager, LicenseVerifyResponse,
     McpHandCallRequest, MintTokenRequest, MintTokenResponse, Phase7EcosystemManager, RbacManager,
-    RbacStatusResponse, RegisterFleetNodeRequest, TRUSTED_LICENSE_KEYS_ENV,
+    RbacStatusResponse, RegisterFleetNodeRequest, RemoveFleetNodeResponse,
+    TRUSTED_LICENSE_KEYS_ENV,
 };
 pub use phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagNodeSpecDto, DagNodeStatusDto,

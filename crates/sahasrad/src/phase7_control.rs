@@ -448,14 +448,7 @@ impl RbacManager {
     pub fn status(&self, auth: &AuthContext) -> RbacStatusResponse {
         let token_count = self.read_provider().list_tokens().len();
         let enabled = self.strict_mode || token_count > 0;
-        let mode = if self.strict_mode {
-            "team_strict"
-        } else if token_count > 0 {
-            "bearer_token"
-        } else {
-            "local_community"
-        }
-        .to_owned();
+        let mode = if enabled { "bearer_rbac" } else { "local_uid" }.to_owned();
 
         RbacStatusResponse {
             enabled,
@@ -666,6 +659,9 @@ pub struct DeleteFleetNodeResponse {
     pub removed: bool,
     pub node_id: String,
 }
+
+/// Canonical alias for [`DeleteFleetNodeResponse`] returned by `DELETE /v1/fleet/nodes/{id}`.
+pub type RemoveFleetNodeResponse = DeleteFleetNodeResponse;
 
 /// Request DTO for evaluating a local-vs-cloud placement decision (`POST /v1/fleet/plan`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1542,10 +1538,10 @@ mod tests {
         let rbac = RbacManager::new();
         let local_auth = AuthContext::local_community("local-user");
 
-        // Initially community fallback mode with 0 tokens.
+        // Initially local UID mode with 0 tokens.
         let initial_status = rbac.status(&local_auth);
         assert!(!initial_status.enabled);
-        assert_eq!(initial_status.mode, "local_community");
+        assert_eq!(initial_status.mode, "local_uid");
         assert_eq!(initial_status.token_count, 0);
         assert_eq!(initial_status.current_principal, "local-user");
 
@@ -1601,10 +1597,10 @@ mod tests {
         );
         assert_ne!(stored[0].token_sha256_hex, minted.token);
 
-        // Status transitions to bearer_token once a token exists.
+        // Status transitions to bearer_rbac once a token exists.
         let active_status = rbac.status(&local_auth);
         assert!(active_status.enabled);
-        assert_eq!(active_status.mode, "bearer_token");
+        assert_eq!(active_status.mode, "bearer_rbac");
         assert_eq!(active_status.token_count, 1);
 
         // Plaintext bearer credential authenticates cleanly.

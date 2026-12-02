@@ -1238,7 +1238,7 @@ async fn rest_rbac_mints_sha256_bearer_token_and_authenticates_status() -> TestR
         Arc::clone(&backend) as Arc<dyn ControlPlaneBackend>;
     let router = build_router(AppState::new(trait_backend));
 
-    // 1. Initial status -> local_community, disabled, 0 tokens.
+    // 1. Initial status -> local_uid, disabled, 0 tokens.
     let (status, init_env, init_raw): (StatusCode, ApiEnvelope<RbacStatusResponse>, Value) =
         send_get(&router, "/v1/rbac/status").await?;
     assert_eq!(status, StatusCode::OK);
@@ -1255,6 +1255,7 @@ async fn rest_rbac_mints_sha256_bearer_token_and_authenticates_status() -> TestR
         "RbacStatusResponse wire shape (initial)",
     )?;
     assert!(!initial.enabled);
+    assert_eq!(initial.mode, "local_uid");
     assert_eq!(initial.token_count, 0);
     assert_eq!(initial.current_principal, "local-user");
 
@@ -1319,6 +1320,7 @@ async fn rest_rbac_mints_sha256_bearer_token_and_authenticates_status() -> TestR
         "RbacStatusResponse wire shape (authenticated)",
     )?;
     assert!(authed.enabled);
+    assert_eq!(authed.mode, "bearer_rbac");
     assert_eq!(authed.token_count, 1);
     assert_eq!(authed.current_principal, "ops-alice@sahasra.dev");
     assert_eq!(authed.current_roles, vec!["operator".to_owned()]);
