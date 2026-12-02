@@ -1,0 +1,4397 @@
+//! Pure-Rust, zero-Chromium ultra-lightweight Eco [`BrowserDriver`] backed by
+//! native HTTP/1.1 (`hyper` / `hyper-util`), an RFC 6265 cookie jar, per-origin
+//! `localStorage` / `sessionStorage`, and a deterministic single-pass HTML-to-AXTree
+//! parser feeding [`SnapshotEngine`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::fmt::Write as _;
+use std::net::IpAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, StatusCode, Uri, header};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use sahasra_core::{
+    ActKind, ActRequest, ActResponse, BrowserEngine, HandId, SahasraError, SahasraResult,
+    SnapshotRequest, SnapshotResponse,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Mutex, broadcast};
+use tracing::debug;
+
+use crate::axtree::{RawAxNode, SnapshotEngine};
+use crate::driver::{
+    BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
+    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+};
+
+const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
+const DEFAULT_MAX_REDIRECTS: usize = 5;
+const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+const DEFAULT_USER_AGENT: &str = "Sahasra-NativeHttpEco/0.1";
+const NATIVE_ECO_ESTIMATED_RSS_MB: u64 = 2;
+
+type HttpClient = Client<HttpConnector, Full<Bytes>>;
+
+/// Configuration for [`NativeHttpEcoDriver`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NativeHttpEcoConfig {
+    /// Maximum time allowed per outbound HTTP request and response body read.
+    pub request_timeout: Duration,
+    /// Maximum number of HTTP `301`/`302`/`303`/`307`/`308` redirects to follow.
+    pub max_redirects: usize,
+    /// Maximum response body size in bytes accepted per navigation.
+    pub max_body_bytes: usize,
+    /// `User-Agent` header transmitted on HTTP requests.
+    pub user_agent: String,
+}
+
+impl Default for NativeHttpEcoConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout: Duration::from_secs(DEFAULT_REQUEST_TIMEOUT_SECS),
+            max_redirects: DEFAULT_MAX_REDIRECTS,
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            user_agent: DEFAULT_USER_AGENT.to_owned(),
+        }
+    }
+}
+
+/// Pure-Rust, zero-Chromium ultra-lightweight Eco [`BrowserDriver`].
+///
+/// Executes real HTTP/1.1 navigations (`http://`), `data:text/html,...`, and
+/// `about:blank` in-process with an estimated ~2 MiB footprint, an RFC 6265
+/// cookie jar, per-origin `localStorage` and `sessionStorage`, HTML form
+/// submission, and compact AXTree snapshot generation via [`SnapshotEngine`].
+pub struct NativeHttpEcoDriver {
+    config: NativeHttpEcoConfig,
+    http_client: HttpClient,
+    state: Mutex<NativeDriverState>,
+}
+
+impl fmt::Debug for NativeHttpEcoDriver {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NativeHttpEcoDriver")
+            .field("config", &self.config)
+            .field("memory_rss_mb", &Self::memory_rss_mb(self))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for NativeHttpEcoDriver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeHttpEcoDriver {
+    /// Creates a new [`NativeHttpEcoDriver`] with [`NativeHttpEcoConfig::default`].
+    pub fn new() -> Self {
+        Self::with_config(NativeHttpEcoConfig::default())
+    }
+
+    /// Creates a new [`NativeHttpEcoDriver`] with explicit `config`.
+    pub fn with_config(config: NativeHttpEcoConfig) -> Self {
+        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        Self {
+            config,
+            http_client,
+            state: Mutex::new(NativeDriverState::new()),
+        }
+    }
+
+    /// Returns the immutable configuration for this driver.
+    pub const fn config(&self) -> &NativeHttpEcoConfig {
+        &self.config
+    }
+
+    /// Returns the estimated in-process memory footprint in MiB (`Some(2)`).
+    pub const fn memory_rss_mb(&self) -> Option<u64> {
+        Some(NATIVE_ECO_ESTIMATED_RSS_MB)
+    }
+
+    /// Returns `true` if [`BrowserDriver::close`] has been called on this driver.
+    pub async fn is_closed(&self) -> bool {
+        self.state.lock().await.closed
+    }
+
+    /// Parses an HTML document into `(title, Vec<RawAxNode>)` using the pure-Rust
+    /// deterministic single-pass scanner.
+    pub fn parse_html_to_ax_nodes(html: &str) -> (String, Vec<RawAxNode>) {
+        parse_html_to_ax_nodes(html)
+    }
+
+    /// Reloads the active URL, refreshes the DOM/AXTree, and invalidates all prior handles.
+    pub async fn reload(&self) -> SahasraResult<NavigationResult> {
+        let (target_url, fallback_entry) = {
+            let st = self.state.lock().await;
+            st.ensure_open()?;
+            let entry = st
+                .history_index
+                .and_then(|idx| st.history.get(idx))
+                .cloned();
+            (st.current_url.clone(), entry)
+        };
+
+        if is_fetchable_url(&target_url) {
+            let fetched = self.fetch_url(&target_url, Method::GET, None).await?;
+            let mut st = self.state.lock().await;
+            st.ensure_open()?;
+            return Ok(st.commit_fetched_page(&fetched, HistoryCommitMode::ReplaceCurrent));
+        }
+
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        if let Some(entry) = fallback_entry {
+            return Ok(st.apply_history_entry(&entry));
+        }
+        let html = st.current_html.clone();
+        let status = st.current_status;
+        Ok(st.apply_document(&target_url, &html, status))
+    }
+
+    /// Navigates backward one entry in session history and invalidates prior handles.
+    pub async fn go_back(&self) -> SahasraResult<NavigationResult> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let Some(idx) = st.history_index else {
+            return Err(SahasraError::ProtocolError(
+                "cannot go back: navigation history is empty".to_owned(),
+            ));
+        };
+        if idx == 0 {
+            return Err(SahasraError::ProtocolError(
+                "cannot go back: already at the earliest history entry".to_owned(),
+            ));
+        }
+        let prev_idx = idx - 1;
+        let entry = st.history.get(prev_idx).cloned().ok_or_else(|| {
+            SahasraError::ProtocolError("cannot go back: history entry unavailable".to_owned())
+        })?;
+        st.history_index = Some(prev_idx);
+        Ok(st.apply_history_entry(&entry))
+    }
+
+    /// Navigates forward one entry in session history and invalidates prior handles.
+    pub async fn go_forward(&self) -> SahasraResult<NavigationResult> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let Some(idx) = st.history_index else {
+            return Err(SahasraError::ProtocolError(
+                "cannot go forward: navigation history is empty".to_owned(),
+            ));
+        };
+        let next_idx = idx.saturating_add(1);
+        let entry = st.history.get(next_idx).cloned().ok_or_else(|| {
+            SahasraError::ProtocolError(
+                "cannot go forward: already at the latest history entry".to_owned(),
+            )
+        })?;
+        st.history_index = Some(next_idx);
+        Ok(st.apply_history_entry(&entry))
+    }
+
+    /// Exports all non-expired cookies currently held by the driver's cookie jar.
+    pub async fn export_cookies(&self) -> SahasraResult<Vec<CookieRecord>> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        Ok(st.cookies.all_cookies())
+    }
+
+    /// Imports `cookies` into the driver's cookie jar.
+    pub async fn import_cookies(&self, cookies: &[CookieRecord]) -> SahasraResult<()> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let default_host = parse_url(&st.current_url).map(|u| u.host);
+        st.cookies.import_records(cookies, default_host.as_deref());
+        Ok(())
+    }
+
+    /// Exports `sessionStorage` entries for the active page's origin.
+    pub async fn export_session_storage(&self) -> SahasraResult<BTreeMap<String, String>> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        Ok(st.session_storage.get(&origin).cloned().unwrap_or_default())
+    }
+
+    /// Replaces `sessionStorage` entries for the active page's origin.
+    pub async fn import_session_storage(
+        &self,
+        entries: &BTreeMap<String, String>,
+    ) -> SahasraResult<()> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        st.session_storage.insert(origin, entries.clone());
+        Ok(())
+    }
+
+    /// Sets a key-value entry in `localStorage` for the active page's origin.
+    pub async fn set_local_storage_item(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> SahasraResult<()> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        st.local_storage
+            .entry(origin)
+            .or_default()
+            .insert(key.into(), value.into());
+        Ok(())
+    }
+
+    /// Retrieves a `localStorage` value for `key` under the active page's origin.
+    pub async fn get_local_storage_item(&self, key: &str) -> SahasraResult<Option<String>> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        Ok(st
+            .local_storage
+            .get(&origin)
+            .and_then(|map| map.get(key))
+            .cloned())
+    }
+
+    /// Sets a key-value entry in `sessionStorage` for the active page's origin.
+    pub async fn set_session_storage_item(
+        &self,
+        key: impl Into<String>,
+        value: impl Into<String>,
+    ) -> SahasraResult<()> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        st.session_storage
+            .entry(origin)
+            .or_default()
+            .insert(key.into(), value.into());
+        Ok(())
+    }
+
+    /// Retrieves a `sessionStorage` value for `key` under the active page's origin.
+    pub async fn get_session_storage_item(&self, key: &str) -> SahasraResult<Option<String>> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        Ok(st
+            .session_storage
+            .get(&origin)
+            .and_then(|map| map.get(key))
+            .cloned())
+    }
+
+    async fn fetch_url(
+        &self,
+        url: &str,
+        method: Method,
+        body: Option<(Bytes, &'static str)>,
+    ) -> SahasraResult<FetchedPage> {
+        let trimmed = url.trim();
+        if trimmed.eq_ignore_ascii_case("about:blank") {
+            return Ok(FetchedPage {
+                final_url: "about:blank".to_owned(),
+                status: 200,
+                html: String::new(),
+            });
+        }
+
+        if starts_with_ignore_ascii_case(trimmed, "data:") {
+            let html = parse_data_url(trimmed)?;
+            return Ok(FetchedPage {
+                final_url: trimmed.to_owned(),
+                status: 200,
+                html,
+            });
+        }
+
+        self.fetch_http(trimmed, method, body).await
+    }
+
+    async fn fetch_http(
+        &self,
+        initial_url: &str,
+        initial_method: Method,
+        initial_body: Option<(Bytes, &'static str)>,
+    ) -> SahasraResult<FetchedPage> {
+        let mut current_url = initial_url.to_owned();
+        let mut method = initial_method;
+        let mut body = initial_body;
+
+        for redirect_count in 0..=self.config.max_redirects {
+            let parsed = validate_http_url(&current_url)?;
+            let response = self
+                .send_single_http_request(&current_url, &parsed, &method, body.as_ref())
+                .await?;
+            let status = response.status();
+            self.capture_response_cookies(&parsed, response.headers())
+                .await?;
+
+            if is_redirect_status(status)
+                && let Some(loc_val) = response.headers().get(header::LOCATION)
+            {
+                if redirect_count >= self.config.max_redirects {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "exceeded max_redirects ({}) while navigating to `{initial_url}`",
+                        self.config.max_redirects
+                    )));
+                }
+                let loc_str = loc_val.to_str().map_err(|err| {
+                    SahasraError::ProtocolError(format!(
+                        "invalid Location header from `{current_url}`: {err}"
+                    ))
+                })?;
+                let next_url = resolve_url(&current_url, loc_str)?;
+                debug!(
+                    from = %current_url,
+                    to = %next_url,
+                    status = status.as_u16(),
+                    hop = redirect_count + 1,
+                    "following HTTP redirect"
+                );
+                if status == StatusCode::SEE_OTHER
+                    || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
+                        && method == Method::POST)
+                {
+                    method = Method::GET;
+                    body = None;
+                }
+                current_url = next_url;
+                continue;
+            }
+
+            let html = self.read_response_body(&current_url, response).await?;
+            return Ok(FetchedPage {
+                final_url: current_url,
+                status: status.as_u16(),
+                html,
+            });
+        }
+
+        Err(SahasraError::ProtocolError(format!(
+            "exceeded max_redirects ({}) while navigating to `{initial_url}`",
+            self.config.max_redirects
+        )))
+    }
+
+    async fn send_single_http_request(
+        &self,
+        current_url: &str,
+        parsed: &ParsedUrl,
+        method: &Method,
+        body: Option<&(Bytes, &'static str)>,
+    ) -> SahasraResult<hyper::Response<hyper::body::Incoming>> {
+        let wire_url = strip_fragment(current_url);
+        let uri: Uri = wire_url.parse().map_err(|err| {
+            SahasraError::ProtocolError(format!("invalid HTTP URI `{current_url}`: {err}"))
+        })?;
+        let cookie_header = {
+            let mut st = self.state.lock().await;
+            st.ensure_open()?;
+            st.cookies.cookie_header_for(parsed)
+        };
+        let req = self.build_http_request(method, uri, cookie_header, body)?;
+        tokio::time::timeout(self.config.request_timeout, self.http_client.request(req))
+            .await
+            .map_err(|_| {
+                SahasraError::ProtocolError(format!(
+                    "HTTP request to `{current_url}` timed out after {:?}",
+                    self.config.request_timeout
+                ))
+            })?
+            .map_err(|err| {
+                SahasraError::ProtocolError(format!(
+                    "HTTP request to `{current_url}` failed: {err}"
+                ))
+            })
+    }
+
+    async fn capture_response_cookies(
+        &self,
+        parsed: &ParsedUrl,
+        headers: &hyper::HeaderMap,
+    ) -> SahasraResult<()> {
+        let set_cookies: Vec<String> = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .filter_map(|v| v.to_str().ok().map(ToOwned::to_owned))
+            .collect();
+        if !set_cookies.is_empty() {
+            let mut st = self.state.lock().await;
+            st.ensure_open()?;
+            st.cookies.ingest_set_cookies(parsed, &set_cookies);
+        }
+        Ok(())
+    }
+
+    fn build_http_request(
+        &self,
+        method: &Method,
+        uri: Uri,
+        cookie_header: Option<String>,
+        body: Option<&(Bytes, &'static str)>,
+    ) -> SahasraResult<Request<Full<Bytes>>> {
+        let mut builder = Request::builder()
+            .method(method.clone())
+            .uri(uri)
+            .header(header::USER_AGENT, &self.config.user_agent)
+            .header(
+                header::ACCEPT,
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            )
+            .header(header::ACCEPT_ENCODING, "identity");
+
+        if let Some(cookie_val) = cookie_header {
+            builder = builder.header(header::COOKIE, cookie_val);
+        }
+
+        let payload = if let Some((bytes, content_type)) = body {
+            builder = builder.header(header::CONTENT_TYPE, *content_type);
+            bytes.clone()
+        } else {
+            Bytes::new()
+        };
+
+        builder.body(Full::new(payload)).map_err(|err| {
+            SahasraError::ProtocolError(format!("failed to construct HTTP request: {err}"))
+        })
+    }
+
+    async fn read_response_body(
+        &self,
+        url: &str,
+        response: hyper::Response<hyper::body::Incoming>,
+    ) -> SahasraResult<String> {
+        let max_bytes = self.config.max_body_bytes;
+        if let Some(content_len) = response
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            && content_len > max_bytes
+        {
+            return Err(SahasraError::ProtocolError(format!(
+                "response body from `{url}` ({content_len} bytes) exceeds max_body_bytes ({max_bytes})"
+            )));
+        }
+
+        let mut body = response.into_body();
+        let mut buf = Vec::new();
+        let read_fut = async {
+            while let Some(frame_res) = body.frame().await {
+                let frame = frame_res.map_err(|err| {
+                    SahasraError::ProtocolError(format!(
+                        "failed reading response body from `{url}`: {err}"
+                    ))
+                })?;
+                if let Ok(chunk) = frame.into_data() {
+                    if buf.len().saturating_add(chunk.len()) > max_bytes {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "response body from `{url}` exceeds max_body_bytes ({max_bytes})"
+                        )));
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+            }
+            Ok::<(), SahasraError>(())
+        };
+
+        tokio::time::timeout(self.config.request_timeout, read_fut)
+            .await
+            .map_err(|_| {
+                SahasraError::ProtocolError(format!(
+                    "timed out reading response body from `{url}` after {:?}",
+                    self.config.request_timeout
+                ))
+            })??;
+
+        Ok(String::from_utf8_lossy(&buf).into_owned())
+    }
+
+    async fn execute_form_submission(&self, plan: FormSubmissionPlan) -> SahasraResult<()> {
+        let encoded = form_urlencoded_encode(&plan.fields);
+        let fetched = if plan.method_is_post {
+            self.fetch_url(
+                &plan.action_url,
+                Method::POST,
+                Some((Bytes::from(encoded), "application/x-www-form-urlencoded")),
+            )
+            .await?
+        } else {
+            let base = strip_query_and_fragment(&plan.action_url);
+            let target = if encoded.is_empty() {
+                base.to_owned()
+            } else {
+                format!("{base}?{encoded}")
+            };
+            self.fetch_url(&target, Method::GET, None).await?
+        };
+
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        st.commit_fetched_page(&fetched, HistoryCommitMode::Push);
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BrowserDriver for NativeHttpEcoDriver {
+    fn capabilities(&self) -> DriverCapabilities {
+        DriverCapabilities {
+            engine: BrowserEngine::Obscura,
+            supports_js: false,
+            supports_screencast: false,
+            supports_input_dispatch: false,
+            supports_zero_restart_takeover: false,
+            supports_cookies_storage: true,
+            license: "Apache-2.0".to_owned(),
+        }
+    }
+
+    async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
+        {
+            let st = self.state.lock().await;
+            st.ensure_open()?;
+        }
+        let fetched = self.fetch_url(url, Method::GET, None).await?;
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        Ok(st.commit_fetched_page(&fetched, HistoryCommitMode::Push))
+    }
+
+    async fn current_url(&self) -> SahasraResult<String> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        Ok(st.current_url.clone())
+    }
+
+    async fn title(&self) -> SahasraResult<String> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        Ok(st.current_title.clone())
+    }
+
+    async fn snapshot(
+        &self,
+        hand_id: &HandId,
+        req: &SnapshotRequest,
+    ) -> SahasraResult<SnapshotResponse> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let url = st.current_url.clone();
+        let title = st.current_title.clone();
+        let nodes = st.current_nodes.clone();
+        Ok(st.snapshots.capture(hand_id, &url, &title, &nodes, req))
+    }
+
+    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        let mut applied = 0usize;
+
+        for action in &req.actions {
+            match action {
+                ActKind::WaitMs { ms } => {
+                    self.state.lock().await.ensure_open()?;
+                    if *ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                }
+                ActKind::Navigate { url } => {
+                    self.navigate(url).await?;
+                }
+                ActKind::Type {
+                    handle,
+                    text,
+                    submit,
+                } => {
+                    let submit_plan = {
+                        let mut st = self.state.lock().await;
+                        st.ensure_open()?;
+                        st.apply_type_action(hand_id, handle, text, *submit)?
+                    };
+                    if let Some(plan) = submit_plan {
+                        self.execute_form_submission(plan).await?;
+                    }
+                }
+                ActKind::Click { handle } => {
+                    let outcome = {
+                        let mut st = self.state.lock().await;
+                        st.ensure_open()?;
+                        st.apply_click_action(hand_id, handle)?
+                    };
+                    match outcome {
+                        ClickOutcome::Done => {}
+                        ClickOutcome::Navigate(target_url) => {
+                            self.navigate(&target_url).await?;
+                        }
+                        ClickOutcome::SubmitForm(plan) => {
+                            self.execute_form_submission(plan).await?;
+                        }
+                    }
+                }
+                ActKind::Key { key } => {
+                    let submit_plan = {
+                        let mut st = self.state.lock().await;
+                        st.ensure_open()?;
+                        st.apply_key_action(key)?
+                    };
+                    if let Some(plan) = submit_plan {
+                        self.execute_form_submission(plan).await?;
+                    }
+                }
+                ActKind::Eval { expression } => {
+                    let mut st = self.state.lock().await;
+                    st.ensure_open()?;
+                    st.apply_eval_action(expression)?;
+                }
+            }
+            applied += 1;
+        }
+
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        Ok(ActResponse {
+            hand_id: hand_id.clone(),
+            applied,
+            url: st.current_url.clone(),
+            snapshot_rev: st.snapshots.current_rev(hand_id),
+        })
+    }
+
+    async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let origin = origin_of(&st.current_url);
+        let local_storage = st.local_storage.get(&origin).cloned().unwrap_or_default();
+        Ok(StorageSnapshot {
+            url: st.current_url.clone(),
+            cookies: st.cookies.all_cookies(),
+            local_storage,
+        })
+    }
+
+    async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
+        let navigate_target = {
+            let mut st = self.state.lock().await;
+            st.ensure_open()?;
+
+            let fallback_host = if snapshot.url.is_empty() {
+                parse_url(&st.current_url).map(|u| u.host)
+            } else {
+                parse_url(&snapshot.url).map(|u| u.host)
+            };
+            st.cookies
+                .import_records(&snapshot.cookies, fallback_host.as_deref());
+
+            let target_origin = if snapshot.url.is_empty() {
+                origin_of(&st.current_url)
+            } else {
+                origin_of(&snapshot.url)
+            };
+            st.local_storage
+                .insert(target_origin, snapshot.local_storage.clone());
+
+            if !snapshot.url.is_empty() && snapshot.url != st.current_url {
+                if is_fetchable_url(&snapshot.url) {
+                    Some(snapshot.url.clone())
+                } else {
+                    st.current_url.clone_from(&snapshot.url);
+                    st.current_title.clear();
+                    st.current_html.clear();
+                    st.current_status = None;
+                    st.current_nodes.clear();
+                    st.elements.clear();
+                    st.forms.clear();
+                    st.focused_dom_id = None;
+                    st.snapshots.invalidate_all();
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some(url) = navigate_target {
+            self.navigate(&url).await?;
+        }
+        Ok(())
+    }
+
+    async fn start_screencast(
+        &self,
+        _cfg: ScreencastConfig,
+    ) -> SahasraResult<broadcast::Receiver<ScreencastFrameData>> {
+        self.state.lock().await.ensure_open()?;
+        Err(SahasraError::ProtocolError(
+            "screencast is not supported by NativeHttpEcoDriver (no visual renderer)".to_owned(),
+        ))
+    }
+
+    async fn stop_screencast(&self) -> SahasraResult<()> {
+        self.state.lock().await.ensure_open()?;
+        Err(SahasraError::ProtocolError(
+            "screencast is not supported by NativeHttpEcoDriver".to_owned(),
+        ))
+    }
+
+    async fn dispatch_pointer_input(&self, _event: PointerInputEvent) -> SahasraResult<()> {
+        self.state.lock().await.ensure_open()?;
+        Err(SahasraError::ProtocolError(
+            "pointer input dispatch is not supported by NativeHttpEcoDriver".to_owned(),
+        ))
+    }
+
+    async fn dispatch_key_input(&self, _event: KeyInputEvent) -> SahasraResult<()> {
+        self.state.lock().await.ensure_open()?;
+        Err(SahasraError::ProtocolError(
+            "keyboard input dispatch is not supported by NativeHttpEcoDriver".to_owned(),
+        ))
+    }
+
+    async fn close(&self) -> SahasraResult<()> {
+        let mut st = self.state.lock().await;
+        st.closed = true;
+        st.current_nodes.clear();
+        st.elements.clear();
+        st.forms.clear();
+        st.history.clear();
+        st.history_index = None;
+        st.snapshots.invalidate_all();
+        st.cookies.clear();
+        st.local_storage.clear();
+        st.session_storage.clear();
+        st.focused_dom_id = None;
+        st.clicked_handles.clear();
+        st.recorded_keys.clear();
+        Ok(())
+    }
+}
+
+/// Parses an HTML document into `(title, Vec<RawAxNode>)` using a zero-dependency,
+/// deterministic single-pass scanner.
+///
+/// Completely skips `<script>`, `<style>`, `<noscript>`, `<template>`, `<svg>`,
+/// and HTML comments, decodes standard named and numeric HTML entities, computes
+/// ARIA-precedence accessible names, and assigns monotonic `backend_dom_node_id`s.
+pub fn parse_html_to_ax_nodes(html: &str) -> (String, Vec<RawAxNode>) {
+    let parsed = parse_html_document(html);
+    (parsed.title, parsed.nodes)
+}
+
+// ============================================================================
+// Internal Driver State & Actions
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct HistoryEntry {
+    url: String,
+    html: String,
+    http_status: Option<u16>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum HistoryCommitMode {
+    Push,
+    ReplaceCurrent,
+}
+
+#[derive(Debug)]
+struct FetchedPage {
+    final_url: String,
+    status: u16,
+    html: String,
+}
+
+#[derive(Debug)]
+struct FormSubmissionPlan {
+    action_url: String,
+    method_is_post: bool,
+    fields: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+enum ClickOutcome {
+    Done,
+    Navigate(String),
+    SubmitForm(FormSubmissionPlan),
+}
+
+#[derive(Debug)]
+struct NativeDriverState {
+    current_url: String,
+    current_title: String,
+    current_html: String,
+    current_status: Option<u16>,
+    current_nodes: Vec<RawAxNode>,
+    elements: HashMap<i64, InteractiveElementMeta>,
+    forms: HashMap<usize, FormMeta>,
+    focused_dom_id: Option<i64>,
+    history: Vec<HistoryEntry>,
+    history_index: Option<usize>,
+    snapshots: SnapshotEngine,
+    cookies: CookieJar,
+    local_storage: BTreeMap<String, BTreeMap<String, String>>,
+    session_storage: BTreeMap<String, BTreeMap<String, String>>,
+    clicked_handles: Vec<String>,
+    recorded_keys: Vec<String>,
+    next_nav_seq: u64,
+    closed: bool,
+}
+
+impl NativeDriverState {
+    fn new() -> Self {
+        Self {
+            current_url: "about:blank".to_owned(),
+            current_title: String::new(),
+            current_html: String::new(),
+            current_status: Some(200),
+            current_nodes: Vec::new(),
+            elements: HashMap::new(),
+            forms: HashMap::new(),
+            focused_dom_id: None,
+            history: Vec::new(),
+            history_index: None,
+            snapshots: SnapshotEngine::new(),
+            cookies: CookieJar::default(),
+            local_storage: BTreeMap::new(),
+            session_storage: BTreeMap::new(),
+            clicked_handles: Vec::new(),
+            recorded_keys: Vec::new(),
+            next_nav_seq: 0,
+            closed: false,
+        }
+    }
+
+    fn ensure_open(&self) -> SahasraResult<()> {
+        if self.closed {
+            return Err(SahasraError::ProtocolError(
+                "NativeHttpEcoDriver is closed".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn commit_fetched_page(
+        &mut self,
+        fetched: &FetchedPage,
+        mode: HistoryCommitMode,
+    ) -> NavigationResult {
+        let entry = HistoryEntry {
+            url: fetched.final_url.clone(),
+            html: fetched.html.clone(),
+            http_status: Some(fetched.status),
+        };
+        match mode {
+            HistoryCommitMode::Push => {
+                if let Some(idx) = self.history_index {
+                    self.history.truncate(idx + 1);
+                }
+                self.history.push(entry);
+                self.history_index = Some(self.history.len() - 1);
+            }
+            HistoryCommitMode::ReplaceCurrent => {
+                if let Some(idx) = self.history_index
+                    && let Some(slot) = self.history.get_mut(idx)
+                {
+                    *slot = entry;
+                }
+            }
+        }
+        self.apply_document(&fetched.final_url, &fetched.html, Some(fetched.status))
+    }
+
+    fn apply_history_entry(&mut self, entry: &HistoryEntry) -> NavigationResult {
+        self.apply_document(&entry.url, &entry.html, entry.http_status)
+    }
+
+    fn apply_document(
+        &mut self,
+        url: &str,
+        html: &str,
+        http_status: Option<u16>,
+    ) -> NavigationResult {
+        self.next_nav_seq = self.next_nav_seq.saturating_add(1);
+        let nav_seq = self.next_nav_seq;
+        let parsed = parse_html_document(html);
+
+        url.clone_into(&mut self.current_url);
+        self.current_title = parsed.title;
+        html.clone_into(&mut self.current_html);
+        self.current_status = http_status;
+        self.current_nodes = parsed.nodes;
+        self.elements = parsed.elements;
+        self.forms = parsed.forms;
+        self.focused_dom_id = None;
+        self.snapshots.invalidate_all();
+
+        NavigationResult {
+            url: self.current_url.clone(),
+            title: self.current_title.clone(),
+            frame_id: Some(format!("native-eco-frame-{nav_seq}")),
+            loader_id: Some(format!("native-eco-loader-{nav_seq}")),
+            http_status,
+        }
+    }
+
+    fn find_node_index(&self, dom_id: Option<i64>, role: &str, name: &str) -> Option<usize> {
+        self.current_nodes
+            .iter()
+            .position(|node| match (dom_id, node.backend_dom_node_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => node.role.eq_ignore_ascii_case(role) && node.name == name,
+            })
+    }
+
+    fn apply_type_action(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        text: &str,
+        submit: bool,
+    ) -> SahasraResult<Option<FormSubmissionPlan>> {
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let dom_id = resolved.backend_dom_node_id;
+        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
+
+        let new_value = if let Some(ref m) = meta
+            && m.tag == "select"
+        {
+            match_select_option(&m.options, text)
+        } else {
+            text.to_owned()
+        };
+
+        if let Some(idx) = self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name) {
+            self.current_nodes[idx].value = Some(new_value);
+        }
+        self.focused_dom_id = dom_id;
+
+        if submit && let Some(form_id) = meta.and_then(|m| m.form_id) {
+            return self.build_form_submission(form_id, None).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn apply_click_action(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+    ) -> SahasraResult<ClickOutcome> {
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let dom_id = resolved.backend_dom_node_id;
+        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
+
+        self.clicked_handles.push(handle.to_owned());
+        self.focused_dom_id = dom_id;
+
+        if let Some(ref m) = meta {
+            if let Some(ref href) = m.href {
+                return self.handle_link_click(href);
+            }
+            if m.is_checkbox() {
+                if let Some(idx) =
+                    self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+                {
+                    let next = if self.current_nodes[idx].value.as_deref() == Some("true") {
+                        "false"
+                    } else {
+                        "true"
+                    };
+                    self.current_nodes[idx].value = Some(next.to_owned());
+                }
+                return Ok(ClickOutcome::Done);
+            }
+            if m.is_radio() {
+                self.select_radio(dom_id, m);
+                return Ok(ClickOutcome::Done);
+            }
+            if let Some(select_dom_id) = m.parent_select_dom_id {
+                if let Some(val) = &m.option_value
+                    && let Some(idx) = self.find_node_index(Some(select_dom_id), "combobox", "")
+                {
+                    self.current_nodes[idx].value = Some(val.clone());
+                }
+                return Ok(ClickOutcome::Done);
+            }
+            if m.is_reset_control() {
+                if let Some(form_id) = m.form_id {
+                    self.reset_form(form_id);
+                }
+                return Ok(ClickOutcome::Done);
+            }
+            if m.is_submit_control()
+                && let Some(form_id) = m.form_id
+            {
+                let plan = self.build_form_submission(form_id, dom_id)?;
+                return Ok(ClickOutcome::SubmitForm(plan));
+            }
+        } else if resolved.node.role == "checkbox" {
+            if let Some(idx) =
+                self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+            {
+                let next = if self.current_nodes[idx].value.as_deref() == Some("true") {
+                    "false"
+                } else {
+                    "true"
+                };
+                self.current_nodes[idx].value = Some(next.to_owned());
+            }
+        } else if resolved.node.role == "radio"
+            && let Some(idx) =
+                self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+        {
+            self.current_nodes[idx].value = Some("true".to_owned());
+        }
+
+        Ok(ClickOutcome::Done)
+    }
+
+    fn handle_link_click(&mut self, href: &str) -> SahasraResult<ClickOutcome> {
+        let trimmed = href.trim();
+        if starts_with_ignore_ascii_case(trimmed, "javascript:") {
+            return Ok(ClickOutcome::Done);
+        }
+        if trimmed.starts_with('#') {
+            let resolved = resolve_url(&self.current_url, trimmed)?;
+            self.current_url.clone_from(&resolved);
+            let entry = HistoryEntry {
+                url: resolved,
+                html: self.current_html.clone(),
+                http_status: self.current_status,
+            };
+            if let Some(idx) = self.history_index {
+                self.history.truncate(idx + 1);
+            }
+            self.history.push(entry);
+            self.history_index = Some(self.history.len() - 1);
+            return Ok(ClickOutcome::Done);
+        }
+        let target = resolve_url(&self.current_url, trimmed)?;
+        Ok(ClickOutcome::Navigate(target))
+    }
+
+    fn select_radio(&mut self, target_dom_id: Option<i64>, target_meta: &InteractiveElementMeta) {
+        let Some(target_id) = target_dom_id else {
+            return;
+        };
+        let sibling_ids: Vec<i64> = if let Some(ref group_name) = target_meta.name_attr
+            && !group_name.is_empty()
+        {
+            self.elements
+                .values()
+                .filter(|other| {
+                    other.dom_id != target_id
+                        && other.is_radio()
+                        && other.form_id == target_meta.form_id
+                        && other.name_attr.as_deref() == Some(group_name.as_str())
+                })
+                .map(|other| other.dom_id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        for node in &mut self.current_nodes {
+            if node.backend_dom_node_id == Some(target_id) {
+                node.value = Some("true".to_owned());
+            } else if let Some(id) = node.backend_dom_node_id
+                && sibling_ids.contains(&id)
+            {
+                node.value = Some("false".to_owned());
+            }
+        }
+    }
+
+    fn reset_form(&mut self, form_id: usize) {
+        let Some(form) = self.forms.get(&form_id) else {
+            return;
+        };
+        let control_ids: Vec<i64> = form
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                FormEntry::Control(id) => Some(*id),
+                FormEntry::Hidden { .. } => None,
+            })
+            .collect();
+
+        for node in &mut self.current_nodes {
+            if let Some(id) = node.backend_dom_node_id
+                && control_ids.contains(&id)
+                && let Some(meta) = self.elements.get(&id)
+            {
+                node.value.clone_from(&meta.initial_value);
+            }
+        }
+    }
+
+    fn build_form_submission(
+        &self,
+        form_id: usize,
+        submitter_dom_id: Option<i64>,
+    ) -> SahasraResult<FormSubmissionPlan> {
+        let form = self.forms.get(&form_id).ok_or_else(|| {
+            SahasraError::ProtocolError(format!("form `{form_id}` not found in active document"))
+        })?;
+
+        let action_url = if form.action.trim().is_empty() {
+            strip_fragment(&self.current_url).to_owned()
+        } else {
+            resolve_url(&self.current_url, &form.action)?
+        };
+
+        let mut fields = Vec::new();
+        for entry in &form.entries {
+            match entry {
+                FormEntry::Hidden { name, value } => {
+                    if !name.is_empty() {
+                        fields.push((name.clone(), value.clone()));
+                    }
+                }
+                FormEntry::Control(dom_id) => {
+                    let Some(meta) = self.elements.get(dom_id) else {
+                        continue;
+                    };
+                    if meta.disabled {
+                        continue;
+                    }
+                    let Some(ref field_name) = meta.name_attr else {
+                        continue;
+                    };
+                    if field_name.is_empty() {
+                        continue;
+                    }
+                    let node_val = self
+                        .current_nodes
+                        .iter()
+                        .find(|n| n.backend_dom_node_id == Some(*dom_id))
+                        .and_then(|n| n.value.clone());
+
+                    if meta.is_checkbox() || meta.is_radio() {
+                        if node_val.as_deref() == Some("true") {
+                            fields.push((field_name.clone(), meta.checked_value.clone()));
+                        }
+                    } else if meta.is_button_like() {
+                        if Some(*dom_id) == submitter_dom_id {
+                            fields.push((
+                                field_name.clone(),
+                                meta.submit_value.clone().unwrap_or_default(),
+                            ));
+                        }
+                    } else {
+                        fields.push((field_name.clone(), node_val.unwrap_or_default()));
+                    }
+                }
+            }
+        }
+
+        Ok(FormSubmissionPlan {
+            action_url,
+            method_is_post: form.method.eq_ignore_ascii_case("post"),
+            fields,
+        })
+    }
+
+    fn apply_key_action(&mut self, key: &str) -> SahasraResult<Option<FormSubmissionPlan>> {
+        self.recorded_keys.push(key.to_owned());
+        if key == "Enter"
+            && let Some(dom_id) = self.focused_dom_id
+            && let Some(form_id) = self.elements.get(&dom_id).and_then(|m| m.form_id)
+        {
+            return self.build_form_submission(form_id, None).map(Some);
+        }
+        Ok(None)
+    }
+
+    fn apply_eval_action(&mut self, expression: &str) -> SahasraResult<()> {
+        let trimmed = expression.trim();
+        if trimmed.starts_with("throw ") || trimmed.starts_with("throw(") {
+            return Err(SahasraError::ProtocolError(format!(
+                "NativeHttpEcoDriver eval error: {trimmed}"
+            )));
+        }
+
+        let origin = origin_of(&self.current_url);
+        for stmt in split_js_statements(trimmed) {
+            let s = stmt.trim();
+            if s.is_empty() {
+                continue;
+            }
+            if s.starts_with("throw ") || s.starts_with("throw(") {
+                return Err(SahasraError::ProtocolError(format!(
+                    "NativeHttpEcoDriver eval error: {s}"
+                )));
+            }
+            let normalized = s.strip_prefix("window.").unwrap_or(s);
+            if let Some(rest) = normalized.strip_prefix("localStorage.") {
+                apply_storage_eval(self.local_storage.entry(origin.clone()).or_default(), rest)?;
+            } else if let Some(rest) = normalized.strip_prefix("sessionStorage.") {
+                apply_storage_eval(
+                    self.session_storage.entry(origin.clone()).or_default(),
+                    rest,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn match_select_option(options: &[SelectOption], input: &str) -> String {
+    if let Some(opt) = options.iter().find(|o| o.value == input) {
+        return opt.value.clone();
+    }
+    if let Some(opt) = options.iter().find(|o| o.value.eq_ignore_ascii_case(input)) {
+        return opt.value.clone();
+    }
+    if let Some(opt) = options.iter().find(|o| o.label == input) {
+        return opt.value.clone();
+    }
+    if let Some(opt) = options.iter().find(|o| o.label.eq_ignore_ascii_case(input)) {
+        return opt.value.clone();
+    }
+    input.to_owned()
+}
+
+fn apply_storage_eval(store: &mut BTreeMap<String, String>, call: &str) -> SahasraResult<()> {
+    let call = call.trim();
+    if let Some(inner) = call
+        .strip_prefix("setItem(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = parse_js_string_args(inner)?;
+        if args.len() != 2 {
+            return Err(SahasraError::ProtocolError(format!(
+                "storage.setItem expects 2 string arguments, got {}",
+                args.len()
+            )));
+        }
+        store.insert(args[0].clone(), args[1].clone());
+        return Ok(());
+    }
+    if let Some(inner) = call
+        .strip_prefix("removeItem(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = parse_js_string_args(inner)?;
+        if args.len() != 1 {
+            return Err(SahasraError::ProtocolError(format!(
+                "storage.removeItem expects 1 string argument, got {}",
+                args.len()
+            )));
+        }
+        store.remove(&args[0]);
+        return Ok(());
+    }
+    if call == "clear()" {
+        store.clear();
+    }
+    Ok(())
+}
+
+fn split_js_statements(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let bytes = input.as_bytes();
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        } else if b == b';' {
+            parts.push(&input[start..idx]);
+            start = idx + 1;
+        }
+    }
+    if start < input.len() {
+        parts.push(&input[start..]);
+    }
+    parts
+}
+
+fn parse_js_string_args(args_str: &str) -> SahasraResult<Vec<String>> {
+    let mut out = Vec::new();
+    let bytes = args_str.as_bytes();
+    let mut pos = 0usize;
+
+    while pos < bytes.len() {
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let quote = bytes[pos];
+        if quote != b'\'' && quote != b'"' {
+            return Err(SahasraError::ProtocolError(format!(
+                "expected quoted string literal in eval arguments `{args_str}`"
+            )));
+        }
+        pos += 1;
+        let mut val = String::new();
+        let mut closed = false;
+        while pos < bytes.len() {
+            let b = bytes[pos];
+            if b == b'\\' && pos + 1 < bytes.len() {
+                pos += 1;
+                match bytes[pos] {
+                    b'n' => val.push('\n'),
+                    b'r' => val.push('\r'),
+                    b't' => val.push('\t'),
+                    b'\\' => val.push('\\'),
+                    b'\'' => val.push('\''),
+                    b'"' => val.push('"'),
+                    other => val.push(char::from(other)),
+                }
+                pos += 1;
+            } else if b == quote {
+                pos += 1;
+                closed = true;
+                break;
+            } else if let Some(ch) = args_str[pos..].chars().next() {
+                val.push(ch);
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if !closed {
+            return Err(SahasraError::ProtocolError(format!(
+                "unterminated string literal in eval arguments `{args_str}`"
+            )));
+        }
+        out.push(val);
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() {
+            if bytes[pos] == b',' {
+                pos += 1;
+            } else {
+                return Err(SahasraError::ProtocolError(format!(
+                    "expected `,` between eval arguments in `{args_str}`"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// URL Parsing, Origin Extraction, Relative Resolution & Data URLs
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedUrl {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    path: String,
+    query: Option<String>,
+    fragment: Option<String>,
+}
+
+impl ParsedUrl {
+    fn authority(&self) -> String {
+        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(p) => format!("{host_part}:{p}"),
+            None => host_part,
+        }
+    }
+
+    fn origin(&self) -> String {
+        let default_port = match self.scheme.as_str() {
+            "http" => Some(80),
+            "https" => Some(443),
+            _ => None,
+        };
+        let host_part = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        match self.port {
+            Some(p) if Some(p) != default_port => format!("{}://{host_part}:{p}", self.scheme),
+            _ => format!("{}://{host_part}", self.scheme),
+        }
+    }
+}
+
+fn is_fetchable_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.eq_ignore_ascii_case("about:blank")
+        || starts_with_ignore_ascii_case(trimmed, "data:")
+        || starts_with_ignore_ascii_case(trimmed, "http://")
+}
+
+fn is_redirect_status(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    )
+}
+
+fn validate_http_url(url: &str) -> SahasraResult<ParsedUrl> {
+    let parsed = parse_url(url).ok_or_else(|| {
+        SahasraError::ProtocolError(format!("invalid or unsupported URL `{url}`"))
+    })?;
+    if parsed.scheme != "http" {
+        return Err(SahasraError::ProtocolError(format!(
+            "unsupported URL scheme `{}` in `{url}` (NativeHttpEcoDriver supports `http://`, `data:text/html`, and `about:blank`)",
+            parsed.scheme
+        )));
+    }
+    if parsed.host.is_empty() {
+        return Err(SahasraError::ProtocolError(format!(
+            "HTTP URL `{url}` is missing a host"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_url(url: &str) -> Option<ParsedUrl> {
+    let trimmed = url.trim();
+    let (scheme_raw, rest) = trimmed.split_once("://")?;
+    if scheme_raw.is_empty() || !is_valid_scheme(scheme_raw) {
+        return None;
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+
+    let (without_frag, fragment) = match rest.split_once('#') {
+        Some((before, frag)) => (before, Some(frag.to_owned())),
+        None => (rest, None),
+    };
+    let (without_query, query) = match without_frag.split_once('?') {
+        Some((before, q)) => (before, Some(q.to_owned())),
+        None => (without_frag, None),
+    };
+    let (authority_raw, path_raw) = match without_query.find('/') {
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, "/"),
+    };
+
+    let host_port = authority_raw
+        .rsplit_once('@')
+        .map_or(authority_raw, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (host, port) = if let Some(bracket_rest) = host_port.strip_prefix('[') {
+        let (ipv6, after) = bracket_rest.split_once(']')?;
+        let port = if let Some(port_str) = after.strip_prefix(':') {
+            Some(port_str.parse::<u16>().ok()?)
+        } else if after.is_empty() {
+            None
+        } else {
+            return None;
+        };
+        (ipv6.to_ascii_lowercase(), port)
+    } else if let Some((h, port_str)) = host_port.rsplit_once(':') {
+        if port_str.is_empty() {
+            (h.to_ascii_lowercase(), None)
+        } else {
+            (h.to_ascii_lowercase(), Some(port_str.parse::<u16>().ok()?))
+        }
+    } else {
+        (host_port.to_ascii_lowercase(), None)
+    };
+
+    if host.is_empty() {
+        return None;
+    }
+
+    Some(ParsedUrl {
+        scheme,
+        host,
+        port,
+        path: if path_raw.is_empty() {
+            "/".to_owned()
+        } else {
+            path_raw.to_owned()
+        },
+        query,
+        fragment,
+    })
+}
+
+fn is_valid_scheme(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn has_explicit_scheme(reference: &str) -> bool {
+    let Some((scheme, _)) = reference.split_once(':') else {
+        return false;
+    };
+    is_valid_scheme(scheme)
+}
+
+fn origin_of(url: &str) -> String {
+    match parse_url(url) {
+        Some(parsed) if parsed.scheme == "http" || parsed.scheme == "https" => parsed.origin(),
+        _ => "null".to_owned(),
+    }
+}
+
+fn strip_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(before, _)| before)
+}
+
+fn strip_query_and_fragment(url: &str) -> &str {
+    let no_frag = strip_fragment(url);
+    no_frag
+        .split_once('?')
+        .map_or(no_frag, |(before, _)| before)
+}
+
+fn resolve_url(base: &str, reference: &str) -> SahasraResult<String> {
+    let reference = reference.trim();
+    if reference.is_empty() {
+        return Ok(strip_fragment(base).to_owned());
+    }
+    if has_explicit_scheme(reference) {
+        return Ok(reference.to_owned());
+    }
+    if reference.starts_with('#') {
+        return Ok(format!("{}{reference}", strip_fragment(base)));
+    }
+
+    let base_parsed = parse_url(base).ok_or_else(|| {
+        SahasraError::ProtocolError(format!(
+            "cannot resolve relative URL `{reference}` against non-hierarchical base `{base}`"
+        ))
+    })?;
+
+    if reference.starts_with("//") {
+        return Ok(format!("{}:{reference}", base_parsed.scheme));
+    }
+
+    if reference.starts_with('?') {
+        return Ok(format!(
+            "{}://{}{}{reference}",
+            base_parsed.scheme,
+            base_parsed.authority(),
+            base_parsed.path
+        ));
+    }
+
+    let (ref_no_frag, ref_frag) = match reference.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (reference, None),
+    };
+    let (ref_path, ref_query) = match ref_no_frag.split_once('?') {
+        Some((before, q)) => (before, Some(q)),
+        None => (ref_no_frag, None),
+    };
+
+    let merged_path = if ref_path.starts_with('/') {
+        remove_dot_segments(ref_path)
+    } else {
+        let base_dir = match base_parsed.path.rfind('/') {
+            Some(idx) => &base_parsed.path[..=idx],
+            None => "/",
+        };
+        remove_dot_segments(&format!("{base_dir}{ref_path}"))
+    };
+
+    let mut out = format!(
+        "{}://{}{merged_path}",
+        base_parsed.scheme,
+        base_parsed.authority()
+    );
+    if let Some(q) = ref_query {
+        out.push('?');
+        out.push_str(q);
+    }
+    if let Some(frag) = ref_frag {
+        out.push('#');
+        out.push_str(frag);
+    }
+    Ok(out)
+}
+
+fn remove_dot_segments(path: &str) -> String {
+    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                stack.pop();
+            }
+            other => stack.push(other),
+        }
+    }
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::with_capacity(path.len() + 1);
+    for seg in &stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn parse_data_url(url: &str) -> SahasraResult<String> {
+    let rest = url
+        .get(5..)
+        .ok_or_else(|| SahasraError::ProtocolError(format!("malformed data URL `{url}`")))?;
+    let (meta, payload) = rest.split_once(',').ok_or_else(|| {
+        SahasraError::ProtocolError(format!("data URL `{url}` is missing comma separator"))
+    })?;
+
+    let mut is_base64 = false;
+    let mut media_type: Option<&str> = None;
+    for (idx, token) in meta.split(';').enumerate() {
+        let tok = token.trim();
+        if idx == 0 && !tok.is_empty() {
+            media_type = Some(tok);
+        } else if tok.eq_ignore_ascii_case("base64") {
+            is_base64 = true;
+        }
+    }
+
+    if let Some(mt) = media_type
+        && !mt.eq_ignore_ascii_case("text/html")
+        && !mt.eq_ignore_ascii_case("text/plain")
+    {
+        return Err(SahasraError::ProtocolError(format!(
+            "unsupported data URL media type `{mt}` (expected `text/html` or `text/plain`)"
+        )));
+    }
+
+    let bytes = if is_base64 {
+        let unescaped = percent_decode(payload);
+        let b64_text = String::from_utf8_lossy(&unescaped);
+        decode_base64(&b64_text)?
+    } else {
+        percent_decode(payload)
+    };
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[idx + 1]), hex_val(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+        } else {
+            out.push(bytes[idx]);
+            idx += 1;
+        }
+    }
+    out
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> SahasraResult<Vec<u8>> {
+    let mut cleaned = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        cleaned.push(b);
+    }
+
+    let mut out = Vec::with_capacity((cleaned.len() / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+
+    for b in cleaned {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => u32::from(b - b'A'),
+            b'a'..=b'z' => u32::from(b - b'a' + 26),
+            b'0'..=b'9' => u32::from(b - b'0' + 52),
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            other => {
+                return Err(SahasraError::ProtocolError(format!(
+                    "invalid base64 byte `0x{other:02x}` in data URL"
+                )));
+            }
+        };
+        buf = (buf << 6) | val;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            let byte = u8::try_from((buf >> bits) & 0xff).unwrap_or_default();
+            out.push(byte);
+        }
+    }
+    Ok(out)
+}
+
+fn form_urlencoded_encode(pairs: &[(String, String)]) -> String {
+    let mut out = String::new();
+    for (idx, (k, v)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            out.push('&');
+        }
+        encode_form_component(k, &mut out);
+        out.push('=');
+        encode_form_component(v, &mut out);
+    }
+    out
+}
+
+fn encode_form_component(input: &str, out: &mut String) {
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
+                out.push(char::from(b));
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+}
+
+fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
+    haystack
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+// ============================================================================
+// RFC 6265 Cookie Jar
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct CookieJar {
+    /// Keyed by `(domain_lower_no_leading_dot, path, name)` for deterministic O(log n) upsert.
+    entries: BTreeMap<(String, String, String), CookieRecord>,
+}
+
+impl CookieJar {
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    fn prune_expired(&mut self, now: f64) {
+        self.entries
+            .retain(|_, rec| rec.expires.is_none_or(|exp| exp > now));
+    }
+
+    fn all_cookies(&mut self) -> Vec<CookieRecord> {
+        let now = now_unix_secs();
+        self.prune_expired(now);
+        self.entries.values().cloned().collect()
+    }
+
+    fn import_records(&mut self, cookies: &[CookieRecord], default_host: Option<&str>) {
+        let now = now_unix_secs();
+        for raw in cookies {
+            if raw.name.is_empty() {
+                continue;
+            }
+            let domain = if raw.domain.trim().is_empty() {
+                default_host.unwrap_or_default().to_owned()
+            } else {
+                raw.domain.trim().to_owned()
+            };
+            if domain.is_empty() {
+                continue;
+            }
+            let path = if raw.path.is_empty() {
+                "/".to_owned()
+            } else {
+                raw.path.clone()
+            };
+            let key = (
+                normalize_cookie_domain(&domain),
+                path.clone(),
+                raw.name.clone(),
+            );
+            if raw.expires.is_some_and(|exp| exp <= now) {
+                self.entries.remove(&key);
+                continue;
+            }
+            self.entries.insert(
+                key,
+                CookieRecord {
+                    name: raw.name.clone(),
+                    value: raw.value.clone(),
+                    domain,
+                    path,
+                    secure: raw.secure,
+                    http_only: raw.http_only,
+                    same_site: raw.same_site.clone(),
+                    expires: raw.expires,
+                },
+            );
+        }
+    }
+
+    fn ingest_set_cookies(&mut self, request_url: &ParsedUrl, headers: &[String]) {
+        let now = now_unix_secs();
+        for raw in headers {
+            self.ingest_single_set_cookie(request_url, raw, now);
+        }
+    }
+
+    fn ingest_single_set_cookie(&mut self, request_url: &ParsedUrl, header_val: &str, now: f64) {
+        let mut parts = header_val.split(';');
+        let Some(name_value) = parts.next() else {
+            return;
+        };
+        let Some((name_raw, value_raw)) = name_value.split_once('=') else {
+            return;
+        };
+        let name = name_raw.trim();
+        if name.is_empty() {
+            return;
+        }
+        let value = value_raw.trim().to_owned();
+        let attrs = parse_cookie_attributes(parts);
+
+        let domain = if let Some(dom) = attrs.domain {
+            if !domain_matches(&request_url.host, &dom) {
+                return;
+            }
+            dom
+        } else {
+            request_url.host.clone()
+        };
+
+        let path = attrs
+            .path
+            .unwrap_or_else(|| default_cookie_path(&request_url.path));
+        let key = (
+            normalize_cookie_domain(&domain),
+            path.clone(),
+            name.to_owned(),
+        );
+
+        let computed_expires = if let Some(ma) = attrs.max_age {
+            if ma <= 0 {
+                self.entries.remove(&key);
+                return;
+            }
+            #[allow(clippy::cast_precision_loss)]
+            Some(now + (ma as f64))
+        } else if let Some(exp) = attrs.expires {
+            if exp <= now {
+                self.entries.remove(&key);
+                return;
+            }
+            Some(exp)
+        } else {
+            None
+        };
+
+        self.entries.insert(
+            key,
+            CookieRecord {
+                name: name.to_owned(),
+                value,
+                domain,
+                path,
+                secure: attrs.secure,
+                http_only: attrs.http_only,
+                same_site: attrs.same_site,
+                expires: computed_expires,
+            },
+        );
+    }
+
+    fn cookie_header_for(&mut self, request_url: &ParsedUrl) -> Option<String> {
+        let now = now_unix_secs();
+        self.prune_expired(now);
+        let is_https = request_url.scheme == "https";
+
+        let mut matched: Vec<&CookieRecord> = self
+            .entries
+            .values()
+            .filter(|rec| {
+                if rec.secure && !is_https {
+                    return false;
+                }
+                domain_matches(&request_url.host, &rec.domain)
+                    && path_matches(&request_url.path, &rec.path)
+            })
+            .collect();
+
+        if matched.is_empty() {
+            return None;
+        }
+
+        matched.sort_by(|a, b| {
+            b.path
+                .len()
+                .cmp(&a.path.len())
+                .then_with(|| a.name.cmp(&b.name))
+        });
+
+        let pairs: Vec<String> = matched
+            .into_iter()
+            .map(|c| format!("{}={}", c.name, c.value))
+            .collect();
+        Some(pairs.join("; "))
+    }
+}
+
+#[derive(Default)]
+struct ParsedCookieAttrs {
+    domain: Option<String>,
+    path: Option<String>,
+    secure: bool,
+    http_only: bool,
+    same_site: Option<String>,
+    max_age: Option<i64>,
+    expires: Option<f64>,
+}
+
+fn parse_cookie_attributes<'a>(parts: impl Iterator<Item = &'a str>) -> ParsedCookieAttrs {
+    let mut attrs = ParsedCookieAttrs::default();
+    for raw in parts {
+        let attr = raw.trim();
+        if attr.is_empty() {
+            continue;
+        }
+        if let Some((k_raw, v_raw)) = attr.split_once('=') {
+            let k = k_raw.trim();
+            let v = v_raw.trim();
+            if k.eq_ignore_ascii_case("domain") {
+                let dom = normalize_cookie_domain(v);
+                if !dom.is_empty() {
+                    attrs.domain = Some(dom);
+                }
+            } else if k.eq_ignore_ascii_case("path") {
+                if v.starts_with('/') {
+                    attrs.path = Some(v.to_owned());
+                }
+            } else if k.eq_ignore_ascii_case("max-age") {
+                if let Ok(secs) = v.parse::<i64>() {
+                    attrs.max_age = Some(secs);
+                }
+            } else if k.eq_ignore_ascii_case("expires") {
+                if let Some(ts) = parse_http_date(v) {
+                    attrs.expires = Some(ts);
+                }
+            } else if k.eq_ignore_ascii_case("samesite") && !v.is_empty() {
+                attrs.same_site = Some(canonical_same_site(v));
+            }
+        } else if attr.eq_ignore_ascii_case("secure") {
+            attrs.secure = true;
+        } else if attr.eq_ignore_ascii_case("httponly") {
+            attrs.http_only = true;
+        }
+    }
+    attrs
+}
+
+fn normalize_cookie_domain(domain: &str) -> String {
+    domain.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn domain_matches(request_host: &str, cookie_domain: &str) -> bool {
+    let host = request_host.to_ascii_lowercase();
+    let dom = normalize_cookie_domain(cookie_domain);
+    if host.is_empty() || dom.is_empty() {
+        return false;
+    }
+    if host == dom {
+        return true;
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    host.len() > dom.len()
+        && host.ends_with(&dom)
+        && host.as_bytes()[host.len() - dom.len() - 1] == b'.'
+}
+
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if cookie_path.is_empty() || cookie_path == "/" {
+        return request_path.starts_with('/');
+    }
+    if request_path == cookie_path {
+        return true;
+    }
+    if !request_path.starts_with(cookie_path) {
+        return false;
+    }
+    cookie_path.ends_with('/') || request_path.as_bytes().get(cookie_path.len()) == Some(&b'/')
+}
+
+fn default_cookie_path(request_path: &str) -> String {
+    if !request_path.starts_with('/') {
+        return "/".to_owned();
+    }
+    match request_path.rfind('/') {
+        Some(0) | None => "/".to_owned(),
+        Some(idx) => request_path[..idx].to_owned(),
+    }
+}
+
+fn canonical_same_site(val: &str) -> String {
+    if val.eq_ignore_ascii_case("strict") {
+        "Strict".to_owned()
+    } else if val.eq_ignore_ascii_case("lax") {
+        "Lax".to_owned()
+    } else if val.eq_ignore_ascii_case("none") {
+        "None".to_owned()
+    } else {
+        val.to_owned()
+    }
+}
+
+fn now_unix_secs() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+fn parse_http_date(input: &str) -> Option<f64> {
+    let mut day: Option<u32> = None;
+    let mut month: Option<u32> = None;
+    let mut year: Option<i64> = None;
+    let mut time_hms: Option<(u32, u32, u32)> = None;
+
+    for raw_tok in input.split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';') {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        if time_hms.is_none()
+            && let Some(hms) = parse_hms(raw_tok)
+        {
+            time_hms = Some(hms);
+            continue;
+        }
+        for sub in raw_tok.split('-') {
+            if sub.is_empty() {
+                continue;
+            }
+            if month.is_none()
+                && let Some(m) = parse_month(sub)
+            {
+                month = Some(m);
+            } else if sub.chars().all(|c| c.is_ascii_digit()) {
+                let len = sub.len();
+                if day.is_none() && (1..=2).contains(&len) {
+                    if let Ok(d) = sub.parse::<u32>()
+                        && (1..=31).contains(&d)
+                    {
+                        day = Some(d);
+                    }
+                } else if year.is_none()
+                    && (len == 2 || len == 4)
+                    && let Ok(mut y) = sub.parse::<i64>()
+                {
+                    if len == 2 {
+                        y += if y >= 70 { 1900 } else { 2000 };
+                    }
+                    if y >= 1601 {
+                        year = Some(y);
+                    }
+                }
+            }
+        }
+    }
+
+    let (h, min, sec) = time_hms?;
+    let days = days_from_civil(year?, month?, day?);
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(h) * 3600 + i64::from(min) * 60 + i64::from(sec))?;
+    #[allow(clippy::cast_precision_loss)]
+    Some(total_secs as f64)
+}
+
+fn parse_hms(tok: &str) -> Option<(u32, u32, u32)> {
+    let mut parts = tok.split(':');
+    let h = parts.next()?.parse::<u32>().ok()?;
+    let m = parts.next()?.parse::<u32>().ok()?;
+    let s = parts.next()?.parse::<u32>().ok()?;
+    if parts.next().is_some() || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some((h, m, s))
+}
+
+fn parse_month(tok: &str) -> Option<u32> {
+    if tok.len() < 3 {
+        return None;
+    }
+    match tok.get(..3)?.to_ascii_lowercase().as_str() {
+        "jan" => Some(1),
+        "feb" => Some(2),
+        "mar" => Some(3),
+        "apr" => Some(4),
+        "may" => Some(5),
+        "jun" => Some(6),
+        "jul" => Some(7),
+        "aug" => Some(8),
+        "sep" => Some(9),
+        "oct" => Some(10),
+        "nov" => Some(11),
+        "dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let d = i64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+// ============================================================================
+// Pure-Rust Single-Pass HTML Tokenizer, DOM Tree & AXTree Extractor
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct SelectOption {
+    value: String,
+    label: String,
+}
+
+#[derive(Debug, Clone)]
+struct InteractiveElementMeta {
+    dom_id: i64,
+    tag: String,
+    input_type: Option<String>,
+    name_attr: Option<String>,
+    href: Option<String>,
+    form_id: Option<usize>,
+    disabled: bool,
+    initial_value: Option<String>,
+    checked_value: String,
+    submit_value: Option<String>,
+    options: Vec<SelectOption>,
+    parent_select_dom_id: Option<i64>,
+    option_value: Option<String>,
+}
+
+impl InteractiveElementMeta {
+    fn is_checkbox(&self) -> bool {
+        self.tag == "input" && self.input_type.as_deref() == Some("checkbox")
+    }
+
+    fn is_radio(&self) -> bool {
+        self.tag == "input" && self.input_type.as_deref() == Some("radio")
+    }
+
+    fn is_reset_control(&self) -> bool {
+        (self.tag == "input" || self.tag == "button") && self.input_type.as_deref() == Some("reset")
+    }
+
+    fn is_submit_control(&self) -> bool {
+        if self.tag == "input" {
+            self.input_type.as_deref() == Some("submit")
+        } else if self.tag == "button" {
+            !matches!(self.input_type.as_deref(), Some("button" | "reset"))
+        } else {
+            false
+        }
+    }
+
+    fn is_button_like(&self) -> bool {
+        self.tag == "button"
+            || (self.tag == "input"
+                && matches!(
+                    self.input_type.as_deref(),
+                    Some("submit" | "button" | "reset")
+                ))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum FormEntry {
+    Hidden { name: String, value: String },
+    Control(i64),
+}
+
+#[derive(Debug, Clone)]
+struct FormMeta {
+    action: String,
+    method: String,
+    entries: Vec<FormEntry>,
+}
+
+#[derive(Debug)]
+struct ParsedDocument {
+    title: String,
+    nodes: Vec<RawAxNode>,
+    elements: HashMap<i64, InteractiveElementMeta>,
+    forms: HashMap<usize, FormMeta>,
+}
+
+#[derive(Debug)]
+enum DomChild {
+    Element(usize),
+    Text(String),
+}
+
+#[derive(Debug)]
+struct DomNode {
+    tag: String,
+    attrs: HashMap<String, String>,
+    children: Vec<DomChild>,
+    parent: Option<usize>,
+    hidden: bool,
+    form_id: Option<usize>,
+}
+
+impl DomNode {
+    fn attr(&self, key: &str) -> Option<&str> {
+        self.attrs.get(key).map(String::as_str)
+    }
+
+    fn has_attr(&self, key: &str) -> bool {
+        self.attrs.contains_key(key)
+    }
+}
+
+fn parse_html_document(html: &str) -> ParsedDocument {
+    let (title, dom_nodes, forms_raw, form_id_by_html_id) = build_dom_tree(html);
+    let label_for_map = collect_label_for_map(&dom_nodes);
+
+    let mut ax_nodes = Vec::new();
+    let mut elements = HashMap::new();
+    let mut forms = forms_raw;
+    let mut select_dom_ids: HashMap<usize, i64> = HashMap::new();
+    let mut dom_to_ax_idx: HashMap<usize, usize> = HashMap::new();
+    let mut next_dom_id = 1i64;
+
+    for idx in 1..dom_nodes.len() {
+        let node = &dom_nodes[idx];
+        let resolved_form_id = node
+            .attr("form")
+            .and_then(|fid| form_id_by_html_id.get(fid).copied())
+            .or(node.form_id);
+
+        if node.tag == "input" && input_type_of(node).eq_ignore_ascii_case("hidden") {
+            if let Some(fid) = resolved_form_id
+                && let Some(form) = forms.get_mut(&fid)
+            {
+                let field_name = node.attr("name").unwrap_or_default().to_owned();
+                let field_val = node.attr("value").unwrap_or_default().to_owned();
+                form.entries.push(FormEntry::Hidden {
+                    name: field_name,
+                    value: field_val,
+                });
+            }
+            continue;
+        }
+
+        let Some(extracted) = extract_ax_for_dom_node(
+            idx,
+            &dom_nodes,
+            &label_for_map,
+            &select_dom_ids,
+            resolved_form_id,
+            next_dom_id,
+        ) else {
+            continue;
+        };
+
+        let assigned_id = next_dom_id;
+        next_dom_id = next_dom_id.saturating_add(1);
+
+        if node.tag == "select" {
+            select_dom_ids.insert(idx, assigned_id);
+        }
+
+        if let Some(meta) = extracted.meta {
+            if let Some(fid) = meta.form_id
+                && meta.tag != "option"
+                && let Some(form) = forms.get_mut(&fid)
+            {
+                form.entries.push(FormEntry::Control(assigned_id));
+            }
+            elements.insert(assigned_id, meta);
+        }
+
+        let ax_idx = ax_nodes.len();
+        dom_to_ax_idx.insert(idx, ax_idx);
+        ax_nodes.push(extracted.ax);
+    }
+
+    hide_unnamed_static_prose_tables(&dom_nodes, &dom_to_ax_idx, &mut ax_nodes);
+
+    ParsedDocument {
+        title,
+        nodes: ax_nodes,
+        elements,
+        forms,
+    }
+}
+
+fn hide_unnamed_static_prose_tables(
+    dom_nodes: &[DomNode],
+    dom_to_ax_idx: &HashMap<usize, usize>,
+    ax_nodes: &mut [RawAxNode],
+) {
+    for (dom_idx, dom_node) in dom_nodes.iter().enumerate().skip(1) {
+        if dom_node.tag != "table" {
+            continue;
+        }
+        let Some(&table_ax_idx) = dom_to_ax_idx.get(&dom_idx) else {
+            continue;
+        };
+        if ax_nodes[table_ax_idx].hidden
+            || ax_nodes[table_ax_idx].ignored
+            || ax_nodes[table_ax_idx].role != "table"
+            || !normalize_inline_text(&ax_nodes[table_ax_idx].name).is_empty()
+        {
+            continue;
+        }
+
+        let mut stack = Vec::new();
+        for child in &dom_node.children {
+            if let DomChild::Element(c) = child {
+                stack.push(*c);
+            }
+        }
+        let mut descendant_ax_indices = Vec::new();
+        let mut has_interactive = false;
+
+        while let Some(cur_dom) = stack.pop() {
+            if let Some(&cur_ax_idx) = dom_to_ax_idx.get(&cur_dom) {
+                descendant_ax_indices.push(cur_ax_idx);
+                let cur_ax = &ax_nodes[cur_ax_idx];
+                if !cur_ax.hidden
+                    && !cur_ax.ignored
+                    && (is_interactive_ax_role(&cur_ax.role) || cur_ax.focusable)
+                {
+                    has_interactive = true;
+                    break;
+                }
+            }
+            for child in &dom_nodes[cur_dom].children {
+                if let DomChild::Element(c) = child {
+                    stack.push(*c);
+                }
+            }
+        }
+
+        if !has_interactive {
+            for cur_ax_idx in descendant_ax_indices {
+                let cur_ax = &mut ax_nodes[cur_ax_idx];
+                if !cur_ax.focusable
+                    && matches!(
+                        cur_ax.role.as_str(),
+                        "cell" | "columnheader" | "rowheader" | "row" | "rowgroup"
+                    )
+                {
+                    cur_ax.hidden = true;
+                }
+            }
+        }
+    }
+}
+
+fn is_interactive_ax_role(role: &str) -> bool {
+    matches!(
+        role,
+        "button"
+            | "link"
+            | "textbox"
+            | "searchbox"
+            | "combobox"
+            | "listbox"
+            | "option"
+            | "checkbox"
+            | "radio"
+            | "switch"
+            | "slider"
+            | "spinbutton"
+            | "menuitem"
+            | "menuitemcheckbox"
+            | "menuitemradio"
+            | "tab"
+            | "treeitem"
+            | "textarea"
+            | "select"
+            | "input"
+    )
+}
+
+struct ExtractedNode {
+    ax: RawAxNode,
+    meta: Option<InteractiveElementMeta>,
+}
+
+struct DomBuilder {
+    nodes: Vec<DomNode>,
+    open_stack: Vec<usize>,
+    title: String,
+    forms: HashMap<usize, FormMeta>,
+    form_id_by_html_id: HashMap<String, usize>,
+    next_form_id: usize,
+}
+
+impl DomBuilder {
+    fn new() -> Self {
+        Self {
+            nodes: vec![DomNode {
+                tag: "#document".to_owned(),
+                attrs: HashMap::new(),
+                children: Vec::new(),
+                parent: None,
+                hidden: false,
+                form_id: None,
+            }],
+            open_stack: vec![0],
+            title: String::new(),
+            forms: HashMap::new(),
+            form_id_by_html_id: HashMap::new(),
+            next_form_id: 1,
+        }
+    }
+
+    fn push_text(&mut self, text: String) {
+        if !text.is_empty()
+            && let Some(&parent_idx) = self.open_stack.last()
+        {
+            self.nodes[parent_idx].children.push(DomChild::Text(text));
+        }
+    }
+
+    fn push_element(
+        &mut self,
+        html: &str,
+        pos: usize,
+        tag: String,
+        attrs: HashMap<String, String>,
+        self_closing: bool,
+    ) -> usize {
+        auto_close_implicit_siblings(&mut self.open_stack, &self.nodes, &tag);
+
+        let parent_idx = *self.open_stack.last().unwrap_or(&0);
+        let parent_hidden = self.nodes[parent_idx].hidden;
+        let parent_form = self.nodes[parent_idx].form_id;
+        let closed_dialog = tag == "dialog" && !attrs.contains_key("open");
+        let self_hidden = parent_hidden || is_element_hidden(&attrs) || closed_dialog;
+
+        let current_form = if tag == "form" {
+            let fid = self.next_form_id;
+            self.next_form_id += 1;
+            let action = attrs.get("action").cloned().unwrap_or_default();
+            let method = attrs
+                .get("method")
+                .map_or_else(|| "get".to_owned(), |m| m.trim().to_ascii_lowercase());
+            if let Some(html_id) = attrs.get("id")
+                && !html_id.is_empty()
+            {
+                self.form_id_by_html_id.insert(html_id.clone(), fid);
+            }
+            self.forms.insert(
+                fid,
+                FormMeta {
+                    action,
+                    method,
+                    entries: Vec::new(),
+                },
+            );
+            Some(fid)
+        } else {
+            parent_form
+        };
+
+        let elem_idx = self.nodes.len();
+        let mut children = Vec::new();
+        let mut next_pos = pos;
+        let is_textarea = tag == "textarea";
+        if is_textarea && !self_closing {
+            let (raw_val, after_ta) = scan_rcdata_until_close(html, pos, "textarea");
+            next_pos = after_ta;
+            let decoded = decode_html_entities(&raw_val);
+            if !decoded.is_empty() {
+                children.push(DomChild::Text(decoded));
+            }
+        }
+
+        let is_void = self_closing || is_void_tag(&tag) || is_textarea;
+        self.nodes.push(DomNode {
+            tag,
+            attrs,
+            children,
+            parent: Some(parent_idx),
+            hidden: self_hidden,
+            form_id: current_form,
+        });
+        self.nodes[parent_idx]
+            .children
+            .push(DomChild::Element(elem_idx));
+
+        if !is_void {
+            self.open_stack.push(elem_idx);
+        }
+        next_pos
+    }
+}
+
+fn build_dom_tree(
+    html: &str,
+) -> (
+    String,
+    Vec<DomNode>,
+    HashMap<usize, FormMeta>,
+    HashMap<String, usize>,
+) {
+    let mut builder = DomBuilder::new();
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        if bytes[pos] != b'<' {
+            let text_start = pos;
+            while pos < len && bytes[pos] != b'<' {
+                pos += 1;
+            }
+            builder.push_text(decode_html_entities(&html[text_start..pos]));
+            continue;
+        }
+
+        if let Some(after_special) = try_skip_comment_or_declaration(html, pos) {
+            pos = after_special;
+            continue;
+        }
+
+        if bytes.get(pos + 1) == Some(&b'/') {
+            let (end_tag, next_pos) = scan_end_tag(html, pos);
+            pos = next_pos;
+            if !end_tag.is_empty() {
+                pop_to_matching_tag(&mut builder.open_stack, &builder.nodes, &end_tag);
+            }
+            continue;
+        }
+
+        if !bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+            builder.push_text("<".to_owned());
+            pos += 1;
+            continue;
+        }
+
+        let (tag, attrs, self_closing, next_pos) = scan_start_tag(html, pos);
+        pos = next_pos;
+
+        if is_skipped_container_tag(&tag) {
+            if !self_closing {
+                pos = skip_raw_or_nested_element(html, pos, &tag);
+            }
+            continue;
+        }
+
+        if tag == "title" {
+            let (raw_title, after_title) = if self_closing {
+                (String::new(), pos)
+            } else {
+                scan_rcdata_until_close(html, pos, "title")
+            };
+            pos = after_title;
+            if builder.title.is_empty() {
+                builder.title = normalize_inline_text(&decode_html_entities(&raw_title));
+            }
+            continue;
+        }
+
+        pos = builder.push_element(html, pos, tag, attrs, self_closing);
+    }
+
+    (
+        builder.title,
+        builder.nodes,
+        builder.forms,
+        builder.form_id_by_html_id,
+    )
+}
+
+fn try_skip_comment_or_declaration(html: &str, pos: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    if html[pos..].starts_with("<!--") {
+        return Some(match html[pos + 4..].find("-->") {
+            Some(end) => pos + 4 + end + 3,
+            None => len,
+        });
+    }
+    if matches!(bytes.get(pos + 1), Some(b'!' | b'?')) {
+        if html[pos..].starts_with("<![CDATA[") {
+            return Some(match html[pos + 9..].find("]]>") {
+                Some(end) => pos + 9 + end + 3,
+                None => len,
+            });
+        }
+        return Some(match html[pos + 2..].find('>') {
+            Some(end) => pos + 2 + end + 1,
+            None => len,
+        });
+    }
+    None
+}
+
+fn scan_start_tag(html: &str, start: usize) -> (String, HashMap<String, String>, bool, usize) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = start + 1;
+
+    let name_start = pos;
+    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' && bytes[pos] != b'/'
+    {
+        pos += 1;
+    }
+    let tag = html[name_start..pos].to_ascii_lowercase();
+    let mut attrs = HashMap::new();
+    let mut self_closing = false;
+
+    while pos < len {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        if bytes[pos] == b'>' {
+            pos += 1;
+            break;
+        }
+        if bytes[pos] == b'/' {
+            if bytes.get(pos + 1) == Some(&b'>') {
+                self_closing = true;
+                pos += 2;
+                break;
+            }
+            pos += 1;
+            continue;
+        }
+
+        let attr_start = pos;
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && !matches!(bytes[pos], b'=' | b'>' | b'/')
+        {
+            pos += 1;
+        }
+        let attr_name = html[attr_start..pos].to_ascii_lowercase();
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+
+        let attr_val = if pos < len && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let q = bytes[pos];
+                pos += 1;
+                let val_start = pos;
+                while pos < len && bytes[pos] != q {
+                    pos += 1;
+                }
+                let raw = &html[val_start..pos];
+                if pos < len {
+                    pos += 1;
+                }
+                decode_html_entities(raw)
+            } else {
+                let val_start = pos;
+                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+                    pos += 1;
+                }
+                decode_html_entities(&html[val_start..pos])
+            }
+        } else {
+            String::new()
+        };
+
+        if !attr_name.is_empty() {
+            attrs.entry(attr_name).or_insert(attr_val);
+        }
+    }
+
+    (tag, attrs, self_closing, pos)
+}
+
+fn scan_end_tag(html: &str, start: usize) -> (String, usize) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = start + 2;
+    while pos < len && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    let name_start = pos;
+    while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'>' {
+        pos += 1;
+    }
+    let tag = html[name_start..pos].to_ascii_lowercase();
+    while pos < len && bytes[pos] != b'>' {
+        pos += 1;
+    }
+    if pos < len {
+        pos += 1;
+    }
+    (tag, pos)
+}
+
+fn skip_raw_or_nested_element(html: &str, start: usize, tag: &str) -> usize {
+    if matches!(tag, "script" | "style") {
+        let (_, end) = scan_rcdata_until_close(html, start, tag);
+        return end;
+    }
+
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = start;
+    let mut depth = 1usize;
+
+    while pos < len && depth > 0 {
+        let Some(rel) = html[pos..].find('<') else {
+            return len;
+        };
+        pos += rel;
+        if html[pos..].starts_with("<!--") {
+            pos = match html[pos + 4..].find("-->") {
+                Some(end) => pos + 4 + end + 3,
+                None => len,
+            };
+            continue;
+        }
+        if bytes.get(pos + 1) == Some(&b'/') {
+            let (end_name, next_pos) = scan_end_tag(html, pos);
+            pos = next_pos;
+            if end_name == tag {
+                depth -= 1;
+            }
+            continue;
+        }
+        if bytes.get(pos + 1).is_some_and(u8::is_ascii_alphabetic) {
+            let (open_name, _, sc, next_pos) = scan_start_tag(html, pos);
+            pos = next_pos;
+            if open_name == tag && !sc {
+                depth += 1;
+            }
+            continue;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+fn scan_rcdata_until_close(html: &str, start: usize, tag: &str) -> (String, usize) {
+    let bytes = html.as_bytes();
+    let len = bytes.len();
+    let mut pos = start;
+
+    while pos < len {
+        let Some(rel) = html[pos..].find("</") else {
+            return (html[start..].to_owned(), len);
+        };
+        let close_start = pos + rel;
+        let name_start = close_start + 2;
+        if let Some(cand) = html.get(name_start..name_start + tag.len())
+            && cand.eq_ignore_ascii_case(tag)
+        {
+            let after_name = name_start + tag.len();
+            let boundary = bytes.get(after_name).copied();
+            if boundary.is_none()
+                || boundary.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
+            {
+                let mut end = after_name;
+                while end < len && bytes[end] != b'>' {
+                    end += 1;
+                }
+                if end < len {
+                    end += 1;
+                }
+                return (html[start..close_start].to_owned(), end);
+            }
+        }
+        pos = close_start + 2;
+    }
+
+    (html[start..].to_owned(), len)
+}
+
+fn pop_to_matching_tag(open_stack: &mut Vec<usize>, nodes: &[DomNode], tag: &str) {
+    if let Some(pos) = open_stack
+        .iter()
+        .rposition(|&idx| idx > 0 && nodes[idx].tag == tag)
+    {
+        open_stack.truncate(pos);
+    }
+}
+
+fn auto_close_implicit_siblings(open_stack: &mut Vec<usize>, nodes: &[DomNode], incoming: &str) {
+    let should_close = match incoming {
+        "option" => open_stack
+            .last()
+            .is_some_and(|&idx| nodes[idx].tag == "option"),
+        "li" => open_stack.last().is_some_and(|&idx| nodes[idx].tag == "li"),
+        "td" | "th" => open_stack
+            .last()
+            .is_some_and(|&idx| matches!(nodes[idx].tag.as_str(), "td" | "th")),
+        "tr" => open_stack
+            .last()
+            .is_some_and(|&idx| matches!(nodes[idx].tag.as_str(), "tr" | "td" | "th")),
+        "p" => open_stack.last().is_some_and(|&idx| nodes[idx].tag == "p"),
+        _ => false,
+    };
+    if should_close && open_stack.len() > 1 {
+        open_stack.pop();
+        if incoming == "tr"
+            && open_stack.len() > 1
+            && open_stack.last().is_some_and(|&idx| nodes[idx].tag == "tr")
+        {
+            open_stack.pop();
+        }
+    }
+}
+
+fn is_skipped_container_tag(tag: &str) -> bool {
+    matches!(tag, "script" | "style" | "noscript" | "template" | "svg")
+}
+
+fn is_void_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_element_hidden(attrs: &HashMap<String, String>) -> bool {
+    if attrs.contains_key("hidden") {
+        return true;
+    }
+    if attrs
+        .get("aria-hidden")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+    {
+        return true;
+    }
+    if let Some(style) = attrs.get("style")
+        && style_hides_element(style)
+    {
+        return true;
+    }
+    false
+}
+
+fn style_hides_element(style: &str) -> bool {
+    for decl in style.split(';') {
+        let Some((prop_raw, val_raw)) = decl.split_once(':') else {
+            continue;
+        };
+        let prop = prop_raw.trim();
+        let val = val_raw
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches("!important");
+        if prop.eq_ignore_ascii_case("display") && val.eq_ignore_ascii_case("none") {
+            return true;
+        }
+        if prop.eq_ignore_ascii_case("visibility")
+            && (val.eq_ignore_ascii_case("hidden") || val.eq_ignore_ascii_case("collapse"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_label_for_map(nodes: &[DomNode]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.tag == "label"
+            && let Some(target_id) = node.attr("for")
+            && !target_id.is_empty()
+        {
+            let text = collect_visible_text(nodes, idx, true);
+            if !text.is_empty() {
+                map.entry(target_id.to_owned()).or_insert(text);
+            }
+        }
+    }
+    map
+}
+
+fn find_wrapping_label_text(nodes: &[DomNode], elem_idx: usize) -> Option<String> {
+    let mut cursor = nodes[elem_idx].parent;
+    while let Some(parent_idx) = cursor {
+        if nodes[parent_idx].tag == "label" {
+            let text = collect_visible_text(nodes, parent_idx, true);
+            if !text.is_empty() {
+                return Some(text);
+            }
+            return None;
+        }
+        cursor = nodes[parent_idx].parent;
+    }
+    None
+}
+
+fn extract_ax_for_dom_node(
+    idx: usize,
+    nodes: &[DomNode],
+    label_for_map: &HashMap<String, String>,
+    select_dom_ids: &HashMap<usize, i64>,
+    resolved_form_id: Option<usize>,
+    assigned_dom_id: i64,
+) -> Option<ExtractedNode> {
+    let node = &nodes[idx];
+    let explicit_role = node
+        .attr("role")
+        .map(|r| r.trim().to_ascii_lowercase())
+        .filter(|r| !r.is_empty());
+
+    let tabindex = node
+        .attr("tabindex")
+        .and_then(|t| t.trim().parse::<i32>().ok());
+    let disabled = node.has_attr("disabled");
+
+    let (role, default_focusable) =
+        determine_role_and_focusable(node, explicit_role.as_deref(), tabindex)?;
+
+    // Skip decorative <td> cells that only wrap interactive controls with no own text
+    if node.tag == "td"
+        && explicit_role.is_none()
+        && node.attr("aria-label").is_none_or(|v| v.trim().is_empty())
+        && !td_has_non_interactive_text(nodes, idx)
+    {
+        return None;
+    }
+
+    let focusable = if disabled {
+        false
+    } else if let Some(ti) = tabindex {
+        ti >= 0
+    } else {
+        default_focusable
+    };
+
+    let name = compute_accessible_name(idx, nodes, label_for_map, &role);
+    let (value, options, parent_select_dom_id, option_value) =
+        compute_value_and_select_meta(idx, nodes, select_dom_ids);
+
+    // Decorative <img> without accessible name
+    if node.tag == "img" && explicit_role.is_none() && name.is_empty() {
+        return None;
+    }
+
+    let hidden = node.hidden || is_collapsed_select_option(nodes, idx);
+
+    let ax = RawAxNode {
+        role,
+        name,
+        value: value.clone(),
+        focusable,
+        hidden,
+        ignored: false,
+        backend_dom_node_id: Some(assigned_dom_id),
+        bounds: None,
+    };
+
+    let meta = build_interactive_meta(
+        node,
+        assigned_dom_id,
+        resolved_form_id,
+        disabled,
+        value,
+        options,
+        parent_select_dom_id,
+        option_value,
+    );
+
+    Some(ExtractedNode { ax, meta })
+}
+
+fn determine_role_and_focusable(
+    node: &DomNode,
+    explicit_role: Option<&str>,
+    tabindex: Option<i32>,
+) -> Option<(String, bool)> {
+    if let Some(role) = explicit_role {
+        if role == "none" || role == "presentation" {
+            return None;
+        }
+        let interactive = matches!(
+            role,
+            "button"
+                | "link"
+                | "textbox"
+                | "searchbox"
+                | "combobox"
+                | "checkbox"
+                | "radio"
+                | "switch"
+                | "slider"
+                | "spinbutton"
+                | "menuitem"
+                | "menuitemcheckbox"
+                | "menuitemradio"
+                | "tab"
+                | "treeitem"
+        );
+        return Some((role.to_owned(), interactive));
+    }
+
+    match node.tag.as_str() {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(("heading".to_owned(), false)),
+        "a" if node.has_attr("href") => Some(("link".to_owned(), true)),
+        "button" => Some(("button".to_owned(), true)),
+        "input" => Some((map_input_role(input_type_of(node)).to_owned(), true)),
+        "textarea" => Some(("textarea".to_owned(), true)),
+        "select" => Some(("combobox".to_owned(), true)),
+        "option" => Some(("option".to_owned(), false)),
+        "main" => Some(("main".to_owned(), false)),
+        "nav" => Some(("navigation".to_owned(), false)),
+        "header" => Some(("banner".to_owned(), false)),
+        "footer" => Some(("contentinfo".to_owned(), false)),
+        "form" => Some(("form".to_owned(), false)),
+        "dialog" => Some(("dialog".to_owned(), false)),
+        "img" => Some(("img".to_owned(), false)),
+        "table" => Some(("table".to_owned(), false)),
+        "th" => {
+            let role = if node
+                .attr("scope")
+                .is_some_and(|s| s.eq_ignore_ascii_case("row"))
+            {
+                "rowheader"
+            } else {
+                "columnheader"
+            };
+            Some((role.to_owned(), false))
+        }
+        "td" => Some(("cell".to_owned(), false)),
+        _ if tabindex.is_some_and(|ti| ti >= 0) => Some(("generic".to_owned(), true)),
+        _ => None,
+    }
+}
+
+fn input_type_of(node: &DomNode) -> &str {
+    node.attr("type").map_or("text", str::trim)
+}
+
+fn map_input_role(input_type: &str) -> &'static str {
+    match input_type.to_ascii_lowercase().as_str() {
+        "submit" | "button" | "reset" => "button",
+        "checkbox" => "checkbox",
+        "radio" => "radio",
+        "search" => "searchbox",
+        "range" => "slider",
+        "number" => "spinbutton",
+        _ => "textbox",
+    }
+}
+
+fn compute_accessible_name(
+    idx: usize,
+    nodes: &[DomNode],
+    label_for_map: &HashMap<String, String>,
+    role: &str,
+) -> String {
+    let node = &nodes[idx];
+
+    // 1. aria-label
+    if let Some(aria) = node.attr("aria-label") {
+        let norm = normalize_inline_text(aria);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+
+    // 2. <label for="id"> or wrapping <label>
+    if let Some(id) = node.attr("id")
+        && let Some(lbl) = label_for_map.get(id)
+        && !lbl.is_empty()
+    {
+        return lbl.clone();
+    }
+    if matches!(node.tag.as_str(), "input" | "textarea" | "select")
+        && let Some(lbl) = find_wrapping_label_text(nodes, idx)
+    {
+        return lbl;
+    }
+
+    // 3. placeholder
+    if let Some(ph) = node.attr("placeholder") {
+        let norm = normalize_inline_text(ph);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+
+    // 4. alt
+    if let Some(alt) = node.attr("alt") {
+        let norm = normalize_inline_text(alt);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+
+    // 5. title
+    if let Some(title) = node.attr("title") {
+        let norm = normalize_inline_text(title);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+
+    // 6. submit/button/reset input value
+    if node.tag == "input" {
+        let itype = input_type_of(node).to_ascii_lowercase();
+        if matches!(itype.as_str(), "submit" | "button" | "reset") {
+            if let Some(val) = node.attr("value") {
+                let norm = normalize_inline_text(val);
+                if !norm.is_empty() {
+                    return norm;
+                }
+            }
+            return match itype.as_str() {
+                "submit" => "Submit".to_owned(),
+                "reset" => "Reset".to_owned(),
+                _ => String::new(),
+            };
+        }
+        return String::new();
+    }
+
+    // 7. <table> caption or inner visible text for name-from-content roles
+    if node.tag == "table" {
+        return find_table_caption(nodes, idx).unwrap_or_default();
+    }
+    if matches!(node.tag.as_str(), "textarea" | "select" | "img") {
+        return String::new();
+    }
+    if is_container_author_name_only_role(role) {
+        if role == "dialog" || role == "alertdialog" {
+            return collect_direct_text(nodes, idx);
+        }
+        return String::new();
+    }
+
+    collect_visible_text(nodes, idx, false)
+}
+
+fn is_container_author_name_only_role(role: &str) -> bool {
+    matches!(
+        role,
+        "main"
+            | "navigation"
+            | "banner"
+            | "contentinfo"
+            | "complementary"
+            | "region"
+            | "form"
+            | "table"
+            | "grid"
+            | "list"
+            | "listbox"
+            | "menu"
+            | "menubar"
+            | "tablist"
+            | "toolbar"
+            | "tree"
+            | "dialog"
+            | "alertdialog"
+    )
+}
+
+fn find_table_caption(nodes: &[DomNode], table_idx: usize) -> Option<String> {
+    for child in &nodes[table_idx].children {
+        if let DomChild::Element(child_idx) = child
+            && nodes[*child_idx].tag == "caption"
+            && !nodes[*child_idx].hidden
+        {
+            let text = collect_visible_text(nodes, *child_idx, false);
+            if !text.is_empty() {
+                return Some(text);
+            }
+        }
+    }
+    None
+}
+
+fn compute_value_and_select_meta(
+    idx: usize,
+    nodes: &[DomNode],
+    select_dom_ids: &HashMap<usize, i64>,
+) -> (
+    Option<String>,
+    Vec<SelectOption>,
+    Option<i64>,
+    Option<String>,
+) {
+    let node = &nodes[idx];
+    match node.tag.as_str() {
+        "input" => {
+            let itype = input_type_of(node).to_ascii_lowercase();
+            let val = match itype.as_str() {
+                "submit" | "button" | "reset" => None,
+                "checkbox" | "radio" => Some(
+                    if node.has_attr("checked") {
+                        "true"
+                    } else {
+                        "false"
+                    }
+                    .to_owned(),
+                ),
+                _ => Some(node.attr("value").unwrap_or_default().to_owned()),
+            };
+            (val, Vec::new(), None, None)
+        }
+        "textarea" => {
+            let text = collect_raw_text(nodes, idx);
+            (Some(text), Vec::new(), None, None)
+        }
+        "select" => {
+            let (selected_val, options) = collect_select_options(nodes, idx);
+            (Some(selected_val), options, None, None)
+        }
+        "option" => {
+            let label = collect_visible_text(nodes, idx, false);
+            let explicit_val = node.attr("value").map(ToOwned::to_owned);
+            let opt_val = explicit_val.clone().unwrap_or(label);
+            let parent_sel = find_ancestor_select_dom_id(nodes, idx, select_dom_ids);
+            (explicit_val, Vec::new(), parent_sel, Some(opt_val))
+        }
+        _ => (None, Vec::new(), None, None),
+    }
+}
+
+fn collect_select_options(nodes: &[DomNode], select_idx: usize) -> (String, Vec<SelectOption>) {
+    let mut options = Vec::new();
+    let mut selected: Option<String> = None;
+    collect_select_options_rec(nodes, select_idx, &mut options, &mut selected);
+    let active = selected
+        .or_else(|| options.first().map(|o| o.value.clone()))
+        .unwrap_or_default();
+    (active, options)
+}
+
+fn collect_select_options_rec(
+    nodes: &[DomNode],
+    elem_idx: usize,
+    options: &mut Vec<SelectOption>,
+    selected: &mut Option<String>,
+) {
+    for child in &nodes[elem_idx].children {
+        let DomChild::Element(child_idx) = child else {
+            continue;
+        };
+        let child_node = &nodes[*child_idx];
+        if child_node.tag == "option" {
+            let label = collect_visible_text(nodes, *child_idx, false);
+            let value = child_node
+                .attr("value")
+                .map_or_else(|| label.clone(), ToOwned::to_owned);
+            if child_node.has_attr("selected") {
+                *selected = Some(value.clone());
+            }
+            options.push(SelectOption { value, label });
+        } else if child_node.tag == "optgroup" {
+            collect_select_options_rec(nodes, *child_idx, options, selected);
+        }
+    }
+}
+
+fn find_ancestor_select_dom_id(
+    nodes: &[DomNode],
+    option_idx: usize,
+    select_dom_ids: &HashMap<usize, i64>,
+) -> Option<i64> {
+    let mut cursor = nodes[option_idx].parent;
+    while let Some(parent_idx) = cursor {
+        if nodes[parent_idx].tag == "select" {
+            return select_dom_ids.get(&parent_idx).copied();
+        }
+        cursor = nodes[parent_idx].parent;
+    }
+    None
+}
+
+fn is_collapsed_select_option(nodes: &[DomNode], elem_idx: usize) -> bool {
+    if nodes[elem_idx].tag != "option" {
+        return false;
+    }
+    let mut cursor = nodes[elem_idx].parent;
+    while let Some(parent_idx) = cursor {
+        if nodes[parent_idx].tag == "select" {
+            let select = &nodes[parent_idx];
+            if select.has_attr("multiple") {
+                return false;
+            }
+            let size_expanded = select
+                .attr("size")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .is_some_and(|n| n > 1);
+            return !size_expanded;
+        }
+        cursor = nodes[parent_idx].parent;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_interactive_meta(
+    node: &DomNode,
+    dom_id: i64,
+    form_id: Option<usize>,
+    disabled: bool,
+    initial_value: Option<String>,
+    options: Vec<SelectOption>,
+    parent_select_dom_id: Option<i64>,
+    option_value: Option<String>,
+) -> Option<InteractiveElementMeta> {
+    let is_interactive_tag = matches!(
+        node.tag.as_str(),
+        "a" | "button" | "input" | "textarea" | "select" | "option"
+    );
+    if !is_interactive_tag {
+        return None;
+    }
+
+    let input_type = if node.tag == "input" {
+        Some(input_type_of(node).to_ascii_lowercase())
+    } else if node.tag == "button" {
+        node.attr("type").map(|t| t.trim().to_ascii_lowercase())
+    } else {
+        None
+    };
+
+    let checked_value = node
+        .attr("value")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| "on".to_owned(), ToOwned::to_owned);
+
+    Some(InteractiveElementMeta {
+        dom_id,
+        tag: node.tag.clone(),
+        input_type,
+        name_attr: node.attr("name").map(ToOwned::to_owned),
+        href: if node.tag == "a" {
+            node.attr("href").map(ToOwned::to_owned)
+        } else {
+            None
+        },
+        form_id,
+        disabled,
+        initial_value,
+        checked_value,
+        submit_value: node.attr("value").map(ToOwned::to_owned),
+        options,
+        parent_select_dom_id,
+        option_value,
+    })
+}
+
+fn td_has_non_interactive_text(nodes: &[DomNode], td_idx: usize) -> bool {
+    let mut buf = String::new();
+    collect_non_interactive_text_rec(nodes, td_idx, &mut buf);
+    !normalize_inline_text(&buf).is_empty()
+}
+
+fn collect_non_interactive_text_rec(nodes: &[DomNode], elem_idx: usize, out: &mut String) {
+    for child in &nodes[elem_idx].children {
+        match child {
+            DomChild::Text(t) => {
+                out.push_str(t);
+                out.push(' ');
+            }
+            DomChild::Element(child_idx) => {
+                let child_node = &nodes[*child_idx];
+                if child_node.hidden {
+                    continue;
+                }
+                if matches!(
+                    child_node.tag.as_str(),
+                    "button" | "input" | "select" | "textarea" | "a"
+                ) {
+                    continue;
+                }
+                if child_node.tag == "img" {
+                    if let Some(alt) = child_node.attr("alt") {
+                        out.push_str(alt);
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                collect_non_interactive_text_rec(nodes, *child_idx, out);
+            }
+        }
+    }
+}
+
+fn collect_raw_text(nodes: &[DomNode], elem_idx: usize) -> String {
+    let mut out = String::new();
+    for child in &nodes[elem_idx].children {
+        if let DomChild::Text(t) = child {
+            out.push_str(t);
+        }
+    }
+    out
+}
+
+fn collect_direct_text(nodes: &[DomNode], elem_idx: usize) -> String {
+    let mut out = String::new();
+    for child in &nodes[elem_idx].children {
+        if let DomChild::Text(t) = child {
+            out.push_str(t);
+            out.push(' ');
+        }
+    }
+    normalize_inline_text(&out)
+}
+
+fn collect_visible_text(nodes: &[DomNode], elem_idx: usize, skip_form_controls: bool) -> String {
+    let mut buf = String::new();
+    collect_visible_text_rec(nodes, elem_idx, skip_form_controls, &mut buf);
+    normalize_inline_text(&buf)
+}
+
+fn collect_visible_text_rec(
+    nodes: &[DomNode],
+    elem_idx: usize,
+    skip_form_controls: bool,
+    out: &mut String,
+) {
+    for child in &nodes[elem_idx].children {
+        match child {
+            DomChild::Text(t) => {
+                out.push_str(t);
+                out.push(' ');
+            }
+            DomChild::Element(child_idx) => {
+                let child_node = &nodes[*child_idx];
+                if child_node.hidden {
+                    continue;
+                }
+                if skip_form_controls
+                    && matches!(child_node.tag.as_str(), "input" | "select" | "textarea")
+                {
+                    continue;
+                }
+                if child_node.tag == "img" {
+                    if let Some(alt) = child_node.attr("alt") {
+                        out.push_str(alt);
+                        out.push(' ');
+                    }
+                    continue;
+                }
+                collect_visible_text_rec(nodes, *child_idx, skip_form_controls, out);
+            }
+        }
+    }
+}
+
+fn normalize_inline_text(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn decode_html_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+
+    while let Some(rel) = input[pos..].find('&') {
+        out.push_str(&input[pos..pos + rel]);
+        let amp = pos + rel;
+        if let Some(semi_rel) = input[amp + 1..].find(';')
+            && semi_rel <= 16
+        {
+            let entity = &input[amp + 1..amp + 1 + semi_rel];
+            if let Some(decoded) = decode_single_entity(entity) {
+                out.push_str(&decoded);
+                pos = amp + 1 + semi_rel + 1;
+                continue;
+            }
+        }
+        out.push('&');
+        pos = amp + 1;
+    }
+    out.push_str(&input[pos..]);
+    out
+}
+
+fn decode_single_entity(entity: &str) -> Option<String> {
+    if let Some(num) = entity.strip_prefix('#') {
+        let code_point = if let Some(hex) = num.strip_prefix('x').or_else(|| num.strip_prefix('X'))
+        {
+            u32::from_str_radix(hex, 16).ok()?
+        } else {
+            num.parse::<u32>().ok()?
+        };
+        if code_point == 0 {
+            return None;
+        }
+        return char::from_u32(code_point).map(|c| c.to_string());
+    }
+
+    let mapped = match entity {
+        "amp" | "AMP" => "&",
+        "lt" | "LT" => "<",
+        "gt" | "GT" => ">",
+        "quot" | "QUOT" => "\"",
+        "apos" => "'",
+        "nbsp" => " ",
+        "mdash" => "\u{2014}",
+        "ndash" => "\u{2013}",
+        "hellip" => "\u{2026}",
+        "copy" => "\u{00A9}",
+        "reg" => "\u{00AE}",
+        "trade" => "\u{2122}",
+        "lsquo" => "\u{2018}",
+        "rsquo" => "\u{2019}",
+        "ldquo" => "\u{201C}",
+        "rdquo" => "\u{201D}",
+        "bull" => "\u{2022}",
+        "times" => "\u{00D7}",
+        "rarr" => "\u{2192}",
+        "larr" => "\u{2190}",
+        "euro" => "\u{20AC}",
+        "pound" => "\u{00A3}",
+        "yen" => "\u{00A5}",
+        _ => return None,
+    };
+    Some(mapped.to_owned())
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::axtree::STALE_ELEMENT_REF_CODE;
+    use crate::driver::MouseButton;
+    use sahasra_core::SnapshotMode;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn config_defaults_and_serde_roundtrip() {
+        let cfg = NativeHttpEcoConfig::default();
+        assert_eq!(cfg.request_timeout, Duration::from_secs(10));
+        assert_eq!(cfg.max_redirects, 5);
+        assert_eq!(cfg.max_body_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.user_agent, "Sahasra-NativeHttpEco/0.1");
+
+        let from_empty: NativeHttpEcoConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(from_empty, cfg);
+
+        let serialized = serde_json::to_string(&cfg).unwrap();
+        let roundtrip: NativeHttpEcoConfig = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip, cfg);
+    }
+
+    #[test]
+    fn html_parser_skips_scripts_styles_comments_and_decodes_entities() {
+        let html = r#"<!DOCTYPE html>
+<html>
+<head>
+  <title>Docs &amp; Guides &mdash; v1 &#x27;Alpha&#x27;</title>
+  <style>
+    .btn::after { content: "<button>Style Fake</button>"; }
+  </style>
+</head>
+<body>
+  <!-- <a href="/comment">Commented Link</a> -->
+  <noscript><button>NoScript Fake</button></noscript>
+  <template><button>Template Fake</button></template>
+  <svg><title>SVG Icon</title><text>SVG Fake</text></svg>
+  <header aria-label="Site Header">
+    <h1>Overview &lt;Core&gt; &ndash; Ready</h1>
+    <nav aria-label="Main Nav">
+      <a href="/docs">Docs &amp; API</a>
+    </nav>
+  </header>
+  <main>
+    <label for="promo">Promo Code</label>
+    <input id="promo" name="promo" placeholder="Fallback Placeholder" value="" />
+    <input id="aria-input" aria-label="Explicit Label" placeholder="Ignored Placeholder" />
+    <div style="display: none"><button>Hidden Style Btn</button></div>
+    <button aria-hidden="true">Hidden Aria Btn</button>
+    <button hidden>Hidden Attr Btn</button>
+    <input type="submit" value="Apply &quot;Now&quot;" />
+    <select name="mode" aria-label="Mode">
+      <option value="eco">Eco Mode</option>
+      <option value="full" selected>Full Mode</option>
+    </select>
+    <img src="/logo.png" alt="Sahasra Logo" />
+    <img src="/spacer.gif" alt="" />
+  </main>
+  <script>
+    if (1 < 2 && 3 > 1) {
+      document.body.innerHTML = "<button>Script Fake</button>";
+    }
+  </script>
+</body>
+</html>"#;
+
+        let (title, nodes) = parse_html_to_ax_nodes(html);
+        assert_eq!(title, "Docs & Guides \u{2014} v1 'Alpha'");
+
+        let names: Vec<&str> = nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(!names.contains(&"Style Fake"));
+        assert!(!names.contains(&"Commented Link"));
+        assert!(!names.contains(&"NoScript Fake"));
+        assert!(!names.contains(&"Template Fake"));
+        assert!(!names.contains(&"SVG Fake"));
+        assert!(!names.contains(&"Script Fake"));
+
+        // ARIA precedence: <label for> beats placeholder, aria-label beats placeholder
+        let promo = nodes.iter().find(|n| n.name == "Promo Code").unwrap();
+        assert_eq!(promo.role, "textbox");
+        assert!(promo.focusable);
+        assert!(!promo.hidden);
+
+        let explicit = nodes.iter().find(|n| n.name == "Explicit Label").unwrap();
+        assert_eq!(explicit.role, "textbox");
+
+        // Hidden elements are flagged hidden so SnapshotEngine prunes them
+        for hidden_name in ["Hidden Style Btn", "Hidden Aria Btn", "Hidden Attr Btn"] {
+            let n = nodes.iter().find(|n| n.name == hidden_name).unwrap();
+            assert!(n.hidden, "{hidden_name} must be marked hidden");
+        }
+
+        // Submit button value becomes accessible name with decoded quotes
+        let submit = nodes.iter().find(|n| n.name == "Apply \"Now\"").unwrap();
+        assert_eq!(submit.role, "button");
+        assert_eq!(submit.value, None);
+
+        // Select defaults to selected option value
+        let select = nodes.iter().find(|n| n.name == "Mode").unwrap();
+        assert_eq!(select.role, "combobox");
+        assert_eq!(select.value.as_deref(), Some("full"));
+
+        // Img with alt kept, decorative img with empty alt omitted
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.role == "img" && n.name == "Sahasra Logo")
+        );
+        assert_eq!(nodes.iter().filter(|n| n.role == "img").count(), 1);
+
+        // Monotonic backend_dom_node_id assigned to every node
+        let mut prev_id = 0i64;
+        for n in &nodes {
+            let id = n.backend_dom_node_id.unwrap();
+            assert!(id > prev_id);
+            prev_id = id;
+        }
+    }
+
+    #[test]
+    fn cookie_jar_parses_matches_overwrites_and_deletes() {
+        let mut jar = CookieJar::default();
+        let url_root = parse_url("http://app.example.com/checkout/step1").unwrap();
+
+        jar.ingest_set_cookies(
+            &url_root,
+            &[
+                "sid=v1; Path=/; HttpOnly; SameSite=Lax".to_owned(),
+                "scoped=yes; Path=/checkout; Domain=.example.com".to_owned(),
+                "sec=secret; Path=/; Secure".to_owned(),
+            ],
+        );
+
+        // Matches /checkout and /checkout/step2, NOT /checkout2
+        let on_checkout = parse_url("http://sub.example.com/checkout/step2").unwrap();
+        let hdr = jar.cookie_header_for(&on_checkout).unwrap();
+        assert!(hdr.contains("scoped=yes"));
+        assert!(!hdr.contains("sid=v1")); // host-only for app.example.com
+        assert!(!hdr.contains("sec=secret")); // Secure cookie not sent over HTTP
+
+        let on_prefix_trap = parse_url("http://app.example.com/checkout2").unwrap();
+        let hdr2 = jar.cookie_header_for(&on_prefix_trap).unwrap();
+        assert_eq!(hdr2, "sid=v1");
+
+        // Overwrite same (name, domain, path)
+        jar.ingest_set_cookies(&url_root, &["sid=v2; Path=/".to_owned()]);
+        let hdr3 = jar.cookie_header_for(&on_prefix_trap).unwrap();
+        assert_eq!(hdr3, "sid=v2");
+
+        // Max-Age=0 deletes cookie
+        jar.ingest_set_cookies(&url_root, &["sid=; Path=/; Max-Age=0".to_owned()]);
+        assert!(jar.cookie_header_for(&on_prefix_trap).is_none());
+
+        // Past Expires deletes cookie
+        jar.ingest_set_cookies(
+            &url_root,
+            &["scoped=; Domain=example.com; Path=/checkout; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+                .to_owned()],
+        );
+        assert!(jar.cookie_header_for(&on_checkout).is_none());
+
+        // Secure cookie is still preserved in export and sent on https
+        let https_url = parse_url("https://app.example.com/").unwrap();
+        assert_eq!(
+            jar.cookie_header_for(&https_url).as_deref(),
+            Some("sec=secret")
+        );
+    }
+
+    #[test]
+    fn relative_url_and_redirect_resolution() {
+        let base = "http://127.0.0.1:8080/a/b/page.html?x=1#top";
+        assert_eq!(
+            resolve_url(base, "/docs").unwrap(),
+            "http://127.0.0.1:8080/docs"
+        );
+        assert_eq!(
+            resolve_url(base, "../c/next?k=2").unwrap(),
+            "http://127.0.0.1:8080/a/c/next?k=2"
+        );
+        assert_eq!(
+            resolve_url(base, "?state=filtered").unwrap(),
+            "http://127.0.0.1:8080/a/b/page.html?state=filtered"
+        );
+        assert_eq!(
+            resolve_url(base, "#section-2").unwrap(),
+            "http://127.0.0.1:8080/a/b/page.html?x=1#section-2"
+        );
+        assert_eq!(
+            resolve_url(base, "//other.local/path").unwrap(),
+            "http://other.local/path"
+        );
+        assert_eq!(
+            resolve_url(base, "http://example.org/abs").unwrap(),
+            "http://example.org/abs"
+        );
+    }
+
+    #[tokio::test]
+    async fn capabilities_unsupported_methods_and_close() {
+        let driver = NativeHttpEcoDriver::new();
+        assert_eq!(driver.memory_rss_mb(), Some(2));
+        let caps = driver.capabilities();
+        assert_eq!(caps.engine, BrowserEngine::Obscura);
+        assert!(!caps.supports_js);
+        assert!(!caps.supports_screencast);
+        assert!(!caps.supports_input_dispatch);
+        assert!(!caps.supports_zero_restart_takeover);
+        assert!(caps.supports_cookies_storage);
+        assert_eq!(caps.license, "Apache-2.0");
+
+        assert!(
+            driver
+                .start_screencast(ScreencastConfig::default())
+                .await
+                .is_err()
+        );
+        assert!(driver.stop_screencast().await.is_err());
+        assert!(
+            driver
+                .dispatch_pointer_input(PointerInputEvent::down(1.0, 2.0, MouseButton::Left))
+                .await
+                .is_err()
+        );
+        assert!(
+            driver
+                .dispatch_key_input(KeyInputEvent::key_down("a"))
+                .await
+                .is_err()
+        );
+
+        let blank = driver.navigate("about:blank").await.unwrap();
+        assert_eq!(blank.url, "about:blank");
+        assert_eq!(blank.http_status, Some(200));
+        assert!(driver.navigate("https://example.com").await.is_err());
+
+        driver.close().await.unwrap();
+        assert!(driver.is_closed().await);
+        assert!(driver.current_url().await.is_err());
+    }
+
+    fn find_handle_by_name(snap: &SnapshotResponse, name: &str) -> String {
+        snap.nodes
+            .iter()
+            .find(|n| n.name == name)
+            .unwrap()
+            .handle
+            .clone()
+    }
+
+    fn find_value_by_handle<'a>(snap: &'a SnapshotResponse, handle: &str) -> Option<&'a str> {
+        snap.nodes
+            .iter()
+            .find(|n| n.handle == handle)
+            .and_then(|n| n.value.as_deref())
+    }
+
+    #[tokio::test]
+    async fn data_urls_form_mutations_and_reset() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+
+        let form_html = "<title>Form Lab</title><form>\
+            <label for='code'>Promo</label><input id='code' name='code' value='' />\
+            <label><input type='checkbox' name='agree' /> Agree</label>\
+            <label><input type='radio' name='tier' value='eco' checked /> Eco</label>\
+            <label><input type='radio' name='tier' value='full' /> Full</label>\
+            <button type='reset'>Reset</button>\
+            </form>";
+        let nav = driver
+            .navigate(&format!("data:text/html;charset=utf-8,{form_html}"))
+            .await
+            .unwrap();
+        assert_eq!(nav.title, "Form Lab");
+
+        let snap1 = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        let promo_h = find_handle_by_name(&snap1, "Promo");
+        let agree_h = find_handle_by_name(&snap1, "Agree");
+        let full_radio_h = find_handle_by_name(&snap1, "Full");
+        let reset_h = find_handle_by_name(&snap1, "Reset");
+
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Type {
+                            handle: promo_h.clone(),
+                            text: "SAVE20".to_owned(),
+                            submit: false,
+                        },
+                        ActKind::Click {
+                            handle: agree_h.clone(),
+                        },
+                        ActKind::Click {
+                            handle: full_radio_h.clone(),
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+
+        let diff = driver
+            .snapshot(
+                &hand,
+                &SnapshotRequest {
+                    mode: SnapshotMode::Diff,
+                    since_rev: Some(snap1.rev),
+                    max_nodes: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(diff.changed);
+        assert!(diff.text.contains("value=\"SAVE20\""));
+        assert_eq!(find_value_by_handle(&diff, &agree_h), Some("true"));
+        assert_eq!(find_value_by_handle(&diff, &full_radio_h), Some("true"));
+
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click { handle: reset_h }],
+                },
+            )
+            .await
+            .unwrap();
+        let after_reset = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(find_value_by_handle(&after_reset, &promo_h), Some(""));
+        assert_eq!(find_value_by_handle(&after_reset, &agree_h), Some("false"));
+    }
+
+    #[tokio::test]
+    async fn base64_data_url_stale_handle_and_history_bounds() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+
+        driver.navigate("about:blank").await.unwrap();
+        assert!(driver.go_back().await.is_err());
+
+        let nav = driver
+            .navigate("data:text/html,<title>Page One</title><button>Go</button>")
+            .await
+            .unwrap();
+        assert_eq!(nav.title, "Page One");
+        let snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        let go_h = snap.nodes[0].handle.clone();
+
+        // Base64 data URL: <title>B64</title><h1>Decoded</h1>
+        let b64_nav = driver
+            .navigate("data:text/html;base64,PHRpdGxlPkI2NDwvdGl0bGU+PGgxPkRlY29kZWQ8L2gxPg==")
+            .await
+            .unwrap();
+        assert_eq!(b64_nav.title, "B64");
+
+        let stale_err = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click { handle: go_h }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(stale_err.to_string().contains(STALE_ELEMENT_REF_CODE));
+
+        assert_eq!(driver.go_back().await.unwrap().title, "Page One");
+        assert_eq!(driver.go_back().await.unwrap().url, "about:blank");
+        assert!(driver.go_back().await.is_err());
+        assert_eq!(driver.go_forward().await.unwrap().title, "Page One");
+        assert_eq!(driver.go_forward().await.unwrap().title, "B64");
+        assert!(driver.go_forward().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn per_origin_local_and_session_storage_and_eval() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+
+        let mut ls_a = BTreeMap::new();
+        ls_a.insert("token".to_owned(), "origin-a".to_owned());
+        driver
+            .import_storage(&StorageSnapshot {
+                url: "https://alpha.example.com/app".to_owned(),
+                cookies: Vec::new(),
+                local_storage: ls_a,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            driver
+                .get_local_storage_item("token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("origin-a")
+        );
+
+        let mut ls_b = BTreeMap::new();
+        ls_b.insert("token".to_owned(), "origin-b".to_owned());
+        driver
+            .import_storage(&StorageSnapshot {
+                url: "https://beta.example.com/app".to_owned(),
+                cookies: Vec::new(),
+                local_storage: ls_b,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            driver
+                .get_local_storage_item("token")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("origin-b")
+        );
+
+        driver.set_session_storage_item("step", "2").await.unwrap();
+        assert_eq!(
+            driver
+                .get_session_storage_item("step")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("2")
+        );
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Eval {
+                        expression:
+                            "localStorage.setItem('k', 'v1'); sessionStorage.setItem('s', 'v2')"
+                                .to_owned(),
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            driver.get_local_storage_item("k").await.unwrap().as_deref(),
+            Some("v1")
+        );
+        assert_eq!(
+            driver
+                .get_session_storage_item("s")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("v2")
+        );
+        assert!(
+            driver
+                .act(
+                    &hand,
+                    &ActRequest {
+                        actions: vec![ActKind::Eval {
+                            expression: "throw new Error('boom')".to_owned(),
+                        }],
+                    },
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    async fn spawn_test_http_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let Ok(n) = stream.read(&mut buf).await else {
+                        return;
+                    };
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or_default();
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let path = parts.next().unwrap_or("/");
+                    let cookie_hdr = req
+                        .lines()
+                        .find(|l| starts_with_ignore_ascii_case(l, "cookie:"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_owned())
+                        .unwrap_or_default();
+                    let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+                    let resp = build_test_http_response(method, path, &cookie_hdr, body);
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn build_test_http_response(method: &str, path: &str, cookie_hdr: &str, body: &str) -> String {
+        match (method, path) {
+            ("GET", "/redir") => "HTTP/1.1 302 Found\r\n\
+                 Location: /form\r\n\
+                 Set-Cookie: hop=yes; Path=/\r\n\
+                 Content-Length: 0\r\n\
+                 Connection: close\r\n\r\n"
+                .to_owned(),
+            ("GET", "/form") => {
+                let html = format!(
+                    "<title>Checkout</title>\
+                     <span role=\"status\">cookie:{cookie_hdr}</span>\
+                     <form method=\"post\" action=\"/submit\">\
+                       <input type=\"hidden\" name=\"csrf\" value=\"tok1\" />\
+                       <label for=\"promo\">Promo</label>\
+                       <input id=\"promo\" name=\"promo\" value=\"\" />\
+                       <button type=\"submit\">Submit</button>\
+                     </form>"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: text/html\r\n\
+                     Set-Cookie: sid=abc; Path=/; HttpOnly\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                )
+            }
+            ("POST", "/submit") => {
+                let html = format!(
+                    "<title>Confirmed</title>\
+                     <span role=\"status\">posted:{body}|cookie:{cookie_hdr}</span>"
+                );
+                format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: text/html\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                )
+            }
+            ("GET", "/big") => {
+                let html = "x".repeat(256);
+                format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: text/html\r\n\
+                     Content-Length: {}\r\n\
+                     Connection: close\r\n\r\n{html}",
+                    html.len()
+                )
+            }
+            _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn http_redirect_cookies_form_post_and_body_limit() {
+        let (base, server) = spawn_test_http_server().await;
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+
+        let nav = driver.navigate(&format!("{base}/redir")).await.unwrap();
+        assert_eq!(nav.url, format!("{base}/form"));
+        assert_eq!(nav.title, "Checkout");
+
+        let snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert!(snap.text.contains("cookie:hop=yes"));
+
+        let promo_h = snap
+            .nodes
+            .iter()
+            .find(|n| n.name == "Promo")
+            .unwrap()
+            .handle
+            .clone();
+        let submit_h = snap
+            .nodes
+            .iter()
+            .find(|n| n.name == "Submit")
+            .unwrap()
+            .handle
+            .clone();
+
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Type {
+                            handle: promo_h,
+                            text: "SAVE10".to_owned(),
+                            submit: false,
+                        },
+                        ActKind::Click { handle: submit_h },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(driver.title().await.unwrap(), "Confirmed");
+        let confirmed = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert!(confirmed.text.contains("posted:csrf=tok1&promo=SAVE10"));
+        assert!(confirmed.text.contains("hop=yes"));
+        assert!(confirmed.text.contains("sid=abc"));
+
+        let tiny = NativeHttpEcoDriver::with_config(NativeHttpEcoConfig {
+            max_body_bytes: 64,
+            ..NativeHttpEcoConfig::default()
+        });
+        assert!(tiny.navigate(&format!("{base}/big")).await.is_err());
+
+        // Transfer exported storage + cookies onto a fresh driver -> sends cookies on live HTTP
+        driver
+            .set_local_storage_item("theme", "dark")
+            .await
+            .unwrap();
+        let mut exported = driver.export_storage().await.unwrap();
+        exported.url = format!("{base}/form");
+        let fresh = NativeHttpEcoDriver::new();
+        fresh.import_storage(&exported).await.unwrap();
+        let fresh_snap = fresh
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert!(fresh_snap.text.contains("hop=yes"));
+        assert!(fresh_snap.text.contains("sid=abc"));
+        assert_eq!(
+            fresh
+                .get_local_storage_item("theme")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("dark")
+        );
+
+        // Reload invalidates prior handles
+        let fresh_promo_h = find_handle_by_name(&fresh_snap, "Promo");
+        fresh.reload().await.unwrap();
+        let reload_stale = fresh
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: fresh_promo_h,
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(reload_stale.to_string().contains(STALE_ELEMENT_REF_CODE));
+
+        // Zero max_redirects rejects redirect cleanly
+        let no_redir = NativeHttpEcoDriver::with_config(NativeHttpEcoConfig {
+            max_redirects: 0,
+            ..NativeHttpEcoConfig::default()
+        });
+        assert!(no_redir.navigate(&format!("{base}/redir")).await.is_err());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn html_parser_prunes_static_prose_tables_collapsed_options_and_closed_dialogs() {
+        let html = r#"<title>Compaction Parity</title>
+            <table class="prose">
+              <thead><tr><th>Axis</th><th>Cost</th></tr></thead>
+              <tbody><tr><td>Engine</td><td>Low</td></tr></tbody>
+            </table>
+            <table aria-label="Named Spec">
+              <thead><tr><th>Metric</th></tr></thead>
+              <tbody><tr><td>P95</td></tr></tbody>
+            </table>
+            <table class="interactive">
+              <thead><tr><th>Hand</th><th>Action</th></tr></thead>
+              <tbody><tr><td>hand-01</td><td><button>Observe</button></td></tr></tbody>
+            </table>
+            <select aria-label="Mode">
+              <option value="eco" selected>Eco</option>
+              <option value="full">Full</option>
+            </select>
+            <select aria-label="Tags" multiple>
+              <option value="alpha">Alpha</option>
+            </select>
+            <dialog id="closed-modal">
+              <h2>Hidden Modal</h2>
+              <button>Hidden Confirm</button>
+            </dialog>
+            <dialog id="open-modal" open>
+              <h2>Visible Modal</h2>
+              <button>Visible Confirm</button>
+            </dialog>"#;
+
+        let (_, nodes) = parse_html_to_ax_nodes(html);
+        let is_hidden = |name: &str| nodes.iter().find(|n| n.name == name).map(|n| n.hidden);
+        assert_eq!(is_hidden("Axis"), Some(true));
+        assert_eq!(is_hidden("Low"), Some(true));
+        assert_eq!(is_hidden("P95"), Some(false));
+        assert_eq!(is_hidden("hand-01"), Some(false));
+        assert_eq!(is_hidden("Eco"), Some(true));
+        assert_eq!(is_hidden("Alpha"), Some(false));
+        assert_eq!(is_hidden("Hidden Confirm"), Some(true));
+        assert_eq!(is_hidden("Visible Confirm"), Some(false));
+
+        // Selecting an option via ActKind::Type still works on collapsed <select>
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+        driver
+            .navigate(&format!("data:text/html,{html}"))
+            .await
+            .unwrap();
+        let snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert!(!snap.nodes.iter().any(|n| n.name == "Hidden Confirm"));
+        assert!(!snap.nodes.iter().any(|n| n.name == "Axis"));
+        assert!(
+            !snap
+                .nodes
+                .iter()
+                .any(|n| n.role == "option" && n.name == "Eco")
+        );
+        assert!(snap.nodes.iter().any(|n| n.name == "Visible Confirm"));
+        let mode_h = find_handle_by_name(&snap, "Mode");
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Type {
+                        handle: mode_h.clone(),
+                        text: "Full".to_owned(),
+                        submit: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        let snap2 = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(find_value_by_handle(&snap2, &mode_h), Some("full"));
+    }
+}
