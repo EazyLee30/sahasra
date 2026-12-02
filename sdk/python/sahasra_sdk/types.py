@@ -1,13 +1,15 @@
-"""Typed domain, protocol, Phase 4–6, v0.2.0-mvp, and WebSocket event DTOs for Sahasra.
+"""Typed domain, protocol, Phase 4–7, v0.2.0-mvp, and WebSocket event DTOs for Sahasra.
 
-Mirrors ``crates/sahasra-core/src/{domain,protocol,commercial,config,ext}.rs``,
+Mirrors ``crates/sahasra-core/src/{domain,protocol,commercial,config,ext,rbac,fleet}.rs``,
+``crates/sahasra-net/src/{policy,l3_isolation}.rs``,
+``crates/sahasra-runtime/src/{engine_matrix,api_hand,mcp_hand,desktop_hand}.rs``,
 ``crates/sahasrad/src/{backend,phase456,v02_controls}.rs``, and ``sdk/typescript/src/types.ts``
 verbatim with zero external dependencies (Python 3.10+ stdlib only).
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
 from typing import Any, Generic, Literal, Optional, TypeVar, Union
@@ -133,6 +135,22 @@ DaemonEventType = Literal[
 ]
 
 ActKind = dict[str, Any]
+
+L3IsolationBackend = Literal[
+    "linux_net_ns_nftables",
+    "mac_os_network_extension",
+    "windows_wfp",
+    "unsupported",
+]
+IsolationSupportStatus = Literal["supported", "conditional", "unsupported"]
+PreflightCheckStatus = Literal["pass", "warn", "fail"]
+AuditExportFormat = Literal["jsonl", "csv"]
+ApiHttpMethod = Literal["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+DesktopAction = dict[str, Any]
+RbacMode = Literal["local_uid", "bearer_rbac"]
+RbacRole = Literal["viewer", "operator", "admin", "owner"]
+CloudNodeHealth = Literal["healthy", "degraded", "draining", "offline"]
+OverflowTarget = Literal["local", "cloud"]
 
 
 # ---------------------------------------------------------------------------
@@ -3009,18 +3027,1427 @@ def parse_screencast_frame(raw: Union[str, bytes, Mapping[str, Any]]) -> Screenc
     return ScreencastWireFrame.from_dict(parsed)
 
 
+# ---------------------------------------------------------------------------
+# Phase 4–7 Extended Control-Plane DTOs (DAG Resume, Engines, L3 Isolation,
+# Audit Export, Multi-Kind Hands, Commercial Licensing, RBAC & Fleet)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ResumeDagRunRequest:
+    """Request DTO for ``POST /v1/dags/runs/{id}/resume``."""
+
+    concurrency: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ResumeDagRunRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(concurrency=_as_optional_int(m.get("concurrency")))
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none({"concurrency": self.concurrency})
+
+
+@dataclass
+class EngineMatrixEntry:
+    """Capability, provenance, and licensing metadata for a single execution engine."""
+
+    engine_id: str
+    engine: Optional[BrowserEngine] = None
+    engine_mode: EngineMode = "eco"
+    available: bool = False
+    built_in: bool = False
+    byob_agpl_external: bool = False
+    binary_path: Optional[str] = None
+    discovery_source: Optional[str] = None
+    license: str = ""
+    supports_zero_restart_takeover: bool = False
+    cold_start_class: str = ""
+    notes: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EngineMatrixEntry:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            engine_id=str(m.get("engine_id", "")),
+            engine=m.get("engine"),
+            engine_mode=m.get("engine_mode", "eco"),
+            available=bool(m.get("available", False)),
+            built_in=bool(m.get("built_in", False)),
+            byob_agpl_external=bool(m.get("byob_agpl_external", False)),
+            binary_path=m.get("binary_path"),
+            discovery_source=m.get("discovery_source"),
+            license=str(m.get("license", "")),
+            supports_zero_restart_takeover=bool(
+                m.get("supports_zero_restart_takeover", False)
+            ),
+            cold_start_class=str(m.get("cold_start_class", "")),
+            notes=str(m.get("notes", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "engine_id": self.engine_id,
+            "engine": self.engine,
+            "engine_mode": self.engine_mode,
+            "available": self.available,
+            "built_in": self.built_in,
+            "byob_agpl_external": self.byob_agpl_external,
+            "binary_path": self.binary_path,
+            "discovery_source": self.discovery_source,
+            "license": self.license,
+            "supports_zero_restart_takeover": self.supports_zero_restart_takeover,
+            "cold_start_class": self.cold_start_class,
+            "notes": self.notes,
+        }
+
+
+@dataclass
+class EngineMatrixReport:
+    """Response DTO for ``GET /v1/engines`` — Phase 5 Multi-Engine Capability Matrix."""
+
+    host_os: str
+    host_arch: str
+    default_full_engine: str
+    default_eco_engine: str
+    entries: list[EngineMatrixEntry] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EngineMatrixReport:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_entries = m.get("entries")
+        entries = (
+            [EngineMatrixEntry.from_dict(item) for item in raw_entries]
+            if isinstance(raw_entries, list)
+            else []
+        )
+        return cls(
+            host_os=str(m.get("host_os", "")),
+            host_arch=str(m.get("host_arch", "")),
+            default_full_engine=str(m.get("default_full_engine", "none")),
+            default_eco_engine=str(m.get("default_eco_engine", "native_http_eco")),
+            entries=entries,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "host_os": self.host_os,
+            "host_arch": self.host_arch,
+            "default_full_engine": self.default_full_engine,
+            "default_eco_engine": self.default_eco_engine,
+            "entries": [entry.to_dict() for entry in self.entries],
+        }
+
+
+@dataclass
+class L3CapabilityProbe:
+    """Honest, unprivileged host capability probe for L3 kernel/container network isolation."""
+
+    os: str
+    arch: str
+    backend: L3IsolationBackend
+    kernel_enforcement_ready: bool = False
+    requires_privileged_helper: bool = False
+    unprivileged_userns_available: Optional[bool] = None
+    nft_binary_available: bool = False
+    unshare_binary_available: bool = False
+    container_runtime_available: Optional[str] = None
+    advisory_notes: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> L3CapabilityProbe:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_userns = m.get("unprivileged_userns_available")
+        return cls(
+            os=str(m.get("os", "")),
+            arch=str(m.get("arch", "")),
+            backend=m.get("backend", "unsupported"),
+            kernel_enforcement_ready=bool(m.get("kernel_enforcement_ready", False)),
+            requires_privileged_helper=bool(m.get("requires_privileged_helper", False)),
+            unprivileged_userns_available=(
+                bool(raw_userns) if raw_userns is not None else None
+            ),
+            nft_binary_available=bool(m.get("nft_binary_available", False)),
+            unshare_binary_available=bool(m.get("unshare_binary_available", False)),
+            container_runtime_available=m.get("container_runtime_available"),
+            advisory_notes=_as_str_list(m.get("advisory_notes")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "os": self.os,
+            "arch": self.arch,
+            "backend": self.backend,
+            "kernel_enforcement_ready": self.kernel_enforcement_ready,
+            "requires_privileged_helper": self.requires_privileged_helper,
+            "unprivileged_userns_available": self.unprivileged_userns_available,
+            "nft_binary_available": self.nft_binary_available,
+            "unshare_binary_available": self.unshare_binary_available,
+            "container_runtime_available": self.container_runtime_available,
+            "advisory_notes": list(self.advisory_notes),
+        }
+
+
+@dataclass
+class IsolationCapability:
+    """Honest capability descriptor for a single network isolation tier."""
+
+    level: IsolationLevel
+    status: IsolationSupportStatus
+    kernel_enforced: bool = False
+    mechanism: str = ""
+    guarantees: list[str] = field(default_factory=list)
+    limitations: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> IsolationCapability:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            level=m.get("level", "l1"),
+            status=m.get("status", "unsupported"),
+            kernel_enforced=bool(m.get("kernel_enforced", False)),
+            mechanism=str(m.get("mechanism", "")),
+            guarantees=_as_str_list(m.get("guarantees")),
+            limitations=_as_str_list(m.get("limitations")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "level": self.level,
+            "status": self.status,
+            "kernel_enforced": self.kernel_enforced,
+            "mechanism": self.mechanism,
+            "guarantees": list(self.guarantees),
+            "limitations": list(self.limitations),
+        }
+
+
+@dataclass
+class HostIsolationReport:
+    """Honest host OS isolation capability report across L1, L2, L3-Linux, and L3-Container."""
+
+    os: str
+    arch: str
+    l1: IsolationCapability
+    l2: IsolationCapability
+    l3_linux: IsolationCapability
+    l3_container: IsolationCapability
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HostIsolationReport:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+
+        def _cap(key: str, default_level: IsolationLevel) -> IsolationCapability:
+            raw = m.get(key)
+            if isinstance(raw, (Mapping, IsolationCapability)):
+                return IsolationCapability.from_dict(raw)
+            return IsolationCapability(level=default_level, status="unsupported")
+
+        return cls(
+            os=str(m.get("os", "")),
+            arch=str(m.get("arch", "")),
+            l1=_cap("l1", "l1"),
+            l2=_cap("l2", "l2"),
+            l3_linux=_cap("l3_linux", "l3_linux"),
+            l3_container=_cap("l3_container", "l3_container"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "os": self.os,
+            "arch": self.arch,
+            "l1": self.l1.to_dict(),
+            "l2": self.l2.to_dict(),
+            "l3_linux": self.l3_linux.to_dict(),
+            "l3_container": self.l3_container.to_dict(),
+        }
+
+
+@dataclass
+class PreflightCheckItem:
+    """Individual check outcome inside a :class:`PreflightCheckReport`."""
+
+    id: str
+    status: PreflightCheckStatus
+    message: str
+    remediation: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PreflightCheckItem:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            id=str(m.get("id", "")),
+            status=m.get("status", "pass"),
+            message=str(m.get("message", "")),
+            remediation=m.get("remediation"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "status": self.status,
+            "message": self.message,
+            "remediation": self.remediation,
+        }
+
+
+@dataclass
+class PreflightCheckReport:
+    """Complete enclave network preflight verification report."""
+
+    os: str
+    arch: str
+    isolation_level: IsolationLevel
+    routing_mode: RoutingMode
+    host_isolation: HostIsolationReport
+    items: list[PreflightCheckItem] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PreflightCheckReport:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_host = m.get("host_isolation")
+        host_isolation = (
+            HostIsolationReport.from_dict(raw_host)
+            if isinstance(raw_host, (Mapping, HostIsolationReport))
+            else HostIsolationReport.from_dict({})
+        )
+        raw_items = m.get("items")
+        items = (
+            [PreflightCheckItem.from_dict(item) for item in raw_items]
+            if isinstance(raw_items, list)
+            else []
+        )
+        return cls(
+            os=str(m.get("os", "")),
+            arch=str(m.get("arch", "")),
+            isolation_level=m.get("isolation_level", "l1"),
+            routing_mode=m.get("routing_mode", "direct"),
+            host_isolation=host_isolation,
+            items=items,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "os": self.os,
+            "arch": self.arch,
+            "isolation_level": self.isolation_level,
+            "routing_mode": self.routing_mode,
+            "host_isolation": self.host_isolation.to_dict(),
+            "items": [item.to_dict() for item in self.items],
+        }
+
+
+@dataclass
+class LeakCheckAssertion:
+    """Declarative leak-check assertion documenting an expected fail-closed boundary test."""
+
+    id: str
+    description: str
+    expected_outcome: str
+    verification_command: str
+    requires_kernel_boundary: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LeakCheckAssertion:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            id=str(m.get("id", "")),
+            description=str(m.get("description", "")),
+            expected_outcome=str(m.get("expected_outcome", "")),
+            verification_command=str(m.get("verification_command", "")),
+            requires_kernel_boundary=bool(m.get("requires_kernel_boundary", False)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "description": self.description,
+            "expected_outcome": self.expected_outcome,
+            "verification_command": self.verification_command,
+            "requires_kernel_boundary": self.requires_kernel_boundary,
+        }
+
+
+@dataclass
+class MacOsAdvisorySpec:
+    """Honest macOS L3 advisory specification (``NEFilterDataProvider`` + ``pf`` anchor)."""
+
+    network_extension_class: str
+    requires_apple_entitlement: bool = True
+    pf_anchor_name: str = ""
+    pf_anchor_rules: str = ""
+    leak_check_assertions: list[LeakCheckAssertion] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MacOsAdvisorySpec:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_assertions = m.get("leak_check_assertions")
+        assertions = (
+            [LeakCheckAssertion.from_dict(item) for item in raw_assertions]
+            if isinstance(raw_assertions, list)
+            else []
+        )
+        return cls(
+            network_extension_class=str(
+                m.get("network_extension_class", "NEFilterDataProvider")
+            ),
+            requires_apple_entitlement=bool(m.get("requires_apple_entitlement", True)),
+            pf_anchor_name=str(m.get("pf_anchor_name", "")),
+            pf_anchor_rules=str(m.get("pf_anchor_rules", "")),
+            leak_check_assertions=assertions,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "network_extension_class": self.network_extension_class,
+            "requires_apple_entitlement": self.requires_apple_entitlement,
+            "pf_anchor_name": self.pf_anchor_name,
+            "pf_anchor_rules": self.pf_anchor_rules,
+            "leak_check_assertions": [a.to_dict() for a in self.leak_check_assertions],
+        }
+
+
+@dataclass
+class L3IsolationPlan:
+    """Deterministic cross-platform L3 network isolation plan for an enclave."""
+
+    enclave_name: str
+    isolation_level: IsolationLevel
+    routing_mode: RoutingMode
+    strict_isolation: bool = False
+    backend: L3IsolationBackend = "unsupported"
+    loopback_proxy_addr: str = ""
+    linux_nftables_table: str = ""
+    linux_nftables_ruleset: str = ""
+    linux_unshare_args: list[str] = field(default_factory=list)
+    macos_advisory: MacOsAdvisorySpec = field(
+        default_factory=lambda: MacOsAdvisorySpec(
+            network_extension_class="NEFilterDataProvider"
+        )
+    )
+    windows_wfp_advisory: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> L3IsolationPlan:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_macos = m.get("macos_advisory")
+        macos_advisory = (
+            MacOsAdvisorySpec.from_dict(raw_macos)
+            if isinstance(raw_macos, (Mapping, MacOsAdvisorySpec))
+            else MacOsAdvisorySpec(network_extension_class="NEFilterDataProvider")
+        )
+        return cls(
+            enclave_name=str(m.get("enclave_name", "")),
+            isolation_level=m.get("isolation_level", "l1"),
+            routing_mode=m.get("routing_mode", "direct"),
+            strict_isolation=bool(m.get("strict_isolation", False)),
+            backend=m.get("backend", "unsupported"),
+            loopback_proxy_addr=str(m.get("loopback_proxy_addr", "")),
+            linux_nftables_table=str(m.get("linux_nftables_table", "")),
+            linux_nftables_ruleset=str(m.get("linux_nftables_ruleset", "")),
+            linux_unshare_args=_as_str_list(m.get("linux_unshare_args")),
+            macos_advisory=macos_advisory,
+            windows_wfp_advisory=m.get("windows_wfp_advisory"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enclave_name": self.enclave_name,
+            "isolation_level": self.isolation_level,
+            "routing_mode": self.routing_mode,
+            "strict_isolation": self.strict_isolation,
+            "backend": self.backend,
+            "loopback_proxy_addr": self.loopback_proxy_addr,
+            "linux_nftables_table": self.linux_nftables_table,
+            "linux_nftables_ruleset": self.linux_nftables_ruleset,
+            "linux_unshare_args": list(self.linux_unshare_args),
+            "macos_advisory": self.macos_advisory.to_dict(),
+            "windows_wfp_advisory": self.windows_wfp_advisory,
+        }
+
+
+@dataclass
+class EnclaveIsolationReport:
+    """Response DTO for ``GET /v1/enclaves/{name}/isolation``."""
+
+    enclave: str
+    isolation_level: IsolationLevel
+    host_capabilities: L3CapabilityProbe
+    preflight: PreflightCheckReport
+    l3_plan: L3IsolationPlan
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> EnclaveIsolationReport:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_caps = m.get("host_capabilities")
+        raw_preflight = m.get("preflight")
+        raw_plan = m.get("l3_plan")
+        return cls(
+            enclave=str(m.get("enclave", "")),
+            isolation_level=m.get("isolation_level", "l1"),
+            host_capabilities=(
+                L3CapabilityProbe.from_dict(raw_caps)
+                if isinstance(raw_caps, (Mapping, L3CapabilityProbe))
+                else L3CapabilityProbe.from_dict({})
+            ),
+            preflight=(
+                PreflightCheckReport.from_dict(raw_preflight)
+                if isinstance(raw_preflight, (Mapping, PreflightCheckReport))
+                else PreflightCheckReport.from_dict({})
+            ),
+            l3_plan=(
+                L3IsolationPlan.from_dict(raw_plan)
+                if isinstance(raw_plan, (Mapping, L3IsolationPlan))
+                else L3IsolationPlan.from_dict({})
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enclave": self.enclave,
+            "isolation_level": self.isolation_level,
+            "host_capabilities": self.host_capabilities.to_dict(),
+            "preflight": self.preflight.to_dict(),
+            "l3_plan": self.l3_plan.to_dict(),
+        }
+
+
+@dataclass
+class AuditExportResponse:
+    """Response DTO for ``GET /v1/audit/export`` — hash-chained JSONL/CSV audit export."""
+
+    format: AuditExportFormat
+    count: int
+    chain_valid: bool
+    head_hash: Optional[str] = None
+    content: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> AuditExportResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            format=m.get("format", "jsonl"),
+            count=int(m.get("count", 0)),
+            chain_valid=bool(m.get("chain_valid", False)),
+            head_hash=m.get("head_hash"),
+            content=str(m.get("content", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format": self.format,
+            "count": self.count,
+            "chain_valid": self.chain_valid,
+            "head_hash": self.head_hash,
+            "content": self.content,
+        }
+
+
+@dataclass
+class ApiRequestSpec:
+    """Structured HTTP / REST / GraphQL request specification executed by ``ApiHand``."""
+
+    method: ApiHttpMethod
+    url: str
+    headers: dict[str, str] = field(default_factory=dict)
+    body: Any = None
+    graphql_query: Optional[str] = None
+    graphql_variables: Any = None
+    timeout_ms: Optional[int] = None
+    max_response_bytes: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApiRequestSpec:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_method = str(m.get("method", "GET")).strip().upper()
+        return cls(
+            method=raw_method,  # type: ignore[arg-type]
+            url=str(m.get("url", "")),
+            headers=_as_str_dict(m.get("headers")),
+            body=m.get("body"),
+            graphql_query=m.get("graphql_query"),
+            graphql_variables=m.get("graphql_variables"),
+            timeout_ms=_as_optional_int(m.get("timeout_ms")),
+            max_response_bytes=_as_optional_int(m.get("max_response_bytes")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "method": str(self.method).strip().upper(),
+                "url": self.url,
+                "headers": dict(self.headers),
+                "body": self.body,
+                "graphql_query": self.graphql_query,
+                "graphql_variables": self.graphql_variables,
+                "timeout_ms": self.timeout_ms,
+                "max_response_bytes": self.max_response_bytes,
+            }
+        )
+
+
+@dataclass
+class InvokeApiHandRequest:
+    """Request DTO for ``POST /v1/hands/api/invoke``."""
+
+    request: ApiRequestSpec
+    enclave: Optional[str] = None
+    hand_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> InvokeApiHandRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_req = m.get("request")
+        req_spec = (
+            ApiRequestSpec.from_dict(raw_req)
+            if isinstance(raw_req, (Mapping, ApiRequestSpec))
+            else ApiRequestSpec.from_dict(m)
+        )
+        return cls(
+            request=req_spec,
+            enclave=m.get("enclave"),
+            hand_id=m.get("hand_id"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        req_dict = (
+            self.request.to_dict()
+            if isinstance(self.request, ApiRequestSpec)
+            else ApiRequestSpec.from_dict(self.request).to_dict()
+        )
+        return _omit_none(
+            {
+                "enclave": self.enclave,
+                "hand_id": self.hand_id,
+                "request": req_dict,
+            }
+        )
+
+
+@dataclass
+class ApiResponseResult:
+    """Response DTO for ``POST /v1/hands/api/invoke``."""
+
+    hand_id: HandId
+    enclave: str
+    method: ApiHttpMethod
+    url: str
+    status_code: int
+    headers: dict[str, str] = field(default_factory=dict)
+    body_text: str = ""
+    body_json: Any = None
+    truncated: bool = False
+    latency_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ApiResponseResult:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_method = str(m.get("method", "GET")).strip().upper()
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            enclave=str(m.get("enclave", "")),
+            method=raw_method,  # type: ignore[arg-type]
+            url=str(m.get("url", "")),
+            status_code=int(m.get("status_code", 0)),
+            headers=_as_str_dict(m.get("headers")),
+            body_text=str(m.get("body_text", "")),
+            body_json=m.get("body_json"),
+            truncated=bool(m.get("truncated", False)),
+            latency_ms=int(m.get("latency_ms", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "enclave": self.enclave,
+            "method": str(self.method).strip().upper(),
+            "url": self.url,
+            "status_code": self.status_code,
+            "headers": dict(self.headers),
+            "body_text": self.body_text,
+            "body_json": self.body_json,
+            "truncated": self.truncated,
+            "latency_ms": self.latency_ms,
+        }
+
+
+@dataclass
+class CallMcpHandRequest:
+    """Request DTO for ``POST /v1/hands/mcp/call``."""
+
+    tool_name: str
+    arguments: Any = None
+    enclave: Optional[str] = None
+    hand_id: Optional[str] = None
+    server_command: Optional[str] = None
+    server_args: Optional[list[str]] = None
+    allowed_tools: Optional[list[str]] = None
+    mock: Optional[bool] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CallMcpHandRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_server_args = m.get("server_args")
+        raw_allowed = m.get("allowed_tools")
+        raw_mock = m.get("mock")
+        return cls(
+            tool_name=str(m.get("tool_name", "")),
+            arguments=m.get("arguments"),
+            enclave=m.get("enclave"),
+            hand_id=m.get("hand_id"),
+            server_command=m.get("server_command"),
+            server_args=(
+                _as_str_list(raw_server_args) if raw_server_args is not None else None
+            ),
+            allowed_tools=(
+                _as_str_list(raw_allowed) if raw_allowed is not None else None
+            ),
+            mock=bool(raw_mock) if raw_mock is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "enclave": self.enclave,
+                "hand_id": self.hand_id,
+                "server_command": self.server_command,
+                "server_args": (
+                    list(self.server_args) if self.server_args is not None else None
+                ),
+                "allowed_tools": (
+                    list(self.allowed_tools)
+                    if self.allowed_tools is not None
+                    else None
+                ),
+                "mock": self.mock,
+                "tool_name": self.tool_name,
+                "arguments": self.arguments,
+            }
+        )
+
+
+@dataclass
+class McpToolCallResult:
+    """Response DTO for ``POST /v1/hands/mcp/call``."""
+
+    hand_id: HandId
+    tool_name: str
+    is_error: bool = False
+    content: Any = None
+    latency_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> McpToolCallResult:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            tool_name=str(m.get("tool_name", "")),
+            is_error=bool(m.get("is_error", False)),
+            content=m.get("content"),
+            latency_ms=int(m.get("latency_ms", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "tool_name": self.tool_name,
+            "is_error": self.is_error,
+            "content": self.content,
+            "latency_ms": self.latency_ms,
+        }
+
+
+def desktop_list_windows() -> dict[str, Any]:
+    """Build a ``list_windows`` desktop action dictionary for :class:`RunDesktopActionRequest`."""
+    return {"kind": "list_windows"}
+
+
+def desktop_focus_window(app_name: str) -> dict[str, Any]:
+    """Build a ``focus_window`` desktop action dictionary."""
+    return {"kind": "focus_window", "app_name": app_name}
+
+
+def desktop_click(x: int, y: int, button: str = "left") -> dict[str, Any]:
+    """Build a ``click`` desktop action dictionary."""
+    return {"kind": "click", "x": int(x), "y": int(y), "button": button}
+
+
+def desktop_type_text(text: str) -> dict[str, Any]:
+    """Build a ``type_text`` desktop action dictionary."""
+    return {"kind": "type_text", "text": text}
+
+
+def desktop_press_key(
+    key: str,
+    modifiers: Optional[Sequence[str]] = None,
+) -> dict[str, Any]:
+    """Build a ``press_key`` desktop action dictionary."""
+    return {
+        "kind": "press_key",
+        "key": key,
+        "modifiers": list(modifiers) if modifiers is not None else [],
+    }
+
+
+def desktop_read_accessibility_tree(
+    app_name: str,
+    max_depth: int = 2,
+) -> dict[str, Any]:
+    """Build a ``read_accessibility_tree`` desktop action dictionary."""
+    return {
+        "kind": "read_accessibility_tree",
+        "app_name": app_name,
+        "max_depth": int(max_depth),
+    }
+
+
+@dataclass
+class DesktopRect:
+    """Screen-space bounding rectangle of a desktop window or UI element."""
+
+    x: int = 0
+    y: int = 0
+    width: int = 0
+    height: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DesktopRect:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            x=int(m.get("x", 0)),
+            y=int(m.get("y", 0)),
+            width=int(m.get("width", 0)),
+            height=int(m.get("height", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "x": self.x,
+            "y": self.y,
+            "width": self.width,
+            "height": self.height,
+        }
+
+
+@dataclass
+class DesktopWindowInfo:
+    """Snapshot metadata for a single visible desktop application window."""
+
+    window_id: str
+    app_name: str
+    title: str
+    bounds: DesktopRect = field(default_factory=DesktopRect)
+    focused: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DesktopWindowInfo:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_bounds = m.get("bounds")
+        bounds = (
+            DesktopRect.from_dict(raw_bounds)
+            if isinstance(raw_bounds, (Mapping, DesktopRect))
+            else DesktopRect()
+        )
+        return cls(
+            window_id=str(m.get("window_id", "")),
+            app_name=str(m.get("app_name", "")),
+            title=str(m.get("title", "")),
+            bounds=bounds,
+            focused=bool(m.get("focused", False)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "window_id": self.window_id,
+            "app_name": self.app_name,
+            "title": self.title,
+            "bounds": self.bounds.to_dict(),
+            "focused": self.focused,
+        }
+
+
+@dataclass
+class RunDesktopActionRequest:
+    """Request DTO for ``POST /v1/hands/desktop/action``."""
+
+    action: DesktopAction
+    enclave: Optional[str] = None
+    hand_id: Optional[str] = None
+    approved: Optional[bool] = None
+    use_mock: Optional[bool] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RunDesktopActionRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_action = m.get("action")
+        action = dict(raw_action) if isinstance(raw_action, Mapping) else {}
+        raw_approved = m.get("approved")
+        raw_use_mock = m.get("use_mock")
+        return cls(
+            action=action,
+            enclave=m.get("enclave"),
+            hand_id=m.get("hand_id"),
+            approved=bool(raw_approved) if raw_approved is not None else None,
+            use_mock=bool(raw_use_mock) if raw_use_mock is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "enclave": self.enclave,
+                "hand_id": self.hand_id,
+                "approved": self.approved,
+                "use_mock": self.use_mock,
+                "action": dict(self.action),
+            }
+        )
+
+
+@dataclass
+class DesktopActionResult:
+    """Response DTO for ``POST /v1/hands/desktop/action``."""
+
+    hand_id: HandId
+    action_kind: str
+    ok: bool
+    summary: str = ""
+    windows: list[DesktopWindowInfo] = field(default_factory=list)
+    data: Any = None
+    latency_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> DesktopActionResult:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_windows = m.get("windows")
+        windows = (
+            [DesktopWindowInfo.from_dict(item) for item in raw_windows]
+            if isinstance(raw_windows, list)
+            else []
+        )
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            action_kind=str(m.get("action_kind", "")),
+            ok=bool(m.get("ok", False)),
+            summary=str(m.get("summary", "")),
+            windows=windows,
+            data=m.get("data"),
+            latency_ms=int(m.get("latency_ms", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "action_kind": self.action_kind,
+            "ok": self.ok,
+            "summary": self.summary,
+            "windows": [w.to_dict() for w in self.windows],
+            "data": self.data,
+            "latency_ms": self.latency_ms,
+        }
+
+
+@dataclass
+class ActivateLicenseRequest:
+    """Request DTO for ``POST /v1/license/activate``."""
+
+    license_key: str
+
+    def __repr__(self) -> str:
+        return f"ActivateLicenseRequest(license_key={_REDACTED!r})"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ActivateLicenseRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(license_key=str(m.get("license_key", "")))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"license_key": self.license_key}
+
+
+@dataclass
+class VerifyLicenseRequest:
+    """Request DTO for ``POST /v1/license/verify``."""
+
+    license_key: str
+
+    def __repr__(self) -> str:
+        return f"VerifyLicenseRequest(license_key={_REDACTED!r})"
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> VerifyLicenseRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(license_key=str(m.get("license_key", "")))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"license_key": self.license_key}
+
+
+@dataclass
+class LicenseVerifyResponse:
+    """Response DTO for ``POST /v1/license/verify``."""
+
+    valid: bool
+    edition: Optional[Edition] = None
+    license_id: Optional[str] = None
+    holder: Optional[str] = None
+    seats: Optional[int] = None
+    expires_at: Optional[str] = None
+    enabled_features: list[str] = field(default_factory=list)
+    error: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> LicenseVerifyResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            valid=bool(m.get("valid", False)),
+            edition=m.get("edition"),
+            license_id=m.get("license_id"),
+            holder=m.get("holder"),
+            seats=_as_optional_int(m.get("seats")),
+            expires_at=m.get("expires_at"),
+            enabled_features=_as_str_list(m.get("enabled_features")),
+            error=m.get("error"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "valid": self.valid,
+            "edition": self.edition,
+            "license_id": self.license_id,
+            "holder": self.holder,
+            "seats": self.seats,
+            "expires_at": self.expires_at,
+            "enabled_features": list(self.enabled_features),
+            "error": self.error,
+        }
+
+
+@dataclass
+class RbacStatusResponse:
+    """Response DTO for ``GET /v1/rbac/status``."""
+
+    enabled: bool
+    mode: RbacMode
+    token_count: int = 0
+    current_principal: str = ""
+    current_roles: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RbacStatusResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            enabled=bool(m.get("enabled", False)),
+            mode=m.get("mode", "local_uid"),
+            token_count=int(m.get("token_count", 0)),
+            current_principal=str(m.get("current_principal", "")),
+            current_roles=_as_str_list(m.get("current_roles")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": self.enabled,
+            "mode": self.mode,
+            "token_count": self.token_count,
+            "current_principal": self.current_principal,
+            "current_roles": list(self.current_roles),
+        }
+
+
+@dataclass
+class MintRbacTokenRequest:
+    """Request DTO for ``POST /v1/rbac/tokens``."""
+
+    principal: str
+    role: RbacRole = "operator"
+    allowed_enclaves: Optional[list[str]] = None
+    ttl_secs: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MintRbacTokenRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_enclaves = m.get("allowed_enclaves")
+        return cls(
+            principal=str(m.get("principal", "")),
+            role=m.get("role", "operator"),
+            allowed_enclaves=(
+                _as_str_list(raw_enclaves) if raw_enclaves is not None else None
+            ),
+            ttl_secs=_as_optional_int(m.get("ttl_secs")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "principal": self.principal,
+                "role": self.role,
+                "allowed_enclaves": (
+                    list(self.allowed_enclaves)
+                    if self.allowed_enclaves is not None
+                    else None
+                ),
+                "ttl_secs": self.ttl_secs,
+            }
+        )
+
+
+@dataclass
+class MintTokenResponse:
+    """Response DTO for ``POST /v1/rbac/tokens`` (redacts bearer ``token`` in ``repr``)."""
+
+    token_id: str
+    principal: str
+    role: RbacRole
+    token: str
+    created_at: str = ""
+    expires_at: Optional[str] = None
+
+    def __repr__(self) -> str:
+        return (
+            f"MintTokenResponse(token_id={self.token_id!r}, principal={self.principal!r}, "
+            f"role={self.role!r}, token={_REDACTED!r}, "
+            f"created_at={self.created_at!r}, expires_at={self.expires_at!r})"
+        )
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> MintTokenResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            token_id=str(m.get("token_id", "")),
+            principal=str(m.get("principal", "")),
+            role=m.get("role", "operator"),
+            token=str(m.get("token", "")),
+            created_at=str(m.get("created_at", "")),
+            expires_at=m.get("expires_at"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "token_id": self.token_id,
+            "principal": self.principal,
+            "role": self.role,
+            "token": self.token,
+            "created_at": self.created_at,
+            "expires_at": self.expires_at,
+        }
+
+
+@dataclass
+class CloudNodeSpec:
+    """Capacity, telemetry, and routing metadata for a Cloud Hybrid worker node."""
+
+    node_id: str
+    region: str
+    endpoint_url: str
+    total_ram_mb: int
+    used_ram_mb: int = 0
+    active_hands: int = 0
+    max_hands: int = 0
+    supported_engines: list[BrowserEngine] = field(default_factory=list)
+    health: CloudNodeHealth = "healthy"
+    labels: dict[str, str] = field(default_factory=dict)
+    last_heartbeat_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CloudNodeSpec:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            node_id=str(m.get("node_id", "")),
+            region=str(m.get("region", "")),
+            endpoint_url=str(m.get("endpoint_url", "")),
+            total_ram_mb=int(m.get("total_ram_mb", 0)),
+            used_ram_mb=int(m.get("used_ram_mb", 0)),
+            active_hands=int(m.get("active_hands", 0)),
+            max_hands=int(m.get("max_hands", 0)),
+            supported_engines=_as_str_list(m.get("supported_engines")),  # type: ignore[arg-type]
+            health=m.get("health", "healthy"),
+            labels=_as_str_dict(m.get("labels")),
+            last_heartbeat_at=str(m.get("last_heartbeat_at", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "node_id": self.node_id,
+            "region": self.region,
+            "endpoint_url": self.endpoint_url,
+            "total_ram_mb": self.total_ram_mb,
+            "used_ram_mb": self.used_ram_mb,
+            "active_hands": self.active_hands,
+            "max_hands": self.max_hands,
+            "supported_engines": list(self.supported_engines),
+            "health": self.health,
+            "labels": dict(self.labels),
+            "last_heartbeat_at": self.last_heartbeat_at,
+        }
+
+
+@dataclass
+class FleetSnapshot:
+    """Response DTO for ``GET /v1/fleet/nodes`` — aggregate Cloud Hybrid fleet telemetry."""
+
+    overflow_mode: OverflowMode
+    total_nodes: int = 0
+    healthy_nodes: int = 0
+    total_ram_mb: int = 0
+    used_ram_mb: int = 0
+    total_active_hands: int = 0
+    nodes: list[CloudNodeSpec] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FleetSnapshot:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_nodes = m.get("nodes")
+        nodes = (
+            [CloudNodeSpec.from_dict(item) for item in raw_nodes]
+            if isinstance(raw_nodes, list)
+            else []
+        )
+        return cls(
+            overflow_mode=m.get("overflow_mode", "local_only"),
+            total_nodes=int(m.get("total_nodes", len(nodes))),
+            healthy_nodes=int(m.get("healthy_nodes", 0)),
+            total_ram_mb=int(m.get("total_ram_mb", 0)),
+            used_ram_mb=int(m.get("used_ram_mb", 0)),
+            total_active_hands=int(m.get("total_active_hands", 0)),
+            nodes=nodes,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "overflow_mode": self.overflow_mode,
+            "total_nodes": self.total_nodes,
+            "healthy_nodes": self.healthy_nodes,
+            "total_ram_mb": self.total_ram_mb,
+            "used_ram_mb": self.used_ram_mb,
+            "total_active_hands": self.total_active_hands,
+            "nodes": [node.to_dict() for node in self.nodes],
+        }
+
+
+@dataclass
+class RegisterFleetNodeRequest:
+    """Request DTO for ``POST /v1/fleet/nodes``."""
+
+    node_id: str
+    region: str
+    endpoint_url: str
+    total_ram_mb: int
+    max_hands: int
+    used_ram_mb: Optional[int] = None
+    active_hands: Optional[int] = None
+    supported_engines: Optional[list[BrowserEngine]] = None
+    health: Optional[CloudNodeHealth] = None
+    labels: Optional[dict[str, str]] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RegisterFleetNodeRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_engines = m.get("supported_engines")
+        raw_labels = m.get("labels")
+        return cls(
+            node_id=str(m.get("node_id", "")),
+            region=str(m.get("region", "")),
+            endpoint_url=str(m.get("endpoint_url", "")),
+            total_ram_mb=int(m.get("total_ram_mb", 0)),
+            max_hands=int(m.get("max_hands", 0)),
+            used_ram_mb=_as_optional_int(m.get("used_ram_mb")),
+            active_hands=_as_optional_int(m.get("active_hands")),
+            supported_engines=(
+                _as_str_list(raw_engines) if raw_engines is not None else None  # type: ignore[arg-type]
+            ),
+            health=m.get("health"),
+            labels=_as_str_dict(raw_labels) if raw_labels is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "node_id": self.node_id,
+                "region": self.region,
+                "endpoint_url": self.endpoint_url,
+                "total_ram_mb": self.total_ram_mb,
+                "used_ram_mb": self.used_ram_mb,
+                "active_hands": self.active_hands,
+                "max_hands": self.max_hands,
+                "supported_engines": (
+                    list(self.supported_engines)
+                    if self.supported_engines is not None
+                    else None
+                ),
+                "health": self.health,
+                "labels": dict(self.labels) if self.labels is not None else None,
+            }
+        )
+
+
+@dataclass
+class RemoveFleetNodeResponse:
+    """Response DTO for ``DELETE /v1/fleet/nodes/{id}``."""
+
+    removed: bool
+    node_id: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> RemoveFleetNodeResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            removed=bool(m.get("removed", False)),
+            node_id=str(m.get("node_id", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "removed": self.removed,
+            "node_id": self.node_id,
+        }
+
+
+@dataclass
+class PlanFleetPlacementRequest:
+    """Request DTO for ``POST /v1/fleet/plan``."""
+
+    estimated_ram_mb: int
+    enclave: Optional[str] = None
+    mode: Optional[OverflowMode] = None
+    preferred_region: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PlanFleetPlacementRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            estimated_ram_mb=int(m.get("estimated_ram_mb", 0)),
+            enclave=m.get("enclave"),
+            mode=m.get("mode"),
+            preferred_region=m.get("preferred_region"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "enclave": self.enclave,
+                "estimated_ram_mb": self.estimated_ram_mb,
+                "mode": self.mode,
+                "preferred_region": self.preferred_region,
+            }
+        )
+
+
+@dataclass
+class FleetPlacementDecision:
+    """Response DTO for ``POST /v1/fleet/plan``."""
+
+    target: OverflowTarget
+    selected_node_id: Optional[str] = None
+    selected_endpoint: Optional[str] = None
+    reason: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> FleetPlacementDecision:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            target=m.get("target", "local"),
+            selected_node_id=m.get("selected_node_id"),
+            selected_endpoint=m.get("selected_endpoint"),
+            reason=str(m.get("reason", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "target": self.target,
+            "selected_node_id": self.selected_node_id,
+            "selected_endpoint": self.selected_endpoint,
+            "reason": self.reason,
+        }
+
+
 __all__ = [
     "ActKind",
     "ActRequest",
     "ActResponse",
+    "ActivateLicenseRequest",
     "ApiEnvelope",
     "ApiErrorBody",
+    "ApiHttpMethod",
     "ApiMeta",
+    "ApiRequestSpec",
+    "ApiResponseResult",
+    "AuditExportFormat",
+    "AuditExportResponse",
     "AuditLogLevel",
     "AuditLoggedEvent",
     "AuditRecord",
     "BrowserEngine",
     "COMMERCIAL_FEATURES",
+    "CallMcpHandRequest",
+    "CloudNodeHealth",
+    "CloudNodeSpec",
     "CommercialFeature",
     "CreateHandRequest",
     "CreateMultiCursorGroupRequest",
@@ -3034,15 +4461,24 @@ __all__ = [
     "DagNodeStatusDto",
     "DagRunRequest",
     "DagRunSummary",
+    "DesktopAction",
+    "DesktopActionResult",
+    "DesktopRect",
+    "DesktopWindowInfo",
     "ERROR_CODES",
     "Edition",
     "EnclaveConfig",
+    "EnclaveIsolationReport",
     "EnclavePolicyMode",
     "EnclaveProxyStatus",
     "EnclaveSection",
+    "EngineMatrixEntry",
+    "EngineMatrixReport",
     "EngineMode",
     "EngineSection",
     "ErrorCode",
+    "FleetPlacementDecision",
+    "FleetSnapshot",
     "FollowerDeliveryStatus",
     "HandId",
     "HandKind",
@@ -3052,6 +4488,7 @@ __all__ = [
     "HealthResponse",
     "HibernateRequest",
     "HibernateResponse",
+    "HostIsolationReport",
     "HumanInputRequest",
     "HumanInputResponse",
     "HumanKeyEventKind",
@@ -3060,11 +4497,23 @@ __all__ = [
     "HumanPointerEventKind",
     "HumanPointerInputRequest",
     "InteractionMode",
+    "InvokeApiHandRequest",
+    "IsolationCapability",
     "IsolationLevel",
+    "IsolationSupportStatus",
+    "L3CapabilityProbe",
+    "L3IsolationBackend",
+    "L3IsolationPlan",
+    "LeakCheckAssertion",
     "LicenseStatusResponse",
+    "LicenseVerifyResponse",
+    "MacOsAdvisorySpec",
+    "McpToolCallResult",
     "MigrateRequest",
     "MigrationPolicy",
     "MigrationReport",
+    "MintRbacTokenRequest",
+    "MintTokenResponse",
     "MultiCursorBroadcastRequest",
     "MultiCursorBroadcastSummary",
     "MultiCursorDeliveryDto",
@@ -3075,15 +4524,27 @@ __all__ = [
     "NavigateResponse",
     "NetworkSection",
     "OverflowMode",
+    "OverflowTarget",
+    "PlanFleetPlacementRequest",
     "PolicySection",
+    "PreflightCheckItem",
+    "PreflightCheckReport",
+    "PreflightCheckStatus",
     "RamGovernorEnforceRequest",
     "RamGovernorEnforceResponse",
     "RamGovernorStatus",
     "RamPressureWarningEvent",
     "RamWatermark",
+    "RbacMode",
+    "RbacRole",
+    "RbacStatusResponse",
+    "RegisterFleetNodeRequest",
+    "RemoveFleetNodeResponse",
+    "ResumeDagRunRequest",
     "ResumeRequest",
     "ResumeResponse",
     "RoutingMode",
+    "RunDesktopActionRequest",
     "ScreencastFormat",
     "ScreencastFrameEvent",
     "ScreencastOptions",
@@ -3103,12 +4564,19 @@ __all__ = [
     "TakeoverRequest",
     "TakeoverRequestedEvent",
     "TakeoverResponse",
+    "VerifyLicenseRequest",
     "act_click",
     "act_eval",
     "act_key",
     "act_navigate",
     "act_type",
     "act_wait_ms",
+    "desktop_click",
+    "desktop_focus_window",
+    "desktop_list_windows",
+    "desktop_press_key",
+    "desktop_read_accessibility_tree",
+    "desktop_type_text",
     "parse_daemon_event",
     "parse_screencast_frame",
 ]

@@ -4,9 +4,9 @@ Zero-dependency official Python 3.10+ SDK for the **Sahasra Control Plane** (`sa
 
 - **Zero external runtime dependencies** — built strictly on the Python 3.10+ standard library (`http.client`, `socket`, `ssl`, `urllib.parse`, `json`, `dataclasses`, `asyncio`). No `httpx`, `requests`, `pydantic`, or `websockets` required.
 - **Native Unix Domain Socket & HTTP/HTTPS transport** — talks directly to `~/.sahasra/sahasrad.sock` over `AF_UNIX` or to remote/debug HTTP(S) control planes with optional `Authorization: Bearer <token>`.
-- **Full Sync & Async APIs** — symmetrical `SahasraClient` and `AsyncSahasraClient` covering every `/v1` endpoint across Phases 1–6 and v0.2.0 controls, returning typed `@dataclass` DTOs.
+- **Full Sync & Async APIs** — symmetrical `SahasraClient` and `AsyncSahasraClient` covering every `/v1` endpoint across Phases 1–7 (Browser, CLI, API, MCP, and Desktop Hands, Multi-Engine Matrix, L3 Isolation, Hash-Chained Audit Export, DAG Resume, Commercial Licensing, Team RBAC, and Cloud Hybrid Fleet), returning typed `@dataclass` DTOs.
 - **Built-in RFC 6455 WebSocket Client** — streams live `/v1/events` (`DaemonEvent`) and `/v1/hands/{id}/stream` (`ScreencastWireFrame`) over both TCP (`ws://` / `wss://`) and Unix Domain Sockets (`AF_UNIX`) with automatic `PING`/`PONG` handling and fragmented-frame reassembly.
-- **AI Agent Framework Adapters** — out-of-the-box schemas and sync/async dispatchers for **OpenAI Agents SDK**, **LangGraph**, **CrewAI**, **AutoGen**, **Anthropic Claude**, and **MCP**, aligned with Sahasra's 14 canonical MCP tools (plus 5 optional extended tools and `read_only=True` policy enforcement).
+- **AI Agent Framework Adapters** — out-of-the-box schemas and sync/async dispatchers for **OpenAI Agents SDK**, **LangGraph**, **CrewAI**, **AutoGen**, **Anthropic Claude**, and **MCP**, aligned with Sahasra's 14 canonical MCP tools (plus 9 optional extended tools and `read_only=True` policy enforcement).
 
 ---
 
@@ -122,10 +122,14 @@ asyncio.run(main())
 
 ---
 
-## Phase 4–6 & v0.2 Control-Plane Workflows
+## Phase 4–7 & v0.2 Control-Plane Workflows
 
 ```python
-from sahasra_sdk import SahasraClient
+from sahasra_sdk import (
+    ApiRequestSpec,
+    SahasraClient,
+    desktop_list_windows,
+)
 
 with SahasraClient(base_url="http://127.0.0.1:8787") as client:
     # 1. Hibernate & Wake with Session Resume checkpoint recovery
@@ -135,11 +139,14 @@ with SahasraClient(base_url="http://127.0.0.1:8787") as client:
     resumed = client.resume("h1", human_note="continuing workflow")
     print(resumed.state, resumed.restored_from_checkpoint)
 
-    # 2. Live Eco <-> Full engine migration
+    # 2. Live Eco <-> Full engine migration & Multi-Engine Capability Matrix
+    matrix = client.get_engine_matrix()
+    print(matrix.default_full_engine, matrix.default_eco_engine, len(matrix.entries))
+
     report = client.migrate_hand("h1", "full", reason="needs-webgl")
     print(report.from_mode, "->", report.to_mode, report.cookies_migrated, report.warnings)
 
-    # 3. Hybrid Browser + CLI Workflow DAG with human approval gate
+    # 3. Hybrid Browser + CLI Workflow DAG with human approval gate & resume
     dag = client.start_dag_run(
         "checkout-review",
         nodes=[
@@ -162,6 +169,7 @@ with SahasraClient(base_url="http://127.0.0.1:8787") as client:
             reviewer="alice",
             note="Verified order total",
         )
+        client.resume_dag_run(dag.run_id, concurrency=4)
 
     # 4. Multi-Cursor semantic broadcast
     client.create_multicursor_group(
@@ -183,12 +191,68 @@ with SahasraClient(base_url="http://127.0.0.1:8787") as client:
     )
     print(receipt.delivered, receipt.skipped, receipt.failed)
 
-    # 5. Enclave Proxy lifecycle
+    # 5. Enclave Isolation Preflight, L3 Plan, Proxy & Hash-Chained Audit Export
+    iso = client.get_enclave_isolation("default")
+    print(iso.isolation_level, iso.host_capabilities.backend, len(iso.preflight.items))
+
     proxy = client.start_enclave_proxy("default", routing_mode="proxy")
     print(proxy.running, proxy.listen_addr)
     client.stop_enclave_proxy("default")
 
-    # 6. Human Takeover interactive pointer/keyboard input & RAM Governor
+    audit_export = client.export_audit(format="jsonl", enclave="default", limit=100)
+    print(audit_export.count, audit_export.chain_valid, audit_export.head_hash)
+
+    # 6. Multi-Kind Hands: ApiHand (REST/GraphQL), McpHand, and Supervised DesktopHand
+    api_resp = client.invoke_api_hand(
+        ApiRequestSpec(method="GET", url="https://api.example.com/v1/status"),
+        enclave="default",
+    )
+    print(api_resp.status_code, api_resp.body_json)
+
+    mcp_resp = client.call_mcp_hand(
+        "search_docs",
+        {"query": "enclave"},
+        enclave="default",
+        mock=True,
+    )
+    print(mcp_resp.tool_name, mcp_resp.is_error, mcp_resp.content)
+
+    desk_resp = client.run_desktop_action(
+        desktop_list_windows(),
+        enclave="default",
+        use_mock=True,
+    )
+    print(desk_resp.action_kind, len(desk_resp.windows))
+
+    # 7. Commercial Licensing, Team RBAC & Cloud Hybrid Fleet
+    verified = client.verify_license("SAHASRA-LIC-V1-...")
+    if verified.valid:
+        client.activate_license("SAHASRA-LIC-V1-...")
+
+    rbac = client.get_rbac_status()
+    if rbac.enabled:
+        minted = client.mint_rbac_token("ci-runner", "operator", ttl_secs=3600)
+        print(minted.token_id, minted.role)  # repr() automatically redacts minted.token
+
+    client.register_fleet_node(
+        node_id="cloud-us-east-1a",
+        region="us-east-1",
+        endpoint_url="https://node-1a.fleet.internal:8443",
+        total_ram_mb=16384,
+        max_hands=32,
+        supported_engines=["chromium", "obscura"],
+    )
+    fleet = client.get_fleet_snapshot()
+    decision = client.plan_fleet_placement(
+        512,
+        enclave="default",
+        mode="cloud_on_pressure",
+        preferred_region="us-east-1",
+    )
+    print(fleet.total_nodes, decision.target, decision.selected_node_id)
+    client.remove_fleet_node("cloud-us-east-1a")
+
+    # 8. Human Takeover interactive pointer/keyboard input & RAM Governor
     client.takeover("h1", reason="Complete MFA prompt")
     client.send_hand_input("h1", {"kind": "pointer", "event": "down", "x": 320.0, "y": 240.0, "button": "left"})
     client.send_hand_input("h1", {"kind": "key", "event": "down", "key": "Enter"})
@@ -300,9 +364,10 @@ async def handle_claude_tool_use(block) -> dict:
 ```python
 from sahasra_sdk import get_mcp_tool_descriptors
 
-canonical = get_mcp_tool_descriptors()                        # 14 canonical MCP tools
-extended = get_mcp_tool_descriptors(include_extended=True)    # 14 canonical + 5 extended tools
-read_only = get_mcp_tool_descriptors(read_only=True)          # 3 read-only canonical tools
+canonical = get_mcp_tool_descriptors()                                    # 14 canonical MCP tools
+extended = get_mcp_tool_descriptors(include_extended=True)                # 14 canonical + 9 extended tools
+read_only = get_mcp_tool_descriptors(read_only=True)                      # 3 read-only canonical tools
+read_only_all = get_mcp_tool_descriptors(read_only=True, include_extended=True)  # 8 read-only tools total
 ```
 
 ### Agent Tool Catalog
@@ -328,6 +393,10 @@ read_only = get_mcp_tool_descriptors(read_only=True)          # 3 read-only cano
 | `governor_enforce` | Extended (`include_extended=True`) | No | `enforce_governor(...)` |
 | `hand_send_input` | Extended (`include_extended=True`) | No | `send_hand_input(...)` |
 | `enclave_list` | Extended (`include_extended=True`) | **Yes** | `list_enclaves()` |
+| `sahasra_engines_matrix` | Extended (`include_extended=True`) | **Yes** | `get_engine_matrix()` |
+| `sahasra_audit_export` | Extended (`include_extended=True`) | **Yes** | `export_audit(format=..., enclave=..., limit=...)` |
+| `sahasra_api_invoke` | Extended (`include_extended=True`) | No | `invoke_api_hand(...)` |
+| `sahasra_fleet_status` | Extended (`include_extended=True`) | **Yes** | `get_fleet_snapshot()` |
 
 ---
 
@@ -339,7 +408,11 @@ All methods below are available on both `SahasraClient` (sync) and `AsyncSahasra
 | :--- | :--- | :--- |
 | `health()` | `GET /v1/health` | `HealthResponse` |
 | `license()` | `GET /v1/license` | `LicenseStatusResponse` |
+| `activate_license(license_key)` | `POST /v1/license/activate` | `LicenseStatusResponse` |
+| `verify_license(license_key)` | `POST /v1/license/verify` | `LicenseVerifyResponse` |
+| `get_engine_matrix()` | `GET /v1/engines` | `EngineMatrixReport` |
 | `list_enclaves()` | `GET /v1/enclaves` | `list[EnclaveConfig]` |
+| `get_enclave_isolation(enclave)` | `GET /v1/enclaves/{name}/isolation` | `EnclaveIsolationReport` |
 | `start_enclave_proxy(enclave, ...)` | `POST /v1/enclaves/{name}/proxy/start` | `EnclaveProxyStatus` |
 | `stop_enclave_proxy(enclave)` | `POST /v1/enclaves/{name}/proxy/stop` | `EnclaveProxyStatus` |
 | `get_enclave_proxy_status(enclave)` | `GET /v1/enclaves/{name}/proxy/status` | `EnclaveProxyStatus` |
@@ -356,6 +429,9 @@ All methods below are available on both `SahasraClient` (sync) and `AsyncSahasra
 | `hibernate_hand(hand_id, reason=...)` | `POST /v1/hands/{id}/hibernate` | `HibernateResponse` |
 | `migrate_hand(hand_id, target_mode, target_engine=..., reason=...)` | `POST /v1/hands/{id}/migrate` | `MigrationReport` |
 | `send_hand_input(hand_id, payload)` | `POST /v1/hands/{id}/input` | `HumanInputResponse` |
+| `invoke_api_hand(request, enclave=..., hand_id=...)` | `POST /v1/hands/api/invoke` | `ApiResponseResult` |
+| `call_mcp_hand(tool_name, arguments=..., ...)` | `POST /v1/hands/mcp/call` | `McpToolCallResult` |
+| `run_desktop_action(action, enclave=..., hand_id=..., approved=..., use_mock=...)` | `POST /v1/hands/desktop/action` | `DesktopActionResult` |
 | `stream_hand_screencast(hand_id, fps=..., quality=..., ...)` | `WS /v1/hands/{id}/stream` | `Iterator` / `AsyncIterator[ScreencastWireFrame]` |
 | `get_governor_status()` | `GET /v1/governor/status` | `RamGovernorStatus` |
 | `enforce_governor(dry_run=..., force_target_mb=...)` | `POST /v1/governor/enforce` | `RamGovernorEnforceResponse` |
@@ -366,10 +442,18 @@ All methods below are available on both `SahasraClient` (sync) and `AsyncSahasra
 | `list_dag_runs()` | `GET /v1/dags/runs` | `list[DagRunSummary]` |
 | `get_dag_run(run_id)` | `GET /v1/dags/runs/{id}` | `DagRunSummary` |
 | `approve_dag_node(run_id, node_id, approved=..., reviewer=..., note=...)` | `POST /v1/dags/runs/{id}/approve` | `DagRunSummary` |
+| `resume_dag_run(run_id, concurrency=...)` | `POST /v1/dags/runs/{id}/resume` | `DagRunSummary` |
 | `create_multicursor_group(leader, followers=..., ...)` | `POST /v1/multicursor/groups` | `MultiCursorGroupInfo` |
 | `list_multicursor_groups()` | `GET /v1/multicursor/groups` | `list[MultiCursorGroupInfo]` |
 | `broadcast_multicursor(group_id, action, ...)` | `POST /v1/multicursor/groups/{id}/broadcast` | `MultiCursorBroadcastSummary` |
 | `list_audit(limit=..., enclave=..., hand_id=...)` | `GET /v1/audit` | `list[AuditRecord]` |
+| `export_audit(format=..., enclave=..., limit=...)` | `GET /v1/audit/export` | `AuditExportResponse` |
+| `get_rbac_status()` | `GET /v1/rbac/status` | `RbacStatusResponse` |
+| `mint_rbac_token(principal, role=..., allowed_enclaves=..., ttl_secs=...)` | `POST /v1/rbac/tokens` | `MintTokenResponse` |
+| `get_fleet_snapshot()` | `GET /v1/fleet/nodes` | `FleetSnapshot` |
+| `register_fleet_node(node, ...)` | `POST /v1/fleet/nodes` | `CloudNodeSpec` |
+| `remove_fleet_node(node_id)` | `DELETE /v1/fleet/nodes/{id}` | `RemoveFleetNodeResponse` |
+| `plan_fleet_placement(estimated_ram_mb, enclave=..., mode=..., preferred_region=...)` | `POST /v1/fleet/plan` | `FleetPlacementDecision` |
 | `subscribe_events(topics=..., hand_ids=...)` | `WS /v1/events` | `Iterator` / `AsyncIterator[DaemonEvent]` |
 | `shutdown_daemon(reason=..., force=...)` | `POST /v1/shutdown` | `ShutdownResponse` |
 

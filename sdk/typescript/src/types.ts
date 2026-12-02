@@ -1,7 +1,8 @@
 /**
- * Canonical TypeScript domain, protocol, error, licensing, configuration, Phase 4–6
- * runtime/swarm/network, and WebSocket event types mirroring `sahasra-core`,
- * `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net` 1:1.
+ * Canonical TypeScript domain, protocol, error, licensing, configuration, Phase 4–7
+ * runtime/swarm/network/vault/RBAC/fleet, and WebSocket event types mirroring
+ * `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, `sahasra-net`, and
+ * `sahasra-vault` 1:1.
  *
  * Every wire field uses exact `snake_case` naming matching Rust `serde` output.
  */
@@ -661,6 +662,43 @@ export interface ApproveDagNodeRequest {
   resume?: boolean;
 }
 
+/** Request DTO for `POST /v1/dags/runs/{id}/resume`. */
+export interface ResumeDagRunRequest {
+  concurrency?: number;
+}
+
+/** Per-node status snapshot returned inside {@link DagRunSummary}. */
+export interface DagNodeStatusDto {
+  node_id: string;
+  kind: string;
+  status: DagNodeStatus;
+  depends_on: string[];
+  hand_id?: HandId | null;
+  output?: string | null;
+  error?: string | null;
+  attempts: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+}
+
+/** Structured summary DTO returned by `POST /v1/dags/runs/{id}/resume`. */
+export interface DagRunSummary {
+  run_id: string;
+  workflow_name: string;
+  state: string;
+  pending_gates: string[];
+  failed_nodes: string[];
+  rejected_gate?: string | null;
+  rejection_reason?: string | null;
+  total_nodes: number;
+  completed_nodes: number;
+  executed_waves: string[][];
+  nodes: DagNodeStatusDto[];
+  checkpoint: DagCheckpoint;
+  created_at: string;
+  updated_at: string;
+}
+
 // ---------------------------------------------------------------------------
 // Multi-Cursor Semantic Broadcast (`crates/sahasra-swarm/src/multicursor.rs`)
 // ---------------------------------------------------------------------------
@@ -1034,4 +1072,419 @@ export interface RamGovernorEnforceResponse {
   evicted_hands: HandId[];
   enforcement_ms: number;
   dry_run: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5 Multi-Engine Matrix (`crates/sahasra-runtime/src/engine_matrix.rs`)
+// ---------------------------------------------------------------------------
+
+/** Single browser/eco engine capability entry inside {@link EngineMatrixReport}. */
+export interface EngineMatrixEntry {
+  engine_id: string;
+  engine: BrowserEngine | null;
+  engine_mode: EngineMode;
+  available: boolean;
+  built_in: boolean;
+  byob_agpl_external: boolean;
+  binary_path: string | null;
+  discovery_source: string | null;
+  license: string;
+  supports_zero_restart_takeover: boolean;
+  cold_start_class: string;
+  notes: string;
+}
+
+/** Response DTO for `GET /v1/engines`. */
+export interface EngineMatrixReport {
+  host_os: string;
+  host_arch: string;
+  default_full_engine: string;
+  default_eco_engine: string;
+  entries: EngineMatrixEntry[];
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 Enclave Isolation & L3 Planning (`crates/sahasra-net/src/{policy,l3_isolation}.rs`)
+// ---------------------------------------------------------------------------
+
+/** Host kernel isolation backend identifier for L3 planning. */
+export type L3IsolationBackend =
+  | 'linux_net_ns_nftables'
+  | 'mac_os_network_extension'
+  | 'windows_wfp'
+  | 'unsupported';
+
+/** Honest host OS capability probe for L3 kernel/container network isolation. */
+export interface L3CapabilityProbe {
+  os: string;
+  arch: string;
+  backend: L3IsolationBackend;
+  kernel_enforcement_ready: boolean;
+  requires_privileged_helper: boolean;
+  unprivileged_userns_available: boolean | null;
+  nft_binary_available: boolean;
+  unshare_binary_available: boolean;
+  container_runtime_available: string | null;
+  advisory_notes: string[];
+}
+
+/** Support classification for a single host network isolation tier. */
+export type IsolationSupportStatus = 'supported' | 'conditional' | 'unsupported';
+
+/** Honest capability descriptor for one isolation tier (`l1`, `l2`, `l3_linux`, `l3_container`). */
+export interface IsolationCapability {
+  level: IsolationLevel;
+  status: IsolationSupportStatus;
+  kernel_enforced: boolean;
+  mechanism: string;
+  guarantees: string[];
+  limitations: string[];
+}
+
+/** Complete host OS isolation capability matrix (ADR-007). */
+export interface HostIsolationReport {
+  os: string;
+  arch: string;
+  l1: IsolationCapability;
+  l2: IsolationCapability;
+  l3_linux: IsolationCapability;
+  l3_container: IsolationCapability;
+}
+
+/** Outcome severity for an individual enclave network preflight check. */
+export type PreflightCheckStatus = 'pass' | 'warn' | 'fail';
+
+/** Single verification item inside {@link PreflightCheckReport}. */
+export interface PreflightCheckItem {
+  id: string;
+  status: PreflightCheckStatus;
+  message: string;
+  remediation: string | null;
+}
+
+/** Complete enclave network preflight verification report. */
+export interface PreflightCheckReport {
+  os: string;
+  arch: string;
+  isolation_level: IsolationLevel;
+  routing_mode: RoutingMode;
+  host_isolation: HostIsolationReport;
+  items: PreflightCheckItem[];
+}
+
+/** Concrete leak-check verification command and expectation for L3 isolation audits. */
+export interface LeakCheckAssertion {
+  id: string;
+  description: string;
+  expected_outcome: string;
+  verification_command: string;
+  requires_kernel_boundary: boolean;
+}
+
+/** Honest macOS Network Extension / `pf` anchor advisory specification. */
+export interface MacOsAdvisorySpec {
+  network_extension_class: string;
+  requires_apple_entitlement: boolean;
+  pf_anchor_name: string;
+  pf_anchor_rules: string;
+  leak_check_assertions: LeakCheckAssertion[];
+}
+
+/** Deterministic L3 isolation plan generated for an Enclave. */
+export interface L3IsolationPlan {
+  enclave_name: string;
+  isolation_level: IsolationLevel;
+  routing_mode: RoutingMode;
+  strict_isolation: boolean;
+  backend: L3IsolationBackend;
+  loopback_proxy_addr: string;
+  linux_nftables_table: string;
+  linux_nftables_ruleset: string;
+  linux_unshare_args: string[];
+  macos_advisory: MacOsAdvisorySpec;
+  windows_wfp_advisory: string | null;
+}
+
+/** Response DTO for `GET /v1/enclaves/{name}/isolation`. */
+export interface EnclaveIsolationReport {
+  enclave: string;
+  isolation_level: IsolationLevel;
+  host_capabilities: L3CapabilityProbe;
+  preflight: PreflightCheckReport;
+  l3_plan: L3IsolationPlan;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 Tamper-Evident Audit Export (`crates/sahasra-vault/src/audit_export.rs`)
+// ---------------------------------------------------------------------------
+
+/** Serialization format accepted by `GET /v1/audit/export`. */
+export type AuditExportFormat = 'jsonl' | 'csv';
+
+/** Query parameters accepted by `GET /v1/audit/export`. */
+export interface ExportAuditQuery {
+  format?: AuditExportFormat;
+  enclave?: string;
+  limit?: number;
+}
+
+/** Response DTO for `GET /v1/audit/export`. */
+export interface AuditExportResponse {
+  format: AuditExportFormat;
+  count: number;
+  chain_valid: boolean;
+  head_hash: string | null;
+  content: string;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 Multi-Kind Hands: API, MCP & Desktop (`crates/sahasra-runtime/src/{api,mcp,desktop}_hand.rs`)
+// ---------------------------------------------------------------------------
+
+/** Canonical uppercase HTTP verb accepted by `ApiHand`. */
+export type ApiHttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
+
+/** Structured REST or GraphQL request specification executed by `ApiHand`. */
+export interface ApiRequestSpec {
+  method: ApiHttpMethod;
+  url: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  graphql_query?: string | null;
+  graphql_variables?: unknown;
+  timeout_ms?: number | null;
+  max_response_bytes?: number | null;
+}
+
+/** Request DTO for `POST /v1/hands/api/invoke`. */
+export interface InvokeApiHandRequest {
+  enclave?: string;
+  hand_id?: string;
+  request: ApiRequestSpec;
+}
+
+/** Response DTO for `POST /v1/hands/api/invoke`. */
+export interface ApiResponseResult {
+  hand_id: HandId;
+  enclave: string;
+  method: ApiHttpMethod;
+  url: string;
+  status_code: number;
+  headers: Record<string, string>;
+  body_text: string;
+  body_json: unknown | null;
+  truncated: boolean;
+  latency_ms: number;
+}
+
+/** Request DTO for `POST /v1/hands/mcp/call`. */
+export interface CallMcpHandRequest {
+  enclave?: string;
+  hand_id?: string;
+  server_command?: string;
+  server_args?: string[];
+  allowed_tools?: string[];
+  mock?: boolean;
+  tool_name: string;
+  arguments?: unknown;
+}
+
+/** Response DTO for `POST /v1/hands/mcp/call`. */
+export interface McpToolCallResult {
+  hand_id: HandId;
+  tool_name: string;
+  is_error: boolean;
+  content: unknown;
+  latency_ms: number;
+}
+
+/** Tagged desktop GUI inspection or input action executed by `DesktopHand`. */
+export type DesktopAction =
+  | {
+      kind: 'list_windows';
+    }
+  | {
+      kind: 'focus_window';
+      app_name: string;
+    }
+  | {
+      kind: 'click';
+      x: number;
+      y: number;
+      button: string;
+    }
+  | {
+      kind: 'type_text';
+      text: string;
+    }
+  | {
+      kind: 'press_key';
+      key: string;
+      modifiers?: string[];
+    }
+  | {
+      kind: 'read_accessibility_tree';
+      app_name: string;
+      max_depth: number;
+    };
+
+/** Request DTO for `POST /v1/hands/desktop/action`. */
+export interface RunDesktopActionRequest {
+  enclave?: string;
+  hand_id?: string;
+  approved?: boolean;
+  use_mock?: boolean;
+  action: DesktopAction;
+}
+
+/** Screen-space bounding rectangle for a desktop window. */
+export interface DesktopRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+/** Snapshot metadata for a visible desktop application window. */
+export interface DesktopWindowInfo {
+  window_id: string;
+  app_name: string;
+  title: string;
+  bounds: DesktopRect;
+  focused: boolean;
+}
+
+/** Response DTO for `POST /v1/hands/desktop/action`. */
+export interface DesktopActionResult {
+  hand_id: HandId;
+  action_kind: string;
+  ok: boolean;
+  summary: string;
+  windows: DesktopWindowInfo[];
+  data: unknown;
+  latency_ms: number;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 7 Commercial Licensing, Team RBAC & Cloud Hybrid Fleet (`crates/sahasra-core/src/{commercial,rbac,fleet}.rs`)
+// ---------------------------------------------------------------------------
+
+/** Request DTO for `POST /v1/license/activate`. */
+export interface ActivateLicenseRequest {
+  license_key: string;
+}
+
+/** Request DTO for `POST /v1/license/verify`. */
+export interface VerifyLicenseRequest {
+  license_key: string;
+}
+
+/** Response DTO for `POST /v1/license/verify`. */
+export interface LicenseVerifyResponse {
+  valid: boolean;
+  edition: Edition | null;
+  license_id: string | null;
+  holder: string | null;
+  seats: number | null;
+  expires_at: string | null;
+  enabled_features: CommercialFeature[];
+  error: string | null;
+}
+
+/** Active daemon authentication/RBAC enforcement mode. */
+export type RbacMode = 'local_uid' | 'bearer_rbac';
+
+/** Hierarchical Team RBAC role (`viewer < operator < admin < owner`). */
+export type RbacRole = 'viewer' | 'operator' | 'admin' | 'owner';
+
+/** Response DTO for `GET /v1/rbac/status`. */
+export interface RbacStatusResponse {
+  enabled: boolean;
+  mode: RbacMode;
+  token_count: number;
+  current_principal: string;
+  current_roles: string[];
+}
+
+/** Request DTO for `POST /v1/rbac/tokens`. */
+export interface MintRbacTokenRequest {
+  principal: string;
+  role: RbacRole;
+  allowed_enclaves?: string[];
+  ttl_secs?: number | null;
+}
+
+/** Response DTO for `POST /v1/rbac/tokens`. */
+export interface MintTokenResponse {
+  token_id: string;
+  principal: string;
+  role: RbacRole;
+  token: string;
+  created_at: string;
+  expires_at: string | null;
+}
+
+/** Operational health classification of a Cloud Hybrid fleet worker node. */
+export type CloudNodeHealth = 'healthy' | 'degraded' | 'draining' | 'offline';
+
+/** Registered Cloud Hybrid worker node specification and telemetry. */
+export interface CloudNodeSpec {
+  node_id: string;
+  region: string;
+  endpoint_url: string;
+  total_ram_mb: number;
+  used_ram_mb: number;
+  active_hands: number;
+  max_hands: number;
+  supported_engines: BrowserEngine[];
+  health: CloudNodeHealth;
+  labels: Record<string, string>;
+  last_heartbeat_at: string;
+}
+
+/** Response DTO for `GET /v1/fleet/nodes`. */
+export interface FleetSnapshot {
+  overflow_mode: OverflowMode;
+  total_nodes: number;
+  healthy_nodes: number;
+  total_ram_mb: number;
+  used_ram_mb: number;
+  total_active_hands: number;
+  nodes: CloudNodeSpec[];
+}
+
+/** Request DTO for `POST /v1/fleet/nodes`. */
+export interface RegisterFleetNodeRequest {
+  node_id: string;
+  region: string;
+  endpoint_url: string;
+  total_ram_mb: number;
+  used_ram_mb?: number;
+  active_hands?: number;
+  max_hands: number;
+  supported_engines?: BrowserEngine[];
+  health?: CloudNodeHealth;
+  labels?: Record<string, string>;
+}
+
+/** Response DTO for `DELETE /v1/fleet/nodes/{id}`. */
+export interface RemoveFleetNodeResponse {
+  removed: boolean;
+  node_id: string;
+}
+
+/** Request DTO for `POST /v1/fleet/plan`. */
+export interface PlanFleetPlacementRequest {
+  enclave?: string;
+  estimated_ram_mb: number;
+  mode?: OverflowMode;
+  preferred_region?: string | null;
+}
+
+/** Response DTO for `POST /v1/fleet/plan`. */
+export interface FleetPlacementDecision {
+  target: OverflowTarget;
+  selected_node_id: string | null;
+  selected_endpoint: string | null;
+  reason: string;
 }

@@ -46,6 +46,7 @@ from sahasra_sdk import (
 from sahasra_sdk.tools import (
     ALL_READ_ONLY_TOOL_NAMES,
     CANONICAL_TOOL_NAMES,
+    EXTENDED_READ_ONLY_TOOL_NAMES,
     EXTENDED_TOOL_NAMES,
     READ_ONLY_TOOL_NAMES,
     normalize_action_step,
@@ -820,11 +821,44 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
         self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
-        self.assertEqual(len(EXTENDED_TOOL_NAMES), 5)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 9)
+        self.assertEqual(
+            EXTENDED_TOOL_NAMES,
+            (
+                "hand_resume",
+                "governor_status",
+                "governor_enforce",
+                "hand_send_input",
+                "enclave_list",
+                "sahasra_engines_matrix",
+                "sahasra_audit_export",
+                "sahasra_api_invoke",
+                "sahasra_fleet_status",
+            ),
+        )
         self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
         self.assertEqual(
+            EXTENDED_READ_ONLY_TOOL_NAMES,
+            (
+                "governor_status",
+                "enclave_list",
+                "sahasra_engines_matrix",
+                "sahasra_audit_export",
+                "sahasra_fleet_status",
+            ),
+        )
+        self.assertEqual(
             ALL_READ_ONLY_TOOL_NAMES,
-            ("hand_list", "hand_snapshot", "swarm_status", "governor_status", "enclave_list"),
+            (
+                "hand_list",
+                "hand_snapshot",
+                "swarm_status",
+                "governor_status",
+                "enclave_list",
+                "sahasra_engines_matrix",
+                "sahasra_audit_export",
+                "sahasra_fleet_status",
+            ),
         )
 
         # MCP descriptors
@@ -856,10 +890,17 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             [t["name"] for t in get_mcp_tool_descriptors(read_only=True)],
             list(READ_ONLY_TOOL_NAMES),
         )
-        self.assertEqual(
-            len(get_openai_tool_schemas(include_extended=True)),
-            19,
-        )
+        openai_extended = get_openai_tool_schemas(include_extended=True)
+        self.assertEqual(len(openai_extended), 23)
+        extended_names = [t["function"]["name"] for t in openai_extended]
+        for new_tool in (
+            "sahasra_engines_matrix",
+            "sahasra_audit_export",
+            "sahasra_api_invoke",
+            "sahasra_fleet_status",
+        ):
+            self.assertIn(new_tool, extended_names)
+
         self.assertEqual(
             [
                 t["name"]
@@ -868,6 +909,15 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 )
             ],
             list(ALL_READ_ONLY_TOOL_NAMES),
+        )
+        self.assertNotIn(
+            "sahasra_api_invoke",
+            [
+                t["name"]
+                for t in get_mcp_tool_descriptors(
+                    read_only=True, include_extended=True
+                )
+            ],
         )
 
         # Deep-copy isolation
@@ -904,7 +954,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             normalize_action_step({"action": "teleport"})
         self.assertEqual(bad_action.exception.code, "INVALID_CONFIG")
 
-    def test_dispatch_all_14_canonical_and_5_extended_tools_sync(self) -> None:
+    def test_dispatch_all_14_canonical_and_9_extended_tools_sync(self) -> None:
         with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
             calls: list[tuple[str, Any]] = [
                 # 14 canonical tools (including JSON-string arguments)
@@ -983,13 +1033,38 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                     },
                 ),
                 ("dag_approve", {"run_id": "dag-run-1", "node": "gate-1", "approved": True, "note": "ok"}),
-                # 5 extended tools
+                # 9 extended tools
                 ("hand_resume", {"hand_id": "h1", "note": "human finished"}),
                 ("governor_status", None),
                 ("governor_enforce", {"dry_run": True, "force_target_mb": 1024}),
                 ("hand_send_input", {"hand_id": "h1", "kind": "pointer", "event": "down", "x": 10, "y": 20}),
                 ("hand_send_input", {"hand_id": "h1", "kind": "key", "event": "down", "key": "Enter"}),
                 ("enclave_list", {}),
+                ("sahasra_engines_matrix", None),
+                ("sahasra_audit_export", {"format": "csv", "enclave": "research", "limit": 10}),
+                (
+                    "sahasra_api_invoke",
+                    {
+                        "enclave": "default",
+                        "hand_id": "api-tool-1",
+                        "method": "POST",
+                        "url": "https://api.example.com/v1/echo",
+                        "headers": {"X-Tool": "1"},
+                        "body": {"msg": "hello"},
+                        "timeout_ms": 5000,
+                    },
+                ),
+                (
+                    "sahasra_api_invoke",
+                    {
+                        "enclave": "research",
+                        "request": {
+                            "method": "GET",
+                            "url": "https://api.example.com/v1/ping",
+                        },
+                    },
+                ),
+                ("sahasra_fleet_status", "{}"),
             ]
 
             for tool_name, arguments in calls:
@@ -1022,6 +1097,58 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             ro_ok = dispatch_tool_call(client, "hand_list", "{}", read_only=True)
             self.assertIsInstance(ro_ok["result"], list)
 
+            ro_engines = dispatch_tool_call(
+                client, "sahasra_engines_matrix", None, read_only=True
+            )
+            self.assertEqual(ro_engines["result"]["default_eco_engine"], "native_http_eco")
+
+            ro_audit = dispatch_tool_call(
+                client,
+                "sahasra_audit_export",
+                {"format": "jsonl", "enclave": "default", "limit": 5},
+                read_only=True,
+            )
+            self.assertTrue(ro_audit["result"]["chain_valid"])
+
+            ro_fleet = dispatch_tool_call(
+                client, "sahasra_fleet_status", {}, read_only=True
+            )
+            self.assertEqual(ro_fleet["result"]["total_nodes"], 2)
+
+            with self.assertRaises(SahasraApiError) as denied_api:
+                dispatch_tool_call(
+                    client,
+                    "sahasra_api_invoke",
+                    {"method": "GET", "url": "https://api.example.com"},
+                    read_only=True,
+                )
+            self.assertEqual(denied_api.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied_api.exception.http_status, 403)
+
+            with self.assertRaises(SahasraApiError) as bad_audit_fmt:
+                dispatch_tool_call(client, "sahasra_audit_export", {"format": "xml"})
+            self.assertEqual(bad_audit_fmt.exception.code, "INVALID_CONFIG")
+
+            with self.assertRaises(SahasraApiError) as bad_api_method:
+                dispatch_tool_call(
+                    client,
+                    "sahasra_api_invoke",
+                    {"method": "TRACE", "url": "https://api.example.com"},
+                )
+            self.assertEqual(bad_api_method.exception.code, "INVALID_CONFIG")
+
+            with self.assertRaises(SahasraApiError) as bad_api_headers:
+                dispatch_tool_call(
+                    client,
+                    "sahasra_api_invoke",
+                    {"method": "GET", "url": "https://api.example.com", "headers": ["bad"]},
+                )
+            self.assertEqual(bad_api_headers.exception.code, "INVALID_CONFIG")
+
+            with self.assertRaises(SahasraApiError) as bad_audit_limit:
+                dispatch_tool_call(client, "sahasra_audit_export", {"limit": 0})
+            self.assertEqual(bad_audit_limit.exception.code, "INVALID_CONFIG")
+
             with self.assertRaises(SahasraApiError) as denied:
                 dispatch_tool_call(
                     client, "hand_create", {"name": "blocked"}, read_only=True
@@ -1046,7 +1173,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(non_obj.exception.code, "INVALID_CONFIG")
             self.assertEqual(non_obj.exception.http_status, 400)
 
-    async def test_async_dispatch_all_14_canonical_and_5_extended_tools(self) -> None:
+    async def test_async_dispatch_all_14_canonical_and_9_extended_tools(self) -> None:
         async with AsyncSahasraClient(
             base_url=self.fixture.base_url, timeout=5.0
         ) as client:
@@ -1078,6 +1205,18 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 ("governor_enforce", {"dry_run": True}),
                 ("hand_send_input", {"hand_id": "h1", "kind": "key", "event": "char", "key": "x"}),
                 ("enclave_list", None),
+                ("sahasra_engines_matrix", None),
+                ("sahasra_audit_export", {"format": "jsonl", "limit": 20}),
+                (
+                    "sahasra_api_invoke",
+                    {
+                        "enclave": "default",
+                        "method": "POST",
+                        "url": "https://api.example.com/graphql",
+                        "graphql_query": "{ health }",
+                    },
+                ),
+                ("sahasra_fleet_status", None),
             ]
 
             for tool_name, arguments in calls:
@@ -1090,6 +1229,26 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 client, "governor_status", read_only=True
             )
             self.assertEqual(gov["result"]["watermark"], "warn")
+
+            for ro_tool in (
+                "sahasra_engines_matrix",
+                "sahasra_audit_export",
+                "sahasra_fleet_status",
+            ):
+                ro_res = await async_dispatch_tool_call(
+                    client, ro_tool, {}, read_only=True
+                )
+                self.assertEqual(ro_res["tool"], ro_tool)
+
+            with self.assertRaises(SahasraApiError) as denied_api:
+                await async_dispatch_tool_call(
+                    client,
+                    "sahasra_api_invoke",
+                    {"method": "POST", "url": "https://api.example.com/mutate"},
+                    read_only=True,
+                )
+            self.assertEqual(denied_api.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied_api.exception.http_status, 403)
 
             with self.assertRaises(SahasraApiError) as denied:
                 await async_dispatch_tool_call(

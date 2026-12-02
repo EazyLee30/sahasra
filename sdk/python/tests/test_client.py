@@ -23,39 +23,72 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from sahasra_sdk import (
     COMMERCIAL_FEATURES,
     ERROR_CODES,
+    ActivateLicenseRequest,
     ActRequest,
     ActResponse,
     ApiEnvelope,
     ApiErrorBody,
     ApiMeta,
+    ApiRequestSpec,
+    ApiResponseResult,
     AsyncSahasraClient,
+    AuditExportResponse,
     AuditRecord,
+    CallMcpHandRequest,
+    CloudNodeSpec,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DagApproveRequest,
     DagNodeSpec,
     DagRunRequest,
     DagRunSummary,
+    DesktopActionResult,
+    DesktopRect,
+    DesktopWindowInfo,
     EnclaveConfig,
+    EnclaveIsolationReport,
     EnclaveProxyStatus,
+    EngineMatrixEntry,
+    EngineMatrixReport,
+    FleetPlacementDecision,
+    FleetSnapshot,
     HandSummary,
     HealthResponse,
     HibernateResponse,
+    HostIsolationReport,
     HumanInputResponse,
     HumanKeyInputRequest,
     HumanPointerInputRequest,
+    InvokeApiHandRequest,
+    IsolationCapability,
+    L3CapabilityProbe,
+    L3IsolationPlan,
+    LeakCheckAssertion,
     LicenseStatusResponse,
+    LicenseVerifyResponse,
+    MacOsAdvisorySpec,
+    McpToolCallResult,
     MigrateRequest,
     MigrationReport,
+    MintRbacTokenRequest,
+    MintTokenResponse,
     MultiCursorBroadcastRequest,
     MultiCursorBroadcastSummary,
     MultiCursorFollowerSpec,
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    PlanFleetPlacementRequest,
+    PreflightCheckItem,
+    PreflightCheckReport,
     RamGovernorEnforceResponse,
     RamGovernorStatus,
+    RbacStatusResponse,
+    RegisterFleetNodeRequest,
+    RemoveFleetNodeResponse,
+    ResumeDagRunRequest,
     ResumeResponse,
+    RunDesktopActionRequest,
     SahasraApiError,
     SahasraClient,
     SahasraError,
@@ -67,6 +100,7 @@ from sahasra_sdk import (
     SwarmTaskSpec,
     TakeoverResponse,
     UnixHTTPConnection,
+    VerifyLicenseRequest,
     __version__,
     act_click,
     act_eval,
@@ -76,6 +110,12 @@ from sahasra_sdk import (
     act_wait_ms,
     api_error_from_response,
     build_request_target,
+    desktop_click,
+    desktop_focus_window,
+    desktop_list_windows,
+    desktop_press_key,
+    desktop_read_accessibility_tree,
+    desktop_type_text,
     encode_path_segment,
     extract_request_id,
     fallback_error_code_for_status,
@@ -376,14 +416,231 @@ def _make_handler_class(
                 )
                 return
 
+            if method == "POST" and path == "/v1/license/activate":
+                req = body or {}
+                key = str(req.get("license_key", ""))
+                self._send_ok(
+                    {
+                        "edition": "team" if "TEAM" in key else "pro",
+                        "valid": True,
+                        "license_id": "lic_01ACTIVATED",
+                        "holder": "ops@example.com",
+                        "seats": 5,
+                        "issued_at": NOW_ISO,
+                        "expires_at": "2027-12-02T13:00:00Z",
+                        "major_version_cap": 1,
+                        "enabled_features": list(COMMERCIAL_FEATURES[:13]),
+                        "license_path": "/etc/sahasra/license.key",
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/license/verify":
+                req = body or {}
+                key = str(req.get("license_key", ""))
+                if key == "INVALID-KEY":
+                    self._send_ok(
+                        {
+                            "valid": False,
+                            "edition": None,
+                            "license_id": None,
+                            "holder": None,
+                            "seats": None,
+                            "expires_at": None,
+                            "enabled_features": [],
+                            "error": "Ed25519 signature verification failed",
+                        }
+                    )
+                else:
+                    self._send_ok(
+                        {
+                            "valid": True,
+                            "edition": "cloud_hybrid",
+                            "license_id": "lic_01VERIFIED",
+                            "holder": "cloud@example.com",
+                            "seats": 25,
+                            "expires_at": "2028-01-01T00:00:00Z",
+                            "enabled_features": list(COMMERCIAL_FEATURES),
+                            "error": None,
+                        }
+                    )
+                return
+
+            if method == "GET" and path == "/v1/engines":
+                self._send_ok(
+                    {
+                        "host_os": "macos",
+                        "host_arch": "aarch64",
+                        "default_full_engine": "chromium",
+                        "default_eco_engine": "native_http_eco",
+                        "entries": [
+                            {
+                                "engine_id": "native_http_eco",
+                                "engine": None,
+                                "engine_mode": "eco",
+                                "available": True,
+                                "built_in": True,
+                                "byob_agpl_external": False,
+                                "binary_path": None,
+                                "discovery_source": None,
+                                "license": "Apache-2.0",
+                                "supports_zero_restart_takeover": False,
+                                "cold_start_class": "<5ms / ~2 MiB RSS",
+                                "notes": "Built-in Rust native HTTP/API Eco engine.",
+                            },
+                            {
+                                "engine_id": "chromium",
+                                "engine": "chromium",
+                                "engine_mode": "full",
+                                "available": True,
+                                "built_in": False,
+                                "byob_agpl_external": False,
+                                "binary_path": "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                                "discovery_source": "standard_path",
+                                "license": "BSD-3-Clause",
+                                "supports_zero_restart_takeover": True,
+                                "cold_start_class": "~400-900ms / ~120-250 MiB RSS",
+                                "notes": "Full CDP browser engine with zero-restart takeover.",
+                            },
+                            {
+                                "engine_id": "lightpanda",
+                                "engine": "lightpanda",
+                                "engine_mode": "eco",
+                                "available": False,
+                                "built_in": False,
+                                "byob_agpl_external": True,
+                                "binary_path": None,
+                                "discovery_source": None,
+                                "license": "AGPL-3.0-only",
+                                "supports_zero_restart_takeover": False,
+                                "cold_start_class": "~30-100ms / ~25-60 MiB RSS",
+                                "notes": "Out-of-process BYOB external Eco engine.",
+                            },
+                        ],
+                    }
+                )
+                return
+
             if method == "GET" and path == "/v1/enclaves":
                 self._send_ok([_sample_enclave("default"), _sample_enclave("research")])
                 return
 
-            # 2. Enclave proxy routes
+            # 2. Enclave isolation & proxy routes
             if path.startswith("/v1/enclaves/"):
                 rest = path[len("/v1/enclaves/") :]
                 parts = rest.split("/")
+                if len(parts) == 2 and parts[1] == "isolation" and method == "GET":
+                    enclave_name = unquote(parts[0])
+                    self._send_ok(
+                        {
+                            "enclave": enclave_name,
+                            "isolation_level": "l2",
+                            "host_capabilities": {
+                                "os": "macos",
+                                "arch": "aarch64",
+                                "backend": "mac_os_network_extension",
+                                "kernel_enforcement_ready": False,
+                                "requires_privileged_helper": True,
+                                "unprivileged_userns_available": None,
+                                "nft_binary_available": False,
+                                "unshare_binary_available": False,
+                                "container_runtime_available": "orb",
+                                "advisory_notes": [
+                                    "macOS requires an Apple-entitled NEFilterDataProvider for native L3."
+                                ],
+                            },
+                            "preflight": {
+                                "os": "macos",
+                                "arch": "aarch64",
+                                "isolation_level": "l2",
+                                "routing_mode": "proxy",
+                                "host_isolation": {
+                                    "os": "macos",
+                                    "arch": "aarch64",
+                                    "l1": {
+                                        "level": "l1",
+                                        "status": "supported",
+                                        "kernel_enforced": False,
+                                        "mechanism": "browser-profile-isolation",
+                                        "guarantees": ["separate user-data-dir"],
+                                        "limitations": ["shared host network stack"],
+                                    },
+                                    "l2": {
+                                        "level": "l2",
+                                        "status": "supported",
+                                        "kernel_enforced": False,
+                                        "mechanism": "enclave-loopback-proxy",
+                                        "guarantees": ["domain policy filtering", "fail-closed proxy"],
+                                        "limitations": ["application-layer proxy flags"],
+                                    },
+                                    "l3_linux": {
+                                        "level": "l3_linux",
+                                        "status": "unsupported",
+                                        "kernel_enforced": False,
+                                        "mechanism": "linux-netns-nftables",
+                                        "guarantees": [],
+                                        "limitations": ["requires Linux host"],
+                                    },
+                                    "l3_container": {
+                                        "level": "l3_container",
+                                        "status": "conditional",
+                                        "kernel_enforced": True,
+                                        "mechanism": "container-network-none-bridge",
+                                        "guarantees": ["zero direct container egress"],
+                                        "limitations": ["requires container runtime"],
+                                    },
+                                },
+                                "items": [
+                                    {
+                                        "id": "proxy_routing",
+                                        "status": "pass",
+                                        "message": "Fail-closed loopback proxy configured",
+                                        "remediation": None,
+                                    },
+                                    {
+                                        "id": "macos_l3_advisory",
+                                        "status": "warn",
+                                        "message": "Running at L2; use l3_container for kernel boundary",
+                                        "remediation": "Set isolation_level = \"l3_container\"",
+                                    },
+                                ],
+                            },
+                            "l3_plan": {
+                                "enclave_name": enclave_name,
+                                "isolation_level": "l2",
+                                "routing_mode": "proxy",
+                                "strict_isolation": False,
+                                "backend": "mac_os_network_extension",
+                                "loopback_proxy_addr": "127.0.0.1:41001",
+                                "linux_nftables_table": f"sahasra_{enclave_name}",
+                                "linux_nftables_ruleset": "table inet sahasra { policy drop; }",
+                                "linux_unshare_args": [
+                                    "--user",
+                                    "--map-root-user",
+                                    "--net",
+                                    "--mount-proc",
+                                    "--",
+                                ],
+                                "macos_advisory": {
+                                    "network_extension_class": "NEFilterDataProvider",
+                                    "requires_apple_entitlement": True,
+                                    "pf_anchor_name": f"com.sahasra.enclave.{enclave_name}",
+                                    "pf_anchor_rules": "block drop out all",
+                                    "leak_check_assertions": [
+                                        {
+                                            "id": "dns_leak",
+                                            "description": "Prevent direct host UDP/53 resolution",
+                                            "expected_outcome": "blocked",
+                                            "verification_command": "dig @1.1.1.1 example.com",
+                                            "requires_kernel_boundary": True,
+                                        }
+                                    ],
+                                },
+                                "windows_wfp_advisory": "Use l3_container or signed WFP callout driver.",
+                            },
+                        }
+                    )
+                    return
                 if len(parts) == 3 and parts[1] == "proxy":
                     enclave_name = unquote(parts[0])
                     action = parts[2]
@@ -465,6 +722,64 @@ def _make_handler_class(
                         status=201,
                     )
                     return
+
+            # 3b. Multi-Kind Hands (API, MCP, Desktop)
+            if method == "POST" and path == "/v1/hands/api/invoke":
+                req = body or {}
+                spec = req.get("request") or {}
+                self._send_ok(
+                    {
+                        "hand_id": req.get("hand_id") or "api-h1",
+                        "enclave": req.get("enclave") or "default",
+                        "method": str(spec.get("method", "GET")).upper(),
+                        "url": spec.get("url", "https://api.example.com"),
+                        "status_code": 200,
+                        "headers": {"content-type": "application/json"},
+                        "body_text": '{"ok":true,"items":[1,2]}',
+                        "body_json": {"ok": True, "items": [1, 2]},
+                        "truncated": False,
+                        "latency_ms": 18,
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/hands/mcp/call":
+                req = body or {}
+                self._send_ok(
+                    {
+                        "hand_id": req.get("hand_id") or "mcp-h1",
+                        "tool_name": req.get("tool_name", "echo"),
+                        "is_error": False,
+                        "content": [{"type": "text", "text": "mcp-ok"}],
+                        "latency_ms": 11,
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/hands/desktop/action":
+                req = body or {}
+                act = req.get("action") or {}
+                kind = act.get("kind", "list_windows")
+                self._send_ok(
+                    {
+                        "hand_id": req.get("hand_id") or "desk-h1",
+                        "action_kind": kind,
+                        "ok": True,
+                        "summary": f"executed {kind}",
+                        "windows": [
+                            {
+                                "window_id": "Notes:0",
+                                "app_name": "Notes",
+                                "title": "Release Checklist",
+                                "bounds": {"x": 100, "y": 80, "width": 900, "height": 640},
+                                "focused": True,
+                            }
+                        ],
+                        "data": {"action": act, "mock": bool(req.get("use_mock", True))},
+                        "latency_ms": 7,
+                    }
+                )
+                return
 
             # 4. Individual hand routes
             if path.startswith("/v1/hands/"):
@@ -826,6 +1141,30 @@ def _make_handler_class(
                         }
                     )
                     return
+                if len(parts) == 2 and parts[1] == "resume" and method == "POST":
+                    self._send_ok(
+                        {
+                            "run_id": run_id,
+                            "workflow_name": "deploy",
+                            "state": "completed",
+                            "pending_gates": [],
+                            "failed_nodes": [],
+                            "rejected_gate": None,
+                            "rejection_reason": None,
+                            "total_nodes": 2,
+                            "completed_nodes": 2,
+                            "executed_waves": [["open"], ["finish"]],
+                            "nodes": [],
+                            "checkpoint": {
+                                "schema_version": 1,
+                                "run_id": run_id,
+                                "resumed_concurrency": (body or {}).get("concurrency"),
+                            },
+                            "created_at": NOW_ISO,
+                            "updated_at": NOW_ISO,
+                        }
+                    )
+                    return
 
             # 7. Multi-Cursor sync groups
             if path == "/v1/multicursor/groups":
@@ -949,6 +1288,151 @@ def _make_handler_class(
                         }
                     ]
                 )
+                return
+
+            if method == "GET" and path == "/v1/audit/export":
+                fmt = (query.get("format") or ["jsonl"])[0]
+                enclave_q = (query.get("enclave") or ["default"])[0]
+                if fmt == "csv":
+                    content = f"id,enclave,action,outcome\n1,{enclave_q},hand.create,ok\n"
+                else:
+                    content = (
+                        json.dumps(
+                            {
+                                "id": "1",
+                                "enclave": enclave_q,
+                                "action": "hand.create",
+                                "outcome": "ok",
+                            }
+                        )
+                        + "\n"
+                    )
+                self._send_ok(
+                    {
+                        "format": fmt,
+                        "count": 1,
+                        "chain_valid": True,
+                        "head_hash": "a" * 64,
+                        "content": content,
+                    }
+                )
+                return
+
+            # 10. Team RBAC & Cloud Hybrid Fleet
+            if method == "GET" and path == "/v1/rbac/status":
+                self._send_ok(
+                    {
+                        "enabled": True,
+                        "mode": "bearer_rbac",
+                        "token_count": 3,
+                        "current_principal": "alice@example.com",
+                        "current_roles": ["admin", "operator"],
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/rbac/tokens":
+                req = body or {}
+                self._send_ok(
+                    {
+                        "token_id": "tok_01MINTED",
+                        "principal": req.get("principal", "ci-bot"),
+                        "role": req.get("role", "operator"),
+                        "token": "shs_live_super_secret_bearer_token_01",
+                        "created_at": NOW_ISO,
+                        "expires_at": "2026-12-03T13:00:00Z" if req.get("ttl_secs") else None,
+                    },
+                    status=201,
+                )
+                return
+
+            if path == "/v1/fleet/nodes":
+                if method == "GET":
+                    self._send_ok(
+                        {
+                            "overflow_mode": "cloud_on_pressure",
+                            "total_nodes": 2,
+                            "healthy_nodes": 1,
+                            "total_ram_mb": 32768,
+                            "used_ram_mb": 8192,
+                            "total_active_hands": 6,
+                            "nodes": [
+                                {
+                                    "node_id": "cloud-us-east-1a",
+                                    "region": "us-east-1",
+                                    "endpoint_url": "https://node-1a.fleet.internal:8443",
+                                    "total_ram_mb": 16384,
+                                    "used_ram_mb": 4096,
+                                    "active_hands": 4,
+                                    "max_hands": 32,
+                                    "supported_engines": ["chromium", "obscura"],
+                                    "health": "healthy",
+                                    "labels": {"tier": "gpu-free", "zone": "a"},
+                                    "last_heartbeat_at": NOW_ISO,
+                                },
+                                {
+                                    "node_id": "cloud-eu-west-1b",
+                                    "region": "eu-west-1",
+                                    "endpoint_url": "https://node-1b.fleet.internal:8443",
+                                    "total_ram_mb": 16384,
+                                    "used_ram_mb": 4096,
+                                    "active_hands": 2,
+                                    "max_hands": 32,
+                                    "supported_engines": ["chromium"],
+                                    "health": "degraded",
+                                    "labels": {"zone": "b"},
+                                    "last_heartbeat_at": NOW_ISO,
+                                },
+                            ],
+                        }
+                    )
+                    return
+                if method == "POST":
+                    req = body or {}
+                    self._send_ok(
+                        {
+                            "node_id": req.get("node_id", "node-new"),
+                            "region": req.get("region", "us-west-2"),
+                            "endpoint_url": req.get("endpoint_url", "https://node-new.internal"),
+                            "total_ram_mb": int(req.get("total_ram_mb", 8192)),
+                            "used_ram_mb": int(req.get("used_ram_mb", 0)),
+                            "active_hands": int(req.get("active_hands", 0)),
+                            "max_hands": int(req.get("max_hands", 16)),
+                            "supported_engines": req.get("supported_engines") or ["chromium"],
+                            "health": req.get("health") or "healthy",
+                            "labels": req.get("labels") or {},
+                            "last_heartbeat_at": NOW_ISO,
+                        },
+                        status=201,
+                    )
+                    return
+
+            if method == "DELETE" and path.startswith("/v1/fleet/nodes/"):
+                node_id = unquote(path[len("/v1/fleet/nodes/") :])
+                self._send_ok({"removed": True, "node_id": node_id})
+                return
+
+            if method == "POST" and path == "/v1/fleet/plan":
+                req = body or {}
+                mode = req.get("mode") or "cloud_on_pressure"
+                if mode == "local_only":
+                    self._send_ok(
+                        {
+                            "target": "local",
+                            "selected_node_id": None,
+                            "selected_endpoint": None,
+                            "reason": "overflow_mode is local_only",
+                        }
+                    )
+                else:
+                    self._send_ok(
+                        {
+                            "target": "cloud",
+                            "selected_node_id": "cloud-us-east-1a",
+                            "selected_endpoint": "https://node-1a.fleet.internal:8443",
+                            "reason": "selected lowest-utilization healthy node in preferred region",
+                        }
+                    )
                 return
 
             if method == "POST" and path == "/v1/shutdown":
@@ -1472,6 +1956,351 @@ class TestSyncClientAllRoutes(unittest.TestCase):
         finally:
             prefixed.close()
 
+    def test_all_15_phase4567_routes_sync(self) -> None:
+        # 1. resume_dag_run (without concurrency -> {}, and with concurrency + percent-encoding)
+        resumed_default = self.client.resume_dag_run("run/alpha 1")
+        self.assertIsInstance(resumed_default, DagRunSummary)
+        self.assertEqual(resumed_default.run_id, "run/alpha 1")
+        self.assertEqual(resumed_default.state, "completed")
+        req = self.fixture.state.last_request()
+        self.assertEqual(req["method"], "POST")
+        self.assertEqual(req["raw_path"], "/v1/dags/runs/run%2Falpha%201/resume")
+        self.assertEqual(req["body"], {})
+
+        resumed_conc = self.client.resume_dag_run("dag-run-2", concurrency=6)
+        self.assertEqual(resumed_conc.checkpoint.get("resumed_concurrency"), 6)
+        self.assertEqual(self.fixture.state.last_request()["body"], {"concurrency": 6})
+
+        # 2. get_engine_matrix
+        matrix = self.client.get_engine_matrix()
+        self.assertIsInstance(matrix, EngineMatrixReport)
+        self.assertEqual(matrix.host_os, "macos")
+        self.assertEqual(matrix.host_arch, "aarch64")
+        self.assertEqual(matrix.default_full_engine, "chromium")
+        self.assertEqual(matrix.default_eco_engine, "native_http_eco")
+        self.assertEqual(len(matrix.entries), 3)
+        self.assertIsInstance(matrix.entries[0], EngineMatrixEntry)
+        self.assertTrue(matrix.entries[0].built_in)
+        self.assertIsNone(matrix.entries[0].engine)
+        self.assertTrue(matrix.entries[1].supports_zero_restart_takeover)
+        self.assertTrue(matrix.entries[2].byob_agpl_external)
+        self.assertEqual(matrix.entries[2].license, "AGPL-3.0-only")
+
+        # 3. get_enclave_isolation (with percent-encoding)
+        iso = self.client.get_enclave_isolation("team/prod 1")
+        self.assertIsInstance(iso, EnclaveIsolationReport)
+        self.assertEqual(iso.enclave, "team/prod 1")
+        self.assertEqual(iso.isolation_level, "l2")
+        self.assertEqual(iso.host_capabilities.backend, "mac_os_network_extension")
+        self.assertFalse(iso.host_capabilities.kernel_enforcement_ready)
+        self.assertIsNone(iso.host_capabilities.unprivileged_userns_available)
+        self.assertEqual(iso.host_capabilities.container_runtime_available, "orb")
+        self.assertEqual(iso.preflight.host_isolation.l3_linux.status, "unsupported")
+        self.assertEqual(iso.preflight.host_isolation.l3_container.status, "conditional")
+        self.assertEqual(len(iso.preflight.items), 2)
+        self.assertEqual(iso.preflight.items[1].status, "warn")
+        self.assertEqual(iso.l3_plan.macos_advisory.network_extension_class, "NEFilterDataProvider")
+        self.assertEqual(len(iso.l3_plan.macos_advisory.leak_check_assertions), 1)
+        self.assertEqual(
+            self.fixture.state.last_request()["raw_path"],
+            "/v1/enclaves/team%2Fprod%201/isolation",
+        )
+
+        # 4. export_audit (jsonl default & csv with filters)
+        exported_jsonl = self.client.export_audit()
+        self.assertIsInstance(exported_jsonl, AuditExportResponse)
+        self.assertEqual(exported_jsonl.format, "jsonl")
+        self.assertEqual(exported_jsonl.count, 1)
+        self.assertTrue(exported_jsonl.chain_valid)
+        self.assertEqual(exported_jsonl.head_hash, "a" * 64)
+        self.assertEqual(self.fixture.state.last_request()["query"], {"format": ["jsonl"]})
+
+        exported_csv = self.client.export_audit(format="csv", enclave="research", limit=50)
+        self.assertEqual(exported_csv.format, "csv")
+        self.assertIn("research", exported_csv.content)
+        req = self.fixture.state.last_request()
+        self.assertEqual(req["query"]["format"], ["csv"])
+        self.assertEqual(req["query"]["enclave"], ["research"])
+        self.assertEqual(req["query"]["limit"], ["50"])
+
+        # 5. invoke_api_hand (ApiRequestSpec, InvokeApiHandRequest, flat mapping, wrapped mapping)
+        api_res = self.client.invoke_api_hand(
+            ApiRequestSpec(
+                method="POST",
+                url="https://api.example.com/v1/items",
+                headers={"X-Api": "1"},
+                body={"name": "widget"},
+                timeout_ms=5000,
+                max_response_bytes=65536,
+            ),
+            enclave="research",
+            hand_id="api-custom",
+        )
+        self.assertIsInstance(api_res, ApiResponseResult)
+        self.assertEqual(api_res.hand_id, "api-custom")
+        self.assertEqual(api_res.enclave, "research")
+        self.assertEqual(api_res.method, "POST")
+        self.assertEqual(api_res.status_code, 200)
+        self.assertEqual(api_res.body_json, {"ok": True, "items": [1, 2]})
+        self.assertFalse(api_res.truncated)
+        self.assertEqual(
+            self.fixture.state.last_request()["body"],
+            {
+                "enclave": "research",
+                "hand_id": "api-custom",
+                "request": {
+                    "method": "POST",
+                    "url": "https://api.example.com/v1/items",
+                    "headers": {"X-Api": "1"},
+                    "body": {"name": "widget"},
+                    "timeout_ms": 5000,
+                    "max_response_bytes": 65536,
+                },
+            },
+        )
+
+        api_gql = self.client.invoke_api_hand(
+            InvokeApiHandRequest(
+                enclave="default",
+                request=ApiRequestSpec(
+                    method="POST",
+                    url="https://api.example.com/graphql",
+                    graphql_query="{ viewer { id } }",
+                    graphql_variables={"limit": 5},
+                ),
+            )
+        )
+        self.assertEqual(api_gql.method, "POST")
+        self.assertEqual(
+            self.fixture.state.last_request()["body"]["request"]["graphql_query"],
+            "{ viewer { id } }",
+        )
+
+        api_dict = self.client.invoke_api_hand(
+            {"method": "get", "url": "https://api.example.com/health"},
+            enclave="default",
+        )
+        self.assertEqual(api_dict.method, "GET")
+        self.assertEqual(self.fixture.state.last_request()["body"]["request"]["method"], "GET")
+
+        # 6. call_mcp_hand (str + kwargs, and CallMcpHandRequest DTO)
+        mcp_res = self.client.call_mcp_hand(
+            "search_docs",
+            {"query": "isolation"},
+            enclave="research",
+            hand_id="mcp-1",
+            server_command="npx",
+            server_args=["-y", "@modelcontextprotocol/server-memory"],
+            allowed_tools=["search_docs"],
+            mock=True,
+        )
+        self.assertIsInstance(mcp_res, McpToolCallResult)
+        self.assertEqual(mcp_res.hand_id, "mcp-1")
+        self.assertEqual(mcp_res.tool_name, "search_docs")
+        self.assertFalse(mcp_res.is_error)
+        self.assertEqual(mcp_res.content, [{"type": "text", "text": "mcp-ok"}])
+        self.assertEqual(
+            self.fixture.state.last_request()["body"],
+            {
+                "enclave": "research",
+                "hand_id": "mcp-1",
+                "server_command": "npx",
+                "server_args": ["-y", "@modelcontextprotocol/server-memory"],
+                "allowed_tools": ["search_docs"],
+                "mock": True,
+                "tool_name": "search_docs",
+                "arguments": {"query": "isolation"},
+            },
+        )
+        mcp_dto_res = self.client.call_mcp_hand(
+            CallMcpHandRequest(tool_name="ping", mock=True)
+        )
+        self.assertEqual(mcp_dto_res.tool_name, "ping")
+
+        # 7. run_desktop_action (all 6 desktop_* builders + RunDesktopActionRequest)
+        for builder_action in (
+            desktop_list_windows(),
+            desktop_focus_window("Notes"),
+            desktop_click(120, 240, "left"),
+            desktop_type_text("hello desktop"),
+            desktop_press_key("s", ["cmd"]),
+            desktop_read_accessibility_tree("Notes", max_depth=3),
+        ):
+            desk_res = self.client.run_desktop_action(
+                builder_action,
+                enclave="default",
+                hand_id="desk-1",
+                approved=True,
+                use_mock=True,
+            )
+            self.assertIsInstance(desk_res, DesktopActionResult)
+            self.assertTrue(desk_res.ok)
+            self.assertEqual(desk_res.action_kind, builder_action["kind"])
+            self.assertEqual(len(desk_res.windows), 1)
+            self.assertEqual(desk_res.windows[0].bounds.width, 900)
+
+        desk_dto = self.client.run_desktop_action(
+            RunDesktopActionRequest(
+                action=desktop_list_windows(),
+                enclave="default",
+                approved=False,
+                use_mock=True,
+            )
+        )
+        self.assertEqual(desk_dto.action_kind, "list_windows")
+
+        # 8. activate_license (str + redacted ActivateLicenseRequest)
+        act_req = ActivateLicenseRequest(license_key="SAHASRA-LIC-V1-TEAM-SECRET")
+        self.assertNotIn("TEAM-SECRET", repr(act_req))
+        self.assertIn("[REDACTED]", repr(act_req))
+        lic_act = self.client.activate_license(act_req)
+        self.assertIsInstance(lic_act, LicenseStatusResponse)
+        self.assertEqual(lic_act.edition, "team")
+        self.assertTrue(lic_act.valid)
+        self.assertEqual(lic_act.seats, 5)
+        self.assertEqual(
+            self.fixture.state.last_request()["body"],
+            {"license_key": "SAHASRA-LIC-V1-TEAM-SECRET"},
+        )
+
+        # 9. verify_license (valid & invalid + redacted VerifyLicenseRequest)
+        ver_req = VerifyLicenseRequest(license_key="SAHASRA-LIC-V1-CLOUD-KEY")
+        self.assertNotIn("CLOUD-KEY", repr(ver_req))
+        self.assertIn("[REDACTED]", repr(ver_req))
+        lic_ver = self.client.verify_license(ver_req)
+        self.assertIsInstance(lic_ver, LicenseVerifyResponse)
+        self.assertTrue(lic_ver.valid)
+        self.assertEqual(lic_ver.edition, "cloud_hybrid")
+        self.assertEqual(lic_ver.seats, 25)
+        self.assertIsNone(lic_ver.error)
+
+        lic_bad = self.client.verify_license("INVALID-KEY")
+        self.assertFalse(lic_bad.valid)
+        self.assertIsNone(lic_bad.edition)
+        self.assertIn("signature", lic_bad.error or "")
+
+        # 10. get_rbac_status
+        rbac = self.client.get_rbac_status()
+        self.assertIsInstance(rbac, RbacStatusResponse)
+        self.assertTrue(rbac.enabled)
+        self.assertEqual(rbac.mode, "bearer_rbac")
+        self.assertEqual(rbac.token_count, 3)
+        self.assertEqual(rbac.current_principal, "alice@example.com")
+        self.assertEqual(rbac.current_roles, ["admin", "operator"])
+
+        # 11. mint_rbac_token (str + kwargs, DTO, and token redaction in repr)
+        minted = self.client.mint_rbac_token(
+            "ci-runner",
+            "operator",
+            allowed_enclaves=["default", "research"],
+            ttl_secs=3600,
+        )
+        self.assertIsInstance(minted, MintTokenResponse)
+        self.assertEqual(minted.token_id, "tok_01MINTED")
+        self.assertEqual(minted.principal, "ci-runner")
+        self.assertEqual(minted.role, "operator")
+        self.assertEqual(minted.token, "shs_live_super_secret_bearer_token_01")
+        self.assertNotIn("shs_live_super_secret_bearer_token_01", repr(minted))
+        self.assertIn("[REDACTED]", repr(minted))
+        self.assertEqual(
+            self.fixture.state.last_request()["body"],
+            {
+                "principal": "ci-runner",
+                "role": "operator",
+                "allowed_enclaves": ["default", "research"],
+                "ttl_secs": 3600,
+            },
+        )
+        minted_dto = self.client.mint_rbac_token(
+            MintRbacTokenRequest(principal="auditor", role="viewer")
+        )
+        self.assertEqual(minted_dto.role, "viewer")
+
+        # 12. get_fleet_snapshot
+        fleet = self.client.get_fleet_snapshot()
+        self.assertIsInstance(fleet, FleetSnapshot)
+        self.assertEqual(fleet.overflow_mode, "cloud_on_pressure")
+        self.assertEqual(fleet.total_nodes, 2)
+        self.assertEqual(fleet.healthy_nodes, 1)
+        self.assertEqual(fleet.total_ram_mb, 32768)
+        self.assertEqual(fleet.total_active_hands, 6)
+        self.assertEqual(len(fleet.nodes), 2)
+        self.assertEqual(fleet.nodes[0].node_id, "cloud-us-east-1a")
+        self.assertEqual(fleet.nodes[0].health, "healthy")
+        self.assertEqual(fleet.nodes[1].health, "degraded")
+
+        # 13. register_fleet_node (RegisterFleetNodeRequest, mapping, kwargs, validation error)
+        reg_dto = self.client.register_fleet_node(
+            RegisterFleetNodeRequest(
+                node_id="cloud-ap-1",
+                region="ap-northeast-1",
+                endpoint_url="https://ap1.fleet.internal:8443",
+                total_ram_mb=16384,
+                max_hands=24,
+                used_ram_mb=1024,
+                active_hands=2,
+                supported_engines=["chromium", "obscura"],
+                health="healthy",
+                labels={"tier": "std"},
+            )
+        )
+        self.assertIsInstance(reg_dto, CloudNodeSpec)
+        self.assertEqual(reg_dto.node_id, "cloud-ap-1")
+        self.assertEqual(reg_dto.region, "ap-northeast-1")
+        self.assertEqual(reg_dto.supported_engines, ["chromium", "obscura"])
+
+        reg_kw = self.client.register_fleet_node(
+            node_id="cloud-us-2",
+            region="us-west-2",
+            endpoint_url="https://us2.fleet.internal:8443",
+            total_ram_mb=8192,
+            max_hands=12,
+        )
+        self.assertEqual(reg_kw.node_id, "cloud-us-2")
+
+        with self.assertRaises(SahasraApiError) as missing_err:
+            self.client.register_fleet_node(node_id="incomplete")
+        self.assertEqual(missing_err.exception.code, "INVALID_CONFIG")
+
+        # 14. remove_fleet_node (with percent-encoding)
+        removed = self.client.remove_fleet_node("cloud/node 1")
+        self.assertIsInstance(removed, RemoveFleetNodeResponse)
+        self.assertTrue(removed.removed)
+        self.assertEqual(removed.node_id, "cloud/node 1")
+        req = self.fixture.state.last_request()
+        self.assertEqual(req["method"], "DELETE")
+        self.assertEqual(req["raw_path"], "/v1/fleet/nodes/cloud%2Fnode%201")
+
+        # 15. plan_fleet_placement (int + kwargs, PlanFleetPlacementRequest, invalid bool)
+        decision_cloud = self.client.plan_fleet_placement(
+            512,
+            enclave="research",
+            mode="cloud_on_pressure",
+            preferred_region="us-east-1",
+        )
+        self.assertIsInstance(decision_cloud, FleetPlacementDecision)
+        self.assertEqual(decision_cloud.target, "cloud")
+        self.assertEqual(decision_cloud.selected_node_id, "cloud-us-east-1a")
+        self.assertEqual(
+            self.fixture.state.last_request()["body"],
+            {
+                "enclave": "research",
+                "estimated_ram_mb": 512,
+                "mode": "cloud_on_pressure",
+                "preferred_region": "us-east-1",
+            },
+        )
+
+        decision_local = self.client.plan_fleet_placement(
+            PlanFleetPlacementRequest(estimated_ram_mb=256, mode="local_only")
+        )
+        self.assertEqual(decision_local.target, "local")
+        self.assertIsNone(decision_local.selected_node_id)
+
+        with self.assertRaises(SahasraApiError) as bad_ram:
+            self.client.plan_fleet_placement(True)  # type: ignore[arg-type]
+        self.assertEqual(bad_ram.exception.code, "INVALID_CONFIG")
+
 
 class TestAsyncClientAllRoutes(unittest.IsolatedAsyncioTestCase):
     """Verifies all 33 `/v1` HTTP routes on asynchronous `AsyncSahasraClient`."""
@@ -1588,6 +2417,132 @@ class TestAsyncClientAllRoutes(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await client.list_audit(limit=5)), 1)
             self.assertTrue((await client.shutdown_daemon(reason="bye")).shutting_down)
 
+    async def test_all_15_phase4567_routes_async(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="secret-async-p7",
+            timeout=5.0,
+        ) as client:
+            # 1. resume_dag_run
+            resumed = await client.resume_dag_run("dag-async-1", concurrency=4)
+            self.assertIsInstance(resumed, DagRunSummary)
+            self.assertEqual(resumed.state, "completed")
+            self.assertEqual(resumed.checkpoint.get("resumed_concurrency"), 4)
+
+            resumed_empty = await client.resume_dag_run("dag-async-2")
+            self.assertEqual(resumed_empty.run_id, "dag-async-2")
+            self.assertEqual(self.fixture.state.last_request()["body"], {})
+
+            # 2. get_engine_matrix
+            matrix = await client.get_engine_matrix()
+            self.assertIsInstance(matrix, EngineMatrixReport)
+            self.assertEqual(matrix.default_eco_engine, "native_http_eco")
+            self.assertEqual(len(matrix.entries), 3)
+
+            # 3. get_enclave_isolation
+            iso = await client.get_enclave_isolation("research")
+            self.assertIsInstance(iso, EnclaveIsolationReport)
+            self.assertEqual(iso.enclave, "research")
+            self.assertEqual(iso.l3_plan.backend, "mac_os_network_extension")
+
+            # 4. export_audit
+            audit_exp = await client.export_audit(format="csv", enclave="research", limit=25)
+            self.assertIsInstance(audit_exp, AuditExportResponse)
+            self.assertEqual(audit_exp.format, "csv")
+            self.assertTrue(audit_exp.chain_valid)
+
+            # 5. invoke_api_hand
+            api_res = await client.invoke_api_hand(
+                ApiRequestSpec(method="GET", url="https://api.example.com/status"),
+                enclave="default",
+            )
+            self.assertIsInstance(api_res, ApiResponseResult)
+            self.assertEqual(api_res.status_code, 200)
+            self.assertEqual(api_res.method, "GET")
+
+            # 6. call_mcp_hand
+            mcp_res = await client.call_mcp_hand(
+                "list_notes",
+                {"tag": "ga"},
+                enclave="default",
+                mock=True,
+            )
+            self.assertIsInstance(mcp_res, McpToolCallResult)
+            self.assertEqual(mcp_res.tool_name, "list_notes")
+            self.assertFalse(mcp_res.is_error)
+
+            # 7. run_desktop_action
+            desk_res = await client.run_desktop_action(
+                desktop_read_accessibility_tree("Notes", max_depth=2),
+                enclave="default",
+                approved=True,
+                use_mock=True,
+            )
+            self.assertIsInstance(desk_res, DesktopActionResult)
+            self.assertEqual(desk_res.action_kind, "read_accessibility_tree")
+            self.assertTrue(desk_res.ok)
+
+            # 8. activate_license
+            lic_act = await client.activate_license("SAHASRA-LIC-V1-TEAM-ASYNC")
+            self.assertIsInstance(lic_act, LicenseStatusResponse)
+            self.assertEqual(lic_act.edition, "team")
+
+            # 9. verify_license
+            lic_ver = await client.verify_license("SAHASRA-LIC-V1-CLOUD-ASYNC")
+            self.assertIsInstance(lic_ver, LicenseVerifyResponse)
+            self.assertTrue(lic_ver.valid)
+            self.assertEqual(lic_ver.edition, "cloud_hybrid")
+
+            # 10. get_rbac_status
+            rbac = await client.get_rbac_status()
+            self.assertIsInstance(rbac, RbacStatusResponse)
+            self.assertEqual(rbac.mode, "bearer_rbac")
+
+            # 11. mint_rbac_token
+            minted = await client.mint_rbac_token(
+                "async-ci",
+                "admin",
+                allowed_enclaves=["default"],
+                ttl_secs=1800,
+            )
+            self.assertIsInstance(minted, MintTokenResponse)
+            self.assertEqual(minted.role, "admin")
+            self.assertEqual(minted.principal, "async-ci")
+
+            # 12. get_fleet_snapshot
+            fleet = await client.get_fleet_snapshot()
+            self.assertIsInstance(fleet, FleetSnapshot)
+            self.assertEqual(fleet.total_nodes, 2)
+
+            # 13. register_fleet_node
+            node = await client.register_fleet_node(
+                "cloud-async-1",
+                region="eu-central-1",
+                endpoint_url="https://eu1.fleet.internal:8443",
+                total_ram_mb=16384,
+                max_hands=20,
+                supported_engines=["chromium"],
+                health="healthy",
+            )
+            self.assertIsInstance(node, CloudNodeSpec)
+            self.assertEqual(node.node_id, "cloud-async-1")
+
+            # 14. remove_fleet_node
+            removed = await client.remove_fleet_node("cloud-async-1")
+            self.assertIsInstance(removed, RemoveFleetNodeResponse)
+            self.assertTrue(removed.removed)
+
+            # 15. plan_fleet_placement
+            decision = await client.plan_fleet_placement(
+                1024,
+                enclave="default",
+                mode="cloud_only",
+                preferred_region="us-east-1",
+            )
+            self.assertIsInstance(decision, FleetPlacementDecision)
+            self.assertEqual(decision.target, "cloud")
+            self.assertEqual(decision.selected_node_id, "cloud-us-east-1a")
+
 
 @unittest.skipUnless(hasattr(socket, "AF_UNIX"), "AF_UNIX not supported on this platform")
 class TestUnixDomainSocketTransport(unittest.IsolatedAsyncioTestCase):
@@ -1651,6 +2606,108 @@ class TestUnixDomainSocketTransport(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 self.fixture.state.last_request()["headers"]["authorization"],
                 "Bearer uds-async-token",
+            )
+
+    async def test_all_15_phase4567_routes_sync_and_async_over_unix_socket(self) -> None:
+        # Sync client over UDS for all 15 new Phase 4-7 routes
+        with SahasraClient(
+            socket_path=self.fixture.socket_path,
+            bearer_token="uds-p7-sync",
+            timeout=5.0,
+        ) as cli:
+            self.assertEqual(cli.resume_dag_run("dag-uds-1", concurrency=2).state, "completed")
+            self.assertEqual(cli.get_engine_matrix().default_eco_engine, "native_http_eco")
+            self.assertEqual(cli.get_enclave_isolation("default").isolation_level, "l2")
+            self.assertTrue(cli.export_audit(format="jsonl", limit=10).chain_valid)
+            self.assertEqual(
+                cli.invoke_api_hand(
+                    ApiRequestSpec(method="GET", url="https://api.example.com/uds")
+                ).status_code,
+                200,
+            )
+            self.assertFalse(
+                cli.call_mcp_hand("ping", {"k": "v"}, mock=True).is_error
+            )
+            self.assertTrue(
+                cli.run_desktop_action(desktop_list_windows(), use_mock=True).ok
+            )
+            self.assertTrue(cli.activate_license("SAHASRA-LIC-V1-PRO-UDS").valid)
+            self.assertTrue(cli.verify_license("SAHASRA-LIC-V1-PRO-UDS").valid)
+            self.assertTrue(cli.get_rbac_status().enabled)
+            self.assertEqual(cli.mint_rbac_token("uds-bot", "viewer").role, "viewer")
+            self.assertEqual(cli.get_fleet_snapshot().total_nodes, 2)
+            self.assertEqual(
+                cli.register_fleet_node(
+                    "uds-node-1",
+                    region="us-east-1",
+                    endpoint_url="https://uds-node.internal",
+                    total_ram_mb=8192,
+                    max_hands=8,
+                ).node_id,
+                "uds-node-1",
+            )
+            self.assertTrue(cli.remove_fleet_node("uds-node-1").removed)
+            self.assertEqual(
+                cli.plan_fleet_placement(512, mode="cloud_on_pressure").target,
+                "cloud",
+            )
+
+        # Async client over UDS for all 15 new Phase 4-7 routes
+        async with AsyncSahasraClient(
+            socket_path=self.fixture.socket_path,
+            bearer_token="uds-p7-async",
+            timeout=5.0,
+        ) as acli:
+            self.assertEqual((await acli.resume_dag_run("dag-uds-2")).state, "completed")
+            self.assertEqual((await acli.get_engine_matrix()).default_full_engine, "chromium")
+            self.assertEqual((await acli.get_enclave_isolation("research")).enclave, "research")
+            self.assertEqual((await acli.export_audit(format="csv")).format, "csv")
+            self.assertEqual(
+                (
+                    await acli.invoke_api_hand(
+                        {"method": "POST", "url": "https://api.example.com/uds", "body": {"a": 1}}
+                    )
+                ).method,
+                "POST",
+            )
+            self.assertEqual(
+                (await acli.call_mcp_hand("echo", {"x": 1}, mock=True)).tool_name,
+                "echo",
+            )
+            self.assertEqual(
+                (
+                    await acli.run_desktop_action(
+                        desktop_focus_window("Notes"), approved=True, use_mock=True
+                    )
+                ).action_kind,
+                "focus_window",
+            )
+            self.assertEqual(
+                (await acli.activate_license("SAHASRA-LIC-V1-TEAM-UDS")).edition,
+                "team",
+            )
+            self.assertFalse((await acli.verify_license("INVALID-KEY")).valid)
+            self.assertEqual((await acli.get_rbac_status()).mode, "bearer_rbac")
+            self.assertEqual((await acli.mint_rbac_token("uds-async", "operator")).role, "operator")
+            self.assertEqual((await acli.get_fleet_snapshot()).healthy_nodes, 1)
+            self.assertEqual(
+                (
+                    await acli.register_fleet_node(
+                        {
+                            "node_id": "uds-node-2",
+                            "region": "eu-west-1",
+                            "endpoint_url": "https://uds-node2.internal",
+                            "total_ram_mb": 16384,
+                            "max_hands": 16,
+                        }
+                    )
+                ).node_id,
+                "uds-node-2",
+            )
+            self.assertTrue((await acli.remove_fleet_node("uds-node-2")).removed)
+            self.assertEqual(
+                (await acli.plan_fleet_placement(256, mode="local_only")).target,
+                "local",
             )
 
 
@@ -1966,6 +3023,209 @@ class TestTransportResolutionErrorsAndDTOs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(env2.error.code, "POLICY_DENIED")
         assert env2.meta is not None
         self.assertEqual(env2.meta.request_id, "req-1")
+
+    def test_phase4567_dto_roundtrips_and_redaction(self) -> None:
+        # ResumeDagRunRequest
+        self.assertEqual(ResumeDagRunRequest().to_dict(), {})
+        self.assertEqual(
+            ResumeDagRunRequest.from_dict({"concurrency": 8}).to_dict(),
+            {"concurrency": 8},
+        )
+
+        # EngineMatrixReport
+        matrix = EngineMatrixReport(
+            host_os="linux",
+            host_arch="x86_64",
+            default_full_engine="chromium",
+            default_eco_engine="obscura",
+            entries=[
+                EngineMatrixEntry(
+                    engine_id="obscura",
+                    engine="obscura",
+                    engine_mode="eco",
+                    available=True,
+                    built_in=False,
+                    byob_agpl_external=False,
+                    binary_path="/usr/local/bin/obscura",
+                    discovery_source="path_lookup",
+                    license="Apache-2.0",
+                    supports_zero_restart_takeover=False,
+                    cold_start_class="~20-60ms",
+                    notes="Eco engine",
+                )
+            ],
+        )
+        self.assertEqual(EngineMatrixReport.from_dict(matrix.to_dict()), matrix)
+
+        # EnclaveIsolationReport full nested roundtrip
+        l1 = IsolationCapability(level="l1", status="supported", kernel_enforced=False, mechanism="profile")
+        l2 = IsolationCapability(level="l2", status="supported", kernel_enforced=False, mechanism="proxy")
+        l3l = IsolationCapability(level="l3_linux", status="conditional", kernel_enforced=True, mechanism="netns")
+        l3c = IsolationCapability(level="l3_container", status="conditional", kernel_enforced=True, mechanism="oci")
+        iso = EnclaveIsolationReport(
+            enclave="sec",
+            isolation_level="l3_linux",
+            host_capabilities=L3CapabilityProbe(
+                os="linux",
+                arch="x86_64",
+                backend="linux_net_ns_nftables",
+                kernel_enforcement_ready=True,
+                requires_privileged_helper=False,
+                unprivileged_userns_available=True,
+                nft_binary_available=True,
+                unshare_binary_available=True,
+                container_runtime_available="docker",
+                advisory_notes=["ready"],
+            ),
+            preflight=PreflightCheckReport(
+                os="linux",
+                arch="x86_64",
+                isolation_level="l3_linux",
+                routing_mode="proxy",
+                host_isolation=HostIsolationReport(
+                    os="linux", arch="x86_64", l1=l1, l2=l2, l3_linux=l3l, l3_container=l3c
+                ),
+                items=[PreflightCheckItem(id="nft", status="pass", message="ok", remediation=None)],
+            ),
+            l3_plan=L3IsolationPlan(
+                enclave_name="sec",
+                isolation_level="l3_linux",
+                routing_mode="proxy",
+                strict_isolation=True,
+                backend="linux_net_ns_nftables",
+                loopback_proxy_addr="127.0.0.1:41002",
+                linux_nftables_table="sahasra_sec",
+                linux_nftables_ruleset="table inet sahasra_sec {}",
+                linux_unshare_args=["--user", "--net"],
+                macos_advisory=MacOsAdvisorySpec(
+                    network_extension_class="NEFilterDataProvider",
+                    requires_apple_entitlement=True,
+                    pf_anchor_name="com.sahasra.sec",
+                    pf_anchor_rules="block drop out all",
+                    leak_check_assertions=[
+                        LeakCheckAssertion(
+                            id="dns_leak",
+                            description="DNS check",
+                            expected_outcome="blocked",
+                            verification_command="dig example.com",
+                            requires_kernel_boundary=True,
+                        )
+                    ],
+                ),
+                windows_wfp_advisory="WFP advisory",
+            ),
+        )
+        self.assertEqual(EnclaveIsolationReport.from_dict(iso.to_dict()), iso)
+
+        # AuditExportResponse
+        audit_exp = AuditExportResponse(
+            format="jsonl", count=3, chain_valid=True, head_hash="f" * 64, content="{}\n"
+        )
+        self.assertEqual(AuditExportResponse.from_dict(audit_exp.to_dict()), audit_exp)
+
+        # Multi-Kind Hand DTOs
+        api_req = InvokeApiHandRequest(
+            enclave="default",
+            hand_id="api-1",
+            request=ApiRequestSpec(method="PATCH", url="https://example.com/r", body={"k": 1}),
+        )
+        self.assertEqual(InvokeApiHandRequest.from_dict(api_req.to_dict()), api_req)
+
+        mcp_req = CallMcpHandRequest(
+            tool_name="t",
+            arguments={"q": 1},
+            enclave="default",
+            server_command="mcp-srv",
+            server_args=["--stdio"],
+            allowed_tools=["t"],
+            mock=False,
+        )
+        self.assertEqual(CallMcpHandRequest.from_dict(mcp_req.to_dict()), mcp_req)
+
+        desk_res = DesktopActionResult(
+            hand_id="d1",
+            action_kind="list_windows",
+            ok=True,
+            summary="1 window",
+            windows=[
+                DesktopWindowInfo(
+                    window_id="w1",
+                    app_name="Notes",
+                    title="Doc",
+                    bounds=DesktopRect(x=1, y=2, width=300, height=200),
+                    focused=True,
+                )
+            ],
+            data={"count": 1},
+            latency_ms=4,
+        )
+        self.assertEqual(DesktopActionResult.from_dict(desk_res.to_dict()), desk_res)
+
+        # License, RBAC, Fleet DTOs
+        ver = LicenseVerifyResponse(
+            valid=True,
+            edition="pro",
+            license_id="l1",
+            holder="u@e.com",
+            seats=1,
+            expires_at=None,
+            enabled_features=["core_runtime"],
+            error=None,
+        )
+        self.assertEqual(LicenseVerifyResponse.from_dict(ver.to_dict()), ver)
+
+        rbac_st = RbacStatusResponse(
+            enabled=True,
+            mode="bearer_rbac",
+            token_count=2,
+            current_principal="admin",
+            current_roles=["owner"],
+        )
+        self.assertEqual(RbacStatusResponse.from_dict(rbac_st.to_dict()), rbac_st)
+
+        tok = MintTokenResponse(
+            token_id="t1",
+            principal="svc",
+            role="operator",
+            token="secret_tok_value",
+            created_at=NOW_ISO,
+            expires_at=None,
+        )
+        self.assertNotIn("secret_tok_value", repr(tok))
+        self.assertEqual(MintTokenResponse.from_dict(tok.to_dict()), tok)
+
+        snap = FleetSnapshot(
+            overflow_mode="cloud_on_pressure",
+            total_nodes=1,
+            healthy_nodes=1,
+            total_ram_mb=16384,
+            used_ram_mb=2048,
+            total_active_hands=2,
+            nodes=[
+                CloudNodeSpec(
+                    node_id="n1",
+                    region="us-east-1",
+                    endpoint_url="https://n1.internal",
+                    total_ram_mb=16384,
+                    used_ram_mb=2048,
+                    active_hands=2,
+                    max_hands=16,
+                    supported_engines=["chromium"],
+                    health="healthy",
+                    labels={"env": "prod"},
+                    last_heartbeat_at=NOW_ISO,
+                )
+            ],
+        )
+        self.assertEqual(FleetSnapshot.from_dict(snap.to_dict()), snap)
+
+        dec = FleetPlacementDecision(
+            target="cloud",
+            selected_node_id="n1",
+            selected_endpoint="https://n1.internal",
+            reason="ok",
+        )
+        self.assertEqual(FleetPlacementDecision.from_dict(dec.to_dict()), dec)
 
 
 if __name__ == "__main__":

@@ -6,19 +6,31 @@ import {
   type SubscribeScreencastOptions,
 } from './events.ts';
 import type {
+  ActivateLicenseRequest,
   ActRequest,
   ActResponse,
   ApiEnvelope,
+  ApiResponseResult,
   ApproveDagNodeRequest,
+  AuditExportResponse,
   AuditRecord,
   BroadcastMultiCursorRequest,
   BroadcastReceipt,
+  CallMcpHandRequest,
+  CloudNodeSpec,
   CreateHandRequest,
   CreateMultiCursorGroupRequest,
   DaemonEvent,
   DagRunOutcome,
+  DagRunSummary,
   DeleteHandResponse,
+  DesktopActionResult,
+  EnclaveIsolationReport,
   EnclaveProxyStatus,
+  EngineMatrixReport,
+  ExportAuditQuery,
+  FleetPlacementDecision,
+  FleetSnapshot,
   HandId,
   HandSummary,
   HealthResponse,
@@ -26,18 +38,29 @@ import type {
   HibernateHandResponse,
   HumanInputRequest,
   HumanInputResponse,
+  InvokeApiHandRequest,
   LicenseStatusResponse,
+  LicenseVerifyResponse,
   ListAuditQuery,
   ListHandsQuery,
+  McpToolCallResult,
   MigrateHandRequest,
   MigrationReport,
+  MintRbacTokenRequest,
+  MintTokenResponse,
   MultiCursorGroupSummary,
   NavigateRequest,
+  PlanFleetPlacementRequest,
   RamGovernorEnforceRequest,
   RamGovernorEnforceResponse,
   RamGovernorStatus,
+  RbacStatusResponse,
+  RegisterFleetNodeRequest,
+  RemoveFleetNodeResponse,
+  ResumeDagRunRequest,
   ResumeHandResponse,
   ResumeRequest,
+  RunDesktopActionRequest,
   ScreencastWireFrame,
   ShutdownDaemonRequest,
   ShutdownDaemonResponse,
@@ -48,6 +71,7 @@ import type {
   SwarmRunRequest,
   SwarmRunStatus,
   TakeoverRequest,
+  VerifyLicenseRequest,
 } from './types.ts';
 
 /** Configuration options for {@link SahasraClient}. */
@@ -584,6 +608,21 @@ export class SahasraClient {
     );
   }
 
+  /** `POST /v1/dags/runs/{id}/resume` — Resumes a paused or checkpointed workflow DAG run. */
+  async resumeDagRun(
+    runId: string,
+    req?: ResumeDagRunRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<DagRunSummary> {
+    const id = encodePathSegment(runId, 'runId');
+    return this.request<DagRunSummary>(
+      'POST',
+      `/v1/dags/runs/${id}/resume`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
   /** `POST /v1/multicursor/groups` — Creates a Multi-Cursor semantic broadcast sync group. */
   async createMultiCursorGroup(
     req: CreateMultiCursorGroupRequest,
@@ -791,6 +830,144 @@ export class SahasraClient {
       { body: req ?? {} },
       options,
     );
+  }
+
+  /** `GET /v1/engines` — Returns the Phase 5 host browser/eco multi-engine capability matrix. */
+  async getEngineMatrix(options?: CallSignalOrOptions): Promise<EngineMatrixReport> {
+    return this.request<EngineMatrixReport>('GET', '/v1/engines', undefined, options);
+  }
+
+  /** `GET /v1/enclaves/{name}/isolation` — Returns honest L1/L2/L3 capability probe, preflight report, and L3 plan. */
+  async getEnclaveIsolation(
+    enclave: string,
+    options?: CallSignalOrOptions,
+  ): Promise<EnclaveIsolationReport> {
+    const name = encodePathSegment(enclave, 'enclave');
+    return this.request<EnclaveIsolationReport>(
+      'GET',
+      `/v1/enclaves/${name}/isolation`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `GET /v1/audit/export` — Exports tamper-evident SHA-256 hash-chained audit logs as JSONL or CSV. */
+  async exportAudit(
+    query?: ExportAuditQuery,
+    options?: CallSignalOrOptions,
+  ): Promise<AuditExportResponse> {
+    return this.request<AuditExportResponse>(
+      'GET',
+      '/v1/audit/export',
+      {
+        query: query
+          ? {
+              format: query.format,
+              enclave: query.enclave,
+              limit: query.limit,
+            }
+          : undefined,
+      },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/api/invoke` — Executes an Enclave-governed REST or GraphQL request via `ApiHand`. */
+  async invokeApiHand(
+    req: InvokeApiHandRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ApiResponseResult> {
+    return this.request<ApiResponseResult>('POST', '/v1/hands/api/invoke', { body: req }, options);
+  }
+
+  /** `POST /v1/hands/mcp/call` — Invokes an allowlisted external MCP tool via `McpHand`. */
+  async callMcpHand(
+    req: CallMcpHandRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<McpToolCallResult> {
+    return this.request<McpToolCallResult>('POST', '/v1/hands/mcp/call', { body: req }, options);
+  }
+
+  /** `POST /v1/hands/desktop/action` — Executes a supervised OS GUI inspection or input action via `DesktopHand`. */
+  async runDesktopAction(
+    req: RunDesktopActionRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<DesktopActionResult> {
+    return this.request<DesktopActionResult>(
+      'POST',
+      '/v1/hands/desktop/action',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/license/activate` — Activates an offline Ed25519-signed `SAHASRA-LIC-V1` license key. */
+  async activateLicense(
+    req: ActivateLicenseRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<LicenseStatusResponse> {
+    return this.request<LicenseStatusResponse>(
+      'POST',
+      '/v1/license/activate',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/license/verify` — Verifies a `SAHASRA-LIC-V1` license key offline without mutating active state. */
+  async verifyLicense(
+    req: VerifyLicenseRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<LicenseVerifyResponse> {
+    return this.request<LicenseVerifyResponse>('POST', '/v1/license/verify', { body: req }, options);
+  }
+
+  /** `GET /v1/rbac/status` — Returns active RBAC authentication mode, token count, and caller roles. */
+  async getRbacStatus(options?: CallSignalOrOptions): Promise<RbacStatusResponse> {
+    return this.request<RbacStatusResponse>('GET', '/v1/rbac/status', undefined, options);
+  }
+
+  /** `POST /v1/rbac/tokens` — Mints a scoped bearer token for Team RBAC. */
+  async mintRbacToken(
+    req: MintRbacTokenRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<MintTokenResponse> {
+    return this.request<MintTokenResponse>('POST', '/v1/rbac/tokens', { body: req }, options);
+  }
+
+  /** `GET /v1/fleet/nodes` — Returns the current Cloud Hybrid fleet node snapshot and aggregate telemetry. */
+  async getFleetSnapshot(options?: CallSignalOrOptions): Promise<FleetSnapshot> {
+    return this.request<FleetSnapshot>('GET', '/v1/fleet/nodes', undefined, options);
+  }
+
+  /** `POST /v1/fleet/nodes` — Registers or updates a Cloud Hybrid fleet worker node. */
+  async registerFleetNode(
+    req: RegisterFleetNodeRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<CloudNodeSpec> {
+    return this.request<CloudNodeSpec>('POST', '/v1/fleet/nodes', { body: req }, options);
+  }
+
+  /** `DELETE /v1/fleet/nodes/{id}` — Removes a registered worker node from the Cloud Hybrid fleet. */
+  async removeFleetNode(
+    nodeId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<RemoveFleetNodeResponse> {
+    const id = encodePathSegment(nodeId, 'nodeId');
+    return this.request<RemoveFleetNodeResponse>(
+      'DELETE',
+      `/v1/fleet/nodes/${id}`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `POST /v1/fleet/plan` — Evaluates deterministic local vs. Cloud Hybrid worker placement. */
+  async planFleetPlacement(
+    req: PlanFleetPlacementRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<FleetPlacementDecision> {
+    return this.request<FleetPlacementDecision>('POST', '/v1/fleet/plan', { body: req }, options);
   }
 
   private async request<T>(
