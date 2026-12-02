@@ -18,6 +18,9 @@ pub const VAULT_URI_SCHEME: &str = "vault://";
 /// Default environment variable prefix used by [`EnvSecretStore`].
 pub const DEFAULT_ENV_SECRET_PREFIX: &str = "SAHASRA_SECRET_";
 
+/// Vault scope reserved for per-enclave secrets (`vault://enclaves/<enclave>/<key>`).
+pub const ENCLAVES_SECRET_SCOPE: &str = "enclaves";
+
 const MAX_SEGMENT_LEN: usize = 63;
 
 /// Validated `vault://<scope>/<key>` secret reference.
@@ -132,6 +135,65 @@ pub trait SecretStore: Send + Sync + fmt::Debug {
 
     /// Lists sorted key names stored under `scope`.
     async fn list_keys(&self, scope: &str) -> SahasraResult<Vec<String>>;
+
+    /// Resolves the requested secret `keys` scoped to `enclave` under [`ENCLAVES_SECRET_SCOPE`]
+    /// (`vault://enclaves/<enclave>/<key>`).
+    ///
+    /// Returns a deterministic key-to-value map suitable for hydrating Phase 6 Semantic
+    /// Multi-Cursor slots (such as `"email"`, `"totp"`, `"password"`, or nested keys like
+    /// `"oauth/token"`). Secret values are never interpolated into error messages or logs.
+    async fn resolve_enclave_templates(
+        &self,
+        enclave: &str,
+        keys: &[&str],
+    ) -> SahasraResult<BTreeMap<String, String>> {
+        validate_segment("enclave name", enclave)?;
+        let mut resolved = BTreeMap::new();
+
+        for &key in keys {
+            validate_key(key)?;
+            if resolved.contains_key(key) {
+                continue;
+            }
+
+            let vault_ref = VaultRef::new(ENCLAVES_SECRET_SCOPE, format!("{enclave}/{key}"))?;
+            let Some(value) = self.get(&vault_ref).await? else {
+                return Err(SahasraError::VaultError(format!(
+                    "missing enclave secret key `{key}` for enclave `{enclave}` (`{vault_ref}`)"
+                )));
+            };
+
+            debug!(
+                enclave = %enclave,
+                key = %key,
+                vault_ref = %vault_ref,
+                "resolved enclave secret template key"
+            );
+            resolved.insert(key.to_owned(), value);
+        }
+
+        Ok(resolved)
+    }
+
+    /// Lists sorted, deduplicated secret key names stored for `enclave` under
+    /// [`ENCLAVES_SECRET_SCOPE`], stripped of the `<enclave>/` prefix.
+    ///
+    /// Returns metadata key names only — never secret values.
+    async fn list_enclave_secret_keys(&self, enclave: &str) -> SahasraResult<Vec<String>> {
+        validate_segment("enclave name", enclave)?;
+        let enclave_prefix = format!("{enclave}/");
+        let mut keys = BTreeSet::new();
+
+        for key in self.list_keys(ENCLAVES_SECRET_SCOPE).await? {
+            if let Some(stripped) = key.strip_prefix(&enclave_prefix)
+                && !stripped.is_empty()
+            {
+                keys.insert(stripped.to_owned());
+            }
+        }
+
+        Ok(keys.into_iter().collect())
+    }
 }
 
 /// Thread-safe in-memory [`SecretStore`] that redacts secret values in [`fmt::Debug`].
@@ -253,6 +315,34 @@ impl EnvSecretStore {
     pub fn env_var_for(&self, reference: &VaultRef) -> String {
         reference.env_var_name(&self.prefix)
     }
+
+    fn list_keys_with_prefix(&self, var_prefix: &str) -> Vec<String> {
+        let mut keys = BTreeSet::new();
+
+        match &self.source {
+            EnvSource::ProcessEnv => {
+                for (name, _) in std::env::vars_os() {
+                    if let Some(name) = name.to_str()
+                        && let Some(rest) = name.strip_prefix(var_prefix)
+                        && !rest.is_empty()
+                    {
+                        keys.insert(rest.to_ascii_lowercase());
+                    }
+                }
+            }
+            EnvSource::Static(map) => {
+                for name in map.keys() {
+                    if let Some(rest) = name.strip_prefix(var_prefix)
+                        && !rest.is_empty()
+                    {
+                        keys.insert(rest.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+
+        keys.into_iter().collect()
+    }
 }
 
 impl fmt::Debug for EnvSecretStore {
@@ -306,30 +396,18 @@ impl SecretStore for EnvSecretStore {
     async fn list_keys(&self, scope: &str) -> SahasraResult<Vec<String>> {
         validate_segment("vault scope", scope)?;
         let scope_prefix = format!("{}{}_", self.prefix, normalize_env_token(scope));
-        let mut keys = BTreeSet::new();
+        Ok(self.list_keys_with_prefix(&scope_prefix))
+    }
 
-        match &self.source {
-            EnvSource::ProcessEnv => {
-                for (name, _) in std::env::vars() {
-                    if let Some(rest) = name.strip_prefix(&scope_prefix)
-                        && !rest.is_empty()
-                    {
-                        keys.insert(rest.to_ascii_lowercase());
-                    }
-                }
-            }
-            EnvSource::Static(map) => {
-                for name in map.keys() {
-                    if let Some(rest) = name.strip_prefix(&scope_prefix)
-                        && !rest.is_empty()
-                    {
-                        keys.insert(rest.to_ascii_lowercase());
-                    }
-                }
-            }
-        }
-
-        Ok(keys.into_iter().collect())
+    async fn list_enclave_secret_keys(&self, enclave: &str) -> SahasraResult<Vec<String>> {
+        validate_segment("enclave name", enclave)?;
+        let enclave_prefix = format!(
+            "{}{}_{}_",
+            self.prefix,
+            normalize_env_token(ENCLAVES_SECRET_SCOPE),
+            normalize_env_token(enclave)
+        );
+        Ok(self.list_keys_with_prefix(&enclave_prefix))
     }
 }
 
@@ -440,6 +518,17 @@ impl SecretStore for LayeredSecretStore {
         let mut merged = BTreeSet::new();
         for layer in &self.layers {
             for key in layer.store.list_keys(scope).await? {
+                merged.insert(key);
+            }
+        }
+        Ok(merged.into_iter().collect())
+    }
+
+    async fn list_enclave_secret_keys(&self, enclave: &str) -> SahasraResult<Vec<String>> {
+        validate_segment("enclave name", enclave)?;
+        let mut merged = BTreeSet::new();
+        for layer in &self.layers {
+            for key in layer.store.list_enclave_secret_keys(enclave).await? {
                 merged.insert(key);
             }
         }
@@ -876,5 +965,357 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(overridden, "override@example.com");
+    }
+
+    #[tokio::test]
+    async fn memory_store_enclave_templates_and_strict_isolation() {
+        let store = MemorySecretStore::new();
+        let entries = [
+            ("vault://enclaves/qa/email", "qa-user@example.com"),
+            ("vault://enclaves/qa/totp", "654321"),
+            ("vault://enclaves/qa/password", "qa-super-secret-pass"),
+            ("vault://enclaves/qa/oauth/token", "oauth-bearer-val"),
+            ("vault://enclaves/qa-2/email", "qa2-user@example.com"),
+            ("vault://enclaves/qa_extra/email", "qa-extra@example.com"),
+            ("vault://enclaves/beta/beta_only", "beta-secret-val"),
+            ("vault://proxy/qa/email", "proxy-not-enclave-secret"),
+        ];
+        for (raw_ref, value) in entries {
+            store
+                .set(&VaultRef::parse(raw_ref).unwrap(), value)
+                .await
+                .unwrap();
+        }
+
+        // Strict isolation: qa-2, qa_extra, beta, and proxy scope MUST NOT bleed into qa.
+        let qa_keys = store.list_enclave_secret_keys("qa").await.unwrap();
+        assert_eq!(
+            qa_keys,
+            vec![
+                "email".to_owned(),
+                "oauth/token".to_owned(),
+                "password".to_owned(),
+                "totp".to_owned(),
+            ]
+        );
+        for secret_val in entries.iter().map(|(_, v)| *v) {
+            assert!(!qa_keys.iter().any(|k| k.contains(secret_val)));
+        }
+
+        assert!(
+            store
+                .list_enclave_secret_keys("empty-enclave")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Resolve semantic slots, nested keys, and duplicate key requests.
+        let resolved = store
+            .resolve_enclave_templates("qa", &["email", "totp", "password", "oauth/token", "email"])
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 4);
+        assert_eq!(
+            resolved.get("email").map(String::as_str),
+            Some("qa-user@example.com")
+        );
+        assert_eq!(resolved.get("totp").map(String::as_str), Some("654321"));
+        assert_eq!(
+            resolved.get("password").map(String::as_str),
+            Some("qa-super-secret-pass")
+        );
+        assert_eq!(
+            resolved.get("oauth/token").map(String::as_str),
+            Some("oauth-bearer-val")
+        );
+
+        // Empty keys slice returns an empty map for a valid enclave.
+        assert!(
+            store
+                .resolve_enclave_templates("qa", &[])
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Cross-enclave lookup fails cleanly.
+        let err = store
+            .resolve_enclave_templates("qa", &["beta_only"])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::VaultError);
+        assert!(!err.to_string().contains("beta-secret-val"));
+    }
+
+    #[tokio::test]
+    async fn env_store_enclave_templates_and_key_listing() {
+        let mut entries = BTreeMap::new();
+        entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_STAGING_QA_01_EMAIL".to_owned(),
+            "staging01@example.com".to_owned(),
+        );
+        entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_STAGING_QA_01_TOTP".to_owned(),
+            "112233".to_owned(),
+        );
+        entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_STAGING_QA_01_OAUTH_TOKEN".to_owned(),
+            "env-oauth-secret".to_owned(),
+        );
+        entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_STAGING_QA_01_".to_owned(),
+            "empty-suffix-ignored".to_owned(),
+        );
+        entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_STAGING_QA_02_EMAIL".to_owned(),
+            "staging02@example.com".to_owned(),
+        );
+        entries.insert(
+            "SAHASRA_SECRET_PROXY_EU".to_owned(),
+            "proxy-secret".to_owned(),
+        );
+
+        let env_store = EnvSecretStore::from_map(entries);
+        let keys = env_store
+            .list_enclave_secret_keys("staging-qa-01")
+            .await
+            .unwrap();
+        assert_eq!(
+            keys,
+            vec![
+                "email".to_owned(),
+                "oauth_token".to_owned(),
+                "totp".to_owned(),
+            ]
+        );
+        for forbidden in [
+            "staging01@example.com",
+            "112233",
+            "env-oauth-secret",
+            "staging02@example.com",
+        ] {
+            assert!(!keys.iter().any(|k| k.contains(forbidden)));
+        }
+
+        let resolved = env_store
+            .resolve_enclave_templates("staging-qa-01", &["email", "totp", "oauth/token"])
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.get("email").map(String::as_str),
+            Some("staging01@example.com")
+        );
+        assert_eq!(resolved.get("totp").map(String::as_str), Some("112233"));
+        assert_eq!(
+            resolved.get("oauth/token").map(String::as_str),
+            Some("env-oauth-secret")
+        );
+
+        // Custom prefix also strips properly.
+        let mut custom_entries = BTreeMap::new();
+        custom_entries.insert(
+            "CUSTOM_ENCLAVES_ALPHA_PASSWORD".to_owned(),
+            "custom-env-pw".to_owned(),
+        );
+        let custom_env = EnvSecretStore::with_prefix_and_map("custom", custom_entries);
+        assert_eq!(
+            custom_env.list_enclave_secret_keys("alpha").await.unwrap(),
+            vec!["password".to_owned()]
+        );
+
+        // Live process env store returns cleanly for an absent synthetic enclave.
+        let live_env = EnvSecretStore::new();
+        assert!(
+            live_env
+                .list_enclave_secret_keys("definitely-unused-enclave-99999")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn layered_and_dyn_secret_store_enclave_templates_and_keys() {
+        let mut env_entries = BTreeMap::new();
+        env_entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_ALPHA_EMAIL".to_owned(),
+            "env-alpha@example.com".to_owned(),
+        );
+        env_entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_ALPHA_API_KEY".to_owned(),
+            "env-alpha-api-key".to_owned(),
+        );
+        env_entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_BETA_EMAIL".to_owned(),
+            "env-beta@example.com".to_owned(),
+        );
+        let env = EnvSecretStore::from_map(env_entries);
+
+        let mem = MemorySecretStore::new();
+        mem.set(
+            &VaultRef::parse("vault://enclaves/alpha/email").unwrap(),
+            "mem-alpha-fallback@example.com",
+        )
+        .await
+        .unwrap();
+        mem.set(
+            &VaultRef::parse("vault://enclaves/alpha/totp").unwrap(),
+            "987654",
+        )
+        .await
+        .unwrap();
+        mem.set(
+            &VaultRef::parse("vault://enclaves/alpha/password").unwrap(),
+            "mem-alpha-pw",
+        )
+        .await
+        .unwrap();
+        mem.set(
+            &VaultRef::parse("vault://enclaves/beta/totp").unwrap(),
+            "000111",
+        )
+        .await
+        .unwrap();
+
+        let layered = LayeredSecretStore::env_over_memory(env, mem);
+
+        // Verify via both `&dyn SecretStore` and `Arc<dyn SecretStore>`.
+        let dyn_ref: &dyn SecretStore = &layered;
+        let merged_keys = dyn_ref.list_enclave_secret_keys("alpha").await.unwrap();
+        assert_eq!(
+            merged_keys,
+            vec![
+                "api_key".to_owned(),
+                "email".to_owned(),
+                "password".to_owned(),
+                "totp".to_owned(),
+            ]
+        );
+        for secret in [
+            "env-alpha@example.com",
+            "env-alpha-api-key",
+            "mem-alpha-fallback@example.com",
+            "987654",
+            "mem-alpha-pw",
+            "env-beta@example.com",
+            "000111",
+        ] {
+            assert!(!merged_keys.iter().any(|k| k.contains(secret)));
+        }
+
+        let dyn_arc: Arc<dyn SecretStore> = Arc::new(layered);
+        let resolved = dyn_arc
+            .resolve_enclave_templates("alpha", &["email", "totp", "password", "api_key"])
+            .await
+            .unwrap();
+        assert_eq!(
+            resolved.get("email").map(String::as_str),
+            Some("env-alpha@example.com")
+        );
+        assert_eq!(resolved.get("totp").map(String::as_str), Some("987654"));
+        assert_eq!(
+            resolved.get("password").map(String::as_str),
+            Some("mem-alpha-pw")
+        );
+        assert_eq!(
+            resolved.get("api_key").map(String::as_str),
+            Some("env-alpha-api-key")
+        );
+    }
+
+    #[tokio::test]
+    async fn enclave_secret_apis_reject_missing_and_invalid_without_leaking_values() {
+        let canary_email = "canary-email-secret-998877";
+        let canary_pw = "canary-pw-secret-445566";
+
+        let mem = MemorySecretStore::new();
+        mem.set(
+            &VaultRef::parse("vault://enclaves/qa/email").unwrap(),
+            canary_email,
+        )
+        .await
+        .unwrap();
+
+        let mut env_entries = BTreeMap::new();
+        env_entries.insert(
+            "SAHASRA_SECRET_ENCLAVES_QA_PASSWORD".to_owned(),
+            canary_pw.to_owned(),
+        );
+        let env = EnvSecretStore::from_map(env_entries);
+        let layered = LayeredSecretStore::env_over_memory(env.clone(), mem);
+
+        // Missing key error mentions metadata only, never already-resolved secret values.
+        let missing_err = layered
+            .resolve_enclave_templates("qa", &["email", "password", "missing_slot"])
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.code(), ErrorCode::VaultError);
+        let missing_msg = missing_err.to_string();
+        assert!(missing_msg.contains("missing_slot"));
+        assert!(missing_msg.contains("qa"));
+        assert!(missing_msg.contains("vault://enclaves/qa/missing_slot"));
+        assert!(!missing_msg.contains(canary_email));
+        assert!(!missing_msg.contains(canary_pw));
+
+        // Invalid key after resolved key fails with InvalidConfig and never leaks values.
+        let bad_key_err = layered
+            .resolve_enclave_templates("qa", &["email", "../escape"])
+            .await
+            .unwrap_err();
+        assert_eq!(bad_key_err.code(), ErrorCode::InvalidConfig);
+        assert!(!bad_key_err.to_string().contains(canary_email));
+        assert!(!bad_key_err.to_string().contains(canary_pw));
+
+        // Invalid enclave names rejected on both APIs (even with empty keys slice).
+        for bad_enclave in ["", "../other", "qa/sub", "-bad", "has space"] {
+            for store in [&layered as &dyn SecretStore, &env as &dyn SecretStore] {
+                assert_eq!(
+                    store
+                        .resolve_enclave_templates(bad_enclave, &[])
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::InvalidConfig
+                );
+                assert_eq!(
+                    store
+                        .list_enclave_secret_keys(bad_enclave)
+                        .await
+                        .unwrap_err()
+                        .code(),
+                    ErrorCode::InvalidConfig
+                );
+            }
+        }
+
+        // Invalid key names rejected with InvalidConfig.
+        for bad_key in [
+            "",
+            "..",
+            "../secret",
+            "a/../b",
+            "email/",
+            "/email",
+            "a//b",
+            "-bad",
+            "has space",
+        ] {
+            assert_eq!(
+                layered
+                    .resolve_enclave_templates("qa", &[bad_key])
+                    .await
+                    .unwrap_err()
+                    .code(),
+                ErrorCode::InvalidConfig
+            );
+        }
+
+        // Debug representations never leak secret values.
+        let layered_dbg = format!("{layered:?}");
+        let env_dbg = format!("{env:?}");
+        assert!(!layered_dbg.contains(canary_email));
+        assert!(!layered_dbg.contains(canary_pw));
+        assert!(!env_dbg.contains(canary_pw));
     }
 }
