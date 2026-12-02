@@ -78,7 +78,8 @@ pub struct HandsListDto {
 
 /// Generic structured response for UDS bridge commands (`create_hand`, `delete_hand`,
 /// `send_hand_input`, `hibernate_hand`, `migrate_hand`, `launch_swarm_run`,
-/// DAG workflows, enclave proxies, and RAM governor controls).
+/// DAG workflows, enclave proxies/isolation, RAM governor controls, audit export,
+/// multi-kind hands, licensing, RBAC, and cloud fleet operations).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeResponseDto {
     pub daemon_connected: bool,
@@ -158,6 +159,19 @@ fn validate_target_mode(target_mode: &str) -> Result<&'static str, String> {
         _ => Err(format!(
             "invalid target_mode `{target_mode}`: expected `eco` or `full`"
         )),
+    }
+}
+
+fn validate_audit_export_format(format: Option<String>) -> Result<&'static str, String> {
+    match format.as_deref() {
+        None => Ok("jsonl"),
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "jsonl" => Ok("jsonl"),
+            "csv" => Ok("csv"),
+            _ => Err(format!(
+                "invalid audit export format `{raw}`: expected `jsonl` or `csv`"
+            )),
+        },
     }
 }
 
@@ -881,6 +895,142 @@ fn license_status_with_client(client: &UdsClient) -> Result<Value, String> {
     }
 }
 
+fn resume_dag_run_with_client(
+    client: &UdsClient,
+    run_id: String,
+    concurrency: Option<usize>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_run_id = validate_path_segment("run_id", &run_id)?;
+    if concurrency == Some(0) {
+        return Err("concurrency must be at least 1".to_owned());
+    }
+    let mut body = Map::new();
+    if let Some(n) = concurrency {
+        body.insert("concurrency".to_owned(), Value::from(n));
+    }
+    let path = format!("/v1/dags/runs/{valid_run_id}/resume");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &Value::Object(body)))
+}
+
+fn get_engine_matrix_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.get_json::<Value>("/v1/engines"))
+}
+
+fn get_enclave_isolation_with_client(
+    client: &UdsClient,
+    enclave: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_enclave = validate_path_segment("enclave", &enclave)?;
+    let path = format!("/v1/enclaves/{valid_enclave}/isolation");
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn export_audit_chain_with_client(
+    client: &UdsClient,
+    format: Option<String>,
+    enclave: Option<String>,
+    limit: Option<usize>,
+) -> Result<BridgeResponseDto, String> {
+    let fmt = validate_audit_export_format(format)?;
+    let mut path = format!("/v1/audit/export?format={fmt}");
+
+    if let Some(enc) = clean_optional_str(enclave) {
+        let valid_enc = validate_path_segment("enclave", &enc)?;
+        if valid_enc.contains('&') || valid_enc.contains('=') {
+            return Err(format!("invalid enclave `{valid_enc}`"));
+        }
+        path.push_str("&enclave=");
+        path.push_str(valid_enc);
+    }
+    if let Some(n) = limit {
+        let clamped = n.min(MAX_AUDIT_LIMIT);
+        path.push_str("&limit=");
+        path.push_str(&clamped.to_string());
+    }
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn invoke_api_hand_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("api hand payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/hands/api/invoke", &payload))
+}
+
+fn invoke_mcp_hand_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("mcp hand payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/hands/mcp/call", &payload))
+}
+
+fn invoke_desktop_action_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("desktop action payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/hands/desktop/action", &payload))
+}
+
+fn verify_license_key_with_client(
+    client: &UdsClient,
+    license_key: String,
+) -> Result<BridgeResponseDto, String> {
+    let trimmed = license_key.trim();
+    if trimmed.is_empty() {
+        return Err("license_key must not be empty".to_owned());
+    }
+    let body = json!({ "license_key": trimmed });
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/license/verify", &body))
+}
+
+fn activate_license_key_with_client(
+    client: &UdsClient,
+    license_key: String,
+) -> Result<BridgeResponseDto, String> {
+    let trimmed = license_key.trim();
+    if trimmed.is_empty() {
+        return Err("license_key must not be empty".to_owned());
+    }
+    let body = json!({ "license_key": trimmed });
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/license/activate", &body))
+}
+
+fn get_rbac_status_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.get_json::<Value>("/v1/rbac/status"))
+}
+
+fn get_fleet_snapshot_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.get_json::<Value>("/v1/fleet/nodes"))
+}
+
+fn register_fleet_node_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("fleet node payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/fleet/nodes", &payload))
+}
+
 #[tauri::command]
 fn daemon_health() -> Result<DaemonHealthDto, String> {
     daemon_health_with_client(&UdsClient::from_env())
@@ -1023,6 +1173,70 @@ fn license_status() -> Result<Value, String> {
     license_status_with_client(&UdsClient::from_env())
 }
 
+#[tauri::command]
+fn resume_dag_run(run_id: String, concurrency: Option<usize>) -> Result<BridgeResponseDto, String> {
+    resume_dag_run_with_client(&UdsClient::from_env(), run_id, concurrency)
+}
+
+#[tauri::command]
+fn get_engine_matrix() -> Result<BridgeResponseDto, String> {
+    get_engine_matrix_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn get_enclave_isolation(enclave: String) -> Result<BridgeResponseDto, String> {
+    get_enclave_isolation_with_client(&UdsClient::from_env(), enclave)
+}
+
+#[tauri::command]
+fn export_audit_chain(
+    format: Option<String>,
+    enclave: Option<String>,
+    limit: Option<usize>,
+) -> Result<BridgeResponseDto, String> {
+    export_audit_chain_with_client(&UdsClient::from_env(), format, enclave, limit)
+}
+
+#[tauri::command]
+fn invoke_api_hand(payload: Value) -> Result<BridgeResponseDto, String> {
+    invoke_api_hand_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn invoke_mcp_hand(payload: Value) -> Result<BridgeResponseDto, String> {
+    invoke_mcp_hand_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn invoke_desktop_action(payload: Value) -> Result<BridgeResponseDto, String> {
+    invoke_desktop_action_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn verify_license_key(license_key: String) -> Result<BridgeResponseDto, String> {
+    verify_license_key_with_client(&UdsClient::from_env(), license_key)
+}
+
+#[tauri::command]
+fn activate_license_key(license_key: String) -> Result<BridgeResponseDto, String> {
+    activate_license_key_with_client(&UdsClient::from_env(), license_key)
+}
+
+#[tauri::command]
+fn get_rbac_status() -> Result<BridgeResponseDto, String> {
+    get_rbac_status_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn get_fleet_snapshot() -> Result<BridgeResponseDto, String> {
+    get_fleet_snapshot_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn register_fleet_node(payload: Value) -> Result<BridgeResponseDto, String> {
+    register_fleet_node_with_client(&UdsClient::from_env(), payload)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
@@ -1045,6 +1259,18 @@ pub fn run() {
         enforce_ram_governor,
         list_audit_events,
         license_status,
+        resume_dag_run,
+        get_engine_matrix,
+        get_enclave_isolation,
+        export_audit_chain,
+        invoke_api_hand,
+        invoke_mcp_hand,
+        invoke_desktop_action,
+        verify_license_key,
+        activate_license_key,
+        get_rbac_status,
+        get_fleet_snapshot,
+        register_fleet_node,
     ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -2318,5 +2544,861 @@ mod tests {
             enforce_ram_governor_with_client(&sock503.client(), Some(false), None).unwrap_err();
         let _ = handle.join().unwrap();
         assert!(err503.contains("eviction sweep already in progress"));
+    }
+
+    #[test]
+    fn resume_dag_run_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("dagresbad");
+        for bad in INVALID_PATH_SEGMENTS
+            .into_iter()
+            .chain(["dag 1", "dag\n1", "dag\t1"])
+        {
+            assert!(
+                resume_dag_run_with_client(&missing.client(), bad.to_owned(), None).is_err(),
+                "expected run_id `{bad}` to be rejected"
+            );
+        }
+
+        let zero_err = resume_dag_run_with_client(&missing.client(), "dag_42".to_owned(), Some(0))
+            .unwrap_err();
+        assert_eq!(zero_err, "concurrency must be at least 1");
+
+        // Online forwarding with explicit concurrency
+        let sock = TestSocket::new("dagres1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"dag_42","status":"running","resumed_from_checkpoint":true,"concurrency":4},"error":null}"#,
+        );
+        let res = resume_dag_run_with_client(&sock.client(), "dag_42".to_owned(), Some(4)).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/dags/runs/dag_42/resume HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({ "concurrency": 4 })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["run_id"], "dag_42");
+        assert_eq!(data["status"], "running");
+
+        // Online forwarding with default concurrency (None -> {})
+        let sock2 = TestSocket::new("dagres2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"dag_42","status":"completed"},"error":null}"#,
+        );
+        let res2 = resume_dag_run_with_client(&sock2.client(), "dag_42".to_owned(), None).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/dags/runs/dag_42/resume HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), json!({}));
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert_eq!(res2.data.unwrap()["status"], "completed");
+
+        // Offline fallback
+        let offline =
+            resume_dag_run_with_client(&missing.client(), "dag_42".to_owned(), Some(2)).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock409 = TestSocket::new("dagres409");
+        let handle = serve_once(
+            &sock409,
+            "409 Conflict",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_RESUMABLE","message":"dag run already completed","retryable":false}}"#,
+        );
+        let err409 =
+            resume_dag_run_with_client(&sock409.client(), "dag_42".to_owned(), None).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err409.contains("dag run already completed"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("dagres500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"CHECKPOINT_IO","message":"failed to restore checkpoint","retryable":true}}"#,
+        );
+        let err500 = resume_dag_run_with_client(&sock500.client(), "dag_42".to_owned(), Some(2))
+            .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("failed to restore checkpoint"));
+    }
+
+    #[test]
+    fn get_engine_matrix_forwards_handles_offline_and_errors() {
+        let sock = TestSocket::new("eng1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"host_os":"macos","host_arch":"aarch64","default_full_engine":"chromium","default_eco_engine":"native_http_eco","entries":[{"engine_id":"native_http_eco","engine":null,"engine_mode":"eco","available":true,"built_in":true,"byob_agpl_external":false},{"engine_id":"lightpanda","engine":"lightpanda","engine_mode":"eco","available":false,"built_in":false,"byob_agpl_external":true}]},"error":null}"#,
+        );
+        let res = get_engine_matrix_with_client(&sock.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/engines HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["default_full_engine"], "chromium");
+        assert_eq!(data["entries"][1]["byob_agpl_external"], true);
+
+        // Offline fallback
+        let missing = TestSocket::new("engoff");
+        let offline = get_engine_matrix_with_client(&missing.client()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock403 = TestSocket::new("eng403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"FORBIDDEN","message":"engine probe denied","retryable":false}}"#,
+        );
+        let err403 = get_engine_matrix_with_client(&sock403.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("engine probe denied"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("eng500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"PROBE_FAILED","message":"engine matrix discovery crashed","retryable":true}}"#,
+        );
+        let err500 = get_engine_matrix_with_client(&sock500.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("engine matrix discovery crashed"));
+    }
+
+    #[test]
+    fn get_enclave_isolation_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("isobad");
+        for bad in INVALID_PATH_SEGMENTS
+            .into_iter()
+            .chain(["enc 1", "enc\n1", "enc\t1"])
+        {
+            assert!(
+                get_enclave_isolation_with_client(&missing.client(), bad.to_owned()).is_err(),
+                "expected enclave `{bad}` to be rejected"
+            );
+        }
+
+        // Online 200 OK
+        let sock = TestSocket::new("iso1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"research","os":"macos","arch":"aarch64","isolation_level":"l2","routing_mode":"proxy","strict_isolation":true,"preflight_passed":true},"error":null}"#,
+        );
+        let res = get_enclave_isolation_with_client(&sock.client(), "research".to_owned()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/enclaves/research/isolation HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["enclave"], "research");
+        assert_eq!(data["isolation_level"], "l2");
+        assert_eq!(data["preflight_passed"], true);
+
+        // Offline fallback
+        let offline =
+            get_enclave_isolation_with_client(&missing.client(), "research".to_owned()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock404 = TestSocket::new("iso404");
+        let handle = serve_once(
+            &sock404,
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"enclave not configured","retryable":false}}"#,
+        );
+        let err404 =
+            get_enclave_isolation_with_client(&sock404.client(), "ghost".to_owned()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err404.contains("enclave not configured"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("iso500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"ISOLATION_PROBE","message":"nftables capability probe failed","retryable":true}}"#,
+        );
+        let err500 = get_enclave_isolation_with_client(&sock500.client(), "research".to_owned())
+            .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("nftables capability probe failed"));
+    }
+
+    #[test]
+    fn export_audit_chain_validates_normalizes_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("audexpbad");
+        for bad_fmt in ["", "   ", "json", "xml", "yaml", "parquet", "jsonl2"] {
+            assert!(
+                export_audit_chain_with_client(
+                    &missing.client(),
+                    Some(bad_fmt.to_owned()),
+                    None,
+                    None
+                )
+                .is_err(),
+                "expected format `{bad_fmt}` to be rejected"
+            );
+        }
+
+        for bad_enclave in [
+            ".",
+            "../etc",
+            "a..b",
+            "enc/extra",
+            "enc\\extra",
+            "enc?force=1",
+            "enc#frag",
+            "enc%20x",
+            "enc 1",
+            "enc\n1",
+            "enc&limit=1",
+            "enc=1",
+        ] {
+            assert!(
+                export_audit_chain_with_client(
+                    &missing.client(),
+                    Some("jsonl".to_owned()),
+                    Some(bad_enclave.to_owned()),
+                    None,
+                )
+                .is_err(),
+                "expected enclave `{bad_enclave}` to be rejected"
+            );
+        }
+
+        // Online default args: format defaults to jsonl, no enclave/limit query params
+        let sock1 = TestSocket::new("audexp1");
+        let handle = serve_once(
+            &sock1,
+            "200 OK",
+            r#"{"ok":true,"data":{"format":"jsonl","enclave":null,"entry_count":2,"chain_valid":true,"head_hash":"abcd1234"},"error":null}"#,
+        );
+        let res1 = export_audit_chain_with_client(&sock1.client(), None, None, None).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/audit/export?format=jsonl HTTP/1.1");
+        assert!(res1.daemon_connected);
+        assert!(res1.ok);
+        assert_eq!(res1.data.unwrap()["chain_valid"], true);
+
+        // Online normalized format + trimmed enclave + limit
+        let sock2 = TestSocket::new("audexp2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"format":"csv","enclave":"work","entry_count":10,"chain_valid":true},"error":null}"#,
+        );
+        let res2 = export_audit_chain_with_client(
+            &sock2.client(),
+            Some("  CSV  ".to_owned()),
+            Some("  work  ".to_owned()),
+            Some(50),
+        )
+        .unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(
+            req_line,
+            "GET /v1/audit/export?format=csv&enclave=work&limit=50 HTTP/1.1"
+        );
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert_eq!(res2.data.unwrap()["format"], "csv");
+
+        // Online blank enclave omitted + limit clamped to MAX_AUDIT_LIMIT
+        let sock3 = TestSocket::new("audexp3");
+        let handle = serve_once(
+            &sock3,
+            "200 OK",
+            r#"{"ok":true,"data":{"format":"jsonl","enclave":null,"entry_count":1000,"chain_valid":true},"error":null}"#,
+        );
+        let res3 = export_audit_chain_with_client(
+            &sock3.client(),
+            Some(" JSONL ".to_owned()),
+            Some("   ".to_owned()),
+            Some(MAX_AUDIT_LIMIT + 500),
+        )
+        .unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(
+            req_line,
+            format!("GET /v1/audit/export?format=jsonl&limit={MAX_AUDIT_LIMIT} HTTP/1.1")
+        );
+        assert!(res3.daemon_connected);
+        assert!(res3.ok);
+
+        // Offline fallback
+        let offline = export_audit_chain_with_client(
+            &missing.client(),
+            Some("csv".to_owned()),
+            Some("research".to_owned()),
+            Some(25),
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock400 = TestSocket::new("audexp400");
+        let handle = serve_once(
+            &sock400,
+            "400 Bad Request",
+            r#"{"ok":false,"data":null,"error":{"code":"INVALID_QUERY","message":"unsupported export filter","retryable":false}}"#,
+        );
+        let err400 =
+            export_audit_chain_with_client(&sock400.client(), None, None, None).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err400.contains("unsupported export filter"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("audexp500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"CHAIN_READ","message":"audit sqlite ledger locked","retryable":true}}"#,
+        );
+        let err500 =
+            export_audit_chain_with_client(&sock500.client(), Some("csv".to_owned()), None, None)
+                .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("audit sqlite ledger locked"));
+    }
+
+    #[test]
+    fn invoke_api_hand_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("apibad");
+        for bad_payload in [json!([]), json!("GET"), json!(42), json!(true), Value::Null] {
+            let err = invoke_api_hand_with_client(&missing.client(), bad_payload).unwrap_err();
+            assert_eq!(err, "api hand payload must be a JSON object");
+        }
+
+        // Online forwarding
+        let sock = TestSocket::new("api1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"api_h1","enclave":"work","method":"POST","url":"https://api.example.com/graphql","status_code":200,"body_json":{"viewer":"ops"},"truncated":false,"latency_ms":18},"error":null}"#,
+        );
+        let payload = json!({
+            "enclave": "work",
+            "method": "POST",
+            "url": "https://api.example.com/graphql",
+            "graphql_query": "{ viewer { login } }",
+        });
+        let res = invoke_api_hand_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/api/invoke HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["hand_id"], "api_h1");
+        assert_eq!(data["status_code"], 200);
+
+        // Offline fallback
+        let offline = invoke_api_hand_with_client(&missing.client(), payload).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock403 = TestSocket::new("api403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"destination host blocked by enclave egress policy","retryable":false}}"#,
+        );
+        let err403 = invoke_api_hand_with_client(
+            &sock403.client(),
+            json!({ "enclave": "work", "method": "GET", "url": "https://blocked.invalid" }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("destination host blocked by enclave egress policy"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock502 = TestSocket::new("api502");
+        let handle = serve_once(
+            &sock502,
+            "502 Bad Gateway",
+            r#"{"ok":false,"data":null,"error":{"code":"UPSTREAM_ERROR","message":"upstream TLS handshake failed","retryable":true}}"#,
+        );
+        let err502 = invoke_api_hand_with_client(
+            &sock502.client(),
+            json!({ "enclave": "work", "method": "GET", "url": "https://api.example.com/health" }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err502.contains("upstream TLS handshake failed"));
+    }
+
+    #[test]
+    fn invoke_desktop_action_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("deskbad");
+        for bad_payload in [
+            json!([]),
+            json!("list_windows"),
+            json!(7),
+            json!(false),
+            Value::Null,
+        ] {
+            let err =
+                invoke_desktop_action_with_client(&missing.client(), bad_payload).unwrap_err();
+            assert_eq!(err, "desktop action payload must be a JSON object");
+        }
+
+        // Online forwarding
+        let sock = TestSocket::new("desk1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"desk_h1","action_kind":"list_windows","ok":true,"summary":"enumerated 1 window","windows":[{"window_id":"w1","app_name":"Terminal","title":"zsh","bounds":{"x":0,"y":0,"width":1200,"height":800},"focused":true}],"latency_ms":6},"error":null}"#,
+        );
+        let payload = json!({
+            "enclave": "work",
+            "action": { "kind": "list_windows" },
+            "approved": false,
+        });
+        let res = invoke_desktop_action_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/desktop/action HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["action_kind"], "list_windows");
+        assert_eq!(data["windows"][0]["app_name"], "Terminal");
+
+        // Offline fallback
+        let offline = invoke_desktop_action_with_client(&missing.client(), payload).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock403 = TestSocket::new("desk403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"SUPERVISION_REQUIRED","message":"desktop mutation requires operator approval","retryable":false}}"#,
+        );
+        let err403 = invoke_desktop_action_with_client(
+            &sock403.client(),
+            json!({ "enclave": "work", "action": { "kind": "click", "x": 10, "y": 20, "button": "left" }, "approved": false }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("desktop mutation requires operator approval"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("desk500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"AX_UNAVAILABLE","message":"accessibility bridge disconnected","retryable":true}}"#,
+        );
+        let err500 = invoke_desktop_action_with_client(
+            &sock500.client(),
+            json!({ "enclave": "work", "action": { "kind": "list_windows" } }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("accessibility bridge disconnected"));
+    }
+
+    #[test]
+    fn verify_license_key_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("licvbad");
+        for bad_key in ["", "   ", "\t\n\r"] {
+            let err =
+                verify_license_key_with_client(&missing.client(), bad_key.to_owned()).unwrap_err();
+            assert_eq!(err, "license_key must not be empty");
+        }
+
+        // Online forwarding trims key
+        let sock = TestSocket::new("licv1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"valid":true,"activated":false,"edition":"pro","license_id":"lic_pro_01","seats":1,"offline_verified":true},"error":null}"#,
+        );
+        let res =
+            verify_license_key_with_client(&sock.client(), "  SHSR-PRO-2026-VALID  \n".to_owned())
+                .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/license/verify HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({ "license_key": "SHSR-PRO-2026-VALID" })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["valid"], true);
+        assert_eq!(data["edition"], "pro");
+
+        // Offline fallback
+        let offline =
+            verify_license_key_with_client(&missing.client(), "SHSR-PRO-2026-VALID".to_owned())
+                .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock400 = TestSocket::new("licv400");
+        let handle = serve_once(
+            &sock400,
+            "400 Bad Request",
+            r#"{"ok":false,"data":null,"error":{"code":"INVALID_SIGNATURE","message":"ed25519 license signature mismatch","retryable":false}}"#,
+        );
+        let err400 = verify_license_key_with_client(&sock400.client(), "SHSR-BAD-SIG".to_owned())
+            .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err400.contains("ed25519 license signature mismatch"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("licv500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"KEYRING_ERROR","message":"verifier public key unavailable","retryable":true}}"#,
+        );
+        let err500 =
+            verify_license_key_with_client(&sock500.client(), "SHSR-PRO-2026-VALID".to_owned())
+                .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("verifier public key unavailable"));
+    }
+
+    #[test]
+    fn activate_license_key_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("licabad");
+        for bad_key in ["", "   ", "\n\t"] {
+            let err = activate_license_key_with_client(&missing.client(), bad_key.to_owned())
+                .unwrap_err();
+            assert_eq!(err, "license_key must not be empty");
+        }
+
+        // Online forwarding trims key
+        let sock = TestSocket::new("lica1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"valid":true,"activated":true,"edition":"team","license_id":"lic_team_07","seats":10,"offline_verified":true},"error":null}"#,
+        );
+        let res = activate_license_key_with_client(
+            &sock.client(),
+            "  SAHASRA-LIC-V1.payload.sig  ".to_owned(),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/license/activate HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({ "license_key": "SAHASRA-LIC-V1.payload.sig" })
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["activated"], true);
+        assert_eq!(data["edition"], "team");
+
+        // Offline fallback
+        let offline = activate_license_key_with_client(
+            &missing.client(),
+            "SAHASRA-LIC-V1.payload.sig".to_owned(),
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock422 = TestSocket::new("lica422");
+        let handle = serve_once(
+            &sock422,
+            "422 Unprocessable Entity",
+            r#"{"ok":false,"data":null,"error":{"code":"LICENSE_EXPIRED","message":"license key expired on 2025-12-31","retryable":false}}"#,
+        );
+        let err422 = activate_license_key_with_client(&sock422.client(), "SHSR-EXPIRED".to_owned())
+            .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err422.contains("license key expired on 2025-12-31"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("lica500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"STORAGE_ERROR","message":"failed to persist license file","retryable":true}}"#,
+        );
+        let err500 = activate_license_key_with_client(
+            &sock500.client(),
+            "SAHASRA-LIC-V1.payload.sig".to_owned(),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("failed to persist license file"));
+    }
+
+    #[test]
+    fn get_rbac_status_forwards_handles_offline_and_errors() {
+        let sock = TestSocket::new("rbac1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"enabled":true,"edition":"team","fallback_local_community":false,"active_principal":"ops-lead","active_role":"admin","token_count":3,"active_token_count":2},"error":null}"#,
+        );
+        let res = get_rbac_status_with_client(&sock.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/rbac/status HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["enabled"], true);
+        assert_eq!(data["active_role"], "admin");
+
+        // Offline fallback
+        let missing = TestSocket::new("rbacoff");
+        let offline = get_rbac_status_with_client(&missing.client()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock401 = TestSocket::new("rbac401");
+        let handle = serve_once(
+            &sock401,
+            "401 Unauthorized",
+            r#"{"ok":false,"data":null,"error":{"code":"UNAUTHORIZED","message":"bearer token revoked","retryable":false}}"#,
+        );
+        let err401 = get_rbac_status_with_client(&sock401.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err401.contains("bearer token revoked"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("rbac500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"RBAC_STORE","message":"token registry corrupted","retryable":true}}"#,
+        );
+        let err500 = get_rbac_status_with_client(&sock500.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("token registry corrupted"));
+    }
+
+    #[test]
+    fn get_fleet_snapshot_forwards_handles_offline_and_errors() {
+        let sock = TestSocket::new("fleet1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"overflow_mode":"hybrid","total_nodes":2,"healthy_nodes":2,"total_ram_mb":32768,"used_ram_mb":8192,"total_active_hands":14,"nodes":[{"node_id":"us-west-1a","region":"us-west-1"}]},"error":null}"#,
+        );
+        let res = get_fleet_snapshot_with_client(&sock.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/fleet/nodes HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["total_nodes"], 2);
+        assert_eq!(data["nodes"][0]["node_id"], "us-west-1a");
+
+        // Offline fallback
+        let missing = TestSocket::new("fleetoff");
+        let offline = get_fleet_snapshot_with_client(&missing.client()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock403 = TestSocket::new("fleet403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"ENTITLEMENT_REQUIRED","message":"cloud overflow requires Team or Enterprise edition","retryable":false}}"#,
+        );
+        let err403 = get_fleet_snapshot_with_client(&sock403.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("cloud overflow requires Team or Enterprise edition"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock503 = TestSocket::new("fleet503");
+        let handle = serve_once(
+            &sock503,
+            "503 Service Unavailable",
+            r#"{"ok":false,"data":null,"error":{"code":"FLEET_SYNC","message":"control plane heartbeat store unavailable","retryable":true}}"#,
+        );
+        let err503 = get_fleet_snapshot_with_client(&sock503.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err503.contains("control plane heartbeat store unavailable"));
+    }
+
+    #[test]
+    fn register_fleet_node_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("fregbad");
+        for bad_payload in [
+            json!([]),
+            json!("node-1"),
+            json!(123),
+            json!(true),
+            Value::Null,
+        ] {
+            let err = register_fleet_node_with_client(&missing.client(), bad_payload).unwrap_err();
+            assert_eq!(err, "fleet node payload must be a JSON object");
+        }
+
+        // Online forwarding
+        let sock = TestSocket::new("freg1");
+        let handle = serve_once(
+            &sock,
+            "201 Created",
+            r#"{"ok":true,"data":{"overflow_mode":"hybrid","total_nodes":3,"healthy_nodes":3,"nodes":[{"node_id":"ap-sg-1","region":"ap-southeast-1"}]},"error":null}"#,
+        );
+        let payload = json!({
+            "node_id": "ap-sg-1",
+            "region": "ap-southeast-1",
+            "endpoint_url": "https://sg-1.fleet.example.internal",
+            "total_ram_mb": 16384,
+            "max_hands": 24,
+        });
+        let res = register_fleet_node_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/fleet/nodes HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["total_nodes"], 3);
+        assert_eq!(data["nodes"][0]["node_id"], "ap-sg-1");
+
+        // Offline fallback
+        let offline = register_fleet_node_with_client(&missing.client(), payload).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock409 = TestSocket::new("freg409");
+        let handle = serve_once(
+            &sock409,
+            "409 Conflict",
+            r#"{"ok":false,"data":null,"error":{"code":"INVALID_NODE","message":"endpoint_url must use https scheme","retryable":false}}"#,
+        );
+        let err409 = register_fleet_node_with_client(
+            &sock409.client(),
+            json!({ "node_id": "bad-node", "endpoint_url": "http://insecure" }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err409.contains("endpoint_url must use https scheme"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("freg500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"FLEET_WRITE","message":"failed to persist fleet node registration","retryable":true}}"#,
+        );
+        let err500 = register_fleet_node_with_client(
+            &sock500.client(),
+            json!({ "node_id": "ap-sg-1", "region": "ap-southeast-1" }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("failed to persist fleet node registration"));
+    }
+
+    #[test]
+    fn invoke_mcp_hand_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("mcpbad");
+        for bad_payload in [
+            json!([]),
+            json!("call"),
+            json!(99),
+            json!(false),
+            Value::Null,
+        ] {
+            let err = invoke_mcp_hand_with_client(&missing.client(), bad_payload).unwrap_err();
+            assert_eq!(err, "mcp hand payload must be a JSON object");
+        }
+
+        // Online forwarding to canonical POST /v1/hands/mcp/call
+        let sock = TestSocket::new("mcp1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"mcp_1","tool_name":"list_directory","is_error":false,"content":[{"type":"text","text":"ok"}],"latency_ms":14},"error":null}"#,
+        );
+        let payload = json!({
+            "enclave": "work",
+            "server_command": "npx",
+            "server_args": ["-y", "@modelcontextprotocol/server-filesystem"],
+            "tool_name": "list_directory",
+            "arguments": { "path": "." },
+            "allowed_tools": ["list_directory"],
+        });
+        let res = invoke_mcp_hand_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/mcp/call HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["hand_id"], "mcp_1");
+
+        // Offline fallback
+        let offline = invoke_mcp_hand_with_client(&missing.client(), payload.clone()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP error propagation
+        let sock403 = TestSocket::new("mcp403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"tool not in allowlist","retryable":false}}"#,
+        );
+        let err403 = invoke_mcp_hand_with_client(&sock403.client(), payload).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("tool not in allowlist"));
     }
 }

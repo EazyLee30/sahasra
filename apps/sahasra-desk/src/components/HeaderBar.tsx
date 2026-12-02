@@ -36,6 +36,7 @@ export interface HeaderBarProps {
   onOpenEventTimeline: () => void;
   onOpenDagDrawer: () => void;
   onOpenEngineProxyDrawer: () => void;
+  onOpenEcosystemDrawer: () => void;
   onOpenGovernor?: () => void;
 }
 
@@ -119,6 +120,7 @@ export function HeaderBar({
   onOpenEventTimeline,
   onOpenDagDrawer,
   onOpenEngineProxyDrawer,
+  onOpenEcosystemDrawer,
   onOpenGovernor,
 }: HeaderBarProps) {
   const usedMb = governorStatus ? governorStatus.used_mb : health.ram_budget.used_mb;
@@ -330,6 +332,16 @@ export function HeaderBar({
             >
               {activeProxyCount}
             </span>
+          </button>
+
+          <button
+            type="button"
+            className="btn btn--xs header-action-btn"
+            onClick={onOpenEcosystemDrawer}
+            title="Open Phase 5–7 Ecosystem, Isolation, Multi-Kind Hands & Commercial Plane"
+          >
+            <span>Ecosystem</span>
+            <span className="header-count-badge">P5–7</span>
           </button>
 
           <button

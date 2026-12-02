@@ -19,6 +19,7 @@ export interface DagWorkflowDrawerProps {
     approved: boolean,
     note: string
   ) => Promise<void> | void;
+  onResumeRun?: (runId: string, concurrency?: number) => Promise<void> | void;
 }
 
 function connectionModeLabel(mode: ConnectionMode): string {
@@ -102,12 +103,14 @@ export function DagWorkflowDrawer({
   onRefresh,
   onStartDemoDag,
   onDecideApproval,
+  onResumeRun,
 }: DagWorkflowDrawerProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null);
   const [workflowNameInput, setWorkflowNameInput] = useState('');
   const [gateNotes, setGateNotes] = useState<Record<string, string>>({});
   const [refreshing, setRefreshing] = useState(false);
   const [launching, setLaunching] = useState(false);
+  const [resumingRunId, setResumingRunId] = useState<string | null>(null);
   const [decidingKey, setDecidingKey] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -167,7 +170,7 @@ export function DagWorkflowDrawer({
     return null;
   }
 
-  const isGlobalBusy = busy || refreshing || launching;
+  const isGlobalBusy = busy || refreshing || launching || resumingRunId !== null;
 
   const handleRefresh = async () => {
     if (refreshing || busy) {
@@ -205,6 +208,23 @@ export function DagWorkflowDrawer({
   const handleQuickLaunchSubmit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     void handleStartDag(workflowNameInput);
+  };
+
+  const handleResumeRun = async (runId: string) => {
+    if (!onResumeRun || resumingRunId !== null || busy || decidingKey !== null) {
+      return;
+    }
+    setActionError(null);
+    setResumingRunId(runId);
+    try {
+      await onResumeRun(runId);
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to resume DAG run from checkpoint.'
+      );
+    } finally {
+      setResumingRunId(null);
+    }
   };
 
   const handleDecide = async (runId: string, nodeId: string, approved: boolean) => {
@@ -373,6 +393,28 @@ export function DagWorkflowDrawer({
                     </span>
                   )}
                 </div>
+
+                {onResumeRun &&
+                  (selectedRun.status === 'failed' ||
+                    selectedRun.status === 'paused_for_approval') && (
+                    <div className="dag-resume-row">
+                      <span className="dag-progress-text">
+                        {selectedRun.status === 'failed'
+                          ? 'Checkpoint persisted for succeeded waves — resume to retry failed/pending nodes.'
+                          : 'Run paused at approval checkpoint — resume once gates are cleared or retry stalled wave.'}
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn--xs btn--jade"
+                        onClick={() => {
+                          void handleResumeRun(selectedRun.run_id);
+                        }}
+                        disabled={isGlobalBusy || decidingKey !== null}
+                      >
+                        {resumingRunId === selectedRun.run_id ? 'Resuming…' : 'Resume Checkpoint'}
+                      </button>
+                    </div>
+                  )}
 
                 <form className="dag-quick-launch" onSubmit={handleQuickLaunchSubmit}>
                   <input

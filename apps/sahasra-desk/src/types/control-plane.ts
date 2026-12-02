@@ -641,3 +641,311 @@ export interface RamGovernorEnforceResponseDto {
   enforced_at: string;
   status: RamGovernorStatusDto;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 5–7 Ecosystem & Commercial Plane DTOs (Wave D `/v1` contract)
+// ---------------------------------------------------------------------------
+
+export type BrowserEngineId =
+  | 'chromium'
+  | 'obscura'
+  | 'moli'
+  | 'lightpanda'
+  | 'camoufox';
+
+export type DiscoverySourceDto =
+  | 'env_override'
+  | 'config_override'
+  | 'standard_path'
+  | 'path_lookup';
+
+export interface EngineMatrixEntryDto {
+  engine_id: string;
+  engine: BrowserEngineId | null;
+  engine_mode: 'full' | 'eco';
+  available: boolean;
+  built_in: boolean;
+  byob_agpl_external: boolean;
+  binary_path: string | null;
+  discovery_source: DiscoverySourceDto | null;
+  license: string;
+  supports_zero_restart_takeover: boolean;
+  cold_start_class: string;
+  notes: string;
+}
+
+export interface EngineMatrixReportDto {
+  host_os: string;
+  host_arch: string;
+  default_full_engine: string;
+  default_eco_engine: string;
+  entries: EngineMatrixEntryDto[];
+}
+
+export type IsolationLevelDto = 'l1' | 'l2' | 'l3' | 'l3_linux' | 'l3_container';
+
+export type L3IsolationBackendDto =
+  | 'linux_net_ns_nftables'
+  | 'mac_os_network_extension'
+  | 'windows_wfp'
+  | 'unsupported';
+
+export type PreflightCheckStatusDto = 'pass' | 'warn' | 'fail';
+
+export interface PreflightCheckItemDto {
+  id: string;
+  status: PreflightCheckStatusDto;
+  message: string;
+  remediation: string | null;
+}
+
+export interface LeakCheckAssertionDto {
+  id: string;
+  description: string;
+  expected_outcome: string;
+  verification_command: string;
+  requires_kernel_boundary: boolean;
+}
+
+export interface L3CapabilityProbeDto {
+  os: string;
+  arch: string;
+  backend: L3IsolationBackendDto;
+  kernel_enforcement_ready: boolean;
+  requires_privileged_helper: boolean;
+  unprivileged_userns_available: boolean | null;
+  nft_binary_available: boolean;
+  unshare_binary_available: boolean;
+  container_runtime_available: string | null;
+  advisory_notes: string[];
+}
+
+export interface MacOsAdvisorySpecDto {
+  network_extension_class: string;
+  requires_apple_entitlement: boolean;
+  pf_anchor_name: string;
+  pf_anchor_rules: string;
+  leak_check_assertions: LeakCheckAssertionDto[];
+}
+
+export interface L3IsolationPlanDto {
+  enclave_name: string;
+  isolation_level: IsolationLevelDto;
+  routing_mode: 'direct' | 'proxy';
+  strict_isolation: boolean;
+  backend: L3IsolationBackendDto;
+  loopback_proxy_addr: string;
+  linux_nftables_table: string;
+  linux_nftables_ruleset: string;
+  linux_unshare_args: string[];
+  macos_advisory: MacOsAdvisorySpecDto;
+  windows_wfp_advisory: string | null;
+}
+
+export interface EnclaveIsolationReportDto {
+  enclave: string;
+  os: string;
+  arch: string;
+  isolation_level: IsolationLevelDto;
+  routing_mode: 'direct' | 'proxy';
+  strict_isolation: boolean;
+  preflight_passed: boolean;
+  capabilities: L3CapabilityProbeDto;
+  preflight_items: PreflightCheckItemDto[];
+  plan: L3IsolationPlanDto;
+}
+
+export type AuditExportFormat = 'jsonl' | 'csv';
+
+export interface AuditExportResponseDto {
+  format: AuditExportFormat;
+  enclave: string | null;
+  entry_count: number;
+  chain_valid: boolean;
+  genesis_prev_hash: string;
+  head_hash: string | null;
+  first_timestamp: string | null;
+  last_timestamp: string | null;
+  failures: Array<{
+    index: number;
+    sequence: number;
+    kind: string;
+    detail: string;
+  }>;
+  content: string;
+  exported_at: string;
+}
+
+export type ApiHttpMethodDto = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HEAD';
+
+export interface ApiHandInvokeRequestDto {
+  enclave: string;
+  hand_id?: string;
+  method: ApiHttpMethodDto;
+  url: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  graphql_query?: string | null;
+  graphql_variables?: unknown;
+  timeout_ms?: number;
+  max_response_bytes?: number;
+}
+
+export interface ApiResponseResultDto {
+  hand_id: string;
+  enclave: string;
+  method: ApiHttpMethodDto;
+  url: string;
+  status_code: number;
+  headers: Record<string, string>;
+  body_text: string;
+  body_json: unknown | null;
+  truncated: boolean;
+  latency_ms: number;
+}
+
+export interface McpToolInvokeRequestDto {
+  enclave: string;
+  hand_id?: string;
+  server_command: string;
+  server_args?: string[];
+  tool_name: string;
+  arguments?: Record<string, unknown>;
+  allowed_tools?: string[];
+  mock?: boolean;
+  request_timeout_ms?: number;
+}
+
+export interface McpToolCallResultDto {
+  hand_id: string;
+  enclave: string;
+  tool_name: string;
+  is_error: boolean;
+  content: unknown;
+  latency_ms: number;
+  simulated?: boolean;
+}
+
+export interface DesktopRectDto {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface DesktopWindowInfoDto {
+  window_id: string;
+  app_name: string;
+  title: string;
+  bounds: DesktopRectDto;
+  focused: boolean;
+}
+
+export type DesktopActionSpecDto =
+  | { kind: 'list_windows' }
+  | { kind: 'focus_window'; app_name: string }
+  | { kind: 'click'; x: number; y: number; button: string }
+  | { kind: 'type_text'; text: string }
+  | { kind: 'press_key'; key: string; modifiers?: string[] }
+  | { kind: 'read_accessibility_tree'; app_name: string; max_depth: number };
+
+export interface DesktopActionInvokeRequestDto {
+  enclave: string;
+  hand_id?: string;
+  action: DesktopActionSpecDto;
+  approved?: boolean;
+  use_mock?: boolean;
+}
+
+export interface DesktopActionResultDto {
+  hand_id: string;
+  action_kind: string;
+  ok: boolean;
+  summary: string;
+  windows: DesktopWindowInfoDto[];
+  data: unknown;
+  latency_ms: number;
+}
+
+export interface LicenseVerifyResponseDto {
+  valid: boolean;
+  activated: boolean;
+  edition: Edition;
+  license_id: string | null;
+  holder: string | null;
+  seats: number;
+  issued_at: string | null;
+  expires_at: string | null;
+  major_version_cap: number | null;
+  enabled_features: string[];
+  license_path: string | null;
+  message: string;
+  offline_verified: boolean;
+}
+
+export type RbacRoleDto = 'viewer' | 'operator' | 'admin' | 'owner';
+
+export interface RbacTokenSummaryDto {
+  token_id: string;
+  principal: string;
+  role: RbacRoleDto;
+  allowed_enclaves: string[];
+  created_at: string;
+  expires_at: string | null;
+  revoked: boolean;
+}
+
+export interface RbacStatusDto {
+  enabled: boolean;
+  mode?: 'local_uid' | 'bearer_rbac';
+  edition: Edition;
+  fallback_local_community: boolean;
+  active_principal: string;
+  active_role: RbacRoleDto;
+  token_count: number;
+  active_token_count: number;
+  roles: RbacRoleDto[];
+  permissions: string[];
+  tokens: RbacTokenSummaryDto[];
+}
+
+export type CloudNodeHealthDto = 'healthy' | 'degraded' | 'draining' | 'offline';
+
+export type OverflowModeDto = 'local_only' | 'cloud_on_pressure' | 'cloud_only';
+
+export interface CloudNodeSpecDto {
+  node_id: string;
+  region: string;
+  endpoint_url: string;
+  total_ram_mb: number;
+  used_ram_mb: number;
+  active_hands: number;
+  max_hands: number;
+  supported_engines: BrowserEngineId[];
+  health: CloudNodeHealthDto;
+  labels: Record<string, string>;
+  last_heartbeat_at: string;
+}
+
+export interface RegisterFleetNodeRequestDto {
+  node_id: string;
+  region: string;
+  endpoint_url: string;
+  total_ram_mb: number;
+  used_ram_mb?: number;
+  active_hands?: number;
+  max_hands: number;
+  supported_engines?: BrowserEngineId[];
+  health?: CloudNodeHealthDto;
+  labels?: Record<string, string>;
+}
+
+export interface FleetSnapshotDto {
+  overflow_mode: OverflowModeDto;
+  total_nodes: number;
+  healthy_nodes: number;
+  total_ram_mb: number;
+  used_ram_mb: number;
+  total_active_hands: number;
+  nodes: CloudNodeSpecDto[];
+}

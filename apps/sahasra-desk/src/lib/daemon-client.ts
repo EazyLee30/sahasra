@@ -1,6 +1,14 @@
 import type {
   ApiEnvelope,
+  ApiHandInvokeRequestDto,
+  ApiHttpMethodDto,
+  ApiResponseResultDto,
+  AuditExportFormat,
+  AuditExportResponseDto,
   AuditRecordDto,
+  BrowserEngineId,
+  CloudNodeHealthDto,
+  CloudNodeSpecDto,
   ConnectionMode,
   CreateHandRequestDto,
   DaemonEvent,
@@ -12,10 +20,18 @@ import type {
   DagNodeStatusValue,
   DagRunOverallStatus,
   DagRunSummaryDto,
+  DesktopActionInvokeRequestDto,
+  DesktopActionResultDto,
+  DesktopWindowInfoDto,
+  DiscoverySourceDto,
   Edition,
+  EnclaveIsolationReportDto,
   EnclavePolicy,
   EnclaveProxyStatusDto,
+  EngineMatrixEntryDto,
+  EngineMatrixReportDto,
   EngineMode,
+  FleetSnapshotDto,
   GovernorEvictionCandidateDto,
   GovernorWatermark,
   HandKind,
@@ -27,17 +43,33 @@ import type {
   HumanInputRequestDto,
   HumanInputResponseDto,
   InteractionMode,
+  IsolationLevelDto,
+  L3CapabilityProbeDto,
+  L3IsolationBackendDto,
+  L3IsolationPlanDto,
+  LeakCheckAssertionDto,
   LicenseStatusResponse,
+  LicenseVerifyResponseDto,
+  MacOsAdvisorySpecDto,
+  McpToolCallResultDto,
+  McpToolInvokeRequestDto,
   MigrationReportDto,
   MultiCursorActionKind,
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
   MultiCursorTargetPreview,
+  OverflowModeDto,
   PauseReason,
+  PreflightCheckItemDto,
+  PreflightCheckStatusDto,
   RamBudgetSummary,
   RamGovernorEnforceRequestDto,
   RamGovernorEnforceResponseDto,
   RamGovernorStatusDto,
+  RbacRoleDto,
+  RbacStatusDto,
+  RbacTokenSummaryDto,
+  RegisterFleetNodeRequestDto,
   ResumeResult,
   ScreencastFormat,
   ScreencastSubscribeOptions,
@@ -49,6 +81,12 @@ import type {
   TakeoverResult,
 } from '../types/control-plane';
 import {
+  ALL_RBAC_PERMISSIONS,
+  ALL_RBAC_ROLES,
+  buildDemoAuditExport,
+  buildDemoEnclaveIsolationReport,
+  buildDemoRbacStatus,
+  buildFleetSnapshotFromNodes,
   buildLicenseStatus,
   computeDemoGovernorStatus,
   computeDemoHealth,
@@ -56,13 +94,20 @@ import {
   DEFAULT_GOVERNOR_HYSTERESIS_PCT,
   DEFAULT_GOVERNOR_LIMIT_MB,
   DEFAULT_GOVERNOR_WARN_PCT,
+  DEMO_DESKTOP_WINDOWS,
   DEMO_ENCLAVE_TEMPLATE_VARS,
+  DEMO_ENGINE_MATRIX,
   type DemoScreencastInputFeedback,
+  editionDisplayName,
+  editionEnabledFeatures,
+  GENESIS_AUDIT_PREV_HASH,
   INITIAL_DEMO_AUDIT_RECORDS,
   INITIAL_DEMO_DAG_RUNS,
   INITIAL_DEMO_ENCLAVE_PROXIES,
+  INITIAL_DEMO_FLEET_SNAPSHOT,
   INITIAL_DEMO_HANDS,
   renderDemoScreencastSvgBase64,
+  validateOfflineLicensePreview,
 } from '../data/demo-fixtures';
 
 export interface DaemonClientConfig {
@@ -1551,8 +1596,13 @@ function normalizeDagRun(raw: unknown, fallbackIndex = 0): DagRunSummaryDto | nu
   const derivedPending = nodes
     .filter((node) => node.status === 'waiting_approval')
     .map((node) => node.node_id);
-  const pendingApprovalNodes = Array.isArray(raw.pending_approval_nodes)
+  const rawPendingList = Array.isArray(raw.pending_approval_nodes)
     ? raw.pending_approval_nodes
+    : Array.isArray(raw.pending_gates)
+      ? raw.pending_gates
+      : null;
+  const pendingApprovalNodes = rawPendingList
+    ? rawPendingList
         .map((id) => String(id).trim())
         .filter((id) => id.length > 0)
     : derivedPending;
@@ -1582,7 +1632,7 @@ function normalizeDagRun(raw: unknown, fallbackIndex = 0): DagRunSummaryDto | nu
   return {
     run_id: runId,
     workflow_name: workflowName,
-    status: normalizeDagOverallStatus(raw.status, nodes),
+    status: normalizeDagOverallStatus(raw.status ?? raw.state, nodes),
     created_at: nonEmptyStringOrNull(raw.created_at) ?? now,
     updated_at: nonEmptyStringOrNull(raw.updated_at) ?? now,
     total_nodes: totalNodes,
@@ -2286,6 +2336,1163 @@ function normalizeGovernorEnforceResponse(
   };
 }
 
+// ---------------------------------------------------------------------------
+// Phase 5–7 Ecosystem & Commercial Plane Normalizers & Helpers
+// ---------------------------------------------------------------------------
+
+function normalizeBrowserEngineId(raw: unknown): BrowserEngineId | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const value = String(raw).trim().toLowerCase();
+  if (
+    value === 'chromium' ||
+    value === 'obscura' ||
+    value === 'moli' ||
+    value === 'lightpanda' ||
+    value === 'camoufox'
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function normalizeDiscoverySource(raw: unknown): DiscoverySourceDto | null {
+  if (raw === null || raw === undefined) {
+    return null;
+  }
+  const value = String(raw)
+    .trim()
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (
+    value === 'env_override' ||
+    value === 'config_override' ||
+    value === 'standard_path' ||
+    value === 'path_lookup'
+  ) {
+    return value;
+  }
+  return null;
+}
+
+function cloneEngineMatrixReport(report: EngineMatrixReportDto): EngineMatrixReportDto {
+  return {
+    ...report,
+    entries: report.entries.map((entry) => ({ ...entry })),
+  };
+}
+
+function normalizeEngineMatrixEntry(
+  raw: unknown,
+  fallbackIndex: number
+): EngineMatrixEntryDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const engine = normalizeBrowserEngineId(raw.engine);
+  const engineId =
+    nonEmptyStringOrNull(raw.engine_id) ??
+    engine ??
+    `engine_${fallbackIndex + 1}`;
+  const rawMode = String(raw.engine_mode ?? (engine === 'chromium' || engine === 'camoufox' ? 'full' : 'eco'))
+    .trim()
+    .toLowerCase();
+  const engineMode: 'full' | 'eco' = rawMode === 'full' ? 'full' : 'eco';
+
+  return {
+    engine_id: engineId,
+    engine,
+    engine_mode: engineMode,
+    available: Boolean(raw.available),
+    built_in: Boolean(raw.built_in),
+    byob_agpl_external:
+      typeof raw.byob_agpl_external === 'boolean'
+        ? raw.byob_agpl_external
+        : engineId === 'lightpanda',
+    binary_path: nonEmptyStringOrNull(raw.binary_path),
+    discovery_source: normalizeDiscoverySource(raw.discovery_source),
+    license: nonEmptyStringOrNull(raw.license) ?? 'Unknown',
+    supports_zero_restart_takeover:
+      typeof raw.supports_zero_restart_takeover === 'boolean'
+        ? raw.supports_zero_restart_takeover
+        : engineMode === 'full',
+    cold_start_class: nonEmptyStringOrNull(raw.cold_start_class) ?? 'n/a',
+    notes: typeof raw.notes === 'string' ? raw.notes : '',
+  };
+}
+
+function normalizeEngineMatrixReport(raw: unknown): EngineMatrixReportDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const rawEntries = Array.isArray(raw.entries)
+    ? raw.entries
+    : Array.isArray(raw.engines)
+      ? raw.engines
+      : null;
+  if (!rawEntries) {
+    return null;
+  }
+  const entries = rawEntries
+    .map((item, idx) => normalizeEngineMatrixEntry(item, idx))
+    .filter((item): item is EngineMatrixEntryDto => item !== null);
+  if (entries.length === 0) {
+    return null;
+  }
+
+  return {
+    host_os: nonEmptyStringOrNull(raw.host_os) ?? DEMO_ENGINE_MATRIX.host_os,
+    host_arch: nonEmptyStringOrNull(raw.host_arch) ?? DEMO_ENGINE_MATRIX.host_arch,
+    default_full_engine:
+      nonEmptyStringOrNull(raw.default_full_engine) ??
+      (entries.find((e) => e.engine_id === 'chromium' && e.available)?.engine_id ?? 'none'),
+    default_eco_engine:
+      nonEmptyStringOrNull(raw.default_eco_engine) ??
+      (entries.find((e) => e.engine_mode === 'eco' && e.available)?.engine_id ?? 'native_http_eco'),
+    entries,
+  };
+}
+
+function normalizeIsolationLevel(raw: unknown, fallback: IsolationLevelDto = 'l1'): IsolationLevelDto {
+  const value = String(raw ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (value === 'l1') {
+    return 'l1';
+  }
+  if (value === 'l2') {
+    return 'l2';
+  }
+  if (value === 'l3_linux' || value === 'l3linux') {
+    return 'l3_linux';
+  }
+  if (value === 'l3_container' || value === 'l3container') {
+    return 'l3_container';
+  }
+  if (value === 'l3') {
+    return 'l3';
+  }
+  return fallback;
+}
+
+function normalizeL3Backend(
+  raw: unknown,
+  fallback: L3IsolationBackendDto = 'unsupported'
+): L3IsolationBackendDto {
+  const value = String(raw ?? '')
+    .trim()
+    .replace(/([a-z])([A-Z])/g, '$1_$2')
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (value === 'linux_net_ns_nftables' || value === 'linux_netns_nftables') {
+    return 'linux_net_ns_nftables';
+  }
+  if (value === 'mac_os_network_extension' || value === 'macos_network_extension') {
+    return 'mac_os_network_extension';
+  }
+  if (value === 'windows_wfp') {
+    return 'windows_wfp';
+  }
+  if (value === 'unsupported') {
+    return 'unsupported';
+  }
+  return fallback;
+}
+
+function normalizePreflightStatus(raw: unknown): PreflightCheckStatusDto {
+  const value = String(raw ?? 'warn')
+    .trim()
+    .toLowerCase();
+  if (value === 'pass' || value === 'ok' || value === 'passed') {
+    return 'pass';
+  }
+  if (value === 'fail' || value === 'failed' || value === 'error') {
+    return 'fail';
+  }
+  return 'warn';
+}
+
+function normalizePreflightItem(
+  raw: unknown,
+  fallbackIndex: number
+): PreflightCheckItemDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    id: nonEmptyStringOrNull(raw.id) ?? `check_${fallbackIndex + 1}`,
+    status: normalizePreflightStatus(raw.status),
+    message: typeof raw.message === 'string' ? raw.message : '',
+    remediation: raw.remediation === null ? null : nonEmptyStringOrNull(raw.remediation),
+  };
+}
+
+function normalizeLeakCheckAssertion(
+  raw: unknown,
+  fallbackIndex: number
+): LeakCheckAssertionDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    id: nonEmptyStringOrNull(raw.id) ?? `leak_check_${fallbackIndex + 1}`,
+    description: typeof raw.description === 'string' ? raw.description : '',
+    expected_outcome: typeof raw.expected_outcome === 'string' ? raw.expected_outcome : '',
+    verification_command:
+      typeof raw.verification_command === 'string' ? raw.verification_command : '',
+    requires_kernel_boundary: Boolean(raw.requires_kernel_boundary),
+  };
+}
+
+function normalizeEnclaveIsolationReport(
+  raw: unknown,
+  fallbackEnclave: string
+): EnclaveIsolationReportDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+
+  const enclave = nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave;
+  const fallback = buildDemoEnclaveIsolationReport(enclave);
+
+  const rawPreflight = isRecord(raw.preflight) ? raw.preflight : {};
+  const rawCaps = isRecord(raw.host_capabilities)
+    ? raw.host_capabilities
+    : isRecord(raw.capabilities)
+      ? raw.capabilities
+      : {};
+  const capabilities: L3CapabilityProbeDto = {
+    os:
+      nonEmptyStringOrNull(rawCaps.os) ??
+      nonEmptyStringOrNull(raw.os) ??
+      nonEmptyStringOrNull(rawPreflight.os) ??
+      fallback.capabilities.os,
+    arch:
+      nonEmptyStringOrNull(rawCaps.arch) ??
+      nonEmptyStringOrNull(raw.arch) ??
+      nonEmptyStringOrNull(rawPreflight.arch) ??
+      fallback.capabilities.arch,
+    backend: normalizeL3Backend(rawCaps.backend, fallback.capabilities.backend),
+    kernel_enforcement_ready:
+      typeof rawCaps.kernel_enforcement_ready === 'boolean'
+        ? rawCaps.kernel_enforcement_ready
+        : fallback.capabilities.kernel_enforcement_ready,
+    requires_privileged_helper:
+      typeof rawCaps.requires_privileged_helper === 'boolean'
+        ? rawCaps.requires_privileged_helper
+        : fallback.capabilities.requires_privileged_helper,
+    unprivileged_userns_available:
+      typeof rawCaps.unprivileged_userns_available === 'boolean'
+        ? rawCaps.unprivileged_userns_available
+        : rawCaps.unprivileged_userns_available === null
+          ? null
+          : fallback.capabilities.unprivileged_userns_available,
+    nft_binary_available:
+      typeof rawCaps.nft_binary_available === 'boolean'
+        ? rawCaps.nft_binary_available
+        : fallback.capabilities.nft_binary_available,
+    unshare_binary_available:
+      typeof rawCaps.unshare_binary_available === 'boolean'
+        ? rawCaps.unshare_binary_available
+        : fallback.capabilities.unshare_binary_available,
+    container_runtime_available:
+      rawCaps.container_runtime_available === null
+        ? null
+        : (nonEmptyStringOrNull(rawCaps.container_runtime_available) ??
+          fallback.capabilities.container_runtime_available),
+    advisory_notes: Array.isArray(rawCaps.advisory_notes)
+      ? rawCaps.advisory_notes.map((note) => String(note))
+      : fallback.capabilities.advisory_notes,
+  };
+
+  const preflightSource = Array.isArray(raw.preflight_items)
+    ? raw.preflight_items
+    : Array.isArray(rawPreflight.items)
+      ? rawPreflight.items
+      : Array.isArray(raw.items)
+        ? raw.items
+        : null;
+
+  const preflightItems = preflightSource
+    ? preflightSource
+        .map((item, idx) => normalizePreflightItem(item, idx))
+        .filter((item): item is PreflightCheckItemDto => item !== null)
+    : fallback.preflight_items;
+
+  const rawPlan = isRecord(raw.l3_plan)
+    ? raw.l3_plan
+    : isRecord(raw.plan)
+      ? raw.plan
+      : {};
+  const rawMac = isRecord(rawPlan.macos_advisory) ? rawPlan.macos_advisory : {};
+  const leakAssertions = Array.isArray(rawMac.leak_check_assertions)
+    ? rawMac.leak_check_assertions
+        .map((item, idx) => normalizeLeakCheckAssertion(item, idx))
+        .filter((item): item is LeakCheckAssertionDto => item !== null)
+    : fallback.plan.macos_advisory.leak_check_assertions;
+
+  const macosAdvisory: MacOsAdvisorySpecDto = {
+    network_extension_class:
+      nonEmptyStringOrNull(rawMac.network_extension_class) ??
+      fallback.plan.macos_advisory.network_extension_class,
+    requires_apple_entitlement:
+      typeof rawMac.requires_apple_entitlement === 'boolean'
+        ? rawMac.requires_apple_entitlement
+        : fallback.plan.macos_advisory.requires_apple_entitlement,
+    pf_anchor_name:
+      nonEmptyStringOrNull(rawMac.pf_anchor_name) ?? fallback.plan.macos_advisory.pf_anchor_name,
+    pf_anchor_rules:
+      typeof rawMac.pf_anchor_rules === 'string' && rawMac.pf_anchor_rules.length > 0
+        ? rawMac.pf_anchor_rules
+        : fallback.plan.macos_advisory.pf_anchor_rules,
+    leak_check_assertions: leakAssertions,
+  };
+
+  const isolationLevel = normalizeIsolationLevel(
+    raw.isolation_level ?? rawPreflight.isolation_level ?? rawPlan.isolation_level,
+    fallback.isolation_level
+  );
+  const routingMode: 'direct' | 'proxy' =
+    raw.routing_mode === 'proxy' ||
+    rawPreflight.routing_mode === 'proxy' ||
+    rawPlan.routing_mode === 'proxy'
+      ? 'proxy'
+      : raw.routing_mode === 'direct' ||
+          rawPreflight.routing_mode === 'direct' ||
+          rawPlan.routing_mode === 'direct'
+        ? 'direct'
+        : fallback.routing_mode;
+  const strictIsolation =
+    typeof raw.strict_isolation === 'boolean'
+      ? raw.strict_isolation
+      : typeof rawPlan.strict_isolation === 'boolean'
+        ? rawPlan.strict_isolation
+        : fallback.strict_isolation;
+
+  const plan: L3IsolationPlanDto = {
+    enclave_name: nonEmptyStringOrNull(rawPlan.enclave_name) ?? enclave,
+    isolation_level: normalizeIsolationLevel(rawPlan.isolation_level, isolationLevel),
+    routing_mode:
+      rawPlan.routing_mode === 'proxy'
+        ? 'proxy'
+        : rawPlan.routing_mode === 'direct'
+          ? 'direct'
+          : routingMode,
+    strict_isolation:
+      typeof rawPlan.strict_isolation === 'boolean' ? rawPlan.strict_isolation : strictIsolation,
+    backend: normalizeL3Backend(rawPlan.backend, capabilities.backend),
+    loopback_proxy_addr:
+      nonEmptyStringOrNull(rawPlan.loopback_proxy_addr) ?? fallback.plan.loopback_proxy_addr,
+    linux_nftables_table:
+      nonEmptyStringOrNull(rawPlan.linux_nftables_table) ?? fallback.plan.linux_nftables_table,
+    linux_nftables_ruleset:
+      typeof rawPlan.linux_nftables_ruleset === 'string' &&
+      rawPlan.linux_nftables_ruleset.length > 0
+        ? rawPlan.linux_nftables_ruleset
+        : fallback.plan.linux_nftables_ruleset,
+    linux_unshare_args: Array.isArray(rawPlan.linux_unshare_args)
+      ? rawPlan.linux_unshare_args.map((arg) => String(arg))
+      : fallback.plan.linux_unshare_args,
+    macos_advisory: macosAdvisory,
+    windows_wfp_advisory:
+      rawPlan.windows_wfp_advisory === null
+        ? null
+        : (nonEmptyStringOrNull(rawPlan.windows_wfp_advisory) ??
+          fallback.plan.windows_wfp_advisory),
+  };
+
+  const preflightPassed =
+    typeof raw.preflight_passed === 'boolean'
+      ? raw.preflight_passed
+      : preflightItems.every((item) => item.status !== 'fail');
+
+  return {
+    enclave,
+    os: nonEmptyStringOrNull(raw.os) ?? capabilities.os,
+    arch: nonEmptyStringOrNull(raw.arch) ?? capabilities.arch,
+    isolation_level: isolationLevel,
+    routing_mode: routingMode,
+    strict_isolation: strictIsolation,
+    preflight_passed: preflightPassed,
+    capabilities,
+    preflight_items: preflightItems,
+    plan,
+  };
+}
+
+function normalizeAuditExportFormat(
+  raw: unknown,
+  fallback: AuditExportFormat
+): AuditExportFormat {
+  const value = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (value === 'csv') {
+    return 'csv';
+  }
+  if (value === 'jsonl') {
+    return 'jsonl';
+  }
+  return fallback;
+}
+
+function normalizeAuditExportResponse(
+  raw: unknown,
+  fallbackFormat: AuditExportFormat,
+  fallbackEnclave: string | null
+): AuditExportResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const summary = isRecord(raw.summary) ? raw.summary : {};
+  const verification = isRecord(raw.verification) ? raw.verification : {};
+
+  const rawFailures = Array.isArray(raw.failures)
+    ? raw.failures
+    : Array.isArray(verification.failures)
+      ? verification.failures
+      : [];
+  const failures = rawFailures
+    .filter((item): item is Record<string, unknown> => isRecord(item))
+    .map((item, idx) => ({
+      index: Math.max(0, Math.round(finiteNumberOr(item.index, idx))),
+      sequence: Math.max(0, Math.round(finiteNumberOr(item.sequence, idx))),
+      kind: nonEmptyStringOrNull(item.kind) ?? 'entry_hash_mismatch',
+      detail: typeof item.detail === 'string' ? item.detail : 'Chain verification mismatch',
+    }));
+
+  const chainValid =
+    typeof raw.chain_valid === 'boolean'
+      ? raw.chain_valid
+      : typeof verification.valid === 'boolean'
+        ? verification.valid
+        : failures.length === 0;
+
+  return {
+    format: normalizeAuditExportFormat(raw.format, fallbackFormat),
+    enclave: raw.enclave === null ? null : (nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave),
+    entry_count: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.count ?? raw.entry_count ?? summary.entry_count, 0))
+    ),
+    chain_valid: chainValid,
+    genesis_prev_hash:
+      nonEmptyStringOrNull(raw.genesis_prev_hash ?? summary.genesis_prev_hash) ??
+      GENESIS_AUDIT_PREV_HASH,
+    head_hash:
+      raw.head_hash === null
+        ? null
+        : (nonEmptyStringOrNull(raw.head_hash ?? summary.head_hash ?? verification.head_hash) ??
+          null),
+    first_timestamp:
+      raw.first_timestamp === null
+        ? null
+        : (nonEmptyStringOrNull(raw.first_timestamp ?? summary.first_timestamp) ?? null),
+    last_timestamp:
+      raw.last_timestamp === null
+        ? null
+        : (nonEmptyStringOrNull(raw.last_timestamp ?? summary.last_timestamp) ?? null),
+    failures,
+    content: typeof raw.content === 'string' ? raw.content : '',
+    exported_at: nonEmptyStringOrNull(raw.exported_at) ?? new Date().toISOString(),
+  };
+}
+
+function normalizeApiHttpMethod(
+  raw: unknown,
+  fallback: ApiHttpMethodDto = 'GET'
+): ApiHttpMethodDto {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toUpperCase();
+  if (
+    value === 'GET' ||
+    value === 'POST' ||
+    value === 'PUT' ||
+    value === 'PATCH' ||
+    value === 'DELETE' ||
+    value === 'HEAD'
+  ) {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeStringMap(raw: unknown): Record<string, string> {
+  if (!isRecord(raw)) {
+    return {};
+  }
+  const out: Record<string, string> = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (key.trim().length > 0 && val !== undefined && val !== null) {
+      out[key] = String(val);
+    }
+  }
+  return out;
+}
+
+function normalizeApiResponseResult(
+  raw: unknown,
+  req: ApiHandInvokeRequestDto,
+  measuredLatencyMs: number
+): ApiResponseResultDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const bodyText =
+    typeof raw.body_text === 'string'
+      ? raw.body_text
+      : raw.body_json !== undefined && raw.body_json !== null
+        ? JSON.stringify(raw.body_json)
+        : '';
+  let bodyJson: unknown | null = raw.body_json !== undefined ? raw.body_json : null;
+  if (bodyJson === null && bodyText.trim().length > 0 && raw.body_json === undefined) {
+    try {
+      bodyJson = JSON.parse(bodyText);
+    } catch {
+      bodyJson = null;
+    }
+  }
+
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? 'api_live_1',
+    enclave: nonEmptyStringOrNull(raw.enclave) ?? (req.enclave.trim() || 'default'),
+    method: normalizeApiHttpMethod(raw.method, req.method),
+    url: nonEmptyStringOrNull(raw.url) ?? req.url,
+    status_code: Math.max(0, Math.round(finiteNumberOr(raw.status_code, 200))),
+    headers: normalizeStringMap(raw.headers),
+    body_text: bodyText,
+    body_json: bodyJson,
+    truncated: Boolean(raw.truncated),
+    latency_ms: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.latency_ms, Math.max(1, measuredLatencyMs)))
+    ),
+  };
+}
+
+function normalizeMcpToolCallResult(
+  raw: unknown,
+  req: McpToolInvokeRequestDto,
+  measuredLatencyMs: number
+): McpToolCallResultDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const isError =
+    typeof raw.is_error === 'boolean'
+      ? raw.is_error
+      : typeof raw.isError === 'boolean'
+        ? raw.isError
+        : false;
+  const result: McpToolCallResultDto = {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? 'mcp_live_1',
+    enclave: nonEmptyStringOrNull(raw.enclave) ?? (req.enclave.trim() || 'default'),
+    tool_name: nonEmptyStringOrNull(raw.tool_name) ?? req.tool_name,
+    is_error: isError,
+    content: raw.content !== undefined ? raw.content : null,
+    latency_ms: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.latency_ms, Math.max(1, measuredLatencyMs)))
+    ),
+  };
+  if (typeof raw.simulated === 'boolean') {
+    result.simulated = raw.simulated;
+  }
+  return result;
+}
+
+function normalizeDesktopWindowInfo(
+  raw: unknown,
+  fallbackIndex: number
+): DesktopWindowInfoDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const rawBounds = isRecord(raw.bounds) ? raw.bounds : {};
+  return {
+    window_id: nonEmptyStringOrNull(raw.window_id) ?? `win:${fallbackIndex}`,
+    app_name: nonEmptyStringOrNull(raw.app_name) ?? 'Application',
+    title: typeof raw.title === 'string' ? raw.title : '',
+    bounds: {
+      x: Math.round(finiteNumberOr(rawBounds.x, 0)),
+      y: Math.round(finiteNumberOr(rawBounds.y, 0)),
+      width: Math.max(0, Math.round(finiteNumberOr(rawBounds.width, 0))),
+      height: Math.max(0, Math.round(finiteNumberOr(rawBounds.height, 0))),
+    },
+    focused: Boolean(raw.focused),
+  };
+}
+
+function normalizeDesktopActionResult(
+  raw: unknown,
+  req: DesktopActionInvokeRequestDto,
+  measuredLatencyMs: number
+): DesktopActionResultDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const windows = Array.isArray(raw.windows)
+    ? raw.windows
+        .map((win, idx) => normalizeDesktopWindowInfo(win, idx))
+        .filter((win): win is DesktopWindowInfoDto => win !== null)
+    : [];
+
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? 'desktop_live_1',
+    action_kind: nonEmptyStringOrNull(raw.action_kind) ?? req.action.kind,
+    ok: typeof raw.ok === 'boolean' ? raw.ok : true,
+    summary:
+      typeof raw.summary === 'string' && raw.summary.trim().length > 0
+        ? raw.summary
+        : `Executed desktop action ${req.action.kind}`,
+    windows,
+    data: raw.data !== undefined ? raw.data : null,
+    latency_ms: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.latency_ms, Math.max(1, measuredLatencyMs)))
+    ),
+  };
+}
+
+function decodeBase64UrlToUtf8(input: string): string | null {
+  const normalized = input.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (normalized.length % 4)) % 4;
+  const padded = `${normalized}${'='.repeat(padLen)}`;
+  try {
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function normalizeLicenseVerifyResponse(
+  raw: unknown,
+  defaultActivated: boolean
+): LicenseVerifyResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const edition = normalizeEdition(raw.edition ?? 'community');
+  const valid = typeof raw.valid === 'boolean' ? raw.valid : true;
+  const activated =
+    typeof raw.activated === 'boolean' ? raw.activated : valid && defaultActivated;
+  const enabledFeatures = Array.isArray(raw.enabled_features)
+    ? raw.enabled_features
+        .map((feat) => String(feat).trim())
+        .filter((feat) => feat.length > 0)
+    : editionEnabledFeatures(valid ? edition : 'community');
+
+  return {
+    valid,
+    activated,
+    edition,
+    license_id: raw.license_id === null ? null : nonEmptyStringOrNull(raw.license_id),
+    holder: raw.holder === null ? null : nonEmptyStringOrNull(raw.holder),
+    seats: Math.max(0, Math.round(finiteNumberOr(raw.seats, valid ? 1 : 0))),
+    issued_at: raw.issued_at === null ? null : nonEmptyStringOrNull(raw.issued_at),
+    expires_at: raw.expires_at === null ? null : nonEmptyStringOrNull(raw.expires_at),
+    major_version_cap:
+      typeof raw.major_version_cap === 'number' && Number.isFinite(raw.major_version_cap)
+        ? Math.round(raw.major_version_cap)
+        : null,
+    enabled_features: enabledFeatures,
+    license_path: raw.license_path === null ? null : nonEmptyStringOrNull(raw.license_path),
+    message:
+      nonEmptyStringOrNull(raw.message) ??
+      nonEmptyStringOrNull(raw.error) ??
+      (valid
+        ? `License verified for ${editionDisplayName(edition)}.`
+        : 'License key verification failed.'),
+    offline_verified:
+      typeof raw.offline_verified === 'boolean' ? raw.offline_verified : true,
+  };
+}
+
+function verifyDemoLicenseKey(rawKey: string, activate: boolean): LicenseVerifyResponseDto {
+  const trimmed = rawKey.trim();
+  const invalidBase = (message: string): LicenseVerifyResponseDto => ({
+    valid: false,
+    activated: false,
+    edition: 'community',
+    license_id: null,
+    holder: null,
+    seats: 1,
+    issued_at: null,
+    expires_at: null,
+    major_version_cap: null,
+    enabled_features: editionEnabledFeatures('community'),
+    license_path: null,
+    message,
+    offline_verified: true,
+  });
+
+  if (!trimmed) {
+    return invalidBase(
+      'License key must not be empty. Paste a signed SAHASRA-LIC-V1... or SHSR-... offline key.'
+    );
+  }
+
+  // First check compact `SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>` format (skipping comments)
+  const firstTokenLine =
+    trimmed
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) => line.length > 0 && !line.startsWith('#')) ?? '';
+
+  if (firstTokenLine.startsWith('SAHASRA-LIC-V1')) {
+    const parts = firstTokenLine.split('.');
+    if (parts.length !== 4 || parts[0] !== 'SAHASRA-LIC-V1') {
+      return invalidBase(
+        'Malformed SAHASRA-LIC-V1 token. Expected SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>.'
+      );
+    }
+    const keyId = parts[1] ?? '';
+    const payloadB64 = parts[2] ?? '';
+    const sigB64 = parts[3] ?? '';
+    const tokenSegRegex = /^[A-Za-z0-9_-]+$/;
+    if (
+      !tokenSegRegex.test(keyId) ||
+      !tokenSegRegex.test(payloadB64) ||
+      !tokenSegRegex.test(sigB64) ||
+      payloadB64.length < 8 ||
+      sigB64.length < 10
+    ) {
+      return invalidBase(
+        'Malformed SAHASRA-LIC-V1 token segments; invalid base64url encoding or truncated signature.'
+      );
+    }
+
+    let edition: Edition = 'pro';
+    let licenseId = `LIC-V1-${keyId.toUpperCase().slice(0, 18)}`;
+    let holder = 'Offline Ed25519 Holder';
+    let seats = 1;
+    let issuedAt: string | null = '2026-12-01T00:00:00Z';
+    let expiresAt: string | null = null;
+    let majorVersionCap: number | null = 1;
+    let allowedFeatures: string[] | null = null;
+
+    const decodedText = decodeBase64UrlToUtf8(payloadB64);
+    if (decodedText !== null) {
+      try {
+        const parsed: unknown = JSON.parse(decodedText);
+        if (isRecord(parsed)) {
+          if (parsed.edition !== undefined) {
+            const rawEd = String(parsed.edition).trim().toLowerCase().replace(/[\s-]+/g, '_');
+            if (
+              rawEd !== 'community' &&
+              rawEd !== 'pro' &&
+              rawEd !== 'team' &&
+              rawEd !== 'cloud_hybrid'
+            ) {
+              return invalidBase(`Unknown license edition "${String(parsed.edition)}".`);
+            }
+            edition = rawEd;
+          }
+          if (typeof parsed.license_id === 'string' && parsed.license_id.trim()) {
+            licenseId = parsed.license_id.trim();
+          }
+          if (typeof parsed.holder === 'string' && parsed.holder.trim()) {
+            holder = parsed.holder.trim();
+          }
+          if (typeof parsed.seats === 'number' && Number.isFinite(parsed.seats) && parsed.seats > 0) {
+            seats = Math.round(parsed.seats);
+          } else {
+            seats = edition === 'team' ? 10 : edition === 'cloud_hybrid' ? 25 : 1;
+          }
+          if (typeof parsed.issued_at === 'string' && parsed.issued_at.trim()) {
+            issuedAt = parsed.issued_at.trim();
+          }
+          if (typeof parsed.expires_at === 'string' && parsed.expires_at.trim()) {
+            expiresAt = parsed.expires_at.trim();
+            const expMs = Date.parse(expiresAt);
+            if (Number.isFinite(expMs) && expMs <= Date.now()) {
+              return invalidBase(`License "${licenseId}" expired at ${expiresAt}.`);
+            }
+          } else if (parsed.expires_at === null) {
+            expiresAt = null;
+          }
+          if (
+            typeof parsed.major_version_cap === 'number' &&
+            Number.isFinite(parsed.major_version_cap)
+          ) {
+            majorVersionCap = Math.round(parsed.major_version_cap);
+          } else if (parsed.major_version_cap === null) {
+            majorVersionCap = null;
+          }
+          if (Array.isArray(parsed.allowed_features) && parsed.allowed_features.length > 0) {
+            allowedFeatures = parsed.allowed_features
+              .map((item) => String(item).trim())
+              .filter((item) => item.length > 0);
+          }
+        }
+      } catch {
+        // Non-JSON synthetic preview payload: infer tier hints cleanly for offline preview
+        const hint = `${keyId}.${payloadB64}`.toLowerCase();
+        if (hint.includes('cloud')) {
+          edition = 'cloud_hybrid';
+          seats = 25;
+          expiresAt = '2027-12-01T00:00:00Z';
+          majorVersionCap = null;
+        } else if (hint.includes('team')) {
+          edition = 'team';
+          seats = 10;
+          expiresAt = '2027-12-01T00:00:00Z';
+          majorVersionCap = null;
+        } else if (hint.includes('community')) {
+          edition = 'community';
+          seats = 1;
+        }
+      }
+    }
+
+    const enabledFeatures = allowedFeatures ?? editionEnabledFeatures(edition);
+    return {
+      valid: true,
+      activated: activate,
+      edition,
+      license_id: licenseId,
+      holder,
+      seats,
+      issued_at: issuedAt,
+      expires_at: expiresAt,
+      major_version_cap: majorVersionCap,
+      enabled_features: enabledFeatures,
+      license_path: activate ? '~/.sahasra/license.key' : null,
+      message: activate
+        ? `Activated ${editionDisplayName(edition)} license (${licenseId}) in local demo simulation. Cryptographic Ed25519 verification runs inside live sahasrad.`
+        : `Verified SAHASRA-LIC-V1 envelope for ${editionDisplayName(edition)} (${licenseId}, demo simulation).`,
+      offline_verified: true,
+    };
+  }
+
+  // Fallback to SHSR-<PRO|TEAM|CLOUD>-<CYCLE>-<ORG>-<SIGNATURE> preview keys
+  const preview = validateOfflineLicensePreview(trimmed);
+  if (!preview.ok || !preview.edition) {
+    return invalidBase(preview.message);
+  }
+
+  const edition = preview.edition;
+  const seats = edition === 'team' ? 10 : edition === 'cloud_hybrid' ? 25 : 1;
+  const expiresAt = edition === 'pro' ? null : '2027-12-01T00:00:00Z';
+  const majorVersionCap = edition === 'pro' ? 1 : null;
+  const licenseId = preview.licenseId ?? `SHSR-${edition.toUpperCase()}-PREVIEW`;
+
+  return {
+    valid: true,
+    activated: activate,
+    edition,
+    license_id: licenseId,
+    holder: 'Local Preview Operator',
+    seats,
+    issued_at: '2026-12-01T00:00:00Z',
+    expires_at: expiresAt,
+    major_version_cap: majorVersionCap,
+    enabled_features: editionEnabledFeatures(edition),
+    license_path: activate ? '~/.sahasra/license.key' : null,
+    message: activate
+      ? `Activated ${editionDisplayName(edition)} (${licenseId}) in demo simulation. Real Ed25519 verification runs inside live sahasrad.`
+      : preview.message,
+    offline_verified: true,
+  };
+}
+
+function normalizeRbacRole(raw: unknown, fallback: RbacRoleDto = 'viewer'): RbacRoleDto {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  if (value === 'viewer' || value === 'operator' || value === 'admin' || value === 'owner') {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeRbacTokenSummary(
+  raw: unknown,
+  fallbackIndex: number
+): RbacTokenSummaryDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    token_id: nonEmptyStringOrNull(raw.token_id) ?? `tok_${fallbackIndex + 1}`,
+    principal: nonEmptyStringOrNull(raw.principal) ?? 'unknown-principal',
+    role: normalizeRbacRole(raw.role, 'viewer'),
+    allowed_enclaves: Array.isArray(raw.allowed_enclaves)
+      ? raw.allowed_enclaves
+          .map((item) => String(item).trim())
+          .filter((item) => item.length > 0)
+      : [],
+    created_at: nonEmptyStringOrNull(raw.created_at) ?? new Date().toISOString(),
+    expires_at: raw.expires_at === null ? null : nonEmptyStringOrNull(raw.expires_at),
+    revoked: Boolean(raw.revoked),
+  };
+}
+
+function cloneRbacStatus(status: RbacStatusDto): RbacStatusDto {
+  return {
+    ...status,
+    roles: [...status.roles],
+    permissions: [...status.permissions],
+    tokens: status.tokens.map((tok) => ({
+      ...tok,
+      allowed_enclaves: [...tok.allowed_enclaves],
+    })),
+  };
+}
+
+function normalizeRbacStatus(raw: unknown): RbacStatusDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const tokens = Array.isArray(raw.tokens)
+    ? raw.tokens
+        .map((tok, idx) => normalizeRbacTokenSummary(tok, idx))
+        .filter((tok): tok is RbacTokenSummaryDto => tok !== null)
+    : [];
+  const activeCountFallback = tokens.filter((tok) => !tok.revoked).length;
+  const rawRoleList = Array.isArray(raw.current_roles)
+    ? raw.current_roles
+    : Array.isArray(raw.roles)
+      ? raw.roles
+      : null;
+  const roles: RbacRoleDto[] = rawRoleList
+    ? rawRoleList
+        .map((role) => normalizeRbacRole(role, 'viewer'))
+        .filter((role, idx, arr) => arr.indexOf(role) === idx)
+    : [...ALL_RBAC_ROLES];
+  const permissions = Array.isArray(raw.permissions)
+    ? raw.permissions
+        .map((perm) => String(perm).trim())
+        .filter((perm) => perm.length > 0)
+    : [...ALL_RBAC_PERMISSIONS];
+
+  const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : false;
+  const rawMode = nonEmptyStringOrNull(raw.mode)?.toLowerCase();
+  const mode: 'local_uid' | 'bearer_rbac' =
+    rawMode === 'bearer_rbac'
+      ? 'bearer_rbac'
+      : rawMode === 'local_uid'
+        ? 'local_uid'
+        : enabled
+          ? 'bearer_rbac'
+          : 'local_uid';
+  const edition = normalizeEdition(raw.edition ?? (enabled ? 'team' : 'community'));
+  const fallbackLocalCommunity =
+    typeof raw.fallback_local_community === 'boolean'
+      ? raw.fallback_local_community
+      : mode === 'local_uid' || !enabled;
+  const tokenCount = Math.max(
+    tokens.length,
+    Math.round(finiteNumberOr(raw.token_count, tokens.length))
+  );
+  const activeTokenCount = Math.max(
+    0,
+    Math.round(
+      finiteNumberOr(
+        raw.active_token_count,
+        tokens.length > 0 ? activeCountFallback : tokenCount
+      )
+    )
+  );
+  const activeRole = normalizeRbacRole(
+    raw.active_role ?? roles[0],
+    roles[0] ?? 'owner'
+  );
+
+  return {
+    enabled,
+    mode,
+    edition,
+    fallback_local_community: fallbackLocalCommunity,
+    active_principal:
+      nonEmptyStringOrNull(raw.current_principal) ??
+      nonEmptyStringOrNull(raw.active_principal) ??
+      'local-user',
+    active_role: activeRole,
+    token_count: tokenCount,
+    active_token_count: activeTokenCount,
+    roles: roles.length > 0 ? roles : [...ALL_RBAC_ROLES],
+    permissions,
+    tokens,
+  };
+}
+
+function normalizeCloudNodeHealth(
+  raw: unknown,
+  fallback: CloudNodeHealthDto = 'healthy'
+): CloudNodeHealthDto {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  if (value === 'healthy' || value === 'degraded' || value === 'draining' || value === 'offline') {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeOverflowMode(
+  raw: unknown,
+  fallback: OverflowModeDto = 'local_only'
+): OverflowModeDto {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, '_');
+  if (value === 'local_only' || value === 'cloud_on_pressure' || value === 'cloud_only') {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeCloudNodeSpec(raw: unknown, fallbackIndex: number): CloudNodeSpecDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const nodeId = nonEmptyStringOrNull(raw.node_id) ?? `cloud-node-${fallbackIndex + 1}`;
+  const supportedEngines = Array.isArray(raw.supported_engines)
+    ? raw.supported_engines
+        .map((eng) => normalizeBrowserEngineId(eng))
+        .filter((eng): eng is BrowserEngineId => eng !== null)
+    : (['chromium', 'obscura'] as BrowserEngineId[]);
+
+  return {
+    node_id: nodeId,
+    region: nonEmptyStringOrNull(raw.region) ?? 'us-west-2',
+    endpoint_url: nonEmptyStringOrNull(raw.endpoint_url) ?? `https://${nodeId}.fleet.sahasra.cloud`,
+    total_ram_mb: Math.max(1, Math.round(finiteNumberOr(raw.total_ram_mb, 8192))),
+    used_ram_mb: Math.max(0, Math.round(finiteNumberOr(raw.used_ram_mb, 0))),
+    active_hands: Math.max(0, Math.round(finiteNumberOr(raw.active_hands, 0))),
+    max_hands: Math.max(1, Math.round(finiteNumberOr(raw.max_hands, 16))),
+    supported_engines: supportedEngines,
+    health: normalizeCloudNodeHealth(raw.health, 'healthy'),
+    labels: normalizeStringMap(raw.labels),
+    last_heartbeat_at: nonEmptyStringOrNull(raw.last_heartbeat_at) ?? new Date().toISOString(),
+  };
+}
+
+function normalizeFleetSnapshot(raw: unknown): FleetSnapshotDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const source = isRecord(raw.fleet)
+    ? raw.fleet
+    : isRecord(raw.snapshot)
+      ? raw.snapshot
+      : raw;
+
+  if (!Array.isArray(source.nodes)) {
+    return null;
+  }
+
+  const nodes = source.nodes
+    .map((item, idx) => normalizeCloudNodeSpec(item, idx))
+    .filter((item): item is CloudNodeSpecDto => item !== null);
+
+  let derivedHealthy = 0;
+  let derivedTotalRam = 0;
+  let derivedUsedRam = 0;
+  let derivedActiveHands = 0;
+  for (const node of nodes) {
+    if (node.health === 'healthy') {
+      derivedHealthy += 1;
+    }
+    derivedTotalRam += node.total_ram_mb;
+    derivedUsedRam += node.used_ram_mb;
+    derivedActiveHands += node.active_hands;
+  }
+
+  return {
+    overflow_mode: normalizeOverflowMode(source.overflow_mode, 'local_only'),
+    total_nodes: Math.max(0, Math.round(finiteNumberOr(source.total_nodes, nodes.length))),
+    healthy_nodes: Math.max(0, Math.round(finiteNumberOr(source.healthy_nodes, derivedHealthy))),
+    total_ram_mb: Math.max(0, Math.round(finiteNumberOr(source.total_ram_mb, derivedTotalRam))),
+    used_ram_mb: Math.max(0, Math.round(finiteNumberOr(source.used_ram_mb, derivedUsedRam))),
+    total_active_hands: Math.max(
+      0,
+      Math.round(finiteNumberOr(source.total_active_hands, derivedActiveHands))
+    ),
+    nodes,
+  };
+}
+
+function buildDemoAccessibilityTree(
+  appName: string,
+  maxDepth: number,
+  windows: readonly DesktopWindowInfoDto[]
+): Record<string, unknown> {
+  const depth = Math.max(0, Math.min(8, Math.round(maxDepth)));
+  const matching = windows.filter(
+    (win) => win.app_name.toLowerCase() === appName.toLowerCase()
+  );
+
+  if (depth === 0) {
+    return {
+      role: 'AXApplication',
+      name: appName,
+      children: [],
+    };
+  }
+
+  const targetWindows =
+    matching.length > 0
+      ? matching
+      : [
+          {
+            window_id: `${appName}:0`,
+            app_name: appName,
+            title: `${appName} — Main Window`,
+            bounds: { x: 80, y: 80, width: 1280, height: 800 },
+            focused: false,
+          },
+        ];
+
+  return {
+    role: 'AXApplication',
+    name: appName,
+    children: targetWindows.map((win) => ({
+      role: 'AXWindow',
+      name: win.window_id,
+      title: win.title,
+      bounds: { ...win.bounds },
+      children:
+        depth >= 2
+          ? [
+              {
+                role: 'AXToolbar',
+                name: 'PrimaryToolbar',
+                title: 'Navigation',
+                children:
+                  depth >= 3
+                    ? [
+                        { role: 'AXButton', name: 'Refresh', title: 'Refresh', children: [] },
+                        { role: 'AXTextField', name: 'Search', title: 'Filter', children: [] },
+                      ]
+                    : [],
+              },
+              {
+                role: 'AXGroup',
+                name: 'WorkspaceContent',
+                title: win.title,
+                children:
+                  depth >= 3
+                    ? [{ role: 'AXStaticText', name: 'Status', title: 'Ready', children: [] }]
+                    : [],
+              },
+            ]
+          : [],
+    })),
+  };
+}
+
 interface DemoHandRuntimeTrack {
   state: HandState;
   engine_mode: EngineMode;
@@ -2311,11 +3518,18 @@ export class DaemonControlClient {
   private demoDagCounter = 1;
   private demoProxyPortCounter = 49110;
   private demoInputSeq = 0;
+  private demoApiHandCounter = 1;
+  private demoMcpHandCounter = 1;
+  private demoDesktopHandCounter = 1;
   private demoLastEvictionHandId: string | null = null;
   private demoDagRuns: DagRunSummaryDto[];
   private demoEnclaveProxies: Map<string, EnclaveProxyStatusDto>;
   private demoHandState: Map<string, DemoHandRuntimeTrack>;
   private demoInputState: Map<string, DemoHandInputTrack> = new Map();
+  private demoRbacStatus: RbacStatusDto;
+  private demoFleetNodes: Map<string, CloudNodeSpecDto>;
+  private demoFleetOverflowMode: OverflowModeDto = INITIAL_DEMO_FLEET_SNAPSHOT.overflow_mode;
+  private demoDesktopWindows: DesktopWindowInfoDto[];
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -2344,6 +3558,21 @@ export class DaemonControlClient {
         },
       ])
     );
+    this.demoRbacStatus = buildDemoRbacStatus('community');
+    this.demoFleetNodes = new Map<string, CloudNodeSpecDto>(
+      INITIAL_DEMO_FLEET_SNAPSHOT.nodes.map((node) => [
+        node.node_id,
+        {
+          ...node,
+          supported_engines: [...node.supported_engines],
+          labels: { ...node.labels },
+        },
+      ])
+    );
+    this.demoDesktopWindows = DEMO_DESKTOP_WINDOWS.map((win) => ({
+      ...win,
+      bounds: { ...win.bounds },
+    }));
   }
 
   public get connectionMode(): ConnectionMode {
@@ -4668,6 +5897,1231 @@ export class DaemonControlClient {
     }
 
     return result;
+  }
+
+  // -------------------------------------------------------------------------
+  // Phase 5–7 Ecosystem & Commercial Plane Control Methods (Wave D `/v1`)
+  // -------------------------------------------------------------------------
+
+  public async resumeDagRun(runId: string, concurrency?: number): Promise<DagRunSummaryDto> {
+    const normalizedConcurrency =
+      typeof concurrency === 'number' && Number.isFinite(concurrency) && concurrency >= 1
+        ? Math.round(concurrency)
+        : undefined;
+
+    let resumed: DagRunSummaryDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('resume_dag_run', {
+            runId,
+            concurrency: normalizedConcurrency ?? null,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            resumed = normalizeDagRun(unwrapped.data);
+          }
+        } catch {
+          resumed = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const body =
+            normalizedConcurrency !== undefined ? { concurrency: normalizedConcurrency } : {};
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/dags/runs/${encodeURIComponent(runId)}/resume`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(body),
+            }
+          );
+          resumed = normalizeDagRun(resp);
+        } catch {
+          resumed = null;
+        }
+      }
+    }
+
+    if (!resumed) {
+      const now = new Date().toISOString();
+      const existingIndex = this.demoDagRuns.findIndex((run) => run.run_id === runId);
+      const existing = existingIndex >= 0 ? this.demoDagRuns[existingIndex] : undefined;
+
+      if (existing) {
+        const clonedNodes = existing.nodes.map(cloneDagNode);
+        const nodeById = new Map<string, DagNodeStatusDto>(
+          clonedNodes.map((node) => [node.node_id, node])
+        );
+        const orderedNodes = [...clonedNodes].sort((a, b) => a.wave - b.wave);
+
+        for (const node of orderedNodes) {
+          if (node.status === 'failed' || node.status === 'running') {
+            node.status = 'succeeded';
+            node.error = null;
+            node.started_at = node.started_at ?? now;
+            node.finished_at = now;
+            node.output =
+              node.kind === 'cli'
+                ? `Resumed checkpoint "${node.command_or_url ?? node.name}": exit code 0, retry passed.`
+                : `Resumed checkpoint ${node.command_or_url ?? node.name}: HTTP 200, checks green.`;
+            continue;
+          }
+
+          if (node.status !== 'pending') {
+            continue;
+          }
+
+          const depsSatisfied = node.depends_on.every((depId) => {
+            const dep = nodeById.get(depId);
+            return dep?.status === 'succeeded' || dep?.status === 'approved';
+          });
+          if (!depsSatisfied) {
+            continue;
+          }
+
+          if (node.kind === 'approval') {
+            node.status = 'waiting_approval';
+            node.started_at = now;
+            node.upstream_preview =
+              buildUpstreamPreview(node.depends_on, nodeById) ?? node.upstream_preview;
+          } else {
+            node.status = 'succeeded';
+            node.started_at = now;
+            node.finished_at = now;
+            node.error = null;
+            node.output =
+              node.kind === 'cli'
+                ? `Resumed wave ${node.wave} CLI "${node.command_or_url ?? node.name}": exit code 0.`
+                : `Resumed wave ${node.wave} browser ${node.command_or_url ?? node.name}: HTTP 200 verified.`;
+          }
+        }
+
+        const pendingApprovalNodes = clonedNodes
+          .filter((node) => node.status === 'waiting_approval')
+          .map((node) => node.node_id);
+        const completedNodes = clonedNodes.filter(
+          (node) => node.status === 'succeeded' || node.status === 'approved'
+        ).length;
+        const overallStatus = deriveDagOverallStatus(clonedNodes);
+
+        resumed = {
+          ...existing,
+          status: overallStatus,
+          updated_at: now,
+          total_nodes: clonedNodes.length,
+          completed_nodes: completedNodes,
+          pending_approval_nodes: pendingApprovalNodes,
+          nodes: clonedNodes,
+        };
+
+        this.demoDagRuns = this.demoDagRuns.map((run, idx) =>
+          idx === existingIndex ? cloneDagRun(resumed!) : run
+        );
+      } else {
+        const node: DagNodeStatusDto = {
+          node_id: 'checkpoint-resume',
+          name: 'Resumed Checkpoint Node',
+          kind: 'cli',
+          status: 'succeeded',
+          depends_on: [],
+          wave: 0,
+          enclave: 'default',
+          hand_id: 'h6',
+          command_or_url: `sahasra dag resume ${runId}`,
+          prompt: null,
+          upstream_preview: null,
+          output: `Checkpoint ${runId} resumed cleanly (demo simulation).`,
+          error: null,
+          reviewer: null,
+          approval_note: null,
+          decided_at: null,
+          started_at: now,
+          finished_at: now,
+        };
+        resumed = {
+          run_id: runId,
+          workflow_name: 'resumed-checkpoint-dag',
+          status: 'completed',
+          created_at: now,
+          updated_at: now,
+          total_nodes: 1,
+          completed_nodes: 1,
+          pending_approval_nodes: [],
+          nodes: [node],
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'dag.run_resumed',
+      category: 'dag',
+      level:
+        resumed.status === 'failed'
+          ? 'error'
+          : resumed.pending_approval_nodes.length > 0
+            ? 'warn'
+            : 'info',
+      hand_id: null,
+      summary: `DAG "${resumed.workflow_name}" (${resumed.run_id}) resumed from checkpoint · ${resumed.completed_nodes}/${resumed.total_nodes} done (${resumed.status})`,
+      payload: {
+        run_id: resumed.run_id,
+        workflow_name: resumed.workflow_name,
+        status: resumed.status,
+        concurrency: normalizedConcurrency ?? null,
+        completed_nodes: resumed.completed_nodes,
+        total_nodes: resumed.total_nodes,
+        pending_approval_nodes: resumed.pending_approval_nodes,
+      },
+    });
+
+    return cloneDagRun(resumed);
+  }
+
+  public async getEngineMatrix(): Promise<EngineMatrixReportDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_engine_matrix');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeEngineMatrixReport(unwrapped.data);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo engine matrix below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/engines`, this.config);
+          const normalized = normalizeEngineMatrixReport(resp);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo engine matrix below.
+        }
+      }
+    }
+
+    return cloneEngineMatrixReport(DEMO_ENGINE_MATRIX);
+  }
+
+  public async getEnclaveIsolation(enclave: string): Promise<EnclaveIsolationReportDto> {
+    const cleanEnclave = enclave.trim() || 'default';
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_enclave_isolation', {
+            enclave: cleanEnclave,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            const normalized = normalizeEnclaveIsolationReport(unwrapped.data, cleanEnclave);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo enclave isolation report below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/enclaves/${encodeURIComponent(cleanEnclave)}/isolation`,
+            this.config
+          );
+          const normalized = normalizeEnclaveIsolationReport(resp, cleanEnclave);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo enclave isolation report below.
+        }
+      }
+    }
+
+    return buildDemoEnclaveIsolationReport(cleanEnclave);
+  }
+
+  public async exportAuditChain(options?: {
+    format?: AuditExportFormat;
+    enclave?: string | null;
+    limit?: number;
+  }): Promise<AuditExportResponseDto> {
+    const format: AuditExportFormat = options?.format === 'csv' ? 'csv' : 'jsonl';
+    const enclave = options?.enclave?.trim() || null;
+    const limit =
+      typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+        ? Math.round(options.limit)
+        : undefined;
+
+    let result: AuditExportResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('export_audit_chain', {
+            format,
+            enclave,
+            limit: limit ?? null,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeAuditExportResponse(unwrapped.data, format, enclave);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const params = new URLSearchParams({ format });
+          if (enclave) {
+            params.set('enclave', enclave);
+          }
+          if (limit !== undefined) {
+            params.set('limit', String(limit));
+          }
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/audit/export?${params.toString()}`,
+            this.config
+          );
+          result = normalizeAuditExportResponse(resp, format, enclave);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      result = buildDemoAuditExport(INITIAL_DEMO_AUDIT_RECORDS, { format, enclave, limit });
+    }
+
+    this.emitEvent({
+      type: 'audit.exported',
+      category: 'audit',
+      level: result.chain_valid ? 'info' : 'error',
+      hand_id: null,
+      summary: `Audit chain exported (${result.format.toUpperCase()}, ${result.entry_count} entries, ${result.chain_valid ? 'CHAIN VALID' : 'TAMPER DETECTED'})`,
+      payload: {
+        format: result.format,
+        enclave: result.enclave,
+        entry_count: result.entry_count,
+        chain_valid: result.chain_valid,
+        head_hash: result.head_hash,
+        failure_count: result.failures.length,
+        exported_at: result.exported_at,
+      },
+    });
+
+    return result;
+  }
+
+  public async invokeApiHand(req: ApiHandInvokeRequestDto): Promise<ApiResponseResultDto> {
+    const started = nowMs();
+    const enclave = req.enclave.trim() || 'default';
+    const method = normalizeApiHttpMethod(req.method, 'GET');
+    const url = req.url.trim();
+    const wirePayload: ApiHandInvokeRequestDto = {
+      enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
+      method,
+      url,
+      ...(req.headers && Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
+      ...(req.body !== undefined ? { body: req.body } : {}),
+      ...(req.graphql_query !== undefined ? { graphql_query: req.graphql_query } : {}),
+      ...(req.graphql_variables !== undefined ? { graphql_variables: req.graphql_variables } : {}),
+      ...(req.timeout_ms !== undefined ? { timeout_ms: req.timeout_ms } : {}),
+      ...(req.max_response_bytes !== undefined
+        ? { max_response_bytes: req.max_response_bytes }
+        : {}),
+    };
+    const canonicalWirePayload: Record<string, unknown> = {
+      enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
+      request: {
+        method,
+        url,
+        ...(req.headers && Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
+        ...(req.body !== undefined ? { body: req.body } : {}),
+        ...(req.graphql_query !== undefined && req.graphql_query !== null
+          ? { graphql_query: req.graphql_query }
+          : {}),
+        ...(req.graphql_variables !== undefined
+          ? { graphql_variables: req.graphql_variables }
+          : {}),
+        ...(req.timeout_ms !== undefined ? { timeout_ms: req.timeout_ms } : {}),
+        ...(req.max_response_bytes !== undefined
+          ? { max_response_bytes: req.max_response_bytes }
+          : {}),
+      },
+    };
+
+    let result: ApiResponseResultDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('invoke_api_hand', {
+            payload: canonicalWirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeApiResponseResult(unwrapped.data, wirePayload, nowMs() - started);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/hands/api/invoke`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(canonicalWirePayload),
+          });
+          result = normalizeApiResponseResult(resp, wirePayload, nowMs() - started);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const handId = `api_demo_${this.demoApiHandCounter++}`;
+      const latencyMs = Math.max(1, Math.round(nowMs() - started) || 16);
+      const validScheme = /^https?:\/\/[^/\s]+/i.test(url);
+
+      if (!validScheme) {
+        const errPayload = {
+          error: 'invalid_url',
+          message: `API request URL "${url}" must use http:// or https:// with a valid host.`,
+          enclave,
+          simulated: true,
+        };
+        result = {
+          hand_id: handId,
+          enclave,
+          method,
+          url,
+          status_code: 400,
+          headers: {
+            'content-type': 'application/json',
+            'x-sahasra-enclave': enclave,
+            'x-sahasra-simulated': 'true',
+          },
+          body_text: JSON.stringify(errPayload, null, 2),
+          body_json: errPayload,
+          truncated: false,
+          latency_ms: latencyMs,
+        };
+      } else if (req.graphql_query && req.graphql_query.trim().length > 0) {
+        const gqlPayload = {
+          data: {
+            enclave,
+            status: 'ok',
+            query_preview: req.graphql_query.trim().slice(0, 120),
+            variables: req.graphql_variables ?? null,
+          },
+          extensions: {
+            hand_id: handId,
+            enclave,
+            simulated: true,
+          },
+        };
+        result = {
+          hand_id: handId,
+          enclave,
+          method,
+          url,
+          status_code: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'x-sahasra-enclave': enclave,
+            'x-sahasra-hand': handId,
+            'x-sahasra-simulated': 'true',
+          },
+          body_text: JSON.stringify(gqlPayload, null, 2),
+          body_json: gqlPayload,
+          truncated: false,
+          latency_ms: latencyMs,
+        };
+      } else if (method === 'HEAD') {
+        result = {
+          hand_id: handId,
+          enclave,
+          method,
+          url,
+          status_code: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'x-sahasra-enclave': enclave,
+            'x-sahasra-hand': handId,
+            'x-sahasra-simulated': 'true',
+          },
+          body_text: '',
+          body_json: null,
+          truncated: false,
+          latency_ms: latencyMs,
+        };
+      } else {
+        const bodyPayload = {
+          ok: true,
+          simulated: true,
+          enclave,
+          method,
+          url,
+          request_headers: Object.keys(req.headers ?? {}),
+          echo_body: req.body ?? null,
+        };
+        result = {
+          hand_id: handId,
+          enclave,
+          method,
+          url,
+          status_code: 200,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'x-sahasra-enclave': enclave,
+            'x-sahasra-hand': handId,
+            'x-sahasra-simulated': 'true',
+          },
+          body_text: JSON.stringify(bodyPayload, null, 2),
+          body_json: bodyPayload,
+          truncated: false,
+          latency_ms: latencyMs,
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'hand.api_invoked',
+      category: 'hand',
+      level: result.status_code >= 400 ? 'warn' : 'info',
+      hand_id: result.hand_id,
+      summary: `[${result.enclave}] API Hand ${result.method} ${result.url} → HTTP ${result.status_code} (${result.latency_ms}ms)`,
+      payload: {
+        hand_id: result.hand_id,
+        enclave: result.enclave,
+        method: result.method,
+        url: result.url,
+        status_code: result.status_code,
+        truncated: result.truncated,
+        latency_ms: result.latency_ms,
+        graphql: Boolean(req.graphql_query && req.graphql_query.trim()),
+      },
+    });
+
+    return result;
+  }
+
+  public async invokeMcpHand(req: McpToolInvokeRequestDto): Promise<McpToolCallResultDto> {
+    const started = nowMs();
+    const enclave = req.enclave.trim() || 'default';
+    const serverCommand = req.server_command.trim();
+    const toolName = req.tool_name.trim();
+    const wirePayload: McpToolInvokeRequestDto = {
+      enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
+      server_command: serverCommand,
+      tool_name: toolName,
+      ...(req.server_args && req.server_args.length > 0 ? { server_args: req.server_args } : {}),
+      ...(req.arguments !== undefined ? { arguments: req.arguments } : {}),
+      ...(req.allowed_tools && req.allowed_tools.length > 0
+        ? { allowed_tools: req.allowed_tools }
+        : {}),
+      ...(req.mock !== undefined ? { mock: req.mock } : {}),
+      ...(req.request_timeout_ms !== undefined
+        ? { request_timeout_ms: req.request_timeout_ms }
+        : {}),
+    };
+
+    let result: McpToolCallResultDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('invoke_mcp_hand', {
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeMcpToolCallResult(unwrapped.data, wirePayload, nowMs() - started);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/hands/mcp/call`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          result = normalizeMcpToolCallResult(resp, wirePayload, nowMs() - started);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const handId = `mcp_demo_${this.demoMcpHandCounter++}`;
+      const latencyMs = Math.max(1, Math.round(nowMs() - started) || 22);
+      const allowedList = (req.allowed_tools ?? [])
+        .map((name) => name.trim())
+        .filter((name) => name.length > 0);
+
+      if (!toolName) {
+        result = {
+          hand_id: handId,
+          enclave,
+          tool_name: '',
+          is_error: true,
+          content: [
+            {
+              type: 'text',
+              text: 'InvalidConfig: MCP tool_name must not be empty.',
+            },
+          ],
+          latency_ms: latencyMs,
+          simulated: true,
+        };
+      } else if (!serverCommand) {
+        result = {
+          hand_id: handId,
+          enclave,
+          tool_name: toolName,
+          is_error: true,
+          content: [
+            {
+              type: 'text',
+              text: 'InvalidConfig: MCP server_command must not be empty.',
+            },
+          ],
+          latency_ms: latencyMs,
+          simulated: true,
+        };
+      } else if (allowedList.length > 0 && !allowedList.includes(toolName)) {
+        result = {
+          hand_id: handId,
+          enclave,
+          tool_name: toolName,
+          is_error: true,
+          content: [
+            {
+              type: 'text',
+              text: `PolicyDenied: MCP tool "${toolName}" is not permitted by fail-closed allowlist [${allowedList.join(', ')}] in enclave "${enclave}".`,
+            },
+          ],
+          latency_ms: latencyMs,
+          simulated: true,
+        };
+      } else {
+        result = {
+          hand_id: handId,
+          enclave,
+          tool_name: toolName,
+          is_error: false,
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify(
+                {
+                  ok: true,
+                  simulated: true,
+                  enclave,
+                  server_command: serverCommand,
+                  server_args: req.server_args ?? [],
+                  tool: toolName,
+                  arguments: req.arguments ?? {},
+                  allowed_tools: allowedList,
+                },
+                null,
+                2
+              ),
+            },
+          ],
+          latency_ms: latencyMs,
+          simulated: true,
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'hand.mcp_invoked',
+      category: 'hand',
+      level: result.is_error ? 'warn' : 'info',
+      hand_id: result.hand_id,
+      summary: `[${result.enclave}] MCP tool "${result.tool_name || '(empty)'}" → ${result.is_error ? 'ERROR/DENIED' : 'OK'} (${result.latency_ms}ms)`,
+      payload: {
+        hand_id: result.hand_id,
+        enclave: result.enclave,
+        server_command: serverCommand,
+        tool_name: result.tool_name,
+        is_error: result.is_error,
+        latency_ms: result.latency_ms,
+        simulated: result.simulated ?? false,
+      },
+    });
+
+    return result;
+  }
+
+  public async invokeDesktopAction(
+    req: DesktopActionInvokeRequestDto
+  ): Promise<DesktopActionResultDto> {
+    const started = nowMs();
+    const enclave = req.enclave.trim() || 'default';
+    const wirePayload: DesktopActionInvokeRequestDto = {
+      enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
+      action: req.action,
+      ...(req.approved !== undefined ? { approved: req.approved } : {}),
+      ...(req.use_mock !== undefined ? { use_mock: req.use_mock } : {}),
+    };
+
+    let result: DesktopActionResultDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('invoke_desktop_action', {
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeDesktopActionResult(unwrapped.data, wirePayload, nowMs() - started);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/desktop/action`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(wirePayload),
+            }
+          );
+          result = normalizeDesktopActionResult(resp, wirePayload, nowMs() - started);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const handId = `desktop_demo_${this.demoDesktopHandCounter++}`;
+      const latencyMs = Math.max(1, Math.round(nowMs() - started) || 14);
+      const action = req.action;
+
+      if (action.kind === 'list_windows') {
+        const windows = this.demoDesktopWindows.map((win) => ({
+          ...win,
+          bounds: { ...win.bounds },
+        }));
+        const focusedApp = windows.find((win) => win.focused)?.app_name ?? null;
+        result = {
+          hand_id: handId,
+          action_kind: 'list_windows',
+          ok: true,
+          summary: `Listed ${windows.length} desktop window(s) in enclave "${enclave}" (demo simulation).`,
+          windows,
+          data: {
+            count: windows.length,
+            focused_app: focusedApp,
+            simulated: true,
+          },
+          latency_ms: latencyMs,
+        };
+      } else if (action.kind === 'read_accessibility_tree') {
+        const appName = action.app_name.trim() || 'Sahasra Control Deck';
+        const maxDepth = Math.max(0, Math.min(8, Math.round(action.max_depth)));
+        const matchingWindows = this.demoDesktopWindows
+          .filter((win) => win.app_name.toLowerCase() === appName.toLowerCase())
+          .map((win) => ({ ...win, bounds: { ...win.bounds } }));
+        result = {
+          hand_id: handId,
+          action_kind: 'read_accessibility_tree',
+          ok: true,
+          summary: `Read accessibility tree for "${appName}" (max_depth=${maxDepth}, demo simulation).`,
+          windows: matchingWindows,
+          data: buildDemoAccessibilityTree(appName, maxDepth, this.demoDesktopWindows),
+          latency_ms: latencyMs,
+        };
+      } else if (req.approved !== true) {
+        result = {
+          hand_id: handId,
+          action_kind: action.kind,
+          ok: false,
+          summary: `Supervised policy preview (fail-closed): mutating desktop action "${action.kind}" in enclave "${enclave}" requires explicit operator approval (approved: true).`,
+          windows: [],
+          data: {
+            policy_decision: 'require_approval',
+            approved: false,
+            enclave,
+            action,
+            simulated: true,
+          },
+          latency_ms: latencyMs,
+        };
+      } else if (action.kind === 'focus_window') {
+        const target = action.app_name.trim();
+        const matchIdx = this.demoDesktopWindows.findIndex(
+          (win) => win.app_name.toLowerCase() === target.toLowerCase()
+        );
+        if (!target || matchIdx < 0) {
+          result = {
+            hand_id: handId,
+            action_kind: 'focus_window',
+            ok: false,
+            summary: `Desktop application "${target || '(empty)'}" not found in active windows.`,
+            windows: this.demoDesktopWindows.map((win) => ({ ...win, bounds: { ...win.bounds } })),
+            data: { approved: true, found: false, app_name: target, simulated: true },
+            latency_ms: latencyMs,
+          };
+        } else {
+          this.demoDesktopWindows = this.demoDesktopWindows.map((win, idx) => ({
+            ...win,
+            focused: idx === matchIdx,
+          }));
+          const matched = this.demoDesktopWindows[matchIdx]!;
+          result = {
+            hand_id: handId,
+            action_kind: 'focus_window',
+            ok: true,
+            summary: `Focused desktop application "${matched.app_name}" (operator approved, demo simulation).`,
+            windows: this.demoDesktopWindows.map((win) => ({ ...win, bounds: { ...win.bounds } })),
+            data: {
+              approved: true,
+              focused_app: matched.app_name,
+              window_id: matched.window_id,
+              simulated: true,
+            },
+            latency_ms: latencyMs,
+          };
+        }
+      } else if (action.kind === 'click') {
+        const button = action.button.trim() || 'left';
+        result = {
+          hand_id: handId,
+          action_kind: 'click',
+          ok: true,
+          summary: `Executed supervised ${button} click at (${Math.round(action.x)}, ${Math.round(action.y)}) (demo simulation).`,
+          windows: [],
+          data: {
+            approved: true,
+            x: Math.round(action.x),
+            y: Math.round(action.y),
+            button,
+            focused_app: this.demoDesktopWindows.find((win) => win.focused)?.app_name ?? null,
+            simulated: true,
+          },
+          latency_ms: latencyMs,
+        };
+      } else if (action.kind === 'type_text') {
+        result = {
+          hand_id: handId,
+          action_kind: 'type_text',
+          ok: true,
+          summary: `Typed ${action.text.length} character(s) under operator approval (demo simulation).`,
+          windows: [],
+          data: {
+            approved: true,
+            text_len: action.text.length,
+            focused_app: this.demoDesktopWindows.find((win) => win.focused)?.app_name ?? null,
+            simulated: true,
+          },
+          latency_ms: latencyMs,
+        };
+      } else {
+        const modifiers = action.modifiers ?? [];
+        const combo = modifiers.length > 0 ? `${modifiers.join('+')}+${action.key}` : action.key;
+        result = {
+          hand_id: handId,
+          action_kind: 'press_key',
+          ok: true,
+          summary: `Pressed desktop key "${combo}" under operator approval (demo simulation).`,
+          windows: [],
+          data: {
+            approved: true,
+            key: action.key,
+            modifiers,
+            focused_app: this.demoDesktopWindows.find((win) => win.focused)?.app_name ?? null,
+            simulated: true,
+          },
+          latency_ms: latencyMs,
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'hand.desktop_action',
+      category: 'hand',
+      level: result.ok ? 'info' : 'warn',
+      hand_id: result.hand_id,
+      summary: `[${enclave}] Desktop ${result.action_kind} → ${result.ok ? 'OK' : 'BLOCKED'}: ${result.summary}`,
+      payload: {
+        hand_id: result.hand_id,
+        enclave,
+        action_kind: result.action_kind,
+        ok: result.ok,
+        window_count: result.windows.length,
+        latency_ms: result.latency_ms,
+      },
+    });
+
+    return result;
+  }
+
+  public async verifyLicenseKey(licenseKey: string): Promise<LicenseVerifyResponseDto> {
+    const trimmed = licenseKey.trim();
+
+    if (this._daemonConnected && trimmed.length > 0) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('verify_license_key', {
+            licenseKey: trimmed,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected) {
+            if (unwrapped.ok && isRecord(unwrapped.data)) {
+              const normalized = normalizeLicenseVerifyResponse(unwrapped.data, false);
+              if (normalized) {
+                return normalized;
+              }
+            } else if (!unwrapped.ok && isRecord(resp)) {
+              const errMsg = offlineReasonFromPayload(resp, 'License verification rejected by daemon.');
+              return {
+                valid: false,
+                activated: false,
+                edition: 'community',
+                license_id: null,
+                holder: null,
+                seats: 1,
+                issued_at: null,
+                expires_at: null,
+                major_version_cap: null,
+                enabled_features: editionEnabledFeatures('community'),
+                license_path: null,
+                message: errMsg,
+                offline_verified: true,
+              };
+            }
+          }
+        } catch {
+          // Fall back to offline demo verification below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/license/verify`, this.config, {
+            method: 'POST',
+            body: JSON.stringify({ license_key: trimmed }),
+          });
+          const normalized = normalizeLicenseVerifyResponse(resp, false);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to offline demo verification below.
+        }
+      }
+    }
+
+    return verifyDemoLicenseKey(trimmed, false);
+  }
+
+  public async activateLicenseKey(licenseKey: string): Promise<LicenseVerifyResponseDto> {
+    const trimmed = licenseKey.trim();
+    let result: LicenseVerifyResponseDto | null = null;
+
+    if (this._daemonConnected && trimmed.length > 0) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('activate_license_key', {
+            licenseKey: trimmed,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected) {
+            if (unwrapped.ok && isRecord(unwrapped.data)) {
+              result = normalizeLicenseVerifyResponse(unwrapped.data, true);
+            } else if (!unwrapped.ok && isRecord(resp)) {
+              const errMsg = offlineReasonFromPayload(resp, 'License activation rejected by daemon.');
+              result = {
+                valid: false,
+                activated: false,
+                edition: 'community',
+                license_id: null,
+                holder: null,
+                seats: 1,
+                issued_at: null,
+                expires_at: null,
+                major_version_cap: null,
+                enabled_features: editionEnabledFeatures('community'),
+                license_path: null,
+                message: errMsg,
+                offline_verified: true,
+              };
+            }
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/license/activate`, this.config, {
+            method: 'POST',
+            body: JSON.stringify({ license_key: trimmed }),
+          });
+          result = normalizeLicenseVerifyResponse(resp, true);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      result = verifyDemoLicenseKey(trimmed, true);
+    }
+
+    if (result.valid && result.activated) {
+      this.demoRbacStatus = buildDemoRbacStatus(result.edition);
+      if (result.edition === 'cloud_hybrid') {
+        this.demoFleetOverflowMode = 'cloud_on_pressure';
+      }
+    }
+
+    this.emitEvent({
+      type: 'license.activated',
+      category: 'audit',
+      level: result.valid && result.activated ? 'info' : 'warn',
+      hand_id: null,
+      summary:
+        result.valid && result.activated
+          ? `License activated: ${editionDisplayName(result.edition)} (${result.license_id ?? 'offline'})`
+          : `License activation rejected: ${result.message}`,
+      payload: {
+        valid: result.valid,
+        activated: result.activated,
+        edition: result.edition,
+        license_id: result.license_id,
+        seats: result.seats,
+        offline_verified: result.offline_verified,
+      },
+    });
+
+    return result;
+  }
+
+  public async getRbacStatus(): Promise<RbacStatusDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_rbac_status');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            const normalized = normalizeRbacStatus(unwrapped.data);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo RBAC status below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/rbac/status`, this.config);
+          const normalized = normalizeRbacStatus(resp);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo RBAC status below.
+        }
+      }
+    }
+
+    return cloneRbacStatus(this.demoRbacStatus);
+  }
+
+  public async getFleetSnapshot(): Promise<FleetSnapshotDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_fleet_snapshot');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            const normalized = normalizeFleetSnapshot(unwrapped.data);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo fleet snapshot below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/fleet/nodes`, this.config);
+          const normalized = normalizeFleetSnapshot(resp);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo fleet snapshot below.
+        }
+      }
+    }
+
+    return buildFleetSnapshotFromNodes(
+      Array.from(this.demoFleetNodes.values()),
+      this.demoFleetOverflowMode
+    );
+  }
+
+  public async registerFleetNode(node: RegisterFleetNodeRequestDto): Promise<FleetSnapshotDto> {
+    const nodeId = node.node_id.trim() || `cloud-node-${this.demoFleetNodes.size + 1}`;
+    const region = node.region.trim() || 'us-west-2';
+    const endpointUrl =
+      node.endpoint_url.trim() || `https://${nodeId}.fleet.sahasra.cloud`;
+    const totalRamMb = Math.max(1, Math.round(finiteNumberOr(node.total_ram_mb, 8192)));
+    const usedRamMb = Math.max(0, Math.round(finiteNumberOr(node.used_ram_mb, 0)));
+    const maxHands = Math.max(1, Math.round(finiteNumberOr(node.max_hands, 16)));
+    const activeHands = Math.max(0, Math.round(finiteNumberOr(node.active_hands, 0)));
+    const supportedEngines: BrowserEngineId[] =
+      node.supported_engines && node.supported_engines.length > 0
+        ? node.supported_engines
+        : ['chromium', 'obscura'];
+    const health = normalizeCloudNodeHealth(node.health, 'healthy');
+    const labels = node.labels ? { ...node.labels } : {};
+
+    const wirePayload: RegisterFleetNodeRequestDto = {
+      node_id: nodeId,
+      region,
+      endpoint_url: endpointUrl,
+      total_ram_mb: totalRamMb,
+      max_hands: maxHands,
+      ...(node.used_ram_mb !== undefined ? { used_ram_mb: usedRamMb } : {}),
+      ...(node.active_hands !== undefined ? { active_hands: activeHands } : {}),
+      ...(node.supported_engines !== undefined ? { supported_engines: supportedEngines } : {}),
+      ...(node.health !== undefined ? { health } : {}),
+      ...(node.labels !== undefined ? { labels } : {}),
+    };
+
+    let snapshot: FleetSnapshotDto | null = null;
+    let registeredSpec: CloudNodeSpecDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('register_fleet_node', {
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            snapshot = normalizeFleetSnapshot(unwrapped.data);
+            if (!snapshot && typeof unwrapped.data.node_id === 'string') {
+              registeredSpec = normalizeCloudNodeSpec(unwrapped.data, 0);
+            }
+          }
+        } catch {
+          snapshot = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/fleet/nodes`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          snapshot = normalizeFleetSnapshot(resp);
+          if (!snapshot && isRecord(resp) && typeof resp.node_id === 'string') {
+            registeredSpec = normalizeCloudNodeSpec(resp, 0);
+          }
+        } catch {
+          snapshot = null;
+        }
+      }
+    }
+
+    if (!snapshot && registeredSpec) {
+      const refreshed = await this.getFleetSnapshot();
+      const exists = refreshed.nodes.some((n) => n.node_id === registeredSpec.node_id);
+      snapshot = exists
+        ? refreshed
+        : buildFleetSnapshotFromNodes(
+            [...refreshed.nodes, registeredSpec],
+            refreshed.overflow_mode
+          );
+    }
+
+    if (!snapshot) {
+      const now = new Date().toISOString();
+      const spec: CloudNodeSpecDto = {
+        node_id: nodeId,
+        region,
+        endpoint_url: endpointUrl,
+        total_ram_mb: totalRamMb,
+        used_ram_mb: usedRamMb,
+        active_hands: activeHands,
+        max_hands: maxHands,
+        supported_engines: [...supportedEngines],
+        health,
+        labels,
+        last_heartbeat_at: now,
+      };
+      this.demoFleetNodes.set(nodeId, spec);
+      snapshot = buildFleetSnapshotFromNodes(
+        Array.from(this.demoFleetNodes.values()),
+        this.demoFleetOverflowMode
+      );
+    }
+
+    this.emitEvent({
+      type: 'fleet.node_registered',
+      category: 'swarm',
+      level: 'info',
+      hand_id: null,
+      summary: `Fleet node "${nodeId}" (${region}) registered · ${snapshot.healthy_nodes}/${snapshot.total_nodes} healthy, ${snapshot.total_ram_mb} MiB total RAM`,
+      payload: {
+        node_id: nodeId,
+        region,
+        endpoint_url: endpointUrl,
+        total_nodes: snapshot.total_nodes,
+        healthy_nodes: snapshot.healthy_nodes,
+        total_ram_mb: snapshot.total_ram_mb,
+        used_ram_mb: snapshot.used_ram_mb,
+        total_active_hands: snapshot.total_active_hands,
+      },
+    });
+
+    return snapshot;
   }
 }
 
