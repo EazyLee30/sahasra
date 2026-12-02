@@ -1,6 +1,6 @@
 {
   "name": "@sahasra/sdk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Zero-dependency TypeScript SDK for the Sahasra Control Plane (Unix Domain Socket, HTTP, and WebSocket event streaming)",
   "license": "Apache-2.0",
   "type": "module",
