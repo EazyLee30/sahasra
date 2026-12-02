@@ -19,11 +19,12 @@ use sahasra_core::{
     SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
     SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
-use sahasra_proto::{CookieRecord, StorageSnapshot};
+use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
+use sahasra_runtime::{EvictionCandidate, RamGovernor};
 use sahasra_swarm::SwarmSchedulerConfig;
 use sahasra_vault::SessionCheckpoint;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{RwLock, broadcast};
+use tokio::sync::{RwLock, broadcast, mpsc};
 
 use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
 use crate::phase456::{
@@ -31,6 +32,12 @@ use crate::phase456::{
     EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
     MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
     Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
+use crate::v02_controls::{
+    HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
+    RamGovernorStatus, ScreencastWireFrame, ValidatedHumanInput, compute_overshoot_pct,
+    compute_utilization_pct, every_nth_frame_to_fps, sanitize_screencast_config,
+    synthetic_screencast_frame, target_mb_below_warn, watermark_for_usage,
 };
 
 /// Boxed `Send` future type used for dyn-compatible async methods on [`ControlPlaneBackend`].
@@ -270,6 +277,25 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         &self,
         req: ShutdownRequest,
     ) -> BoxFuture<'_, SahasraResult<ShutdownResponse>>;
+
+    fn start_hand_screencast(
+        &self,
+        hand_id: HandId,
+        config: ScreencastConfig,
+    ) -> BoxFuture<'_, SahasraResult<mpsc::Receiver<ScreencastWireFrame>>>;
+
+    fn send_human_input(
+        &self,
+        hand_id: HandId,
+        req: HumanInputRequest,
+    ) -> BoxFuture<'_, SahasraResult<HumanInputResponse>>;
+
+    fn governor_status(&self) -> BoxFuture<'_, SahasraResult<RamGovernorStatus>>;
+
+    fn enforce_governor(
+        &self,
+        req: RamGovernorEnforceRequest,
+    ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>>;
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent>;
 }
@@ -2309,6 +2335,297 @@ impl LocalDaemonBackend {
         Ok(status)
     }
 
+    async fn start_hand_screencast_inner(
+        &self,
+        hand_id: HandId,
+        config: ScreencastConfig,
+    ) -> SahasraResult<mpsc::Receiver<ScreencastWireFrame>> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+
+        {
+            let store = self.store.read().await;
+            let hand = store
+                .hands
+                .get(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            if !matches!(hand.summary.state, HandState::Running | HandState::Paused) {
+                return Err(SahasraError::InvalidStateTransition {
+                    from: hand.summary.state,
+                    to: HandState::Running,
+                });
+            }
+        }
+
+        let sanitized = sanitize_screencast_config(&config);
+        let fps_target = every_nth_frame_to_fps(sanitized.every_nth_frame);
+        let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(33));
+        let (tx, rx) = mpsc::channel(8);
+        let store = Arc::clone(&self.store);
+
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(frame_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut seq: u64 = 0;
+
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => break,
+                    _ = ticker.tick() => {
+                        let is_live = {
+                            let guard = store.read().await;
+                            guard
+                                .hands
+                                .get(&hand_id)
+                                .is_some_and(|hand| hand.summary.state.is_live())
+                        };
+                        if !is_live {
+                            break;
+                        }
+
+                        seq = seq.saturating_add(1);
+                        let frame = synthetic_screencast_frame(
+                            hand_id.as_str(),
+                            seq,
+                            &sanitized,
+                            fps_target,
+                        );
+                        if tx.send(frame).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(rx)
+    }
+
+    async fn send_human_input_inner(
+        &self,
+        hand_id: HandId,
+        req: HumanInputRequest,
+    ) -> SahasraResult<HumanInputResponse> {
+        let started = Instant::now();
+        let auth = self.auth_provider.authenticate(None).await?;
+        let validated = req.to_proto_event()?;
+        let kind = req.kind_str().to_owned();
+
+        let status_note = match &validated {
+            ValidatedHumanInput::Pointer(ptr) => {
+                format!("human_input:pointer:{}", ptr.kind.as_cdp_type())
+            }
+            ValidatedHumanInput::Key(key) => {
+                format!("human_input:key:{}:{}", key.kind.as_cdp_type(), key.key)
+            }
+        };
+
+        let enclave_name = {
+            let mut store = self.store.write().await;
+            let hand = store
+                .hands
+                .get_mut(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            if !matches!(hand.summary.state, HandState::Running | HandState::Paused) {
+                return Err(SahasraError::InvalidStateTransition {
+                    from: hand.summary.state,
+                    to: HandState::Paused,
+                });
+            }
+            hand.summary.updated_at = Utc::now();
+            hand.upsert_status_node(status_note);
+            hand.summary.enclave.clone()
+        };
+
+        let audit_detail = match &validated {
+            ValidatedHumanInput::Pointer(ptr) => {
+                self.emit_event(DaemonEvent::CursorMoved {
+                    hand_id: hand_id.clone(),
+                    actor: "human".to_owned(),
+                    color_token: "amber".to_owned(),
+                    x: ptr.x,
+                    y: ptr.y,
+                    viewport_width: DEFAULT_VIEWPORT_WIDTH,
+                    viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+                    target_handle: None,
+                    label: Some(format!("human:{}", ptr.kind.as_cdp_type())),
+                    timestamp: Utc::now(),
+                });
+                serde_json::json!({
+                    "kind": kind,
+                    "event": ptr.kind.as_cdp_type(),
+                    "x": ptr.x,
+                    "y": ptr.y,
+                    "button": ptr.button.as_cdp_button(),
+                    "click_count": ptr.click_count,
+                })
+            }
+            ValidatedHumanInput::Key(key) => serde_json::json!({
+                "kind": kind,
+                "event": key.kind.as_cdp_type(),
+                "key": key.key,
+                "modifiers": key.modifiers,
+            }),
+        };
+
+        if let Err(err) = self
+            .record_audit(AuditRecord::new(
+                &enclave_name,
+                Some(hand_id.clone()),
+                &auth.principal,
+                "hand.input",
+                "ok",
+                audit_detail,
+            ))
+            .await
+        {
+            tracing::warn!(
+                hand_id = %hand_id,
+                error = %err,
+                "failed to record hand.input audit"
+            );
+        }
+
+        let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(HumanInputResponse {
+            hand_id: hand_id.to_string(),
+            accepted: true,
+            kind,
+            rtt_ms,
+        })
+    }
+
+    async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let limit_mb = self.config.max_ram_mb;
+        let (used_mb, active_hands, hibernated_hands, candidates) = {
+            let store = self.store.read().await;
+            snapshot_local_governor_state(&store)
+        };
+
+        let utilization_pct = compute_utilization_pct(used_mb, limit_mb);
+        let overshoot_pct = compute_overshoot_pct(used_mb, limit_mb);
+        let watermark = watermark_for_usage(used_mb, limit_mb);
+        let recommended_evictions = if watermark == "critical" {
+            let target_reclaim_mb = used_mb.saturating_sub(target_mb_below_warn(limit_mb));
+            RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb)
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(RamGovernorStatus {
+            watermark: watermark.to_owned(),
+            used_mb,
+            limit_mb,
+            utilization_pct,
+            overshoot_pct,
+            active_hands,
+            hibernated_hands,
+            recommended_evictions,
+        })
+    }
+
+    async fn enforce_governor_inner(
+        &self,
+        req: RamGovernorEnforceRequest,
+    ) -> SahasraResult<RamGovernorEnforceResponse> {
+        let started = Instant::now();
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let dry_run = req.dry_run.unwrap_or(false);
+        let limit_mb = self.config.max_ram_mb;
+
+        let (used_mb_before, _active_before, _hibernated_before, candidates) = {
+            let store = self.store.read().await;
+            snapshot_local_governor_state(&store)
+        };
+        let watermark_before = watermark_for_usage(used_mb_before, limit_mb);
+
+        let target_reclaim_mb = if let Some(force_target) = req.force_target_mb {
+            used_mb_before.saturating_sub(force_target)
+        } else if watermark_before == "critical" {
+            used_mb_before.saturating_sub(target_mb_below_warn(limit_mb))
+        } else {
+            0
+        };
+
+        let selected = RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb);
+
+        if dry_run {
+            let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(RamGovernorEnforceResponse {
+                watermark_before: watermark_before.to_owned(),
+                watermark_after: watermark_before.to_owned(),
+                used_mb_before,
+                used_mb_after: used_mb_before,
+                limit_mb,
+                overshoot_pct: compute_overshoot_pct(used_mb_before, limit_mb),
+                evicted_hands: selected.into_iter().map(|id| id.to_string()).collect(),
+                enforcement_ms,
+                dry_run: true,
+            });
+        }
+
+        let mut evicted_hands = Vec::with_capacity(selected.len());
+        let mut affected_ids = Vec::with_capacity(selected.len());
+        for hand_id in selected {
+            match self
+                .hibernate_hand_inner(
+                    hand_id.clone(),
+                    HibernateRequest {
+                        reason: Some("ram governor lru auto-eviction".to_owned()),
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    evicted_hands.push(hand_id.to_string());
+                    affected_ids.push(hand_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        hand_id = %hand_id,
+                        error = %err,
+                        "RAM governor failed to hibernate candidate hand"
+                    );
+                }
+            }
+        }
+
+        let (used_mb_after, active_hands_after) = {
+            let store = self.store.read().await;
+            (store.total_rss_mb(), store.active_hands_count())
+        };
+        let watermark_after = watermark_for_usage(used_mb_after, limit_mb);
+        let overshoot_pct = compute_overshoot_pct(used_mb_after, limit_mb);
+
+        if !evicted_hands.is_empty() || watermark_before != "normal" {
+            self.emit_event(DaemonEvent::RamPressureWarning {
+                used_mb: used_mb_after,
+                limit_mb,
+                active_hands: active_hands_after,
+                watermark: watermark_after.to_owned(),
+                affected_hands: affected_ids,
+                timestamp: Utc::now(),
+            });
+        }
+
+        let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(RamGovernorEnforceResponse {
+            watermark_before: watermark_before.to_owned(),
+            watermark_after: watermark_after.to_owned(),
+            used_mb_before,
+            used_mb_after,
+            limit_mb,
+            overshoot_pct,
+            evicted_hands,
+            enforcement_ms,
+            dry_run: false,
+        })
+    }
+
     async fn require_running_hand_enclave(&self, hand_id: &HandId) -> SahasraResult<String> {
         let store = self.store.read().await;
         let hand = require_running_hand(&store, hand_id)?;
@@ -2719,9 +3036,64 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         Box::pin(self.request_shutdown_inner(req))
     }
 
+    fn start_hand_screencast(
+        &self,
+        hand_id: HandId,
+        config: ScreencastConfig,
+    ) -> BoxFuture<'_, SahasraResult<mpsc::Receiver<ScreencastWireFrame>>> {
+        Box::pin(self.start_hand_screencast_inner(hand_id, config))
+    }
+
+    fn send_human_input(
+        &self,
+        hand_id: HandId,
+        req: HumanInputRequest,
+    ) -> BoxFuture<'_, SahasraResult<HumanInputResponse>> {
+        Box::pin(self.send_human_input_inner(hand_id, req))
+    }
+
+    fn governor_status(&self) -> BoxFuture<'_, SahasraResult<RamGovernorStatus>> {
+        Box::pin(self.governor_status_inner())
+    }
+
+    fn enforce_governor(
+        &self,
+        req: RamGovernorEnforceRequest,
+    ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>> {
+        Box::pin(self.enforce_governor_inner(req))
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
     }
+}
+
+fn snapshot_local_governor_state(
+    store: &DaemonStore,
+) -> (u64, usize, usize, Vec<EvictionCandidate>) {
+    let used_mb = store.total_rss_mb();
+    let active_hands = store.active_hands_count();
+    let mut hibernated_hands = 0usize;
+    let mut candidates = Vec::with_capacity(store.hands.len());
+
+    for hand in store.hands.values() {
+        if hand.summary.state == HandState::Hibernated {
+            hibernated_hands += 1;
+        }
+        let in_takeover = hand.summary.interaction_mode == InteractionMode::Takeover
+            || hand.takeover_token.is_some()
+            || (hand.summary.state == HandState::Paused && hand.agent_queue_frozen);
+        candidates.push(EvictionCandidate {
+            hand_id: hand.summary.hand_id.clone(),
+            state: hand.summary.state,
+            rss_mb: hand.summary.rss_mb,
+            last_active_at: hand.summary.updated_at,
+            pinned: false,
+            in_takeover,
+        });
+    }
+
+    (used_mb, active_hands, hibernated_hands, candidates)
 }
 
 fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> StorageSnapshot {

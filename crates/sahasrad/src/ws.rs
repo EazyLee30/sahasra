@@ -1,12 +1,15 @@
-//! Live `/v1/events` WebSocket event stream handler for `sahasrad`.
+//! Live WebSocket stream handlers for `sahasrad` (`/v1/events` and `/v1/hands/{id}/stream`).
 
-use axum::extract::State;
+use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
-use sahasra_core::DaemonEvent;
-use tokio::sync::broadcast;
+use axum::extract::{Path, Query, State};
+use axum::response::{IntoResponse, Response};
+use sahasra_core::{DaemonEvent, HandId, SahasraError};
+use tokio::sync::{broadcast, mpsc};
 
+use crate::error::ApiError;
 use crate::state::AppState;
+use crate::v02_controls::{ScreencastQuery, ScreencastWireFrame};
 
 /// Upgrades `GET /v1/events` into a live WebSocket stream broadcasting [`DaemonEvent`] JSON frames.
 ///
@@ -19,6 +22,108 @@ pub async fn events_ws_handler(
 ) -> impl IntoResponse {
     let rx = state.subscribe_events();
     ws.on_upgrade(move |socket| handle_event_socket(socket, rx))
+}
+
+/// Upgrades `GET /v1/hands/{id}/stream` into a live WebSocket stream emitting
+/// [`ScreencastWireFrame`] JSON frames for a single Hand.
+///
+/// Validates query parameters and starts the backend screencast stream before accepting the
+/// WebSocket upgrade so missing hands (`404`) or hibernated/closed hands (`409`) return a proper
+/// JSON [`ApiError`] response.
+#[allow(clippy::needless_pass_by_value)]
+pub async fn hand_screencast_ws_handler(
+    ws: WebSocketUpgrade,
+    Path(id): Path<String>,
+    query: Result<Query<ScreencastQuery>, QueryRejection>,
+    State(state): State<AppState>,
+) -> Result<Response, ApiError> {
+    let params = query.map(|Query(inner)| inner).map_err(|err| {
+        ApiError(SahasraError::InvalidConfig(format!(
+            "invalid screencast query parameters: {err}"
+        )))
+    })?;
+    let fps_target = params.effective_fps();
+    let config = params.to_screencast_config();
+    let rx = state
+        .backend()
+        .start_hand_screencast(HandId::new(id), config)
+        .await?;
+    Ok(ws
+        .on_upgrade(move |socket| handle_screencast_socket(socket, rx, fps_target))
+        .into_response())
+}
+
+async fn handle_screencast_socket(
+    mut socket: WebSocket,
+    mut rx: mpsc::Receiver<ScreencastWireFrame>,
+    fps_target: u8,
+) {
+    tracing::debug!(
+        fps_target,
+        "websocket subscriber connected to hand screencast stream"
+    );
+
+    loop {
+        tokio::select! {
+            maybe_frame = rx.recv() => {
+                if let Some(mut frame) = maybe_frame {
+                    frame.fps_target = fps_target;
+                    let json = match serde_json::to_string(&frame) {
+                        Ok(serialized) => serialized,
+                        Err(err) => {
+                            tracing::warn!(
+                                %err,
+                                hand_id = %frame.hand_id,
+                                seq = frame.seq,
+                                "failed to serialize screencast wire frame for websocket subscriber"
+                            );
+                            continue;
+                        }
+                    };
+
+                    if let Err(err) = socket.send(Message::Text(json.into())).await {
+                        tracing::debug!(
+                            %err,
+                            "websocket client send failed; closing hand screencast stream"
+                        );
+                        break;
+                    }
+                } else {
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
+            incoming = socket.recv() => {
+                match incoming {
+                    Some(Ok(Message::Ping(payload))) => {
+                        if let Err(err) = socket.send(Message::Pong(payload)).await {
+                            tracing::debug!(
+                                %err,
+                                "failed to send websocket pong; closing hand screencast stream"
+                            );
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        tracing::debug!("websocket client closed hand screencast connection");
+                        break;
+                    }
+                    Some(Err(err)) => {
+                        tracing::debug!(
+                            %err,
+                            "websocket client disconnected from hand screencast stream with error"
+                        );
+                        break;
+                    }
+                    Some(Ok(Message::Text(_) | Message::Binary(_) | Message::Pong(_))) => {
+                        tracing::trace!(
+                            "ignoring unsolicited client websocket message on hand screencast stream"
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 async fn handle_event_socket(mut socket: WebSocket, mut rx: broadcast::Receiver<DaemonEvent>) {
