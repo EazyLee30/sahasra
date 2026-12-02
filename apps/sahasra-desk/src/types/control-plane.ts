@@ -508,3 +508,130 @@ export interface EnclaveProxyStatusDto {
   last_checked_at: string;
   last_error?: string | null;
 }
+
+export type ScreencastFormat = 'jpeg' | 'png' | 'webp' | 'svg';
+
+export type ScreencastQualityPreset = 'low' | 'balanced' | 'high';
+
+export interface ScreencastSubscribeOptions {
+  fps?: number;
+  quality?: number;
+  profile?: 'grid' | 'focus';
+  hand?: Pick<
+    HandSummary,
+    'hand_id' | 'name' | 'title' | 'url' | 'enclave' | 'policy' | 'engine_mode'
+  >;
+}
+
+export interface ScreencastWireFrameDto {
+  hand_id: string;
+  frame_id: number;
+  format: ScreencastFormat;
+  width: number;
+  height: number;
+  device_scale?: number;
+  data_b64: string;
+  timestamp: string;
+  measured_fps: number;
+  source: 'ws' | 'demo';
+  byte_length?: number;
+}
+
+export type HumanInputKind =
+  | 'mouse_move'
+  | 'mouse_down'
+  | 'mouse_up'
+  | 'click'
+  | 'wheel'
+  | 'key_down'
+  | 'key_up'
+  | 'type_text';
+
+export type HumanMouseButton = 'left' | 'middle' | 'right';
+
+export interface HumanInputRequestDto {
+  kind: HumanInputKind;
+  takeover_token?: string | null;
+  x?: number;
+  y?: number;
+  button?: HumanMouseButton;
+  click_count?: number;
+  delta_x?: number;
+  delta_y?: number;
+  key?: string;
+  code?: string;
+  text?: string;
+  modifiers?: {
+    alt?: boolean;
+    ctrl?: boolean;
+    meta?: boolean;
+    shift?: boolean;
+  };
+}
+
+export interface HumanInputResponseDto {
+  hand_id: string;
+  accepted: boolean;
+  kind: HumanInputKind;
+  dispatched_to: 'cdp' | 'tauri_uds' | 'http' | 'demo';
+  rtt_ms: number;
+  seq?: number;
+  timestamp: string;
+  error?: string | null;
+}
+
+export type GovernorWatermark = 'normal' | 'warn' | 'critical';
+
+export interface GovernorEvictionCandidateDto {
+  hand_id: string;
+  name?: string;
+  enclave?: string;
+  state: HandState;
+  rss_mb: number;
+  last_active_at: string;
+  pinned: boolean;
+  in_takeover: boolean;
+  eligible: boolean;
+  reason?: string | null;
+}
+
+export interface RamGovernorStatusDto {
+  used_mb: number;
+  limit_mb: number;
+  utilization_pct: number;
+  overshoot_pct: number;
+  overshoot_mb: number;
+  watermark: GovernorWatermark;
+  previous_watermark?: GovernorWatermark;
+  warn_threshold_pct: number;
+  critical_threshold_pct: number;
+  hysteresis_pct: number;
+  active_hands: number;
+  hibernated_hands: number;
+  recommended_evictions: string[];
+  protected_hands: string[];
+  candidates: GovernorEvictionCandidateDto[];
+  last_eviction_hand_id?: string | null;
+  sampled_at: string;
+}
+
+export interface RamGovernorEnforceRequestDto {
+  dry_run?: boolean;
+  force_target_mb?: number | null;
+  hands?: HandSummary[];
+}
+
+export interface RamGovernorEnforceResponseDto {
+  dry_run: boolean;
+  watermark_before: GovernorWatermark;
+  watermark_after: GovernorWatermark;
+  used_mb_before: number;
+  used_mb_after: number;
+  limit_mb: number;
+  target_mb: number;
+  evicted_hand_ids: string[];
+  skipped_hand_ids: string[];
+  reclaimed_mb: number;
+  enforced_at: string;
+  status: RamGovernorStatusDto;
+}

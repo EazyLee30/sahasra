@@ -4836,3 +4836,882 @@ button {
 .proxy-fail-closed-toggle {
   white-space: nowrap;
 }
+
+/* ============================================================================
+   v0.2 — Header RAM Watermark Badge (Clickable Governor Entry)
+   ============================================================================ */
+.ram-budget {
+  min-width: 214px;
+}
+
+.ram-budget-label-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ram-watermark-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  transition: transform 120ms ease, border-color 140ms ease, background 140ms ease, box-shadow 140ms ease;
+}
+
+.ram-watermark-badge:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
+}
+
+.ram-watermark-badge:focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: 1px;
+}
+
+.ram-watermark-badge--normal {
+  border-color: var(--jade-border);
+  background: rgba(19, 38, 41, 0.72);
+  color: var(--jade);
+}
+
+.ram-watermark-badge--normal:hover {
+  border-color: var(--jade);
+  background: rgba(24, 52, 56, 0.92);
+}
+
+.ram-watermark-badge--warn {
+  border-color: var(--gold-border);
+  background: rgba(58, 45, 19, 0.68);
+  color: var(--gold-bright);
+}
+
+.ram-watermark-badge--warn:hover {
+  border-color: var(--gold-bright);
+  background: rgba(78, 60, 22, 0.85);
+}
+
+.ram-watermark-badge--critical {
+  border-color: rgba(228, 104, 118, 0.62);
+  background: rgba(72, 22, 31, 0.78);
+  color: #ffb3bc;
+  box-shadow: 0 0 10px rgba(228, 104, 118, 0.22);
+}
+
+.ram-watermark-badge--critical:hover {
+  border-color: var(--crimson);
+  background: rgba(98, 28, 40, 0.92);
+}
+
+.ram-watermark-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+.ram-watermark-overshoot {
+  padding-left: 2px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.95;
+}
+
+/* ============================================================================
+   v0.2 — Focus Takeover Live Screencast Viewport & HUD
+   ============================================================================ */
+.takeover-canvas-pane {
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.screencast-hud {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: rgba(13, 17, 24, 0.94);
+  flex-wrap: wrap;
+}
+
+.screencast-hud-left,
+.screencast-hud-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.screencast-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.screencast-hud-pill--fps {
+  border-color: var(--jade-border);
+  background: rgba(19, 38, 41, 0.65);
+  color: var(--jade);
+  font-weight: 600;
+}
+
+.screencast-hud-pill--rtt {
+  border-color: var(--gold-border);
+  background: rgba(58, 45, 19, 0.55);
+  color: var(--gold-bright);
+  font-weight: 600;
+}
+
+.screencast-hud-pill--source {
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+}
+
+.screencast-hud-pill--ws {
+  border-color: var(--jade-border);
+  background: var(--jade-soft);
+  color: var(--jade);
+}
+
+.screencast-hud-pill--demo {
+  border-color: rgba(122, 166, 247, 0.45);
+  background: var(--azure-soft);
+  color: var(--azure);
+}
+
+.screencast-hud-pill--standby {
+  border-color: var(--border-default);
+  background: rgba(39, 49, 64, 0.4);
+  color: var(--text-muted);
+}
+
+.screencast-hud-pill--meta {
+  border-color: var(--border-subtle);
+  background: var(--bg-viewport);
+  color: var(--text-muted);
+}
+
+.screencast-capture-indicator {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px dashed var(--border-strong);
+  background: rgba(19, 23, 32, 0.72);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  white-space: nowrap;
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.screencast-capture-indicator--active {
+  border-style: solid;
+  border-color: var(--gold);
+  background: rgba(232, 182, 90, 0.18);
+  color: var(--gold-bright);
+  font-weight: 600;
+}
+
+.screencast-quality-group {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-viewport);
+}
+
+.screencast-quality-btn {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  padding: 2px 7px;
+  border-radius: 4px;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.screencast-quality-btn:hover {
+  color: var(--text-primary);
+}
+
+.screencast-quality-btn--active {
+  background: rgba(58, 45, 19, 0.75);
+  color: var(--gold-bright);
+  box-shadow: inset 0 0 0 1px var(--gold-border);
+}
+
+.screencast-stage-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 10px 12px;
+  background:
+    radial-gradient(ellipse 70% 50% at 50% 0%, rgba(232, 182, 90, 0.05), transparent 65%),
+    #080b10;
+  overflow: hidden;
+}
+
+.takeover-interactive-stage.screencast-viewport {
+  flex: 0 1 auto;
+  width: 100%;
+  max-width: 100%;
+  max-height: 100%;
+  min-height: 220px;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background-color: var(--bg-viewport);
+  outline: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.takeover-interactive-stage.screencast-viewport--focused,
+.takeover-interactive-stage.screencast-viewport:focus-visible {
+  border-color: var(--gold);
+  box-shadow: 0 0 0 2px rgba(232, 182, 90, 0.34), 0 0 24px rgba(232, 182, 90, 0.14);
+}
+
+.screencast-frame-img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+
+.screencast-fallback {
+  max-width: 520px;
+  margin: 16px;
+  padding: 18px 20px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: rgba(17, 21, 29, 0.92);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.screencast-fallback-status {
+  align-self: flex-start;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--jade-border);
+  background: var(--jade-soft);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--jade);
+}
+
+.screencast-quickbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--border-subtle);
+  background: #10151f;
+  flex-wrap: wrap;
+}
+
+.screencast-quickbar-hint {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  min-width: 0;
+  flex: 1 1 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.screencast-quickbar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+/* ============================================================================
+   v0.2 — RAM Governor Pressure & LRU Auto-Evict Drawer Card
+   ============================================================================ */
+.governor-section-card {
+  gap: 12px;
+}
+
+.governor-header-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.governor-sampled-at {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-watermark-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.governor-watermark-pill--normal {
+  border-color: var(--jade-border);
+  background: var(--jade-soft);
+  color: var(--jade);
+}
+
+.governor-watermark-pill--warn {
+  border-color: var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+}
+
+.governor-watermark-pill--critical {
+  border-color: rgba(228, 104, 118, 0.58);
+  background: rgba(72, 22, 31, 0.72);
+  color: #ffb3bc;
+}
+
+.governor-bar-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+}
+
+.governor-bar-labels {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.governor-bar-usage {
+  color: var(--text-primary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-bar-thresholds {
+  color: var(--text-muted);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-bar-track {
+  position: relative;
+  height: 8px;
+  width: 100%;
+  border-radius: 99px;
+  background: #1b2230;
+  overflow: hidden;
+}
+
+.governor-bar-fill {
+  height: 100%;
+  border-radius: 99px;
+  transition: width 260ms ease, background 260ms ease;
+}
+
+.governor-bar-fill--normal {
+  background: linear-gradient(90deg, #3c9d94, var(--jade));
+}
+
+.governor-bar-fill--warn {
+  background: linear-gradient(90deg, var(--gold-deep), var(--gold-bright));
+}
+
+.governor-bar-fill--critical {
+  background: linear-gradient(90deg, #c24b5c, var(--crimson));
+}
+
+.governor-bar-tick {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  pointer-events: none;
+}
+
+.governor-bar-tick--warn {
+  background: rgba(232, 182, 90, 0.85);
+}
+
+.governor-bar-tick--critical {
+  background: rgba(228, 104, 118, 0.9);
+}
+
+.governor-metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 560px) {
+  .governor-metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.governor-metric-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+  font-family: var(--font-mono);
+}
+
+.governor-metric-label {
+  font-size: 9.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.governor-metric-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-metric-value--normal {
+  color: var(--jade);
+}
+
+.governor-metric-value--warn {
+  color: var(--gold-bright);
+}
+
+.governor-metric-value--critical {
+  color: var(--crimson);
+}
+
+.governor-metric-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.governor-candidates-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.governor-candidates-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.governor-sub-heading {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+}
+
+.governor-last-eviction-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+}
+
+.governor-candidate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.governor-candidate-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+}
+
+.governor-candidate-row--evict {
+  border-color: rgba(228, 104, 118, 0.45);
+  background: rgba(54, 18, 25, 0.36);
+}
+
+.governor-candidate-row--protected {
+  border-color: var(--gold-border);
+  background: rgba(34, 26, 12, 0.38);
+}
+
+.governor-candidate-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+.governor-candidate-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.governor-candidate-name {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.governor-candidate-id {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.governor-candidate-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-candidate-rss {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
+.governor-candidate-reason {
+  color: var(--gold-bright);
+}
+
+.governor-candidate-badges {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.governor-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  font-family: var(--font-mono);
+  font-size: 9px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  white-space: nowrap;
+}
+
+.governor-badge--evict {
+  border-color: rgba(228, 104, 118, 0.58);
+  background: rgba(72, 22, 31, 0.72);
+  color: #ffb3bc;
+}
+
+.governor-badge--protected-takeover {
+  border-color: var(--gold);
+  background: rgba(58, 45, 19, 0.75);
+  color: var(--gold-bright);
+}
+
+.governor-badge--protected {
+  border-color: rgba(122, 166, 247, 0.48);
+  background: var(--azure-soft);
+  color: var(--azure);
+}
+
+.governor-badge--eligible {
+  border-color: var(--border-default);
+  background: rgba(39, 49, 64, 0.45);
+  color: var(--text-muted);
+}
+
+.governor-controls-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.governor-target-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.governor-target-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  white-space: nowrap;
+}
+
+.governor-target-input {
+  width: 112px;
+  background: var(--bg-viewport);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  padding: 4px 8px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-target-input:focus {
+  outline: none;
+  border-color: var(--gold);
+}
+
+.governor-preset-chip {
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px dashed var(--border-strong);
+  background: rgba(19, 23, 32, 0.78);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--jade);
+  transition: border-color 140ms ease, background 140ms ease, color 140ms ease;
+}
+
+.governor-preset-chip:hover:not(:disabled) {
+  border-style: solid;
+  border-color: var(--jade);
+  background: var(--jade-soft);
+}
+
+.governor-preset-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.governor-action-buttons {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.governor-result-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-viewport);
+}
+
+.governor-result-panel--dry-run {
+  border-color: var(--jade-border);
+  background: rgba(19, 38, 41, 0.32);
+}
+
+.governor-result-panel--applied {
+  border-color: var(--gold-border);
+  background: rgba(45, 34, 14, 0.42);
+}
+
+.governor-result-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.governor-result-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  border: 1px solid transparent;
+}
+
+.governor-result-badge--dry-run {
+  border-color: var(--jade-border);
+  background: var(--jade-soft);
+  color: var(--jade);
+}
+
+.governor-result-badge--applied {
+  border-color: var(--gold);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+}
+
+.governor-result-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.governor-result-rss {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.governor-reclaimed-chip {
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(124, 217, 146, 0.4);
+  background: var(--emerald-soft);
+  color: var(--emerald);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.governor-result-watermark-transition {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--text-muted);
+}
+
+.governor-result-chips-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.governor-result-chip-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.governor-result-chip-label {
+  color: var(--text-muted);
+  min-width: 132px;
+}
+
+.governor-chip-list {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.governor-chip-none {
+  color: var(--text-dim);
+}
+
+.governor-hand-chip {
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border-default);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 10px;
+}
+
+.governor-hand-chip--evicted {
+  border-color: rgba(228, 104, 118, 0.5);
+  background: rgba(72, 22, 31, 0.55);
+  color: #ffb3bc;
+}
+
+.governor-hand-chip--skipped {
+  border-color: var(--gold-border);
+  background: rgba(58, 45, 19, 0.52);
+  color: var(--gold-bright);
+}
+
+.governor-empty-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border-strong);
+  background: rgba(13, 17, 24, 0.72);
+}

@@ -1,9 +1,22 @@
-import { useEffect, useRef, useState, type FormEvent, type MouseEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+} from 'react';
 import type {
   ConnectionMode,
   CursorColorToken,
   EnclavePolicy,
   HandSummary,
+  HumanInputRequestDto,
+  HumanInputResponseDto,
+  ScreencastQualityPreset,
+  ScreencastSubscribeOptions,
+  ScreencastWireFrameDto,
 } from '../types/control-plane';
 
 export interface TakeoverModalProps {
@@ -12,6 +25,15 @@ export interface TakeoverModalProps {
   onResume: (handId: string, humanNote: string, refreshSnapshot: boolean) => void | Promise<void>;
   onDismiss: () => void;
   onSendInputEvent?: (handId: string, summary: string) => void;
+  subscribeScreencast?: (
+    handId: string,
+    opts: ScreencastSubscribeOptions,
+    onFrame: (frame: ScreencastWireFrameDto) => void
+  ) => () => void;
+  onSendHandInput?: (
+    handId: string,
+    input: HumanInputRequestDto
+  ) => Promise<HumanInputResponseDto>;
 }
 
 interface StageClickBurst {
@@ -19,6 +41,39 @@ interface StageClickBurst {
   xPct: number;
   yPct: number;
 }
+
+interface MappedStagePoint {
+  x: number;
+  y: number;
+  xPct: number;
+  yPct: number;
+}
+
+const DEFAULT_FRAME_WIDTH = 1280;
+const DEFAULT_FRAME_HEIGHT = 720;
+const MOUSE_MOVE_THROTTLE_MS = 60;
+const WHEEL_THROTTLE_MS = 50;
+
+const QUALITY_PRESETS: Record<
+  ScreencastQualityPreset,
+  { label: string; fps: number; quality: number }
+> = {
+  low: { label: 'Low', fps: 8, quality: 55 },
+  balanced: { label: 'Balanced', fps: 16, quality: 75 },
+  high: { label: 'High', fps: 24, quality: 85 },
+};
+
+const QUALITY_PRESET_ORDER: readonly ScreencastQualityPreset[] = ['low', 'balanced', 'high'];
+
+const BARE_MODIFIER_KEYS = new Set([
+  'Shift',
+  'Control',
+  'Alt',
+  'Meta',
+  'CapsLock',
+  'Dead',
+  'Process',
+]);
 
 function policyShortLabel(policy: EnclavePolicy): string {
   switch (policy) {
@@ -53,6 +108,97 @@ function connectionModeLabel(mode: ConnectionMode): string {
   }
 }
 
+function mapClientPointToFrame(
+  clientX: number,
+  clientY: number,
+  stageRect: DOMRect,
+  mediaRect: DOMRect | null,
+  frameWidth: number,
+  frameHeight: number
+): MappedStagePoint | null {
+  const targetRect =
+    mediaRect && mediaRect.width > 0 && mediaRect.height > 0 ? mediaRect : stageRect;
+  if (
+    stageRect.width <= 0 ||
+    stageRect.height <= 0 ||
+    targetRect.width <= 0 ||
+    targetRect.height <= 0 ||
+    frameWidth <= 0 ||
+    frameHeight <= 0
+  ) {
+    return null;
+  }
+
+  const containerAspect = targetRect.width / targetRect.height;
+  const frameAspect = frameWidth / frameHeight;
+
+  let contentWidth = targetRect.width;
+  let contentHeight = targetRect.height;
+  let offsetX = 0;
+  let offsetY = 0;
+
+  if (containerAspect > frameAspect) {
+    contentHeight = targetRect.height;
+    contentWidth = contentHeight * frameAspect;
+    offsetX = (targetRect.width - contentWidth) / 2;
+  } else if (containerAspect < frameAspect) {
+    contentWidth = targetRect.width;
+    contentHeight = contentWidth / frameAspect;
+    offsetY = (targetRect.height - contentHeight) / 2;
+  }
+
+  const contentLeft = targetRect.left + offsetX;
+  const contentTop = targetRect.top + offsetY;
+  const relX = (clientX - contentLeft) / contentWidth;
+  const relY = (clientY - contentTop) / contentHeight;
+  const clampedRelX = Math.max(0, Math.min(1, relX));
+  const clampedRelY = Math.max(0, Math.min(1, relY));
+
+  const x = Math.round(clampedRelX * frameWidth);
+  const y = Math.round(clampedRelY * frameHeight);
+  const visualClientX = contentLeft + clampedRelX * contentWidth;
+  const visualClientY = contentTop + clampedRelY * contentHeight;
+  const xPct = ((visualClientX - stageRect.left) / stageRect.width) * 100;
+  const yPct = ((visualClientY - stageRect.top) / stageRect.height) * 100;
+
+  return { x, y, xPct, yPct };
+}
+
+function extractModifiers(event: {
+  altKey: boolean;
+  ctrlKey: boolean;
+  metaKey: boolean;
+  shiftKey: boolean;
+}): HumanInputRequestDto['modifiers'] {
+  if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+    return undefined;
+  }
+  return {
+    alt: event.altKey,
+    ctrl: event.ctrlKey,
+    meta: event.metaKey,
+    shift: event.shiftKey,
+  };
+}
+
+function formatKeyTelemetry(event: KeyboardEvent<HTMLDivElement>): string {
+  const parts: string[] = [];
+  if (event.ctrlKey) {
+    parts.push('Ctrl');
+  }
+  if (event.metaKey) {
+    parts.push('Meta');
+  }
+  if (event.altKey) {
+    parts.push('Alt');
+  }
+  if (event.shiftKey && event.key.length > 1) {
+    parts.push('Shift');
+  }
+  parts.push(event.key === ' ' ? 'Space' : event.key);
+  return parts.join('+');
+}
+
 function TakeoverVirtualCursor({
   xPct,
   yPct,
@@ -68,8 +214,8 @@ function TakeoverVirtualCursor({
     <div
       className={`virtual-cursor cursor-color--${colorToken}`}
       style={{
-        left: `${Math.max(4, Math.min(90, xPct))}%`,
-        top: `${Math.max(6, Math.min(88, yPct))}%`,
+        left: `${Math.max(1, Math.min(98, xPct))}%`,
+        top: `${Math.max(1, Math.min(97, yPct))}%`,
       }}
       aria-hidden="true"
     >
@@ -88,6 +234,8 @@ export function TakeoverModal({
   onResume,
   onDismiss,
   onSendInputEvent,
+  subscribeScreencast,
+  onSendHandInput,
 }: TakeoverModalProps) {
   const [humanNote, setHumanNote] = useState('');
   const [refreshSnapshot, setRefreshSnapshot] = useState(true);
@@ -97,45 +245,245 @@ export function TakeoverModal({
   const [copyFeedback, setCopyFeedback] = useState<'idle' | 'copied' | 'error'>('idle');
   const [resuming, setResuming] = useState(false);
 
+  const [qualityPreset, setQualityPreset] = useState<ScreencastQualityPreset>('balanced');
+  const [latestFrame, setLatestFrame] = useState<ScreencastWireFrameDto | null>(null);
+  const [lastRttMs, setLastRttMs] = useState<number | null>(null);
+  const [lastDispatchedTo, setLastDispatchedTo] = useState<
+    HumanInputResponseDto['dispatched_to'] | null
+  >(null);
+  const [viewportFocused, setViewportFocused] = useState(false);
+
+  const mountedRef = useRef(true);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const frameImgRef = useRef<HTMLImageElement | null>(null);
+  const lastMoveSentAtRef = useRef(0);
+  const lastWheelSentAtRef = useRef(0);
 
   const handId = hand?.hand_id ?? null;
   const takeoverToken = hand?.takeover_token ?? 'tk_live';
+  const frameWidth =
+    latestFrame && latestFrame.width > 0 ? latestFrame.width : DEFAULT_FRAME_WIDTH;
+  const frameHeight =
+    latestFrame && latestFrame.height > 0 ? latestFrame.height : DEFAULT_FRAME_HEIGHT;
+
+  const handRef = useRef(hand);
+  handRef.current = hand;
+  const activeHandIdRef = useRef(handId);
+  activeHandIdRef.current = handId;
+  const takeoverTokenRef = useRef(takeoverToken);
+  takeoverTokenRef.current = takeoverToken;
+  const frameDimensionsRef = useRef({ width: frameWidth, height: frameHeight });
+  frameDimensionsRef.current = { width: frameWidth, height: frameHeight };
+  const qualityPresetRef = useRef(qualityPreset);
+  qualityPresetRef.current = qualityPreset;
 
   useEffect(() => {
-    if (!handId) {
-      return;
-    }
-    setHumanNote('');
-    setRefreshSnapshot(true);
-    setHumanCursor({ xPct: 54, yPct: 56 });
-    setBursts([]);
-    setCopyFeedback('idle');
-    setResuming(false);
-    setInputLog([
-      `takeover.acquired token=${takeoverToken} zero_restart=true`,
-      'CDP Page.startScreencast profile=focus (24fps, q=80)',
-    ]);
-  }, [handId, takeoverToken]);
-
-  useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (copyTimerRef.current !== null) {
         clearTimeout(copyTimerRef.current);
       }
     };
   }, []);
 
+  useEffect(() => {
+    if (!handId) {
+      setLatestFrame(null);
+      setLastRttMs(null);
+      setLastDispatchedTo(null);
+      setViewportFocused(false);
+      return;
+    }
+
+    const initialPreset = QUALITY_PRESETS[qualityPresetRef.current];
+    setHumanNote('');
+    setRefreshSnapshot(true);
+    setHumanCursor({ xPct: 54, yPct: 56 });
+    setBursts([]);
+    setCopyFeedback('idle');
+    setResuming(false);
+    setLatestFrame(null);
+    setLastRttMs(null);
+    setLastDispatchedTo(null);
+    setViewportFocused(false);
+    lastMoveSentAtRef.current = 0;
+    lastWheelSentAtRef.current = 0;
+    setInputLog([
+      `takeover.acquired token=${takeoverTokenRef.current} zero_restart=true`,
+      `CDP Page.startScreencast profile=focus (${initialPreset.fps}fps, q=${initialPreset.quality})`,
+    ]);
+  }, [handId]);
+
+  useEffect(() => {
+    const currentHand = handRef.current;
+    if (!handId || !currentHand || !subscribeScreencast) {
+      return;
+    }
+
+    const preset = QUALITY_PRESETS[qualityPreset];
+    const handMeta: ScreencastSubscribeOptions['hand'] = {
+      hand_id: currentHand.hand_id,
+      name: currentHand.name,
+      title: currentHand.title,
+      url: currentHand.url,
+      enclave: currentHand.enclave,
+      policy: currentHand.policy,
+      engine_mode: currentHand.engine_mode,
+    };
+
+    let active = true;
+    const unsubscribe = subscribeScreencast(
+      handId,
+      {
+        fps: preset.fps,
+        quality: preset.quality,
+        profile: 'focus',
+        hand: handMeta,
+      },
+      (frame) => {
+        if (!active || !mountedRef.current || frame.hand_id !== handId) {
+          return;
+        }
+        setLatestFrame(frame);
+      }
+    );
+
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, [handId, qualityPreset, subscribeScreencast]);
+
+  const appendTelemetry = useCallback(
+    (targetHandId: string, entry: string, emitLegacyCallback: boolean) => {
+      setInputLog((prev) => [entry, ...prev].slice(0, 14));
+      if (emitLegacyCallback) {
+        onSendInputEvent?.(targetHandId, entry);
+      }
+    },
+    [onSendInputEvent]
+  );
+
+  const dispatchHandInput = useCallback(
+    (
+      input: HumanInputRequestDto,
+      telemetryLabel: string,
+      options?: { logTelemetry?: boolean }
+    ) => {
+      const targetHandId = activeHandIdRef.current;
+      if (!targetHandId) {
+        return;
+      }
+
+      const shouldLog = options?.logTelemetry !== false;
+
+      if (!onSendHandInput) {
+        if (shouldLog) {
+          appendTelemetry(targetHandId, telemetryLabel, true);
+        }
+        return;
+      }
+
+      void onSendHandInput(targetHandId, input)
+        .then((res) => {
+          if (!mountedRef.current || activeHandIdRef.current !== targetHandId) {
+            return;
+          }
+          setLastRttMs(res.rtt_ms);
+          setLastDispatchedTo(res.dispatched_to);
+          if (shouldLog) {
+            const statusSuffix =
+              !res.accepted && res.error ? ` [rejected: ${res.error}]` : '';
+            appendTelemetry(
+              targetHandId,
+              `${telemetryLabel} · ${res.rtt_ms.toFixed(1)}ms [${res.dispatched_to}]${statusSuffix}`,
+              false
+            );
+          }
+        })
+        .catch((err: unknown) => {
+          if (!mountedRef.current || activeHandIdRef.current !== targetHandId) {
+            return;
+          }
+          if (shouldLog) {
+            const message = err instanceof Error ? err.message : 'input dispatch failed';
+            appendTelemetry(targetHandId, `${telemetryLabel} · error (${message})`, false);
+          }
+        });
+    },
+    [appendTelemetry, onSendHandInput]
+  );
+
+  const dispatchHandInputRef = useRef(dispatchHandInput);
+  dispatchHandInputRef.current = dispatchHandInput;
+
+  // Non-passive native wheel listener so background page scroll is reliably prevented over the canvas
+  useEffect(() => {
+    if (!handId) {
+      return;
+    }
+    const el = viewportRef.current;
+    if (!el) {
+      return;
+    }
+
+    const onNativeWheel = (event: WheelEvent) => {
+      event.preventDefault();
+
+      const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+      if (now - lastWheelSentAtRef.current < WHEEL_THROTTLE_MS) {
+        return;
+      }
+      lastWheelSentAtRef.current = now;
+
+      const dims = frameDimensionsRef.current;
+      const mapped = mapClientPointToFrame(
+        event.clientX,
+        event.clientY,
+        el.getBoundingClientRect(),
+        frameImgRef.current?.getBoundingClientRect() ?? null,
+        dims.width,
+        dims.height
+      );
+      if (!mapped) {
+        return;
+      }
+
+      const deltaX = Math.round(event.deltaX);
+      const deltaY = Math.round(event.deltaY);
+      const modifiers = extractModifiers(event);
+
+      dispatchHandInputRef.current(
+        {
+          kind: 'wheel',
+          takeover_token: takeoverTokenRef.current,
+          x: mapped.x,
+          y: mapped.y,
+          delta_x: deltaX,
+          delta_y: deltaY,
+          modifiers,
+        },
+        `wheel (${deltaX}, ${deltaY}) @ (${mapped.x}, ${mapped.y})`
+      );
+    };
+
+    el.addEventListener('wheel', onNativeWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onNativeWheel);
+    };
+  }, [handId]);
+
   if (!hand) {
     return null;
   }
 
   const queueDepth = hand.agent_queue_depth ?? 1;
-
-  const appendInputEvent = (entry: string) => {
-    setInputLog((prev) => [entry, ...prev].slice(0, 12));
-    onSendInputEvent?.(hand.hand_id, entry);
-  };
+  const activePreset = QUALITY_PRESETS[qualityPreset];
+  const frameDataUrl = latestFrame
+    ? `data:image/${latestFrame.format === 'svg' ? 'svg+xml' : latestFrame.format};base64,${latestFrame.data_b64}`
+    : null;
 
   const handleCopyToken = async () => {
     if (copyTimerRef.current !== null) {
@@ -162,33 +510,162 @@ export function TakeoverModal({
     }, 1800);
   };
 
-  const handleStageMove = (event: MouseEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
+  const handleSelectQuality = (nextPreset: ScreencastQualityPreset) => {
+    if (nextPreset === qualityPreset) {
       return;
     }
-    const xPct = ((event.clientX - rect.left) / rect.width) * 100;
-    const yPct = ((event.clientY - rect.top) / rect.height) * 100;
-    setHumanCursor({ xPct, yPct });
+    const spec = QUALITY_PRESETS[nextPreset];
+    setQualityPreset(nextPreset);
+    appendTelemetry(
+      hand.hand_id,
+      `screencast.quality preset=${nextPreset} (${spec.fps}fps, q=${spec.quality})`,
+      false
+    );
+  };
+
+  const handleStageMove = (event: MouseEvent<HTMLDivElement>) => {
+    const mapped = mapClientPointToFrame(
+      event.clientX,
+      event.clientY,
+      event.currentTarget.getBoundingClientRect(),
+      frameImgRef.current?.getBoundingClientRect() ?? null,
+      frameWidth,
+      frameHeight
+    );
+    if (!mapped) {
+      return;
+    }
+
+    setHumanCursor({ xPct: mapped.xPct, yPct: mapped.yPct });
+
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    if (now - lastMoveSentAtRef.current < MOUSE_MOVE_THROTTLE_MS) {
+      return;
+    }
+    lastMoveSentAtRef.current = now;
+
+    dispatchHandInput(
+      {
+        kind: 'mouse_move',
+        takeover_token: takeoverToken,
+        x: mapped.x,
+        y: mapped.y,
+      },
+      `mouse_move (${mapped.x}, ${mapped.y})`,
+      { logTelemetry: false }
+    );
+  };
+
+  const handlePointerClick = (
+    event: MouseEvent<HTMLDivElement>,
+    button: 'left' | 'middle' | 'right'
+  ) => {
+    viewportRef.current?.focus({ preventScroll: true });
+
+    const mapped = mapClientPointToFrame(
+      event.clientX,
+      event.clientY,
+      event.currentTarget.getBoundingClientRect(),
+      frameImgRef.current?.getBoundingClientRect() ?? null,
+      frameWidth,
+      frameHeight
+    );
+    if (!mapped) {
+      return;
+    }
+
+    setHumanCursor({ xPct: mapped.xPct, yPct: mapped.yPct });
+
+    const burstId = Date.now() + Math.random();
+    setBursts((prev) => [...prev.slice(-4), { id: burstId, xPct: mapped.xPct, yPct: mapped.yPct }]);
+
+    const modifiers = extractModifiers(event);
+    const label =
+      button === 'left'
+        ? `click (${mapped.x}, ${mapped.y})`
+        : `${button}-click (${mapped.x}, ${mapped.y})`;
+
+    dispatchHandInput(
+      {
+        kind: 'click',
+        takeover_token: takeoverToken,
+        x: mapped.x,
+        y: mapped.y,
+        button,
+        click_count: 1,
+        modifiers,
+      },
+      label
+    );
   };
 
   const handleStageClick = (event: MouseEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
+    handlePointerClick(event, 'left');
+  };
+
+  const handleStageContextMenu = (event: MouseEvent<HTMLDivElement>) => {
+    event.preventDefault();
+    handlePointerClick(event, 'right');
+  };
+
+  const handleStageAuxClick = (event: MouseEvent<HTMLDivElement>) => {
+    if (event.button === 1) {
+      event.preventDefault();
+      handlePointerClick(event, 'middle');
+    }
+  };
+
+  const handleStageKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    // Never steal keyboard events from inputs or nested interactive controls
+    if (event.target !== event.currentTarget) {
       return;
     }
-    const xPct = ((event.clientX - rect.left) / rect.width) * 100;
-    const yPct = ((event.clientY - rect.top) / rect.height) * 100;
-    const vx = Math.round((xPct / 100) * 1280);
-    const vy = Math.round((yPct / 100) * 720);
-    const burstId = Date.now() + Math.random();
 
-    setBursts((prev) => [...prev.slice(-4), { id: burstId, xPct, yPct }]);
-    appendInputEvent(`Input.dispatchMouseEvent click (${vx}, ${vy})`);
+    // Let Escape bubble to App.tsx so Esc still hands back control
+    if (event.key === 'Escape') {
+      return;
+    }
+
+    if (BARE_MODIFIER_KEYS.has(event.key)) {
+      return;
+    }
+
+    const modifiers = extractModifiers(event);
+    const isPrintable =
+      event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
+
+    event.preventDefault();
+
+    if (isPrintable) {
+      const displayChar = event.key === ' ' ? 'Space' : event.key;
+      dispatchHandInput(
+        {
+          kind: 'type_text',
+          takeover_token: takeoverToken,
+          text: event.key,
+          key: event.key,
+          code: event.code,
+          modifiers,
+        },
+        `type_text "${displayChar}"`
+      );
+      return;
+    }
+
+    dispatchHandInput(
+      {
+        kind: 'key_down',
+        takeover_token: takeoverToken,
+        key: event.key,
+        code: event.code,
+        modifiers,
+      },
+      `key_down ${formatKeyTelemetry(event)}`
+    );
   };
 
   const handleSimulatedPageAction = (label: string, suggestedNote: string) => {
-    appendInputEvent(`human action -> "${label}" (${hand.hand_id})`);
+    appendTelemetry(hand.hand_id, `human action -> "${label}" (${hand.hand_id})`, true);
     if (!humanNote.trim()) {
       setHumanNote(suggestedNote);
     }
@@ -232,7 +709,9 @@ export function TakeoverModal({
               Zero-restart ·{' '}
               {hand.chromium_pid ? `PID ${hand.chromium_pid} preserved` : 'Session preserved'}
             </span>
-            <span className={`takeover-badge takeover-badge--mode takeover-badge--mode-${connectionMode}`}>
+            <span
+              className={`takeover-badge takeover-badge--mode takeover-badge--mode-${connectionMode}`}
+            >
               {connectionModeLabel(connectionMode)}
             </span>
           </div>
@@ -280,64 +759,156 @@ export function TakeoverModal({
               </div>
             </div>
 
-            <div
-              className="takeover-interactive-stage"
-              onMouseMove={handleStageMove}
-              onClick={handleStageClick}
-            >
-              <div className="stage-mock-page">
-                <span className="stage-mock-eyebrow">
-                  Live CDP Screencast Focus Viewport ({hand.policy})
+            <div className="screencast-hud" aria-label="Screencast telemetry and stream quality">
+              <div className="screencast-hud-left">
+                <span className="screencast-hud-pill screencast-hud-pill--fps">
+                  {latestFrame ? `${latestFrame.measured_fps.toFixed(1)} FPS` : '— FPS'}
                 </span>
-                <h3 className="stage-mock-heading">{hand.title}</h3>
-                <p className="stage-mock-desc">
-                  {hand.takeover_reason ||
-                    'Move pointer or click anywhere on this focus canvas to verify zero-restart human input forwarding while the external Agent command queue stays cleanly frozen.'}
-                </p>
-                <div className="stage-mock-actions">
-                  <button
-                    type="button"
-                    className="btn btn--gold"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSimulatedPageAction(
-                        'Approve & Continue',
-                        'Approval completed in focus viewport; safe to continue'
-                      );
-                    }}
-                  >
-                    Approve &amp; Continue
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn--jade"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleSimulatedPageAction(
-                        'Simulate 2FA Passed',
-                        '2FA login verified; redirected to workspace'
-                      );
-                    }}
-                  >
-                    Simulate 2FA Passed
-                  </button>
-                </div>
+                <span className="screencast-hud-pill screencast-hud-pill--rtt">
+                  {lastRttMs !== null ? `RTT ${lastRttMs.toFixed(1)} ms` : 'RTT —'}
+                </span>
+                <span
+                  className={`screencast-hud-pill screencast-hud-pill--source ${
+                    latestFrame
+                      ? latestFrame.source === 'ws'
+                        ? 'screencast-hud-pill--ws'
+                        : 'screencast-hud-pill--demo'
+                      : 'screencast-hud-pill--standby'
+                  }`}
+                >
+                  {latestFrame ? latestFrame.source.toUpperCase() : 'STANDBY'}
+                </span>
+                <span className="screencast-hud-pill screencast-hud-pill--meta">
+                  {frameWidth}×{frameHeight} · #{latestFrame ? latestFrame.frame_id : 0}
+                </span>
               </div>
 
-              {bursts.map((burst) => (
+              <div className="screencast-hud-right">
                 <span
-                  key={burst.id}
-                  className="stage-click-ripple"
-                  style={{ left: `${burst.xPct}%`, top: `${burst.yPct}%` }}
-                />
-              ))}
+                  className={`screencast-capture-indicator ${
+                    viewportFocused ? 'screencast-capture-indicator--active' : ''
+                  }`}
+                >
+                  {viewportFocused ? 'KEYBOARD CAPTURED' : 'Click viewport to capture keyboard'}
+                </span>
+                <div
+                  className="screencast-quality-group"
+                  role="group"
+                  aria-label="Stream quality"
+                >
+                  {QUALITY_PRESET_ORDER.map((presetKey) => {
+                    const preset = QUALITY_PRESETS[presetKey];
+                    const isActive = qualityPreset === presetKey;
+                    return (
+                      <button
+                        key={presetKey}
+                        type="button"
+                        className={`screencast-quality-btn ${
+                          isActive ? 'screencast-quality-btn--active' : ''
+                        }`}
+                        aria-pressed={isActive}
+                        title={`${preset.label} (${preset.fps} FPS · Q${preset.quality})`}
+                        onClick={() => handleSelectQuality(presetKey)}
+                      >
+                        {preset.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
 
-              <TakeoverVirtualCursor
-                xPct={humanCursor.xPct}
-                yPct={humanCursor.yPct}
-                colorToken="amber"
-                label={`Human · ${hand.hand_id}`}
-              />
+            <div className="screencast-stage-wrap">
+              <div
+                ref={viewportRef}
+                className={`takeover-interactive-stage screencast-viewport ${
+                  viewportFocused ? 'screencast-viewport--focused' : ''
+                }`}
+                tabIndex={0}
+                role="application"
+                aria-label="Focus Takeover interactive screencast viewport"
+                style={{ aspectRatio: `${frameWidth} / ${frameHeight}` }}
+                onFocus={() => setViewportFocused(true)}
+                onBlur={() => setViewportFocused(false)}
+                onMouseMove={handleStageMove}
+                onClick={handleStageClick}
+                onAuxClick={handleStageAuxClick}
+                onContextMenu={handleStageContextMenu}
+                onKeyDown={handleStageKeyDown}
+              >
+                {frameDataUrl && latestFrame ? (
+                  <img
+                    ref={frameImgRef}
+                    className="screencast-frame-img"
+                    src={frameDataUrl}
+                    alt={`Live screencast frame #${latestFrame.frame_id} for ${hand.name}`}
+                    draggable={false}
+                  />
+                ) : (
+                  <div className="screencast-fallback">
+                    <span className="stage-mock-eyebrow">
+                      Live CDP Screencast Focus Viewport ({hand.policy})
+                    </span>
+                    <h3 className="stage-mock-heading">{hand.title}</h3>
+                    <p className="stage-mock-desc">
+                      {hand.takeover_reason ||
+                        'Connecting to focus screencast stream… Click this viewport to forward pointer, wheel, and keyboard input while the external Agent command queue remains frozen.'}
+                    </p>
+                    <span className="screencast-fallback-status">
+                      Awaiting live frame · {activePreset.label} ({activePreset.fps} FPS, Q
+                      {activePreset.quality})
+                    </span>
+                  </div>
+                )}
+
+                {bursts.map((burst) => (
+                  <span
+                    key={burst.id}
+                    className="stage-click-ripple"
+                    style={{ left: `${burst.xPct}%`, top: `${burst.yPct}%` }}
+                  />
+                ))}
+
+                <TakeoverVirtualCursor
+                  xPct={humanCursor.xPct}
+                  yPct={humanCursor.yPct}
+                  colorToken="amber"
+                  label={`Human · ${hand.hand_id}`}
+                />
+              </div>
+            </div>
+
+            <div className="screencast-quickbar">
+              <span className="screencast-quickbar-hint" title={hand.takeover_reason ?? undefined}>
+                {hand.takeover_reason ||
+                  'Click canvas to focus · Pointer, wheel & keyboard forwarded live.'}
+              </span>
+              <div className="screencast-quickbar-actions">
+                <button
+                  type="button"
+                  className="btn btn--xs btn--gold"
+                  onClick={() =>
+                    handleSimulatedPageAction(
+                      'Approve & Continue',
+                      'Approval completed in focus viewport; safe to continue'
+                    )
+                  }
+                >
+                  Approve &amp; Continue
+                </button>
+                <button
+                  type="button"
+                  className="btn btn--xs btn--jade"
+                  onClick={() =>
+                    handleSimulatedPageAction(
+                      'Simulate 2FA Passed',
+                      '2FA login verified; redirected to workspace'
+                    )
+                  }
+                >
+                  Simulate 2FA Passed
+                </button>
+              </div>
             </div>
           </div>
 
@@ -362,6 +933,30 @@ export function TakeoverModal({
                 <div className="inspector-kv">
                   <span className="inspector-k">Control Link</span>
                   <span className="inspector-v">{connectionModeLabel(connectionMode)}</span>
+                </div>
+                <div className="inspector-kv">
+                  <span className="inspector-k">Stream FPS</span>
+                  <span className="inspector-v">
+                    {latestFrame
+                      ? `${latestFrame.measured_fps.toFixed(1)} fps (${activePreset.label})`
+                      : `Waiting (${activePreset.fps} fps)`}
+                  </span>
+                </div>
+                <div className="inspector-kv">
+                  <span className="inspector-k">Input RTT</span>
+                  <span className="inspector-v">
+                    {lastRttMs !== null
+                      ? `${lastRttMs.toFixed(1)} ms${lastDispatchedTo ? ` · ${lastDispatchedTo}` : ''}`
+                      : '—'}
+                  </span>
+                </div>
+                <div className="inspector-kv">
+                  <span className="inspector-k">Stream Source</span>
+                  <span className="inspector-v">
+                    {latestFrame
+                      ? `${latestFrame.source.toUpperCase()} · ${latestFrame.format.toUpperCase()} (${frameWidth}×${frameHeight})`
+                      : 'Standby'}
+                  </span>
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Agent Queue</span>

@@ -39,11 +39,17 @@ import type {
   GridLayout,
   HandSummary,
   HealthResponse,
+  HumanInputRequestDto,
+  HumanInputResponseDto,
   LicenseStatusResponse,
   MigrationReportDto,
   MultiCursorActionKind,
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
+  RamGovernorEnforceResponseDto,
+  RamGovernorStatusDto,
+  ScreencastSubscribeOptions,
+  ScreencastWireFrameDto,
   SwarmRunDto,
   SwarmRunRequestDto,
 } from './types/control-plane';
@@ -127,6 +133,10 @@ export function App() {
     Object.values(INITIAL_DEMO_ENCLAVE_PROXIES)
   );
   const [latestMigration, setLatestMigration] = useState<MigrationReportDto | null>(null);
+  const [governorStatus, setGovernorStatus] = useState<RamGovernorStatusDto | null>(null);
+  const [lastGovernorEnforce, setLastGovernorEnforce] =
+    useState<RamGovernorEnforceResponseDto | null>(null);
+  const [governorBusy, setGovernorBusy] = useState(false);
   const [dagDrawerOpen, setDagDrawerOpen] = useState(false);
   const [engineProxyDrawerOpen, setEngineProxyDrawerOpen] = useState(false);
   const [dagBusy, setDagBusy] = useState(false);
@@ -205,9 +215,10 @@ export function App() {
           ? snapshot.hands
           : handsRef.current;
       const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
-      const [runsResult, proxiesResult] = await Promise.allSettled([
+      const [runsResult, proxiesResult, governorResult] = await Promise.allSettled([
         daemonClient.listDagRuns(),
         daemonClient.listEnclaveProxyStatuses(trackedEnclaves),
+        daemonClient.getGovernorStatus(effectiveHands),
       ]);
       if (runsResult.status === 'fulfilled') {
         setDagRuns(runsResult.value);
@@ -215,9 +226,27 @@ export function App() {
       if (proxiesResult.status === 'fulfilled') {
         setEnclaveProxies(proxiesResult.value);
       }
+      if (governorResult.status === 'fulfilled') {
+        setGovernorStatus(governorResult.value);
+      }
     },
     [daemonClient]
   );
+
+  useEffect(() => {
+    if (connectionMode !== 'demo-simulation') {
+      return;
+    }
+    let cancelled = false;
+    void daemonClient.getGovernorStatus(hands).then((status) => {
+      if (!cancelled) {
+        setGovernorStatus(status);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [connectionMode, daemonClient, hands]);
 
   useEffect(() => {
     if (dataSourceMode === 'demo') {
@@ -493,6 +522,24 @@ export function App() {
           action: summary,
         },
       });
+    },
+    [daemonClient]
+  );
+
+  const handleSendHandInput = useCallback(
+    (handId: string, input: HumanInputRequestDto): Promise<HumanInputResponseDto> => {
+      return daemonClient.sendHandInput(handId, input);
+    },
+    [daemonClient]
+  );
+
+  const handleSubscribeScreencast = useCallback(
+    (
+      handId: string,
+      opts: ScreencastSubscribeOptions,
+      onFrame: (frame: ScreencastWireFrameDto) => void
+    ): (() => void) => {
+      return daemonClient.subscribeScreencast(handId, opts, onFrame);
     },
     [daemonClient]
   );
@@ -790,6 +837,67 @@ export function App() {
     [daemonClient]
   );
 
+  const handleRefreshGovernor = useCallback(async () => {
+    setGovernorBusy(true);
+    try {
+      const status = await daemonClient.getGovernorStatus(handsRef.current);
+      setGovernorStatus(status);
+    } finally {
+      setGovernorBusy(false);
+    }
+  }, [daemonClient]);
+
+  const handleEnforceGovernor = useCallback(
+    async (
+      dryRun: boolean,
+      forceTargetMb?: number | null
+    ): Promise<RamGovernorEnforceResponseDto> => {
+      setGovernorBusy(true);
+      try {
+        const result = await daemonClient.enforceRamGovernor({
+          dry_run: dryRun,
+          force_target_mb: forceTargetMb ?? null,
+          hands: handsRef.current,
+        });
+        setLastGovernorEnforce(result);
+
+        if (!dryRun) {
+          setGovernorStatus(result.status);
+          if (result.evicted_hand_ids.length > 0) {
+            const evictedSet = new Set(result.evicted_hand_ids);
+            setHands((prev) =>
+              prev.map((h) =>
+                evictedSet.has(h.hand_id)
+                  ? {
+                      ...h,
+                      state: 'Hibernated',
+                      rss_mb: 0,
+                      pause_reason: null,
+                      takeover_token: null,
+                      takeover_reason: null,
+                      checkpoint_rev: (h.checkpoint_rev ?? h.snapshot_rev) + 1,
+                      chromium_pid: null,
+                      cursor: null,
+                      last_action: 'evicted by RAM governor',
+                      updated_at: result.enforced_at,
+                    }
+                  : h
+              )
+            );
+          }
+        } else {
+          const currentStatus = await daemonClient.getGovernorStatus(handsRef.current);
+          setGovernorStatus(currentStatus);
+        }
+
+        return result;
+      } finally {
+        setGovernorBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
   const handleOpenDagDrawer = useCallback(() => {
     setDagDrawerOpen(true);
     void handleRefreshDagRuns();
@@ -798,7 +906,8 @@ export function App() {
   const handleOpenEngineProxyDrawer = useCallback(() => {
     setEngineProxyDrawerOpen(true);
     void handleRefreshProxies();
-  }, [handleRefreshProxies]);
+    void handleRefreshGovernor();
+  }, [handleRefreshProxies, handleRefreshGovernor]);
 
   // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, e events, Space pause)
   useEffect(() => {
@@ -957,6 +1066,7 @@ export function App() {
         dataSourceMode={dataSourceMode}
         daemonConfig={daemonConfig}
         liveError={liveError}
+        governorStatus={governorStatus}
         onGridLayoutChange={(layout) => {
           setGridLayout(layout);
           setPage(0);
@@ -971,6 +1081,7 @@ export function App() {
         onOpenEventTimeline={() => setEventTimelineOpen(true)}
         onOpenDagDrawer={handleOpenDagDrawer}
         onOpenEngineProxyDrawer={handleOpenEngineProxyDrawer}
+        onOpenGovernor={handleOpenEngineProxyDrawer}
       />
 
       <main className="desk-main">
@@ -1080,6 +1191,8 @@ export function App() {
         onResume={handleResume}
         onDismiss={() => setFocusedTakeoverHandId(null)}
         onSendInputEvent={handleTakeoverInputEvent}
+        subscribeScreencast={handleSubscribeScreencast}
+        onSendHandInput={handleSendHandInput}
       />
 
       <EventTimeline
@@ -1127,12 +1240,17 @@ export function App() {
         connectionMode={connectionMode}
         busyHandId={busyHandId}
         busyEnclave={busyEnclave}
+        governorStatus={governorStatus}
+        lastGovernorEnforce={lastGovernorEnforce}
+        governorBusy={governorBusy}
         onClose={() => setEngineProxyDrawerOpen(false)}
         onHibernateHand={handleHibernateHand}
         onWakeHand={handleWakeHand}
         onMigrateHand={handleMigrateHand}
         onToggleProxy={handleToggleProxy}
         onRefreshProxies={handleRefreshProxies}
+        onRefreshGovernor={handleRefreshGovernor}
+        onEnforceGovernor={handleEnforceGovernor}
       />
     </div>
   );
