@@ -1596,8 +1596,13 @@ function normalizeDagRun(raw: unknown, fallbackIndex = 0): DagRunSummaryDto | nu
   const derivedPending = nodes
     .filter((node) => node.status === 'waiting_approval')
     .map((node) => node.node_id);
-  const pendingApprovalNodes = Array.isArray(raw.pending_approval_nodes)
+  const rawPendingList = Array.isArray(raw.pending_approval_nodes)
     ? raw.pending_approval_nodes
+    : Array.isArray(raw.pending_gates)
+      ? raw.pending_gates
+      : null;
+  const pendingApprovalNodes = rawPendingList
+    ? rawPendingList
         .map((id) => String(id).trim())
         .filter((id) => id.length > 0)
     : derivedPending;
@@ -1627,7 +1632,7 @@ function normalizeDagRun(raw: unknown, fallbackIndex = 0): DagRunSummaryDto | nu
   return {
     run_id: runId,
     workflow_name: workflowName,
-    status: normalizeDagOverallStatus(raw.status, nodes),
+    status: normalizeDagOverallStatus(raw.status ?? raw.state, nodes),
     created_at: nonEmptyStringOrNull(raw.created_at) ?? now,
     updated_at: nonEmptyStringOrNull(raw.updated_at) ?? now,
     total_nodes: totalNodes,
@@ -2461,13 +2466,13 @@ function normalizeIsolationLevel(raw: unknown, fallback: IsolationLevelDto = 'l1
   if (value === 'l2') {
     return 'l2';
   }
-  if (
-    value === 'l3' ||
-    value === 'l3_linux' ||
-    value === 'l3_container' ||
-    value === 'l3linux' ||
-    value === 'l3container'
-  ) {
+  if (value === 'l3_linux' || value === 'l3linux') {
+    return 'l3_linux';
+  }
+  if (value === 'l3_container' || value === 'l3container') {
+    return 'l3_container';
+  }
+  if (value === 'l3') {
     return 'l3';
   }
   return fallback;
@@ -2553,12 +2558,22 @@ function normalizeEnclaveIsolationReport(
   const enclave = nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave;
   const fallback = buildDemoEnclaveIsolationReport(enclave);
 
-  const rawCaps = isRecord(raw.capabilities) ? raw.capabilities : {};
+  const rawPreflight = isRecord(raw.preflight) ? raw.preflight : {};
+  const rawCaps = isRecord(raw.host_capabilities)
+    ? raw.host_capabilities
+    : isRecord(raw.capabilities)
+      ? raw.capabilities
+      : {};
   const capabilities: L3CapabilityProbeDto = {
-    os: nonEmptyStringOrNull(rawCaps.os) ?? nonEmptyStringOrNull(raw.os) ?? fallback.capabilities.os,
+    os:
+      nonEmptyStringOrNull(rawCaps.os) ??
+      nonEmptyStringOrNull(raw.os) ??
+      nonEmptyStringOrNull(rawPreflight.os) ??
+      fallback.capabilities.os,
     arch:
       nonEmptyStringOrNull(rawCaps.arch) ??
       nonEmptyStringOrNull(raw.arch) ??
+      nonEmptyStringOrNull(rawPreflight.arch) ??
       fallback.capabilities.arch,
     backend: normalizeL3Backend(rawCaps.backend, fallback.capabilities.backend),
     kernel_enforcement_ready:
@@ -2595,8 +2610,8 @@ function normalizeEnclaveIsolationReport(
 
   const preflightSource = Array.isArray(raw.preflight_items)
     ? raw.preflight_items
-    : isRecord(raw.preflight) && Array.isArray(raw.preflight.items)
-      ? raw.preflight.items
+    : Array.isArray(rawPreflight.items)
+      ? rawPreflight.items
       : Array.isArray(raw.items)
         ? raw.items
         : null;
@@ -2607,7 +2622,11 @@ function normalizeEnclaveIsolationReport(
         .filter((item): item is PreflightCheckItemDto => item !== null)
     : fallback.preflight_items;
 
-  const rawPlan = isRecord(raw.plan) ? raw.plan : {};
+  const rawPlan = isRecord(raw.l3_plan)
+    ? raw.l3_plan
+    : isRecord(raw.plan)
+      ? raw.plan
+      : {};
   const rawMac = isRecord(rawPlan.macos_advisory) ? rawPlan.macos_advisory : {};
   const leakAssertions = Array.isArray(rawMac.leak_check_assertions)
     ? rawMac.leak_check_assertions
@@ -2633,13 +2652,17 @@ function normalizeEnclaveIsolationReport(
   };
 
   const isolationLevel = normalizeIsolationLevel(
-    raw.isolation_level ?? rawPlan.isolation_level,
+    raw.isolation_level ?? rawPreflight.isolation_level ?? rawPlan.isolation_level,
     fallback.isolation_level
   );
   const routingMode: 'direct' | 'proxy' =
-    raw.routing_mode === 'proxy' || rawPlan.routing_mode === 'proxy'
+    raw.routing_mode === 'proxy' ||
+    rawPreflight.routing_mode === 'proxy' ||
+    rawPlan.routing_mode === 'proxy'
       ? 'proxy'
-      : raw.routing_mode === 'direct' || rawPlan.routing_mode === 'direct'
+      : raw.routing_mode === 'direct' ||
+          rawPreflight.routing_mode === 'direct' ||
+          rawPlan.routing_mode === 'direct'
         ? 'direct'
         : fallback.routing_mode;
   const strictIsolation =
@@ -2753,7 +2776,7 @@ function normalizeAuditExportResponse(
     enclave: raw.enclave === null ? null : (nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave),
     entry_count: Math.max(
       0,
-      Math.round(finiteNumberOr(raw.entry_count ?? summary.entry_count, 0))
+      Math.round(finiteNumberOr(raw.count ?? raw.entry_count ?? summary.entry_count, 0))
     ),
     chain_valid: chainValid,
     genesis_prev_hash:
@@ -2985,6 +3008,7 @@ function normalizeLicenseVerifyResponse(
     license_path: raw.license_path === null ? null : nonEmptyStringOrNull(raw.license_path),
     message:
       nonEmptyStringOrNull(raw.message) ??
+      nonEmptyStringOrNull(raw.error) ??
       (valid
         ? `License verified for ${editionDisplayName(edition)}.`
         : 'License key verification failed.'),
@@ -3235,8 +3259,13 @@ function normalizeRbacStatus(raw: unknown): RbacStatusDto | null {
         .filter((tok): tok is RbacTokenSummaryDto => tok !== null)
     : [];
   const activeCountFallback = tokens.filter((tok) => !tok.revoked).length;
-  const roles: RbacRoleDto[] = Array.isArray(raw.roles)
-    ? raw.roles
+  const rawRoleList = Array.isArray(raw.current_roles)
+    ? raw.current_roles
+    : Array.isArray(raw.roles)
+      ? raw.roles
+      : null;
+  const roles: RbacRoleDto[] = rawRoleList
+    ? rawRoleList
         .map((role) => normalizeRbacRole(role, 'viewer'))
         .filter((role, idx, arr) => arr.indexOf(role) === idx)
     : [...ALL_RBAC_ROLES];
@@ -3246,22 +3275,51 @@ function normalizeRbacStatus(raw: unknown): RbacStatusDto | null {
         .filter((perm) => perm.length > 0)
     : [...ALL_RBAC_PERMISSIONS];
 
-  const edition = normalizeEdition(raw.edition ?? 'community');
   const enabled = typeof raw.enabled === 'boolean' ? raw.enabled : false;
+  const rawMode = nonEmptyStringOrNull(raw.mode)?.toLowerCase();
+  const mode: 'local_uid' | 'bearer_rbac' =
+    rawMode === 'bearer_rbac'
+      ? 'bearer_rbac'
+      : rawMode === 'local_uid'
+        ? 'local_uid'
+        : enabled
+          ? 'bearer_rbac'
+          : 'local_uid';
+  const edition = normalizeEdition(raw.edition ?? (enabled ? 'team' : 'community'));
   const fallbackLocalCommunity =
-    typeof raw.fallback_local_community === 'boolean' ? raw.fallback_local_community : !enabled;
+    typeof raw.fallback_local_community === 'boolean'
+      ? raw.fallback_local_community
+      : mode === 'local_uid' || !enabled;
+  const tokenCount = Math.max(
+    tokens.length,
+    Math.round(finiteNumberOr(raw.token_count, tokens.length))
+  );
+  const activeTokenCount = Math.max(
+    0,
+    Math.round(
+      finiteNumberOr(
+        raw.active_token_count,
+        tokens.length > 0 ? activeCountFallback : tokenCount
+      )
+    )
+  );
+  const activeRole = normalizeRbacRole(
+    raw.active_role ?? roles[0],
+    roles[0] ?? 'owner'
+  );
 
   return {
     enabled,
+    mode,
     edition,
     fallback_local_community: fallbackLocalCommunity,
-    active_principal: nonEmptyStringOrNull(raw.active_principal) ?? 'local-user',
-    active_role: normalizeRbacRole(raw.active_role, 'owner'),
-    token_count: Math.max(tokens.length, Math.round(finiteNumberOr(raw.token_count, tokens.length))),
-    active_token_count: Math.max(
-      0,
-      Math.round(finiteNumberOr(raw.active_token_count, activeCountFallback))
-    ),
+    active_principal:
+      nonEmptyStringOrNull(raw.current_principal) ??
+      nonEmptyStringOrNull(raw.active_principal) ??
+      'local-user',
+    active_role: activeRole,
+    token_count: tokenCount,
+    active_token_count: activeTokenCount,
     roles: roles.length > 0 ? roles : [...ALL_RBAC_ROLES],
     permissions,
     tokens,
@@ -6178,6 +6236,7 @@ export class DaemonControlClient {
     const url = req.url.trim();
     const wirePayload: ApiHandInvokeRequestDto = {
       enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
       method,
       url,
       ...(req.headers && Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
@@ -6189,6 +6248,26 @@ export class DaemonControlClient {
         ? { max_response_bytes: req.max_response_bytes }
         : {}),
     };
+    const canonicalWirePayload: Record<string, unknown> = {
+      enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
+      request: {
+        method,
+        url,
+        ...(req.headers && Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
+        ...(req.body !== undefined ? { body: req.body } : {}),
+        ...(req.graphql_query !== undefined && req.graphql_query !== null
+          ? { graphql_query: req.graphql_query }
+          : {}),
+        ...(req.graphql_variables !== undefined
+          ? { graphql_variables: req.graphql_variables }
+          : {}),
+        ...(req.timeout_ms !== undefined ? { timeout_ms: req.timeout_ms } : {}),
+        ...(req.max_response_bytes !== undefined
+          ? { max_response_bytes: req.max_response_bytes }
+          : {}),
+      },
+    };
 
     let result: ApiResponseResultDto | null = null;
 
@@ -6197,7 +6276,7 @@ export class DaemonControlClient {
       if (this._connectionMode === 'live-tauri' && tauri) {
         try {
           const resp = await tauri.invoke<unknown>('invoke_api_hand', {
-            payload: wirePayload,
+            payload: canonicalWirePayload,
           });
           const unwrapped = unwrapBridgeResponse(resp);
           if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
@@ -6211,7 +6290,7 @@ export class DaemonControlClient {
           const base = this.config.baseUrl.replace(/\/+$/, '');
           const resp = await fetchJson<unknown>(`${base}/v1/hands/api/invoke`, this.config, {
             method: 'POST',
-            body: JSON.stringify(wirePayload),
+            body: JSON.stringify(canonicalWirePayload),
           });
           result = normalizeApiResponseResult(resp, wirePayload, nowMs() - started);
         } catch {
@@ -6355,6 +6434,7 @@ export class DaemonControlClient {
     const toolName = req.tool_name.trim();
     const wirePayload: McpToolInvokeRequestDto = {
       enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
       server_command: serverCommand,
       tool_name: toolName,
       ...(req.server_args && req.server_args.length > 0 ? { server_args: req.server_args } : {}),
@@ -6362,6 +6442,7 @@ export class DaemonControlClient {
       ...(req.allowed_tools && req.allowed_tools.length > 0
         ? { allowed_tools: req.allowed_tools }
         : {}),
+      ...(req.mock !== undefined ? { mock: req.mock } : {}),
       ...(req.request_timeout_ms !== undefined
         ? { request_timeout_ms: req.request_timeout_ms }
         : {}),
@@ -6369,16 +6450,31 @@ export class DaemonControlClient {
 
     let result: McpToolCallResultDto | null = null;
 
-    if (this._daemonConnected && this._connectionMode === 'live-http') {
-      try {
-        const base = this.config.baseUrl.replace(/\/+$/, '');
-        const resp = await fetchJson<unknown>(`${base}/v1/hands/mcp/invoke`, this.config, {
-          method: 'POST',
-          body: JSON.stringify(wirePayload),
-        });
-        result = normalizeMcpToolCallResult(resp, wirePayload, nowMs() - started);
-      } catch {
-        result = null;
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('invoke_mcp_hand', {
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeMcpToolCallResult(unwrapped.data, wirePayload, nowMs() - started);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/hands/mcp/call`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          result = normalizeMcpToolCallResult(resp, wirePayload, nowMs() - started);
+        } catch {
+          result = null;
+        }
       }
     }
 
@@ -6492,8 +6588,10 @@ export class DaemonControlClient {
     const enclave = req.enclave.trim() || 'default';
     const wirePayload: DesktopActionInvokeRequestDto = {
       enclave,
+      ...(req.hand_id ? { hand_id: req.hand_id } : {}),
       action: req.action,
       ...(req.approved !== undefined ? { approved: req.approved } : {}),
+      ...(req.use_mock !== undefined ? { use_mock: req.use_mock } : {}),
     };
 
     let result: DesktopActionResultDto | null = null;
@@ -6936,6 +7034,7 @@ export class DaemonControlClient {
     };
 
     let snapshot: FleetSnapshotDto | null = null;
+    let registeredSpec: CloudNodeSpecDto | null = null;
 
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
@@ -6947,6 +7046,9 @@ export class DaemonControlClient {
           const unwrapped = unwrapBridgeResponse(resp);
           if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
             snapshot = normalizeFleetSnapshot(unwrapped.data);
+            if (!snapshot && typeof unwrapped.data.node_id === 'string') {
+              registeredSpec = normalizeCloudNodeSpec(unwrapped.data, 0);
+            }
           }
         } catch {
           snapshot = null;
@@ -6959,10 +7061,24 @@ export class DaemonControlClient {
             body: JSON.stringify(wirePayload),
           });
           snapshot = normalizeFleetSnapshot(resp);
+          if (!snapshot && isRecord(resp) && typeof resp.node_id === 'string') {
+            registeredSpec = normalizeCloudNodeSpec(resp, 0);
+          }
         } catch {
           snapshot = null;
         }
       }
+    }
+
+    if (!snapshot && registeredSpec) {
+      const refreshed = await this.getFleetSnapshot();
+      const exists = refreshed.nodes.some((n) => n.node_id === registeredSpec.node_id);
+      snapshot = exists
+        ? refreshed
+        : buildFleetSnapshotFromNodes(
+            [...refreshed.nodes, registeredSpec],
+            refreshed.overflow_mode
+          );
     }
 
     if (!snapshot) {

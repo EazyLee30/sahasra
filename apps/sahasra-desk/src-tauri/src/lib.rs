@@ -964,6 +964,17 @@ fn invoke_api_hand_with_client(
     map_bridge_result(client.post_json::<Value, Value>("/v1/hands/api/invoke", &payload))
 }
 
+fn invoke_mcp_hand_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("mcp hand payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/hands/mcp/call", &payload))
+}
+
 fn invoke_desktop_action_with_client(
     client: &UdsClient,
     payload: Value,
@@ -1192,6 +1203,11 @@ fn invoke_api_hand(payload: Value) -> Result<BridgeResponseDto, String> {
 }
 
 #[tauri::command]
+fn invoke_mcp_hand(payload: Value) -> Result<BridgeResponseDto, String> {
+    invoke_mcp_hand_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
 fn invoke_desktop_action(payload: Value) -> Result<BridgeResponseDto, String> {
     invoke_desktop_action_with_client(&UdsClient::from_env(), payload)
 }
@@ -1248,6 +1264,7 @@ pub fn run() {
         get_enclave_isolation,
         export_audit_chain,
         invoke_api_hand,
+        invoke_mcp_hand,
         invoke_desktop_action,
         verify_license_key,
         activate_license_key,
@@ -3327,5 +3344,61 @@ mod tests {
         .unwrap_err();
         let _ = handle.join().unwrap();
         assert!(err500.contains("failed to persist fleet node registration"));
+    }
+
+    #[test]
+    fn invoke_mcp_hand_validates_forwards_handles_offline_and_errors() {
+        let missing = TestSocket::new("mcpbad");
+        for bad_payload in [
+            json!([]),
+            json!("call"),
+            json!(99),
+            json!(false),
+            Value::Null,
+        ] {
+            let err = invoke_mcp_hand_with_client(&missing.client(), bad_payload).unwrap_err();
+            assert_eq!(err, "mcp hand payload must be a JSON object");
+        }
+
+        // Online forwarding to canonical POST /v1/hands/mcp/call
+        let sock = TestSocket::new("mcp1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"mcp_1","tool_name":"list_directory","is_error":false,"content":[{"type":"text","text":"ok"}],"latency_ms":14},"error":null}"#,
+        );
+        let payload = json!({
+            "enclave": "work",
+            "server_command": "npx",
+            "server_args": ["-y", "@modelcontextprotocol/server-filesystem"],
+            "tool_name": "list_directory",
+            "arguments": { "path": "." },
+            "allowed_tools": ["list_directory"],
+        });
+        let res = invoke_mcp_hand_with_client(&sock.client(), payload.clone()).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/mcp/call HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert_eq!(res.data.unwrap()["hand_id"], "mcp_1");
+
+        // Offline fallback
+        let offline = invoke_mcp_hand_with_client(&missing.client(), payload.clone()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP error propagation
+        let sock403 = TestSocket::new("mcp403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"tool not in allowlist","retryable":false}}"#,
+        );
+        let err403 = invoke_mcp_hand_with_client(&sock403.client(), payload).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("tool not in allowlist"));
     }
 }

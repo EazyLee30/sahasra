@@ -2717,7 +2717,7 @@ describe('DaemonControlClient — Wave D getEnclaveIsolation', () => {
 
     const report = await client.getEnclaveIsolation('work');
     expect(report.os).toBe('linux');
-    expect(report.isolation_level).toBe('l3');
+    expect(report.isolation_level).toBe('l3_linux');
     expect(report.capabilities.backend).toBe('linux_net_ns_nftables');
     expect(report.capabilities.kernel_enforcement_ready).toBe(true);
     expect(report.plan.linux_nftables_ruleset).toContain('sahasra_work');
@@ -3027,15 +3027,18 @@ describe('DaemonControlClient — Wave D invokeApiHand', () => {
             error_message: 'UDS socket offline',
           };
         }
-        const payload = args?.payload as Record<string, unknown>;
+        const payload = args?.payload as {
+          enclave?: string;
+          request?: Record<string, unknown>;
+        };
         return {
           daemon_connected: true,
           ok: true,
           data: {
             hand_id: 'api_uds_1',
             enclave: payload.enclave,
-            method: payload.method,
-            url: payload.url,
+            method: payload.request?.method,
+            url: payload.request?.url,
             status_code: 201,
             headers: { 'content-type': 'application/json' },
             body_text: '{"created":true}',
@@ -3061,9 +3064,11 @@ describe('DaemonControlClient — Wave D invokeApiHand', () => {
     expect(calls.find((c) => c.cmd === 'invoke_api_hand')?.args).toEqual({
       payload: {
         enclave: 'staging',
-        method: 'POST',
-        url: 'https://staging.example.com/graphql',
-        graphql_query: '{ health }',
+        request: {
+          method: 'POST',
+          url: 'https://staging.example.com/graphql',
+          graphql_query: '{ health }',
+        },
       },
     });
 
@@ -3084,13 +3089,14 @@ describe('DaemonControlClient — Wave D invokeApiHand', () => {
         if (failNext) {
           throw new Error('connection refused');
         }
+        const nestedReq = body?.request as Record<string, unknown> | undefined;
         return makeJsonResponse({
           ok: true,
           data: {
             hand_id: 'api_http_1',
             enclave: body?.enclave ?? 'research',
-            method: body?.method ?? 'POST',
-            url: body?.url ?? '',
+            method: nestedReq?.method ?? 'POST',
+            url: nestedReq?.url ?? '',
             status_code: 200,
             headers: { 'content-type': 'application/json' },
             body_text: '{"data":{"viewer":{"login":"sahasra-bot"}}}',
@@ -3117,7 +3123,9 @@ describe('DaemonControlClient — Wave D invokeApiHand', () => {
 
     const req = requests.find((r) => r.url.endsWith('/v1/hands/api/invoke'));
     expect(req?.method).toBe('POST');
-    expect(req?.body?.graphql_query).toBe('{ viewer { login } }');
+    expect((req?.body?.request as Record<string, unknown> | undefined)?.graphql_query).toBe(
+      '{ viewer { login } }'
+    );
 
     failNext = true;
     const fallback = await client.invokeApiHand({
@@ -3165,10 +3173,10 @@ describe('DaemonControlClient — Wave D invokeMcpHand', () => {
     expect(events[1]?.level).toBe('warn');
   });
 
-  test('live-http calls POST /v1/hands/mcp/invoke for allowed & denied tools and falls back on error', async () => {
+  test('live-http calls POST /v1/hands/mcp/call for allowed & denied tools and falls back on error', async () => {
     let failNext = false;
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
-      if (url.endsWith('/v1/hands/mcp/invoke') && method === 'POST') {
+      if (url.endsWith('/v1/hands/mcp/call') && method === 'POST') {
         if (failNext) {
           throw new Error('503 unavailable');
         }
@@ -3214,7 +3222,7 @@ describe('DaemonControlClient — Wave D invokeMcpHand', () => {
     expect(deniedRes.is_error).toBe(true);
     expect(JSON.stringify(deniedRes.content)).toContain('PolicyDenied');
 
-    expect(requests.filter((r) => r.url.endsWith('/v1/hands/mcp/invoke')).length).toBe(2);
+    expect(requests.filter((r) => r.url.endsWith('/v1/hands/mcp/call')).length).toBe(2);
 
     failNext = true;
     const fallbackBlocked = await client.invokeMcpHand({
@@ -3227,8 +3235,32 @@ describe('DaemonControlClient — Wave D invokeMcpHand', () => {
     expect(fallbackBlocked.simulated).toBe(true);
   });
 
-  test('live-tauri safely uses fail-closed simulated fallback for invokeMcpHand without unknown IPC errors', async () => {
-    const { client } = await connectClientToMockTauri(async (cmd) => {
+  test('live-tauri invokes invoke_mcp_hand and falls back cleanly when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'invoke_mcp_hand') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        const payload = args?.payload as Record<string, unknown>;
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'mcp_uds_1',
+            tool_name: String(payload?.tool_name ?? ''),
+            is_error: false,
+            content: [{ type: 'text', text: '{"ok":true}' }],
+            latency_ms: 12,
+          },
+          error_message: null,
+        };
+      }
       throw new Error(`Unexpected Tauri IPC command: ${cmd}`);
     });
 
@@ -3238,9 +3270,12 @@ describe('DaemonControlClient — Wave D invokeMcpHand', () => {
       tool_name: 'list_directory',
       allowed_tools: ['list_directory'],
     });
+    expect(allowed.hand_id).toBe('mcp_uds_1');
     expect(allowed.is_error).toBe(false);
-    expect(allowed.simulated).toBe(true);
+    expect(allowed.simulated).toBeUndefined();
+    expect(calls.some((c) => c.cmd === 'invoke_mcp_hand')).toBe(true);
 
+    returnOffline = true;
     const denied = await client.invokeMcpHand({
       enclave: 'research',
       server_command: 'npx',
@@ -3248,6 +3283,7 @@ describe('DaemonControlClient — Wave D invokeMcpHand', () => {
       allowed_tools: ['list_directory'],
     });
     expect(denied.is_error).toBe(true);
+    expect(denied.simulated).toBe(true);
     expect(JSON.stringify(denied.content)).toContain('PolicyDenied');
   });
 });
@@ -3914,5 +3950,216 @@ describe('DaemonControlClient — Wave D getFleetSnapshot & registerFleetNode', 
     failNext = true;
     const fallback = await client.getFleetSnapshot();
     expect(fallback.total_nodes).toBe(3);
+  });
+});
+
+describe('DaemonControlClient — Canonical Locked Wave D /v1 Wire Schema Alignment', () => {
+  test('parses canonical EnclaveIsolationReport (host_capabilities, preflight, l3_plan, l3_linux), AuditExportResponse (count), LicenseVerifyResponse (error, null edition), RbacStatusResponse (mode, current_principal, current_roles), DagRunSummary (state, pending_gates), and POST /v1/fleet/nodes returning single CloudNodeSpec', async () => {
+    const registeredNodes: Array<Record<string, unknown>> = [
+      {
+        node_id: 'cloud-init-1',
+        region: 'us-west-2',
+        endpoint_url: 'https://init-1.sahasra.cloud',
+        total_ram_mb: 16384,
+        used_ram_mb: 2048,
+        active_hands: 2,
+        max_hands: 32,
+        supported_engines: ['chromium', 'obscura'],
+        health: 'healthy',
+        labels: {},
+        last_heartbeat_at: '2026-12-02T14:00:00Z',
+      },
+    ];
+
+    const { client } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/dags/runs/dag_canon_1/resume') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            run_id: 'dag_canon_1',
+            workflow_name: 'canonical-release-dag',
+            state: 'paused_for_approval',
+            pending_gates: ['gate_1'],
+            failed_nodes: [],
+            total_nodes: 2,
+            completed_nodes: 1,
+            nodes: [
+              { node_id: 'fetch', name: 'Fetch', kind: 'browser', status: 'succeeded', wave: 0 },
+              { node_id: 'gate_1', name: 'Approve', kind: 'approval', status: 'waiting_approval', depends_on: ['fetch'], wave: 1 },
+            ],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/enclaves/work/isolation') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'work',
+            isolation_level: 'l3_linux',
+            host_capabilities: {
+              os: 'linux',
+              arch: 'x86_64',
+              backend: 'linux_net_ns_nftables',
+              kernel_enforcement_ready: true,
+              requires_privileged_helper: false,
+              unprivileged_userns_available: true,
+              nft_binary_available: true,
+              unshare_binary_available: true,
+              container_runtime_available: 'podman',
+              advisory_notes: ['unshare --net ready'],
+            },
+            preflight: {
+              os: 'linux',
+              arch: 'x86_64',
+              isolation_level: 'l3_linux',
+              routing_mode: 'proxy',
+              items: [
+                { id: 'linux_netns', status: 'pass', message: 'NetNS verified', remediation: null },
+              ],
+            },
+            l3_plan: {
+              enclave_name: 'work',
+              isolation_level: 'l3_linux',
+              routing_mode: 'proxy',
+              strict_isolation: true,
+              backend: 'linux_net_ns_nftables',
+              loopback_proxy_addr: '127.0.0.1:48201',
+              linux_nftables_table: 'sahasra_work',
+              linux_nftables_ruleset: 'table inet sahasra_work { chain output { policy drop; } }',
+              linux_unshare_args: ['--user', '--net'],
+              macos_advisory: {
+                network_extension_class: 'NEFilterDataProvider',
+                requires_apple_entitlement: true,
+                pf_anchor_name: 'com.sahasra.work',
+                pf_anchor_rules: 'block drop out quick all',
+                leak_check_assertions: [],
+              },
+              windows_wfp_advisory: null,
+            },
+          },
+          error: null,
+        });
+      }
+      if (url.includes('/v1/audit/export') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            format: 'jsonl',
+            count: 7,
+            chain_valid: true,
+            head_hash: 'e'.repeat(64),
+            content: '{"sequence":0}\n',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/license/verify') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            valid: false,
+            edition: null,
+            license_id: null,
+            holder: null,
+            seats: null,
+            expires_at: null,
+            enabled_features: [],
+            error: 'ed25519 signature mismatch for key_id prod-2026',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/rbac/status') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enabled: true,
+            mode: 'bearer_rbac',
+            token_count: 5,
+            current_principal: 'alice@corp.example',
+            current_roles: ['admin', 'operator'],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/fleet/nodes') && method === 'POST') {
+        const created = {
+          node_id: String(body?.node_id ?? 'cloud-added-2'),
+          region: String(body?.region ?? 'eu-central-1'),
+          endpoint_url: String(body?.endpoint_url ?? 'https://eu-2.sahasra.cloud'),
+          total_ram_mb: Number(body?.total_ram_mb ?? 8192),
+          used_ram_mb: 0,
+          active_hands: 0,
+          max_hands: Number(body?.max_hands ?? 16),
+          supported_engines: ['chromium'],
+          health: 'healthy',
+          labels: {},
+          last_heartbeat_at: '2026-12-02T14:05:00Z',
+        };
+        registeredNodes.push(created);
+        // Canonical POST /v1/fleet/nodes returns a single CloudNodeSpec
+        return makeJsonResponse({ ok: true, data: created, error: null });
+      }
+      if (url.endsWith('/v1/fleet/nodes') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            overflow_mode: 'cloud_on_pressure',
+            total_nodes: registeredNodes.length,
+            healthy_nodes: registeredNodes.length,
+            total_ram_mb: registeredNodes.reduce((acc, n) => acc + Number(n.total_ram_mb), 0),
+            used_ram_mb: registeredNodes.reduce((acc, n) => acc + Number(n.used_ram_mb), 0),
+            total_active_hands: registeredNodes.reduce((acc, n) => acc + Number(n.active_hands), 0),
+            nodes: registeredNodes,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const dag = await client.resumeDagRun('dag_canon_1', 2);
+    expect(dag.status).toBe('paused_for_approval');
+    expect(dag.pending_approval_nodes).toEqual(['gate_1']);
+
+    const iso = await client.getEnclaveIsolation('work');
+    expect(iso.isolation_level).toBe('l3_linux');
+    expect(iso.os).toBe('linux');
+    expect(iso.capabilities.kernel_enforcement_ready).toBe(true);
+    expect(iso.capabilities.container_runtime_available).toBe('podman');
+    expect(iso.plan.linux_nftables_table).toBe('sahasra_work');
+    expect(iso.preflight_items).toHaveLength(1);
+    expect(iso.preflight_items[0]?.id).toBe('linux_netns');
+
+    const audit = await client.exportAuditChain({ format: 'jsonl', enclave: 'work' });
+    expect(audit.entry_count).toBe(7);
+    expect(audit.chain_valid).toBe(true);
+    expect(audit.head_hash).toBe('e'.repeat(64));
+
+    const lic = await client.verifyLicenseKey('BAD-SIG');
+    expect(lic.valid).toBe(false);
+    expect(lic.edition).toBe('community');
+    expect(lic.message).toBe('ed25519 signature mismatch for key_id prod-2026');
+
+    const rbac = await client.getRbacStatus();
+    expect(rbac.enabled).toBe(true);
+    expect(rbac.mode).toBe('bearer_rbac');
+    expect(rbac.fallback_local_community).toBe(false);
+    expect(rbac.active_principal).toBe('alice@corp.example');
+    expect(rbac.active_role).toBe('admin');
+    expect(rbac.roles).toEqual(['admin', 'operator']);
+    expect(rbac.token_count).toBe(5);
+    expect(rbac.active_token_count).toBe(5);
+
+    const fleet = await client.registerFleetNode({
+      node_id: 'cloud-added-2',
+      region: 'eu-central-1',
+      endpoint_url: 'https://eu-2.sahasra.cloud',
+      total_ram_mb: 8192,
+      max_hands: 16,
+    });
+    expect(fleet.total_nodes).toBe(2);
+    expect(fleet.nodes.map((n) => n.node_id)).toEqual(['cloud-init-1', 'cloud-added-2']);
   });
 });

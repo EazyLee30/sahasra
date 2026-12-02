@@ -682,7 +682,7 @@ export interface EngineMatrixReportDto {
   entries: EngineMatrixEntryDto[];
 }
 
-export type IsolationLevelDto = 'l1' | 'l2' | 'l3';
+export type IsolationLevelDto = 'l1' | 'l2' | 'l3' | 'l3_linux' | 'l3_container';
 
 export type L3IsolationBackendDto =
   | 'linux_net_ns_nftables'
@@ -780,6 +780,7 @@ export type ApiHttpMethodDto = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE' | 'HE
 
 export interface ApiHandInvokeRequestDto {
   enclave: string;
+  hand_id?: string;
   method: ApiHttpMethodDto;
   url: string;
   headers?: Record<string, string>;
@@ -805,11 +806,13 @@ export interface ApiResponseResultDto {
 
 export interface McpToolInvokeRequestDto {
   enclave: string;
+  hand_id?: string;
   server_command: string;
   server_args?: string[];
   tool_name: string;
   arguments?: Record<string, unknown>;
   allowed_tools?: string[];
+  mock?: boolean;
   request_timeout_ms?: number;
 }
 
@@ -848,8 +851,10 @@ export type DesktopActionSpecDto =
 
 export interface DesktopActionInvokeRequestDto {
   enclave: string;
+  hand_id?: string;
   action: DesktopActionSpecDto;
   approved?: boolean;
+  use_mock?: boolean;
 }
 
 export interface DesktopActionResultDto {
@@ -892,6 +897,7 @@ export interface RbacTokenSummaryDto {
 
 export interface RbacStatusDto {
   enabled: boolean;
+  mode?: 'local_uid' | 'bearer_rbac';
   edition: Edition;
   fallback_local_community: boolean;
   active_principal: string;
