@@ -1,7 +1,7 @@
 """AI Agent tool schemas and dispatchers for the Sahasra Control Plane.
 
 Provides zero-dependency tool catalogs and execution dispatchers aligned with
-Sahasra's 14 canonical MCP tools (plus 5 optional extended control-plane tools)
+Sahasra's 14 canonical MCP tools (plus 9 optional extended control-plane tools)
 for:
 
 - MCP (`get_mcp_tool_descriptors`)
@@ -53,6 +53,10 @@ EXTENDED_TOOL_NAMES: tuple[str, ...] = (
     "governor_enforce",
     "hand_send_input",
     "enclave_list",
+    "sahasra_engines_matrix",
+    "sahasra_audit_export",
+    "sahasra_api_invoke",
+    "sahasra_fleet_status",
 )
 
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -64,6 +68,9 @@ READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
 EXTENDED_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
     "governor_status",
     "enclave_list",
+    "sahasra_engines_matrix",
+    "sahasra_audit_export",
+    "sahasra_fleet_status",
 )
 
 ALL_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -744,6 +751,119 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
             "properties": {},
         },
     },
+    {
+        "name": "sahasra_engines_matrix",
+        "description": (
+            "Probe and inspect the host Multi-Engine Capability Matrix "
+            "(native_http_eco, Chromium, Obscura, Moli, BYOB Lightpanda, Camoufox) "
+            "with availability, licenses, and honest defaults."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "sahasra_audit_export",
+        "description": (
+            "Export tamper-evident SHA-256 hash-chained control-plane audit logs "
+            "in JSONL or CSV format with optional Enclave and limit filters."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "format": {
+                    "type": "string",
+                    "enum": ["jsonl", "csv"],
+                    "default": "jsonl",
+                    "description": "Audit export format (`jsonl` or `csv`)",
+                },
+                "enclave": {
+                    "type": "string",
+                    "description": "Optional Enclave name filter",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional maximum number of audit records to export",
+                },
+            },
+        },
+    },
+    {
+        "name": "sahasra_api_invoke",
+        "description": (
+            "Execute an Enclave-governed structured HTTP, REST, or GraphQL "
+            "request via ApiHand with domain policy enforcement and response capping."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enclave": {
+                    "type": "string",
+                    "description": "Optional governing Enclave name",
+                },
+                "hand_id": {
+                    "type": "string",
+                    "description": "Optional ApiHand identifier",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+                    "default": "GET",
+                    "description": "HTTP verb in UPPERCASE (GET, POST, PUT, PATCH, DELETE, HEAD)",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target http:// or https:// URL",
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional outbound HTTP request headers",
+                },
+                "body": {
+                    "description": "Optional JSON request body (used when `graphql_query` is omitted)",
+                },
+                "graphql_query": {
+                    "type": "string",
+                    "description": "Optional GraphQL query document",
+                },
+                "graphql_variables": {
+                    "description": "Optional GraphQL variables paired with `graphql_query`",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional total request deadline in milliseconds",
+                },
+                "max_response_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional maximum buffered response body size in bytes",
+                },
+                "request": {
+                    "type": "object",
+                    "description": (
+                        "Optional nested ApiRequestSpec object (alternative to "
+                        "top-level `method` and `url` fields)"
+                    ),
+                },
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "sahasra_fleet_status",
+        "description": (
+            "Inspect the Cloud Hybrid fleet snapshot including overflow mode, "
+            "node health, RAM capacity, active hands, and registered worker nodes."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
 )
 
 _ALL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
@@ -863,13 +983,13 @@ def _validate_tool_call(
             hint="Call get_mcp_tool_descriptors() to inspect available tool names.",
         )
     if read_only and name not in _ALL_READ_ONLY_SET:
+        allowed_ro = ", ".join(ALL_READ_ONLY_TOOL_NAMES)
         raise SahasraApiError(
             "POLICY_DENIED",
             f"Tool '{name}' is not permitted when read_only=True",
             http_status=403,
             hint=(
-                "Use a read-only tool (hand_list, hand_snapshot, swarm_status, "
-                "governor_status, enclave_list) or disable read_only mode."
+                f"Use a read-only tool ({allowed_ro}) or disable read_only mode."
             ),
         )
     return _parse_arguments(name, arguments)
@@ -1386,6 +1506,77 @@ def _extract_governor_enforce_params(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_audit_export_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    fmt = (_opt_str(args, "format") or "jsonl").strip().lower()
+    if fmt not in ("jsonl", "csv"):
+        raise _invalid_config(
+            f"Invalid audit export format `{fmt}`; expected `jsonl` or `csv`"
+        )
+    enclave = _opt_str(args, "enclave")
+    limit = _opt_int(args, "limit", minimum=1)
+    return {
+        "format": fmt,
+        "enclave": enclave,
+        "limit": limit,
+    }
+
+
+def _extract_api_invoke_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    enclave = _opt_str(args, "enclave")
+    hand_id = _opt_str(args, "hand_id")
+    nested = args.get("request")
+    if nested is not None:
+        if not isinstance(nested, Mapping):
+            raise _invalid_config("Argument `request` must be a JSON object")
+        source: Mapping[str, Any] = nested
+    else:
+        source = args
+
+    method = (_opt_str(source, "method") or "GET").strip().upper()
+    if method not in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"):
+        raise _invalid_config(
+            f"Invalid HTTP method `{method}`; expected GET, POST, PUT, PATCH, DELETE, or HEAD"
+        )
+    url = _require_str(source, "url")
+
+    raw_headers = source.get("headers")
+    headers: dict[str, str] = {}
+    if raw_headers is not None:
+        if not isinstance(raw_headers, Mapping):
+            raise _invalid_config("Argument `headers` must be a JSON object")
+        for key, value in raw_headers.items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise _invalid_config(
+                    "All `headers` keys and values must be strings"
+                )
+            headers[key] = value
+
+    req_spec: dict[str, Any] = {
+        "method": method,
+        "url": url,
+        "headers": headers,
+    }
+    if "body" in source and source["body"] is not None:
+        req_spec["body"] = source["body"]
+    graphql_query = _opt_str(source, "graphql_query")
+    if graphql_query is not None:
+        req_spec["graphql_query"] = graphql_query
+    if "graphql_variables" in source and source["graphql_variables"] is not None:
+        req_spec["graphql_variables"] = source["graphql_variables"]
+    timeout_ms = _opt_int(source, "timeout_ms", minimum=1)
+    if timeout_ms is not None:
+        req_spec["timeout_ms"] = timeout_ms
+    max_response_bytes = _opt_int(source, "max_response_bytes", minimum=1)
+    if max_response_bytes is not None:
+        req_spec["max_response_bytes"] = max_response_bytes
+
+    return {
+        "enclave": enclave,
+        "hand_id": hand_id,
+        "request": req_spec,
+    }
+
+
 def _wrap_result(name: str, result: Any) -> dict[str, Any]:
     return {
         "tool": name,
@@ -1584,6 +1775,34 @@ def dispatch_tool_call(
     if name == "enclave_list":
         return _wrap_result(name, client.list_enclaves())
 
+    if name == "sahasra_engines_matrix":
+        return _wrap_result(name, client.get_engine_matrix())
+
+    if name == "sahasra_audit_export":
+        params = _extract_audit_export_params(args)
+        return _wrap_result(
+            name,
+            client.export_audit(
+                format=params["format"],
+                enclave=params["enclave"],
+                limit=params["limit"],
+            ),
+        )
+
+    if name == "sahasra_api_invoke":
+        params = _extract_api_invoke_params(args)
+        return _wrap_result(
+            name,
+            client.invoke_api_hand(
+                params["request"],
+                enclave=params["enclave"],
+                hand_id=params["hand_id"],
+            ),
+        )
+
+    if name == "sahasra_fleet_status":
+        return _wrap_result(name, client.get_fleet_snapshot())
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -1777,6 +1996,34 @@ async def async_dispatch_tool_call(
 
     if name == "enclave_list":
         return _wrap_result(name, await client.list_enclaves())
+
+    if name == "sahasra_engines_matrix":
+        return _wrap_result(name, await client.get_engine_matrix())
+
+    if name == "sahasra_audit_export":
+        params = _extract_audit_export_params(args)
+        return _wrap_result(
+            name,
+            await client.export_audit(
+                format=params["format"],
+                enclave=params["enclave"],
+                limit=params["limit"],
+            ),
+        )
+
+    if name == "sahasra_api_invoke":
+        params = _extract_api_invoke_params(args)
+        return _wrap_result(
+            name,
+            await client.invoke_api_hand(
+                params["request"],
+                enclave=params["enclave"],
+                hand_id=params["hand_id"],
+            ),
+        )
+
+    if name == "sahasra_fleet_status":
+        return _wrap_result(name, await client.get_fleet_snapshot())
 
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 

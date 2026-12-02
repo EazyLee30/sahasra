@@ -2,23 +2,24 @@
 
 <p align="center"><strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="README.zh-TW.md">繁體中文</a></p>
 <p align="center">
-  <img src="https://img.shields.io/badge/status-Planning_%26_Architecture-c9923d?style=flat-square" alt="Status: Planning & Architecture">
+  <img src="https://img.shields.io/badge/release-v1.0.0_GA-2e8b57?style=flat-square" alt="Release: v1.0.0 GA">
   <img src="https://img.shields.io/badge/runtime-Local--first_%C2%B7_Agent--agnostic-3d998f?style=flat-square" alt="Runtime: Local-first, Agent-agnostic">
   <img src="https://img.shields.io/badge/Rust_2024-Tauri_2-4d5b6e?style=flat-square&logo=rust&logoColor=white" alt="Rust 2024 and Tauri 2">
+  <img src="https://img.shields.io/badge/SDKs-TypeScript_%C2%B7_Python-384454?style=flat-square" alt="SDKs: TypeScript and Python">
   <img src="https://img.shields.io/badge/protocol-MCP_%C2%B7_UDS_%C2%B7_CDP-384454?style=flat-square" alt="Protocols: MCP, UDS, CDP">
   <img src="https://img.shields.io/badge/docs-EN_%2F_%E7%AE%80%E4%B8%AD_%2F_%E7%B9%81%E4%B8%AD-2b3542?style=flat-square" alt="Docs: EN, Simplified Chinese, Traditional Chinese">
-  <img src="https://img.shields.io/badge/license-Apache--2.0_(Planned)-697586?style=flat-square" alt="Planned License: Apache-2.0">
+  <img src="https://img.shields.io/badge/license-Apache--2.0-3d7a5a?style=flat-square" alt="License: Apache-2.0">
 </p>
 
 # Sahasra
 
 **One calm central mind. A thousand isolated hands.**
 
-Sahasra (*千手*, inspired by *Sahasrabhuja*) is a **local-first agent browser runtime and control plane** written in Rust. Instead of shipping yet another AI browser with a built-in chatbot, Sahasra gives every external agent you already use — **Claude Code, Codex, OpenClaw**, or custom MCP clients — a shared local execution layer for browsers, terminals, parallel swarms, and live human takeover.
+Sahasra (*千手*, inspired by *Sahasrabhuja*) is a **local-first agent browser runtime and control plane** written in Rust. Instead of shipping yet another AI browser with a built-in chatbot, Sahasra gives every external agent you already use — **Claude Code, Codex, OpenClaw**, or custom MCP/SDK clients — a unified local execution layer for multi-kind Hands (Browser, CLI, API, MCP, Desktop), parallel swarms, hybrid DAGs, layered isolation, and zero-restart human takeover.
 
-Like Docker manages containers rather than writing your application, Sahasra does not try to be the smartest agent. It gives every agent more hands, under one memory budget and one visual control deck.
+Like Docker manages containers rather than writing your application, Sahasra does not try to be the smartest agent. It gives every agent more hands, under one memory budget, one audit chain, and one visual control deck.
 
-> **Repository status:** Private planning and architecture stage. The charter, system architecture, crate-level tech selection (ADRs), 12-week roadmap, and MVP contracts are complete in `docs/`; Day-1 Cargo workspace bootstrap is next.
+> **Release status (`v1.0.0` GA):** All seven phases (`v0.1.0-alpha` → `v1.0.0` GA) are complete across the 8-crate Rust 2024 workspace, Tauri v2 `Sahasra Desk` Control Deck, zero-dependency TypeScript (`@sahasra/sdk`) and Python (`sahasra_sdk`) SDKs, Multi-Kind Hands, honest L1/L2/L3 isolation + SHA-256 audit export, Windows/notarized macOS/Linux distribution, and the 4-tier Open-Core commercial plane. See [`CHANGELOG.md`](CHANGELOG.md) and [`docs/09-phase7-ecosystem-and-ga.md`](docs/09-phase7-ecosystem-and-ga.md).
 
 ---
 
@@ -26,28 +27,37 @@ Like Docker manages containers rather than writing your application, Sahasra doe
 
 | Concept | Role | Technical definition |
 | --- | --- | --- |
-| **`sahasrad`** | Central Mind | Local Rust **Runtime Supervisor / Control Plane** (not a hardware hypervisor) over Unix Domain Sockets (`0600`), Axum HTTP/WS, and `rmcp` MCP. |
-| **Enclave** | Isolated workspace | Persistent identity boundary: isolated profile storage, locale/timezone config, network policy (`L1` / `L2` / `L3`), and permission guardrails (`autonomous` / `supervised` / `human_only`). |
-| **Hand** | Execution unit | A live worker spawned inside an Enclave. Starts with **Browser Hand** and **CLI Hand**, with clean extension hooks for API, MCP, and Desktop Hands. |
-| **The Eye** | Live telemetry | Compact accessibility snapshots (`@h3:e14`) with delta diffs (`--diff`), virtual cursor coordinates, memory telemetry, and on-demand CDP Screencast streaming. |
-| **Swarm & Sync** | Coordinated parallelism | Semaphore-bounded `/swarm` fan-out, `petgraph` DAG `/orchestrate` pipelines mixing browser and CLI steps, and semantic multi-cursor `/sync`. |
+| **`sahasrad`** | Central Mind | Local Rust **Runtime Supervisor / Control Plane** (not a hardware hypervisor) over owner-only Unix Domain Sockets (`0600`), Axum `/v1` HTTP/WS, and `rmcp`/stdio MCP. |
+| **Enclave** | Isolated workspace | Persistent identity and policy boundary: isolated profile storage, locale/timezone config, layered network isolation (`L1` / `L2` / `L3`), secret templates, and permission guardrails (`autonomous` / `supervised` / `human_only`). |
+| **Hand** | Multi-kind execution unit | Live isolated workers inside an Enclave spanning **Browser** (Full Chromium + 6-engine Eco matrix), **CLI** (`sahasra exec`/`env`), **API** (`ApiHand`), **MCP** (`McpHand`), and **Desktop** (`DesktopHand`). |
+| **The Eye** | Live telemetry | Compact pruned AXTree snapshots (`@h3:e14`) with incremental Delta Diff (`--diff`), virtual cursor coordinates, memory telemetry, and live WebSocket CDP Screencast streaming. |
+| **Swarm, DAG & Sync** | Coordinated parallelism | Semaphore-bounded `/swarm` fan-out, `petgraph` hybrid `/dags` pipelines with checkpoints and human Approval Gates, and semantic multi-cursor `/sync` broadcast. |
 
-### Two-dimensional execution
+### Two-dimensional browser execution
 
-Sahasra separates **which engine runs** from **how you interact with it**, instead of coupling both into one switch:
+Sahasra separates **which engine runs** from **how you interact with it** instead of coupling both into one switch:
 
 | Dimension | Modes | Honest transition contract |
 | --- | --- | --- |
-| **Engine Mode** | **`full`** (Chromium required; Camoufox optional later) · **`eco`** (pluggable `BrowserDriver`: Obscura / Moli / external BYOB Lightpanda) | **Engine Migration** transfers URL, cookies, and `localStorage` on a best-effort basis — explicitly documenting boundaries for `IndexedDB`, `SessionStorage`, and live JS heap state. |
-| **Interaction Mode** | **`headless`** (autonomous) · **`observe`** (live grid) · **`takeover`** (human control) | **Zero-restart Takeover** switches inside the same Chromium session via CDP Screencast and input forwarding without restarting the browser; **Session Resume** restores checkpoints after idle process hibernation. |
+| **Engine Mode** | **`full`** (Chromium CDP; optional Camoufox) · **`eco`** (6-engine capability matrix: built-in pure-Rust `native_http_eco`, `R-11` Lite Chromium fallback, Obscura, Moli, and out-of-process BYOB `AGPL-3.0-only` Lightpanda) | **Bidirectional `Eco <-> Full` Migration** (`/v1/hands/{id}/migrate`) transfers URL, cookies, and `localStorage` on a best-effort basis and explicitly emits `MigrationReport` warnings for non-migratable `IndexedDB` and `ServiceWorker` state. |
+| **Interaction Mode** | **`headless`** (autonomous) · **`observe`** (live grid) · **`takeover`** (human control) | **Zero-restart Takeover** (`/v1/hands/{id}/stream` + `/input`) switches inside the same Chromium session without restarting the process; **Session Resume** (`/hibernate` + `/resume`) terminates idle child browsers (`0` residual child processes / `0 MiB` RSS) and wakes from SQLite WAL checkpoints. |
 
-### What sets Sahasra apart
+### Multi-Kind Hands & key capabilities
 
-- **Browser + CLI under one roof.** Run web Hands and terminal CLIs (`sahasra exec --enclave work -- claude`) inside the same Enclave network policy and chain them together in one `petgraph` DAG.
-- **Swarm Grid & visual multi-cursor.** Watch 6–12 concurrent Hands in `apps/sahasra-desk` (Tauri v2) or `sahasra top` (Ratatui TUI), each with color-coded virtual cursors and live click ripples. Press `1`–`9` to take over any blocked Hand for 2FA or approval; press `Esc` to hand it back while every other Hand keeps running.
-- **Global RAM budget governor.** Track real process-tree memory via `sysinfo`, enforce a user RAM ceiling (`max_ram_mb`), apply backpressure, and hibernate idle Hands cleanly.
-- **Pluggable multi-engine, clean licensing.** Abstracted behind `BrowserDriver` from Day 1. Core crates target **Apache-2.0**; `AGPL-3.0-only` engines such as Lightpanda are strictly isolated as optional out-of-process BYOB binaries — never linked or bundled.
-- **Honest layered network isolation.** Positioned for workspace network policy, traffic audit, and leak reduction rather than anti-ban claims — explicitly separated into **L1** (Loopback proxy + env injection), **L2** (remote DNS, WebRTC policy, pre-flight IP/ASN audit, auth-safe cache), and **L3** (OS-level Linux NetNS + `nftables` or cross-platform container bridge).
+- **Multi-Kind Hands under one policy plane:**
+  - **Browser Hand**: Full headless Chromium CDP + 6-engine Eco matrix (`GET /v1/engines`), led by built-in pure-Rust `native_http_eco` (zero Chromium process for plain HTTP/1.1) and strictly out-of-process BYOB Lightpanda (zero AGPL linkage or bundling).
+  - **CLI Hand**: Run terminal agents and scripts (`sahasra exec --enclave work -- claude`, `sahasra env`) inside the same Enclave network policy and chain them with Browser steps and Approval Gates in one `petgraph` DAG (`examples/dags/release-audit.toml`).
+  - **API Hand (`ApiHand`)**: Structured REST/GraphQL (`POST /v1/hands/api/invoke`) enforcing Enclave `DomainFilter`, timeouts, and response caps.
+  - **MCP Hand (`McpHand`)**: External stdio JSON-RPC 2.0 (`2024-11-05`) tool bridge (`POST /v1/hands/mcp/call`) with fail-closed `allowed_tools` allowlists and `human_only` denial.
+  - **Desktop Hand (`DesktopHand`)**: Supervised OS GUI inspection and input (`POST /v1/hands/desktop/action`) with fail-closed `allow_live_os_mutations = false` default, `Supervised` approval gating, `HumanOnly` denial, and macOS JXA read-only probes.
+- **Swarm Grid, Multi-Cursor & Zero-Restart Takeover**: Watch concurrent Hands in `apps/sahasra-desk` (Tauri v2 `Sahasra Desk`) or `sahasra top` (Ratatui TUI), press `1`–`9` to take over any blocked Hand via live CDP Screencast + pointer/key forwarding, and press `Esc` to hand control back without restarting the session.
+- **Global RAM Budget Governor**: Tracks real process-tree memory via `sysinfo` (`/v1/governor/status`, `/v1/governor/enforce`), enforces `max_ram_mb` watermarks with LRU eviction, and hibernates idle Hands cleanly.
+- **Honest L1/L2/L3 Isolation & Tamper-Evident SHA-256 Audit Chain**:
+  - Unprivileged capability probing and preflight verification (`GET /v1/enclaves/{name}/isolation`): **L1** Fail-Closed per-Enclave loopback HTTP/CONNECT proxy + env injection, **L2** domain policy + metadata-only audit (no HTTPS MITM), and **L3** OS-scoped plans (`linux_net_ns_nftables` via `unshare --net` + `nftables`, honest macOS `NEFilterDataProvider` / `pf` anchor advisory noting Apple-entitled notarized Network Extension requirements, Windows WFP advisory, and `l3_container`).
+  - Pure-Rust FIPS 180-4 SHA-256 hash-chained audit export (`GET /v1/audit/export?format=jsonl|csv`) with automatic secret redaction and offline verification, plus Enclave secret templates (`vault://`) with key-name-only listing.
+- **Official Zero-Dependency SDKs (`@sahasra/sdk` & `sahasra_sdk`)**:
+  - **TypeScript (`sdk/typescript`)**: Zero runtime npm dependencies, dual UDS (`unix`) + HTTP/Bearer transport, WebSocket events & CDP Screencast iterators, covering all Phase 1–7 `/v1` APIs including all 15 new Phase 4–7 endpoints.
+  - **Python (`sdk/python`)**: Zero external runtime dependencies (Python 3.10+ stdlib only), sync (`SahasraClient`) + async (`AsyncSahasraClient`), UDS (`AF_UNIX`) + HTTP/Bearer + WebSocket streaming, full Phase 4–7 `/v1` parity, and built-in OpenAI / Anthropic / MCP agent tool adapters.
 
 ---
 
@@ -55,30 +65,35 @@ Sahasra separates **which engine runs** from **how you interact with it**, inste
 
 ```mermaid
 flowchart TD
-    subgraph Agents["External Agents and Operators"]
-        A1["Claude Code / Codex / OpenClaw"]
-        A2["sahasra-cli and Ratatui top"]
-        A3["apps/sahasra-desk (Tauri v2 Swarm Grid)"]
+    subgraph Clients["External Agents, Operators & Official SDKs"]
+        A1["Claude Code / Codex / OpenClaw (MCP stdio)"]
+        A2["sahasra-cli & Ratatui top"]
+        A3["apps/sahasra-desk (Tauri v2 Sahasra Desk)"]
+        A4["@sahasra/sdk (TS) & sahasra_sdk (Python)"]
     end
 
     subgraph ControlPlane["sahasrad — Runtime Supervisor / Control Plane"]
-        IPC["UDS Socket 0600 + Axum HTTP/WS + rmcp MCP"]
-        SWARM["sahasra-swarm: Fan-out, petgraph DAG, Multi-Cursor Bus"]
-        RT["sahasra-runtime: Hand Lifecycle, RAM Governor, CoW, Hibernation"]
-        PROTO["sahasra-proto: BrowserDriver Trait, AXTree Snapshot, Delta Diff"]
-        VAULT["sahasra-vault: SQLite WAL + OS Keychain"]
-        NET["sahasra-net: L1 Loopback / L2 Audit / L3 OS Adapter"]
+        IPC["0600 UDS + Axum /v1 HTTP/WS + rmcp MCP"]
+        COMM["sahasra-core: Schemas, Ed25519 LicenseKeyRing, Team RBAC, Fleet Scheduler"]
+        SWARM["sahasra-swarm: Fan-out, petgraph DAG + Approval Gates, Multi-Cursor Bus"]
+        RT["sahasra-runtime: Hand Lifecycle, Engine Matrix, RAM Governor, Hibernation"]
+        PROTO["sahasra-proto: BrowserDriver, CDP, NativeHttpEco, AXTree Delta Diff"]
+        VAULT["sahasra-vault: SQLite WAL, Secret Templates, SHA-256 Audit Chain"]
+        NET["sahasra-net: L1/L2 Fail-Closed Proxy, L3 Preflight & OS Advisories"]
     end
 
-    subgraph Hands["Isolated Enclaves and Hands"]
-        H1["Browser Hand — Full (Chromium)"]
-        H2["Browser Hand — Eco (Obscura / Moli / BYOB Lightpanda)"]
+    subgraph Hands["Isolated Enclaves & Multi-Kind Hands"]
+        H1["Browser Hand — Full (Chromium / Camoufox)"]
+        H2["Browser Hand — Eco (native_http_eco / Obscura / Moli / BYOB Lightpanda)"]
         H3["CLI Hand (sahasra exec / env)"]
+        H4["API / MCP / Desktop Hands (ApiHand, McpHand, DesktopHand)"]
     end
 
     A1 -->|"MCP / CLI"| IPC
     A2 -->|"UDS"| IPC
-    A3 -->|"HTTP / WS Screencast"| IPC
+    A3 -->|"UDS / WS Screencast"| IPC
+    A4 -->|"UDS / HTTP / WS"| IPC
+    IPC --> COMM
     IPC --> SWARM
     IPC --> RT
     SWARM --> RT
@@ -90,101 +105,167 @@ flowchart TD
     NET --> H1
     NET --> H2
     NET --> H3
+    RT --> H4
 ```
 
 ---
 
-### Planned MVP CLI
-
-The Weeks 1–6 MVP focuses on one complete loop: concurrent swarm execution, MCP access, real-time Swarm Grid observation, and zero-restart human takeover.
+### Quickstart: CLI, TypeScript & Python SDKs
 
 ```bash
-# Start the local runtime supervisor
+# Start the local 0600 UDS control plane & inspect engine matrix
 sahasra start
-
-# Create an isolated Hand (Chromium Full Engine in MVP)
 sahasra hand create --name research
-
-# Run 6 concurrent Hands under a RAM budget
-sahasra swarm --concurrency 6 --task tasks.toml
-
-# Monitor active Hands, memory, and status in the terminal
+sahasra swarm --concurrency 6 --task examples/swarms/competitor-research.toml
+sahasra dag run examples/dags/release-audit.toml
 sahasra top
 
-# Take over a single blocked Hand without restarting the session, then hand back
-sahasra takeover hand-03
-sahasra resume hand-03
-
-# Expose Sahasra as an MCP server for Claude Code, Codex, or OpenClaw
+# Zero-restart Takeover, Enclave CLI Hand, and 14-tool MCP server
+sahasra takeover hand-03 && sahasra resume hand-03
+sahasra exec --enclave work -- claude
 sahasra mcp
 ```
 
-> Phase 4–6 commands (`sahasra orchestrate`, `sahasra exec`, `sahasra env`, `sahasra sync`) have reserved schemas in the CLI contract from Day 1.
+```ts
+// TypeScript (@sahasra/sdk — zero runtime npm dependencies)
+import { SahasraClient } from '@sahasra/sdk';
+
+const client = new SahasraClient({ socketPath: `${process.env.HOME}/.sahasra/sahasrad.sock` });
+const engines = await client.getEngineMatrix();
+const isolation = await client.getEnclaveIsolation('work');
+const audit = await client.exportAudit({ format: 'jsonl', enclave: 'work', limit: 100 });
+```
+
+```python
+# Python (sahasra_sdk — Python 3.10+ stdlib only, sync & async)
+from sahasra_sdk import SahasraClient
+
+with SahasraClient() as client:
+    matrix = client.get_engine_matrix()
+    fleet = client.get_fleet_snapshot()
+    decision = client.plan_fleet_placement(estimated_ram_mb=512, enclave="work")
+```
 
 ---
 
-### Cargo workspace layout
+### 4-Tier Open-Core Commercial Plane
+
+Sahasra keeps the local developer core **100% Apache-2.0 and zero-crippled** (no artificial local concurrency caps, time bombs, or phone-home DRM). Commercial tiers build cleanly on top via `sahasra-core::{commercial,rbac,fleet}`:
+
+| Tier | Licensing & Activation | Core Capabilities |
+| --- | --- | --- |
+| **Community** | `Apache-2.0` (free forever) | Full 8-crate local runtime, unlimited local Hands/Swarms (bounded only by host RAM & RAM Governor), CLI/TUI/MCP, Tauri Control Deck, `@sahasra/sdk` & `sahasra_sdk`, Browser/CLI/API/MCP/Desktop Hands, L1/L2/L3 preflight. |
+| **Pro** | Buy-once offline Ed25519 (`SAHASRA-LIC-V1`) | Offline cryptographic activation & verification via `LicenseKeyRing` (`/v1/license/{activate,verify}`), key rotation, zero phone-home DRM, advanced desktop replay & backup entitlements. |
+| **Team** | Per-seat offline Ed25519 + Team RBAC | 4-role ladder (`Viewer < Operator < Admin < Owner`), 15 permissions, FIPS 180-4 SHA-256 hashed bearer tokens with constant-time verification (`/v1/rbac/{status,tokens}`, `local_uid` vs `bearer_rbac`), enclave allowlists, and hash-chained compliance audit export (`/v1/audit/export`). |
+| **Cloud Hybrid** | Deterministic Fleet Overflow | `CloudOverflowScheduler` (`local_only` / `cloud_on_pressure` / `cloud_only`), fleet node registry (`/v1/fleet/nodes`), and deterministic health/region/utilization placement (`/v1/fleet/plan`). |
+
+---
+
+### Cross-Platform Distribution
+
+All packaging targets enforce `0700` `SAHASRA_HOME`, `0600` UDS control socket, `umask 0077`, and zero public TCP ports by default (see [`packaging/README.md`](packaging/README.md)):
+
+| Platform | Artifacts & Supervision |
+| --- | --- |
+| **Windows** | Winget `1.6.0` manifests ([`packaging/winget/`](packaging/winget/)), Scoop ([`packaging/scoop/sahasra.json`](packaging/scoop/sahasra.json)), PowerShell installer ([`scripts/install.ps1`](scripts/install.ps1) with SHA-256 `Get-FileHash`), Tauri `.msi` & NSIS `-setup.exe`. |
+| **macOS (Notarized)** | Hardened Runtime entitlements ([`packaging/macos/entitlements.plist`](packaging/macos/entitlements.plist)), `codesign` + `xcrun notarytool` + `xcrun stapler` driver ([`scripts/notarize-macos.sh`](scripts/notarize-macos.sh) with `--dry-run` & `--ad-hoc-verify`), `.dmg` (`Sahasra Desk.app`), Homebrew ([`packaging/homebrew/sahasra.rb`](packaging/homebrew/sahasra.rb)), `launchd` ([`packaging/launchd/com.sahasra.daemon.plist`](packaging/launchd/com.sahasra.daemon.plist)), and [`scripts/install.sh`](scripts/install.sh). |
+| **Linux & Docker** | `systemd --user` unit ([`packaging/systemd/sahasrad.service`](packaging/systemd/sahasrad.service)), hardened non-root UID `10001` read-only Docker Compose stack ([`packaging/docker/`](packaging/docker/README.md)), `.deb` / `.AppImage`, and [`scripts/install.sh`](scripts/install.sh). |
+| **Multi-OS Release CI** | [`.github/workflows/release.yml`](.github/workflows/release.yml): 5-target CLI/daemon matrix (`linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, `windows-x86_64`), Tauri v2 desktop builds, `checksums-sha256.txt` + `SHA256SUMS`, and CycloneDX 1.5 SBOM. |
+
+---
+
+### Honest Hardware-Scoped Live Benchmark Summary (§4.1 Iron Rule)
+
+> [!IMPORTANT]
+> **§4.1 Iron Rule ([DOC-04](docs/04-project-plan-and-roadmap.md)):** Every figure below comes verbatim from [`benchmarks/results/v0.2.0-mvp/bg01-07.md`](benchmarks/results/v0.2.0-mvp/bg01-07.md) collected in `live-daemon` mode on **`darwin 27.0.0 arm64` (10 CPUs, 24 GiB RAM)**, Bun `1.3.11`, git commit **`7935e99e074a`** (`2026-12-02T13:38:33.149Z`). Overall verdict: **5 PASS / 1 WARN / 1 FAIL** (overall status: **FAIL**). Results apply strictly to that recorded machine/commit and are never extrapolated across hardware or edited to hide failures.
+
+| Gate | Status | Recorded Live Measurements (`darwin 27.0.0 arm64`, `7935e99e074a`) | Honest Disclosure / Boundary |
+| :--- | :---: | :--- | :--- |
+| **`BG-01` Cold Start** | **PASS** | Chromium CDP ready P95 **`271.29 ms`** (`<= 1500`); first snapshot P95 **`304.82 ms`** (`<= 2500`); Eco speedup **`485.31x`** (Full P50 `256.34 ms` vs Eco P50 `0.53 ms`). | Measured against local fixture server over live `sahasrad`. |
+| **`BG-02` Memory & Governor** | **FAIL** | Eco **`2 MiB`** (`0.3%` of Full); Governor overshoot **`0%`**, response **`102.04 ms`**, OOM kills **`0`**. | **Honest FAIL:** live Chromium single-hand summed process-tree RSS measured **`673 MiB`** vs `<= 350 MiB` target (unadjusted BSD `ps` tree RSS across helper processes). |
+| **`BG-03` Hibernation & Wake** | **PASS** | **`0`** residual child processes, **`0 MiB`** residual child RSS; wake P95 **`300.08 ms`** (Full) / **`0.64 ms`** (Eco); **`100%`** cookie/URL & **`100%`** `localStorage` recovery. | Measured across 10 hibernated checkpoints / 5 wake rounds. |
+| **`BG-04` AXTree & Delta Diff** | **PASS** | **`98.09%`** AXTree reduction, **`90.83%`** raw HTML reduction, **`75.72%`** Delta Diff reduction, **`100%`** (`90/90`) interactive control recall. | Offline `approx-bpe-4char-offline` tokenizer across 4 live Chrome fixtures. |
+| **`BG-05` Zero-Restart Takeover** | **WARN** | Takeover TTFF P95 **`0.64 ms`** (`<= 400`); human input RTT P95 **`5.85 ms`** (`<= 120`). | **Honest WARN & SKIP:** live WS screencast measured **`21.73 fps`** (`>= 20` hard target, below `24` warn threshold); `grid6_desk_cpu_pct` left **`SKIP`** (requires live 6-tile Tauri Desk profiler). |
+| **`BG-06` `Eco <-> Full` Migration** | **PASS** | **`100%`** static URL, **`100%`** SPA route/`localStorage`, **`100%`** auth session retention; **`100%`** explicit `IndexedDB`/`ServiceWorker` warnings emitted. | Bidirectional across 5 rounds (10 `Eco -> Full`, 10 `Full -> Eco`). |
+| **`BG-07` Fail-Closed & Audit** | **PASS** | **`100%`** fail-closed block rate (`10/10` refused), **`0`** escaped bytes, **`0.51 ms`** SQLite WAL audit P95 (`<= 5`). | **3 sub-checks `SKIP`:** `dns_leak_queries`, `webrtc_non_proxied_candidates`, and `strict_isolation_shared_cache_hit_pct` require kernel packet-capture / browser harness (never fabricated). |
+
+---
+
+### Workspace layout
 
 ```text
 sahasra/
 ├── assets/
-│   └── banner.svg                # Repository visual banner
-├── docs/                         # Charter, architecture, ADRs, roadmap, MVP spec
-├── Cargo.toml                    # Rust 2024 workspace root (Day-1 bootstrap)
+│   └── banner.svg                        # Repository visual banner
+├── docs/                                 # Design specs, ADRs, quickstart, release notes & GA guide (01–09)
+├── Cargo.toml                            # Rust 2024 workspace root (rustc 1.94.1, Apache-2.0)
+├── deny.toml                             # cargo-deny v2 permissive-only supply-chain policy
 ├── crates/
-│   ├── sahasra-core/             # Pure zero-IO domain models, TOML schemas, policies
-│   ├── sahasra-proto/            # BrowserDriver trait, CDP/BiDi, @hN:eM handles, Delta Diff
-│   ├── sahasra-runtime/          # Process supervisor, RAM governor, CoW clone, hibernation
-│   ├── sahasra-swarm/            # Parallel swarm scheduler, petgraph DAG, Multi-Cursor bus
-│   ├── sahasra-vault/            # SQLite WAL (sqlx), OS Keychain, encrypted handoffs
-│   ├── sahasra-net/              # L1/L2/L3 proxy multiplexer, pre-flight audit, asset cache
-│   ├── sahasrad/                 # Unified daemon (UDS + Axum HTTP/WS + rmcp MCP server)
-│   └── sahasra-cli/              # Single binary CLI + Ratatui terminal control deck
-└── apps/
-    └── sahasra-desk/             # Tauri v2 + React Swarm Grid & zero-restart takeover UI
+│   ├── sahasra-core/                     # Zero-IO domain models, schemas, Ed25519 LicenseKeyRing, RBAC, Fleet
+│   ├── sahasra-proto/                    # BrowserDriver, CDP, NativeHttpEcoDriver, @hN:eM AXTree & Delta Diff
+│   ├── sahasra-runtime/                  # Supervisor, 6-engine matrix, RAM governor, hibernation, Api/Mcp/Desktop Hands
+│   ├── sahasra-swarm/                    # Parallel swarm scheduler, petgraph DAGs, Approval Gates, Multi-Cursor bus
+│   ├── sahasra-vault/                    # SQLite WAL, SecretStore templates, FIPS 180-4 SHA-256 audit hash chain
+│   ├── sahasra-net/                      # L1/L2 Fail-Closed proxy, L3 capability probe, Linux/macOS/Windows plans
+│   ├── sahasrad/                         # Unified 0600 UDS + Axum /v1 HTTP/WS control plane daemon
+│   └── sahasra-cli/                      # Single-binary CLI, 14-tool stdio MCP bridge, Ratatui sahasra top
+├── apps/
+│   └── sahasra-desk/                     # Tauri v2 + React 19 Control Deck (Swarm Grid & Zero-restart Takeover)
+├── sdk/
+│   ├── typescript/                       # @sahasra/sdk — zero-dep TypeScript SDK (UDS + HTTP + WS)
+│   └── python/                           # sahasra_sdk — zero-dep Python 3.10+ sync/async SDK & agent tools
+├── examples/
+│   ├── config.toml                       # Validated global daemon configuration
+│   ├── enclaves/                         # work, supervised-ops, personal-human-only enclave templates
+│   ├── swarms/                           # competitor-research.toml parallel swarm manifest
+│   ├── dags/release-audit.toml           # Hybrid Browser + CLI + Approval Gate workflow DAG
+│   └── mcp/                              # Ready-to-use Claude Code & Codex MCP client configs
+├── packaging/                            # Docker, Homebrew, launchd, systemd, macOS notarization, Winget, Scoop
+├── scripts/                              # install.sh, install.ps1, notarize-macos.sh, verify-workspace.sh, release-check.sh
+└── benchmarks/                           # BG-01..BG-07 harness & recorded results/v0.2.0-mvp/bg01-07.md
 ```
 
 ---
 
-### Design documents
-
-Detailed specifications are currently authored in Chinese with English technical identifiers and schemas:
+### Design documents & operational guides
 
 | Document | Scope |
 | --- | --- |
-| [01 — Project Charter & Positioning](docs/01-project-charter-and-positioning.md) | Runtime positioning, 6-category fusion map, 10-competitor analysis, 5 moats, explicit non-goals, commercialization |
-| [02 — Architecture & Domain Design](docs/02-architecture-and-domain-design.md) | Domain model, 2D Engine × Interaction matrix, workspace topology, core subsystems, validated `enclave.toml` & `swarm-dag.toml` |
-| [03 — Tech Stack & ADRs](docs/03-tech-stack-and-adrs.md) | 16-subsystem crate matrix, 5-engine license audit & AGPL isolation, `ADR-001`–`ADR-008`, `POC-01`–`POC-06`, `cargo-deny` |
-| [04 — Project Plan & Roadmap](docs/04-project-plan-and-roadmap.md) | Reversed Swarm-first 12-week + Phase 7 roadmap, weekly WBS, `v0.1`–`v0.5` milestones, `BG-01`–`BG-07` benchmark gates, risk register |
-| [05 — MVP Specification](docs/05-mvp-specification.md) | Weeks 1–6 MVP scope, CLI/MCP/UDS contracts, Takeover state machines, Swarm Grid UX, Day-1 bootstrap checklist |
+| [01 — Project Charter & Positioning](docs/01-project-charter-and-positioning.md) | Runtime positioning, 6-category fusion map, 10-competitor analysis, 5 moats, explicit non-goals |
+| [02 — Architecture & Domain Design](docs/02-architecture-and-domain-design.md) | Domain model, 2D Engine × Interaction matrix, workspace topology, `enclave.toml` & `swarm-dag.toml` |
+| [03 — Tech Stack & ADRs](docs/03-tech-stack-and-adrs.md) | 16-subsystem crate matrix, 5-engine license audit & AGPL isolation, `ADR-001`–`ADR-008`, `cargo-deny` |
+| [04 — Project Plan & Roadmap](docs/04-project-plan-and-roadmap.md) | Swarm-first 12-week + Phase 7 roadmap, `v0.1`–`v1.0` milestones, `BG-01`–`BG-07` benchmark gates |
+| [05 — MVP Specification](docs/05-mvp-specification.md) | Weeks 1–6 MVP scope, CLI/MCP/UDS contracts, Takeover state machines, Swarm Grid UX |
+| [06 — Commercialization & Entitlements](docs/06-commercialization-and-entitlements.md) | Clean Open-Core boundaries, offline Ed25519 `SAHASRA-LIC-V1` licensing, Pro / Team / Cloud Hybrid |
+| [07 — Quickstart & Demo Playbook](docs/07-quickstart-and-demo-playbook.md) | Building the workspace, validated `examples/`, 60-second Swarm & Takeover demo, MCP setup |
+| [08 — `v0.2.0-mvp` Release Notes](docs/08-v0.2.0-mvp-release-notes.md) | Full Control Deck, CDP Screencast, RAM Governor, 14-tool MCP, packaging & baseline verification report |
+| [09 — Phase 7 Ecosystem & GA Guide](docs/09-phase7-ecosystem-and-ga.md) | `v1.0.0` GA architecture, 15 new Phase 4–7 `/v1` APIs, Multi-Kind Hands, L3 isolation, RBAC/Fleet, distribution & `BG-01`–`BG-07` summary |
 
 ---
 
-### Roadmap
+### Phase 1–7 milestone journey
 
-The roadmap intentionally prioritizes the **Swarm Runtime + Control Deck** over proxy plumbing so the core differentiation is usable by Week 6:
+All seven planned milestones are complete — see [`CHANGELOG.md`](CHANGELOG.md) for detailed release notes:
 
-| Phase | Timeline | Milestone | Core deliverable |
-| --- | --- | --- | --- |
-| **Phase 1 — Runtime** | Weeks 1–2 | Foundation | `sahasrad` UDS daemon, Hand lifecycle, Chromium CDP driver, isolated sessions |
-| **Phase 2 — Swarm** | Weeks 3–4 | `v0.1.0-alpha` | Parallel `/swarm`, `rmcp` MCP server, RAM governor, `sahasra top` TUI |
-| **Phase 3 — Control Deck** | Weeks 5–6 | **`v0.2.0-mvp`** | Tauri v2 Swarm Grid, live virtual cursors, zero-restart Takeover & Resume |
-| **Phase 4 — Orchestration** | Weeks 7–8 | `v0.3.0-beta` | `petgraph` DAG mixing Browser + CLI Hands (`sahasra exec`), checkpoints, approvals |
-| **Phase 5 — Multi-Engine** | Weeks 9–10 | `v0.4.0-rc` | Eco engine matrix (Obscura / Moli / BYOB Lightpanda), migration, hibernation, public benchmarks |
-| **Phase 6 — Enclave & Sync** | Weeks 11–12+ | `v0.5.0` | Layered L1/L2/L3 network isolation, audit panel, semantic Human Multi-Cursor (`sahasra sync`) |
-| **Phase 7 — Ecosystem** | Post-MVP | GA / Scale | Windows & notarized macOS distribution, API/MCP/Desktop Hands, Pro / Team / Cloud |
-
-> The 12-week schedule is a solo-developer prototype estimate, not a commercial GA guarantee. Every startup, RAM, and token-reduction claim is gated behind reproducible benchmark harnesses (`BG-01`–`BG-07`).
+| Phase | Milestone | Status | Delivered Scope |
+| --- | --- | :---: | --- |
+| **Phase 1–2 — Foundation & Swarm** | [`v0.1.0-alpha`](CHANGELOG.md#010-alpha---2026-12-01) | Shipped | 8-crate Rust 2024 workspace, `0600` UDS `sahasrad`, Chromium CDP, `@hN:eM` AXTree + Delta Diff, `/swarm`, 10-tool MCP, `sahasra top`, `cargo-deny` v2 |
+| **Phase 3 — Control Deck** | [`v0.2.0-mvp`](CHANGELOG.md#020-mvp---2026-12-02) | Shipped | Tauri v2 `Sahasra Desk`, live CDP Screencast WS, Zero-restart Takeover `/input`, active RAM Governor, 14-tool MCP, `@sahasra/sdk`, Docker/`launchd`/`systemd`/Homebrew |
+| **Phase 4 — Orchestration** | [`v0.3.0-beta`](CHANGELOG.md#030-beta---2026-12-02) | Shipped | `petgraph` hybrid Browser + CLI Workflow DAGs (`sahasra dag` / `exec` / `env`), crash-recovery checkpoints, human Approval Gates, DAG resume |
+| **Phase 5 — Multi-Engine** | [`v0.4.0-rc`](CHANGELOG.md#040-rc---2026-12-02) | Shipped | 6-engine capability matrix (`native_http_eco`, Chromium + `R-11` Lite, Obscura, Moli, BYOB Lightpanda, Camoufox), `Eco <-> Full` migration, hibernation/wake, live `BG-01`–`BG-07` report |
+| **Phase 6 — Enclave & Sync** | [`v0.5.0`](CHANGELOG.md#050---2026-12-02) | Shipped | Honest L1/L2/L3 capability probe & preflight (`linux_net_ns_nftables`, macOS `NEFilterDataProvider`/`pf` advisory, Windows WFP, `l3_container`), Fail-Closed proxies, SHA-256 hash-chained audit export, secret templates, Multi-Cursor `sahasra sync` |
+| **Phase 7 — Ecosystem & GA** | **[`v1.0.0` GA](CHANGELOG.md#100---2026-12-02)** | **Shipped** | Zero-dep Python (`sahasra_sdk`) & expanded TypeScript (`@sahasra/sdk`) SDKs (all 15 Phase 4–7 `/v1` APIs), `ApiHand`/`McpHand`/`DesktopHand`, Windows Winget/Scoop/PS1 + notarized macOS + 5-target Release CI + CycloneDX 1.5 SBOM, Commercial Plane (`LicenseKeyRing`, Team RBAC, `CloudOverflowScheduler`), `examples/dags/release-audit.toml`, `DOC-09` |
 
 ---
 
-### Prerequisites (upcoming Day-1 workspace)
+### Prerequisites
 
-- **Rust**: `rustc 1.94+` (Rust 2024 edition)
-- **Frontend (Phase 3+)**: Node.js `24+` or Bun `1.3+`, Tauri v2 CLI
-- **Target OS**: macOS Apple Silicon (`arm64`, Tier 1 desktop) and Linux (`x86_64` / `arm64`, Tier 1 server/CI & L3 NetNS); Windows evaluated in Phase 7
-- **Browser**: Local Chromium / Chrome auto-discovery (with optional managed fetch)
+- **Rust**: `rustc 1.94.1+` (Rust 2024 edition, pinned in [`rust-toolchain.toml`](rust-toolchain.toml))
+- **Frontend & TS SDK**: Bun `1.3+` or Node.js `24+`, Tauri v2 CLI (for building `Sahasra Desk`)
+- **Python SDK**: Python `3.10+` (stdlib only — zero third-party packages required)
+- **Target OS**: macOS (`arm64` / `x86_64`), Linux (`x86_64` / `arm64`, including L3 NetNS), and Windows (`x64` / `arm64`)
+- **Browser**: Local Chromium / Chrome auto-discovery for `full` mode (zero-Chromium pure-Rust `native_http_eco` works out of the box for `eco` HTTP workflows)
 
 ### License
 
-Core runtime crates are planned under **Apache-2.0** (see [ADR-008](docs/03-tech-stack-and-adrs.md)). External `AGPL-3.0-only` browser engines are strictly isolated out-of-process and are never bundled into this repository.
+Licensed under **Apache-2.0** (see [`LICENSE`](LICENSE), [`deny.toml`](deny.toml), and [ADR-008](docs/03-tech-stack-and-adrs.md)). Permissive-only supply-chain governance is enforced via `cargo-deny` v2; external `AGPL-3.0-only` browser engines such as Lightpanda are strictly isolated out-of-process (BYOB) and are never linked or bundled into this repository.

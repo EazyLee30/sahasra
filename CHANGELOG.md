@@ -1,40 +1,142 @@
 # Changelog
 
-All notable changes to **Sahasra** will be documented in this file.
+All notable changes to **Sahasra** are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) (pre-`1.0.0` minor releases may introduce breaking API or schema changes while contracts stabilize).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-### Phase 1 Foundation (`feat/phase1-foundation`)
-
-#### Added
-- **Cargo Workspace Bootstrap**: Initialized the Rust `1.94.1` (pinned in `rust-toolchain.toml`), Edition `2024`, Cargo resolver `3` workspace covering all 8 core crates (`sahasra-core`, `sahasra-proto`, `sahasra-vault`, `sahasra-net`, `sahasra-runtime`, `sahasra-swarm`, `sahasrad`, `sahasra-cli`) with strict workspace lints (`unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::dbg_macro = "deny"`, `clippy::pedantic = "warn"`).
-- **`sahasra-core` Zero-IO Contracts**: Implemented pure domain models (`EnclaveConfig`, `HandId`, `HandKind`, `HandState`, orthogonal `EngineMode` × `InteractionMode`, `IsolationLevel`, `EnclavePolicyMode`), strongly typed TOML schemas (`enclave.toml`, `config.toml`, `tasks.toml`), control-plane protocol DTOs, policy evaluation, Open-Core extension traits (`sahasra-core::ext`), and offline Ed25519 `SAHASRA-LIC-V1` license/entitlement verification (`sahasra-core::commercial`).
-- **`apps/sahasra-desk` Control Deck Scaffold**: Added the React 19 + TypeScript + Vite + Tauri v2 desktop application scaffold (excluded from the root Cargo workspace).
-- **Architecture & Commercialization Specifications (`DOC-01`–`DOC-06`)**: Authored project charter, architecture and domain design, tech stack and `ADR-001`–`ADR-008`, 12-week roadmap and benchmark gates, Weeks 1–6 MVP specification, and commercialization/entitlements specification under `docs/`.
-- **Project Documentation & Branding**: Added the SVG banner (`assets/banner.svg`), trilingual READMEs (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`), and `Apache-2.0` `LICENSE`.
-- **Supply-Chain & Governance Controls**:
-  - Configured `cargo-deny` v2 (`deny.toml`) for RustSec advisory checks, permissive-only license enforcement (zero copyleft), dependency ban checks (`wildcards = "warn"` with `allow-wildcard-paths = true`), and strict crates.io-only source enforcement.
-  - Added repository governance guides: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), and [`CHANGELOG.md`](CHANGELOG.md).
-
-#### Changed
-- **CI Workflow Hardening (`.github/workflows/ci.yml`)**: Added top-level `permissions: contents: read` and workflow-level `concurrency` cancellation, expanded `push` and `pull_request` triggers to cover `feat/**` integration branches alongside `main`, added `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps` to the `ubuntu-latest` / `macos-latest` Rust matrix, and enforced `cargo-deny` and `apps/sahasra-desk` Bun frontend build gates.
+- Ongoing post-GA maintenance, external Reference Machine benchmark reproductions (`BG-05` Tauri 6-tile CPU profiler and `BG-07` Linux NetNS packet-capture harness), and upstream package repository submissions (Homebrew tap, Winget, Scoop).
 
 ---
 
-### Stacked Wave 1/2 Deliverables *(in-flight stacked PRs targeting `feat/phase1-foundation` / `feat/wave1-core-layers`)*
+## [1.0.0] - 2026-12-02
 
-The following vertical layers are being integrated via focused stacked PRs on top of the Phase 1 foundation:
+### Phase 7 — Ecosystem & General Availability (GA)
 
-- **`sahasra-vault`**: SQLite WAL `VaultStore`, session/task checkpoint persistence, `SqliteAuditSink`, and `SecretStore` abstraction.
-- **`sahasra-net`**: L1/L2 domain and routing policy evaluator, Fail-Closed loopback proxy multiplexer, and metadata audit logging.
-- **`sahasra-proto`**: `BrowserDriver` trait implementation, thin native CDP WebSocket client, AXTree compactor (`@hN:eM` handles), and Delta Diff (`--diff`) engine.
-- **`sahasra-runtime`**: Hand lifecycle supervisor, browser process discovery/management, and `sysinfo` RAM budget governor.
-- **`sahasra-swarm`**: Semaphore-bounded parallel fan-out scheduler, `petgraph` DAG runner, and Multi-Cursor broadcast bus.
-- **`sahasrad`**: Local UDS (`0600`) + Axum `/v1` HTTP control plane and WebSocket event stream.
-- **`sahasra-cli`**: Single-binary CLI, UDS control-plane client, MCP stdio bridge (`sahasra mcp`), and Ratatui terminal control deck (`sahasra top`).
-- **`apps/sahasra-desk`**: Tauri v2 UDS bridge connecting the React Swarm Grid UI to `sahasrad`.
-- **`examples/`**: Validated Quickstart playbook and runnable configuration examples.
+#### Added
+- **Zero-Dependency Python SDK (`sdk/python`, `sahasra_sdk`)**:
+  - Pure Python 3.10+ stdlib-only package with zero external runtime dependencies.
+  - Both synchronous (`SahasraClient`) and asynchronous (`AsyncSahasraClient`) transports over Unix Domain Sockets (`AF_UNIX`) and HTTP/HTTPS with Bearer token auth, plus WebSocket event (`/v1/events`) and live CDP screencast (`/v1/hands/{id}/stream`) streaming.
+  - Full coverage of all 15 new Phase 4–7 `/v1` APIs (`resume_dag_run`, `get_engine_matrix`, `get_enclave_isolation`, `export_audit`, `invoke_api_hand`, `call_mcp_hand`, `run_desktop_action`, `activate_license`, `verify_license`, `get_rbac_status`, `mint_rbac_token`, `get_fleet_snapshot`, `register_fleet_node`, `remove_fleet_node`, `plan_fleet_placement`).
+  - Built-in OpenAI, Anthropic, and MCP agent tool schemas and sync/async dispatchers (`CANONICAL_TOOL_NAMES` + `EXTENDED_TOOL_NAMES`: `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_api_invoke`, `sahasra_fleet_status`).
+- **Expanded Zero-Dependency TypeScript SDK (`sdk/typescript`, `@sahasra/sdk`)**:
+  - Extended with 1:1 Rust wire DTOs and typed `SahasraClient` methods covering all 15 new Phase 4–7 `/v1` endpoints over both HTTP and UDS (`unix` socket), with full `bun:test` coverage.
+- **Multi-Kind Hands (`crates/sahasra-runtime`)**:
+  - **`ApiHand`** (`POST /v1/hands/api/invoke`): Structured REST and GraphQL execution enforcing Enclave `DomainFilter`, request timeouts, and response size caps.
+  - **`McpHand`** (`POST /v1/hands/mcp/call`): Stdio JSON-RPC 2.0 (`2024-11-05`) external MCP server bridge (`StdioMcpTransport`, `MAX_MCP_LINE_BYTES`, fail-closed `allowed_tools` allowlist, `human_only` denial, and deterministic `MockMcpTransport`).
+  - **`DesktopHand`** (`POST /v1/hands/desktop/action`): Supervised OS GUI inspection and input with fail-closed `allow_live_os_mutations = false` default, `EnclavePolicyMode::Supervised` approval gate, `HumanOnly` denial, macOS JXA read-only probes, and deterministic `MockDesktopBackend`.
+- **Commercial Control Plane (`crates/sahasra-core`)**:
+  - **Offline Ed25519 Licensing (`LicenseKeyRing`)**: Key-rotating offline `SAHASRA-LIC-V1` activation and verification (`POST /v1/license/activate`, `POST /v1/license/verify`) with zero phone-home DRM across the 4-tier Open-Core ladder (`community`, `pro`, `team`, `cloud_hybrid`) and 15 `CommercialFeature` gates.
+  - **Team RBAC (`crates/sahasra-core/src/rbac.rs`)**: 4-role ladder (`Viewer < Operator < Admin < Owner`), 15 fine-grained permissions, pure-Rust FIPS 180-4 SHA-256 hashed bearer tokens with constant-time verification (`ct_eq`), per-token enclave allowlists, and `local_uid` vs `bearer_rbac` modes (`GET /v1/rbac/status`, `POST /v1/rbac/tokens`).
+  - **Cloud Hybrid Fleet Management (`CloudOverflowScheduler`)**: Deterministic placement scheduler (`local_only` / `cloud_on_pressure` / `cloud_only`) ranking nodes by health, region, utilization, and node ID (`GET|POST /v1/fleet/nodes`, `DELETE /v1/fleet/nodes/{id}`, `POST /v1/fleet/plan`).
+- **Windows & Notarized macOS Distribution + Multi-OS Release CI**:
+  - **Windows**: Multi-file Winget `1.6.0` manifests (`packaging/winget/EazyLee30.Sahasra*.yaml`), Scoop manifest (`packaging/scoop/sahasra.json`), PowerShell installer (`scripts/install.ps1` with `Get-FileHash` SHA-256 verification and `-DryRun`), and Tauri `.msi` / NSIS `-setup.exe` bundles.
+  - **macOS Hardened Runtime & Notarization**: Minimal WKWebView entitlements (`packaging/macos/entitlements.plist`), Developer ID signing & `xcrun notarytool` / `xcrun stapler` guide (`packaging/macos/README.md`), and Bash 3.2 notarization helper (`scripts/notarize-macos.sh` with `--dry-run` and `--ad-hoc-verify` fallback).
+  - **5-Target Multi-OS Release CI (`.github/workflows/release.yml`)**: Automated CLI/daemon builds across `linux-x86_64`, `linux-aarch64`, `darwin-x86_64`, `darwin-arm64`, and `windows-x86_64`; Tauri v2 desktop builds (`.dmg`, `.msi`, `-setup.exe`, `.deb`, `.AppImage`); `checksums-sha256.txt` + `SHA256SUMS`; and CycloneDX 1.5 SBOM (`sahasra-<tag>-sbom.cdx.json`).
+- **GA Example & Documentation**:
+  - Added [`examples/dags/release-audit.toml`](examples/dags/release-audit.toml) mixed Browser + CLI + Approval Gate release-audit workflow DAG.
+  - Added [`docs/09-phase7-ecosystem-and-ga.md`](docs/09-phase7-ecosystem-and-ga.md) (`DOC-09`) Phase 7 Ecosystem & GA architecture, API, distribution, isolation, and operations guide.
 
-[Unreleased]: https://github.com/EazyLee30/sahasra/compare/main...HEAD
+#### Changed
+- Updated trilingual READMEs (`README.md`, `README.zh-CN.md`, `README.zh-TW.md`) and `CHANGELOG.md` to reflect the completed Phase 1–7 `v1.0.0` GA milestone, multi-kind Hands, SDKs, distribution matrix, and hardware-scoped `BG-01`–`BG-07` live benchmark results.
+
+---
+
+## [0.5.0] - 2026-12-02
+
+### Phase 6 — Enclave Isolation, Audit & Multi-Cursor Sync
+
+#### Added
+- **Honest L1/L2/L3 Isolation Probing & Preflight Verification (`crates/sahasra-net/src/l3_isolation.rs`)**:
+  - Added unprivileged capability probing (`L3CapabilityProbe`, `probe_l3_isolation_capabilities`) and preflight verification (`verify_enclave_network_preflight`, `GET /v1/enclaves/{name}/isolation`).
+  - Implemented deterministic fail-closed Linux `unshare --net` + `nftables` isolation plans (`linux_net_ns_nftables`), honest macOS `NEFilterDataProvider` / `pf` anchor advisory specs with explicit leak-check assertions (never falsely claiming kernel enforcement without an Apple-entitled notarized Network Extension), Windows WFP advisory, and `l3_container` guidance.
+- **Fail-Closed Per-Enclave Loopback Proxies (`crates/sahasra-net`)**:
+  - Live per-Enclave HTTP/CONNECT loopback proxy supervision (`/v1/enclaves/{name}/proxy/{start,stop,status}`) enforcing domain allow/deny rules and Fail-Closed cutover (`100%` block rate and `0` escaped payload bytes in `BG-07`) with metadata-only logging (no HTTPS MITM).
+- **Tamper-Evident SHA-256 Hash-Chained Audit Export (`crates/sahasra-vault/src/audit_export.rs`)**:
+  - Pure-Rust, zero-dependency FIPS 180-4 SHA-256 hash chain (`SignedAuditEntry`, `AuditChainSummary`, `build_hash_chain`, `verify_hash_chain`) with automatic secret redaction (`redact_audit_metadata`) and `JSONL` / RFC 4180 `CSV` export (`GET /v1/audit/export`).
+- **Enclave Secret Templates (`crates/sahasra-vault/src/secrets.rs`)**:
+  - Added object-safe `resolve_enclave_templates` and key-name-only `list_enclave_secret_keys` (zero secret value leakage) across `MemorySecretStore`, `EnvSecretStore`, and `LayeredSecretStore`.
+- **Semantic Multi-Cursor Synchronization (`crates/sahasra-swarm`, `sahasra sync`)**:
+  - Added Multi-Cursor sync group management and semantic action fan-out (`/v1/multicursor/groups*`, `sahasra sync create|list|broadcast`) enforcing `allow_multi_cursor` Enclave guardrails with per-follower secret-redacted template rendering.
+
+---
+
+## [0.4.0-rc] - 2026-12-02
+
+### Phase 5 — Multi-Engine Matrix, Hibernation & Migration
+
+#### Added
+- **6-Engine Capability Matrix (`crates/sahasra-runtime/src/engine_matrix.rs`, `crates/sahasra-proto`)**:
+  - Added runtime engine discovery and capability reporting (`GET /v1/engines`) across all 6 engines:
+    1. **`native_http_eco` (`NativeHttpEcoDriver`)**: Pure-Rust zero-Chromium HTTP/1.1 Eco driver over `hyper`/`hyper-util` with redirect handling, RFC 6265 cookie jar, per-origin `localStorage`/`sessionStorage`, zero-dep HTML-to-AXTree scanner, and sub-millisecond cold start.
+    2. **Chromium Full + `LiteChromiumDriver` (`R-11` fallback)**: Full headless Chromium CDP driver with automatic `R-11` Lite Chromium fallback for TLS `https://` URLs and explicit Chromium requests.
+    3. **`ObscuraCdpDriver`** and 4. **`MoliCdpDriver`**: Lightweight Eco CDP driver adapters.
+    5. **`LightpandaExternalDriver`**: Strictly out-of-process BYOB `AGPL-3.0-only` driver over external CDP WebSocket (zero linking or bundling in the `Apache-2.0` workspace).
+    6. **`Camoufox`**: Optional Firefox/Gecko-based Full engine (`MPL-2.0`) discovered from `PATH` with zero-restart takeover support.
+- **Bidirectional `Eco <-> Full` Engine Migration (`POST /v1/hands/{id}/migrate`)**:
+  - Transfers URL, cookies, and `localStorage` across engines (`sahasra hand migrate`, `hand_migrate` MCP tool) while emitting explicit, honest `MigrationReport` warnings and `non_migratable_items` for `IndexedDB` and `ServiceWorker` state.
+- **Session Resume Hibernation & Wake (`POST /v1/hands/{id}/hibernate`, `POST /v1/hands/{id}/resume`)**:
+  - Persists session checkpoints to SQLite WAL and terminates idle child browser processes (`0` residual child processes, `0 MiB` residual child RSS, `100%` cookie/URL/`localStorage` recovery in `BG-03`).
+- **Recorded Live-Daemon Benchmark Suite (`benchmarks/results/v0.2.0-mvp/bg01-07.md`)**:
+  - Executed `BG-01`–`BG-07` against live `sahasrad` + headless Chromium on `darwin 27.0.0 arm64` (10 CPUs, 24 GiB RAM, commit `7935e99e074a`): **5 PASS / 1 WARN / 1 FAIL** (honestly disclosing `BG-02` `673 MiB` live Chromium single-hand RSS `FAIL` vs Eco `2 MiB`, `BG-05` `21.73 fps` `WARN`, and external-harness `SKIP` sub-checks per §4.1 Iron Rule).
+
+#### Changed
+- **Tightened AXTree Token Compression (`crates/sahasra-proto/src/axtree.rs`)**:
+  - Pruned redundant non-focusable roles, closed `<select>` options, and unnamed layout prose while maintaining `100%` (`90/90`) interactive control recall — achieving `98.09%` AXTree reduction, `90.83%` raw-HTML reduction, and `75.72%` Delta Diff reduction in `BG-04`.
+
+---
+
+## [0.3.0-beta] - 2026-12-02
+
+### Phase 4 — Hybrid Orchestration & DAGs
+
+#### Added
+- **`petgraph` Hybrid Workflow DAG Runner (`crates/sahasra-swarm`, `sahasra dag` / `orchestrate`)**:
+  - Added topological wave scheduling (`/v1/dags/runs*`, `sahasra dag run|status|list|approve`, `dag_run` & `dag_approve` MCP tools) combining Browser Hands, CLI Hands, and human Approval Gates in a single workflow manifest.
+- **Unified Enclave CLI Hands (`sahasra exec`, `sahasra env`)**:
+  - Execute local CLI tools (`claude`, `codex`, `git`, build/audit scripts) inside the same Enclave network policy and loopback proxy environment, or export shell environment scripts (`bash`, `zsh`, `fish`, `powershell`).
+- **Crash-Recovery Checkpoints, Approval Gates & DAG Resume**:
+  - Persisted per-node `DagCheckpoint` state for deterministic recovery, added interactive human `approval_gate` pause/approve/reject transitions (`POST /v1/dags/runs/{id}/approve`), and added DAG run resumption (`POST /v1/dags/runs/{id}/resume`).
+
+---
+
+## [0.2.0-mvp] - 2026-12-02
+
+### Phase 3 — Control Deck & Live Takeover
+
+#### Added
+- **Tauri v2 `Sahasra Desk` Control Deck (`apps/sahasra-desk`)**:
+  - Packaged native `Sahasra Desk.app` / `.dmg` with 16 pure-`std`, zero-`unsafe` UDS bridge commands, `2×2`/`3×2`/`3×3` Swarm Grid, Focus Takeover modal, DAG Approval Drawer, Engine & Proxy Drawer, Multi-Cursor Bar, Event & Audit Timeline, and Commercial Drawer.
+- **Live CDP Screencast & Zero-Restart Human Takeover**:
+  - Added live WebSocket CDP Screencast streaming (`GET /v1/hands/{id}/stream`, `ScreencastWireFrame`, tuned to `21.73 fps` on Chrome 158) and pointer/key input forwarding (`POST /v1/hands/{id}/input`, `5.85 ms` P95 RTT) within the same Chromium session without process restart.
+- **Active RAM Governor Enforcement**:
+  - Added `/v1/governor/status` and `/v1/governor/enforce` (`dry_run` and `force_target_mb` LRU eviction) achieving `0%` overshoot and `0` OOM kills in `BG-02`.
+- **14-Tool MCP Bridge, Expanded CLI & Zero-Dependency `@sahasra/sdk`**:
+  - Expanded `sahasra mcp` to 14 tools (`2024-11-05` stdio JSON-RPC 2.0 with `--read-only`, `--enclave-allow`, and `human_only` invisibility), wired 18 top-level `sahasra` CLI subcommands, and shipped `@sahasra/sdk` (zero runtime npm deps, dual UDS + HTTP/WS transport).
+- **Packaging & Release Documentation**:
+  - Added Docker & Compose (non-root UID `10001`, read-only rootfs, `0600` UDS volume), macOS `launchd` LaunchAgent, Linux `systemd --user` unit, Homebrew formula, `scripts/install.sh`, `scripts/verify-workspace.sh`, `scripts/release-check.sh`, and [`docs/08-v0.2.0-mvp-release-notes.md`](docs/08-v0.2.0-mvp-release-notes.md).
+
+---
+
+## [0.1.0-alpha] - 2026-12-01
+
+### Phase 1–2 — Runtime Foundation & Parallel Swarm
+
+#### Added
+- **8-Crate Rust 2024 Cargo Workspace**:
+  - Bootstrapped Rust `1.94.1` (`rust-toolchain.toml`, Edition `2024`, Cargo resolver `3`) across `sahasra-core`, `sahasra-proto`, `sahasra-vault`, `sahasra-net`, `sahasra-runtime`, `sahasra-swarm`, `sahasrad`, and `sahasra-cli`, with strict workspace lints (`unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::dbg_macro = "deny"`, `clippy::pedantic = "warn"`).
+- **Local `sahasrad` Control Plane & Chromium CDP Driver**:
+  - Built owner-only `0600` Unix Domain Socket (`~/.sahasra/sahasrad.sock`) + Axum `/v1` HTTP/WS daemon, SQLite WAL `VaultStore`, and native `tokio-tungstenite` headless Chromium CDP automation (`ChromiumCdpDriver`).
+- **Compact `@hN:eM` AXTree Snapshots, Parallel `/swarm`, 10-Tool MCP & `sahasra top`**:
+  - Implemented pruned accessibility tree snapshots with short `@hN:eM` handles and incremental Delta Diff (`--diff`), semaphore-bounded parallel `/swarm` fan-out, initial 10-tool `rmcp`/stdio MCP server, and Ratatui terminal control deck (`sahasra top`).
+- **Specifications, Examples & Supply-Chain Governance**:
+  - Authored `docs/01`–`07` architecture/ADR/roadmap/MVP/commercialization/quickstart specs, validated `examples/` manifests, `Apache-2.0` `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow hardening (`.github/workflows/ci.yml`), and `cargo-deny` v2 (`deny.toml`) permissive-only license & crates.io-only source enforcement.
+
+[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/EazyLee30/sahasra/compare/v0.5.0...v1.0.0
+[0.5.0]: https://github.com/EazyLee30/sahasra/compare/v0.4.0-rc...v0.5.0
+[0.4.0-rc]: https://github.com/EazyLee30/sahasra/compare/v0.3.0-beta...v0.4.0-rc
+[0.3.0-beta]: https://github.com/EazyLee30/sahasra/compare/v0.2.0-mvp...v0.3.0-beta
+[0.2.0-mvp]: https://github.com/EazyLee30/sahasra/compare/v0.1.0-alpha...v0.2.0-mvp
+[0.1.0-alpha]: https://github.com/EazyLee30/sahasra/releases/tag/v0.1.0-alpha

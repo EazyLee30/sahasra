@@ -1,0 +1,127 @@
+# Sahasra Phase 4 Workflow DAG Manifest — Hybrid Release Audit (Browser + CLI + Approval Gate)
+#
+# Demonstrates a 4-wave petgraph workflow DAG combining parallel Browser and CLI Hands,
+# upstream dependency aggregation, a human-in-the-loop Approval Gate checkpoint, and
+# post-approval publish verification & tamper-evident audit export.
+#
+# Schema compatibility:
+#   - `[workflow]` fields (`name`, `enclave`, `max_parallel`) are loaded by `sahasra dag run`
+#     (`crates/sahasra-cli/src/lib.rs::load_dag_run_request`).
+#   - `[[nodes]]` entries match the flat `DagNodeSpecDto` contract accepted by
+#     `POST /v1/dags/runs` (`crates/sahasrad/src/phase456.rs::DagNodeSpecDto`).
+#   - Browser `actions` use `sahasra_core::protocol::ActKind` tagged on `kind` (`snake_case`).
+#
+# Quickstart:
+#   1. Run the DAG (pauses automatically at Wave 3 `release_signoff`):
+#        sahasra dag run examples/dags/release-audit.toml
+#      (or alias: `sahasra orchestrate run examples/dags/release-audit.toml`)
+#   2. Inspect wave execution status and pending approval gates:
+#        sahasra dag status <RUN_ID>
+#   3. Approve (or `--reject`) the human gate to execute Wave 4:
+#        sahasra dag approve <RUN_ID> --node release_signoff \
+#          --note "Verified release page, release-check, locked Cargo graph, and SHA-256 sums"
+#      Direct Control Plane HTTP equivalents:
+#        POST /v1/dags/runs/<RUN_ID>/approve  {"node_id":"release_signoff","approved":true,"note":"..."}
+#        POST /v1/dags/runs/<RUN_ID>/resume   {"concurrency":3}
+
+[workflow]
+name = "release-audit"
+enclave = "supervised-ops"
+max_parallel = 3
+
+# ---------------------------------------------------------------------------
+# Wave 1 — Parallel Pre-Release Browser + CLI Inspection (max_parallel = 3)
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+id = "inspect_release_page"
+name = "Inspect GitHub Releases & Draft Notes"
+kind = "browser"
+url = "https://github.com/EazyLee30/sahasra/releases"
+timeout_ms = 45000
+retry_max = 1
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "key", key = "PageDown" },
+  { kind = "wait_ms", ms = 300 },
+  { kind = "eval", expression = "({ title: document.title, url: location.href, headings: Array.from(document.querySelectorAll('h1, h2')).slice(0, 6).map(el => el.textContent?.trim() ?? '') })" },
+]
+
+[[nodes]]
+id = "git_and_release_check"
+name = "Run Workspace Release Readiness & Version Alignment Check"
+kind = "cli"
+command = ["bash", "scripts/release-check.sh", "--allow-dirty", "--json"]
+env = { SAHASRA_AUDIT_STAGE = "wave1-release-check", NO_COLOR = "1" }
+timeout_ms = 60000
+retry_max = 0
+
+[[nodes]]
+id = "sbom_and_packaging_audit"
+name = "Verify Locked Cargo Metadata Graph & Packaging Manifests"
+kind = "cli"
+command = ["sh", "-c", "cargo metadata --format-version 1 --locked --no-deps >/dev/null && bash scripts/tests/test_packaging.sh"]
+env = { SAHASRA_AUDIT_STAGE = "wave1-sbom-packaging", CARGO_TERM_COLOR = "never" }
+timeout_ms = 120000
+retry_max = 0
+
+# ---------------------------------------------------------------------------
+# Wave 2 — Deterministic CLI Aggregation & Checksum Verification
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+id = "aggregate_audit_report"
+name = "Aggregate Release Audit Evidence & SHA-256 Digests"
+kind = "cli"
+depends_on = [
+  "inspect_release_page",
+  "git_and_release_check",
+  "sbom_and_packaging_audit",
+]
+command = ["sh", "-c", "git rev-parse --short HEAD && ls -la Cargo.toml Cargo.lock CHANGELOG.md packaging/README.md docs/09-phase7-ecosystem-and-ga.md && shasum -a 256 Cargo.toml Cargo.lock CHANGELOG.md"]
+env = { SAHASRA_AUDIT_STAGE = "wave2-aggregate", LC_ALL = "C", NO_COLOR = "1" }
+timeout_ms = 30000
+retry_max = 0
+
+# ---------------------------------------------------------------------------
+# Wave 3 — Human-in-the-Loop Approval Gate (Checkpoints & Pauses Run)
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+id = "release_signoff"
+name = "Release Manager Sign-Off Approval Gate"
+kind = "approval_gate"
+depends_on = ["aggregate_audit_report"]
+prompt = "Review Wave 1-2 release audit outputs (GitHub Releases page, release-check.sh JSON report, locked Cargo metadata & packaging tests, and SHA-256 digests). Approve via `sahasra dag approve <RUN_ID> --node release_signoff` (or `POST /v1/dags/runs/{id}/approve` + `POST /v1/dags/runs/{id}/resume`) to continue to Wave 4 post-approval verification."
+required_reviewers = 1
+timeout_ms = 300000
+retry_max = 0
+
+# ---------------------------------------------------------------------------
+# Wave 4 — Post-Approval Browser + CLI Publish Verification & Audit Export
+# ---------------------------------------------------------------------------
+
+[[nodes]]
+id = "verify_published_changelog"
+name = "Verify Published Repository & Changelog Page"
+kind = "browser"
+depends_on = ["release_signoff"]
+url = "https://github.com/EazyLee30/sahasra"
+timeout_ms = 45000
+retry_max = 1
+actions = [
+  { kind = "wait_ms", ms = 500 },
+  { kind = "navigate", url = "https://github.com/EazyLee30/sahasra/blob/main/CHANGELOG.md" },
+  { kind = "wait_ms", ms = 400 },
+  { kind = "eval", expression = "({ title: document.title, url: location.href, mentionsV1: document.body.innerText.includes('1.0.0') })" },
+]
+
+[[nodes]]
+id = "export_audit_chain"
+name = "Export Tamper-Evident SHA-256 Audit Chain (JSONL)"
+kind = "cli"
+depends_on = ["release_signoff"]
+command = ["sh", "-c", "curl --unix-socket \"${SAHASRA_SOCKET:-$HOME/.sahasra/sahasrad.sock}\" -fsS \"http://localhost/v1/audit/export?format=jsonl&enclave=supervised-ops&limit=100\""]
+env = { SAHASRA_AUDIT_STAGE = "wave4-audit-export", NO_COLOR = "1" }
+timeout_ms = 30000
+retry_max = 1

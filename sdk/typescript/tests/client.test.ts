@@ -18,18 +18,31 @@ import {
   subscribeScreencast,
   type ActKind,
   type ActResponse,
+  type ActivateLicenseRequest,
   type ApiEnvelope,
+  type ApiResponseResult,
   type ApproveDagNodeRequest,
+  type AuditExportFormat,
+  type AuditExportResponse,
   type AuditRecord,
   type BroadcastMultiCursorRequest,
   type BroadcastReceipt,
+  type CallMcpHandRequest,
+  type CloudNodeSpec,
   type CreateMultiCursorGroupRequest,
   type DaemonEvent,
   type DagCheckpoint,
   type DagRunOutcome,
+  type DagRunSummary,
   type DeleteHandResponse,
+  type DesktopAction,
+  type DesktopActionResult,
+  type EnclaveIsolationReport,
   type EnclaveProxyStatus,
+  type EngineMatrixReport,
   type EventSubscribeFrame,
+  type FleetPlacementDecision,
+  type FleetSnapshot,
   type HandCheckpoint,
   type HandSummary,
   type HealthResponse,
@@ -39,15 +52,26 @@ import {
   type HumanInputResponse,
   type HumanKeyInputRequest,
   type HumanPointerInputRequest,
+  type InvokeApiHandRequest,
   type LicenseStatusResponse,
+  type LicenseVerifyResponse,
+  type McpToolCallResult,
   type MigrateHandRequest,
   type MigrateHandResponse,
   type MigrationReport,
+  type MintRbacTokenRequest,
+  type MintTokenResponse,
   type MultiCursorGroupSummary,
+  type PlanFleetPlacementRequest,
   type RamGovernorEnforceRequest,
   type RamGovernorEnforceResponse,
   type RamGovernorStatus,
+  type RbacStatusResponse,
+  type RegisterFleetNodeRequest,
+  type RemoveFleetNodeResponse,
+  type ResumeDagRunRequest,
   type ResumeHandResponse,
+  type RunDesktopActionRequest,
   type ScreencastWireFrame,
   type SemanticAction,
   type ShutdownDaemonRequest,
@@ -56,6 +80,7 @@ import {
   type StartDagRunRequest,
   type StartEnclaveProxyRequest,
   type SwarmRunStatus,
+  type VerifyLicenseRequest,
   type WebSocketFactoryOptions,
 } from '../src/index.ts';
 
@@ -560,6 +585,417 @@ function makeGovernorEnforceResponse(
   };
 }
 
+function makeDagRunSummary(
+  runId = 'dag_01',
+  overrides: Partial<DagRunSummary> = {},
+): DagRunSummary {
+  const workflowName = overrides.workflow_name ?? 'release-audit';
+  return {
+    run_id: runId,
+    workflow_name: workflowName,
+    state: 'completed',
+    pending_gates: [],
+    failed_nodes: [],
+    rejected_gate: null,
+    rejection_reason: null,
+    total_nodes: 3,
+    completed_nodes: 3,
+    executed_waves: [['fetch_docs'], ['gate_deploy'], ['deploy_cli']],
+    nodes: [
+      {
+        node_id: 'fetch_docs',
+        kind: 'browser',
+        status: 'succeeded',
+        depends_on: [],
+        hand_id: 'dag-h1',
+        output: 'ok: https://example.com/release',
+        error: null,
+        attempts: 1,
+        started_at: ISO_NOW,
+        finished_at: ISO_NOW,
+      },
+      {
+        node_id: 'gate_deploy',
+        kind: 'approval_gate',
+        status: 'approved',
+        depends_on: ['fetch_docs'],
+        hand_id: null,
+        output: 'approved',
+        error: null,
+        attempts: 1,
+        started_at: ISO_NOW,
+        finished_at: ISO_NOW,
+      },
+      {
+        node_id: 'deploy_cli',
+        kind: 'cli',
+        status: 'succeeded',
+        depends_on: ['gate_deploy'],
+        hand_id: 'dag-h2',
+        output: 'published v1.0.0',
+        error: null,
+        attempts: 1,
+        started_at: ISO_NOW,
+        finished_at: ISO_NOW,
+      },
+    ],
+    checkpoint: makeDagCheckpoint(runId, workflowName),
+    created_at: ISO_NOW,
+    updated_at: ISO_NOW,
+    ...overrides,
+  };
+}
+
+function makeEngineMatrixReport(
+  overrides: Partial<EngineMatrixReport> = {},
+): EngineMatrixReport {
+  return {
+    host_os: 'macos',
+    host_arch: 'aarch64',
+    default_full_engine: 'chromium',
+    default_eco_engine: 'native_http_eco',
+    entries: [
+      {
+        engine_id: 'native_http_eco',
+        engine: null,
+        engine_mode: 'eco',
+        available: true,
+        built_in: true,
+        byob_agpl_external: false,
+        binary_path: null,
+        discovery_source: 'built_in',
+        license: 'Apache-2.0',
+        supports_zero_restart_takeover: false,
+        cold_start_class: 'sub_50ms',
+        notes: 'Built-in zero-browser HTTP/HTML eco engine.',
+      },
+      {
+        engine_id: 'chromium',
+        engine: 'chromium',
+        engine_mode: 'full',
+        available: true,
+        built_in: false,
+        byob_agpl_external: false,
+        binary_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        discovery_source: 'system_app_bundle',
+        license: 'BSD-3-Clause',
+        supports_zero_restart_takeover: true,
+        cold_start_class: 'standard_cdp',
+        notes: 'Full CDP browser with Zero-restart Takeover.',
+      },
+      {
+        engine_id: 'lightpanda',
+        engine: 'lightpanda',
+        engine_mode: 'eco',
+        available: false,
+        built_in: false,
+        byob_agpl_external: true,
+        binary_path: null,
+        discovery_source: null,
+        license: 'AGPL-3.0-only (external BYOB)',
+        supports_zero_restart_takeover: false,
+        cold_start_class: 'fast_external_cdp',
+        notes: 'Optional user-installed BYOB AGPL external binary.',
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeEnclaveIsolationReport(
+  enclave = 'research',
+  overrides: Partial<EnclaveIsolationReport> = {},
+): EnclaveIsolationReport {
+  return {
+    enclave,
+    isolation_level: 'l2',
+    host_capabilities: {
+      os: 'macos',
+      arch: 'aarch64',
+      backend: 'mac_os_network_extension',
+      kernel_enforcement_ready: false,
+      requires_privileged_helper: true,
+      unprivileged_userns_available: null,
+      nft_binary_available: false,
+      unshare_binary_available: false,
+      container_runtime_available: 'orb',
+      advisory_notes: [
+        'Stock macOS does not enforce kernel L3 egress blocking without a notarized NEFilterDataProvider.',
+      ],
+    },
+    preflight: {
+      os: 'macos',
+      arch: 'aarch64',
+      isolation_level: 'l2',
+      routing_mode: 'proxy',
+      host_isolation: {
+        os: 'macos',
+        arch: 'aarch64',
+        l1: {
+          level: 'l1',
+          status: 'supported',
+          kernel_enforced: false,
+          mechanism: 'user-data-dir + process-scoped env',
+          guarantees: ['cookie/storage separation'],
+          limitations: ['no OS-level packet filtering'],
+        },
+        l2: {
+          level: 'l2',
+          status: 'supported',
+          kernel_enforced: false,
+          mechanism: 'enclave loopback fail-closed proxy + WebRTC disable',
+          guarantees: ['fail-closed proxy routing', 'proxy-only DNS flags'],
+          limitations: ['cooperative browser enforcement'],
+        },
+        l3_linux: {
+          level: 'l3_linux',
+          status: 'unsupported',
+          kernel_enforced: true,
+          mechanism: 'Linux netns + nftables',
+          guarantees: ['kernel egress drop'],
+          limitations: ['requires Linux host'],
+        },
+        l3_container: {
+          level: 'l3_container',
+          status: 'conditional',
+          kernel_enforced: true,
+          mechanism: 'container network namespace via orb/docker/podman',
+          guarantees: ['container-level egress drop'],
+          limitations: ['requires local container runtime'],
+        },
+      },
+      items: [
+        {
+          id: 'proxy_fail_closed',
+          status: 'pass',
+          message: 'Fail-closed loopback proxy is configured for enclave.',
+          remediation: null,
+        },
+        {
+          id: 'macos_l3_advisory',
+          status: 'warn',
+          message: 'Native kernel L3 requires an Apple-entitled Network Extension or l3_container.',
+          remediation: 'Switch isolation_level to l3_container with OrbStack/Docker for kernel egress drop.',
+        },
+      ],
+    },
+    l3_plan: {
+      enclave_name: enclave,
+      isolation_level: 'l2',
+      routing_mode: 'proxy',
+      strict_isolation: true,
+      backend: 'mac_os_network_extension',
+      loopback_proxy_addr: '127.0.0.1:18443',
+      linux_nftables_table: `sahasra_${enclave.replace(/[^a-zA-Z0-9_]/g, '_')}`,
+      linux_nftables_ruleset: 'table inet sahasra { chain output { policy drop; } }',
+      linux_unshare_args: ['--net', '--map-root-user'],
+      macos_advisory: {
+        network_extension_class: 'NEFilterDataProvider',
+        requires_apple_entitlement: true,
+        pf_anchor_name: 'com.sahasra.enclave',
+        pf_anchor_rules: 'block drop out proto { tcp udp } all\npass out quick on lo0 to 127.0.0.1 port 18443',
+        leak_check_assertions: [
+          {
+            id: 'dns_bypass_blocked',
+            description: 'Direct UDP/53 queries outside loopback proxy must fail.',
+            expected_outcome: 'timeout or EPERM',
+            verification_command: 'dig @1.1.1.1 example.com +tries=1 +time=2',
+            requires_kernel_boundary: true,
+          },
+        ],
+      },
+      windows_wfp_advisory: null,
+    },
+    ...overrides,
+  };
+}
+
+function makeAuditExportResponse(
+  format: AuditExportFormat = 'jsonl',
+  overrides: Partial<AuditExportResponse> = {},
+): AuditExportResponse {
+  const headHash = 'a3f1c9b2e8d0475162f8c3a9d4e5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3';
+  return {
+    format,
+    count: 2,
+    chain_valid: true,
+    head_hash: headHash,
+    content:
+      format === 'csv'
+        ? `seq,timestamp,enclave,action,outcome,hash\n1,${ISO_NOW},default,hand.create,ok,${headHash}\n`
+        : `{"seq":1,"enclave":"default","action":"hand.create","outcome":"ok","hash":"${headHash}"}\n`,
+    ...overrides,
+  };
+}
+
+function makeApiResponseResult(
+  overrides: Partial<ApiResponseResult> = {},
+): ApiResponseResult {
+  return {
+    hand_id: 'api-h1',
+    enclave: 'default',
+    method: 'POST',
+    url: 'http://127.0.0.1:9000/v1/items',
+    status_code: 200,
+    headers: { 'content-type': 'application/json', 'x-trace': 'trace-1' },
+    body_text: '{"ok":true,"items":[1,2,3]}',
+    body_json: { ok: true, items: [1, 2, 3] },
+    truncated: false,
+    latency_ms: 14,
+    ...overrides,
+  };
+}
+
+function makeMcpToolCallResult(
+  overrides: Partial<McpToolCallResult> = {},
+): McpToolCallResult {
+  return {
+    hand_id: 'mcp-h1',
+    tool_name: 'search_docs',
+    is_error: false,
+    content: [{ type: 'text', text: 'Found 3 matching documents.' }],
+    latency_ms: 9,
+    ...overrides,
+  };
+}
+
+function makeDesktopActionResult(
+  actionKind = 'list_windows',
+  overrides: Partial<DesktopActionResult> = {},
+): DesktopActionResult {
+  return {
+    hand_id: 'desk-h1',
+    action_kind: actionKind,
+    ok: true,
+    summary: `Executed ${actionKind} cleanly`,
+    windows:
+      actionKind === 'list_windows'
+        ? [
+            {
+              window_id: 'win-1',
+              app_name: 'Notes',
+              title: 'Release Checklist',
+              bounds: { x: 100, y: 80, width: 960, height: 640 },
+              focused: true,
+            },
+          ]
+        : [],
+    data: { action: actionKind, verified: true },
+    latency_ms: 6,
+    ...overrides,
+  };
+}
+
+function makeLicenseVerifyResponse(
+  overrides: Partial<LicenseVerifyResponse> = {},
+): LicenseVerifyResponse {
+  return {
+    valid: true,
+    edition: 'team',
+    license_id: 'lic_01TEAMTEST',
+    holder: 'ops@example.com',
+    seats: 10,
+    expires_at: '2028-01-01T00:00:00.000Z',
+    enabled_features: [
+      'core_runtime',
+      'cli_and_tui',
+      'local_enclave_and_swarm',
+      'standard_mcp',
+      'open_source_drivers',
+      'rbac_isolation',
+      'central_compliance_audit_sink',
+      'strict_policy_enforcement',
+    ],
+    error: null,
+    ...overrides,
+  };
+}
+
+function makeRbacStatusResponse(
+  overrides: Partial<RbacStatusResponse> = {},
+): RbacStatusResponse {
+  return {
+    enabled: true,
+    mode: 'bearer_rbac',
+    token_count: 3,
+    current_principal: 'alice@example.com',
+    current_roles: ['admin'],
+    ...overrides,
+  };
+}
+
+function makeMintTokenResponse(
+  overrides: Partial<MintTokenResponse> = {},
+): MintTokenResponse {
+  return {
+    token_id: 'tok_01JEV9MINT',
+    principal: 'ci-runner@example.com',
+    role: 'operator',
+    token: 'sahasra_tok_v1_redacted_test_secret',
+    created_at: ISO_NOW,
+    expires_at: '2026-12-09T14:40:00.000Z',
+    ...overrides,
+  };
+}
+
+function makeCloudNodeSpec(
+  nodeId = 'node-us-east-1',
+  overrides: Partial<CloudNodeSpec> = {},
+): CloudNodeSpec {
+  return {
+    node_id: nodeId,
+    region: 'us-east-1',
+    endpoint_url: `https://${nodeId}.fleet.sahasra.internal:8443`,
+    total_ram_mb: 16384,
+    used_ram_mb: 4096,
+    active_hands: 6,
+    max_hands: 40,
+    supported_engines: ['chromium', 'lightpanda'],
+    health: 'healthy',
+    labels: { tier: 'gpu-free', zone: 'us-east-1a' },
+    last_heartbeat_at: ISO_NOW,
+    ...overrides,
+  };
+}
+
+function makeFleetSnapshot(
+  overrides: Partial<FleetSnapshot> = {},
+): FleetSnapshot {
+  const nodes = [
+    makeCloudNodeSpec('node-us-east-1'),
+    makeCloudNodeSpec('node-eu-west-1', {
+      region: 'eu-west-1',
+      total_ram_mb: 8192,
+      used_ram_mb: 2048,
+      active_hands: 2,
+      max_hands: 20,
+      health: 'degraded',
+    }),
+  ];
+  return {
+    overflow_mode: 'cloud_on_pressure',
+    total_nodes: nodes.length,
+    healthy_nodes: 1,
+    total_ram_mb: 24576,
+    used_ram_mb: 6144,
+    total_active_hands: 8,
+    nodes,
+    ...overrides,
+  };
+}
+
+function makeFleetPlacementDecision(
+  overrides: Partial<FleetPlacementDecision> = {},
+): FleetPlacementDecision {
+  return {
+    target: 'cloud',
+    selected_node_id: 'node-us-east-1',
+    selected_endpoint: 'https://node-us-east-1.fleet.sahasra.internal:8443',
+    reason: 'local RAM watermark high; routed to lowest-utilization healthy node in us-east-1',
+    ...overrides,
+  };
+}
+
 function makeAllDaemonEvents(): DaemonEvent[] {
   return [
     {
@@ -674,6 +1110,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     | 'policy_denied_403'
     | 'network_blocked_403'
     | 'not_found_404'
+    | 'license_required_402'
+    | 'invalid_license_401'
     | 'stream_404' = null;
 
   beforeAll(() => {
@@ -973,6 +1411,49 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
               headers: { 'content-type': 'application/json' },
             });
           }
+          if (mode === 'license_required_402') {
+            const envelope: ApiEnvelope<null> = {
+              ok: false,
+              data: null,
+              error: {
+                code: 'LICENSE_REQUIRED',
+                message: 'feature requires cloud_hybrid edition',
+                hint: 'Activate a Team or Cloud Hybrid license via POST /v1/license/activate.',
+                retryable: false,
+                details: { required_edition: 'cloud_hybrid' },
+              },
+              meta: {
+                request_id: 'req_p7_402',
+                daemon_version: '1.0.0',
+                timestamp: ISO_NOW,
+              },
+            };
+            return new Response(JSON.stringify(envelope), {
+              status: 402,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (mode === 'invalid_license_401') {
+            const envelope: ApiEnvelope<null> = {
+              ok: false,
+              data: null,
+              error: {
+                code: 'INVALID_LICENSE',
+                message: 'Ed25519 signature verification failed for license key',
+                hint: 'Provide a valid SAHASRA-LIC-V1 token.',
+                retryable: false,
+              },
+              meta: {
+                request_id: 'req_p7_401',
+                daemon_version: '1.0.0',
+                timestamp: ISO_NOW,
+              },
+            };
+            return new Response(JSON.stringify(envelope), {
+              status: 401,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
         }
 
         if (req.method === 'GET' && url.pathname === '/v1/health') {
@@ -1088,7 +1569,11 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             }),
           );
         }
-        if (req.method === 'POST' && url.pathname.endsWith('/resume')) {
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/resume')
+        ) {
           const handId = decodeURIComponent(
             url.pathname.slice('/v1/hands/'.length, -'/resume'.length),
           );
@@ -1483,6 +1968,176 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
               used_mb_after: dryRun ? 2150 : Math.min(2150, targetMb),
               evicted_hands: dryRun ? ['h1'] : ['h1', 'h2'],
               enforcement_ms: dryRun ? 2.4 : 18.4,
+            }),
+          );
+        }
+
+        // Phase 4–7 locked 15 /v1 endpoints
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/v1/dags/runs/') &&
+          url.pathname.endsWith('/resume')
+        ) {
+          const runId = decodeURIComponent(
+            url.pathname.slice('/v1/dags/runs/'.length, -'/resume'.length),
+          );
+          const resumeReq = (body ?? {}) as ResumeDagRunRequest;
+          return jsonEnvelope(
+            makeDagRunSummary(runId, {
+              state: resumeReq.concurrency === 1 ? 'running' : 'completed',
+              completed_nodes: resumeReq.concurrency === 1 ? 2 : 3,
+            }),
+          );
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/engines') {
+          return jsonEnvelope(makeEngineMatrixReport());
+        }
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/enclaves/') &&
+          url.pathname.endsWith('/isolation')
+        ) {
+          const enclave = decodeURIComponent(
+            url.pathname.slice('/v1/enclaves/'.length, -'/isolation'.length),
+          );
+          return jsonEnvelope(makeEnclaveIsolationReport(enclave));
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/audit/export') {
+          const formatParam = url.searchParams.get('format') === 'csv' ? 'csv' : 'jsonl';
+          const limitParam = url.searchParams.get('limit');
+          const count = limitParam ? Number(limitParam) : 2;
+          return jsonEnvelope(
+            makeAuditExportResponse(formatParam, {
+              count: Number.isFinite(count) ? count : 2,
+            }),
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/api/invoke') {
+          const invokeReq = body as InvokeApiHandRequest;
+          return jsonEnvelope(
+            makeApiResponseResult({
+              hand_id: invokeReq.hand_id ?? 'api-h1',
+              enclave: invokeReq.enclave ?? 'default',
+              method: invokeReq.request.method,
+              url: invokeReq.request.url,
+              body_json: invokeReq.request.graphql_query
+                ? { data: { viewer: { login: 'sahasra-bot' } } }
+                : { ok: true, echo: invokeReq.request.body ?? null },
+            }),
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/mcp/call') {
+          const mcpReq = body as CallMcpHandRequest;
+          const isError = mcpReq.tool_name === 'failing_tool';
+          return jsonEnvelope(
+            makeMcpToolCallResult({
+              hand_id: mcpReq.hand_id ?? 'mcp-h1',
+              tool_name: mcpReq.tool_name,
+              is_error: isError,
+              content: isError
+                ? [{ type: 'text', text: 'tool returned application error' }]
+                : [{ type: 'text', text: `ran ${mcpReq.tool_name}` }],
+            }),
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/desktop/action') {
+          const deskReq = body as RunDesktopActionRequest;
+          return jsonEnvelope(
+            makeDesktopActionResult(deskReq.action.kind, {
+              hand_id: deskReq.hand_id ?? 'desk-h1',
+              data: { received_action: deskReq.action, approved: deskReq.approved ?? false },
+            }),
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/license/activate') {
+          const actReq = body as ActivateLicenseRequest;
+          return jsonEnvelope({
+            ...makeLicenseResponse(),
+            edition: 'team',
+            license_id: actReq.license_key.includes('CLOUD') ? 'lic_cloud_01' : 'lic_team_01',
+            seats: 10,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/license/verify') {
+          const verReq = body as VerifyLicenseRequest;
+          if (verReq.license_key === 'INVALID-KEY') {
+            return jsonEnvelope(
+              makeLicenseVerifyResponse({
+                valid: false,
+                edition: null,
+                license_id: null,
+                holder: null,
+                seats: null,
+                expires_at: null,
+                enabled_features: [],
+                error: 'malformed license envelope',
+              }),
+            );
+          }
+          return jsonEnvelope(makeLicenseVerifyResponse());
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/rbac/status') {
+          return jsonEnvelope(makeRbacStatusResponse());
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/rbac/tokens') {
+          const mintReq = body as MintRbacTokenRequest;
+          return jsonEnvelope(
+            makeMintTokenResponse({
+              principal: mintReq.principal,
+              role: mintReq.role,
+              expires_at:
+                mintReq.ttl_secs === null || mintReq.ttl_secs === undefined
+                  ? null
+                  : '2026-12-09T14:40:00.000Z',
+            }),
+            201,
+          );
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/fleet/nodes') {
+          return jsonEnvelope(makeFleetSnapshot());
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/fleet/nodes') {
+          const regReq = body as RegisterFleetNodeRequest;
+          return jsonEnvelope(
+            makeCloudNodeSpec(regReq.node_id, {
+              region: regReq.region,
+              endpoint_url: regReq.endpoint_url,
+              total_ram_mb: regReq.total_ram_mb,
+              used_ram_mb: regReq.used_ram_mb ?? 0,
+              active_hands: regReq.active_hands ?? 0,
+              max_hands: regReq.max_hands,
+              supported_engines: regReq.supported_engines ?? ['chromium'],
+              health: regReq.health ?? 'healthy',
+              labels: regReq.labels ?? {},
+            }),
+            201,
+          );
+        }
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/fleet/nodes/')) {
+          const nodeId = decodeURIComponent(url.pathname.slice('/v1/fleet/nodes/'.length));
+          const removed: RemoveFleetNodeResponse = { removed: true, node_id: nodeId };
+          return jsonEnvelope(removed);
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/fleet/plan') {
+          const planReq = body as PlanFleetPlacementRequest;
+          if (planReq.mode === 'local_only') {
+            return jsonEnvelope(
+              makeFleetPlacementDecision({
+                target: 'local',
+                selected_node_id: null,
+                selected_endpoint: null,
+                reason: 'overflow_mode=local_only forces local daemon execution',
+              }),
+            );
+          }
+          return jsonEnvelope(
+            makeFleetPlacementDecision({
+              selected_node_id:
+                planReq.preferred_region === 'eu-west-1' ? 'node-eu-west-1' : 'node-us-east-1',
+              selected_endpoint:
+                planReq.preferred_region === 'eu-west-1'
+                  ? 'https://node-eu-west-1.fleet.sahasra.internal:8443'
+                  : 'https://node-us-east-1.fleet.sahasra.internal:8443',
             }),
           );
         }
@@ -3106,6 +3761,474 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       }
     }
   });
+
+  test('Phase 4–6 additions: resumeDagRun, getEngineMatrix, getEnclaveIsolation, exportAudit (+ path/query encoding)', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+
+    // 1. resumeDagRun: default empty body `{}` & URL-encoded runId
+    const encodedRunId = 'dag/2026 release#1';
+    const resumedDefault = await client.resumeDagRun(encodedRunId);
+    expect(resumedDefault.run_id).toBe(encodedRunId);
+    expect(resumedDefault.workflow_name).toBe('release-audit');
+    expect(resumedDefault.state).toBe('completed');
+    expect(resumedDefault.total_nodes).toBe(3);
+    expect(resumedDefault.completed_nodes).toBe(3);
+    expect(resumedDefault.executed_waves).toEqual([['fetch_docs'], ['gate_deploy'], ['deploy_cli']]);
+    expect(resumedDefault.nodes).toHaveLength(3);
+    expect(resumedDefault.nodes[0]?.hand_id).toBe('dag-h1');
+    expect(resumedDefault.checkpoint.run_id).toBe(encodedRunId);
+    expect(recordedRequests[0]?.method).toBe('POST');
+    expect(recordedRequests[0]?.pathname).toBe(
+      `/v1/dags/runs/${encodeURIComponent(encodedRunId)}/resume`,
+    );
+    expect(recordedRequests[0]?.body).toEqual({});
+
+    // resumeDagRun with explicit concurrency + per-call headers
+    const resumedExplicit = await client.resumeDagRun(
+      'dag_02',
+      { concurrency: 1 },
+      { headers: { 'X-Caller': 'dag-resumer' } },
+    );
+    expect(resumedExplicit.run_id).toBe('dag_02');
+    expect(resumedExplicit.state).toBe('running');
+    expect(resumedExplicit.completed_nodes).toBe(2);
+    expect(recordedRequests[1]?.pathname).toBe('/v1/dags/runs/dag_02/resume');
+    expect(recordedRequests[1]?.body).toEqual({ concurrency: 1 });
+    expect(recordedRequests[1]?.headers['x-caller']).toBe('dag-resumer');
+
+    // 2. getEngineMatrix: GET /v1/engines
+    const matrix = await client.getEngineMatrix();
+    expect(matrix.host_os).toBe('macos');
+    expect(matrix.host_arch).toBe('aarch64');
+    expect(matrix.default_full_engine).toBe('chromium');
+    expect(matrix.default_eco_engine).toBe('native_http_eco');
+    expect(matrix.entries).toHaveLength(3);
+    expect(matrix.entries[0]?.built_in).toBe(true);
+    expect(matrix.entries[0]?.engine).toBeNull();
+    expect(matrix.entries[1]?.supports_zero_restart_takeover).toBe(true);
+    expect(matrix.entries[2]?.byob_agpl_external).toBe(true);
+    expect(recordedRequests[2]?.method).toBe('GET');
+    expect(recordedRequests[2]?.pathname).toBe('/v1/engines');
+
+    // 3. getEnclaveIsolation: GET /v1/enclaves/{name}/isolation with URL encoding
+    const encodedEnclave = 'team/prod ops';
+    const isolation = await client.getEnclaveIsolation(encodedEnclave);
+    expect(isolation.enclave).toBe(encodedEnclave);
+    expect(isolation.isolation_level).toBe('l2');
+    expect(isolation.host_capabilities.backend).toBe('mac_os_network_extension');
+    expect(isolation.host_capabilities.kernel_enforcement_ready).toBe(false);
+    expect(isolation.host_capabilities.container_runtime_available).toBe('orb');
+    expect(isolation.preflight.host_isolation.l3_linux.status).toBe('unsupported');
+    expect(isolation.preflight.host_isolation.l3_container.status).toBe('conditional');
+    expect(isolation.preflight.items.map((item) => item.status)).toEqual(['pass', 'warn']);
+    expect(isolation.l3_plan.macos_advisory.network_extension_class).toBe('NEFilterDataProvider');
+    expect(isolation.l3_plan.macos_advisory.requires_apple_entitlement).toBe(true);
+    expect(isolation.l3_plan.macos_advisory.leak_check_assertions).toHaveLength(1);
+    expect(isolation.l3_plan.windows_wfp_advisory).toBeNull();
+    expect(recordedRequests[3]?.method).toBe('GET');
+    expect(recordedRequests[3]?.pathname).toBe(
+      `/v1/enclaves/${encodeURIComponent(encodedEnclave)}/isolation`,
+    );
+
+    // 4. exportAudit: default (no query), jsonl + enclave + limit, and csv
+    const exportedDefault = await client.exportAudit();
+    expect(exportedDefault.format).toBe('jsonl');
+    expect(exportedDefault.chain_valid).toBe(true);
+    expect(exportedDefault.head_hash).toHaveLength(64);
+    expect(recordedRequests[4]?.method).toBe('GET');
+    expect(recordedRequests[4]?.pathname).toBe('/v1/audit/export');
+    expect(recordedRequests[4]?.searchParams).toEqual({});
+
+    const exportedCsv = await client.exportAudit({
+      format: 'csv',
+      enclave: 'team/prod ops',
+      limit: 25,
+    });
+    expect(exportedCsv.format).toBe('csv');
+    expect(exportedCsv.count).toBe(25);
+    expect(exportedCsv.content.startsWith('seq,timestamp,')).toBe(true);
+    expect(recordedRequests[5]?.pathname).toBe('/v1/audit/export');
+    expect(recordedRequests[5]?.searchParams).toEqual({
+      format: 'csv',
+      enclave: 'team/prod ops',
+      limit: '25',
+    });
+  });
+
+  test('Phase 7 multi-kind Hands: invokeApiHand (REST & GraphQL), callMcpHand, runDesktopAction (all 6 DesktopAction variants)', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+
+    // 1. invokeApiHand — REST POST
+    const restResp = await client.invokeApiHand({
+      enclave: 'api-ops',
+      hand_id: 'api-rest-1',
+      request: {
+        method: 'POST',
+        url: 'http://127.0.0.1:9000/v1/items',
+        headers: { 'X-Idempotency-Key': 'idem-1' },
+        body: { sku: 'SH-100', qty: 2 },
+        timeout_ms: 5000,
+        max_response_bytes: 65536,
+      },
+    });
+    expect(restResp.hand_id).toBe('api-rest-1');
+    expect(restResp.enclave).toBe('api-ops');
+    expect(restResp.method).toBe('POST');
+    expect(restResp.status_code).toBe(200);
+    expect(restResp.truncated).toBe(false);
+    expect(restResp.body_json).toEqual({ ok: true, echo: { sku: 'SH-100', qty: 2 } });
+    expect(recordedRequests[0]?.method).toBe('POST');
+    expect(recordedRequests[0]?.pathname).toBe('/v1/hands/api/invoke');
+
+    // invokeApiHand — GraphQL query + variables
+    const gqlResp = await client.invokeApiHand({
+      enclave: 'api-ops',
+      request: {
+        method: 'POST',
+        url: 'http://127.0.0.1:9000/graphql',
+        graphql_query: 'query Viewer($includeRole: Boolean!) { viewer { login } }',
+        graphql_variables: { includeRole: true },
+      },
+    });
+    expect(gqlResp.body_json).toEqual({ data: { viewer: { login: 'sahasra-bot' } } });
+    expect(recordedRequests[1]?.body).toEqual({
+      enclave: 'api-ops',
+      request: {
+        method: 'POST',
+        url: 'http://127.0.0.1:9000/graphql',
+        graphql_query: 'query Viewer($includeRole: Boolean!) { viewer { login } }',
+        graphql_variables: { includeRole: true },
+      },
+    });
+
+    // 2. callMcpHand — mock mode & stdio mode + application-level is_error
+    const mcpMock = await client.callMcpHand({
+      enclave: 'research',
+      hand_id: 'mcp-mock-1',
+      allowed_tools: ['search_docs'],
+      mock: true,
+      tool_name: 'search_docs',
+      arguments: { query: 'L3 isolation' },
+    });
+    expect(mcpMock.hand_id).toBe('mcp-mock-1');
+    expect(mcpMock.tool_name).toBe('search_docs');
+    expect(mcpMock.is_error).toBe(false);
+    expect(mcpMock.content).toEqual([{ type: 'text', text: 'ran search_docs' }]);
+    expect(recordedRequests[2]?.method).toBe('POST');
+    expect(recordedRequests[2]?.pathname).toBe('/v1/hands/mcp/call');
+
+    const mcpStdioErr = await client.callMcpHand({
+      enclave: 'research',
+      server_command: 'npx',
+      server_args: ['-y', '@example/mcp-server'],
+      allowed_tools: ['failing_tool'],
+      mock: false,
+      tool_name: 'failing_tool',
+      arguments: {},
+    });
+    expect(mcpStdioErr.tool_name).toBe('failing_tool');
+    expect(mcpStdioErr.is_error).toBe(true);
+    expect(recordedRequests[3]?.body).toEqual({
+      enclave: 'research',
+      server_command: 'npx',
+      server_args: ['-y', '@example/mcp-server'],
+      allowed_tools: ['failing_tool'],
+      mock: false,
+      tool_name: 'failing_tool',
+      arguments: {},
+    });
+
+    // 3. runDesktopAction — exercise ALL 6 DesktopAction discriminated union variants
+    const desktopActions: DesktopAction[] = [
+      { kind: 'list_windows' },
+      { kind: 'focus_window', app_name: 'Notes' },
+      { kind: 'click', x: 320, y: 240, button: 'left' },
+      { kind: 'type_text', text: 'Approved for GA' },
+      { kind: 'press_key', key: 's', modifiers: ['Meta'] },
+      { kind: 'read_accessibility_tree', app_name: 'Notes', max_depth: 4 },
+    ];
+
+    for (const action of desktopActions) {
+      const res = await client.runDesktopAction({
+        enclave: 'supervised-ops',
+        hand_id: 'desk-1',
+        approved: true,
+        use_mock: true,
+        action,
+      });
+      expect(res.hand_id).toBe('desk-1');
+      expect(res.action_kind).toBe(action.kind);
+      expect(res.ok).toBe(true);
+      if (action.kind === 'list_windows') {
+        expect(res.windows).toHaveLength(1);
+        expect(res.windows[0]?.bounds).toEqual({ x: 100, y: 80, width: 960, height: 640 });
+      }
+    }
+
+    const desktopRequests = recordedRequests.slice(4);
+    expect(desktopRequests).toHaveLength(6);
+    for (let i = 0; i < desktopActions.length; i += 1) {
+      expect(desktopRequests[i]?.method).toBe('POST');
+      expect(desktopRequests[i]?.pathname).toBe('/v1/hands/desktop/action');
+      expect(desktopRequests[i]?.body).toEqual({
+        enclave: 'supervised-ops',
+        hand_id: 'desk-1',
+        approved: true,
+        use_mock: true,
+        action: desktopActions[i],
+      });
+    }
+  });
+
+  test('Phase 7 Commercial Licensing, Team RBAC & Cloud Hybrid Fleet endpoints over HTTP', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+
+    // 1. activateLicense & verifyLicense (valid + invalid)
+    const activated = await client.activateLicense({
+      license_key: 'SAHASRA-LIC-V1.TEAM.PAYLOAD.SIG',
+    });
+    expect(activated.valid).toBe(true);
+    expect(activated.edition).toBe('team');
+    expect(activated.license_id).toBe('lic_team_01');
+    expect(activated.seats).toBe(10);
+    expect(recordedRequests[0]?.method).toBe('POST');
+    expect(recordedRequests[0]?.pathname).toBe('/v1/license/activate');
+    expect(recordedRequests[0]?.body).toEqual({
+      license_key: 'SAHASRA-LIC-V1.TEAM.PAYLOAD.SIG',
+    });
+
+    const verifiedValid = await client.verifyLicense({
+      license_key: 'SAHASRA-LIC-V1.TEAM.PAYLOAD.SIG',
+    });
+    expect(verifiedValid.valid).toBe(true);
+    expect(verifiedValid.edition).toBe('team');
+    expect(verifiedValid.enabled_features).toContain('rbac_isolation');
+    expect(verifiedValid.error).toBeNull();
+    expect(recordedRequests[1]?.method).toBe('POST');
+    expect(recordedRequests[1]?.pathname).toBe('/v1/license/verify');
+
+    const verifiedInvalid = await client.verifyLicense({ license_key: 'INVALID-KEY' });
+    expect(verifiedInvalid.valid).toBe(false);
+    expect(verifiedInvalid.edition).toBeNull();
+    expect(verifiedInvalid.error).toBe('malformed license envelope');
+
+    // 2. getRbacStatus & mintRbacToken (with TTL and without TTL)
+    const rbacStatus = await client.getRbacStatus();
+    expect(rbacStatus).toEqual({
+      enabled: true,
+      mode: 'bearer_rbac',
+      token_count: 3,
+      current_principal: 'alice@example.com',
+      current_roles: ['admin'],
+    });
+    expect(recordedRequests[3]?.method).toBe('GET');
+    expect(recordedRequests[3]?.pathname).toBe('/v1/rbac/status');
+
+    const minted = await client.mintRbacToken({
+      principal: 'ci-runner@example.com',
+      role: 'operator',
+      allowed_enclaves: ['default', 'supervised-ops'],
+      ttl_secs: 604800,
+    });
+    expect(minted.token_id).toBe('tok_01JEV9MINT');
+    expect(minted.principal).toBe('ci-runner@example.com');
+    expect(minted.role).toBe('operator');
+    expect(minted.expires_at).toBe('2026-12-09T14:40:00.000Z');
+    expect(recordedRequests[4]?.method).toBe('POST');
+    expect(recordedRequests[4]?.pathname).toBe('/v1/rbac/tokens');
+    expect(recordedRequests[4]?.body).toEqual({
+      principal: 'ci-runner@example.com',
+      role: 'operator',
+      allowed_enclaves: ['default', 'supervised-ops'],
+      ttl_secs: 604800,
+    });
+
+    const mintedNoExpiry = await client.mintRbacToken({
+      principal: 'auditor@example.com',
+      role: 'viewer',
+      ttl_secs: null,
+    });
+    expect(mintedNoExpiry.role).toBe('viewer');
+    expect(mintedNoExpiry.expires_at).toBeNull();
+
+    // 3. Fleet: getFleetSnapshot, registerFleetNode, removeFleetNode (URL-encoded), planFleetPlacement
+    const snapshot = await client.getFleetSnapshot();
+    expect(snapshot.overflow_mode).toBe('cloud_on_pressure');
+    expect(snapshot.total_nodes).toBe(2);
+    expect(snapshot.healthy_nodes).toBe(1);
+    expect(snapshot.nodes[0]?.node_id).toBe('node-us-east-1');
+    expect(recordedRequests[6]?.method).toBe('GET');
+    expect(recordedRequests[6]?.pathname).toBe('/v1/fleet/nodes');
+
+    const registered = await client.registerFleetNode({
+      node_id: 'node-ap-south-1',
+      region: 'ap-south-1',
+      endpoint_url: 'https://node-ap-south-1.fleet.sahasra.internal:8443',
+      total_ram_mb: 32768,
+      used_ram_mb: 1024,
+      active_hands: 1,
+      max_hands: 64,
+      supported_engines: ['chromium', 'obscura'],
+      health: 'healthy',
+      labels: { env: 'prod' },
+    });
+    expect(registered.node_id).toBe('node-ap-south-1');
+    expect(registered.region).toBe('ap-south-1');
+    expect(registered.total_ram_mb).toBe(32768);
+    expect(registered.supported_engines).toEqual(['chromium', 'obscura']);
+    expect(recordedRequests[7]?.method).toBe('POST');
+    expect(recordedRequests[7]?.pathname).toBe('/v1/fleet/nodes');
+
+    const encodedNodeId = 'pool/us-east 1#a';
+    const removed = await client.removeFleetNode(encodedNodeId);
+    expect(removed).toEqual({ removed: true, node_id: encodedNodeId });
+    expect(recordedRequests[8]?.method).toBe('DELETE');
+    expect(recordedRequests[8]?.pathname).toBe(
+      `/v1/fleet/nodes/${encodeURIComponent(encodedNodeId)}`,
+    );
+
+    const cloudPlan = await client.planFleetPlacement({
+      enclave: 'default',
+      estimated_ram_mb: 512,
+      mode: 'cloud_on_pressure',
+      preferred_region: 'eu-west-1',
+    });
+    expect(cloudPlan.target).toBe('cloud');
+    expect(cloudPlan.selected_node_id).toBe('node-eu-west-1');
+    expect(recordedRequests[9]?.method).toBe('POST');
+    expect(recordedRequests[9]?.pathname).toBe('/v1/fleet/plan');
+
+    const localPlan = await client.planFleetPlacement({
+      estimated_ram_mb: 128,
+      mode: 'local_only',
+      preferred_region: null,
+    });
+    expect(localPlan.target).toBe('local');
+    expect(localPlan.selected_node_id).toBeNull();
+    expect(localPlan.selected_endpoint).toBeNull();
+  });
+
+  test('Phase 4–7 client-side empty-segment validation and API error propagation across new endpoints', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+
+    // Empty path segments rejected client-side without hitting network
+    for (const invoke of [
+      () => client.resumeDagRun(''),
+      () => client.getEnclaveIsolation(''),
+      () => client.removeFleetNode(''),
+    ]) {
+      try {
+        await invoke();
+        throw new Error('Expected empty path segment to throw INVALID_CONFIG');
+      } catch (err) {
+        expect(isSahasraApiError(err)).toBe(true);
+        if (isSahasraApiError(err)) {
+          expect(err.code).toBe('INVALID_CONFIG');
+          expect(err.httpStatus).toBe(0);
+          expect(err.retryable).toBe(false);
+        }
+      }
+    }
+    expect(recordedRequests).toHaveLength(0);
+
+    // 409 INVALID_STATE_TRANSITION on resumeDagRun
+    nextErrorMode = 'invalid_state_409';
+    try {
+      await client.resumeDagRun('dag_01');
+      throw new Error('Expected 409 INVALID_STATE_TRANSITION');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_STATE_TRANSITION');
+        expect(err.httpStatus).toBe(409);
+      }
+    }
+
+    // 403 NETWORK_BLOCKED on invokeApiHand
+    nextErrorMode = 'network_blocked_403';
+    try {
+      await client.invokeApiHand({
+        enclave: 'strict',
+        request: { method: 'GET', url: 'https://blocked.invalid' },
+      });
+      throw new Error('Expected 403 NETWORK_BLOCKED');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('NETWORK_BLOCKED');
+        expect(err.httpStatus).toBe(403);
+      }
+    }
+
+    // 403 POLICY_DENIED on runDesktopAction & callMcpHand
+    nextErrorMode = 'policy_denied_403';
+    try {
+      await client.runDesktopAction({
+        enclave: 'human-only',
+        action: { kind: 'click', x: 10, y: 10, button: 'left' },
+      });
+      throw new Error('Expected 403 POLICY_DENIED');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('POLICY_DENIED');
+        expect(err.httpStatus).toBe(403);
+      }
+    }
+
+    // 401 INVALID_LICENSE on activateLicense
+    nextErrorMode = 'invalid_license_401';
+    try {
+      await client.activateLicense({ license_key: 'BAD-SIG' });
+      throw new Error('Expected 401 INVALID_LICENSE');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_LICENSE');
+        expect(err.httpStatus).toBe(401);
+        expect(err.requestId).toBe('req_p7_401');
+      }
+    }
+
+    // 402 LICENSE_REQUIRED on planFleetPlacement & mintRbacToken
+    nextErrorMode = 'license_required_402';
+    try {
+      await client.planFleetPlacement({ estimated_ram_mb: 512 });
+      throw new Error('Expected 402 LICENSE_REQUIRED');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('LICENSE_REQUIRED');
+        expect(err.httpStatus).toBe(402);
+        expect(err.requestId).toBe('req_p7_402');
+      }
+    }
+
+    // 404 HAND_NOT_FOUND on removeFleetNode & getEnclaveIsolation
+    nextErrorMode = 'not_found_404';
+    try {
+      await client.removeFleetNode('missing-node');
+      throw new Error('Expected 404 HAND_NOT_FOUND');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+      }
+    }
+
+    // Malformed JSON PROTOCOL_ERROR on getEngineMatrix
+    nextErrorMode = 'invalid_json_200';
+    try {
+      await client.getEngineMatrix();
+      throw new Error('Expected PROTOCOL_ERROR');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('PROTOCOL_ERROR');
+      }
+    }
+  });
 });
 
 describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport', () => {
@@ -3115,6 +4238,7 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
   let udsObservedRequests: Array<{
     method: string;
     pathname: string;
+    searchParams: Record<string, string>;
     auth: string | null;
     body?: unknown;
   }> = [];
@@ -3135,9 +4259,15 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
           }
         }
 
+        const searchParams: Record<string, string> = {};
+        url.searchParams.forEach((value, key) => {
+          searchParams[key] = value;
+        });
+
         udsObservedRequests.push({
           method: req.method,
           pathname: url.pathname,
+          searchParams,
           auth: req.headers.get('authorization'),
           body: parsedBody,
         });
@@ -3369,6 +4499,185 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
             undefined,
             'req_uds_gov_enforce',
           );
+        }
+
+        // Phase 4–7 locked 15 /v1 endpoints over real UDS
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/v1/dags/runs/') &&
+          url.pathname.endsWith('/resume')
+        ) {
+          const runId = decodeURIComponent(
+            url.pathname.slice('/v1/dags/runs/'.length, -'/resume'.length),
+          );
+          const resumeReq = (parsedBody ?? {}) as ResumeDagRunRequest;
+          return jsonEnvelope(
+            makeDagRunSummary(runId, {
+              state: resumeReq.concurrency === 2 ? 'completed' : 'running',
+            }),
+            200,
+            undefined,
+            'req_uds_dag_resume',
+          );
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/engines') {
+          return jsonEnvelope(makeEngineMatrixReport(), 200, undefined, 'req_uds_engines');
+        }
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/enclaves/') &&
+          url.pathname.endsWith('/isolation')
+        ) {
+          const enclave = decodeURIComponent(
+            url.pathname.slice('/v1/enclaves/'.length, -'/isolation'.length),
+          );
+          return jsonEnvelope(
+            makeEnclaveIsolationReport(enclave),
+            200,
+            undefined,
+            'req_uds_isolation',
+          );
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/audit/export') {
+          const formatParam = url.searchParams.get('format') === 'csv' ? 'csv' : 'jsonl';
+          const limitParam = url.searchParams.get('limit');
+          const count = limitParam ? Number(limitParam) : 2;
+          return jsonEnvelope(
+            makeAuditExportResponse(formatParam, {
+              count: Number.isFinite(count) ? count : 2,
+            }),
+            200,
+            undefined,
+            'req_uds_audit_export',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands/api/invoke') {
+          const invokeReq = parsedBody as InvokeApiHandRequest;
+          return jsonEnvelope(
+            makeApiResponseResult({
+              hand_id: invokeReq.hand_id ?? 'api-uds-1',
+              enclave: invokeReq.enclave ?? 'default',
+              method: invokeReq.request.method,
+              url: invokeReq.request.url,
+            }),
+            200,
+            undefined,
+            'req_uds_api_hand',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands/mcp/call') {
+          const mcpReq = parsedBody as CallMcpHandRequest;
+          return jsonEnvelope(
+            makeMcpToolCallResult({
+              hand_id: mcpReq.hand_id ?? 'mcp-uds-1',
+              tool_name: mcpReq.tool_name,
+            }),
+            200,
+            undefined,
+            'req_uds_mcp_hand',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands/desktop/action') {
+          const deskReq = parsedBody as RunDesktopActionRequest;
+          return jsonEnvelope(
+            makeDesktopActionResult(deskReq.action.kind, {
+              hand_id: deskReq.hand_id ?? 'desk-uds-1',
+            }),
+            200,
+            undefined,
+            'req_uds_desktop_hand',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/license/activate') {
+          const actReq = parsedBody as ActivateLicenseRequest;
+          if (actReq.license_key === 'EXPIRED-UDS') {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'INVALID_LICENSE',
+                  message: 'license expired on UDS',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_uds_invalid_lic' },
+              }),
+              { status: 401, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          return jsonEnvelope(
+            { ...makeLicenseResponse(), edition: 'cloud_hybrid' },
+            200,
+            undefined,
+            'req_uds_lic_activate',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/license/verify') {
+          return jsonEnvelope(
+            makeLicenseVerifyResponse({ edition: 'cloud_hybrid' }),
+            200,
+            undefined,
+            'req_uds_lic_verify',
+          );
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/rbac/status') {
+          return jsonEnvelope(
+            makeRbacStatusResponse({ mode: 'local_uid', enabled: false, token_count: 1 }),
+            200,
+            undefined,
+            'req_uds_rbac_status',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/rbac/tokens') {
+          const mintReq = parsedBody as MintRbacTokenRequest;
+          return jsonEnvelope(
+            makeMintTokenResponse({
+              principal: mintReq.principal,
+              role: mintReq.role,
+            }),
+            201,
+            undefined,
+            'req_uds_rbac_mint',
+          );
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/fleet/nodes') {
+          return jsonEnvelope(makeFleetSnapshot(), 200, undefined, 'req_uds_fleet_list');
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/fleet/nodes') {
+          const regReq = parsedBody as RegisterFleetNodeRequest;
+          return jsonEnvelope(
+            makeCloudNodeSpec(regReq.node_id, {
+              region: regReq.region,
+              endpoint_url: regReq.endpoint_url,
+              total_ram_mb: regReq.total_ram_mb,
+              max_hands: regReq.max_hands,
+            }),
+            201,
+            undefined,
+            'req_uds_fleet_register',
+          );
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/fleet/nodes/')) {
+          const nodeId = decodeURIComponent(url.pathname.slice('/v1/fleet/nodes/'.length));
+          const removed: RemoveFleetNodeResponse = { removed: true, node_id: nodeId };
+          return jsonEnvelope(removed, 200, undefined, 'req_uds_fleet_remove');
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/fleet/plan') {
+          return jsonEnvelope(makeFleetPlacementDecision(), 200, undefined, 'req_uds_fleet_plan');
         }
 
         const errEnvelope: ApiEnvelope<null> = {
@@ -3698,5 +5007,193 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
     } finally {
       bridgeServer.stop(true);
     }
+  });
+
+  test('SahasraClient({ socketPath }) executes ALL 15 Phase 4–7 endpoints over real UDS (+ path/query encoding, validation & error propagation)', async () => {
+    const client = new SahasraClient({
+      socketPath: tmpSockPath,
+      bearerToken: 'uds-phase7-token',
+    });
+
+    // Empty-segment client-side checks reject without hitting UDS
+    for (const invoke of [
+      () => client.resumeDagRun(''),
+      () => client.getEnclaveIsolation(''),
+      () => client.removeFleetNode(''),
+    ]) {
+      try {
+        await invoke();
+        throw new Error('Expected INVALID_CONFIG on empty segment');
+      } catch (err) {
+        expect(isSahasraApiError(err)).toBe(true);
+        if (isSahasraApiError(err)) {
+          expect(err.code).toBe('INVALID_CONFIG');
+          expect(err.httpStatus).toBe(0);
+        }
+      }
+    }
+    expect(udsObservedRequests).toHaveLength(0);
+
+    // 1. resumeDagRun (encoded runId)
+    const runId = 'dag/uds 01';
+    const resumed = await client.resumeDagRun(runId, { concurrency: 2 });
+    expect(resumed.run_id).toBe(runId);
+    expect(resumed.state).toBe('completed');
+    expect(resumed.nodes).toHaveLength(3);
+
+    // 2. getEngineMatrix
+    const engines = await client.getEngineMatrix();
+    expect(engines.default_eco_engine).toBe('native_http_eco');
+    expect(engines.entries).toHaveLength(3);
+
+    // 3. getEnclaveIsolation (encoded enclave)
+    const enclaveName = 'ops/uds enclave';
+    const isolation = await client.getEnclaveIsolation(enclaveName);
+    expect(isolation.enclave).toBe(enclaveName);
+    expect(isolation.host_capabilities.backend).toBe('mac_os_network_extension');
+    expect(isolation.l3_plan.enclave_name).toBe(enclaveName);
+
+    // 4. exportAudit (query encoding)
+    const auditExport = await client.exportAudit({
+      format: 'csv',
+      enclave: enclaveName,
+      limit: 10,
+    });
+    expect(auditExport.format).toBe('csv');
+    expect(auditExport.count).toBe(10);
+    expect(auditExport.chain_valid).toBe(true);
+
+    // 5. invokeApiHand
+    const apiRes = await client.invokeApiHand({
+      enclave: 'default',
+      hand_id: 'api-uds-1',
+      request: { method: 'GET', url: 'http://127.0.0.1:9000/health' },
+    });
+    expect(apiRes.hand_id).toBe('api-uds-1');
+    expect(apiRes.method).toBe('GET');
+    expect(apiRes.status_code).toBe(200);
+
+    // 6. callMcpHand
+    const mcpRes = await client.callMcpHand({
+      enclave: 'default',
+      hand_id: 'mcp-uds-1',
+      mock: true,
+      tool_name: 'search_docs',
+      arguments: { q: 'uds' },
+    });
+    expect(mcpRes.hand_id).toBe('mcp-uds-1');
+    expect(mcpRes.tool_name).toBe('search_docs');
+    expect(mcpRes.is_error).toBe(false);
+
+    // 7. runDesktopAction
+    const deskRes = await client.runDesktopAction({
+      enclave: 'supervised-ops',
+      hand_id: 'desk-uds-1',
+      approved: true,
+      use_mock: true,
+      action: { kind: 'list_windows' },
+    });
+    expect(deskRes.hand_id).toBe('desk-uds-1');
+    expect(deskRes.action_kind).toBe('list_windows');
+    expect(deskRes.windows).toHaveLength(1);
+
+    // 8. activateLicense
+    const licActive = await client.activateLicense({
+      license_key: 'SAHASRA-LIC-V1.CLOUD.UDS',
+    });
+    expect(licActive.valid).toBe(true);
+    expect(licActive.edition).toBe('cloud_hybrid');
+
+    // 9. verifyLicense
+    const licVerified = await client.verifyLicense({
+      license_key: 'SAHASRA-LIC-V1.CLOUD.UDS',
+    });
+    expect(licVerified.valid).toBe(true);
+    expect(licVerified.edition).toBe('cloud_hybrid');
+
+    // 10. getRbacStatus
+    const rbacStatus = await client.getRbacStatus();
+    expect(rbacStatus.mode).toBe('local_uid');
+    expect(rbacStatus.token_count).toBe(1);
+
+    // 11. mintRbacToken
+    const rbacToken = await client.mintRbacToken({
+      principal: 'uds-agent@example.com',
+      role: 'admin',
+      allowed_enclaves: ['default'],
+      ttl_secs: 3600,
+    });
+    expect(rbacToken.principal).toBe('uds-agent@example.com');
+    expect(rbacToken.role).toBe('admin');
+
+    // 12. getFleetSnapshot
+    const fleetSnap = await client.getFleetSnapshot();
+    expect(fleetSnap.total_nodes).toBe(2);
+    expect(fleetSnap.overflow_mode).toBe('cloud_on_pressure');
+
+    // 13. registerFleetNode
+    const fleetNode = await client.registerFleetNode({
+      node_id: 'uds-node-1',
+      region: 'us-west-2',
+      endpoint_url: 'https://uds-node-1.fleet.sahasra.internal:8443',
+      total_ram_mb: 16384,
+      max_hands: 32,
+    });
+    expect(fleetNode.node_id).toBe('uds-node-1');
+    expect(fleetNode.region).toBe('us-west-2');
+
+    // 14. removeFleetNode (encoded nodeId)
+    const encodedNodeId = 'pool/uds node#1';
+    const removedNode = await client.removeFleetNode(encodedNodeId);
+    expect(removedNode).toEqual({ removed: true, node_id: encodedNodeId });
+
+    // 15. planFleetPlacement
+    const plan = await client.planFleetPlacement({
+      enclave: 'default',
+      estimated_ram_mb: 256,
+      mode: 'cloud_on_pressure',
+      preferred_region: 'us-east-1',
+    });
+    expect(plan.target).toBe('cloud');
+    expect(plan.selected_node_id).toBe('node-us-east-1');
+
+    // Error propagation over real UDS on new endpoint (401 INVALID_LICENSE)
+    try {
+      await client.activateLicense({ license_key: 'EXPIRED-UDS' });
+      throw new Error('Expected UDS 401 INVALID_LICENSE');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_LICENSE');
+        expect(err.httpStatus).toBe(401);
+        expect(err.requestId).toBe('req_uds_invalid_lic');
+      }
+    }
+
+    expect(udsObservedRequests.map((r) => `${r.method} ${r.pathname}`)).toEqual([
+      `POST /v1/dags/runs/${encodeURIComponent(runId)}/resume`,
+      'GET /v1/engines',
+      `GET /v1/enclaves/${encodeURIComponent(enclaveName)}/isolation`,
+      'GET /v1/audit/export',
+      'POST /v1/hands/api/invoke',
+      'POST /v1/hands/mcp/call',
+      'POST /v1/hands/desktop/action',
+      'POST /v1/license/activate',
+      'POST /v1/license/verify',
+      'GET /v1/rbac/status',
+      'POST /v1/rbac/tokens',
+      'GET /v1/fleet/nodes',
+      'POST /v1/fleet/nodes',
+      `DELETE /v1/fleet/nodes/${encodeURIComponent(encodedNodeId)}`,
+      'POST /v1/fleet/plan',
+      'POST /v1/license/activate',
+    ]);
+    expect(udsObservedRequests.every((r) => r.auth === 'Bearer uds-phase7-token')).toBe(true);
+    expect(udsObservedRequests[0]?.body).toEqual({ concurrency: 2 });
+    expect(udsObservedRequests[3]?.searchParams).toEqual({
+      format: 'csv',
+      enclave: enclaveName,
+      limit: '10',
+    });
   });
 });

@@ -3,7 +3,7 @@
 Zero-dependency TypeScript SDK for the **Sahasra Control Plane** (`sahasrad`).
 
 - **Zero runtime npm dependencies** — pure TypeScript using Bun / Web standard `fetch`, `WebSocket`, `AbortController`, and `URL`.
-- **1:1 Rust wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), Phase 4–6 hibernation/migration/DAG/Multi-Cursor/proxy contracts, `v0.2.0-mvp` screencast/input/RAM Governor contracts, and `DaemonEvent` discriminated unions mirroring `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net`.
+- **1:1 Rust wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), Phase 4–7 hibernation/migration/DAG/Multi-Cursor/proxy/engine-matrix/L3-isolation/audit-export/multi-kind-Hands/licensing/RBAC/fleet contracts, `v0.2.0-mvp` screencast/input/RAM Governor contracts, and `DaemonEvent` discriminated unions mirroring `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, `sahasra-net`, and `sahasra-vault`.
 - **Dual transport** — native Unix Domain Socket (`~/.sahasra/sahasrad.sock` via Bun `fetch(..., { unix })`) and HTTP + Bearer token (`SAHASRA_DEBUG_HTTP` / remote control planes).
 - **Live WebSocket streams** — typed `AsyncIterable<DaemonEvent>` over `/v1/events` and `AsyncIterable<ScreencastWireFrame>` over `/v1/hands/{id}/stream` with clean `AbortSignal` and `break` teardown.
 
@@ -190,12 +190,77 @@ const enforced = await client.enforceGovernor({
 console.log(dryRun.evicted_hands, enforced.evicted_hands, enforced.enforcement_ms);
 ```
 
+## Phase 4–7 Ecosystem, Multi-Kind Hands, Isolation, RBAC & Fleet
+
+```ts
+import { createSahasraClient } from './src/index.ts';
+
+const client = createSahasraClient({
+  baseUrl: 'http://127.0.0.1:8787',
+  bearerToken: process.env.SAHASRA_TOKEN,
+});
+
+// 1. Resume checkpointed DAG runs, inspect Engine Matrix, Enclave L3 Isolation & Audit Chain Export
+const resumedDag = await client.resumeDagRun('dag_01', { concurrency: 4 });
+const engines = await client.getEngineMatrix();
+const isolation = await client.getEnclaveIsolation('default');
+const auditBundle = await client.exportAudit({ format: 'jsonl', enclave: 'default', limit: 100 });
+console.log(resumedDag.state, engines.default_eco_engine, isolation.host_capabilities.backend, auditBundle.chain_valid);
+
+// 2. Multi-Kind Hands: ApiHand (REST/GraphQL), McpHand, and DesktopHand
+const apiRes = await client.invokeApiHand({
+  enclave: 'default',
+  request: { method: 'GET', url: 'https://api.example.com/v1/status' },
+});
+const mcpRes = await client.callMcpHand({
+  enclave: 'default',
+  allowed_tools: ['search_docs'],
+  mock: true,
+  tool_name: 'search_docs',
+  arguments: { query: 'enclave isolation' },
+});
+const deskRes = await client.runDesktopAction({
+  enclave: 'supervised-ops',
+  approved: true,
+  use_mock: true,
+  action: { kind: 'list_windows' },
+});
+console.log(apiRes.status_code, mcpRes.is_error, deskRes.windows.length);
+
+// 3. Offline Ed25519 Licensing, Team RBAC & Cloud Hybrid Fleet Overflow
+const verify = await client.verifyLicense({ license_key: process.env.SAHASRA_LICENSE_KEY! });
+if (verify.valid) {
+  await client.activateLicense({ license_key: process.env.SAHASRA_LICENSE_KEY! });
+}
+const rbac = await client.getRbacStatus();
+const minted = await client.mintRbacToken({
+  principal: 'ci-runner@example.com',
+  role: 'operator',
+  allowed_enclaves: ['default'],
+  ttl_secs: 86_400,
+});
+await client.registerFleetNode({
+  node_id: 'node-us-east-1',
+  region: 'us-east-1',
+  endpoint_url: 'https://node-us-east-1.fleet.internal:8443',
+  total_ram_mb: 16_384,
+  max_hands: 32,
+});
+const fleet = await client.getFleetSnapshot();
+const plan = await client.planFleetPlacement({ estimated_ram_mb: 512, preferred_region: 'us-east-1' });
+await client.removeFleetNode('node-us-east-1');
+console.log(rbac.mode, minted.token_id, fleet.total_nodes, plan.target);
+```
+
 ## Client API Surface
 
 | Method | Endpoint | Return Type |
 | :--- | :--- | :--- |
 | `health(signal?)` | `GET /v1/health` | `HealthResponse` |
 | `license(signal?)` | `GET /v1/license` | `LicenseStatusResponse` |
+| `activateLicense(req, signal?)` | `POST /v1/license/activate` | `LicenseStatusResponse` |
+| `verifyLicense(req, signal?)` | `POST /v1/license/verify` | `LicenseVerifyResponse` |
+| `getEngineMatrix(signal?)` | `GET /v1/engines` | `EngineMatrixReport` |
 | `listHands(query?, signal?)` | `GET /v1/hands` | `HandSummary[]` |
 | `createHand(req, signal?)` | `POST /v1/hands` | `HandSummary` |
 | `getHand(handId, signal?)` | `GET /v1/hands/{id}` | `HandSummary` |
@@ -210,6 +275,9 @@ console.log(dryRun.evicted_hands, enforced.evicted_hands, enforced.enforcement_m
 | `migrateHand(handId, req, signal?)` | `POST /v1/hands/{id}/migrate` | `MigrationReport` |
 | `sendHandInput(handId, req, signal?)` | `POST /v1/hands/{id}/input` | `HumanInputResponse` |
 | `subscribeScreencast(handId, options?)` | `WS /v1/hands/{id}/stream` | `AsyncIterable<ScreencastWireFrame>` |
+| `invokeApiHand(req, signal?)` | `POST /v1/hands/api/invoke` | `ApiResponseResult` |
+| `callMcpHand(req, signal?)` | `POST /v1/hands/mcp/call` | `McpToolCallResult` |
+| `runDesktopAction(req, signal?)` | `POST /v1/hands/desktop/action` | `DesktopActionResult` |
 | `getGovernorStatus(signal?)` | `GET /v1/governor/status` | `RamGovernorStatus` |
 | `enforceGovernor(req?, signal?)` | `POST /v1/governor/enforce` | `RamGovernorEnforceResponse` |
 | `startSwarmRun(req, signal?)` | `POST /v1/swarms` | `SwarmRunStatus` |
@@ -219,14 +287,23 @@ console.log(dryRun.evicted_hands, enforced.evicted_hands, enforced.enforcement_m
 | `listDagRuns(signal?)` | `GET /v1/dags/runs` | `DagRunOutcome[]` |
 | `getDagRun(runId, signal?)` | `GET /v1/dags/runs/{id}` | `DagRunOutcome` |
 | `approveDagNode(runId, req, signal?)` | `POST /v1/dags/runs/{id}/approve` | `DagRunOutcome` |
+| `resumeDagRun(runId, req?, signal?)` | `POST /v1/dags/runs/{id}/resume` | `DagRunSummary` |
 | `createMultiCursorGroup(req, signal?)` | `POST /v1/multicursor/groups` | `MultiCursorGroupSummary` |
 | `listMultiCursorGroups(signal?)` | `GET /v1/multicursor/groups` | `MultiCursorGroupSummary[]` |
 | `broadcastMultiCursor(groupId, req, signal?)` | `POST /v1/multicursor/groups/{id}/broadcast` | `BroadcastReceipt` |
 | `startEnclaveProxy(enclave, req?, signal?)` | `POST /v1/enclaves/{name}/proxy/start` | `EnclaveProxyStatus` |
 | `stopEnclaveProxy(enclave, signal?)` | `POST /v1/enclaves/{name}/proxy/stop` | `EnclaveProxyStatus` |
 | `getEnclaveProxyStatus(enclave, signal?)` | `GET /v1/enclaves/{name}/proxy/status` | `EnclaveProxyStatus` |
+| `getEnclaveIsolation(enclave, signal?)` | `GET /v1/enclaves/{name}/isolation` | `EnclaveIsolationReport` |
+| `getRbacStatus(signal?)` | `GET /v1/rbac/status` | `RbacStatusResponse` |
+| `mintRbacToken(req, signal?)` | `POST /v1/rbac/tokens` | `MintTokenResponse` |
+| `getFleetSnapshot(signal?)` | `GET /v1/fleet/nodes` | `FleetSnapshot` |
+| `registerFleetNode(req, signal?)` | `POST /v1/fleet/nodes` | `CloudNodeSpec` |
+| `removeFleetNode(nodeId, signal?)` | `DELETE /v1/fleet/nodes/{id}` | `RemoveFleetNodeResponse` |
+| `planFleetPlacement(req, signal?)` | `POST /v1/fleet/plan` | `FleetPlacementDecision` |
 | `shutdownDaemon(req?, signal?)` | `POST /v1/shutdown` | `ShutdownDaemonResponse` |
 | `listAudit(query?, signal?)` | `GET /v1/audit` | `AuditRecord[]` |
+| `exportAudit(query?, signal?)` | `GET /v1/audit/export` | `AuditExportResponse` |
 | `subscribeEvents(options?)` | `WS /v1/events` | `AsyncIterable<DaemonEvent>` |
 
 Every HTTP method accepts an optional trailing `AbortSignal` or `{ signal?, timeoutMs?, headers? }`.

@@ -8,7 +8,14 @@ from typing import Any, Optional, Union
 from .client import (
     _build_act_payload,
     _build_broadcast_multicursor_payload,
+    _build_call_mcp_hand_payload,
     _build_create_multicursor_payload,
+    _build_invoke_api_hand_payload,
+    _build_license_key_payload,
+    _build_mint_rbac_token_payload,
+    _build_plan_fleet_placement_payload,
+    _build_register_fleet_node_payload,
+    _build_run_desktop_action_payload,
     _build_start_proxy_payload,
     _expect_mapping,
     _merge_ws_headers,
@@ -24,9 +31,17 @@ from .transport import (
     resolve_transport_config,
 )
 from .types import (
+    ActivateLicenseRequest,
     ActRequest,
     ActResponse,
+    ApiRequestSpec,
+    ApiResponseResult,
+    AuditExportFormat,
+    AuditExportResponse,
     AuditRecord,
+    CallMcpHandRequest,
+    CloudNodeHealth,
+    CloudNodeSpec,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DaemonEvent,
@@ -34,28 +49,46 @@ from .types import (
     DagNodeSpec,
     DagRunRequest,
     DagRunSummary,
+    DesktopActionResult,
     EnclaveConfig,
+    EnclaveIsolationReport,
     EnclaveProxyStatus,
+    EngineMatrixReport,
+    FleetPlacementDecision,
+    FleetSnapshot,
     HandSummary,
     HealthResponse,
     HibernateRequest,
     HibernateResponse,
     HumanInputRequest,
     HumanInputResponse,
+    InvokeApiHandRequest,
     LicenseStatusResponse,
+    LicenseVerifyResponse,
+    McpToolCallResult,
     MigrateRequest,
     MigrationReport,
+    MintRbacTokenRequest,
+    MintTokenResponse,
     MultiCursorBroadcastRequest,
     MultiCursorBroadcastSummary,
     MultiCursorFollowerSpec,
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    OverflowMode,
+    PlanFleetPlacementRequest,
     RamGovernorEnforceRequest,
     RamGovernorEnforceResponse,
     RamGovernorStatus,
+    RbacRole,
+    RbacStatusResponse,
+    RegisterFleetNodeRequest,
+    RemoveFleetNodeResponse,
+    ResumeDagRunRequest,
     ResumeRequest,
     ResumeResponse,
+    RunDesktopActionRequest,
     ScreencastWireFrame,
     ShutdownRequest,
     ShutdownResponse,
@@ -66,6 +99,7 @@ from .types import (
     SwarmTaskSpec,
     TakeoverRequest,
     TakeoverResponse,
+    VerifyLicenseRequest,
 )
 from .ws import async_subscribe_events as _ws_async_subscribe_events
 from .ws import async_subscribe_screencast as _ws_async_subscribe_screencast
@@ -127,6 +161,35 @@ class AsyncSahasraClient:
         data = await self._transport.request("GET", "/v1/license")
         return LicenseStatusResponse.from_dict(_expect_mapping(data, "GET /v1/license"))
 
+    async def activate_license(
+        self,
+        license_key: Union[str, ActivateLicenseRequest, Mapping[str, Any]],
+    ) -> LicenseStatusResponse:
+        """``POST /v1/license/activate`` — Activates an offline Ed25519 license key."""
+        payload = _build_license_key_payload(license_key)
+        data = await self._transport.request(
+            "POST", "/v1/license/activate", body=payload
+        )
+        return LicenseStatusResponse.from_dict(
+            _expect_mapping(data, "POST /v1/license/activate")
+        )
+
+    async def verify_license(
+        self,
+        license_key: Union[str, VerifyLicenseRequest, Mapping[str, Any]],
+    ) -> LicenseVerifyResponse:
+        """``POST /v1/license/verify`` — Verifies a license key without persisting it."""
+        payload = _build_license_key_payload(license_key)
+        data = await self._transport.request("POST", "/v1/license/verify", body=payload)
+        return LicenseVerifyResponse.from_dict(
+            _expect_mapping(data, "POST /v1/license/verify")
+        )
+
+    async def get_engine_matrix(self) -> EngineMatrixReport:
+        """``GET /v1/engines`` — Probes the host Multi-Engine Capability Matrix."""
+        data = await self._transport.request("GET", "/v1/engines")
+        return EngineMatrixReport.from_dict(_expect_mapping(data, "GET /v1/engines"))
+
     async def list_enclaves(self) -> list[EnclaveConfig]:
         """``GET /v1/enclaves`` — Lists configured Enclave security policies."""
         data = await self._transport.request("GET", "/v1/enclaves")
@@ -135,6 +198,13 @@ class AsyncSahasraClient:
             EnclaveConfig.from_dict(_expect_mapping(item, "GET /v1/enclaves"))
             for item in items
         ]
+
+    async def get_enclave_isolation(self, enclave: str) -> EnclaveIsolationReport:
+        """``GET /v1/enclaves/{name}/isolation`` — Retrieves L1/L2/L3 isolation probes, preflight, and plan."""
+        encoded = encode_path_segment(enclave, "enclave")
+        path = f"/v1/enclaves/{encoded}/isolation"
+        data = await self._transport.request("GET", path)
+        return EnclaveIsolationReport.from_dict(_expect_mapping(data, f"GET {path}"))
 
     # ------------------------------------------------------------------
     # Hands lifecycle, navigation, snapshot, actions, takeover & migration
@@ -346,6 +416,82 @@ class AsyncSahasraClient:
         return HumanInputResponse.from_dict(_expect_mapping(data, f"POST {path}"))
 
     # ------------------------------------------------------------------
+    # Multi-Kind Hands (API, MCP, Desktop)
+    # ------------------------------------------------------------------
+
+    async def invoke_api_hand(
+        self,
+        request: Union[InvokeApiHandRequest, ApiRequestSpec, Mapping[str, Any]],
+        *,
+        enclave: Optional[str] = None,
+        hand_id: Optional[str] = None,
+    ) -> ApiResponseResult:
+        """``POST /v1/hands/api/invoke`` — Executes an Enclave-governed REST/GraphQL API request."""
+        payload = _build_invoke_api_hand_payload(
+            request,
+            enclave=enclave,
+            hand_id=hand_id,
+        )
+        data = await self._transport.request(
+            "POST", "/v1/hands/api/invoke", body=payload
+        )
+        return ApiResponseResult.from_dict(
+            _expect_mapping(data, "POST /v1/hands/api/invoke")
+        )
+
+    async def call_mcp_hand(
+        self,
+        tool_name: Union[str, CallMcpHandRequest, Mapping[str, Any]],
+        arguments: Any = None,
+        *,
+        enclave: Optional[str] = None,
+        hand_id: Optional[str] = None,
+        server_command: Optional[str] = None,
+        server_args: Optional[Sequence[str]] = None,
+        allowed_tools: Optional[Sequence[str]] = None,
+        mock: Optional[bool] = None,
+    ) -> McpToolCallResult:
+        """``POST /v1/hands/mcp/call`` — Invokes a tool on an external Enclave-governed MCP server."""
+        payload = _build_call_mcp_hand_payload(
+            tool_name,
+            arguments,
+            enclave=enclave,
+            hand_id=hand_id,
+            server_command=server_command,
+            server_args=server_args,
+            allowed_tools=allowed_tools,
+            mock=mock,
+        )
+        data = await self._transport.request("POST", "/v1/hands/mcp/call", body=payload)
+        return McpToolCallResult.from_dict(
+            _expect_mapping(data, "POST /v1/hands/mcp/call")
+        )
+
+    async def run_desktop_action(
+        self,
+        action: Union[RunDesktopActionRequest, Mapping[str, Any]],
+        *,
+        enclave: Optional[str] = None,
+        hand_id: Optional[str] = None,
+        approved: Optional[bool] = None,
+        use_mock: Optional[bool] = None,
+    ) -> DesktopActionResult:
+        """``POST /v1/hands/desktop/action`` — Executes a supervised OS desktop GUI inspection/action."""
+        payload = _build_run_desktop_action_payload(
+            action,
+            enclave=enclave,
+            hand_id=hand_id,
+            approved=approved,
+            use_mock=use_mock,
+        )
+        data = await self._transport.request(
+            "POST", "/v1/hands/desktop/action", body=payload
+        )
+        return DesktopActionResult.from_dict(
+            _expect_mapping(data, "POST /v1/hands/desktop/action")
+        )
+
+    # ------------------------------------------------------------------
     # Swarms
     # ------------------------------------------------------------------
 
@@ -466,6 +612,19 @@ class AsyncSahasraClient:
                 note=note,
             ).to_dict()
 
+        data = await self._transport.request("POST", path, body=payload)
+        return DagRunSummary.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    async def resume_dag_run(
+        self,
+        run_id: str,
+        *,
+        concurrency: Optional[int] = None,
+    ) -> DagRunSummary:
+        """``POST /v1/dags/runs/{id}/resume`` — Resumes a paused or checkpointed DAG run."""
+        encoded = encode_path_segment(run_id, "run_id")
+        path = f"/v1/dags/runs/{encoded}/resume"
+        payload = ResumeDagRunRequest(concurrency=concurrency).to_dict()
         data = await self._transport.request("POST", path, body=payload)
         return DagRunSummary.from_dict(_expect_mapping(data, f"POST {path}"))
 
@@ -629,6 +788,128 @@ class AsyncSahasraClient:
             AuditRecord.from_dict(_expect_mapping(item, "GET /v1/audit"))
             for item in items
         ]
+
+    async def export_audit(
+        self,
+        *,
+        format: AuditExportFormat = "jsonl",
+        enclave: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> AuditExportResponse:
+        """``GET /v1/audit/export`` — Exports tamper-evident SHA-256 hash-chained audit logs."""
+        query: dict[str, Any] = {"format": format}
+        if enclave is not None:
+            query["enclave"] = enclave
+        if limit is not None:
+            query["limit"] = limit
+
+        data = await self._transport.request("GET", "/v1/audit/export", query=query)
+        return AuditExportResponse.from_dict(
+            _expect_mapping(data, "GET /v1/audit/export")
+        )
+
+    # ------------------------------------------------------------------
+    # Team RBAC & Cloud Hybrid Fleet
+    # ------------------------------------------------------------------
+
+    async def get_rbac_status(self) -> RbacStatusResponse:
+        """``GET /v1/rbac/status`` — Retrieves Team RBAC mode, token count, and caller roles."""
+        data = await self._transport.request("GET", "/v1/rbac/status")
+        return RbacStatusResponse.from_dict(
+            _expect_mapping(data, "GET /v1/rbac/status")
+        )
+
+    async def mint_rbac_token(
+        self,
+        principal: Union[str, MintRbacTokenRequest, Mapping[str, Any]],
+        role: RbacRole = "operator",
+        *,
+        allowed_enclaves: Optional[Sequence[str]] = None,
+        ttl_secs: Optional[int] = None,
+    ) -> MintTokenResponse:
+        """``POST /v1/rbac/tokens`` — Mints a scoped SHA-256 RBAC bearer token."""
+        payload = _build_mint_rbac_token_payload(
+            principal,
+            role,
+            allowed_enclaves=allowed_enclaves,
+            ttl_secs=ttl_secs,
+        )
+        data = await self._transport.request("POST", "/v1/rbac/tokens", body=payload)
+        return MintTokenResponse.from_dict(
+            _expect_mapping(data, "POST /v1/rbac/tokens")
+        )
+
+    async def get_fleet_snapshot(self) -> FleetSnapshot:
+        """``GET /v1/fleet/nodes`` — Retrieves Cloud Hybrid fleet capacity and node telemetry."""
+        data = await self._transport.request("GET", "/v1/fleet/nodes")
+        return FleetSnapshot.from_dict(_expect_mapping(data, "GET /v1/fleet/nodes"))
+
+    async def register_fleet_node(
+        self,
+        node: Union[
+            None,
+            str,
+            RegisterFleetNodeRequest,
+            CloudNodeSpec,
+            Mapping[str, Any],
+        ] = None,
+        *,
+        node_id: Optional[str] = None,
+        region: Optional[str] = None,
+        endpoint_url: Optional[str] = None,
+        total_ram_mb: Optional[int] = None,
+        max_hands: Optional[int] = None,
+        used_ram_mb: Optional[int] = None,
+        active_hands: Optional[int] = None,
+        supported_engines: Optional[Sequence[str]] = None,
+        health: Optional[CloudNodeHealth] = None,
+        labels: Optional[Mapping[str, str]] = None,
+    ) -> CloudNodeSpec:
+        """``POST /v1/fleet/nodes`` — Registers or updates a Cloud Hybrid worker node."""
+        payload = _build_register_fleet_node_payload(
+            node,
+            node_id=node_id,
+            region=region,
+            endpoint_url=endpoint_url,
+            total_ram_mb=total_ram_mb,
+            max_hands=max_hands,
+            used_ram_mb=used_ram_mb,
+            active_hands=active_hands,
+            supported_engines=supported_engines,
+            health=health,
+            labels=labels,
+        )
+        data = await self._transport.request("POST", "/v1/fleet/nodes", body=payload)
+        return CloudNodeSpec.from_dict(_expect_mapping(data, "POST /v1/fleet/nodes"))
+
+    async def remove_fleet_node(self, node_id: str) -> RemoveFleetNodeResponse:
+        """``DELETE /v1/fleet/nodes/{id}`` — Removes a registered Cloud Hybrid worker node."""
+        encoded = encode_path_segment(node_id, "node_id")
+        path = f"/v1/fleet/nodes/{encoded}"
+        data = await self._transport.request("DELETE", path)
+        return RemoveFleetNodeResponse.from_dict(
+            _expect_mapping(data, f"DELETE {path}")
+        )
+
+    async def plan_fleet_placement(
+        self,
+        estimated_ram_mb: Union[int, PlanFleetPlacementRequest, Mapping[str, Any]],
+        *,
+        enclave: Optional[str] = None,
+        mode: Optional[OverflowMode] = None,
+        preferred_region: Optional[str] = None,
+    ) -> FleetPlacementDecision:
+        """``POST /v1/fleet/plan`` — Evaluates deterministic local vs. cloud placement."""
+        payload = _build_plan_fleet_placement_payload(
+            estimated_ram_mb,
+            enclave=enclave,
+            mode=mode,
+            preferred_region=preferred_region,
+        )
+        data = await self._transport.request("POST", "/v1/fleet/plan", body=payload)
+        return FleetPlacementDecision.from_dict(
+            _expect_mapping(data, "POST /v1/fleet/plan")
+        )
 
     async def shutdown_daemon(
         self,
