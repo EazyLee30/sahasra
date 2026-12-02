@@ -1,5 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 19 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 21 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -17,9 +17,10 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 
 use crate::cli::McpClientKind;
 use crate::client::{
-    ApiHttpMethod, ApiRequestSpec, CreateScheduleRequestDto, DaemonClient, DagApproveRequest,
-    DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, WatchActionStepDto, WatchConditionDto,
-    WatchTriggerDto,
+    ApiHttpMethod, ApiRequestSpec, ConfigReloadRequest, CreateScheduleRequestDto, DaemonClient,
+    DagApproveRequest, DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, OtaApplyRequest,
+    OtaChannelDto, OtaCheckRequest, OtaStageRequest, ProtocolActionDto, ProtocolProbeDto,
+    ScheduleExecutionProfileDto, WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
 };
 use crate::error::CliError;
 
@@ -53,8 +54,11 @@ pub const PHASE7_TOOL_NAMES: [&str; 5] = [
     "sahasra_schedule_watch",
 ];
 
-/// Canonical names of all 19 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 5 Phase 7).
-pub const ALL_TOOL_NAMES: [&str; 19] = [
+/// Canonical names of the 2 Wave E OTA update & hot-reload system MCP tools.
+pub const WAVE_E_TOOL_NAMES: [&str; 2] = ["sahasra_system_update", "sahasra_system_reload"];
+
+/// Canonical names of all 21 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E).
+pub const ALL_TOOL_NAMES: [&str; 21] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -74,6 +78,8 @@ pub const ALL_TOOL_NAMES: [&str; 19] = [
     "sahasra_api_invoke",
     "sahasra_fleet_status",
     "sahasra_schedule_watch",
+    "sahasra_system_update",
+    "sahasra_system_reload",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -351,6 +357,8 @@ async fn handle_tools_call(
         "sahasra_api_invoke" => call_sahasra_api_invoke(&args, config, client).await,
         "sahasra_fleet_status" => call_sahasra_fleet_status(client).await,
         "sahasra_schedule_watch" => call_sahasra_schedule_watch(&args, config, client).await,
+        "sahasra_system_update" => call_sahasra_system_update(&args, client).await,
+        "sahasra_system_reload" => call_sahasra_system_reload(&args, client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -1391,6 +1399,11 @@ async fn call_sahasra_schedule_watch(
         })
         .unwrap_or_default();
 
+    let execution_profile = parse_mcp_execution_profile(args)?;
+    let calibrate_server_clock = parse_optional_bool(args, "calibrate_server_clock")?;
+    let protocol_probe = parse_mcp_protocol_probe(args.get("protocol_probe"))?;
+    let protocol_action = parse_mcp_protocol_action(args.get("protocol_action"))?;
+
     let req = CreateScheduleRequestDto {
         name,
         enclave: Some(enclave),
@@ -1409,12 +1422,268 @@ async fn call_sahasra_schedule_watch(
             .and_then(Value::as_bool)
             .unwrap_or(true),
         captcha_guard_keywords: Vec::new(),
+        execution_profile,
+        calibrate_server_clock,
+        protocol_probe,
+        protocol_action,
     };
     let created = client
         .create_schedule(&req)
         .await
         .map_err(|err| cli_error_to_mcp(&err, None))?;
     serde_json::to_value(created).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+fn parse_mcp_execution_profile(
+    args: &Value,
+) -> Result<Option<ScheduleExecutionProfileDto>, McpToolErrorPayload> {
+    let Some(raw) = args.get("execution_profile").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(profile_str) = raw.as_str() else {
+        return Err(invalid_arg_error(
+            "`execution_profile` must be one of `standard_browser`, `turbo_browser`, or `hybrid_protocol`",
+            None,
+        ));
+    };
+    match profile_str.trim().to_ascii_lowercase().as_str() {
+        "standard_browser" | "standard" => Ok(Some(ScheduleExecutionProfileDto::StandardBrowser)),
+        "turbo_browser" | "turbo" => Ok(Some(ScheduleExecutionProfileDto::TurboBrowser)),
+        "hybrid_protocol" | "hybrid" => Ok(Some(ScheduleExecutionProfileDto::HybridProtocol)),
+        other => Err(invalid_arg_error(
+            &format!(
+                "invalid `execution_profile` `{other}`; expected `standard_browser`, `turbo_browser`, or `hybrid_protocol`"
+            ),
+            None,
+        )),
+    }
+}
+
+fn parse_mcp_protocol_probe(
+    raw: Option<&Value>,
+) -> Result<Option<ProtocolProbeDto>, McpToolErrorPayload> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !val.is_object() {
+        return Err(invalid_arg_error(
+            "`protocol_probe` must be a JSON object with a non-empty `url` field",
+            None,
+        ));
+    }
+    let url = required_str(val, "url", None)?.trim().to_owned();
+    let method = parse_optional_trimmed_str(val, "method", None)?;
+    let headers = parse_mcp_headers(val.get("headers"), None)?;
+    let match_json_path = parse_optional_trimmed_str(val, "match_json_path", None)?;
+    let match_contains = parse_optional_trimmed_str(val, "match_contains", None)?;
+    let absent_contains = parse_optional_trimmed_str(val, "absent_contains", None)?;
+    let respect_etag = parse_optional_bool(val, "respect_etag")?;
+
+    Ok(Some(ProtocolProbeDto {
+        url,
+        method,
+        headers,
+        match_json_path,
+        match_contains,
+        absent_contains,
+        respect_etag,
+    }))
+}
+
+fn parse_mcp_protocol_action(
+    raw: Option<&Value>,
+) -> Result<Option<ProtocolActionDto>, McpToolErrorPayload> {
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    if !val.is_object() {
+        return Err(invalid_arg_error(
+            "`protocol_action` must be a JSON object with a non-empty `url` field",
+            None,
+        ));
+    }
+    let url = required_str(val, "url", None)?.trim().to_owned();
+    let method = parse_optional_trimmed_str(val, "method", None)?;
+    let headers = parse_mcp_headers(val.get("headers"), None)?;
+    let body = match val.get("body") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(invalid_arg_error(
+                "`protocol_action.body` must be a string",
+                None,
+            ));
+        }
+    };
+    let extract_checkout_url_json_path =
+        parse_optional_trimmed_str(val, "extract_checkout_url_json_path", None)?;
+    let extract_order_id_json_path =
+        parse_optional_trimmed_str(val, "extract_order_id_json_path", None)?;
+    let expected_status_min = parse_optional_http_status(val, "expected_status_min")?;
+    let expected_status_max = parse_optional_http_status(val, "expected_status_max")?;
+
+    Ok(Some(ProtocolActionDto {
+        url,
+        method,
+        headers,
+        body,
+        extract_checkout_url_json_path,
+        extract_order_id_json_path,
+        expected_status_min,
+        expected_status_max,
+    }))
+}
+
+fn parse_optional_bool(args: &Value, field: &str) -> Result<Option<bool>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| invalid_arg_error(&format!("`{field}` must be a boolean"), None)),
+    }
+}
+
+fn parse_optional_http_status(
+    args: &Value,
+    field: &str,
+) -> Result<Option<u16>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| u16::try_from(v).ok())
+                .filter(|&code| (100..=599).contains(&code))
+                .ok_or_else(|| {
+                    invalid_arg_error(
+                        &format!("`{field}` must be an HTTP status integer between 100 and 599"),
+                        None,
+                    )
+                })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
+async fn call_sahasra_system_update(
+    args: &Value,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let action = required_str(args, "action", None)?
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "status" => {
+            let status = client
+                .ota_status()
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(status).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "check" => {
+            let channel = parse_mcp_ota_channel(args)?;
+            let manifest_url = parse_optional_trimmed_str(args, "manifest_url", None)?;
+            let resp = client
+                .ota_check(&OtaCheckRequest {
+                    channel,
+                    manifest_url,
+                })
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "stage" => {
+            let version = parse_optional_trimmed_str(args, "version", None)?;
+            let artifact_url = parse_optional_trimmed_str(args, "artifact_url", None)?;
+            let sha256 = parse_optional_trimmed_str(args, "sha256", None)?;
+            let signature_b64 = match parse_optional_trimmed_str(args, "signature_b64", None)? {
+                Some(sig) => Some(sig),
+                None => parse_optional_trimmed_str(args, "signature", None)?,
+            };
+            let manifest_url = parse_optional_trimmed_str(args, "manifest_url", None)?;
+            let public_key_b64 = match parse_optional_trimmed_str(args, "public_key_b64", None)? {
+                Some(pk) => Some(pk),
+                None => parse_optional_trimmed_str(args, "public_key", None)?,
+            };
+            let resp = client
+                .ota_stage(&OtaStageRequest {
+                    version,
+                    artifact_url,
+                    sha256,
+                    signature_b64,
+                    manifest_url,
+                    public_key_b64,
+                })
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "apply" => {
+            let defer_while_busy = parse_optional_bool(args, "defer_while_busy")?;
+            let force = parse_optional_bool(args, "force")?;
+            let dry_run = parse_optional_bool(args, "dry_run")?;
+            let resp = client
+                .ota_apply(&OtaApplyRequest {
+                    defer_while_busy,
+                    force,
+                    dry_run,
+                })
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "rollback" => {
+            let resp = client
+                .ota_rollback()
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        other => Err(invalid_arg_error(
+            &format!(
+                "invalid `action` `{other}`; expected `status`, `check`, `stage`, `apply`, or `rollback`"
+            ),
+            None,
+        )),
+    }
+}
+
+fn parse_mcp_ota_channel(args: &Value) -> Result<Option<OtaChannelDto>, McpToolErrorPayload> {
+    let Some(raw) = args.get("channel").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(channel_str) = raw.as_str() else {
+        return Err(invalid_arg_error(
+            "`channel` must be one of `stable`, `beta`, or `nightly`",
+            None,
+        ));
+    };
+    match channel_str.trim().to_ascii_lowercase().as_str() {
+        "stable" => Ok(Some(OtaChannelDto::Stable)),
+        "beta" => Ok(Some(OtaChannelDto::Beta)),
+        "nightly" => Ok(Some(OtaChannelDto::Nightly)),
+        other => Err(invalid_arg_error(
+            &format!("invalid `channel` `{other}`; expected `stable`, `beta`, or `nightly`"),
+            None,
+        )),
+    }
+}
+
+async fn call_sahasra_system_reload(
+    args: &Value,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let config_path = parse_optional_trimmed_str(args, "config_path", None)?;
+    let enclaves_dir = parse_optional_trimmed_str(args, "enclaves_dir", None)?;
+    let resp = client
+        .system_reload(&ConfigReloadRequest {
+            config_path,
+            enclaves_dir,
+        })
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
 fn parse_mcp_headers(
@@ -1776,13 +2045,92 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     defs
 }
 
-/// Returns the JSON Schema definitions for all 18 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 4 Phase 7).
+/// Returns the JSON Schema definitions for all 21 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E).
 pub fn all_tool_definitions() -> Vec<Value> {
     let mut defs = mvp_tool_definitions();
     defs.extend(phase456_tool_definitions());
     defs.extend(phase7_tool_definitions());
+    defs.extend(wave_e_tool_definitions());
     defs
+}
+
+fn wave_e_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "sahasra_system_update",
+            "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, or roll back zero-disruption OTA updates for sahasrad.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "check", "stage", "apply", "rollback"],
+                        "description": "OTA lifecycle operation to execute"
+                    },
+                    "channel": {
+                        "type": "string",
+                        "enum": ["stable", "beta", "nightly"],
+                        "description": "Release channel for `check` (`stable`, `beta`, or `nightly`)"
+                    },
+                    "manifest_url": {
+                        "type": "string",
+                        "description": "Optional custom release manifest URL for `check` or `stage`"
+                    },
+                    "version": {
+                        "type": "string",
+                        "description": "Target release version string for `stage`"
+                    },
+                    "artifact_url": {
+                        "type": "string",
+                        "description": "Direct release artifact URL for `stage`"
+                    },
+                    "sha256": {
+                        "type": "string",
+                        "description": "Expected SHA-256 hex digest for `stage`"
+                    },
+                    "signature_b64": {
+                        "type": "string",
+                        "description": "Base64-encoded Ed25519 signature for `stage`"
+                    },
+                    "public_key_b64": {
+                        "type": "string",
+                        "description": "Optional Base64-encoded Ed25519 verifying key for `stage`"
+                    },
+                    "defer_while_busy": {
+                        "type": "boolean",
+                        "description": "Defer binary swap while Hands or Watchers are busy (`apply`)"
+                    },
+                    "force": {
+                        "type": "boolean",
+                        "description": "Force immediate swap even when busy sessions exist (`apply`)"
+                    },
+                    "dry_run": {
+                        "type": "boolean",
+                        "description": "Validate staged artifact and checkpoints without swapping (`apply`)"
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+        json!({
+            "name": "sahasra_system_reload",
+            "description": "Hot-reload sahasrad runtime config and Enclave profiles without disrupting active Hands.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "config_path": {
+                        "type": "string",
+                        "description": "Optional path to config.toml to hot-reload"
+                    },
+                    "enclaves_dir": {
+                        "type": "string",
+                        "description": "Optional directory of Enclave .toml profiles to hot-reload"
+                    }
+                }
+            }
+        }),
+    ]
 }
 
 fn phase7_tool_definitions() -> Vec<Value> {
@@ -1888,7 +2236,7 @@ fn phase7_tool_definitions() -> Vec<Value> {
 fn schedule_watch_tool_definition() -> Value {
     json!({
         "name": "sahasra_schedule_watch",
-        "description": "Start a scheduled countdown or low-RAM Eco restock watch-and-order task that halts at CAPTCHA/verification or checkout and hands off via zero-restart Takeover for human payment.",
+        "description": "Start a scheduled countdown, turbo browser, or hybrid protocol watch-and-order task that halts at CAPTCHA/verification or checkout and hands off via zero-restart Takeover for human payment.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -1907,7 +2255,54 @@ fn schedule_watch_tool_definition() -> Value {
                     "items": { "type": "string" },
                     "description": "Ordered pre-payment button/link texts to click before pausing for human payment"
                 },
-                "notify_desktop": { "type": "boolean", "description": "Send OS desktop notification on human handoff (default true)" }
+                "notify_desktop": { "type": "boolean", "description": "Send OS desktop notification on human handoff (default true)" },
+                "execution_profile": {
+                    "type": "string",
+                    "enum": ["standard_browser", "turbo_browser", "hybrid_protocol"],
+                    "default": "standard_browser",
+                    "description": "Execution profile (`standard_browser`, `turbo_browser`, or `hybrid_protocol`)"
+                },
+                "calibrate_server_clock": {
+                    "type": "boolean",
+                    "description": "Calibrate target server HTTP Date clock offset ahead of trigger dispatch"
+                },
+                "protocol_probe": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Lightweight HTTP/JSON availability probe endpoint URL" },
+                        "method": { "type": "string", "description": "Optional HTTP method (default GET)" },
+                        "headers": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "Optional probe HTTP headers"
+                        },
+                        "match_json_path": { "type": "string", "description": "Optional dot-delimited JSON path to evaluate" },
+                        "match_contains": { "type": "string", "description": "Match when response contains this substring" },
+                        "absent_contains": { "type": "string", "description": "Match when response omits this substring" },
+                        "respect_etag": { "type": "boolean", "description": "Honor ETag / If-None-Match caching during polling" }
+                    },
+                    "required": ["url"],
+                    "description": "Optional protocol-level availability probe for `hybrid_protocol` watches"
+                },
+                "protocol_action": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "Protocol action endpoint URL executed when trigger matches" },
+                        "method": { "type": "string", "description": "Optional HTTP method (default POST)" },
+                        "headers": {
+                            "type": "object",
+                            "additionalProperties": { "type": "string" },
+                            "description": "Optional action HTTP headers"
+                        },
+                        "body": { "type": "string", "description": "Optional raw request body payload" },
+                        "extract_checkout_url_json_path": { "type": "string", "description": "Optional dot-delimited JSON path extracting checkout URL" },
+                        "extract_order_id_json_path": { "type": "string", "description": "Optional dot-delimited JSON path extracting order ID" },
+                        "expected_status_min": { "type": "integer", "minimum": 100, "maximum": 599, "description": "Optional minimum expected HTTP status code" },
+                        "expected_status_max": { "type": "integer", "minimum": 100, "maximum": 599, "description": "Optional maximum expected HTTP status code" }
+                    },
+                    "required": ["url"],
+                    "description": "Optional protocol-level pre-payment action for `hybrid_protocol` watches"
+                }
             },
             "required": ["url"]
         }

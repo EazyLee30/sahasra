@@ -27,14 +27,16 @@ use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
     DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
     FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
-    RbacCommand, RbacMintArgs, ScheduleCommand, StartArgs, SwarmArgs, SyncCommand, WatchArgs,
+    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, StartArgs, SwarmArgs, SyncCommand,
+    UpdateCommand, WatchArgs,
 };
 use crate::client::{
-    ApiRequestSpec, CompleteScheduleRequestDto, CreateScheduleRequestDto, CreateSyncGroupRequest,
-    DaemonClient, DagApproveRequest, DagRunRequest, DesktopAction, DesktopActionRequest,
-    FleetPlanRequest, InvokeApiHandRequest, LicenseVerifyResponse, MigrateHandRequest,
-    MintTokenRequest, RegisterFleetNodeRequest, ResumeRequest, SyncBroadcastRequest,
-    WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
+    ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
+    CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest, DesktopAction,
+    DesktopActionRequest, FleetPlanRequest, InvokeApiHandRequest, LicenseVerifyResponse,
+    MigrateHandRequest, MintTokenRequest, OtaApplyRequest, OtaCheckRequest, OtaStageRequest,
+    ProtocolActionDto, ProtocolProbeDto, RegisterFleetNodeRequest, ResumeRequest,
+    SyncBroadcastRequest, WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
 };
 use crate::enclave_exec::ShellKind;
 use crate::error::{
@@ -472,8 +474,10 @@ async fn execute_daemon_command(
         Command::Desktop(args) => execute_desktop_command(args, client, out_cfg).await,
         Command::Fleet(args) => execute_fleet_command(args.command, client, out_cfg).await,
         Command::Rbac(args) => execute_rbac_command(args.command, client, out_cfg).await,
-        Command::Watch(args) => execute_watch_command(args, client, out_cfg).await,
+        Command::Watch(args) => execute_watch_command(*args, client, out_cfg).await,
         Command::Schedule(args) => execute_schedule_command(args.command, client, out_cfg).await,
+        Command::Update(args) => execute_update_command(args.command, client, out_cfg).await,
+        Command::Reload(args) => execute_reload_command(args, client, out_cfg).await,
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
@@ -913,20 +917,32 @@ async fn execute_api_command(
 }
 
 fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    parse_cli_headers_for_flag(
+        raw_headers,
+        "`--header`",
+        "Example: `-H 'Authorization: Bearer <token>'`",
+    )
+}
+
+fn parse_cli_headers_for_flag(
+    raw_headers: &[String],
+    flag_label: &str,
+    hint: &str,
+) -> Result<BTreeMap<String, String>, CliError> {
     let mut headers = BTreeMap::new();
     for raw in raw_headers {
         let Some((key, value)) = raw.split_once(':') else {
             return Err(CliError::usage(
                 "INVALID_CONFIG",
-                format!("invalid `--header` `{raw}`; expected `KEY:VALUE`"),
-                Some("Example: `-H 'Authorization: Bearer <token>'`".to_owned()),
+                format!("invalid {flag_label} `{raw}`; expected `KEY:VALUE`"),
+                Some(hint.to_owned()),
             ));
         };
         let trimmed_key = key.trim();
         if trimmed_key.is_empty() {
             return Err(CliError::usage(
                 "INVALID_CONFIG",
-                format!("invalid `--header` `{raw}`; header name must not be empty"),
+                format!("invalid {flag_label} `{raw}`; header name must not be empty"),
                 None,
             ));
         }
@@ -1260,43 +1276,18 @@ async fn execute_watch_command(
     client: &DaemonClient,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
-    let trigger = if let Some(run_at) = normalize_optional_nonempty(args.at, "--at")? {
-        WatchTriggerDto::At {
-            run_at,
-            prewarm_secs: args.prewarm_secs,
-        }
-    } else {
-        let condition =
-            if let Some(needle) = normalize_optional_nonempty(args.until_text, "--until-text")? {
-                WatchConditionDto::TextContains {
-                    needle,
-                    case_sensitive: false,
-                }
-            } else if let Some(needle) =
-                normalize_optional_nonempty(args.until_absent, "--until-absent")?
-            {
-                WatchConditionDto::TextAbsent {
-                    needle,
-                    case_sensitive: false,
-                }
-            } else if let Some(name_contains) =
-                normalize_optional_nonempty(args.until_button, "--until-button")?
-            {
-                WatchConditionDto::ElementPresent {
-                    role: None,
-                    name_contains,
-                }
-            } else {
-                WatchConditionDto::Always
-            };
-        WatchTriggerDto::Poll {
-            interval_ms: args.interval_ms,
-            max_attempts: args.max_attempts,
-            watch_mode: args.engine.into(),
-            condition,
-        }
-    };
+    let req = build_watch_schedule_request(args)?;
+    let created = client.create_schedule(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &created,
+        output::format_schedule_task,
+    )))
+}
 
+fn build_watch_schedule_request(args: WatchArgs) -> Result<CreateScheduleRequestDto, CliError> {
+    let trigger = build_watch_trigger(&args)?;
+    let (protocol_probe, protocol_action) = build_watch_protocol_specs(&args)?;
     let pre_payment_actions = args
         .clicks
         .into_iter()
@@ -1308,7 +1299,7 @@ async fn execute_watch_command(
         })
         .collect();
 
-    let req = CreateScheduleRequestDto {
+    Ok(CreateScheduleRequestDto {
         name: args.name,
         enclave: Some(args.enclave),
         url: args.url,
@@ -1318,13 +1309,139 @@ async fn execute_watch_command(
         handoff_mode: "wait_for_human_payment".to_owned(),
         notify_desktop: args.notify,
         captcha_guard_keywords: Vec::new(),
+        execution_profile: Some(args.profile.into()),
+        calibrate_server_clock: args.calibrate_clock.then_some(true),
+        protocol_probe,
+        protocol_action,
+    })
+}
+
+fn build_watch_trigger(args: &WatchArgs) -> Result<WatchTriggerDto, CliError> {
+    if let Some(run_at) = normalize_optional_nonempty(args.at.clone(), "--at")? {
+        return Ok(WatchTriggerDto::At {
+            run_at,
+            prewarm_secs: args.prewarm_secs,
+        });
+    }
+
+    let condition = if let Some(needle) =
+        normalize_optional_nonempty(args.until_text.clone(), "--until-text")?
+    {
+        WatchConditionDto::TextContains {
+            needle,
+            case_sensitive: false,
+        }
+    } else if let Some(needle) =
+        normalize_optional_nonempty(args.until_absent.clone(), "--until-absent")?
+    {
+        WatchConditionDto::TextAbsent {
+            needle,
+            case_sensitive: false,
+        }
+    } else if let Some(name_contains) =
+        normalize_optional_nonempty(args.until_button.clone(), "--until-button")?
+    {
+        WatchConditionDto::ElementPresent {
+            role: None,
+            name_contains,
+        }
+    } else {
+        WatchConditionDto::Always
     };
-    let created = client.create_schedule(&req).await?;
-    Ok(CommandOutcome::ok(output::format_success(
-        out_cfg,
-        &created,
-        output::format_schedule_task,
-    )))
+
+    Ok(WatchTriggerDto::Poll {
+        interval_ms: args.interval_ms,
+        max_attempts: args.max_attempts,
+        watch_mode: args.engine.into(),
+        condition,
+    })
+}
+
+fn build_watch_protocol_specs(
+    args: &WatchArgs,
+) -> Result<(Option<ProtocolProbeDto>, Option<ProtocolActionDto>), CliError> {
+    let protocol_headers = parse_cli_headers_for_flag(
+        &args.protocol_headers,
+        "`--protocol-header`",
+        "Example: `--protocol-header 'Authorization: Bearer <token>'`",
+    )?;
+    let protocol_probe_url =
+        normalize_optional_nonempty(args.protocol_probe_url.clone(), "--protocol-probe-url")?;
+    let protocol_probe_json_path = normalize_optional_nonempty(
+        args.protocol_probe_json_path.clone(),
+        "--protocol-probe-json-path",
+    )?;
+    let protocol_probe_contains = normalize_optional_nonempty(
+        args.protocol_probe_contains.clone(),
+        "--protocol-probe-contains",
+    )?;
+    if protocol_probe_url.is_none()
+        && (protocol_probe_json_path.is_some() || protocol_probe_contains.is_some())
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--protocol-probe-url` is required when specifying `--protocol-probe-json-path` or `--protocol-probe-contains`",
+            None,
+        ));
+    }
+
+    let protocol_url = normalize_optional_nonempty(args.protocol_url.clone(), "--protocol-url")?;
+    let protocol_body = match &args.protocol_body {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--protocol-body` must not be empty",
+                    None,
+                ));
+            }
+            Some(raw.clone())
+        }
+        None => None,
+    };
+    let checkout_json_path =
+        normalize_optional_nonempty(args.checkout_json_path.clone(), "--checkout-json-path")?;
+    let order_id_json_path =
+        normalize_optional_nonempty(args.order_id_json_path.clone(), "--order-id-json-path")?;
+    if protocol_url.is_none()
+        && (protocol_body.is_some() || checkout_json_path.is_some() || order_id_json_path.is_some())
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--protocol-url` is required when specifying `--protocol-body`, `--checkout-json-path`, or `--order-id-json-path`",
+            None,
+        ));
+    }
+
+    let protocol_method = args.protocol_method.trim().to_ascii_uppercase();
+    if protocol_method.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--protocol-method` must not be empty",
+            None,
+        ));
+    }
+
+    let protocol_probe = protocol_probe_url.map(|url| ProtocolProbeDto {
+        url,
+        method: None,
+        headers: protocol_headers.clone(),
+        match_json_path: protocol_probe_json_path,
+        match_contains: protocol_probe_contains,
+        absent_contains: None,
+        respect_etag: None,
+    });
+    let protocol_action = protocol_url.map(|url| ProtocolActionDto {
+        url,
+        method: Some(protocol_method),
+        headers: protocol_headers,
+        body: protocol_body,
+        extract_checkout_url_json_path: checkout_json_path,
+        extract_order_id_json_path: order_id_json_path,
+        expected_status_min: None,
+        expected_status_max: None,
+    });
+    Ok((protocol_probe, protocol_action))
 }
 
 async fn execute_schedule_command(
@@ -1421,6 +1538,119 @@ async fn execute_schedule_command(
                 output::format_schedule_cancel,
             )))
         }
+    }
+}
+
+async fn execute_update_command(
+    command: UpdateCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match command {
+        UpdateCommand::Status => {
+            let status = client.ota_status().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &status,
+                output::format_ota_status,
+            )))
+        }
+        UpdateCommand::Check(args) => {
+            let req = OtaCheckRequest {
+                channel: args.channel.map(Into::into),
+                manifest_url: normalize_optional_nonempty(args.manifest_url, "--manifest-url")?,
+            };
+            let resp = client.ota_check(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_ota_check,
+            )))
+        }
+        UpdateCommand::Stage(args) => {
+            let req = OtaStageRequest {
+                version: normalize_optional_nonempty(args.version, "--version")?,
+                artifact_url: normalize_optional_nonempty(args.artifact_url, "--artifact-url")?,
+                sha256: normalize_optional_nonempty(args.sha256, "--sha256")?,
+                signature_b64: normalize_optional_nonempty(args.signature, "--signature")?,
+                manifest_url: normalize_optional_nonempty(args.manifest_url, "--manifest-url")?,
+                public_key_b64: normalize_optional_nonempty(args.public_key, "--public-key")?,
+            };
+            let resp = client.ota_stage(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_ota_stage,
+            )))
+        }
+        UpdateCommand::Apply(args) => {
+            let req = OtaApplyRequest {
+                defer_while_busy: args.defer_while_busy,
+                force: args.force.then_some(true),
+                dry_run: args.dry_run.then_some(true),
+            };
+            let resp = client.ota_apply(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_ota_apply,
+            )))
+        }
+        UpdateCommand::Rollback => {
+            let resp = client.ota_rollback().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_ota_rollback,
+            )))
+        }
+    }
+}
+
+async fn execute_reload_command(
+    args: ReloadArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let config_path = normalize_optional_path(args.config, "`--config`")?;
+    let enclaves_dir = normalize_optional_path(args.enclaves_dir, "`--enclaves-dir`")?;
+    let req = ConfigReloadRequest {
+        config_path,
+        enclaves_dir,
+    };
+    let resp = client.system_reload(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        output::format_config_reload,
+    )))
+}
+
+fn normalize_optional_path(
+    raw: Option<PathBuf>,
+    flag_label: &str,
+) -> Result<Option<String>, CliError> {
+    match raw {
+        Some(path) => {
+            if path.as_os_str().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    format!("{flag_label} path must not be empty"),
+                    None,
+                ));
+            }
+            let rendered = path.to_string_lossy();
+            let trimmed = rendered.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    format!("{flag_label} path must not be empty"),
+                    None,
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        None => Ok(None),
     }
 }
 

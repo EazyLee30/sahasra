@@ -10,9 +10,10 @@ use sahasra_core::{
 use serde::Serialize;
 
 use crate::client::{
-    ApiResponseResult, AuditExportResponse, CancelScheduleResponseDto, DagRunSummary,
-    DesktopActionResult, EnclaveInfo, EnclaveIsolationReport, EngineMatrixReport,
-    LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse, RbacStatusResponse,
+    ApiResponseResult, AuditExportResponse, CancelScheduleResponseDto, ConfigReloadResponse,
+    DagRunSummary, DesktopActionResult, EnclaveInfo, EnclaveIsolationReport, EngineMatrixReport,
+    LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse, OtaApplyResponse,
+    OtaCheckResponse, OtaRollbackResponse, OtaStageResponse, OtaStatusResponse, RbacStatusResponse,
     RemoveFleetNodeResponse, ScheduleTaskSummaryDto, SyncBroadcastResponse, SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
@@ -892,14 +893,35 @@ pub fn format_schedule_task(task: &ScheduleTaskSummaryDto) -> String {
         "Schedule {} ({})\n  state     : {}\n  enclave   : {}\n  url       : {}\n  attempts  : {}",
         task.schedule_id, task.name, task.state, task.enclave, task.url, task.attempts
     );
+    if let Some(profile) = &task.execution_profile {
+        let _ = write!(out, "\n  profile   : {profile}");
+    }
     if let Some(secs) = task.countdown_secs {
         let _ = write!(out, "\n  countdown : {secs}s");
+    }
+    if let Some(offset_ms) = task.clock_offset_ms {
+        let _ = write!(out, "\n  clock_off : {offset_ms}ms");
+    }
+    if let Some(rtt_ms) = task.probe_rtt_ms {
+        let _ = write!(out, "\n  probe_rtt : {rtt_ms}ms");
+    }
+    if let Some(dispatch_ms) = task.trigger_dispatch_latency_ms {
+        let _ = write!(out, "\n  dispatch  : {dispatch_ms}ms");
     }
     if let Some(hand_id) = &task.hand_id {
         let _ = write!(out, "\n  hand_id   : {hand_id}");
     }
     if let Some(token) = &task.takeover_token {
         let _ = write!(out, "\n  takeover  : {token}");
+    }
+    if let Some(order_id) = &task.order_id {
+        let _ = write!(out, "\n  order_id  : {order_id}");
+    }
+    if let Some(checkout_url) = &task.checkout_url {
+        let _ = write!(out, "\n  checkout  : {checkout_url}");
+    }
+    if let Some(persisted) = task.persisted {
+        let _ = write!(out, "\n  persisted : {persisted}");
     }
     if let Some(msg) = &task.last_message {
         let _ = write!(out, "\n  message   : {msg}");
@@ -920,9 +942,16 @@ pub fn format_schedule_list(tasks: &[ScheduleTaskSummaryDto]) -> String {
         let hand = task.hand_id.as_deref().unwrap_or("-");
         let _ = write!(
             out,
-            "\n  {}  [{}]  {}  hand={}  attempts={}  {}",
-            task.schedule_id, task.state, task.name, hand, task.attempts, task.url
+            "\n  {}  [{}]  {}  hand={}  attempts={}",
+            task.schedule_id, task.state, task.name, hand, task.attempts
         );
+        if let Some(profile) = &task.execution_profile {
+            let _ = write!(out, "  profile={profile}");
+        }
+        if let Some(order_id) = &task.order_id {
+            let _ = write!(out, "  order_id={order_id}");
+        }
+        let _ = write!(out, "  {}", task.url);
     }
     out
 }
@@ -934,6 +963,143 @@ pub fn format_schedule_cancel(resp: &CancelScheduleResponseDto) -> String {
     } else {
         format!("schedule {} was not active", resp.schedule_id)
     }
+}
+
+/// Formats an [`OtaStatusResponse`] for `sahasra update status`.
+pub fn format_ota_status(status: &OtaStatusResponse) -> String {
+    let mut out = format!(
+        "Sahasra OTA Update Status\n  current_version    : {}\n  channel            : {}\n  state              : {}\n  signature_verified : {}\n  busy_sessions      : {}\n  deferred_apply     : {}\n  rollback_available : {}\n  hot_reloads_count  : {}",
+        status.current_version,
+        status.channel,
+        status.state,
+        status.signature_verified,
+        status.busy_sessions,
+        status.deferred_apply,
+        status.rollback_available,
+        status.hot_reloads_count,
+    );
+    if let Some(ver) = &status.available_version {
+        let _ = write!(out, "\n  available_version  : {ver}");
+    }
+    if let Some(ver) = &status.staged_version {
+        let _ = write!(out, "\n  staged_version     : {ver}");
+    }
+    if let Some(path) = &status.staged_path {
+        let _ = write!(out, "\n  staged_path        : {path}");
+    }
+    if let Some(sha) = &status.staged_sha256 {
+        let _ = write!(out, "\n  staged_sha256      : {sha}");
+    }
+    if let Some(reason) = &status.busy_reason {
+        let _ = write!(out, "\n  busy_reason        : {reason}");
+    }
+    if let Some(prev) = &status.previous_binary_path {
+        let _ = write!(out, "\n  previous_binary    : {prev}");
+    }
+    if let Some(checked) = &status.last_checked_at {
+        let _ = write!(out, "\n  last_checked_at    : {checked}");
+    }
+    if let Some(err) = &status.last_error {
+        let _ = write!(out, "\n  last_error         : {err}");
+    }
+    out
+}
+
+/// Formats an [`OtaCheckResponse`] for `sahasra update check`.
+pub fn format_ota_check(resp: &OtaCheckResponse) -> String {
+    let mut out = format!(
+        "Sahasra OTA Update Check ({})\n  current_version  : {}\n  channel          : {}\n  update_available : {}",
+        resp.status, resp.current_version, resp.channel, resp.update_available,
+    );
+    if let Some(latest) = &resp.latest_version {
+        let _ = write!(out, "\n  latest_version   : {latest}");
+    }
+    if let Some(published) = &resp.published_at {
+        let _ = write!(out, "\n  published_at     : {published}");
+    }
+    if let Some(url) = &resp.artifact_url {
+        let _ = write!(out, "\n  artifact_url     : {url}");
+    }
+    if let Some(sha) = &resp.sha256 {
+        let _ = write!(out, "\n  sha256           : {sha}");
+    }
+    if let Some(sig) = &resp.signature_b64 {
+        let _ = write!(out, "\n  signature_b64    : {sig}");
+    }
+    if let Some(notes) = &resp.release_notes
+        && !notes.trim().is_empty()
+    {
+        let _ = write!(out, "\n  release_notes    : {}", notes.trim());
+    }
+    out
+}
+
+/// Formats an [`OtaStageResponse`] for `sahasra update stage`.
+pub fn format_ota_stage(resp: &OtaStageResponse) -> String {
+    format!(
+        "Staged Sahasra OTA update {} ({})\n  staged_path        : {}\n  sha256             : {}\n  bytes_written      : {}\n  signature_verified : {}",
+        resp.staged_version,
+        resp.status,
+        resp.staged_path,
+        resp.sha256,
+        resp.bytes_written,
+        resp.signature_verified,
+    )
+}
+
+/// Formats an [`OtaApplyResponse`] for `sahasra update apply`.
+pub fn format_ota_apply(resp: &OtaApplyResponse) -> String {
+    let mut out = format!(
+        "Sahasra OTA Update Apply ({})\n  applied        : {}\n  deferred       : {}\n  dry_run        : {}\n  active_version : {}\n  busy_sessions  : {}",
+        resp.status,
+        resp.applied,
+        resp.deferred,
+        resp.dry_run,
+        resp.active_version,
+        resp.busy_sessions,
+    );
+    if let Some(target) = &resp.target_version {
+        let _ = write!(out, "\n  target_version : {target}");
+    }
+    if let Some(reason) = &resp.busy_reason {
+        let _ = write!(out, "\n  busy_reason    : {reason}");
+    }
+    if let Some(checkpoint) = &resp.checkpoint_path {
+        let _ = write!(out, "\n  checkpoint     : {checkpoint}");
+    }
+    if let Some(backup) = &resp.backup_path {
+        let _ = write!(out, "\n  backup_path    : {backup}");
+    }
+    out
+}
+
+/// Formats an [`OtaRollbackResponse`] for `sahasra update rollback`.
+pub fn format_ota_rollback(resp: &OtaRollbackResponse) -> String {
+    let mut out = format!(
+        "Sahasra OTA Rollback ({})\n  rolled_back      : {}",
+        resp.status, resp.rolled_back,
+    );
+    if let Some(ver) = &resp.restored_version {
+        let _ = write!(out, "\n  restored_version : {ver}");
+    }
+    if let Some(backup) = &resp.backup_path {
+        let _ = write!(out, "\n  backup_path      : {backup}");
+    }
+    out
+}
+
+/// Formats a [`ConfigReloadResponse`] for `sahasra reload`.
+pub fn format_config_reload(resp: &ConfigReloadResponse) -> String {
+    format!(
+        "Sahasra Hot-Reload (reloaded={})\n  max_ram_mb             : {} MiB\n  max_concurrent_hands   : {}\n  enclaves_loaded        : {}\n  active_hands_preserved : {}\n  reload_count           : {}\n  reloaded_at            : {}",
+        resp.reloaded,
+        resp.max_ram_mb,
+        resp.max_concurrent_hands,
+        resp.enclaves_loaded,
+        resp.active_hands_preserved,
+        resp.reload_count,
+        resp.reloaded_at,
+    )
 }
 
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.
@@ -1439,5 +1605,134 @@ mod tests {
         assert!(rendered_plan.contains("target   : cloud"));
         assert!(rendered_plan.contains("node_id  : node-us-1"));
         assert!(rendered_plan.contains("reason   : local RAM exceeded"));
+    }
+
+    #[test]
+    fn formats_turbo_schedule_outputs() {
+        let task = ScheduleTaskSummaryDto {
+            schedule_id: "sch-9".to_owned(),
+            name: "gpu-hybrid".to_owned(),
+            enclave: "shop".to_owned(),
+            url: "https://shop.example/item/9".to_owned(),
+            state: "waiting_human_payment".to_owned(),
+            hand_id: Some("h4".to_owned()),
+            takeover_token: Some("tk-9".to_owned()),
+            attempts: 4,
+            countdown_secs: Some(0),
+            last_title: Some("Checkout".to_owned()),
+            last_message: Some("Ready for human payment".to_owned()),
+            error: None,
+            notify_desktop: true,
+            execution_profile: Some("hybrid_protocol".to_owned()),
+            clock_offset_ms: Some(-25),
+            probe_rtt_ms: Some(14),
+            trigger_dispatch_latency_ms: Some(6),
+            checkout_url: Some("https://shop.example/pay/ord-77".to_owned()),
+            order_id: Some("ord-77".to_owned()),
+            persisted: Some(true),
+        };
+        let rendered_task = format_schedule_task(&task);
+        assert!(rendered_task.contains("profile   : hybrid_protocol"));
+        assert!(rendered_task.contains("clock_off : -25ms"));
+        assert!(rendered_task.contains("probe_rtt : 14ms"));
+        assert!(rendered_task.contains("dispatch  : 6ms"));
+        assert!(rendered_task.contains("order_id  : ord-77"));
+        assert!(rendered_task.contains("checkout  : https://shop.example/pay/ord-77"));
+        assert!(rendered_task.contains("persisted : true"));
+
+        let rendered_list = format_schedule_list(&[task]);
+        assert!(rendered_list.contains("profile=hybrid_protocol"));
+        assert!(rendered_list.contains("order_id=ord-77"));
+    }
+
+    #[test]
+    fn formats_ota_and_reload_outputs() {
+        let ota_status = OtaStatusResponse {
+            current_version: "1.0.1".to_owned(),
+            channel: "stable".to_owned(),
+            state: "staged".to_owned(),
+            available_version: Some("1.1.0".to_owned()),
+            staged_version: Some("1.1.0".to_owned()),
+            staged_path: Some("/tmp/sahasrad-1.1.0".to_owned()),
+            staged_sha256: Some("abc123".to_owned()),
+            signature_verified: true,
+            busy_sessions: 1,
+            busy_reason: Some("1 active checkout".to_owned()),
+            deferred_apply: true,
+            rollback_available: true,
+            previous_binary_path: Some("/usr/local/bin/sahasrad.bak".to_owned()),
+            last_checked_at: Some("2026-12-03T07:00:00Z".to_owned()),
+            last_error: None,
+            hot_reloads_count: 2,
+        };
+        let status_out = format_ota_status(&ota_status);
+        assert!(status_out.contains("current_version    : 1.0.1"));
+        assert!(status_out.contains("staged_version     : 1.1.0"));
+        assert!(status_out.contains("deferred_apply     : true"));
+        assert!(status_out.contains("hot_reloads_count  : 2"));
+
+        let check_out = format_ota_check(&OtaCheckResponse {
+            current_version: "1.0.1".to_owned(),
+            latest_version: Some("1.1.0".to_owned()),
+            update_available: true,
+            channel: "stable".to_owned(),
+            release_notes: Some("Wave E turbo scheduler".to_owned()),
+            artifact_url: Some("https://releases.sahasra.dev/1.1.0".to_owned()),
+            sha256: Some("deadbeef".to_owned()),
+            signature_b64: Some("c2ln".to_owned()),
+            published_at: Some("2026-12-03T06:00:00Z".to_owned()),
+            status: "update_available".to_owned(),
+        });
+        assert!(check_out.contains("latest_version   : 1.1.0"));
+        assert!(check_out.contains("Wave E turbo scheduler"));
+
+        let stage_out = format_ota_stage(&OtaStageResponse {
+            staged_version: "1.1.0".to_owned(),
+            staged_path: "/tmp/sahasrad.staged".to_owned(),
+            sha256: "deadbeef".to_owned(),
+            bytes_written: 4096,
+            signature_verified: true,
+            status: "staged".to_owned(),
+        });
+        assert!(stage_out.contains("Staged Sahasra OTA update 1.1.0 (staged)"));
+        assert!(stage_out.contains("bytes_written      : 4096"));
+
+        let apply_out = format_ota_apply(&OtaApplyResponse {
+            applied: false,
+            deferred: true,
+            dry_run: false,
+            active_version: "1.0.1".to_owned(),
+            target_version: Some("1.1.0".to_owned()),
+            busy_sessions: 2,
+            busy_reason: Some("busy hands".to_owned()),
+            checkpoint_path: Some("/tmp/cp.json".to_owned()),
+            backup_path: Some("/tmp/sahasrad.bak".to_owned()),
+            status: "deferred".to_owned(),
+        });
+        assert!(apply_out.contains("deferred       : true"));
+        assert!(apply_out.contains("target_version : 1.1.0"));
+        assert!(apply_out.contains("checkpoint     : /tmp/cp.json"));
+
+        let rollback_out = format_ota_rollback(&OtaRollbackResponse {
+            rolled_back: true,
+            restored_version: Some("1.0.1".to_owned()),
+            backup_path: Some("/tmp/sahasrad.bak".to_owned()),
+            status: "rolled_back".to_owned(),
+        });
+        assert!(rollback_out.contains("rolled_back      : true"));
+        assert!(rollback_out.contains("restored_version : 1.0.1"));
+
+        let reload_out = format_config_reload(&ConfigReloadResponse {
+            reloaded: true,
+            max_ram_mb: 4096,
+            max_concurrent_hands: 16,
+            enclaves_loaded: 3,
+            reload_count: 5,
+            active_hands_preserved: 2,
+            reloaded_at: "2026-12-03T07:45:00Z".to_owned(),
+        });
+        assert!(reload_out.contains("max_ram_mb             : 4096 MiB"));
+        assert!(reload_out.contains("active_hands_preserved : 2"));
+        assert!(reload_out.contains("reload_count           : 5"));
     }
 }

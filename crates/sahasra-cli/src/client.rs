@@ -750,6 +750,77 @@ pub enum WatchActionStepDto {
     },
 }
 
+/// Execution profile controlling browser/protocol speed vs. compatibility for scheduled tasks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleExecutionProfileDto {
+    /// Standard browser automation workflow (default).
+    #[default]
+    #[serde(alias = "standard")]
+    StandardBrowser,
+    /// Low-latency pre-warmed browser execution with calibrated clock and fast triggers.
+    #[serde(alias = "turbo")]
+    TurboBrowser,
+    /// Protocol-level probe/action paired with zero-restart browser payment handoff.
+    #[serde(alias = "hybrid")]
+    HybridProtocol,
+}
+
+impl ScheduleExecutionProfileDto {
+    /// Returns the canonical snake_case wire profile identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StandardBrowser => "standard_browser",
+            Self::TurboBrowser => "turbo_browser",
+            Self::HybridProtocol => "hybrid_protocol",
+        }
+    }
+}
+
+impl fmt::Display for ScheduleExecutionProfileDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Lightweight HTTP/JSON availability probe configuration for `hybrid_protocol` watches.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProtocolProbeDto {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absent_contains: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub respect_etag: Option<bool>,
+}
+
+/// Protocol-level pre-payment action configuration for `hybrid_protocol` watches.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ProtocolActionDto {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_checkout_url_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extract_order_id_json_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status_min: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_status_max: Option<u16>,
+}
+
 /// Request payload for `POST /v1/schedules`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateScheduleRequestDto {
@@ -768,6 +839,14 @@ pub struct CreateScheduleRequestDto {
     pub notify_desktop: bool,
     #[serde(default)]
     pub captcha_guard_keywords: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<ScheduleExecutionProfileDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrate_server_clock: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_probe: Option<ProtocolProbeDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_action: Option<ProtocolActionDto>,
 }
 
 fn default_handoff_mode() -> String {
@@ -807,6 +886,20 @@ pub struct ScheduleTaskSummaryDto {
     pub error: Option<String>,
     #[serde(default)]
     pub notify_desktop: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_offset_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_rtt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dispatch_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persisted: Option<bool>,
 }
 
 /// Response payload for `DELETE /v1/schedules/{id}`.
@@ -814,6 +907,218 @@ pub struct ScheduleTaskSummaryDto {
 pub struct CancelScheduleResponseDto {
     pub cancelled: bool,
     pub schedule_id: String,
+}
+
+/// OTA release channel accepted by `POST /v1/system/update/check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtaChannelDto {
+    /// Production stable release channel.
+    #[default]
+    Stable,
+    /// Pre-release beta channel.
+    Beta,
+    /// Bleeding-edge nightly channel.
+    Nightly,
+}
+
+impl OtaChannelDto {
+    /// Returns the canonical lowercase channel identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Beta => "beta",
+            Self::Nightly => "nightly",
+        }
+    }
+}
+
+impl fmt::Display for OtaChannelDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Response payload returned by `GET /v1/system/update/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaStatusResponse {
+    #[serde(default)]
+    pub current_version: String,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub available_version: Option<String>,
+    #[serde(default)]
+    pub staged_version: Option<String>,
+    #[serde(default)]
+    pub staged_path: Option<String>,
+    #[serde(default)]
+    pub staged_sha256: Option<String>,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub busy_sessions: usize,
+    #[serde(default)]
+    pub busy_reason: Option<String>,
+    #[serde(default)]
+    pub deferred_apply: bool,
+    #[serde(default)]
+    pub rollback_available: bool,
+    #[serde(default)]
+    pub previous_binary_path: Option<String>,
+    #[serde(default)]
+    pub last_checked_at: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub hot_reloads_count: u64,
+}
+
+/// Request payload for `POST /v1/system/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<OtaChannelDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+}
+
+/// Response payload returned by `POST /v1/system/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaCheckResponse {
+    #[serde(default)]
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub artifact_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub signature_b64: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Request payload for `POST /v1/system/update/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaStageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_key_b64: Option<String>,
+}
+
+/// Response payload returned by `POST /v1/system/update/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaStageResponse {
+    #[serde(default)]
+    pub staged_version: String,
+    #[serde(default)]
+    pub staged_path: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub bytes_written: u64,
+    #[serde(default)]
+    pub signature_verified: bool,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Request payload for `POST /v1/system/update/apply`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaApplyRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defer_while_busy: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run: Option<bool>,
+}
+
+/// Response payload returned by `POST /v1/system/update/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaApplyResponse {
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub active_version: String,
+    #[serde(default)]
+    pub target_version: Option<String>,
+    #[serde(default)]
+    pub busy_sessions: usize,
+    #[serde(default)]
+    pub busy_reason: Option<String>,
+    #[serde(default)]
+    pub checkpoint_path: Option<String>,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Response payload returned by `POST /v1/system/update/rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaRollbackResponse {
+    #[serde(default)]
+    pub rolled_back: bool,
+    #[serde(default)]
+    pub restored_version: Option<String>,
+    #[serde(default)]
+    pub backup_path: Option<String>,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// Request payload for `POST /v1/system/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConfigReloadRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclaves_dir: Option<String>,
+}
+
+/// Response payload returned by `POST /v1/system/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConfigReloadResponse {
+    #[serde(default)]
+    pub reloaded: bool,
+    #[serde(default)]
+    pub max_ram_mb: u64,
+    #[serde(default)]
+    pub max_concurrent_hands: usize,
+    #[serde(default)]
+    pub enclaves_loaded: usize,
+    #[serde(default)]
+    pub reload_count: u64,
+    #[serde(default)]
+    pub active_hands_preserved: usize,
+    #[serde(default)]
+    pub reloaded_at: String,
 }
 
 /// Request payload for `POST /v1/fleet/plan`.
@@ -1231,6 +1536,43 @@ impl DaemonClient {
         let path = format!("/v1/schedules/{}", encode_uri_component(id));
         self.request::<(), CancelScheduleResponseDto>(Method::DELETE, &path, None)
             .await
+    }
+
+    /// `GET /v1/system/update/status`
+    pub async fn ota_status(&self) -> Result<OtaStatusResponse, CliError> {
+        self.get("/v1/system/update/status").await
+    }
+
+    /// `POST /v1/system/update/check`
+    pub async fn ota_check(&self, req: &OtaCheckRequest) -> Result<OtaCheckResponse, CliError> {
+        self.post("/v1/system/update/check", req).await
+    }
+
+    /// `POST /v1/system/update/stage`
+    pub async fn ota_stage(&self, req: &OtaStageRequest) -> Result<OtaStageResponse, CliError> {
+        self.post("/v1/system/update/stage", req).await
+    }
+
+    /// `POST /v1/system/update/apply`
+    pub async fn ota_apply(&self, req: &OtaApplyRequest) -> Result<OtaApplyResponse, CliError> {
+        self.post("/v1/system/update/apply", req).await
+    }
+
+    /// `POST /v1/system/update/rollback`
+    pub async fn ota_rollback(&self) -> Result<OtaRollbackResponse, CliError> {
+        #[derive(Serialize)]
+        struct EmptyRollbackBody {}
+
+        self.post("/v1/system/update/rollback", &EmptyRollbackBody {})
+            .await
+    }
+
+    /// `POST /v1/system/reload`
+    pub async fn system_reload(
+        &self,
+        req: &ConfigReloadRequest,
+    ) -> Result<ConfigReloadResponse, CliError> {
+        self.post("/v1/system/reload", req).await
     }
 
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
@@ -2177,5 +2519,270 @@ mod tests {
         assert_eq!(health.status, "ok");
         assert_eq!(health.version, "1.0.1");
         server.await.unwrap();
+    }
+
+    #[test]
+    fn turbo_schedule_dtos_roundtrip() {
+        let mut probe_headers = BTreeMap::new();
+        probe_headers.insert("Accept".to_owned(), "application/json".to_owned());
+        let mut action_headers = BTreeMap::new();
+        action_headers.insert("Authorization".to_owned(), "Bearer tok".to_owned());
+
+        let schedule_req = CreateScheduleRequestDto {
+            name: "hybrid-drop".to_owned(),
+            enclave: Some("shop".to_owned()),
+            url: "https://shop.example/item/42".to_owned(),
+            existing_hand_id: Some("h1".to_owned()),
+            trigger: WatchTriggerDto::Poll {
+                interval_ms: 500,
+                max_attempts: Some(100),
+                watch_mode: EngineMode::Eco,
+                condition: WatchConditionDto::Always,
+            },
+            pre_payment_actions: Vec::new(),
+            handoff_mode: "wait_for_human_payment".to_owned(),
+            notify_desktop: true,
+            captcha_guard_keywords: Vec::new(),
+            execution_profile: Some(ScheduleExecutionProfileDto::HybridProtocol),
+            calibrate_server_clock: Some(true),
+            protocol_probe: Some(ProtocolProbeDto {
+                url: "https://api.shop.example/stock/42".to_owned(),
+                method: Some("GET".to_owned()),
+                headers: probe_headers,
+                match_json_path: Some("data.available".to_owned()),
+                match_contains: Some("true".to_owned()),
+                absent_contains: Some("sold_out".to_owned()),
+                respect_etag: Some(true),
+            }),
+            protocol_action: Some(ProtocolActionDto {
+                url: "https://api.shop.example/orders".to_owned(),
+                method: Some("POST".to_owned()),
+                headers: action_headers,
+                body: Some(r#"{"sku":"gpu-42"}"#.to_owned()),
+                extract_checkout_url_json_path: Some("data.checkout_url".to_owned()),
+                extract_order_id_json_path: Some("data.order_id".to_owned()),
+                expected_status_min: Some(200),
+                expected_status_max: Some(299),
+            }),
+        };
+        let schedule_json = serde_json::to_string(&schedule_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CreateScheduleRequestDto>(&schedule_json).unwrap(),
+            schedule_req
+        );
+
+        let legacy_summary: ScheduleTaskSummaryDto = serde_json::from_str(
+            r#"{
+                "schedule_id": "sch-legacy",
+                "name": "legacy",
+                "enclave": "default",
+                "url": "https://shop.example/item",
+                "state": "watching"
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy_summary.execution_profile.is_none());
+        assert!(legacy_summary.clock_offset_ms.is_none());
+        assert!(legacy_summary.persisted.is_none());
+
+        let turbo_summary = ScheduleTaskSummaryDto {
+            schedule_id: "sch-turbo".to_owned(),
+            name: "hybrid-drop".to_owned(),
+            enclave: "shop".to_owned(),
+            url: "https://shop.example/item/42".to_owned(),
+            state: "waiting_human_payment".to_owned(),
+            hand_id: Some("h1".to_owned()),
+            takeover_token: Some("tk-1".to_owned()),
+            attempts: 3,
+            countdown_secs: Some(0),
+            last_title: Some("Checkout".to_owned()),
+            last_message: Some("Ready for human payment".to_owned()),
+            error: None,
+            notify_desktop: true,
+            execution_profile: Some("hybrid_protocol".to_owned()),
+            clock_offset_ms: Some(-42),
+            probe_rtt_ms: Some(18),
+            trigger_dispatch_latency_ms: Some(9),
+            checkout_url: Some("https://shop.example/checkout/ord-99".to_owned()),
+            order_id: Some("ord-99".to_owned()),
+            persisted: Some(true),
+        };
+        assert_eq!(
+            serde_json::from_str::<ScheduleTaskSummaryDto>(
+                &serde_json::to_string(&turbo_summary).unwrap()
+            )
+            .unwrap(),
+            turbo_summary
+        );
+    }
+
+    #[test]
+    fn ota_status_check_and_stage_dtos_roundtrip() {
+        let ota_status = OtaStatusResponse {
+            current_version: "1.0.1".to_owned(),
+            channel: "stable".to_owned(),
+            state: "staged".to_owned(),
+            available_version: Some("1.1.0".to_owned()),
+            staged_version: Some("1.1.0".to_owned()),
+            staged_path: Some("/var/tmp/sahasrad-1.1.0".to_owned()),
+            staged_sha256: Some("deadbeef".to_owned()),
+            signature_verified: true,
+            busy_sessions: 1,
+            busy_reason: Some("1 active watcher".to_owned()),
+            deferred_apply: true,
+            rollback_available: true,
+            previous_binary_path: Some("/usr/local/bin/sahasrad.bak".to_owned()),
+            last_checked_at: Some("2026-12-03T07:00:00Z".to_owned()),
+            last_error: None,
+            hot_reloads_count: 2,
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaStatusResponse>(&serde_json::to_string(&ota_status).unwrap())
+                .unwrap(),
+            ota_status
+        );
+
+        let ota_check_req = OtaCheckRequest {
+            channel: Some(OtaChannelDto::Beta),
+            manifest_url: Some("https://releases.sahasra.dev/beta.json".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaCheckRequest>(
+                &serde_json::to_string(&ota_check_req).unwrap()
+            )
+            .unwrap(),
+            ota_check_req
+        );
+
+        let ota_check_resp = OtaCheckResponse {
+            current_version: "1.0.1".to_owned(),
+            latest_version: Some("1.1.0-beta.1".to_owned()),
+            update_available: true,
+            channel: "beta".to_owned(),
+            release_notes: Some("Turbo scheduler + OTA".to_owned()),
+            artifact_url: Some("https://releases.sahasra.dev/sahasrad-1.1.0-beta.1".to_owned()),
+            sha256: Some("0123456789abcdef".to_owned()),
+            signature_b64: Some("c2ln".to_owned()),
+            published_at: Some("2026-12-03T06:00:00Z".to_owned()),
+            status: "update_available".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaCheckResponse>(
+                &serde_json::to_string(&ota_check_resp).unwrap()
+            )
+            .unwrap(),
+            ota_check_resp
+        );
+
+        let ota_stage_req = OtaStageRequest {
+            version: Some("1.1.0".to_owned()),
+            artifact_url: Some("https://releases.sahasra.dev/sahasrad-1.1.0".to_owned()),
+            sha256: Some("0123456789abcdef".to_owned()),
+            signature_b64: Some("c2ln".to_owned()),
+            manifest_url: Some("https://releases.sahasra.dev/stable.json".to_owned()),
+            public_key_b64: Some("cHVi".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaStageRequest>(
+                &serde_json::to_string(&ota_stage_req).unwrap()
+            )
+            .unwrap(),
+            ota_stage_req
+        );
+
+        let ota_stage_resp = OtaStageResponse {
+            staged_version: "1.1.0".to_owned(),
+            staged_path: "/tmp/sahasrad.staged".to_owned(),
+            sha256: "0123456789abcdef".to_owned(),
+            bytes_written: 12_345_678,
+            signature_verified: true,
+            status: "staged".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaStageResponse>(
+                &serde_json::to_string(&ota_stage_resp).unwrap()
+            )
+            .unwrap(),
+            ota_stage_resp
+        );
+    }
+
+    #[test]
+    fn ota_apply_rollback_and_reload_dtos_roundtrip() {
+        let ota_apply_req = OtaApplyRequest {
+            defer_while_busy: Some(true),
+            force: Some(false),
+            dry_run: Some(true),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaApplyRequest>(
+                &serde_json::to_string(&ota_apply_req).unwrap()
+            )
+            .unwrap(),
+            ota_apply_req
+        );
+
+        let ota_apply_resp = OtaApplyResponse {
+            applied: false,
+            deferred: true,
+            dry_run: false,
+            active_version: "1.0.1".to_owned(),
+            target_version: Some("1.1.0".to_owned()),
+            busy_sessions: 2,
+            busy_reason: Some("active checkout hands".to_owned()),
+            checkpoint_path: Some("/tmp/checkpoint.json".to_owned()),
+            backup_path: Some("/tmp/sahasrad.bak".to_owned()),
+            status: "deferred".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaApplyResponse>(
+                &serde_json::to_string(&ota_apply_resp).unwrap()
+            )
+            .unwrap(),
+            ota_apply_resp
+        );
+
+        let ota_rollback_resp = OtaRollbackResponse {
+            rolled_back: true,
+            restored_version: Some("1.0.1".to_owned()),
+            backup_path: Some("/tmp/sahasrad.bak".to_owned()),
+            status: "rolled_back".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaRollbackResponse>(
+                &serde_json::to_string(&ota_rollback_resp).unwrap()
+            )
+            .unwrap(),
+            ota_rollback_resp
+        );
+
+        let reload_req = ConfigReloadRequest {
+            config_path: Some("/etc/sahasra/config.toml".to_owned()),
+            enclaves_dir: Some("/etc/sahasra/enclaves".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<ConfigReloadRequest>(
+                &serde_json::to_string(&reload_req).unwrap()
+            )
+            .unwrap(),
+            reload_req
+        );
+
+        let reload_resp = ConfigReloadResponse {
+            reloaded: true,
+            max_ram_mb: 4096,
+            max_concurrent_hands: 16,
+            enclaves_loaded: 4,
+            reload_count: 3,
+            active_hands_preserved: 5,
+            reloaded_at: "2026-12-03T07:30:00Z".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ConfigReloadResponse>(
+                &serde_json::to_string(&reload_resp).unwrap()
+            )
+            .unwrap(),
+            reload_resp
+        );
     }
 }

@@ -8,7 +8,7 @@ use sahasra_core::{
     RbacRole,
 };
 
-use crate::client::ApiHttpMethod;
+use crate::client::{ApiHttpMethod, OtaChannelDto, ScheduleExecutionProfileDto};
 
 /// Sahasra — The Agent Runtime for the Web.
 ///
@@ -124,10 +124,16 @@ pub enum Command {
     Rbac(RbacArgs),
 
     /// Start a scheduled countdown or restock watch-and-order task pausing for human payment.
-    Watch(WatchArgs),
+    Watch(Box<WatchArgs>),
 
     /// Manage scheduled watch-and-order tasks (`run`, `list`, `get`, `trigger`, `complete`, `cancel`).
     Schedule(ScheduleArgs),
+
+    /// Manage zero-disruption OTA daemon updates (`status`, `check`, `stage`, `apply`, `rollback`).
+    Update(UpdateArgs),
+
+    /// Hot-reload `sahasrad` runtime configuration and Enclave profiles without disrupting active Hands.
+    Reload(ReloadArgs),
 }
 
 /// Arguments for `sahasra start`.
@@ -1272,6 +1278,31 @@ pub fn parse_ram_budget_mb(raw: &str) -> Result<u64, String> {
     Ok(mb)
 }
 
+/// Execution profile flag accepted by `sahasra watch --profile`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliWatchProfile {
+    /// Standard browser automation workflow (`standard_browser`, alias `standard`).
+    #[default]
+    #[value(name = "standard_browser", aliases = ["standard", "standard-browser"])]
+    StandardBrowser,
+    /// Low-latency pre-warmed browser execution (`turbo_browser`, alias `turbo`).
+    #[value(name = "turbo_browser", aliases = ["turbo", "turbo-browser"])]
+    TurboBrowser,
+    /// Protocol-level probe/action paired with browser payment handoff (`hybrid_protocol`, alias `hybrid`).
+    #[value(name = "hybrid_protocol", aliases = ["hybrid", "hybrid-protocol"])]
+    HybridProtocol,
+}
+
+impl From<CliWatchProfile> for ScheduleExecutionProfileDto {
+    fn from(value: CliWatchProfile) -> Self {
+        match value {
+            CliWatchProfile::StandardBrowser => Self::StandardBrowser,
+            CliWatchProfile::TurboBrowser => Self::TurboBrowser,
+            CliWatchProfile::HybridProtocol => Self::HybridProtocol,
+        }
+    }
+}
+
 /// Arguments for `sahasra watch <URL>`.
 #[derive(Args, Debug, Clone)]
 pub struct WatchArgs {
@@ -1310,6 +1341,50 @@ pub struct WatchArgs {
     /// Engine mode used during restock polling (`eco` ~2 MiB default, or `full`).
     #[arg(long, value_enum, default_value_t = CliEngineMode::Eco)]
     pub engine: CliEngineMode,
+
+    /// Execution profile (`standard_browser`, `turbo_browser`, `hybrid_protocol`; aliases: `standard`, `turbo`, `hybrid`).
+    #[arg(long, value_enum, default_value_t = CliWatchProfile::StandardBrowser)]
+    pub profile: CliWatchProfile,
+
+    /// Calibrate target server HTTP `Date` clock offset before trigger dispatch.
+    #[arg(long)]
+    pub calibrate_clock: bool,
+
+    /// Lightweight HTTP/JSON probe endpoint URL for `hybrid_protocol` watches.
+    #[arg(long, value_name = "URL")]
+    pub protocol_probe_url: Option<String>,
+
+    /// Dot-delimited JSON path evaluated against the protocol probe response.
+    #[arg(long, value_name = "PATH")]
+    pub protocol_probe_json_path: Option<String>,
+
+    /// Substring required in the protocol probe response or JSON path value to trigger.
+    #[arg(long, value_name = "TEXT")]
+    pub protocol_probe_contains: Option<String>,
+
+    /// Target protocol action endpoint URL for `hybrid_protocol` watches.
+    #[arg(long, value_name = "URL")]
+    pub protocol_url: Option<String>,
+
+    /// HTTP method for the `hybrid_protocol` action request (default `POST`).
+    #[arg(long, value_name = "METHOD", default_value = "POST")]
+    pub protocol_method: String,
+
+    /// Optional raw body string sent with the `hybrid_protocol` action request.
+    #[arg(long, value_name = "STRING")]
+    pub protocol_body: Option<String>,
+
+    /// Repeatable HTTP header in `KEY:VALUE` format attached to protocol probe/action requests.
+    #[arg(long = "protocol-header", value_name = "KEY:VALUE")]
+    pub protocol_headers: Vec<String>,
+
+    /// Dot-delimited JSON path extracting a checkout URL from the protocol action response.
+    #[arg(long, value_name = "PATH")]
+    pub checkout_json_path: Option<String>,
+
+    /// Dot-delimited JSON path extracting an order ID from the protocol action response.
+    #[arg(long, value_name = "PATH")]
+    pub order_id_json_path: Option<String>,
 
     /// Match when the page contains this text (e.g. `"立即购买"` or `"In Stock"`).
     #[arg(long, value_name = "TEXT")]
@@ -1386,6 +1461,130 @@ pub struct ScheduleCompleteArgs {
     /// Resume remaining pre-payment steps after manually completing CAPTCHA/verification.
     #[arg(long)]
     pub resume_after_verification: bool,
+}
+
+/// OTA release channel flag accepted by `sahasra update check --channel`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliOtaChannel {
+    /// Production stable channel.
+    #[default]
+    Stable,
+    /// Pre-release beta channel.
+    Beta,
+    /// Nightly development channel.
+    Nightly,
+}
+
+impl From<CliOtaChannel> for OtaChannelDto {
+    fn from(value: CliOtaChannel) -> Self {
+        match value {
+            CliOtaChannel::Stable => Self::Stable,
+            CliOtaChannel::Beta => Self::Beta,
+            CliOtaChannel::Nightly => Self::Nightly,
+        }
+    }
+}
+
+/// Arguments for `sahasra update <COMMAND>`.
+#[derive(Args, Debug, Clone)]
+pub struct UpdateArgs {
+    /// OTA update lifecycle subcommand to execute.
+    #[command(subcommand)]
+    pub command: UpdateCommand,
+}
+
+/// Subcommands under `sahasra update`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum UpdateCommand {
+    /// Display current daemon version, staged OTA bundle, busy sessions, and rollback status.
+    Status,
+
+    /// Check the configured release channel or manifest URL for an available update.
+    Check(UpdateCheckArgs),
+
+    /// Download, verify SHA-256 and Ed25519 signature, and stage a candidate update artifact.
+    #[command(disable_version_flag = true)]
+    Stage(UpdateStageArgs),
+
+    /// Apply a staged OTA update with optional busy-session deferral or dry-run validation.
+    Apply(UpdateApplyArgs),
+
+    /// Roll back `sahasrad` to the previous verified binary backup.
+    Rollback,
+}
+
+/// Arguments for `sahasra update check`.
+#[derive(Args, Debug, Clone)]
+pub struct UpdateCheckArgs {
+    /// Release channel to query (`stable`, `beta`, or `nightly`).
+    #[arg(long, value_enum)]
+    pub channel: Option<CliOtaChannel>,
+
+    /// Optional custom release manifest URL overriding the channel default.
+    #[arg(long, value_name = "URL")]
+    pub manifest_url: Option<String>,
+}
+
+/// Arguments for `sahasra update stage`.
+#[derive(Args, Debug, Clone)]
+pub struct UpdateStageArgs {
+    /// Target release version string to stage (e.g. `1.1.0`).
+    #[arg(long, value_name = "VER")]
+    pub version: Option<String>,
+
+    /// Direct release artifact URL to download and stage.
+    #[arg(long, value_name = "URL")]
+    pub artifact_url: Option<String>,
+
+    /// Expected SHA-256 hex digest for artifact verification.
+    #[arg(long, value_name = "HEX")]
+    pub sha256: Option<String>,
+
+    /// Base64-encoded Ed25519 signature (`--signature` or `--signature-b64`).
+    #[arg(long, alias = "signature-b64", value_name = "B64")]
+    pub signature: Option<String>,
+
+    /// Optional custom release manifest URL to resolve staging metadata from.
+    #[arg(long, value_name = "URL")]
+    pub manifest_url: Option<String>,
+
+    /// Optional Base64-encoded Ed25519 verifying public key (`--public-key` or `--public-key-b64`).
+    #[arg(long, alias = "public-key-b64", value_name = "B64")]
+    pub public_key: Option<String>,
+}
+
+/// Arguments for `sahasra update apply`.
+#[derive(Args, Debug, Clone)]
+pub struct UpdateApplyArgs {
+    /// Defer atomic binary swap while Hands or Watchers are busy (`true` or `false`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub defer_while_busy: Option<bool>,
+
+    /// Force immediate apply even when busy sessions are active.
+    #[arg(long)]
+    pub force: bool,
+
+    /// Validate staged binary, checksums, and checkpoints without swapping.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `sahasra reload`.
+#[derive(Args, Debug, Clone)]
+pub struct ReloadArgs {
+    /// Optional path to `config.toml` to hot-reload without restarting active Hands.
+    #[arg(long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Optional directory of Enclave `.toml` profiles to hot-reload.
+    #[arg(long, value_name = "DIR")]
+    pub enclaves_dir: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -2422,5 +2621,274 @@ mod tests {
         let parsed: crate::client::CreateScheduleRequestDto = toml::from_str(&raw).unwrap();
         assert_eq!(parsed.name, "limited-edition-restock-watch");
         assert_eq!(parsed.pre_payment_actions.len(), 3);
+        assert!(parsed.execution_profile.is_none());
+        assert!(parsed.protocol_probe.is_none());
+        assert!(parsed.protocol_action.is_none());
+    }
+
+    #[test]
+    fn parses_watch_profile_aliases_and_rejects_invalid() {
+        for (raw_profile, expected) in [
+            ("standard_browser", CliWatchProfile::StandardBrowser),
+            ("standard", CliWatchProfile::StandardBrowser),
+            ("turbo_browser", CliWatchProfile::TurboBrowser),
+            ("turbo", CliWatchProfile::TurboBrowser),
+            ("hybrid_protocol", CliWatchProfile::HybridProtocol),
+            ("hybrid", CliWatchProfile::HybridProtocol),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "sahasra",
+                "watch",
+                "https://shop.example/item/1",
+                "--profile",
+                raw_profile,
+            ])
+            .unwrap();
+            match parsed.command {
+                Command::Watch(args) => {
+                    assert_eq!(args.profile, expected);
+                    assert_eq!(
+                        ScheduleExecutionProfileDto::from(args.profile),
+                        ScheduleExecutionProfileDto::from(expected)
+                    );
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+
+        // Invalid profile should be rejected by clap.
+        assert!(
+            Cli::try_parse_from([
+                "sahasra",
+                "watch",
+                "https://shop.example/item/1",
+                "--profile",
+                "invalid_profile",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parses_watch_hybrid_protocol_flags() {
+        let hybrid = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "watch",
+            "https://shop.example/item/99",
+            "--name",
+            "gpu-hybrid",
+            "--enclave",
+            "shop",
+            "--profile",
+            "hybrid",
+            "--calibrate-clock",
+            "--protocol-probe-url",
+            "https://api.shop.example/stock/99",
+            "--protocol-probe-json-path",
+            "data.available",
+            "--protocol-probe-contains",
+            "true",
+            "--protocol-url",
+            "https://api.shop.example/order",
+            "--protocol-method",
+            "PUT",
+            "--protocol-body",
+            "{\"sku\":\"99\"}",
+            "--protocol-header",
+            "Authorization: Bearer tok",
+            "--protocol-header",
+            "X-Region: us",
+            "--checkout-json-path",
+            "data.checkout_url",
+            "--order-id-json-path",
+            "data.order_id",
+        ])
+        .unwrap();
+        assert!(hybrid.json);
+        match hybrid.command {
+            Command::Watch(args) => {
+                assert_eq!(args.profile, CliWatchProfile::HybridProtocol);
+                assert!(args.calibrate_clock);
+                assert_eq!(
+                    args.protocol_probe_url.as_deref(),
+                    Some("https://api.shop.example/stock/99")
+                );
+                assert_eq!(
+                    args.protocol_probe_json_path.as_deref(),
+                    Some("data.available")
+                );
+                assert_eq!(args.protocol_probe_contains.as_deref(), Some("true"));
+                assert_eq!(
+                    args.protocol_url.as_deref(),
+                    Some("https://api.shop.example/order")
+                );
+                assert_eq!(args.protocol_method, "PUT");
+                assert_eq!(args.protocol_body.as_deref(), Some("{\"sku\":\"99\"}"));
+                assert_eq!(
+                    args.protocol_headers,
+                    vec!["Authorization: Bearer tok", "X-Region: us"]
+                );
+                assert_eq!(
+                    args.checkout_json_path.as_deref(),
+                    Some("data.checkout_url")
+                );
+                assert_eq!(args.order_id_json_path.as_deref(), Some("data.order_id"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_update_status_check_and_stage_subcommands() {
+        let status = Cli::try_parse_from(["sahasra", "--json", "update", "status"]).unwrap();
+        assert!(status.json);
+        assert!(matches!(
+            status.command,
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Status
+            })
+        ));
+
+        let check = Cli::try_parse_from([
+            "sahasra",
+            "update",
+            "check",
+            "--channel",
+            "nightly",
+            "--manifest-url",
+            "https://releases.sahasra.dev/nightly.json",
+        ])
+        .unwrap();
+        match check.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Check(args),
+            }) => {
+                assert_eq!(args.channel, Some(CliOtaChannel::Nightly));
+                assert_eq!(
+                    args.channel.map(OtaChannelDto::from),
+                    Some(OtaChannelDto::Nightly)
+                );
+                assert_eq!(
+                    args.manifest_url.as_deref(),
+                    Some("https://releases.sahasra.dev/nightly.json")
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stage = Cli::try_parse_from([
+            "sahasra",
+            "update",
+            "stage",
+            "--version",
+            "1.1.0",
+            "--artifact-url",
+            "https://releases.sahasra.dev/sahasrad-1.1.0",
+            "--sha256",
+            "abcdef0123456789",
+            "--signature",
+            "c2lnbmF0dXJl",
+            "--manifest-url",
+            "https://releases.sahasra.dev/stable.json",
+            "--public-key",
+            "cHVibGlja2V5",
+        ])
+        .unwrap();
+        match stage.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Stage(args),
+            }) => {
+                assert_eq!(args.version.as_deref(), Some("1.1.0"));
+                assert_eq!(
+                    args.artifact_url.as_deref(),
+                    Some("https://releases.sahasra.dev/sahasrad-1.1.0")
+                );
+                assert_eq!(args.sha256.as_deref(), Some("abcdef0123456789"));
+                assert_eq!(args.signature.as_deref(), Some("c2lnbmF0dXJl"));
+                assert_eq!(
+                    args.manifest_url.as_deref(),
+                    Some("https://releases.sahasra.dev/stable.json")
+                );
+                assert_eq!(args.public_key.as_deref(), Some("cHVibGlja2V5"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_update_apply_rollback_and_reload_subcommands() {
+        let apply_eq_false = Cli::try_parse_from([
+            "sahasra",
+            "update",
+            "apply",
+            "--defer-while-busy=false",
+            "--force",
+            "--dry-run",
+        ])
+        .unwrap();
+        match apply_eq_false.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Apply(args),
+            }) => {
+                assert_eq!(args.defer_while_busy, Some(false));
+                assert!(args.force);
+                assert!(args.dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let apply_eq_true =
+            Cli::try_parse_from(["sahasra", "update", "apply", "--defer-while-busy=true"]).unwrap();
+        match apply_eq_true.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Apply(args),
+            }) => {
+                assert_eq!(args.defer_while_busy, Some(true));
+                assert!(!args.force);
+                assert!(!args.dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let apply_default = Cli::try_parse_from(["sahasra", "update", "apply"]).unwrap();
+        match apply_default.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Apply(args),
+            }) => {
+                assert_eq!(args.defer_while_busy, None);
+                assert!(!args.force);
+                assert!(!args.dry_run);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rollback = Cli::try_parse_from(["sahasra", "update", "rollback"]).unwrap();
+        assert!(matches!(
+            rollback.command,
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Rollback
+            })
+        ));
+
+        let reload = Cli::try_parse_from([
+            "sahasra",
+            "reload",
+            "--config",
+            "/etc/sahasra/config.toml",
+            "--enclaves-dir",
+            "/etc/sahasra/enclaves",
+        ])
+        .unwrap();
+        match reload.command {
+            Command::Reload(args) => {
+                assert_eq!(args.config, Some(PathBuf::from("/etc/sahasra/config.toml")));
+                assert_eq!(
+                    args.enclaves_dir,
+                    Some(PathBuf::from("/etc/sahasra/enclaves"))
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
