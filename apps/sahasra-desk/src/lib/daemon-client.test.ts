@@ -6,6 +6,14 @@ import {
   createDaemonClient,
   daemonEventToDto,
   fetchLiveDaemonSnapshot,
+  normalizeCancelScheduleResponse,
+  normalizeConfigReloadResponse,
+  normalizeOtaApplyResponse,
+  normalizeOtaCheckResponse,
+  normalizeOtaRollbackResponse,
+  normalizeOtaStageResponse,
+  normalizeOtaStatusResponse,
+  normalizeScheduleTaskSummary,
 } from './daemon-client';
 import {
   EDITION_CATALOG,
@@ -4161,5 +4169,738 @@ describe('DaemonControlClient — Canonical Locked Wave D /v1 Wire Schema Alignm
     });
     expect(fleet.total_nodes).toBe(2);
     expect(fleet.nodes.map((n) => n.node_id)).toEqual(['cloud-init-1', 'cloud-added-2']);
+  });
+});
+
+describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & Client Methods', () => {
+  test('normalizes canonical Wave E ScheduleTaskSummary and legacy v1.0.1 aliases', () => {
+    const canonical = normalizeScheduleTaskSummary({
+      id: 'sched_canon_1',
+      name: 'Limited Drop',
+      enclave: 'shop',
+      url: 'https://example.com/item',
+      state: 'waiting_human_payment',
+      execution_profile: 'hybrid_protocol',
+      hand_id: 'h9',
+      takeover_token: 'tk_99',
+      attempts: 3,
+      last_condition_matched: true,
+      last_note: 'Reserved order; paused for human payment',
+      last_error: null,
+      clock_offset_ms: 12,
+      probe_rtt_ms: 7,
+      trigger_dispatch_latency_ms: 9,
+      checkout_url: 'https://example.com/checkout/ORD-1',
+      order_id: 'ORD-1',
+      persisted: true,
+      created_at: '2026-12-03T10:00:00Z',
+      updated_at: '2026-12-03T10:01:00Z',
+      triggered_at: '2026-12-03T10:00:59Z',
+      handoff_at: '2026-12-03T10:01:00Z',
+      completed_at: null,
+    });
+    expect(canonical).not.toBeNull();
+    expect(canonical?.id).toBe('sched_canon_1');
+    expect(canonical?.execution_profile).toBe('hybrid_protocol');
+    expect(canonical?.clock_offset_ms).toBe(12);
+    expect(canonical?.probe_rtt_ms).toBe(7);
+    expect(canonical?.trigger_dispatch_latency_ms).toBe(9);
+    expect(canonical?.order_id).toBe('ORD-1');
+    expect(canonical?.checkout_url).toBe('https://example.com/checkout/ORD-1');
+    expect(canonical?.persisted).toBe(true);
+
+    // Backwards-compatible v1.0.1 alias fields (schedule_id, last_message, error)
+    const legacy = normalizeScheduleTaskSummary({
+      schedule_id: 'sched_v101',
+      name: 'Legacy Restock',
+      enclave: 'shop',
+      url: 'https://example.com/old',
+      state: 'waiting_human_verification',
+      attempts: 1,
+      last_message: 'CAPTCHA halted safely',
+      error: null,
+    });
+    expect(legacy?.id).toBe('sched_v101');
+    expect(legacy?.execution_profile).toBe('standard_browser');
+    expect(legacy?.last_note).toBe('CAPTCHA halted safely');
+    expect(legacy?.last_condition_matched).toBe(true);
+
+    const cancelled = normalizeCancelScheduleResponse(
+      { schedule_id: 'sched_v101', cancelled: true },
+      'fallback'
+    );
+    expect(cancelled).toEqual({ id: 'sched_v101', state: 'cancelled', cancelled: true });
+  });
+
+  test('demo mode lists, validates interval_ms >= 500, creates hybrid_protocol task, triggers to waiting_human_payment, completes, and cancels', async () => {
+    const client = createDaemonClient();
+    const initial = await client.listSchedules();
+    expect(initial.length).toBeGreaterThanOrEqual(3);
+    expect(initial.some((t) => t.state === 'waiting_human_payment')).toBe(true);
+    expect(initial.some((t) => t.state === 'waiting_human_verification')).toBe(true);
+
+    // Enforce minimum 500ms poll interval
+    let rateErr: Error | null = null;
+    try {
+      await client.createSchedule({
+        name: 'Too Fast Poll',
+        url: 'https://example.com/item',
+        trigger: {
+          kind: 'poll',
+          interval_ms: 100,
+          watch_mode: 'eco',
+          condition: { kind: 'text_contains', needle: 'Buy' },
+        },
+      });
+    } catch (err) {
+      rateErr = err as Error;
+    }
+    expect(rateErr?.message).toContain('500');
+
+    // Create hybrid_protocol countdown task
+    const created = await client.createSchedule({
+      name: 'Wave E Drop',
+      enclave: 'shop',
+      url: 'https://shop.example.com/limited',
+      execution_profile: 'hybrid_protocol',
+      calibrate_server_clock: true,
+      trigger: { kind: 'at', run_at: '2026-12-03T12:00:00Z', prewarm_secs: 15 },
+      protocol_probe: {
+        url: 'https://shop.example.com/api/stock',
+        method: 'GET',
+        match_json_path: 'in_stock',
+        match_contains: 'true',
+        respect_etag: true,
+      },
+      protocol_action: {
+        url: 'https://shop.example.com/api/order',
+        method: 'POST',
+        body: '{"sku":"A1"}',
+        extract_checkout_url_json_path: 'data.checkout_url',
+        extract_order_id_json_path: 'data.order_id',
+      },
+      pre_payment_actions: [{ kind: 'click_text', name_contains: '立即购买' }],
+      handoff_mode: 'wait_for_human_payment',
+      notify_desktop: true,
+    });
+    expect(created.state).toBe('scheduled');
+    expect(created.execution_profile).toBe('hybrid_protocol');
+    expect(created.clock_offset_ms).not.toBeNull();
+
+    const fetched = await client.getSchedule(created.id);
+    expect(fetched?.id).toBe(created.id);
+
+    // Trigger transitions to waiting_human_payment with sub-20ms dispatch latency
+    const triggered = await client.triggerSchedule(created.id);
+    expect(triggered.state).toBe('waiting_human_payment');
+    expect(triggered.trigger_dispatch_latency_ms).not.toBeNull();
+    expect(triggered.trigger_dispatch_latency_ms!).toBeLessThan(20);
+    expect(triggered.order_id).toBeTruthy();
+    expect(triggered.checkout_url).toBeTruthy();
+
+    // Complete with human note
+    const completed = await client.completeSchedule(created.id, { note: 'Human paid cleanly' });
+    expect(completed.state).toBe('completed');
+    expect(completed.last_note).toBe('Human paid cleanly');
+
+    // Cancel another task
+    const cancelled = await client.cancelSchedule('sched_restock_02');
+    expect(cancelled).toEqual({ id: 'sched_restock_02', state: 'cancelled', cancelled: true });
+
+    const events = client.getRecentEvents();
+    expect(events.some((e) => e.type === 'schedule.created' && e.category === 'schedule')).toBe(
+      true
+    );
+    expect(events.some((e) => e.type === 'schedule.triggered')).toBe(true);
+    expect(events.some((e) => e.type === 'schedule.completed')).toBe(true);
+    expect(events.some((e) => e.type === 'schedule.cancelled')).toBe(true);
+  });
+
+  test('live-tauri invokes all 6 schedule IPC commands with camelCase args', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      switch (cmd) {
+        case 'list_schedules':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              schedules: [
+                {
+                  id: 'sched_tauri_1',
+                  name: 'Tauri Drop',
+                  enclave: 'shop',
+                  url: 'https://example.com/t1',
+                  state: 'watching',
+                  execution_profile: 'turbo_browser',
+                  trigger_dispatch_latency_ms: 14,
+                },
+              ],
+            },
+          };
+        case 'create_schedule':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              id: 'sched_tauri_2',
+              name: String((args?.payload as Record<string, unknown>)?.name ?? 'Drop'),
+              enclave: 'shop',
+              url: 'https://example.com/t2',
+              state: 'scheduled',
+              execution_profile: 'hybrid_protocol',
+              persisted: true,
+            },
+          };
+        case 'get_schedule':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              id: String(args?.scheduleId),
+              name: 'Tauri Drop 2',
+              state: 'waiting_human_payment',
+              hand_id: 'h3',
+              execution_profile: 'hybrid_protocol',
+              trigger_dispatch_latency_ms: 8,
+            },
+          };
+        case 'trigger_schedule':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              id: String(args?.scheduleId),
+              name: 'Tauri Drop 2',
+              state: 'waiting_human_payment',
+              hand_id: 'h3',
+              order_id: 'ORD-TAURI-7',
+              trigger_dispatch_latency_ms: 7,
+            },
+          };
+        case 'complete_schedule':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              id: String(args?.scheduleId),
+              name: 'Tauri Drop 2',
+              state: 'completed',
+              last_note: String(args?.note ?? ''),
+            },
+          };
+        case 'cancel_schedule':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              id: String(args?.scheduleId),
+              state: 'cancelled',
+              cancelled: true,
+            },
+          };
+        default:
+          throw new Error(`Unexpected command ${cmd}`);
+      }
+    });
+
+    const list = await client.listSchedules();
+    expect(list).toHaveLength(1);
+    expect(list[0]?.id).toBe('sched_tauri_1');
+
+    const created = await client.createSchedule({
+      name: 'Tauri Drop 2',
+      url: 'https://example.com/t2',
+      execution_profile: 'hybrid_protocol',
+      trigger: { kind: 'at', run_at: '2026-12-03T12:00:00Z', prewarm_secs: 15 },
+    });
+    expect(created.id).toBe('sched_tauri_2');
+
+    const got = await client.getSchedule('sched_tauri_2');
+    expect(got?.hand_id).toBe('h3');
+
+    const triggered = await client.triggerSchedule('sched_tauri_2');
+    expect(triggered.order_id).toBe('ORD-TAURI-7');
+    expect(triggered.trigger_dispatch_latency_ms).toBe(7);
+
+    const completed = await client.completeSchedule('sched_tauri_2', {
+      note: 'Paid',
+      resume_after_verification: false,
+    });
+    expect(completed.state).toBe('completed');
+    expect(completed.last_note).toBe('Paid');
+
+    const cancelled = await client.cancelSchedule('sched_tauri_2');
+    expect(cancelled.cancelled).toBe(true);
+
+    const completeCall = calls.find((c) => c.cmd === 'complete_schedule');
+    expect(completeCall?.args).toEqual({
+      scheduleId: 'sched_tauri_2',
+      note: 'Paid',
+      resumeAfterVerification: false,
+    });
+  });
+
+  test('live-http calls all /v1/schedules* endpoints and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (failNext) {
+        throw new Error('daemon restarting');
+      }
+      if (url.endsWith('/v1/schedules') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: [
+            {
+              id: 'sched_http_1',
+              name: 'HTTP Watch',
+              enclave: 'shop',
+              url: 'https://example.com/item',
+              state: 'watching',
+              execution_profile: 'turbo_browser',
+              clock_offset_ms: -4,
+              probe_rtt_ms: 10,
+              trigger_dispatch_latency_ms: 12,
+            },
+          ],
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/schedules') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            id: 'sched_http_2',
+            name: String(body?.name ?? 'Drop'),
+            enclave: String(body?.enclave ?? 'shop'),
+            url: String(body?.url ?? ''),
+            state: 'scheduled',
+            execution_profile: String(body?.execution_profile ?? 'standard_browser'),
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/schedules/sched_http_2') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: { id: 'sched_http_2', state: 'watching', execution_profile: 'hybrid_protocol' },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/schedules/sched_http_2/trigger') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            id: 'sched_http_2',
+            state: 'waiting_human_payment',
+            hand_id: 'h3',
+            order_id: 'ORD-HTTP-9',
+            checkout_url: 'https://example.com/pay/9',
+            trigger_dispatch_latency_ms: 6,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/schedules/sched_http_2/complete') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: { id: 'sched_http_2', state: 'completed', last_note: String(body?.note ?? '') },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/schedules/sched_http_2') && method === 'DELETE') {
+        return makeJsonResponse({
+          ok: true,
+          data: { id: 'sched_http_2', state: 'cancelled', cancelled: true },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const list = await client.listSchedules();
+    expect(list[0]?.id).toBe('sched_http_1');
+    expect(list[0]?.clock_offset_ms).toBe(-4);
+
+    const created = await client.createSchedule({
+      name: 'HTTP Drop',
+      url: 'https://example.com/item',
+      execution_profile: 'hybrid_protocol',
+      trigger: { kind: 'at', run_at: '2026-12-03T12:00:00Z', prewarm_secs: 15 },
+    });
+    expect(created.id).toBe('sched_http_2');
+
+    expect((await client.getSchedule('sched_http_2'))?.state).toBe('watching');
+    const triggered = await client.triggerSchedule('sched_http_2');
+    expect(triggered.trigger_dispatch_latency_ms).toBe(6);
+    expect(triggered.order_id).toBe('ORD-HTTP-9');
+
+    const completed = await client.completeSchedule('sched_http_2', { note: 'Done' });
+    expect(completed.state).toBe('completed');
+
+    const cancelled = await client.cancelSchedule('sched_http_2');
+    expect(cancelled.cancelled).toBe(true);
+    expect(requests.some((r) => r.method === 'DELETE' && r.url.endsWith('/v1/schedules/sched_http_2'))).toBe(true);
+
+    failNext = true;
+    const fallback = await client.listSchedules();
+    expect(fallback.length).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('DaemonControlClient — Wave E Zero-Disruption OTA & Config Hot-Reload', () => {
+  test('normalizes OTA status, check, stage, apply, rollback, and config reload DTOs', () => {
+    const status = normalizeOtaStatusResponse({
+      current_version: '1.0.1',
+      channel: 'beta',
+      state: 'staged',
+      available_version: '1.1.0-beta.1',
+      staged_version: '1.1.0-beta.1',
+      staged_path: '/tmp/sahasrad.staged',
+      staged_sha256: 'a'.repeat(64),
+      signature_verified: true,
+      busy_sessions: 3,
+      busy_reason: '3 active hands',
+      deferred_apply: true,
+      rollback_available: true,
+      previous_binary_path: '/tmp/sahasrad.bak',
+      last_checked_at: '2026-12-03T07:00:00Z',
+      last_error: null,
+      hot_reloads_count: 5,
+    });
+    expect(status?.channel).toBe('beta');
+    expect(status?.signature_verified).toBe(true);
+    expect(status?.busy_sessions).toBe(3);
+    expect(status?.deferred_apply).toBe(true);
+    expect(status?.hot_reloads_count).toBe(5);
+
+    const check = normalizeOtaCheckResponse(
+      { current_version: '1.0.1', channel: 'nightly', available_version: '1.2.0-nightly' },
+      'stable',
+      '1.0.1'
+    );
+    expect(check?.update_available).toBe(true);
+    expect(check?.channel).toBe('nightly');
+
+    const stage = normalizeOtaStageResponse({
+      staged: true,
+      staged_version: '1.1.0',
+      staged_path: '/var/sahasrad.new',
+      staged_sha256: 'deadbeef',
+      signature_verified: true,
+    });
+    expect(stage?.signature_verified).toBe(true);
+    expect(stage?.staged_version).toBe('1.1.0');
+
+    const apply = normalizeOtaApplyResponse(
+      { applied: false, deferred: true, busy_sessions: 2, target_version: '1.1.0' },
+      '1.0.1'
+    );
+    expect(apply?.deferred).toBe(true);
+    expect(apply?.restarting).toBe(false);
+
+    const rb = normalizeOtaRollbackResponse(
+      { rolled_back: true, restored_version: '1.0.0', previous_version: '1.1.0' },
+      '1.1.0'
+    );
+    expect(rb?.rolled_back).toBe(true);
+    expect(rb?.restored_version).toBe('1.0.0');
+
+    const reload = normalizeConfigReloadResponse(
+      {
+        reloaded: true,
+        zero_downtime: true,
+        hot_reloads_count: 7,
+        preserved_hands: 9,
+        enclaves_reloaded: 4,
+        changed_keys: ['enclaves.shop.fail_closed'],
+      },
+      1
+    );
+    expect(reload?.zero_downtime).toBe(true);
+    expect(reload?.hot_reloads_count).toBe(7);
+    expect(reload?.preserved_hands).toBe(9);
+  });
+
+  test('demo mode supports channel check, background stage with SHA-256/Ed25519, busy-guard deferral, force apply, rollback, and zero-downtime config reload', async () => {
+    const client = createDaemonClient();
+
+    const initialStatus = await client.getOtaStatus();
+    expect(initialStatus.current_version).toBe('1.0.1');
+    expect(initialStatus.busy_sessions).toBeGreaterThan(0);
+
+    const checked = await client.checkOtaUpdate({ channel: 'beta' });
+    expect(checked.channel).toBe('beta');
+    expect(checked.update_available).toBe(true);
+    expect(checked.available_version).toContain('beta');
+
+    const staged = await client.stageOtaUpdate({ version: checked.available_version ?? '1.1.0' });
+    expect(staged.staged).toBe(true);
+    expect(staged.signature_verified).toBe(true);
+    expect(staged.staged_sha256.length).toBeGreaterThan(10);
+
+    // Active Work Busy Guard defers safe apply while busy_sessions > 0
+    const deferred = await client.applyOtaUpdate({ defer_while_busy: true, force: false });
+    expect(deferred.applied).toBe(false);
+    expect(deferred.deferred).toBe(true);
+    expect(deferred.restarting).toBe(false);
+
+    // Dry run never mutates current_version
+    const dry = await client.applyOtaUpdate({ dry_run: true });
+    expect(dry.dry_run).toBe(true);
+    expect(dry.applied).toBe(false);
+
+    // Force apply hot-swaps version
+    const forced = await client.applyOtaUpdate({ defer_while_busy: false, force: true });
+    expect(forced.applied).toBe(true);
+    expect(forced.restarting).toBe(true);
+    const afterApply = await client.getOtaStatus();
+    expect(afterApply.current_version).toBe(staged.staged_version);
+
+    // Rollback restores previous binary
+    const rolled = await client.rollbackOtaUpdate();
+    expect(rolled.rolled_back).toBe(true);
+    expect(rolled.restored_version).toBe('1.0.1');
+
+    // Zero-downtime config reload increments hot_reloads_count and preserves hands
+    const beforeReloads = (await client.getOtaStatus()).hot_reloads_count;
+    const reloaded = await client.reloadSystemConfig({ config_path: '~/.sahasra/config.toml' });
+    expect(reloaded.reloaded).toBe(true);
+    expect(reloaded.zero_downtime).toBe(true);
+    expect(reloaded.hot_reloads_count).toBe(beforeReloads + 1);
+    expect(reloaded.preserved_hands).toBeGreaterThan(0);
+  });
+
+  test('live-tauri invokes all 6 OTA & hot-reload IPC commands with exact camelCase args', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      switch (cmd) {
+        case 'ota_update_status':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              current_version: '1.0.1',
+              channel: 'stable',
+              state: 'available',
+              available_version: '1.1.0',
+              busy_sessions: 1,
+              deferred_apply: false,
+              rollback_available: true,
+              signature_verified: false,
+              hot_reloads_count: 2,
+            },
+          };
+        case 'ota_update_check':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              current_version: '1.0.1',
+              channel: String(args?.channel ?? 'stable'),
+              update_available: true,
+              available_version: '1.1.0',
+            },
+          };
+        case 'ota_update_stage':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              staged: true,
+              staged_version: '1.1.0',
+              staged_path: '/tmp/sahasrad.1.1.0',
+              staged_sha256: 'f'.repeat(64),
+              signature_verified: true,
+            },
+          };
+        case 'ota_update_apply':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              applied: false,
+              deferred: true,
+              dry_run: Boolean(args?.dryRun),
+              previous_version: '1.0.1',
+              target_version: '1.1.0',
+              busy_sessions: 1,
+              restarting: false,
+            },
+          };
+        case 'ota_update_rollback':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              rolled_back: true,
+              previous_version: '1.1.0',
+              restored_version: '1.0.1',
+              restarting: true,
+            },
+          };
+        case 'system_reload_config':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              reloaded: true,
+              zero_downtime: true,
+              hot_reloads_count: 3,
+              preserved_hands: 5,
+              enclaves_reloaded: 4,
+              changed_keys: ['ram_governor.warn_pct'],
+              config_path: args?.configPath ?? null,
+            },
+          };
+        default:
+          throw new Error(`Unexpected command ${cmd}`);
+      }
+    });
+
+    expect((await client.getOtaStatus()).available_version).toBe('1.1.0');
+    expect(
+      (await client.checkOtaUpdate({ channel: 'stable', manifest_url: 'https://m.local' }))
+        .available_version
+    ).toBe('1.1.0');
+    expect((await client.stageOtaUpdate({ version: '1.1.0' })).signature_verified).toBe(true);
+    expect(
+      (await client.applyOtaUpdate({ defer_while_busy: true, force: false, dry_run: false }))
+        .deferred
+    ).toBe(true);
+    expect((await client.rollbackOtaUpdate()).restored_version).toBe('1.0.1');
+    const rel = await client.reloadSystemConfig({
+      config_path: '/etc/sahasra/config.toml',
+      enclaves_dir: '/etc/sahasra/enclaves',
+    });
+    expect(rel.preserved_hands).toBe(5);
+    expect(rel.hot_reloads_count).toBe(3);
+
+    expect(calls.find((c) => c.cmd === 'ota_update_check')?.args).toEqual({
+      channel: 'stable',
+      manifestUrl: 'https://m.local',
+    });
+    expect(calls.find((c) => c.cmd === 'ota_update_apply')?.args).toEqual({
+      deferWhileBusy: true,
+      force: false,
+      dryRun: false,
+    });
+    expect(calls.find((c) => c.cmd === 'system_reload_config')?.args).toEqual({
+      configPath: '/etc/sahasra/config.toml',
+      enclavesDir: '/etc/sahasra/enclaves',
+    });
+  });
+
+  test('live-http calls all 6 /v1/system/* endpoints and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (failNext) {
+        throw new Error('ECONNRESET during hot-swap');
+      }
+      if (url.endsWith('/v1/system/update/status') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            current_version: '1.0.1',
+            channel: 'stable',
+            state: 'staged',
+            staged_version: '1.1.0',
+            staged_sha256: 'c'.repeat(64),
+            signature_verified: true,
+            busy_sessions: 0,
+            deferred_apply: false,
+            rollback_available: true,
+            hot_reloads_count: 4,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/check') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            current_version: '1.0.1',
+            channel: String(body?.channel ?? 'stable'),
+            update_available: true,
+            available_version: '1.1.0',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/stage') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            staged: true,
+            staged_version: '1.1.0',
+            staged_path: '/tmp/staged',
+            staged_sha256: 'c'.repeat(64),
+            signature_verified: true,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/apply') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            applied: true,
+            deferred: false,
+            dry_run: Boolean(body?.dry_run),
+            previous_version: '1.0.1',
+            target_version: '1.1.0',
+            busy_sessions: 0,
+            rollback_available: true,
+            restarting: true,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/rollback') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            rolled_back: true,
+            previous_version: '1.1.0',
+            restored_version: '1.0.1',
+            restarting: true,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/reload') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            reloaded: true,
+            zero_downtime: true,
+            hot_reloads_count: 5,
+            preserved_hands: 6,
+            enclaves_reloaded: 4,
+            changed_keys: ['scheduler.clock_calibration'],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const st = await client.getOtaStatus();
+    expect(st.staged_version).toBe('1.1.0');
+    expect(st.signature_verified).toBe(true);
+
+    expect((await client.checkOtaUpdate({ channel: 'stable' })).available_version).toBe('1.1.0');
+    expect((await client.stageOtaUpdate({ version: '1.1.0' })).staged).toBe(true);
+    expect((await client.applyOtaUpdate({ defer_while_busy: true })).applied).toBe(true);
+    expect((await client.rollbackOtaUpdate()).rolled_back).toBe(true);
+    const rel = await client.reloadSystemConfig();
+    expect(rel.hot_reloads_count).toBe(5);
+    expect(rel.preserved_hands).toBe(6);
+
+    expect(requests.some((r) => r.url.endsWith('/v1/system/reload') && r.method === 'POST')).toBe(
+      true
+    );
+
+    failNext = true;
+    const fallbackStatus = await client.getOtaStatus();
+    expect(fallbackStatus.current_version).toBe('1.0.1');
   });
 });

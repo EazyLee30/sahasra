@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommercialDrawer } from './components/CommercialDrawer';
 import { DagWorkflowDrawer } from './components/DagWorkflowDrawer';
-import { EcosystemDrawer } from './components/EcosystemDrawer';
+import { EcosystemDrawer, type EcosystemTabId } from './components/EcosystemDrawer';
 import { EngineProxyDrawer } from './components/EngineProxyDrawer';
 import { EventTimeline } from './components/EventTimeline';
 import { HeaderBar } from './components/HeaderBar';
@@ -9,6 +9,7 @@ import { MultiCursorBar } from './components/MultiCursorBar';
 import { SwarmGrid, type HandFilter } from './components/SwarmGrid';
 import { SwarmLauncherModal } from './components/SwarmLauncherModal';
 import { TakeoverModal } from './components/TakeoverModal';
+import { WatchOrderDrawer } from './components/WatchOrderDrawer';
 import {
   buildLicenseStatus,
   computeDemoHealth,
@@ -18,6 +19,8 @@ import {
   INITIAL_DEMO_EVENTS,
   INITIAL_DEMO_HANDS,
   INITIAL_DEMO_MULTI_CURSOR_GROUP,
+  INITIAL_DEMO_OTA_STATUS,
+  INITIAL_DEMO_SCHEDULES,
   INITIAL_DEMO_SWARM_RUN,
 } from './data/demo-fixtures';
 import {
@@ -30,7 +33,9 @@ import {
 } from './lib/daemon-client';
 import type {
   AuditRecordDto,
+  CompleteScheduleRequestDto,
   ConnectionMode,
+  CreateScheduleRequestDto,
   DaemonConnectionState,
   DaemonEventDto,
   DagRunSummaryDto,
@@ -48,8 +53,10 @@ import type {
   MultiCursorActionKind,
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
+  OtaStatusResponseDto,
   RamGovernorEnforceResponseDto,
   RamGovernorStatusDto,
+  ScheduleTaskSummaryDto,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
   SwarmRunDto,
@@ -142,6 +149,15 @@ export function App() {
   const [dagDrawerOpen, setDagDrawerOpen] = useState(false);
   const [engineProxyDrawerOpen, setEngineProxyDrawerOpen] = useState(false);
   const [ecosystemDrawerOpen, setEcosystemDrawerOpen] = useState(false);
+  const [ecosystemInitialTab, setEcosystemInitialTab] = useState<EcosystemTabId>('engines');
+  const [watchOrderDrawerOpen, setWatchOrderDrawerOpen] = useState(false);
+  const [schedules, setSchedules] = useState<ScheduleTaskSummaryDto[]>(() => [
+    ...INITIAL_DEMO_SCHEDULES,
+  ]);
+  const [watchBusy, setWatchBusy] = useState(false);
+  const [otaStatus, setOtaStatus] = useState<OtaStatusResponseDto | null>(INITIAL_DEMO_OTA_STATUS);
+  const [hotSwapReconnecting, setHotSwapReconnecting] = useState(false);
+  const [hotSwapNotice, setHotSwapNotice] = useState<string | null>(null);
   const [dagBusy, setDagBusy] = useState(false);
   const [busyHandId, setBusyHandId] = useState<string | null>(null);
   const [busyEnclave, setBusyEnclave] = useState<string | null>(null);
@@ -159,6 +175,12 @@ export function App() {
   editionRef.current = licenseStatus.edition;
   const auditRecordsRef = useRef(auditRecords);
   auditRecordsRef.current = auditRecords;
+  const wasConnectedRef = useRef(false);
+  const lastKnownDaemonVersionRef = useRef<string | null>(null);
+  const hotSwapGraceFailuresRef = useRef(0);
+  const otaSwapExpectedRef = useRef(false);
+  const hotSwapReconnectingRef = useRef(hotSwapReconnecting);
+  hotSwapReconnectingRef.current = hotSwapReconnecting;
 
   // Subscribe to DaemonControlClient live event bus
   useEffect(() => {
@@ -183,19 +205,47 @@ export function App() {
     [daemonClient]
   );
 
+  // Auto-dismiss subtle hot-swap confirmation pill after 8s
+  useEffect(() => {
+    if (!hotSwapNotice) {
+      return;
+    }
+    const timer = window.setTimeout(() => setHotSwapNotice(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [hotSwapNotice]);
+
   const probeDaemon = useCallback(
     async (preferLive: boolean) => {
       if (preferLive) {
         setConnectionState((prev) => (prev === 'online' ? 'online' : 'reconnecting'));
+      } else {
+        wasConnectedRef.current = false;
+        otaSwapExpectedRef.current = false;
+        hotSwapGraceFailuresRef.current = 0;
+        setHotSwapReconnecting(false);
       }
+
       const snapshot = await daemonClient.fetchSnapshot(
         preferLive,
         handsRef.current,
         editionRef.current
       );
-      setConnectionMode(snapshot.mode);
 
       if (snapshot.daemonConnected) {
+        const previousVersion = lastKnownDaemonVersionRef.current;
+        const nextVersion = snapshot.health.daemon_version;
+        const recoveredFromHotSwap =
+          hotSwapReconnectingRef.current ||
+          otaSwapExpectedRef.current ||
+          (previousVersion !== null && previousVersion !== nextVersion);
+
+        wasConnectedRef.current = true;
+        lastKnownDaemonVersionRef.current = nextVersion;
+        hotSwapGraceFailuresRef.current = 0;
+        otaSwapExpectedRef.current = false;
+        setHotSwapReconnecting(false);
+
+        setConnectionMode(snapshot.mode);
         setLiveHealth(snapshot.health);
         if (snapshot.hands.length > 0) {
           setHands(snapshot.hands);
@@ -204,7 +254,46 @@ export function App() {
         setAuditRecords(snapshot.auditRecords);
         setConnectionState('online');
         setLiveError(null);
+
+        if (recoveredFromHotSwap) {
+          const versionChanged = previousVersion !== null && previousVersion !== nextVersion;
+          const noticeText = versionChanged
+            ? `Hot-Swap complete · v${previousVersion} → v${nextVersion}`
+            : `Daemon reconnected · v${nextVersion}`;
+          setHotSwapNotice(noticeText);
+          daemonClient.emitEvent({
+            type: 'system.hotswap_reconnected',
+            category: 'system',
+            level: 'info',
+            hand_id: null,
+            summary: noticeText,
+            payload: {
+              previous_version: previousVersion,
+              current_version: nextVersion,
+              version_changed: versionChanged,
+              transport: snapshot.mode,
+            },
+          });
+        }
+      } else if (preferLive && (wasConnectedRef.current || otaSwapExpectedRef.current)) {
+        hotSwapGraceFailuresRef.current += 1;
+        if (hotSwapGraceFailuresRef.current <= 8) {
+          // Preserve active drawer state, modal focus, and last-known live snapshot
+          // during a brief OTA binary hot-swap reconnect window.
+          setConnectionState('reconnecting');
+          setHotSwapReconnecting(true);
+          setLiveError(null);
+          return;
+        }
+        otaSwapExpectedRef.current = false;
+        setHotSwapReconnecting(false);
+        setConnectionMode(snapshot.mode);
+        setLiveHealth(null);
+        setConnectionState('offline');
+        setLiveError(snapshot.fallbackReason);
       } else {
+        setHotSwapReconnecting(false);
+        setConnectionMode(snapshot.mode);
         setLiveHealth(null);
         setConnectionState(preferLive ? 'offline' : 'demo');
         setLiveError(snapshot.fallbackReason);
@@ -218,11 +307,14 @@ export function App() {
           ? snapshot.hands
           : handsRef.current;
       const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
-      const [runsResult, proxiesResult, governorResult] = await Promise.allSettled([
-        daemonClient.listDagRuns(),
-        daemonClient.listEnclaveProxyStatuses(trackedEnclaves),
-        daemonClient.getGovernorStatus(effectiveHands),
-      ]);
+      const [runsResult, proxiesResult, governorResult, schedulesResult, otaResult] =
+        await Promise.allSettled([
+          daemonClient.listDagRuns(),
+          daemonClient.listEnclaveProxyStatuses(trackedEnclaves),
+          daemonClient.getGovernorStatus(effectiveHands),
+          daemonClient.listSchedules(),
+          daemonClient.getOtaStatus(),
+        ]);
       if (runsResult.status === 'fulfilled') {
         setDagRuns(runsResult.value);
       }
@@ -231,6 +323,12 @@ export function App() {
       }
       if (governorResult.status === 'fulfilled') {
         setGovernorStatus(governorResult.value);
+      }
+      if (schedulesResult.status === 'fulfilled') {
+        setSchedules(schedulesResult.value);
+      }
+      if (otaResult.status === 'fulfilled') {
+        setOtaStatus(otaResult.value);
       }
     },
     [daemonClient]
@@ -257,13 +355,16 @@ export function App() {
       return;
     }
 
-    void probeDaemon(true);
+    const intervalMs = hotSwapReconnecting ? 1200 : 5000;
+    if (!hotSwapReconnecting) {
+      void probeDaemon(true);
+    }
     const timer = window.setInterval(() => {
       void probeDaemon(true);
-    }, 5000);
+    }, intervalMs);
 
     return () => window.clearInterval(timer);
-  }, [dataSourceMode, daemonConfig, probeDaemon]);
+  }, [dataSourceMode, daemonConfig, hotSwapReconnecting, probeDaemon]);
 
   // Subtle live cursor telemetry simulation whenever running in demo-simulation (explicit or fallback)
   useEffect(() => {
@@ -378,6 +479,35 @@ export function App() {
     () => enclaveProxies.filter((proxy) => proxy.running).length,
     [enclaveProxies]
   );
+
+  const watchActionCount = useMemo(
+    () =>
+      schedules.filter(
+        (task) =>
+          task.state === 'waiting_human_payment' || task.state === 'waiting_human_verification'
+      ).length,
+    [schedules]
+  );
+
+  const watchActiveCount = useMemo(
+    () =>
+      schedules.filter(
+        (task) =>
+          task.state !== 'completed' && task.state !== 'cancelled' && task.state !== 'failed'
+      ).length,
+    [schedules]
+  );
+
+  const otaUpdateAvailableVersion = useMemo(() => {
+    if (!otaStatus) {
+      return null;
+    }
+    const candidate = otaStatus.staged_version ?? otaStatus.available_version;
+    if (!candidate || candidate === otaStatus.current_version) {
+      return null;
+    }
+    return candidate;
+  }, [otaStatus]);
 
   const trackedEnclaves = useMemo(() => collectTrackedEnclaves(hands), [hands]);
 
@@ -946,6 +1076,173 @@ export function App() {
     void handleRefreshGovernor();
   }, [handleRefreshProxies, handleRefreshGovernor]);
 
+  const handleRefreshSchedules = useCallback(async () => {
+    setWatchBusy(true);
+    try {
+      const list = await daemonClient.listSchedules();
+      setSchedules(list);
+    } finally {
+      setWatchBusy(false);
+    }
+  }, [daemonClient]);
+
+  const handleCreateSchedule = useCallback(
+    async (req: CreateScheduleRequestDto) => {
+      setWatchBusy(true);
+      try {
+        const created = await daemonClient.createSchedule(req);
+        setSchedules((prev) => [created, ...prev.filter((item) => item.id !== created.id)]);
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleTriggerSchedule = useCallback(
+    async (scheduleId: string) => {
+      setWatchBusy(true);
+      try {
+        const updated = await daemonClient.triggerSchedule(scheduleId);
+        setSchedules((prev) => {
+          const exists = prev.some((item) => item.id === updated.id);
+          return exists
+            ? prev.map((item) => (item.id === updated.id ? updated : item))
+            : [updated, ...prev];
+        });
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleCompleteSchedule = useCallback(
+    async (scheduleId: string, req?: CompleteScheduleRequestDto) => {
+      setWatchBusy(true);
+      try {
+        const updated = await daemonClient.completeSchedule(scheduleId, req);
+        setSchedules((prev) =>
+          prev.map((item) => (item.id === updated.id ? updated : item))
+        );
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleCancelSchedule = useCallback(
+    async (scheduleId: string) => {
+      setWatchBusy(true);
+      try {
+        const res = await daemonClient.cancelSchedule(scheduleId);
+        setSchedules((prev) =>
+          prev.map((item) =>
+            item.id === res.id
+              ? {
+                  ...item,
+                  state: res.state,
+                  updated_at: new Date().toISOString(),
+                }
+              : item
+          )
+        );
+      } finally {
+        setWatchBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleTakeoverScheduleHand = useCallback(
+    async (task: ScheduleTaskSummaryDto) => {
+      const targetHandId = task.hand_id ?? 'h3';
+      const existing = handsRef.current.find((h) => h.hand_id === targetHandId);
+      const isVerify = task.state === 'waiting_human_verification';
+      const reason =
+        task.last_note ??
+        (isVerify
+          ? `Resolve verification challenge for "${task.name}"`
+          : `Human payment handoff for "${task.name}"${task.order_id ? ` (${task.order_id})` : ''}`);
+
+      if (!existing) {
+        const synthesized: HandSummary = {
+          hand_id: targetHandId,
+          uuid: `schedule-hand-${targetHandId}`,
+          name: task.name,
+          enclave: task.enclave,
+          kind: 'browser',
+          engine_mode: 'full',
+          interaction_mode: 'takeover',
+          policy: 'supervised',
+          state: 'Paused',
+          pause_reason: 'Takeover',
+          url: task.checkout_url ?? task.url,
+          title: task.name,
+          rss_mb: 164,
+          snapshot_rev: 1,
+          takeover_reason: reason,
+          takeover_category: isVerify ? 'captcha' : 'payment',
+          takeover_token: task.takeover_token ?? `tk_sched_${task.id}`,
+          agent_queue_depth: 1,
+          updated_at: new Date().toISOString(),
+        };
+        handsRef.current = [synthesized, ...handsRef.current];
+        setHands((prev) => [synthesized, ...prev]);
+      } else {
+        setHands((prev) =>
+          prev.map((h) =>
+            h.hand_id === targetHandId
+              ? {
+                  ...h,
+                  url: task.checkout_url ?? h.url,
+                  takeover_reason: reason,
+                  takeover_category: isVerify ? 'captcha' : 'payment',
+                  takeover_token: task.takeover_token ?? h.takeover_token,
+                }
+              : h
+          )
+        );
+      }
+
+      setWatchOrderDrawerOpen(false);
+      await handleTakeover(targetHandId);
+    },
+    [handleTakeover]
+  );
+
+  const handleOpenWatchOrderDrawer = useCallback(() => {
+    setWatchOrderDrawerOpen(true);
+    void handleRefreshSchedules();
+  }, [handleRefreshSchedules]);
+
+  const handleOpenEcosystemDrawer = useCallback((tab: EcosystemTabId = 'engines') => {
+    setEcosystemInitialTab(tab);
+    setEcosystemDrawerOpen(true);
+  }, []);
+
+  const handleOtaSwapInitiated = useCallback(
+    (info: { fromVersion: string; toVersion: string | null; action: 'apply' | 'rollback' }) => {
+      if (dataSourceMode === 'live' && connectionMode !== 'demo-simulation') {
+        otaSwapExpectedRef.current = true;
+        hotSwapGraceFailuresRef.current = 0;
+        setHotSwapReconnecting(true);
+        setConnectionState('reconnecting');
+        window.setTimeout(() => {
+          void probeDaemon(true);
+        }, 700);
+      } else {
+        const verb = info.action === 'rollback' ? 'Rollback' : 'Hot-Swap';
+        const suffix = info.toVersion
+          ? `v${info.fromVersion} → v${info.toVersion}`
+          : `v${info.fromVersion}`;
+        setHotSwapNotice(`${verb} complete (Demo) · ${suffix}`);
+      }
+    },
+    [connectionMode, dataSourceMode, probeDaemon]
+  );
+
   // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, e events, Space pause)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -954,6 +1251,11 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
+        if (watchOrderDrawerOpen) {
+          event.preventDefault();
+          setWatchOrderDrawerOpen(false);
+          return;
+        }
         if (ecosystemDrawerOpen) {
           event.preventDefault();
           setEcosystemDrawerOpen(false);
@@ -994,6 +1296,7 @@ export function App() {
 
       if (
         event.key.toLowerCase() === 'e' &&
+        !watchOrderDrawerOpen &&
         !ecosystemDrawerOpen &&
         !dagDrawerOpen &&
         !engineProxyDrawerOpen &&
@@ -1008,6 +1311,7 @@ export function App() {
       }
 
       if (
+        watchOrderDrawerOpen ||
         ecosystemDrawerOpen ||
         dagDrawerOpen ||
         engineProxyDrawerOpen ||
@@ -1076,6 +1380,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    watchOrderDrawerOpen,
     ecosystemDrawerOpen,
     dagDrawerOpen,
     engineProxyDrawerOpen,
@@ -1106,6 +1411,11 @@ export function App() {
         eventCount={mergedEventCount}
         pendingApprovalCount={pendingApprovalCount}
         activeProxyCount={activeProxyCount}
+        watchActionCount={watchActionCount}
+        watchActiveCount={watchActiveCount}
+        hotSwapReconnecting={hotSwapReconnecting}
+        hotSwapNotice={hotSwapNotice}
+        otaUpdateAvailableVersion={otaUpdateAvailableVersion}
         edition={licenseStatus.edition}
         gridLayout={gridLayout}
         dataSourceMode={dataSourceMode}
@@ -1121,12 +1431,15 @@ export function App() {
         onRetryLive={() => {
           void probeDaemon(true);
         }}
+        onDismissHotSwapNotice={() => setHotSwapNotice(null)}
         onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
         onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
         onOpenEventTimeline={() => setEventTimelineOpen(true)}
         onOpenDagDrawer={handleOpenDagDrawer}
         onOpenEngineProxyDrawer={handleOpenEngineProxyDrawer}
-        onOpenEcosystemDrawer={() => setEcosystemDrawerOpen(true)}
+        onOpenEcosystemDrawer={() => handleOpenEcosystemDrawer('engines')}
+        onOpenWatchOrderDrawer={handleOpenWatchOrderDrawer}
+        onOpenUpdatesTab={() => handleOpenEcosystemDrawer('updates_reload')}
         onOpenGovernor={handleOpenEngineProxyDrawer}
       />
 
@@ -1281,12 +1594,32 @@ export function App() {
 
       <EcosystemDrawer
         open={ecosystemDrawerOpen}
+        initialTab={ecosystemInitialTab}
         connectionMode={connectionMode}
         daemonClient={daemonClient}
         enclaves={trackedEnclaves}
         licenseStatus={licenseStatus}
+        activeHandsCount={runningCount + takeoverCount}
+        otaStatus={otaStatus}
         onClose={() => setEcosystemDrawerOpen(false)}
         onLicenseActivated={handleLicenseActivated}
+        onOtaStatusChange={setOtaStatus}
+        onOtaSwapInitiated={handleOtaSwapInitiated}
+      />
+
+      <WatchOrderDrawer
+        open={watchOrderDrawerOpen}
+        schedules={schedules}
+        enclaves={trackedEnclaves}
+        connectionMode={connectionMode}
+        busy={watchBusy}
+        onClose={() => setWatchOrderDrawerOpen(false)}
+        onRefresh={handleRefreshSchedules}
+        onCreateSchedule={handleCreateSchedule}
+        onTriggerSchedule={handleTriggerSchedule}
+        onCompleteSchedule={handleCompleteSchedule}
+        onCancelSchedule={handleCancelSchedule}
+        onTakeoverScheduleHand={handleTakeoverScheduleHand}
       />
 
       <EngineProxyDrawer

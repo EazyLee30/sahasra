@@ -7,10 +7,15 @@ import type {
   AuditExportResponseDto,
   AuditRecordDto,
   BrowserEngineId,
+  CancelScheduleResponseDto,
   CloudNodeHealthDto,
   CloudNodeSpecDto,
+  CompleteScheduleRequestDto,
+  ConfigReloadRequestDto,
+  ConfigReloadResponseDto,
   ConnectionMode,
   CreateHandRequestDto,
+  CreateScheduleRequestDto,
   DaemonEvent,
   DaemonEventCategory,
   DaemonEventDto,
@@ -58,6 +63,16 @@ import type {
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
   MultiCursorTargetPreview,
+  OtaApplyRequestDto,
+  OtaApplyResponseDto,
+  OtaChannel,
+  OtaCheckRequestDto,
+  OtaCheckResponseDto,
+  OtaRollbackResponseDto,
+  OtaStageRequestDto,
+  OtaStageResponseDto,
+  OtaStatusResponseDto,
+  OtaUpdateState,
   OverflowModeDto,
   PauseReason,
   PreflightCheckItemDto,
@@ -71,6 +86,11 @@ import type {
   RbacTokenSummaryDto,
   RegisterFleetNodeRequestDto,
   ResumeResult,
+  ScheduleExecutionProfile,
+  ScheduleHandoffMode,
+  ScheduleTaskState,
+  ScheduleTaskSummaryDto,
+  ScheduleTrigger,
   ScreencastFormat,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
@@ -102,10 +122,13 @@ import {
   editionEnabledFeatures,
   GENESIS_AUDIT_PREV_HASH,
   INITIAL_DEMO_AUDIT_RECORDS,
+  INITIAL_DEMO_CONFIG_RELOAD,
   INITIAL_DEMO_DAG_RUNS,
   INITIAL_DEMO_ENCLAVE_PROXIES,
   INITIAL_DEMO_FLEET_SNAPSHOT,
   INITIAL_DEMO_HANDS,
+  INITIAL_DEMO_OTA_STATUS,
+  INITIAL_DEMO_SCHEDULES,
   renderDemoScreencastSvgBase64,
   validateOfflineLicensePreview,
 } from '../data/demo-fixtures';
@@ -3493,6 +3516,408 @@ function buildDemoAccessibilityTree(
   };
 }
 
+function optionalFiniteNumber(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') {
+    return null;
+  }
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
+}
+
+export function normalizeScheduleExecutionProfile(raw: unknown): ScheduleExecutionProfile {
+  const value = String(raw ?? 'standard_browser')
+    .trim()
+    .toLowerCase();
+  if (value === 'turbo_browser' || value === 'hybrid_protocol') {
+    return value;
+  }
+  return 'standard_browser';
+}
+
+export function normalizeScheduleTaskState(raw: unknown): ScheduleTaskState {
+  const value = String(raw ?? 'scheduled')
+    .trim()
+    .toLowerCase();
+  switch (value) {
+    case 'scheduled':
+    case 'prewarming':
+    case 'watching':
+    case 'executing':
+    case 'waiting_human_verification':
+    case 'waiting_human_payment':
+    case 'completed':
+    case 'cancelled':
+    case 'failed':
+      return value;
+    default:
+      return 'scheduled';
+  }
+}
+
+function normalizeScheduleHandoffMode(raw: unknown): ScheduleHandoffMode {
+  const value = String(raw ?? 'wait_for_human_payment')
+    .trim()
+    .toLowerCase();
+  return value === 'wait_for_human_review' ? 'wait_for_human_review' : 'wait_for_human_payment';
+}
+
+export function normalizeScheduleTaskSummary(
+  raw: unknown,
+  fallbackIndex = 0
+): ScheduleTaskSummaryDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+
+  const id =
+    nonEmptyStringOrNull(raw.id) ??
+    nonEmptyStringOrNull(raw.schedule_id) ??
+    `sched_${fallbackIndex + 1}`;
+  const nowIso = new Date().toISOString();
+  const state = normalizeScheduleTaskState(raw.state);
+  const attempts = Math.max(0, Math.round(finiteNumberOr(raw.attempts, 0)));
+
+  const triggerRaw = isRecord(raw.trigger) ? (raw.trigger as unknown as ScheduleTrigger) : undefined;
+
+  return {
+    id,
+    name: nonEmptyStringOrNull(raw.name) ?? `Watch Task ${id}`,
+    enclave: nonEmptyStringOrNull(raw.enclave) ?? 'shop',
+    url: nonEmptyStringOrNull(raw.url) ?? 'https://example.com',
+    state,
+    execution_profile: normalizeScheduleExecutionProfile(raw.execution_profile),
+    hand_id: nonEmptyStringOrNull(raw.hand_id),
+    takeover_token: nonEmptyStringOrNull(raw.takeover_token),
+    attempts,
+    last_condition_matched:
+      typeof raw.last_condition_matched === 'boolean'
+        ? raw.last_condition_matched
+        : state === 'executing' ||
+          state === 'waiting_human_payment' ||
+          state === 'waiting_human_verification' ||
+          state === 'completed',
+    last_note: nonEmptyStringOrNull(raw.last_note) ?? nonEmptyStringOrNull(raw.last_message),
+    last_error: nonEmptyStringOrNull(raw.last_error) ?? nonEmptyStringOrNull(raw.error),
+    clock_offset_ms: optionalFiniteNumber(raw.clock_offset_ms),
+    probe_rtt_ms: optionalFiniteNumber(raw.probe_rtt_ms),
+    trigger_dispatch_latency_ms: optionalFiniteNumber(raw.trigger_dispatch_latency_ms),
+    checkout_url: nonEmptyStringOrNull(raw.checkout_url),
+    order_id: nonEmptyStringOrNull(raw.order_id),
+    persisted: typeof raw.persisted === 'boolean' ? raw.persisted : true,
+    created_at: nonEmptyStringOrNull(raw.created_at) ?? nowIso,
+    updated_at: nonEmptyStringOrNull(raw.updated_at) ?? nowIso,
+    triggered_at: nonEmptyStringOrNull(raw.triggered_at),
+    handoff_at: nonEmptyStringOrNull(raw.handoff_at),
+    completed_at: nonEmptyStringOrNull(raw.completed_at),
+    ...(triggerRaw ? { trigger: triggerRaw } : {}),
+    ...(raw.handoff_mode !== undefined
+      ? { handoff_mode: normalizeScheduleHandoffMode(raw.handoff_mode) }
+      : {}),
+    ...(typeof raw.notify_desktop === 'boolean' ? { notify_desktop: raw.notify_desktop } : {}),
+  };
+}
+
+function extractSchedulesArray(raw: unknown): ScheduleTaskSummaryDto[] | null {
+  let list: unknown[] | null = null;
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (isRecord(raw)) {
+    if (Array.isArray(raw.schedules)) {
+      list = raw.schedules;
+    } else if (Array.isArray(raw.items)) {
+      list = raw.items;
+    }
+  }
+  if (!list) {
+    return null;
+  }
+  const normalized: ScheduleTaskSummaryDto[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = normalizeScheduleTaskSummary(list[i], i);
+    if (item) {
+      normalized.push(item);
+    }
+  }
+  return normalized;
+}
+
+export function normalizeCancelScheduleResponse(
+  raw: unknown,
+  fallbackId: string
+): CancelScheduleResponseDto {
+  if (!isRecord(raw)) {
+    return { id: fallbackId, state: 'cancelled', cancelled: true };
+  }
+  return {
+    id: nonEmptyStringOrNull(raw.id) ?? nonEmptyStringOrNull(raw.schedule_id) ?? fallbackId,
+    state: normalizeScheduleTaskState(raw.state ?? 'cancelled'),
+    cancelled: typeof raw.cancelled === 'boolean' ? raw.cancelled : true,
+  };
+}
+
+function cloneScheduleTask(task: ScheduleTaskSummaryDto): ScheduleTaskSummaryDto {
+  return {
+    ...task,
+    ...(task.trigger
+      ? {
+          trigger:
+            task.trigger.kind === 'at'
+              ? { ...task.trigger }
+              : {
+                  ...task.trigger,
+                  condition: { ...task.trigger.condition },
+                },
+        }
+      : {}),
+  };
+}
+
+export function normalizeOtaChannel(raw: unknown, fallback: OtaChannel = 'stable'): OtaChannel {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  if (value === 'beta' || value === 'nightly' || value === 'stable') {
+    return value;
+  }
+  return fallback;
+}
+
+export function normalizeOtaUpdateState(
+  raw: unknown,
+  fallback: OtaUpdateState = 'idle'
+): OtaUpdateState {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  switch (value) {
+    case 'idle':
+    case 'checking':
+    case 'up_to_date':
+    case 'available':
+    case 'staging':
+    case 'staged':
+    case 'deferred_busy':
+    case 'applying':
+    case 'applied':
+    case 'rolled_back':
+    case 'failed':
+      return value;
+    default:
+      return fallback;
+  }
+}
+
+export function normalizeOtaStatusResponse(raw: unknown): OtaStatusResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    current_version: nonEmptyStringOrNull(raw.current_version) ?? '1.0.1',
+    channel: normalizeOtaChannel(raw.channel, 'stable'),
+    state: normalizeOtaUpdateState(raw.state, 'idle'),
+    available_version: nonEmptyStringOrNull(raw.available_version),
+    staged_version: nonEmptyStringOrNull(raw.staged_version),
+    staged_path: nonEmptyStringOrNull(raw.staged_path),
+    staged_sha256: nonEmptyStringOrNull(raw.staged_sha256),
+    signature_verified: raw.signature_verified === true,
+    busy_sessions: Math.max(0, Math.round(finiteNumberOr(raw.busy_sessions, 0))),
+    busy_reason: nonEmptyStringOrNull(raw.busy_reason),
+    deferred_apply: raw.deferred_apply === true,
+    rollback_available: raw.rollback_available === true,
+    previous_binary_path: nonEmptyStringOrNull(raw.previous_binary_path),
+    last_checked_at: nonEmptyStringOrNull(raw.last_checked_at),
+    last_error: nonEmptyStringOrNull(raw.last_error),
+    hot_reloads_count: Math.max(0, Math.round(finiteNumberOr(raw.hot_reloads_count, 0))),
+  };
+}
+
+export function normalizeOtaCheckResponse(
+  raw: unknown,
+  fallbackChannel: OtaChannel,
+  fallbackCurrentVersion: string
+): OtaCheckResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const nestedStatus = isRecord(raw.status) ? normalizeOtaStatusResponse(raw.status) : null;
+  const availableVersion =
+    nonEmptyStringOrNull(raw.available_version) ?? nestedStatus?.available_version ?? null;
+  const currentVersion =
+    nonEmptyStringOrNull(raw.current_version) ??
+    nestedStatus?.current_version ??
+    fallbackCurrentVersion;
+  const updateAvailable =
+    typeof raw.update_available === 'boolean'
+      ? raw.update_available
+      : Boolean(availableVersion && availableVersion !== currentVersion);
+
+  return {
+    current_version: currentVersion,
+    channel: normalizeOtaChannel(raw.channel ?? nestedStatus?.channel, fallbackChannel),
+    update_available: updateAvailable,
+    available_version: availableVersion,
+    artifact_url: nonEmptyStringOrNull(raw.artifact_url),
+    sha256: nonEmptyStringOrNull(raw.sha256),
+    signature_b64: nonEmptyStringOrNull(raw.signature_b64),
+    release_notes: nonEmptyStringOrNull(raw.release_notes),
+    checked_at:
+      nonEmptyStringOrNull(raw.checked_at) ??
+      nestedStatus?.last_checked_at ??
+      new Date().toISOString(),
+    ...(nestedStatus ? { status: nestedStatus } : {}),
+  };
+}
+
+export function normalizeOtaStageResponse(raw: unknown): OtaStageResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const nestedStatus = isRecord(raw.status) ? normalizeOtaStatusResponse(raw.status) : null;
+  const stagedVersion =
+    nonEmptyStringOrNull(raw.staged_version) ??
+    nonEmptyStringOrNull(raw.version) ??
+    nestedStatus?.staged_version ??
+    '1.1.0';
+  const stagedPath =
+    nonEmptyStringOrNull(raw.staged_path) ??
+    nestedStatus?.staged_path ??
+    '~/.sahasra/staging/sahasrad.staged';
+  const stagedSha =
+    nonEmptyStringOrNull(raw.staged_sha256) ??
+    nonEmptyStringOrNull(raw.sha256) ??
+    nestedStatus?.staged_sha256 ??
+    '';
+  const signatureVerified =
+    typeof raw.signature_verified === 'boolean'
+      ? raw.signature_verified
+      : (nestedStatus?.signature_verified ?? false);
+
+  return {
+    staged: typeof raw.staged === 'boolean' ? raw.staged : true,
+    staged_version: stagedVersion,
+    staged_path: stagedPath,
+    staged_sha256: stagedSha,
+    signature_verified: signatureVerified,
+    ...(typeof raw.bytes_downloaded === 'number' && Number.isFinite(raw.bytes_downloaded)
+      ? { bytes_downloaded: Math.max(0, Math.round(raw.bytes_downloaded)) }
+      : {}),
+    message:
+      nonEmptyStringOrNull(raw.message) ??
+      `Staged v${stagedVersion} (${signatureVerified ? 'Ed25519 verified' : 'signature pending'}).`,
+    ...(nestedStatus ? { status: nestedStatus } : {}),
+  };
+}
+
+export function normalizeOtaApplyResponse(
+  raw: unknown,
+  fallbackCurrentVersion: string
+): OtaApplyResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const nestedStatus = isRecord(raw.status) ? normalizeOtaStatusResponse(raw.status) : null;
+  const applied = raw.applied === true;
+  const deferred = raw.deferred === true || nestedStatus?.deferred_apply === true;
+  const dryRun = raw.dry_run === true;
+  const busySessions = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.busy_sessions, nestedStatus?.busy_sessions ?? 0))
+  );
+  const targetVersion =
+    nonEmptyStringOrNull(raw.target_version) ??
+    nonEmptyStringOrNull(raw.staged_version) ??
+    nestedStatus?.staged_version ??
+    nestedStatus?.current_version ??
+    null;
+
+  return {
+    applied,
+    deferred,
+    dry_run: dryRun,
+    previous_version:
+      nonEmptyStringOrNull(raw.previous_version) ?? fallbackCurrentVersion,
+    target_version: targetVersion,
+    busy_sessions: busySessions,
+    busy_reason: nonEmptyStringOrNull(raw.busy_reason) ?? nestedStatus?.busy_reason ?? null,
+    rollback_available:
+      typeof raw.rollback_available === 'boolean'
+        ? raw.rollback_available
+        : (nestedStatus?.rollback_available ?? false),
+    restarting: typeof raw.restarting === 'boolean' ? raw.restarting : applied && !dryRun,
+    message:
+      nonEmptyStringOrNull(raw.message) ??
+      (deferred
+        ? `Update deferred while ${busySessions} active session(s) remain busy.`
+        : dryRun
+          ? 'Dry-run OTA preflight completed.'
+          : applied
+            ? `Applying staged binary ${targetVersion ?? ''} via zero-disruption hot-swap.`
+            : 'OTA apply request acknowledged.'),
+    ...(nestedStatus ? { status: nestedStatus } : {}),
+  };
+}
+
+export function normalizeOtaRollbackResponse(
+  raw: unknown,
+  fallbackCurrentVersion: string
+): OtaRollbackResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const nestedStatus = isRecord(raw.status) ? normalizeOtaStatusResponse(raw.status) : null;
+  const rolledBack = typeof raw.rolled_back === 'boolean' ? raw.rolled_back : true;
+  const restoredVersion =
+    nonEmptyStringOrNull(raw.restored_version) ?? nestedStatus?.current_version ?? null;
+  const restoredPath =
+    nonEmptyStringOrNull(raw.restored_binary_path) ??
+    nonEmptyStringOrNull(raw.previous_binary_path) ??
+    nestedStatus?.previous_binary_path ??
+    null;
+
+  return {
+    rolled_back: rolledBack,
+    previous_version: nonEmptyStringOrNull(raw.previous_version) ?? fallbackCurrentVersion,
+    restored_version: restoredVersion,
+    restored_binary_path: restoredPath,
+    restarting: typeof raw.restarting === 'boolean' ? raw.restarting : rolledBack,
+    message:
+      nonEmptyStringOrNull(raw.message) ??
+      (rolledBack
+        ? `Rolled back to previous binary${restoredVersion ? ` v${restoredVersion}` : ''}.`
+        : 'Rollback could not be completed.'),
+    ...(nestedStatus ? { status: nestedStatus } : {}),
+  };
+}
+
+export function normalizeConfigReloadResponse(
+  raw: unknown,
+  fallbackHotReloadsCount: number
+): ConfigReloadResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const changedKeys = Array.isArray(raw.changed_keys)
+    ? raw.changed_keys.map((item) => String(item).trim()).filter(Boolean)
+    : [];
+
+  return {
+    reloaded: typeof raw.reloaded === 'boolean' ? raw.reloaded : true,
+    zero_downtime: typeof raw.zero_downtime === 'boolean' ? raw.zero_downtime : true,
+    hot_reloads_count: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.hot_reloads_count, fallbackHotReloadsCount))
+    ),
+    preserved_hands: Math.max(0, Math.round(finiteNumberOr(raw.preserved_hands, 0))),
+    enclaves_reloaded: Math.max(0, Math.round(finiteNumberOr(raw.enclaves_reloaded, 0))),
+    changed_keys: changedKeys,
+    config_path: nonEmptyStringOrNull(raw.config_path),
+    reloaded_at: nonEmptyStringOrNull(raw.reloaded_at) ?? new Date().toISOString(),
+    message:
+      nonEmptyStringOrNull(raw.message) ??
+      'Configuration hot-reloaded with zero downtime; active Hands preserved.',
+  };
+}
+
 interface DemoHandRuntimeTrack {
   state: HandState;
   engine_mode: EngineMode;
@@ -3521,6 +3946,7 @@ export class DaemonControlClient {
   private demoApiHandCounter = 1;
   private demoMcpHandCounter = 1;
   private demoDesktopHandCounter = 1;
+  private demoScheduleCounter = 4;
   private demoLastEvictionHandId: string | null = null;
   private demoDagRuns: DagRunSummaryDto[];
   private demoEnclaveProxies: Map<string, EnclaveProxyStatusDto>;
@@ -3530,6 +3956,9 @@ export class DaemonControlClient {
   private demoFleetNodes: Map<string, CloudNodeSpecDto>;
   private demoFleetOverflowMode: OverflowModeDto = INITIAL_DEMO_FLEET_SNAPSHOT.overflow_mode;
   private demoDesktopWindows: DesktopWindowInfoDto[];
+  private demoSchedules: ScheduleTaskSummaryDto[];
+  private demoOtaStatus: OtaStatusResponseDto;
+  private demoLastConfigReload: ConfigReloadResponseDto;
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -3573,6 +4002,12 @@ export class DaemonControlClient {
       ...win,
       bounds: { ...win.bounds },
     }));
+    this.demoSchedules = INITIAL_DEMO_SCHEDULES.map(cloneScheduleTask);
+    this.demoOtaStatus = { ...INITIAL_DEMO_OTA_STATUS };
+    this.demoLastConfigReload = {
+      ...INITIAL_DEMO_CONFIG_RELOAD,
+      changed_keys: [...INITIAL_DEMO_CONFIG_RELOAD.changed_keys],
+    };
   }
 
   public get connectionMode(): ConnectionMode {
@@ -7122,6 +7557,1021 @@ export class DaemonControlClient {
     });
 
     return snapshot;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave E Scheduled Watch-and-Order (`/v1/schedules*`)
+  // ---------------------------------------------------------------------------
+
+  public async listSchedules(): Promise<ScheduleTaskSummaryDto[]> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('list_schedules');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const parsed = extractSchedulesArray(unwrapped.data);
+            if (parsed !== null) {
+              return parsed;
+            }
+          }
+        } catch {
+          // Fall back to demo schedules below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/schedules`, this.config);
+          const parsed = extractSchedulesArray(resp);
+          if (parsed !== null) {
+            return parsed;
+          }
+        } catch {
+          // Fall back to demo schedules below.
+        }
+      }
+    }
+
+    return this.demoSchedules.map(cloneScheduleTask);
+  }
+
+  public async createSchedule(req: CreateScheduleRequestDto): Promise<ScheduleTaskSummaryDto> {
+    const name = req.name.trim();
+    const url = req.url.trim();
+    if (!name) {
+      throw new Error('Schedule name must not be empty.');
+    }
+    if (!url) {
+      throw new Error('Target URL must not be empty.');
+    }
+    if (req.trigger.kind === 'poll' && req.trigger.interval_ms < 500) {
+      throw new Error('Restock poll interval_ms must be at least 500ms.');
+    }
+
+    const enclave = req.enclave?.trim() || 'shop';
+    const executionProfile = normalizeScheduleExecutionProfile(req.execution_profile);
+    const calibrateServerClock = req.calibrate_server_clock !== false;
+    const handoffMode = normalizeScheduleHandoffMode(req.handoff_mode);
+    const notifyDesktop = req.notify_desktop !== false;
+
+    const wirePayload: CreateScheduleRequestDto = {
+      name,
+      enclave,
+      url,
+      execution_profile: executionProfile,
+      calibrate_server_clock: calibrateServerClock,
+      trigger: req.trigger,
+      ...(req.protocol_probe ? { protocol_probe: req.protocol_probe } : {}),
+      ...(req.protocol_action ? { protocol_action: req.protocol_action } : {}),
+      ...(req.pre_payment_actions && req.pre_payment_actions.length > 0
+        ? { pre_payment_actions: req.pre_payment_actions }
+        : {}),
+      handoff_mode: handoffMode,
+      notify_desktop: notifyDesktop,
+    };
+
+    let created: ScheduleTaskSummaryDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('create_schedule', { payload: wirePayload });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            created = normalizeScheduleTaskSummary(unwrapped.data);
+          }
+        } catch {
+          created = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/schedules`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          created = normalizeScheduleTaskSummary(resp);
+        } catch {
+          created = null;
+        }
+      }
+    }
+
+    if (!created) {
+      const now = new Date().toISOString();
+      const id = `sched_${String(this.demoScheduleCounter++).padStart(2, '0')}`;
+      const trigger = req.trigger;
+      created = {
+        id,
+        name,
+        enclave,
+        url,
+        state: trigger.kind === 'poll' ? 'watching' : 'scheduled',
+        execution_profile: executionProfile,
+        hand_id: null,
+        takeover_token: null,
+        attempts: 0,
+        last_condition_matched: false,
+        last_note:
+          trigger.kind === 'poll'
+            ? `Watching (${trigger.watch_mode ?? 'eco'} mode, ${trigger.interval_ms}ms) — always pauses for human verification & payment.`
+            : `Countdown armed (prewarm ${trigger.prewarm_secs ?? 15}s) — always pauses for human verification & payment.`,
+        last_error: null,
+        clock_offset_ms: calibrateServerClock ? 11 : null,
+        probe_rtt_ms: executionProfile === 'hybrid_protocol' ? 9 : 18,
+        trigger_dispatch_latency_ms: null,
+        checkout_url: null,
+        order_id: null,
+        persisted: true,
+        created_at: now,
+        updated_at: now,
+        triggered_at: null,
+        handoff_at: null,
+        completed_at: null,
+        trigger: req.trigger,
+        handoff_mode: handoffMode,
+        notify_desktop: notifyDesktop,
+      };
+      this.demoSchedules = [created, ...this.demoSchedules];
+    }
+
+    this.emitEvent({
+      type: 'schedule.created',
+      category: 'schedule',
+      level: 'info',
+      hand_id: created.hand_id,
+      summary: `[${created.enclave}] Watch task "${created.name}" armed (${created.execution_profile} · ${created.state})`,
+      payload: {
+        schedule_id: created.id,
+        execution_profile: created.execution_profile,
+        state: created.state,
+        url: created.url,
+      },
+    });
+
+    return cloneScheduleTask(created);
+  }
+
+  public async getSchedule(scheduleId: string): Promise<ScheduleTaskSummaryDto | null> {
+    const cleanId = scheduleId.trim();
+    if (!cleanId) {
+      return null;
+    }
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_schedule', { scheduleId: cleanId });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            return normalizeScheduleTaskSummary(unwrapped.data);
+          }
+        } catch {
+          // Fall back to demo schedule lookup below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/schedules/${encodeURIComponent(cleanId)}`,
+            this.config
+          );
+          return normalizeScheduleTaskSummary(resp);
+        } catch {
+          // Fall back to demo schedule lookup below.
+        }
+      }
+    }
+
+    const found = this.demoSchedules.find((item) => item.id === cleanId);
+    return found ? cloneScheduleTask(found) : null;
+  }
+
+  public async triggerSchedule(scheduleId: string): Promise<ScheduleTaskSummaryDto> {
+    const cleanId = scheduleId.trim();
+    let updated: ScheduleTaskSummaryDto | null = null;
+
+    if (this._daemonConnected && cleanId) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('trigger_schedule', { scheduleId: cleanId });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            updated = normalizeScheduleTaskSummary(unwrapped.data);
+          }
+        } catch {
+          updated = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/schedules/${encodeURIComponent(cleanId)}/trigger`,
+            this.config,
+            { method: 'POST', body: JSON.stringify({}) }
+          );
+          updated = normalizeScheduleTaskSummary(resp);
+        } catch {
+          updated = null;
+        }
+      }
+    }
+
+    if (!updated) {
+      const now = new Date().toISOString();
+      const idx = this.demoSchedules.findIndex((item) => item.id === cleanId);
+      const baseTask =
+        idx >= 0
+          ? this.demoSchedules[idx]!
+          : ({
+              id: cleanId || 'sched_manual',
+              name: `Watch ${cleanId || 'manual'}`,
+              enclave: 'shop',
+              url: 'https://shop.example.com/item',
+              state: 'scheduled',
+              execution_profile: 'turbo_browser',
+              hand_id: null,
+              takeover_token: null,
+              attempts: 0,
+              last_condition_matched: false,
+              last_note: null,
+              last_error: null,
+              clock_offset_ms: 8,
+              probe_rtt_ms: 12,
+              trigger_dispatch_latency_ms: null,
+              checkout_url: null,
+              order_id: null,
+              persisted: true,
+              created_at: now,
+              updated_at: now,
+              triggered_at: null,
+              handoff_at: null,
+              completed_at: null,
+            } satisfies ScheduleTaskSummaryDto);
+
+      const isHybrid = baseTask.execution_profile === 'hybrid_protocol';
+      const isTurbo = baseTask.execution_profile === 'turbo_browser';
+      const dispatchMs = isHybrid ? 9 : isTurbo ? 14 : 26;
+      const orderNum = `ORD-2026-${String(9100 + baseTask.attempts + 1)}`;
+      const handId = baseTask.hand_id ?? 'h3';
+
+      updated = {
+        ...baseTask,
+        state: 'waiting_human_payment',
+        hand_id: handId,
+        takeover_token: baseTask.takeover_token ?? `tk_pay_${baseTask.id}`,
+        attempts: baseTask.attempts + 1,
+        last_condition_matched: true,
+        trigger_dispatch_latency_ms: dispatchMs,
+        probe_rtt_ms: baseTask.probe_rtt_ms ?? (isHybrid ? 8 : 16),
+        order_id: isHybrid ? (baseTask.order_id ?? orderNum) : baseTask.order_id,
+        checkout_url:
+          baseTask.checkout_url ??
+          (isHybrid ? `https://shop.example.com/checkout/${orderNum}` : `${baseTask.url}/checkout`),
+        last_note:
+          'Triggered and halted cleanly in waiting_human_payment — Takeover & Pay required (never auto-paying).',
+        triggered_at: now,
+        handoff_at: now,
+        updated_at: now,
+      };
+
+      if (idx >= 0) {
+        this.demoSchedules = this.demoSchedules.map((item, i) => (i === idx ? updated! : item));
+      } else {
+        this.demoSchedules = [updated, ...this.demoSchedules];
+      }
+    }
+
+    this.emitEvent({
+      type: 'schedule.triggered',
+      category: 'schedule',
+      level:
+        updated.state === 'waiting_human_payment' || updated.state === 'waiting_human_verification'
+          ? 'warn'
+          : 'info',
+      hand_id: updated.hand_id,
+      summary: `Watch "${updated.name}" triggered → ${updated.state}${
+        updated.trigger_dispatch_latency_ms !== null
+          ? ` (${updated.trigger_dispatch_latency_ms}ms dispatch)`
+          : ''
+      }`,
+      payload: {
+        schedule_id: updated.id,
+        state: updated.state,
+        hand_id: updated.hand_id,
+        trigger_dispatch_latency_ms: updated.trigger_dispatch_latency_ms,
+        order_id: updated.order_id,
+      },
+    });
+
+    return cloneScheduleTask(updated);
+  }
+
+  public async completeSchedule(
+    scheduleId: string,
+    req?: CompleteScheduleRequestDto
+  ): Promise<ScheduleTaskSummaryDto> {
+    const cleanId = scheduleId.trim();
+    const cleanedNote = req?.note?.trim() || undefined;
+    const resumeAfterVerification = req?.resume_after_verification;
+    let updated: ScheduleTaskSummaryDto | null = null;
+
+    if (this._daemonConnected && cleanId) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('complete_schedule', {
+            scheduleId: cleanId,
+            note: cleanedNote ?? null,
+            resumeAfterVerification:
+              resumeAfterVerification !== undefined ? resumeAfterVerification : null,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            updated = normalizeScheduleTaskSummary(unwrapped.data);
+          }
+        } catch {
+          updated = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const body: Record<string, unknown> = {};
+          if (cleanedNote) {
+            body.note = cleanedNote;
+          }
+          if (resumeAfterVerification !== undefined) {
+            body.resume_after_verification = resumeAfterVerification;
+          }
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/schedules/${encodeURIComponent(cleanId)}/complete`,
+            this.config,
+            { method: 'POST', body: JSON.stringify(body) }
+          );
+          updated = normalizeScheduleTaskSummary(resp);
+        } catch {
+          updated = null;
+        }
+      }
+    }
+
+    if (!updated) {
+      const now = new Date().toISOString();
+      const idx = this.demoSchedules.findIndex((item) => item.id === cleanId);
+      const existing = idx >= 0 ? this.demoSchedules[idx]! : null;
+      const resumingFromVerify =
+        resumeAfterVerification === true && existing?.state === 'waiting_human_verification';
+
+      updated = existing
+        ? {
+            ...existing,
+            state: resumingFromVerify ? 'waiting_human_payment' : 'completed',
+            last_note:
+              cleanedNote ??
+              (resumingFromVerify
+                ? 'Human verification resolved; advanced to checkout and paused for human payment.'
+                : 'Confirmed completed by human operator.'),
+            handoff_at: resumingFromVerify ? now : existing.handoff_at,
+            completed_at: resumingFromVerify ? null : now,
+            updated_at: now,
+          }
+        : {
+            id: cleanId || 'sched_completed',
+            name: `Watch ${cleanId || 'completed'}`,
+            enclave: 'shop',
+            url: 'https://shop.example.com/item',
+            state: 'completed',
+            execution_profile: 'standard_browser',
+            hand_id: null,
+            takeover_token: null,
+            attempts: 1,
+            last_condition_matched: true,
+            last_note: cleanedNote ?? 'Confirmed completed by human operator.',
+            last_error: null,
+            clock_offset_ms: null,
+            probe_rtt_ms: null,
+            trigger_dispatch_latency_ms: null,
+            checkout_url: null,
+            order_id: null,
+            persisted: true,
+            created_at: now,
+            updated_at: now,
+            triggered_at: now,
+            handoff_at: now,
+            completed_at: now,
+          };
+
+      if (idx >= 0) {
+        this.demoSchedules = this.demoSchedules.map((item, i) => (i === idx ? updated! : item));
+      }
+    }
+
+    this.emitEvent({
+      type: 'schedule.completed',
+      category: 'schedule',
+      level: 'info',
+      hand_id: updated.hand_id,
+      summary: `Watch "${updated.name}" → ${updated.state}${
+        updated.last_note ? ` (${updated.last_note})` : ''
+      }`,
+      payload: {
+        schedule_id: updated.id,
+        state: updated.state,
+        note: updated.last_note,
+      },
+    });
+
+    return cloneScheduleTask(updated);
+  }
+
+  public async cancelSchedule(scheduleId: string): Promise<CancelScheduleResponseDto> {
+    const cleanId = scheduleId.trim();
+    let result: CancelScheduleResponseDto | null = null;
+
+    if (this._daemonConnected && cleanId) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('cancel_schedule', { scheduleId: cleanId });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeCancelScheduleResponse(unwrapped.data, cleanId);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/schedules/${encodeURIComponent(cleanId)}`,
+            this.config,
+            { method: 'DELETE' }
+          );
+          result = normalizeCancelScheduleResponse(resp, cleanId);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const now = new Date().toISOString();
+      this.demoSchedules = this.demoSchedules.map((item) =>
+        item.id === cleanId
+          ? {
+              ...item,
+              state: 'cancelled',
+              last_note: 'Cancelled by operator.',
+              updated_at: now,
+            }
+          : item
+      );
+      result = {
+        id: cleanId,
+        state: 'cancelled',
+        cancelled: true,
+      };
+    }
+
+    this.emitEvent({
+      type: 'schedule.cancelled',
+      category: 'schedule',
+      level: 'warn',
+      hand_id: null,
+      summary: `Watch task ${result.id} cancelled`,
+      payload: {
+        schedule_id: result.id,
+        state: result.state,
+        cancelled: result.cancelled,
+      },
+    });
+
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave E Zero-Disruption OTA & Config Hot-Reload (`/v1/system/*`)
+  // ---------------------------------------------------------------------------
+
+  public async getOtaStatus(): Promise<OtaStatusResponseDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_update_status');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeOtaStatusResponse(unwrapped.data);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo OTA status below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/status`, this.config);
+          const normalized = normalizeOtaStatusResponse(resp);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo OTA status below.
+        }
+      }
+    }
+
+    return { ...this.demoOtaStatus };
+  }
+
+  public async checkOtaUpdate(req?: OtaCheckRequestDto): Promise<OtaCheckResponseDto> {
+    const channel = normalizeOtaChannel(req?.channel, this.demoOtaStatus.channel);
+    const manifestUrl = req?.manifest_url?.trim() || undefined;
+    let result: OtaCheckResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_update_check', {
+            channel,
+            manifestUrl: manifestUrl ?? null,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeOtaCheckResponse(
+              unwrapped.data,
+              channel,
+              this.demoOtaStatus.current_version
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const body: Record<string, unknown> = { channel };
+          if (manifestUrl) {
+            body.manifest_url = manifestUrl;
+          }
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/check`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(body),
+          });
+          result = normalizeOtaCheckResponse(resp, channel, this.demoOtaStatus.current_version);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const now = new Date().toISOString();
+      const targetByChannel: Record<OtaChannel, string> = {
+        stable: '1.1.0',
+        beta: '1.1.0-beta.2',
+        nightly: '1.2.0-nightly.20261203',
+      };
+      const candidate = targetByChannel[channel];
+      const updateAvailable = candidate !== this.demoOtaStatus.current_version;
+      this.demoOtaStatus = {
+        ...this.demoOtaStatus,
+        channel,
+        state: updateAvailable ? 'available' : 'up_to_date',
+        available_version: updateAvailable ? candidate : null,
+        last_checked_at: now,
+        last_error: null,
+      };
+      result = {
+        current_version: this.demoOtaStatus.current_version,
+        channel,
+        update_available: updateAvailable,
+        available_version: updateAvailable ? candidate : null,
+        artifact_url: updateAvailable
+          ? `https://releases.sahasra.dev/${channel}/sahasrad-${candidate}`
+          : null,
+        sha256: updateAvailable
+          ? '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08'
+          : null,
+        signature_b64: updateAvailable ? 'RWRfMjU1MTlfU0FIQVNSQV9PVEFfU0lHX1Yx' : null,
+        release_notes: updateAvailable
+          ? `Sahasra ${candidate} (${channel}): Windows loopback TCP transport, Turbo Hybrid-Protocol Watch-and-Order, and Zero-Disruption OTA.`
+          : 'Already running the latest release on this channel.',
+        checked_at: now,
+        status: { ...this.demoOtaStatus },
+      };
+    }
+
+    this.emitEvent({
+      type: 'system.ota_checked',
+      category: 'system',
+      level: 'info',
+      hand_id: null,
+      summary: result.update_available
+        ? `OTA check (${result.channel}): v${result.available_version} available (current v${result.current_version})`
+        : `OTA check (${result.channel}): up to date at v${result.current_version}`,
+      payload: {
+        channel: result.channel,
+        current_version: result.current_version,
+        available_version: result.available_version,
+        update_available: result.update_available,
+      },
+    });
+
+    return result;
+  }
+
+  public async stageOtaUpdate(req?: OtaStageRequestDto): Promise<OtaStageResponseDto> {
+    const wirePayload: Record<string, unknown> = {};
+    if (req?.version?.trim()) wirePayload.version = req.version.trim();
+    if (req?.artifact_url?.trim()) wirePayload.artifact_url = req.artifact_url.trim();
+    if (req?.sha256?.trim()) wirePayload.sha256 = req.sha256.trim();
+    if (req?.signature_b64?.trim()) wirePayload.signature_b64 = req.signature_b64.trim();
+    if (req?.manifest_url?.trim()) wirePayload.manifest_url = req.manifest_url.trim();
+    if (req?.public_key_b64?.trim()) wirePayload.public_key_b64 = req.public_key_b64.trim();
+
+    let result: OtaStageResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_update_stage', { payload: wirePayload });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeOtaStageResponse(unwrapped.data);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/stage`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          result = normalizeOtaStageResponse(resp);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const targetVersion =
+        req?.version?.trim() || this.demoOtaStatus.available_version || '1.1.0';
+      const sha256 =
+        req?.sha256?.trim() ||
+        '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08';
+      const stagedPath = `~/.sahasra/staging/sahasrad-v${targetVersion}`;
+      this.demoOtaStatus = {
+        ...this.demoOtaStatus,
+        state: 'staged',
+        available_version: targetVersion,
+        staged_version: targetVersion,
+        staged_path: stagedPath,
+        staged_sha256: sha256,
+        signature_verified: true,
+        last_error: null,
+      };
+      result = {
+        staged: true,
+        staged_version: targetVersion,
+        staged_path: stagedPath,
+        staged_sha256: sha256,
+        signature_verified: true,
+        bytes_downloaded: 14_820_352,
+        message: `Background staged v${targetVersion} with verified SHA-256 and Ed25519 signature. Active Hands unaffected.`,
+        status: { ...this.demoOtaStatus },
+      };
+    }
+
+    this.emitEvent({
+      type: 'system.ota_staged',
+      category: 'system',
+      level: result.signature_verified ? 'info' : 'warn',
+      hand_id: null,
+      summary: `OTA staged v${result.staged_version} · SHA-256 ${result.staged_sha256.slice(0, 12)}… · Ed25519 ${result.signature_verified ? 'VERIFIED' : 'UNVERIFIED'}`,
+      payload: {
+        staged_version: result.staged_version,
+        staged_path: result.staged_path,
+        staged_sha256: result.staged_sha256,
+        signature_verified: result.signature_verified,
+      },
+    });
+
+    return result;
+  }
+
+  public async applyOtaUpdate(req?: OtaApplyRequestDto): Promise<OtaApplyResponseDto> {
+    const deferWhileBusy = req?.defer_while_busy !== false;
+    const force = req?.force === true;
+    const dryRun = req?.dry_run === true;
+    let result: OtaApplyResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_update_apply', {
+            deferWhileBusy,
+            force,
+            dryRun,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeOtaApplyResponse(
+              unwrapped.data,
+              this.demoOtaStatus.current_version
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/apply`, this.config, {
+            method: 'POST',
+            body: JSON.stringify({
+              defer_while_busy: deferWhileBusy,
+              force,
+              dry_run: dryRun,
+            }),
+          });
+          result = normalizeOtaApplyResponse(resp, this.demoOtaStatus.current_version);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const prevVersion = this.demoOtaStatus.current_version;
+      const targetVersion =
+        this.demoOtaStatus.staged_version ?? this.demoOtaStatus.available_version ?? '1.1.0';
+      const busySessions = this.demoOtaStatus.busy_sessions;
+      const shouldDefer = deferWhileBusy && !force && busySessions > 0;
+
+      if (dryRun) {
+        result = {
+          applied: false,
+          deferred: shouldDefer,
+          dry_run: true,
+          previous_version: prevVersion,
+          target_version: targetVersion,
+          busy_sessions: busySessions,
+          busy_reason: this.demoOtaStatus.busy_reason,
+          rollback_available: this.demoOtaStatus.rollback_available,
+          restarting: false,
+          message: shouldDefer
+            ? `Dry run: ${busySessions} busy session(s) active — would defer apply until idle.`
+            : `Dry run: ready to hot-swap v${prevVersion} → v${targetVersion}.`,
+          status: { ...this.demoOtaStatus },
+        };
+      } else if (shouldDefer) {
+        this.demoOtaStatus = {
+          ...this.demoOtaStatus,
+          state: 'deferred_busy',
+          deferred_apply: true,
+        };
+        result = {
+          applied: false,
+          deferred: true,
+          dry_run: false,
+          previous_version: prevVersion,
+          target_version: targetVersion,
+          busy_sessions: busySessions,
+          busy_reason: this.demoOtaStatus.busy_reason,
+          rollback_available: this.demoOtaStatus.rollback_available,
+          restarting: false,
+          message: `Active Work Busy Guard engaged (${busySessions} session(s)): v${targetVersion} queued to apply automatically on idle.`,
+          status: { ...this.demoOtaStatus },
+        };
+      } else {
+        this.demoOtaStatus = {
+          ...this.demoOtaStatus,
+          current_version: targetVersion,
+          state: 'applied',
+          available_version: null,
+          staged_version: null,
+          staged_path: null,
+          staged_sha256: null,
+          deferred_apply: false,
+          busy_sessions: 0,
+          busy_reason: null,
+          rollback_available: true,
+          previous_binary_path: `~/.sahasra/bin/sahasrad.v${prevVersion}.bak`,
+          last_error: null,
+        };
+        result = {
+          applied: true,
+          deferred: false,
+          dry_run: false,
+          previous_version: prevVersion,
+          target_version: targetVersion,
+          busy_sessions: 0,
+          busy_reason: null,
+          rollback_available: true,
+          restarting: true,
+          message: `Hot-swapped sahasrad v${prevVersion} → v${targetVersion}; Desk auto-reconnect preserves UI state.`,
+          status: { ...this.demoOtaStatus },
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'system.ota_apply',
+      category: 'system',
+      level: result.deferred ? 'warn' : 'info',
+      hand_id: null,
+      summary: result.message,
+      payload: {
+        applied: result.applied,
+        deferred: result.deferred,
+        dry_run: result.dry_run,
+        previous_version: result.previous_version,
+        target_version: result.target_version,
+        busy_sessions: result.busy_sessions,
+      },
+    });
+
+    return result;
+  }
+
+  public async rollbackOtaUpdate(): Promise<OtaRollbackResponseDto> {
+    let result: OtaRollbackResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_update_rollback');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeOtaRollbackResponse(
+              unwrapped.data,
+              this.demoOtaStatus.current_version
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/system/update/rollback`,
+            this.config,
+            { method: 'POST', body: JSON.stringify({}) }
+          );
+          result = normalizeOtaRollbackResponse(resp, this.demoOtaStatus.current_version);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const prev = this.demoOtaStatus.current_version;
+      const restored = prev === '1.0.1' ? '1.0.0' : '1.0.1';
+      const restoredPath =
+        this.demoOtaStatus.previous_binary_path ?? `~/.sahasra/bin/sahasrad.v${restored}.bak`;
+      this.demoOtaStatus = {
+        ...this.demoOtaStatus,
+        current_version: restored,
+        state: 'rolled_back',
+        deferred_apply: false,
+        available_version: prev,
+        rollback_available: true,
+        previous_binary_path: `~/.sahasra/bin/sahasrad.v${prev}.bak`,
+        last_error: null,
+      };
+      result = {
+        rolled_back: true,
+        previous_version: prev,
+        restored_version: restored,
+        restored_binary_path: restoredPath,
+        restarting: true,
+        message: `Rolled back sahasrad from v${prev} to previous binary v${restored}.`,
+        status: { ...this.demoOtaStatus },
+      };
+    }
+
+    this.emitEvent({
+      type: 'system.ota_rollback',
+      category: 'system',
+      level: 'warn',
+      hand_id: null,
+      summary: result.message,
+      payload: {
+        rolled_back: result.rolled_back,
+        previous_version: result.previous_version,
+        restored_version: result.restored_version,
+      },
+    });
+
+    return result;
+  }
+
+  public async reloadSystemConfig(req?: ConfigReloadRequestDto): Promise<ConfigReloadResponseDto> {
+    const configPath = req?.config_path?.trim() || undefined;
+    const enclavesDir = req?.enclaves_dir?.trim() || undefined;
+    let result: ConfigReloadResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('system_reload_config', {
+            configPath: configPath ?? null,
+            enclavesDir: enclavesDir ?? null,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeConfigReloadResponse(
+              unwrapped.data,
+              this.demoOtaStatus.hot_reloads_count + 1
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const body: Record<string, unknown> = {};
+          if (configPath) body.config_path = configPath;
+          if (enclavesDir) body.enclaves_dir = enclavesDir;
+          const resp = await fetchJson<unknown>(`${base}/v1/system/reload`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(body),
+          });
+          result = normalizeConfigReloadResponse(resp, this.demoOtaStatus.hot_reloads_count + 1);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const now = new Date().toISOString();
+      const nextCount = this.demoOtaStatus.hot_reloads_count + 1;
+      this.demoOtaStatus = {
+        ...this.demoOtaStatus,
+        hot_reloads_count: nextCount,
+      };
+      const activeHandsCount = Array.from(this.demoHandState.values()).filter(
+        (h) => h.state !== 'Closed'
+      ).length;
+      result = {
+        reloaded: true,
+        zero_downtime: true,
+        hot_reloads_count: nextCount,
+        preserved_hands: Math.max(activeHandsCount, this.demoLastConfigReload.preserved_hands),
+        enclaves_reloaded: Math.max(4, this.demoEnclaveProxies.size),
+        changed_keys: [
+          'ram_governor.warn_pct',
+          'enclaves.shop.fail_closed',
+          'scheduler.clock_calibration',
+        ],
+        config_path: configPath ?? this.demoLastConfigReload.config_path ?? '~/.sahasra/config.toml',
+        reloaded_at: now,
+        message: `Config hot-reloaded (#${nextCount}) with zero downtime — ${Math.max(
+          activeHandsCount,
+          this.demoLastConfigReload.preserved_hands
+        )} active Hand(s) preserved.`,
+      };
+      this.demoLastConfigReload = {
+        ...result,
+        changed_keys: [...result.changed_keys],
+      };
+    }
+
+    this.emitEvent({
+      type: 'system.config_reloaded',
+      category: 'system',
+      level: 'info',
+      hand_id: null,
+      summary: `Zero-downtime config reload #${result.hot_reloads_count} · ${result.preserved_hands} Hand(s) preserved`,
+      payload: {
+        hot_reloads_count: result.hot_reloads_count,
+        preserved_hands: result.preserved_hands,
+        enclaves_reloaded: result.enclaves_reloaded,
+        changed_keys: result.changed_keys,
+      },
+    });
+
+    return result;
   }
 }
 
