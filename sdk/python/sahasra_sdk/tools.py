@@ -1,0 +1,1798 @@
+"""AI Agent tool schemas and dispatchers for the Sahasra Control Plane.
+
+Provides zero-dependency tool catalogs and execution dispatchers aligned with
+Sahasra's 14 canonical MCP tools (plus 5 optional extended control-plane tools)
+for:
+
+- MCP (`get_mcp_tool_descriptors`)
+- OpenAI / LangGraph / AutoGen / CrewAI (`get_openai_tool_schemas`)
+- Anthropic Claude (`get_anthropic_tool_schemas`)
+- Sync & async dispatch (`dispatch_tool_call`, `async_dispatch_tool_call`)
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+import copy
+import dataclasses
+import json
+import math
+from typing import TYPE_CHECKING, Any, Optional, Union
+
+from .errors import SahasraApiError
+
+if TYPE_CHECKING:
+    from .async_client import AsyncSahasraClient
+    from .client import SahasraClient
+
+MVP_TOOL_NAMES: tuple[str, ...] = (
+    "hand_create",
+    "hand_list",
+    "hand_navigate",
+    "hand_snapshot",
+    "hand_act",
+    "hand_batch",
+    "swarm_run",
+    "swarm_status",
+    "hand_request_takeover",
+    "hand_close",
+)
+
+PHASE456_TOOL_NAMES: tuple[str, ...] = (
+    "hand_hibernate",
+    "hand_migrate",
+    "dag_run",
+    "dag_approve",
+)
+
+CANONICAL_TOOL_NAMES: tuple[str, ...] = MVP_TOOL_NAMES + PHASE456_TOOL_NAMES
+
+EXTENDED_TOOL_NAMES: tuple[str, ...] = (
+    "hand_resume",
+    "governor_status",
+    "governor_enforce",
+    "hand_send_input",
+    "enclave_list",
+)
+
+READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
+    "hand_list",
+    "hand_snapshot",
+    "swarm_status",
+)
+
+EXTENDED_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
+    "governor_status",
+    "enclave_list",
+)
+
+ALL_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
+    READ_ONLY_TOOL_NAMES + EXTENDED_READ_ONLY_TOOL_NAMES
+)
+
+_ALL_READ_ONLY_SET: frozenset[str] = frozenset(ALL_READ_ONLY_TOOL_NAMES)
+
+_CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "hand_create",
+        "description": (
+            "Create and launch a new managed Browser Hand in an isolated Enclave."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Human-readable Hand name",
+                },
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Isolated Enclave name",
+                },
+                "engine": {
+                    "type": "string",
+                    "enum": ["full", "eco"],
+                    "default": "full",
+                    "description": "Browser engine mode (`full` or `eco`)",
+                },
+                "engine_mode": {
+                    "type": "string",
+                    "enum": ["full", "eco"],
+                    "description": "Alias for `engine`",
+                },
+                "interaction": {
+                    "type": "string",
+                    "enum": ["headless", "observe"],
+                    "default": "headless",
+                    "description": "Initial interaction mode (`headless` or `observe`)",
+                },
+                "interaction_mode": {
+                    "type": "string",
+                    "enum": ["headless", "observe"],
+                    "description": "Alias for `interaction`",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Optional initial URL to open",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "hand_list",
+        "description": (
+            "List all Agent-visible Hands with runtime state, URL, RSS memory, "
+            "and Enclave metadata."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "state_filter": {
+                    "type": "string",
+                    "description": "Filter by Hand state (running, paused, hibernated, ...)",
+                },
+                "state": {
+                    "type": "string",
+                    "description": "Alias for `state_filter`",
+                },
+                "enclave": {
+                    "type": "string",
+                    "description": "Filter by Enclave name",
+                },
+                "include_hibernated": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to include hibernated Hands in the result",
+                },
+            },
+        },
+    },
+    {
+        "name": "hand_navigate",
+        "description": (
+            "Navigate a Hand to a URL or perform browser history navigation "
+            "(goto, back, forward, reload)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["goto", "back", "forward", "reload"],
+                    "default": "goto",
+                    "description": "Navigation action to perform",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target URL (required when action=goto)",
+                },
+                "return_snapshot": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, also capture and return a fresh full AXTree snapshot",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "hand_snapshot",
+        "description": (
+            "Capture a compact pruned AXTree snapshot or incremental Delta Diff "
+            "with @hN:eM handles."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["full", "diff"],
+                    "default": "full",
+                    "description": "Snapshot mode (`full` or `diff`)",
+                },
+                "since_rev": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Previous snapshot revision for incremental diff",
+                },
+                "max_nodes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of pruned nodes to return",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "hand_act",
+        "description": (
+            "Execute a single atomic interaction on a compact element handle "
+            "(click, type, fill, key, press, wait, eval, navigate)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "click",
+                        "type",
+                        "fill",
+                        "key",
+                        "press",
+                        "wait",
+                        "wait_ms",
+                        "eval",
+                        "navigate",
+                        "goto",
+                    ],
+                    "description": "Atomic action verb",
+                },
+                "ref": {
+                    "type": "string",
+                    "description": "Compact element handle such as @h1:e5",
+                },
+                "handle": {
+                    "type": "string",
+                    "description": "Alias for `ref`",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Text to type or fill",
+                },
+                "value": {
+                    "type": "string",
+                    "description": "Alias for `text`",
+                },
+                "submit": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Press Enter after typing when true",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Keyboard key name (e.g. Enter)",
+                },
+                "ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Wait duration in milliseconds",
+                },
+                "expression": {
+                    "type": "string",
+                    "description": "JavaScript expression for eval",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target URL for navigate/goto action",
+                },
+                "expected_rev": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Baseline snapshot revision when return_diff=true",
+                },
+                "return_diff": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, follow up with an incremental AXTree diff",
+                },
+            },
+            "required": ["hand_id", "action"],
+        },
+    },
+    {
+        "name": "hand_batch",
+        "description": (
+            "Execute a sequence of atomic actions locally in one round trip and "
+            "optionally return a Delta Diff."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "expected_rev": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Baseline snapshot revision when return_diff=true",
+                },
+                "return_diff": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If true, follow up with an incremental AXTree diff",
+                },
+                "steps": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "object"},
+                    "description": "Ordered list of atomic action objects",
+                },
+                "actions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "object"},
+                    "description": "Alias for `steps`",
+                },
+            },
+            "required": ["hand_id", "steps"],
+        },
+    },
+    {
+        "name": "swarm_run",
+        "description": (
+            "Submit a bounded parallel Swarm scatter-gather batch of browser tasks."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 4,
+                    "description": "Maximum parallel browser tasks",
+                },
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Default Enclave name for Swarm tasks",
+                },
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string"},
+                            "name": {"type": "string"},
+                            "enclave": {"type": "string"},
+                            "url": {"type": "string"},
+                            "actions": {
+                                "type": "array",
+                                "items": {"type": "object"},
+                            },
+                            "timeout_secs": {"type": "integer", "minimum": 1},
+                        },
+                        "required": ["id", "url"],
+                    },
+                    "description": "Ordered list of Swarm browser task specifications",
+                },
+            },
+            "required": ["tasks"],
+        },
+    },
+    {
+        "name": "swarm_status",
+        "description": (
+            "Query progress, per-task states, and aggregated outputs for a Swarm run."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "swarm_id": {
+                    "type": "string",
+                    "description": "Swarm run identifier",
+                },
+                "include_results": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Include per-task result payloads",
+                },
+            },
+            "required": ["swarm_id"],
+        },
+    },
+    {
+        "name": "hand_request_takeover",
+        "description": (
+            "Pause Agent writes and request Zero-restart human Takeover on a Hand "
+            "(MFA, login, payment, approval)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Human-readable explanation for the takeover banner",
+                },
+                "category": {
+                    "type": "string",
+                    "enum": ["auth", "captcha", "payment", "approval", "other"],
+                    "description": "Optional takeover classification",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "hand_close",
+        "description": (
+            "Close a Hand to release resources, or hibernate it with a Session "
+            "Resume checkpoint."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "mode": {
+                    "type": "string",
+                    "enum": ["close", "hibernate"],
+                    "default": "close",
+                    "description": "Whether to permanently close or hibernate the Hand",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional reason when mode=hibernate",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "hand_hibernate",
+        "description": (
+            "Save a Session Resume checkpoint and hibernate an active Hand to "
+            "reclaim memory."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional human-readable hibernation reason recorded in audit logs",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "hand_migrate",
+        "description": (
+            "Live-migrate a Hand between browser engine modes (`eco` / `full`) "
+            "while preserving session state."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "to": {
+                    "type": "string",
+                    "enum": ["eco", "full"],
+                    "description": "Target engine mode (`eco` or `full`)",
+                },
+                "target_mode": {
+                    "type": "string",
+                    "enum": ["eco", "full"],
+                    "description": "Alias for `to`",
+                },
+                "engine": {
+                    "type": "string",
+                    "description": (
+                        "Optional target browser engine driver "
+                        "(chromium, obscura, moli, lightpanda, camoufox)"
+                    ),
+                },
+                "target_engine": {
+                    "type": "string",
+                    "description": "Alias for `engine`",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Optional human-readable migration reason recorded in audit logs",
+                },
+            },
+            "required": ["hand_id", "to"],
+        },
+    },
+    {
+        "name": "dag_run",
+        "description": (
+            "Submit a petgraph hybrid Browser + CLI DAG workflow run for bounded "
+            "parallel execution."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "default": "agent-dag",
+                    "description": "Human-readable workflow run name",
+                },
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Default Enclave name for workflow nodes",
+                },
+                "concurrency": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 4,
+                    "description": "Maximum concurrently executing DAG nodes",
+                },
+                "max_parallel": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Alias for `concurrency`",
+                },
+                "nodes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {"type": "object"},
+                    "description": "Ordered DAG node specifications",
+                },
+            },
+            "required": ["nodes"],
+        },
+    },
+    {
+        "name": "dag_approve",
+        "description": (
+            "Approve or reject a paused human-in-the-loop gate node in a DAG "
+            "workflow run."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "run_id": {
+                    "type": "string",
+                    "description": "Target DAG workflow run identifier",
+                },
+                "node_id": {
+                    "type": "string",
+                    "description": "Target pending gate node identifier",
+                },
+                "node": {
+                    "type": "string",
+                    "description": "Alias for `node_id`",
+                },
+                "approved": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to approve (true) or reject (false) the gate node",
+                },
+                "reviewer": {
+                    "type": "string",
+                    "description": "Optional reviewer identifier recorded in audit logs",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Optional approval or rejection note recorded in audit logs",
+                },
+            },
+            "required": ["run_id", "node_id"],
+        },
+    },
+)
+
+_EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "hand_resume",
+        "description": (
+            "Resume a paused/takeover or hibernated Hand and return control to "
+            "the Agent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "human_note": {
+                    "type": "string",
+                    "description": "Optional handoff note from the human operator",
+                },
+                "note": {
+                    "type": "string",
+                    "description": "Alias for `human_note`",
+                },
+                "snapshot": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether to refresh the AXTree snapshot upon resume",
+                },
+            },
+            "required": ["hand_id"],
+        },
+    },
+    {
+        "name": "governor_status",
+        "description": (
+            "Query the Sahasra RAM Governor watermark, memory utilization, "
+            "active/hibernated counts, and recommended evictions."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "governor_enforce",
+        "description": (
+            "Trigger a RAM Governor enforcement pass (or dry-run) to reclaim "
+            "memory by hibernating eligible Hands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Preview eviction candidates without hibernating Hands",
+                },
+                "force_target_mb": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional explicit target RSS budget in MiB",
+                },
+            },
+        },
+    },
+    {
+        "name": "hand_send_input",
+        "description": (
+            "Forward a validated interactive human pointer or keyboard event to "
+            "an active Hand viewport."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["pointer", "key"],
+                    "description": "Input event category (`pointer` or `key`)",
+                },
+                "event": {
+                    "type": "string",
+                    "description": (
+                        "Pointer event (`move`, `down`, `up`, `wheel`) or key "
+                        "event (`down`, `up`, `char`)"
+                    ),
+                },
+                "x": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Horizontal viewport coordinate in CSS pixels (pointer)",
+                },
+                "y": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Vertical viewport coordinate in CSS pixels (pointer)",
+                },
+                "button": {
+                    "type": "string",
+                    "enum": ["none", "left", "middle", "right", "back", "forward"],
+                    "description": "Optional mouse button (pointer)",
+                },
+                "click_count": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 10,
+                    "description": "Optional click count (pointer)",
+                },
+                "delta_x": {
+                    "type": "number",
+                    "description": "Optional horizontal wheel delta (pointer)",
+                },
+                "delta_y": {
+                    "type": "number",
+                    "description": "Optional vertical wheel delta (pointer)",
+                },
+                "key": {
+                    "type": "string",
+                    "description": "Key name or character payload (key)",
+                },
+                "code": {
+                    "type": "string",
+                    "description": "Optional physical key code override (key)",
+                },
+                "text": {
+                    "type": "string",
+                    "description": "Optional inserted text override (key)",
+                },
+                "modifiers": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 15,
+                    "description": "Optional modifier bitmask (Alt=1, Ctrl=2, Meta=4, Shift=8)",
+                },
+            },
+            "required": ["hand_id", "kind", "event"],
+        },
+    },
+    {
+        "name": "enclave_list",
+        "description": (
+            "List configured isolated Enclaves along with their engine, network, "
+            "and policy settings."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+)
+
+_ALL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
+    _CANONICAL_TOOL_DESCRIPTORS + _EXTENDED_TOOL_DESCRIPTORS
+)
+
+_TOOL_CATALOG_BY_NAME: dict[str, dict[str, Any]] = {
+    tool["name"]: tool for tool in _ALL_TOOL_DESCRIPTORS
+}
+
+
+def _select_descriptors(
+    *,
+    read_only: bool = False,
+    include_extended: bool = False,
+) -> list[dict[str, Any]]:
+    source = _ALL_TOOL_DESCRIPTORS if include_extended else _CANONICAL_TOOL_DESCRIPTORS
+    if read_only:
+        return [
+            copy.deepcopy(tool)
+            for tool in source
+            if tool["name"] in _ALL_READ_ONLY_SET
+        ]
+    return [copy.deepcopy(tool) for tool in source]
+
+
+def get_mcp_tool_descriptors(
+    *,
+    read_only: bool = False,
+    include_extended: bool = False,
+) -> list[dict[str, Any]]:
+    """Return deep-copied MCP tool descriptors (`name`, `description`, `inputSchema`)."""
+    return _select_descriptors(read_only=read_only, include_extended=include_extended)
+
+
+def get_openai_tool_schemas(
+    *,
+    read_only: bool = False,
+    include_extended: bool = False,
+) -> list[dict[str, Any]]:
+    """Return OpenAI / LangGraph / AutoGen / CrewAI function-calling tool schemas."""
+    descriptors = _select_descriptors(
+        read_only=read_only,
+        include_extended=include_extended,
+    )
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": tool["name"],
+                "description": tool["description"],
+                "parameters": tool["inputSchema"],
+            },
+        }
+        for tool in descriptors
+    ]
+
+
+def get_anthropic_tool_schemas(
+    *,
+    read_only: bool = False,
+    include_extended: bool = False,
+) -> list[dict[str, Any]]:
+    """Return Anthropic Messages API tool schemas (`name`, `description`, `input_schema`)."""
+    descriptors = _select_descriptors(
+        read_only=read_only,
+        include_extended=include_extended,
+    )
+    return [
+        {
+            "name": tool["name"],
+            "description": tool["description"],
+            "input_schema": tool["inputSchema"],
+        }
+        for tool in descriptors
+    ]
+
+
+def _invalid_config(message: str, *, hint: Optional[str] = None) -> SahasraApiError:
+    return SahasraApiError("INVALID_CONFIG", message, http_status=400, hint=hint)
+
+
+def _parse_arguments(
+    name: str,
+    arguments: Union[Mapping[str, Any], str, None],
+) -> dict[str, Any]:
+    if arguments is None:
+        return {}
+    if isinstance(arguments, str):
+        try:
+            parsed = json.loads(arguments)
+        except json.JSONDecodeError as exc:
+            raise _invalid_config(
+                f"Tool '{name}' arguments must be valid JSON: {exc.msg}"
+            ) from exc
+        if not isinstance(parsed, Mapping):
+            raise _invalid_config(
+                f"Tool '{name}' arguments JSON must decode to an object"
+            )
+        return dict(parsed)
+    if isinstance(arguments, Mapping):
+        return dict(arguments)
+    raise _invalid_config(
+        f"Tool '{name}' arguments must be a mapping, JSON string, or None"
+    )
+
+
+def _validate_tool_call(
+    name: str,
+    arguments: Union[Mapping[str, Any], str, None],
+    *,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    if not isinstance(name, str) or name not in _TOOL_CATALOG_BY_NAME:
+        raise _invalid_config(
+            f"Unknown Sahasra tool: {name!r}",
+            hint="Call get_mcp_tool_descriptors() to inspect available tool names.",
+        )
+    if read_only and name not in _ALL_READ_ONLY_SET:
+        raise SahasraApiError(
+            "POLICY_DENIED",
+            f"Tool '{name}' is not permitted when read_only=True",
+            http_status=403,
+            hint=(
+                "Use a read-only tool (hand_list, hand_snapshot, swarm_status, "
+                "governor_status, enclave_list) or disable read_only mode."
+            ),
+        )
+    return _parse_arguments(name, arguments)
+
+
+def _require_str(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    allow_empty: bool = False,
+) -> str:
+    value = args.get(key)
+    if not isinstance(value, str):
+        raise _invalid_config(f"Missing or invalid required string argument `{key}`")
+    if not allow_empty and not value.strip():
+        raise _invalid_config(f"Required string argument `{key}` must not be empty")
+    return value
+
+
+def _require_one_of_str(
+    args: Mapping[str, Any],
+    keys: tuple[str, ...],
+    *,
+    allow_empty: bool = False,
+) -> str:
+    for key in keys:
+        if key in args and args[key] is not None:
+            value = args[key]
+            if not isinstance(value, str):
+                raise _invalid_config(f"Argument `{key}` must be a string")
+            if not allow_empty and not value.strip():
+                raise _invalid_config(f"Argument `{key}` must not be empty")
+            return value
+    joined = " or ".join(f"`{k}`" for k in keys)
+    raise _invalid_config(f"Missing required string argument {joined}")
+
+
+def _opt_str(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    allow_empty: bool = False,
+) -> Optional[str]:
+    if key not in args or args[key] is None:
+        return None
+    value = args[key]
+    if not isinstance(value, str):
+        raise _invalid_config(f"Argument `{key}` must be a string")
+    if not allow_empty and not value.strip():
+        return None
+    return value
+
+
+def _opt_bool(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    default: Optional[bool] = None,
+) -> Optional[bool]:
+    if key not in args or args[key] is None:
+        return default
+    value = args[key]
+    if not isinstance(value, bool):
+        raise _invalid_config(f"Argument `{key}` must be a boolean")
+    return value
+
+
+def _opt_int(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    default: Optional[int] = None,
+    minimum: Optional[int] = None,
+    maximum: Optional[int] = None,
+) -> Optional[int]:
+    if key not in args or args[key] is None:
+        return default
+    value = args[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _invalid_config(f"Argument `{key}` must be an integer")
+    if minimum is not None and value < minimum:
+        raise _invalid_config(f"Argument `{key}` must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise _invalid_config(f"Argument `{key}` must be <= {maximum}")
+    return value
+
+
+def _require_finite_number(
+    args: Mapping[str, Any],
+    key: str,
+    *,
+    minimum: Optional[float] = None,
+) -> float:
+    if key not in args or args[key] is None:
+        raise _invalid_config(f"Missing required numeric argument `{key}`")
+    value = args[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid_config(f"Argument `{key}` must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise _invalid_config(f"Argument `{key}` must be finite")
+    if minimum is not None and numeric < minimum:
+        raise _invalid_config(f"Argument `{key}` must be >= {minimum}")
+    return numeric
+
+
+def _opt_finite_number(args: Mapping[str, Any], key: str) -> Optional[float]:
+    if key not in args or args[key] is None:
+        return None
+    value = args[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise _invalid_config(f"Argument `{key}` must be a finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric):
+        raise _invalid_config(f"Argument `{key}` must be finite")
+    return numeric
+
+
+def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
+    """Normalize an MCP/agent shorthand action or native ``ActKind`` into wire ``ActKind``."""
+    if not isinstance(step, Mapping):
+        raise _invalid_config("Each action step must be a JSON object")
+
+    raw_verb = step.get("kind") if step.get("kind") is not None else step.get("action")
+    if not isinstance(raw_verb, str) or not raw_verb.strip():
+        raise _invalid_config(
+            "Action step requires a non-empty string `action` or `kind`"
+        )
+    verb = raw_verb.strip().lower()
+
+    if verb in ("navigate", "goto"):
+        return {
+            "kind": "navigate",
+            "url": _require_str(step, "url"),
+        }
+    if verb == "click":
+        return {
+            "kind": "click",
+            "handle": _require_one_of_str(step, ("ref", "handle")),
+        }
+    if verb in ("type", "fill"):
+        handle = _require_one_of_str(step, ("ref", "handle"))
+        text = _require_one_of_str(step, ("text", "value"), allow_empty=True)
+        submit = _opt_bool(step, "submit", default=False)
+        return {
+            "kind": "type",
+            "handle": handle,
+            "text": text,
+            "submit": bool(submit),
+        }
+    if verb in ("key", "press"):
+        key = _require_str(step, "key", allow_empty=True)
+        if key == "":
+            raise _invalid_config("Action `key`/`press` requires a non-empty `key`")
+        return {
+            "kind": "key",
+            "key": key,
+        }
+    if verb in ("wait", "wait_ms"):
+        if "ms" in step and step["ms"] is not None:
+            ms = _opt_int(step, "ms", minimum=0)
+        elif "timeout_ms" in step and step["timeout_ms"] is not None:
+            ms = _opt_int(step, "timeout_ms", minimum=0)
+        else:
+            ms = 500
+        return {
+            "kind": "wait_ms",
+            "ms": int(ms) if ms is not None else 500,
+        }
+    if verb == "eval":
+        return {
+            "kind": "eval",
+            "expression": _require_str(step, "expression"),
+        }
+    raise _invalid_config(
+        f"Unsupported action `{raw_verb}`; expected click, type, fill, key, "
+        "press, wait, wait_ms, eval, or navigate"
+    )
+
+
+def _normalize_swarm_tasks(raw_tasks: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_tasks, list) or len(raw_tasks) == 0:
+        raise _invalid_config("`swarm_run` requires a non-empty `tasks` array")
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_tasks):
+        if not isinstance(item, Mapping):
+            raise _invalid_config(f"Swarm task at index {index} must be an object")
+        task_id = _opt_str(item, "id") or f"t{index + 1}"
+        url = _require_str(item, "url")
+        task: dict[str, Any] = {
+            "id": task_id,
+            "url": url,
+        }
+        name = _opt_str(item, "name")
+        if name is not None:
+            task["name"] = name
+        enclave = _opt_str(item, "enclave")
+        if enclave is not None:
+            task["enclave"] = enclave
+        timeout_secs = _opt_int(item, "timeout_secs", minimum=1)
+        if timeout_secs is not None:
+            task["timeout_secs"] = timeout_secs
+        raw_actions = (
+            item.get("actions") if "actions" in item else item.get("steps")
+        )
+        if raw_actions is not None:
+            if not isinstance(raw_actions, list):
+                raise _invalid_config(
+                    f"Swarm task '{task_id}' `actions` must be an array"
+                )
+            task["actions"] = [normalize_action_step(step) for step in raw_actions]
+        normalized.append(task)
+    return normalized
+
+
+def _normalize_dag_nodes(raw_nodes: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_nodes, list) or len(raw_nodes) == 0:
+        raise _invalid_config("`dag_run` requires a non-empty `nodes` array")
+    normalized: list[dict[str, Any]] = []
+    for index, item in enumerate(raw_nodes):
+        if not isinstance(item, Mapping):
+            raise _invalid_config(f"DAG node at index {index} must be an object")
+        node = copy.deepcopy(dict(item))
+        if "actions" in node and node["actions"] is not None:
+            if not isinstance(node["actions"], list):
+                raise _invalid_config(
+                    f"DAG node at index {index} `actions` must be an array"
+                )
+            node["actions"] = [
+                normalize_action_step(step) for step in node["actions"]
+            ]
+        normalized.append(node)
+    return normalized
+
+
+def _normalize_human_input(args: Mapping[str, Any]) -> dict[str, Any]:
+    source: Mapping[str, Any]
+    nested = args.get("payload")
+    if isinstance(nested, Mapping):
+        source = nested
+    else:
+        source = args
+
+    kind = _require_str(source, "kind").strip().lower()
+    if kind == "pointer":
+        event = _require_str(source, "event").strip().lower()
+        if event not in ("move", "down", "up", "wheel"):
+            raise _invalid_config(
+                f"Unsupported pointer event `{event}`; expected move, down, up, or wheel"
+            )
+        payload: dict[str, Any] = {
+            "kind": "pointer",
+            "event": event,
+            "x": _require_finite_number(source, "x", minimum=0.0),
+            "y": _require_finite_number(source, "y", minimum=0.0),
+        }
+        button = _opt_str(source, "button")
+        if button is not None:
+            payload["button"] = button
+        click_count = _opt_int(source, "click_count", minimum=0, maximum=10)
+        if click_count is not None:
+            payload["click_count"] = click_count
+        delta_x = _opt_finite_number(source, "delta_x")
+        if delta_x is not None:
+            payload["delta_x"] = delta_x
+        delta_y = _opt_finite_number(source, "delta_y")
+        if delta_y is not None:
+            payload["delta_y"] = delta_y
+        return payload
+
+    if kind == "key":
+        event = _require_str(source, "event").strip().lower()
+        if event not in ("down", "up", "char"):
+            raise _invalid_config(
+                f"Unsupported key event `{event}`; expected down, up, or char"
+            )
+        key = _require_str(source, "key", allow_empty=True)
+        if key == "":
+            raise _invalid_config("Key input `key` must not be empty")
+        payload = {
+            "kind": "key",
+            "event": event,
+            "key": key,
+        }
+        code = _opt_str(source, "code")
+        if code is not None:
+            payload["code"] = code
+        text = _opt_str(source, "text", allow_empty=True)
+        if text is not None:
+            payload["text"] = text
+        modifiers = _opt_int(source, "modifiers", minimum=0, maximum=15)
+        if modifiers is not None:
+            payload["modifiers"] = modifiers
+        return payload
+
+    raise _invalid_config(
+        f"Unsupported input kind `{kind}`; expected `pointer` or `key`"
+    )
+
+
+def _serialize_value(value: Any) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    to_dict = getattr(value, "to_dict", None)
+    if callable(to_dict):
+        return _serialize_value(to_dict())
+    if dataclasses.is_dataclass(value) and not isinstance(value, type):
+        return _serialize_value(dataclasses.asdict(value))
+    if isinstance(value, Mapping):
+        return {str(k): _serialize_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(item) for item in value]
+    return value
+
+
+def _extract_hand_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    name = _require_str(args, "name")
+    enclave = _opt_str(args, "enclave") or "default"
+    engine_mode = (
+        _opt_str(args, "engine_mode")
+        or _opt_str(args, "engine")
+        or "full"
+    ).strip().lower()
+    if engine_mode not in ("full", "eco"):
+        raise _invalid_config(
+            f"Invalid engine mode `{engine_mode}`; expected `full` or `eco`"
+        )
+    interaction_mode = (
+        _opt_str(args, "interaction_mode")
+        or _opt_str(args, "interaction")
+        or "headless"
+    ).strip().lower()
+    if interaction_mode not in ("headless", "observe", "takeover"):
+        raise _invalid_config(
+            f"Invalid interaction mode `{interaction_mode}`; expected `headless` or `observe`"
+        )
+    url = _opt_str(args, "url")
+    return {
+        "name": name,
+        "enclave": enclave,
+        "engine_mode": engine_mode,
+        "interaction_mode": interaction_mode,
+        "url": url,
+    }
+
+
+def _extract_hand_list_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    state = _opt_str(args, "state_filter") or _opt_str(args, "state")
+    enclave = _opt_str(args, "enclave")
+    include_hibernated = _opt_bool(args, "include_hibernated")
+    return {
+        "state": state,
+        "enclave": enclave,
+        "include_hibernated": include_hibernated,
+    }
+
+
+def _extract_hand_navigate_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    action = (_opt_str(args, "action") or "goto").strip().lower()
+    if action not in ("goto", "back", "forward", "reload"):
+        raise _invalid_config(
+            f"Invalid navigate action `{action}`; expected goto, back, forward, or reload"
+        )
+    url = _opt_str(args, "url")
+    if action == "goto" and url is None:
+        raise _invalid_config("`hand_navigate` with action=`goto` requires `url`")
+    return_snapshot = bool(_opt_bool(args, "return_snapshot", default=False))
+    return {
+        "hand_id": hand_id,
+        "action": action,
+        "url": url,
+        "return_snapshot": return_snapshot,
+    }
+
+
+def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    mode = (_opt_str(args, "mode") or "full").strip().lower()
+    if mode not in ("full", "diff"):
+        raise _invalid_config(
+            f"Invalid snapshot mode `{mode}`; expected `full` or `diff`"
+        )
+    since_rev = _opt_int(args, "since_rev", minimum=0)
+    max_nodes = _opt_int(args, "max_nodes", minimum=1)
+    return {
+        "hand_id": hand_id,
+        "mode": mode,
+        "since_rev": since_rev,
+        "max_nodes": max_nodes,
+    }
+
+
+def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    step = normalize_action_step(args)
+    return_diff = bool(_opt_bool(args, "return_diff", default=False))
+    expected_rev = _opt_int(args, "expected_rev", minimum=0)
+    return {
+        "hand_id": hand_id,
+        "step": step,
+        "return_diff": return_diff,
+        "expected_rev": expected_rev,
+    }
+
+
+def _extract_hand_batch_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    raw_steps = args.get("steps") if "steps" in args else args.get("actions")
+    if not isinstance(raw_steps, list) or len(raw_steps) == 0:
+        raise _invalid_config(
+            "`hand_batch` requires a non-empty `steps` or `actions` array"
+        )
+    steps = [normalize_action_step(step) for step in raw_steps]
+    return_diff = bool(_opt_bool(args, "return_diff", default=False))
+    expected_rev = _opt_int(args, "expected_rev", minimum=0)
+    return {
+        "hand_id": hand_id,
+        "steps": steps,
+        "return_diff": return_diff,
+        "expected_rev": expected_rev,
+    }
+
+
+def _extract_swarm_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    tasks = _normalize_swarm_tasks(args.get("tasks"))
+    concurrency = _opt_int(args, "concurrency", default=4, minimum=1)
+    enclave = _opt_str(args, "enclave") or "default"
+    return {
+        "tasks": tasks,
+        "concurrency": int(concurrency) if concurrency is not None else 4,
+        "enclave": enclave,
+    }
+
+
+def _extract_hand_close_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    mode = (_opt_str(args, "mode") or "close").strip().lower()
+    if mode not in ("close", "hibernate"):
+        raise _invalid_config(
+            f"Invalid `hand_close` mode `{mode}`; expected `close` or `hibernate`"
+        )
+    reason = _opt_str(args, "reason")
+    return {"hand_id": hand_id, "mode": mode, "reason": reason}
+
+
+def _extract_hand_migrate_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    target_mode = _require_one_of_str(args, ("to", "target_mode", "mode")).strip().lower()
+    if target_mode not in ("eco", "full"):
+        raise _invalid_config(
+            f"Invalid target engine mode `{target_mode}`; expected `eco` or `full`"
+        )
+    target_engine = _opt_str(args, "target_engine") or _opt_str(args, "engine")
+    reason = _opt_str(args, "reason")
+    return {
+        "hand_id": hand_id,
+        "target_mode": target_mode,
+        "target_engine": target_engine,
+        "reason": reason,
+    }
+
+
+def _extract_dag_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    name = _opt_str(args, "name") or _opt_str(args, "workflow_name") or "agent-dag"
+    nodes = _normalize_dag_nodes(args.get("nodes"))
+    if "concurrency" in args and args["concurrency"] is not None:
+        concurrency = _opt_int(args, "concurrency", minimum=1)
+    elif "max_parallel" in args and args["max_parallel"] is not None:
+        concurrency = _opt_int(args, "max_parallel", minimum=1)
+    else:
+        concurrency = 4
+    enclave = _opt_str(args, "enclave")
+    return {
+        "name": name,
+        "nodes": nodes,
+        "concurrency": int(concurrency) if concurrency is not None else 4,
+        "enclave": enclave,
+    }
+
+
+def _extract_dag_approve_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    run_id = _require_str(args, "run_id")
+    node_id = _require_one_of_str(args, ("node_id", "node"))
+    approved = bool(_opt_bool(args, "approved", default=True))
+    reviewer = _opt_str(args, "reviewer")
+    note = _opt_str(args, "note") or _opt_str(args, "reason")
+    return {
+        "run_id": run_id,
+        "node_id": node_id,
+        "approved": approved,
+        "reviewer": reviewer,
+        "note": note,
+    }
+
+
+def _extract_hand_resume_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    human_note = _opt_str(args, "human_note") or _opt_str(args, "note")
+    snapshot = bool(_opt_bool(args, "snapshot", default=True))
+    return {
+        "hand_id": hand_id,
+        "human_note": human_note,
+        "snapshot": snapshot,
+    }
+
+
+def _extract_governor_enforce_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    dry_run = _opt_bool(args, "dry_run")
+    force_target_mb = _opt_int(args, "force_target_mb", minimum=1)
+    return {
+        "dry_run": dry_run,
+        "force_target_mb": force_target_mb,
+    }
+
+
+def _wrap_result(name: str, result: Any) -> dict[str, Any]:
+    return {
+        "tool": name,
+        "result": _serialize_value(result),
+    }
+
+
+def dispatch_tool_call(
+    client: SahasraClient,
+    name: str,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Dispatch a single AI agent tool call against a synchronous ``SahasraClient``.
+
+    Returns a JSON-serializable envelope ``{"tool": name, "result": ...}``.
+    """
+    args = _validate_tool_call(name, arguments, read_only=read_only)
+
+    if name == "hand_create":
+        params = _extract_hand_create_params(args)
+        return _wrap_result(
+            name,
+            client.create_hand(
+                params["name"],
+                enclave=params["enclave"],
+                url=params["url"],
+                engine_mode=params["engine_mode"],
+                interaction_mode=params["interaction_mode"],
+            ),
+        )
+
+    if name == "hand_list":
+        params = _extract_hand_list_params(args)
+        return _wrap_result(
+            name,
+            client.list_hands(
+                state=params["state"],
+                enclave=params["enclave"],
+                include_hibernated=params["include_hibernated"],
+            ),
+        )
+
+    if name == "hand_navigate":
+        params = _extract_hand_navigate_params(args)
+        nav_resp = client.navigate(
+            params["hand_id"],
+            params["url"],
+            action=params["action"],
+        )
+        serialized = _serialize_value(nav_resp)
+        if params["return_snapshot"] and isinstance(serialized, dict):
+            snap = client.snapshot(params["hand_id"], mode="full")
+            serialized["snapshot"] = _serialize_value(snap)
+        return {"tool": name, "result": serialized}
+
+    if name == "hand_snapshot":
+        params = _extract_hand_snapshot_params(args)
+        return _wrap_result(
+            name,
+            client.snapshot(
+                params["hand_id"],
+                mode=params["mode"],
+                since_rev=params["since_rev"],
+                max_nodes=params["max_nodes"],
+            ),
+        )
+
+    if name == "hand_act":
+        params = _extract_hand_act_params(args)
+        act_resp = client.act(params["hand_id"], [params["step"]])
+        serialized = _serialize_value(act_resp)
+        if params["return_diff"] and isinstance(serialized, dict):
+            diff = client.snapshot(
+                params["hand_id"],
+                mode="diff",
+                since_rev=params["expected_rev"],
+            )
+            serialized["diff"] = _serialize_value(diff)
+        return {"tool": name, "result": serialized}
+
+    if name == "hand_batch":
+        params = _extract_hand_batch_params(args)
+        batch_resp = client.batch(params["hand_id"], params["steps"])
+        serialized = _serialize_value(batch_resp)
+        if params["return_diff"] and isinstance(serialized, dict):
+            diff = client.snapshot(
+                params["hand_id"],
+                mode="diff",
+                since_rev=params["expected_rev"],
+            )
+            serialized["diff"] = _serialize_value(diff)
+        return {"tool": name, "result": serialized}
+
+    if name == "swarm_run":
+        params = _extract_swarm_run_params(args)
+        return _wrap_result(
+            name,
+            client.start_swarm_run(
+                params["tasks"],
+                concurrency=params["concurrency"],
+                enclave=params["enclave"],
+            ),
+        )
+
+    if name == "swarm_status":
+        swarm_id = _require_str(args, "swarm_id")
+        return _wrap_result(name, client.get_swarm_run(swarm_id))
+
+    if name == "hand_request_takeover":
+        hand_id = _require_str(args, "hand_id")
+        reason = _opt_str(args, "reason")
+        return _wrap_result(name, client.takeover(hand_id, reason=reason))
+
+    if name == "hand_close":
+        params = _extract_hand_close_params(args)
+        if params["mode"] == "hibernate":
+            return _wrap_result(
+                name,
+                client.hibernate_hand(params["hand_id"], reason=params["reason"]),
+            )
+        return _wrap_result(name, client.delete_hand(params["hand_id"]))
+
+    if name == "hand_hibernate":
+        hand_id = _require_str(args, "hand_id")
+        reason = _opt_str(args, "reason")
+        return _wrap_result(name, client.hibernate_hand(hand_id, reason=reason))
+
+    if name == "hand_migrate":
+        params = _extract_hand_migrate_params(args)
+        return _wrap_result(
+            name,
+            client.migrate_hand(
+                params["hand_id"],
+                params["target_mode"],
+                target_engine=params["target_engine"],
+                reason=params["reason"],
+            ),
+        )
+
+    if name == "dag_run":
+        params = _extract_dag_run_params(args)
+        return _wrap_result(
+            name,
+            client.start_dag_run(
+                params["name"],
+                params["nodes"],
+                concurrency=params["concurrency"],
+                enclave=params["enclave"],
+            ),
+        )
+
+    if name == "dag_approve":
+        params = _extract_dag_approve_params(args)
+        return _wrap_result(
+            name,
+            client.approve_dag_node(
+                params["run_id"],
+                params["node_id"],
+                approved=params["approved"],
+                reviewer=params["reviewer"],
+                note=params["note"],
+            ),
+        )
+
+    if name == "hand_resume":
+        params = _extract_hand_resume_params(args)
+        return _wrap_result(
+            name,
+            client.resume(
+                params["hand_id"],
+                human_note=params["human_note"],
+                snapshot=params["snapshot"],
+            ),
+        )
+
+    if name == "governor_status":
+        return _wrap_result(name, client.get_governor_status())
+
+    if name == "governor_enforce":
+        params = _extract_governor_enforce_params(args)
+        return _wrap_result(
+            name,
+            client.enforce_governor(
+                dry_run=params["dry_run"],
+                force_target_mb=params["force_target_mb"],
+            ),
+        )
+
+    if name == "hand_send_input":
+        hand_id = _require_str(args, "hand_id")
+        payload = _normalize_human_input(args)
+        return _wrap_result(name, client.send_hand_input(hand_id, payload))
+
+    if name == "enclave_list":
+        return _wrap_result(name, client.list_enclaves())
+
+    raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
+
+
+async def async_dispatch_tool_call(
+    client: AsyncSahasraClient,
+    name: str,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Dispatch a single AI agent tool call against an ``AsyncSahasraClient``.
+
+    Returns a JSON-serializable envelope ``{"tool": name, "result": ...}``.
+    """
+    args = _validate_tool_call(name, arguments, read_only=read_only)
+
+    if name == "hand_create":
+        params = _extract_hand_create_params(args)
+        return _wrap_result(
+            name,
+            await client.create_hand(
+                params["name"],
+                enclave=params["enclave"],
+                url=params["url"],
+                engine_mode=params["engine_mode"],
+                interaction_mode=params["interaction_mode"],
+            ),
+        )
+
+    if name == "hand_list":
+        params = _extract_hand_list_params(args)
+        return _wrap_result(
+            name,
+            await client.list_hands(
+                state=params["state"],
+                enclave=params["enclave"],
+                include_hibernated=params["include_hibernated"],
+            ),
+        )
+
+    if name == "hand_navigate":
+        params = _extract_hand_navigate_params(args)
+        nav_resp = await client.navigate(
+            params["hand_id"],
+            params["url"],
+            action=params["action"],
+        )
+        serialized = _serialize_value(nav_resp)
+        if params["return_snapshot"] and isinstance(serialized, dict):
+            snap = await client.snapshot(params["hand_id"], mode="full")
+            serialized["snapshot"] = _serialize_value(snap)
+        return {"tool": name, "result": serialized}
+
+    if name == "hand_snapshot":
+        params = _extract_hand_snapshot_params(args)
+        return _wrap_result(
+            name,
+            await client.snapshot(
+                params["hand_id"],
+                mode=params["mode"],
+                since_rev=params["since_rev"],
+                max_nodes=params["max_nodes"],
+            ),
+        )
+
+    if name == "hand_act":
+        params = _extract_hand_act_params(args)
+        act_resp = await client.act(params["hand_id"], [params["step"]])
+        serialized = _serialize_value(act_resp)
+        if params["return_diff"] and isinstance(serialized, dict):
+            diff = await client.snapshot(
+                params["hand_id"],
+                mode="diff",
+                since_rev=params["expected_rev"],
+            )
+            serialized["diff"] = _serialize_value(diff)
+        return {"tool": name, "result": serialized}
+
+    if name == "hand_batch":
+        params = _extract_hand_batch_params(args)
+        batch_resp = await client.batch(params["hand_id"], params["steps"])
+        serialized = _serialize_value(batch_resp)
+        if params["return_diff"] and isinstance(serialized, dict):
+            diff = await client.snapshot(
+                params["hand_id"],
+                mode="diff",
+                since_rev=params["expected_rev"],
+            )
+            serialized["diff"] = _serialize_value(diff)
+        return {"tool": name, "result": serialized}
+
+    if name == "swarm_run":
+        params = _extract_swarm_run_params(args)
+        return _wrap_result(
+            name,
+            await client.start_swarm_run(
+                params["tasks"],
+                concurrency=params["concurrency"],
+                enclave=params["enclave"],
+            ),
+        )
+
+    if name == "swarm_status":
+        swarm_id = _require_str(args, "swarm_id")
+        return _wrap_result(name, await client.get_swarm_run(swarm_id))
+
+    if name == "hand_request_takeover":
+        hand_id = _require_str(args, "hand_id")
+        reason = _opt_str(args, "reason")
+        return _wrap_result(name, await client.takeover(hand_id, reason=reason))
+
+    if name == "hand_close":
+        params = _extract_hand_close_params(args)
+        if params["mode"] == "hibernate":
+            return _wrap_result(
+                name,
+                await client.hibernate_hand(params["hand_id"], reason=params["reason"]),
+            )
+        return _wrap_result(name, await client.delete_hand(params["hand_id"]))
+
+    if name == "hand_hibernate":
+        hand_id = _require_str(args, "hand_id")
+        reason = _opt_str(args, "reason")
+        return _wrap_result(name, await client.hibernate_hand(hand_id, reason=reason))
+
+    if name == "hand_migrate":
+        params = _extract_hand_migrate_params(args)
+        return _wrap_result(
+            name,
+            await client.migrate_hand(
+                params["hand_id"],
+                params["target_mode"],
+                target_engine=params["target_engine"],
+                reason=params["reason"],
+            ),
+        )
+
+    if name == "dag_run":
+        params = _extract_dag_run_params(args)
+        return _wrap_result(
+            name,
+            await client.start_dag_run(
+                params["name"],
+                params["nodes"],
+                concurrency=params["concurrency"],
+                enclave=params["enclave"],
+            ),
+        )
+
+    if name == "dag_approve":
+        params = _extract_dag_approve_params(args)
+        return _wrap_result(
+            name,
+            await client.approve_dag_node(
+                params["run_id"],
+                params["node_id"],
+                approved=params["approved"],
+                reviewer=params["reviewer"],
+                note=params["note"],
+            ),
+        )
+
+    if name == "hand_resume":
+        params = _extract_hand_resume_params(args)
+        return _wrap_result(
+            name,
+            await client.resume(
+                params["hand_id"],
+                human_note=params["human_note"],
+                snapshot=params["snapshot"],
+            ),
+        )
+
+    if name == "governor_status":
+        return _wrap_result(name, await client.get_governor_status())
+
+    if name == "governor_enforce":
+        params = _extract_governor_enforce_params(args)
+        return _wrap_result(
+            name,
+            await client.enforce_governor(
+                dry_run=params["dry_run"],
+                force_target_mb=params["force_target_mb"],
+            ),
+        )
+
+    if name == "hand_send_input":
+        hand_id = _require_str(args, "hand_id")
+        payload = _normalize_human_input(args)
+        return _wrap_result(name, await client.send_hand_input(hand_id, payload))
+
+    if name == "enclave_list":
+        return _wrap_result(name, await client.list_enclaves())
+
+    raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
+
+
+__all__ = [
+    "ALL_READ_ONLY_TOOL_NAMES",
+    "CANONICAL_TOOL_NAMES",
+    "EXTENDED_READ_ONLY_TOOL_NAMES",
+    "EXTENDED_TOOL_NAMES",
+    "MVP_TOOL_NAMES",
+    "PHASE456_TOOL_NAMES",
+    "READ_ONLY_TOOL_NAMES",
+    "async_dispatch_tool_call",
+    "dispatch_tool_call",
+    "get_anthropic_tool_schemas",
+    "get_mcp_tool_descriptors",
+    "get_openai_tool_schemas",
+    "normalize_action_step",
+]

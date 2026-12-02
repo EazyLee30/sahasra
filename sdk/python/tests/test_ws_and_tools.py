@@ -1,0 +1,1107 @@
+"""Comprehensive RFC 6455 WebSocket (TCP + UDS) and AI Agent Tool tests for `sahasra_sdk`.
+
+Uses Python 3.10+ standard library only (`unittest`, `socket`, `threading`,
+`tempfile`, `asyncio`, `hashlib`, `base64`, `struct`, `json`, `urllib.parse`).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+from pathlib import Path
+import socket
+import struct
+import tempfile
+import threading
+import unittest
+from typing import Any, Callable, Optional
+from urllib.parse import parse_qs, urlsplit
+
+from sahasra_sdk import (
+    AsyncSahasraClient,
+    AsyncWebSocketClient,
+    AuditLoggedEvent,
+    CursorMovedEvent,
+    HandStateChangedEvent,
+    RamPressureWarningEvent,
+    SahasraApiError,
+    SahasraClient,
+    ScreencastFrameEvent,
+    ScreencastWireFrame,
+    TakeoverRequestedEvent,
+    WebSocketClient,
+    async_dispatch_tool_call,
+    async_subscribe_events,
+    async_subscribe_screencast,
+    dispatch_tool_call,
+    get_anthropic_tool_schemas,
+    get_mcp_tool_descriptors,
+    get_openai_tool_schemas,
+    parse_daemon_event,
+    parse_screencast_frame,
+    subscribe_events,
+    subscribe_screencast,
+)
+from sahasra_sdk.tools import (
+    ALL_READ_ONLY_TOOL_NAMES,
+    CANONICAL_TOOL_NAMES,
+    EXTENDED_TOOL_NAMES,
+    READ_ONLY_TOOL_NAMES,
+    normalize_action_step,
+)
+
+try:
+    from .test_client import NOW_ISO, _LocalHTTPServerFixture
+except ImportError:
+    from test_client import NOW_ISO, _LocalHTTPServerFixture  # type: ignore[no-redef]
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+OPCODE_CONT = 0x0
+OPCODE_TEXT = 0x1
+OPCODE_BINARY = 0x2
+OPCODE_CLOSE = 0x8
+OPCODE_PING = 0x9
+OPCODE_PONG = 0xA
+
+
+def _ws_accept(key: str) -> str:
+    return base64.b64encode(
+        hashlib.sha1((key + WS_GUID).encode("ascii")).digest()
+    ).decode("ascii")
+
+
+def _encode_server_frame(
+    opcode: int,
+    payload: bytes,
+    *,
+    fin: bool = True,
+) -> bytes:
+    """Encode an unmasked RFC 6455 server-to-client WebSocket frame."""
+    first = (0x80 if fin else 0x00) | (opcode & 0x0F)
+    length = len(payload)
+    if length < 126:
+        header = struct.pack("!BB", first, length)
+    elif length < 65536:
+        header = struct.pack("!BBH", first, 126, length)
+    else:
+        header = struct.pack("!BBQ", first, 127, length)
+    return header + payload
+
+
+def _recv_exact(conn: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError("Client socket closed mid-frame")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_client_frame(conn: socket.socket) -> tuple[bool, int, bool, bytes]:
+    """Read and unmask a single RFC 6455 client-to-server frame."""
+    hdr = _recv_exact(conn, 2)
+    b0, b1 = hdr[0], hdr[1]
+    fin = bool(b0 & 0x80)
+    opcode = b0 & 0x0F
+    masked = bool(b1 & 0x80)
+    length = b1 & 0x7F
+    if length == 126:
+        length = struct.unpack("!H", _recv_exact(conn, 2))[0]
+    elif length == 127:
+        length = struct.unpack("!Q", _recv_exact(conn, 8))[0]
+    mask_key = _recv_exact(conn, 4) if masked else b""
+    payload = _recv_exact(conn, length)
+    if masked and payload:
+        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+    return fin, opcode, masked, payload
+
+
+class _MockWSServer:
+    """Real local stdlib RFC 6455 WebSocket server supporting both TCP and AF_UNIX."""
+
+    def __init__(
+        self,
+        handler: Callable[[socket.socket, dict[str, Any]], None],
+        *,
+        unix: bool = False,
+    ) -> None:
+        self._handler = handler
+        self._unix = unix
+        self._stop = threading.Event()
+        self.received_handshakes: list[dict[str, Any]] = []
+        self.errors: list[BaseException] = []
+        self._lock = threading.Lock()
+        self._tmpdir: Optional[tempfile.TemporaryDirectory[str]] = None
+        self.socket_path: Optional[str] = None
+        self.port: int = 0
+        self.base_url: Optional[str] = None
+
+        if unix:
+            self._tmpdir = tempfile.TemporaryDirectory(prefix="sahasra_ws_uds_")
+            self.socket_path = str(Path(self._tmpdir.name) / "ws.sock")
+            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self._sock.bind(self.socket_path)
+            self._sock.listen(16)
+        else:
+            self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.bind(("127.0.0.1", 0))
+            self._sock.listen(16)
+            self.port = self._sock.getsockname()[1]
+            self.base_url = f"http://127.0.0.1:{self.port}"
+
+        self._sock.settimeout(0.01)
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._client_threads: list[threading.Thread] = []
+
+    def start(self) -> _MockWSServer:
+        self._thread.start()
+        return self
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=3.0)
+        for t in self._client_threads:
+            t.join(timeout=2.0)
+        if self._tmpdir is not None:
+            self._tmpdir.cleanup()
+
+    def _accept_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            t = threading.Thread(target=self._serve_client, args=(conn,), daemon=True)
+            self._client_threads.append(t)
+            t.start()
+
+    def _serve_client(self, conn: socket.socket) -> None:
+        conn.settimeout(5.0)
+        try:
+            raw = bytearray()
+            while b"\r\n\r\n" not in raw:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                raw.extend(chunk)
+            head_end = raw.index(b"\r\n\r\n")
+            head_text = raw[:head_end].decode("latin-1")
+            lines = head_text.split("\r\n")
+            req_parts = lines[0].split(" ")
+            method = req_parts[0]
+            target = req_parts[1]
+            parsed = urlsplit(target)
+            headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    headers[k.strip().lower()] = v.strip()
+
+            info = {
+                "method": method,
+                "target": target,
+                "path": parsed.path,
+                "query": parse_qs(parsed.query, keep_blank_values=True),
+                "headers": headers,
+            }
+            with self._lock:
+                self.received_handshakes.append(info)
+
+            self._handler(conn, info)
+        except BaseException as exc:  # noqa: BLE001
+            with self._lock:
+                self.errors.append(exc)
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+
+def _accept_ws_handshake(conn: socket.socket, info: dict[str, Any]) -> None:
+    key = info["headers"]["sec-websocket-key"]
+    accept = _ws_accept(key)
+    resp = (
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\n"
+        "Connection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n"
+        "\r\n"
+    ).encode("latin-1")
+    conn.sendall(resp)
+
+
+def _all_six_daemon_event_payloads() -> list[dict[str, Any]]:
+    return [
+        {
+            "type": "hand_state_changed",
+            "hand_id": "h1",
+            "from": "starting",
+            "to": "running",
+            "interaction_mode": "headless",
+            "url": "https://example.com",
+            "rss_mb": 144,
+            "reason": None,
+            "timestamp": NOW_ISO,
+        },
+        {
+            "type": "cursor_moved",
+            "hand_id": "h1",
+            "actor": "claude-code",
+            "color_token": "cyan-500",
+            "x": 642.5,
+            "y": 418.0,
+            "viewport_width": 1280,
+            "viewport_height": 800,
+            "target_handle": "@h1:e14",
+            "label": "Place Order",
+            "timestamp": NOW_ISO,
+        },
+        {
+            "type": "screencast_frame",
+            "hand_id": "h1",
+            "frame_id": 7,
+            "format": "jpeg",
+            "width": 640,
+            "height": 360,
+            "data_b64": "A" * 200,  # >125 bytes payload!
+            "timestamp": NOW_ISO,
+        },
+        {
+            "type": "takeover_requested",
+            "hand_id": "h1",
+            "requested_by": "claude-code",
+            "reason": "MFA challenge",
+            "url": "https://app.example.com/2fa",
+            "timestamp": NOW_ISO,
+        },
+        {
+            "type": "ram_pressure_warning",
+            "used_mb": 1850,
+            "limit_mb": 2048,
+            "active_hands": 6,
+            "watermark": "critical",
+            "affected_hands": ["h4", "h5"],
+            "timestamp": NOW_ISO,
+        },
+        {
+            "type": "audit_logged",
+            "record": {
+                "id": "00000000-0000-4000-8000-000000000002",
+                "timestamp": NOW_ISO,
+                "enclave": "default",
+                "hand_id": "h1",
+                "actor": "local-user",
+                "action": "hand.takeover",
+                "outcome": "ok",
+                "metadata": {"reason": "MFA"},
+            },
+        },
+    ]
+
+
+class TestRFC6455WebSocketClient(unittest.IsolatedAsyncioTestCase):
+    """Tests RFC 6455 framing, PING->PONG, >125B/64KiB/fragmented frames, events, screencast, errors, TCP & UDS."""
+
+    def test_low_level_framing_ping_pong_large_and_fragmented_sync_and_async(self) -> None:
+        observed_pongs: list[tuple[bool, bytes]] = []
+        observed_client_texts: list[tuple[bool, str]] = []
+        observed_close: list[tuple[bool, bytes]] = []
+        handler_done = threading.Event()
+
+        big_text_payload = "🚀" * 20000  # 80,000 UTF-8 bytes (>65535 -> 64-bit extended len 127!)
+        frag_utf8_text = "こんにちは Sahasra — fragmented multi-byte UTF-8 " + ("Z" * 180)
+        frag_bytes = frag_utf8_text.encode("utf-8")
+        # Split intentionally right inside a multi-byte UTF-8 character (index 2 of 'こ' = 3 bytes)
+        part1 = frag_bytes[:2]
+        part2 = frag_bytes[2:40]
+        part3 = frag_bytes[40:]
+
+        def handler(conn: socket.socket, info: dict[str, Any]) -> None:
+            _accept_ws_handshake(conn, info)
+
+            # 1. Read client's masked >125 byte text message
+            fin, opcode, masked, payload = _read_client_frame(conn)
+            assert fin and opcode == OPCODE_TEXT and masked
+            observed_client_texts.append((masked, payload.decode("utf-8")))
+
+            # 2. Send fragmented TEXT frame with interleaved PING between fragments!
+            conn.sendall(_encode_server_frame(OPCODE_TEXT, part1, fin=False))
+            conn.sendall(_encode_server_frame(OPCODE_PING, b"ping-mid-frag"))
+            # Expect client to automatically respond with masked PONG echoing payload
+            p_fin, p_op, p_masked, p_payload = _read_client_frame(conn)
+            assert p_fin and p_op == OPCODE_PONG
+            observed_pongs.append((p_masked, p_payload))
+
+            conn.sendall(_encode_server_frame(OPCODE_CONT, part2, fin=False))
+            conn.sendall(_encode_server_frame(OPCODE_PONG, b"unsolicited-pong"))
+            conn.sendall(_encode_server_frame(OPCODE_CONT, part3, fin=True))
+
+            # 3. Send a >65535 byte 64-bit length payload
+            conn.sendall(_encode_server_frame(OPCODE_TEXT, big_text_payload.encode("utf-8")))
+
+            # 4. Send a binary frame (>125 bytes)
+            conn.sendall(_encode_server_frame(OPCODE_BINARY, bytes(range(200))))
+
+            # 5. Send server CLOSE frame and verify client echoes CLOSE frame cleanly
+            close_payload = struct.pack("!H", 1000) + b"normal-done"
+            conn.sendall(_encode_server_frame(OPCODE_CLOSE, close_payload))
+            c_fin, c_op, c_masked, c_payload = _read_client_frame(conn)
+            assert c_fin and c_op == OPCODE_CLOSE
+            observed_close.append((c_masked, c_payload))
+            handler_done.set()
+
+        srv = _MockWSServer(handler, unix=False).start()
+        try:
+            # Sync WebSocketClient
+            with WebSocketClient(
+                base_url=srv.base_url,
+                path="/v1/custom",
+                query={"foo": "bar", "flag": True},
+                bearer_token="ws-tok-sync",
+                headers={"X-Trace": "trace-1"},
+                timeout=5.0,
+            ) as ws:
+                ws.send_text("hello-" + ("X" * 200))
+                self.assertEqual(ws.recv(), frag_utf8_text)
+                self.assertEqual(ws.recv(), big_text_payload)
+                self.assertEqual(ws.recv(), bytes(range(200)))
+                self.assertIsNone(ws.recv())
+                self.assertEqual(ws.close_code, 1000)
+                self.assertEqual(ws.close_reason, "normal-done")
+
+            self.assertTrue(handler_done.wait(timeout=3.0))
+            self.assertEqual(srv.errors, [])
+            hs = srv.received_handshakes[-1]
+            self.assertEqual(hs["path"], "/v1/custom")
+            self.assertEqual(hs["query"]["foo"], ["bar"])
+            self.assertEqual(hs["query"]["flag"], ["true"])
+            self.assertEqual(hs["headers"]["authorization"], "Bearer ws-tok-sync")
+            self.assertEqual(hs["headers"]["x-trace"], "trace-1")
+            self.assertEqual(hs["headers"]["sec-websocket-version"], "13")
+            self.assertEqual(observed_pongs[-1], (True, b"ping-mid-frag"))
+            self.assertTrue(observed_client_texts[-1][0])
+            self.assertTrue(observed_close[-1][0])
+            self.assertEqual(struct.unpack("!H", observed_close[-1][1][:2])[0], 1000)
+        finally:
+            srv.close()
+
+    async def test_low_level_framing_async_and_client_initiated_close(self) -> None:
+        observed_pongs: list[bytes] = []
+        observed_close: list[tuple[int, str]] = []
+        handler_done = threading.Event()
+
+        def handler(conn: socket.socket, info: dict[str, Any]) -> None:
+            _accept_ws_handshake(conn, info)
+            # Send PING then >125 byte message, then wait for client-initiated close
+            conn.sendall(_encode_server_frame(OPCODE_PING, b"async-ping-42"))
+            _, op, masked, payload = _read_client_frame(conn)
+            assert op == OPCODE_PONG and masked
+            observed_pongs.append(payload)
+
+            msg = json.dumps({"hello": "async", "pad": "P" * 300}).encode("utf-8")
+            conn.sendall(_encode_server_frame(OPCODE_TEXT, msg[:50], fin=False))
+            conn.sendall(_encode_server_frame(OPCODE_CONT, msg[50:], fin=True))
+
+            _, c_op, c_masked, c_payload = _read_client_frame(conn)
+            assert c_op == OPCODE_CLOSE and c_masked
+            code = struct.unpack("!H", c_payload[:2])[0]
+            reason = c_payload[2:].decode("utf-8")
+            observed_close.append((code, reason))
+            handler_done.set()
+
+        srv = _MockWSServer(handler, unix=False).start()
+        try:
+            async with AsyncWebSocketClient(
+                base_url=srv.base_url,
+                path="/v1/events",
+                bearer_token="ws-tok-async",
+                timeout=5.0,
+            ) as ws:
+                raw = await ws.recv()
+                self.assertIsInstance(raw, str)
+                assert isinstance(raw, str)
+                parsed = json.loads(raw)
+                self.assertEqual(parsed["hello"], "async")
+                self.assertEqual(len(parsed["pad"]), 300)
+                await ws.close(code=1001, reason="client-bye")
+
+            self.assertTrue(handler_done.wait(timeout=3.0))
+            self.assertEqual(srv.errors, [])
+            self.assertEqual(observed_pongs, [b"async-ping-42"])
+            self.assertEqual(observed_close, [(1001, "client-bye")])
+        finally:
+            srv.close()
+
+    async def test_events_stream_all_6_variants_tcp_and_uds(self) -> None:
+        events_payloads = _all_six_daemon_event_payloads()
+        received_subscribes: list[dict[str, Any]] = []
+
+        def handler(conn: socket.socket, info: dict[str, Any]) -> None:
+            _accept_ws_handshake(conn, info)
+            # Client sends {"type": "subscribe", "topics": [...], "hand_ids": [...]}
+            fin, op, masked, payload = _read_client_frame(conn)
+            assert fin and op == OPCODE_TEXT and masked
+            received_subscribes.append(json.loads(payload.decode("utf-8")))
+
+            # Send PING before events
+            conn.sendall(_encode_server_frame(OPCODE_PING, b"evt-ping"))
+            _, p_op, p_masked, p_payload = _read_client_frame(conn)
+            assert p_op == OPCODE_PONG and p_masked and p_payload == b"evt-ping"
+
+            for evt in events_payloads:
+                conn.sendall(
+                    _encode_server_frame(OPCODE_TEXT, json.dumps(evt).encode("utf-8"))
+                )
+            conn.sendall(_encode_server_frame(OPCODE_CLOSE, struct.pack("!H", 1000)))
+            try:
+                _read_client_frame(conn)
+            except EOFError:
+                pass
+
+        # 1) TCP: sync subscribe_events + AsyncSahasraClient.subscribe_events
+        tcp_srv = _MockWSServer(handler, unix=False).start()
+        try:
+            sync_events = list(
+                subscribe_events(
+                    base_url=tcp_srv.base_url,
+                    bearer_token="evt-token",
+                    topics=["hand", "cursor", "takeover", "ram", "audit"],
+                    hand_ids=["h1"],
+                    timeout=5.0,
+                )
+            )
+            self._assert_all_6_events(sync_events)
+            self.assertEqual(
+                received_subscribes[-1],
+                {
+                    "type": "subscribe",
+                    "topics": ["hand", "cursor", "takeover", "ram", "audit"],
+                    "hand_ids": ["h1"],
+                },
+            )
+
+            async with AsyncSahasraClient(
+                base_url=tcp_srv.base_url,
+                bearer_token="evt-async-token",
+                timeout=5.0,
+            ) as acli:
+                async_events = [
+                    evt
+                    async for evt in acli.subscribe_events(
+                        topics=["hand"],
+                        hand_ids=["h1"],
+                    )
+                ]
+            self._assert_all_6_events(async_events)
+            self.assertEqual(tcp_srv.errors, [])
+        finally:
+            tcp_srv.close()
+
+        # 2) AF_UNIX UDS: SahasraClient.subscribe_events + async_subscribe_events
+        if hasattr(socket, "AF_UNIX"):
+            uds_srv = _MockWSServer(handler, unix=True).start()
+            try:
+                assert uds_srv.socket_path is not None
+                with SahasraClient(
+                    socket_path=uds_srv.socket_path,
+                    bearer_token="uds-evt-token",
+                    timeout=5.0,
+                ) as cli:
+                    uds_sync = list(cli.subscribe_events(topics=["hand"], hand_ids=["h1"]))
+                self._assert_all_6_events(uds_sync)
+
+                uds_async = [
+                    evt
+                    async for evt in async_subscribe_events(
+                        socket_path=uds_srv.socket_path,
+                        topics=["ram"],
+                        hand_ids=["h1"],
+                        timeout=5.0,
+                    )
+                ]
+                self._assert_all_6_events(uds_async)
+                self.assertEqual(uds_srv.errors, [])
+            finally:
+                uds_srv.close()
+
+    def _assert_all_6_events(self, events: list[Any]) -> None:
+        self.assertEqual(len(events), 6)
+        self.assertIsInstance(events[0], HandStateChangedEvent)
+        self.assertEqual(events[0].from_state, "starting")
+        self.assertEqual(events[0].to, "running")
+        self.assertEqual(events[0].to_dict()["from"], "starting")
+
+        self.assertIsInstance(events[1], CursorMovedEvent)
+        self.assertEqual(events[1].actor, "claude-code")
+        self.assertEqual(events[1].x, 642.5)
+
+        self.assertIsInstance(events[2], ScreencastFrameEvent)
+        self.assertEqual(events[2].frame_id, 7)
+        self.assertEqual(len(events[2].data_b64), 200)
+
+        self.assertIsInstance(events[3], TakeoverRequestedEvent)
+        self.assertEqual(events[3].reason, "MFA challenge")
+
+        self.assertIsInstance(events[4], RamPressureWarningEvent)
+        self.assertEqual(events[4].affected_hands, ["h4", "h5"])
+
+        self.assertIsInstance(events[5], AuditLoggedEvent)
+        self.assertEqual(events[5].record.action, "hand.takeover")
+
+    async def test_screencast_stream_tcp_and_uds_query_params(self) -> None:
+        frames_wire = [
+            {
+                "hand_id": "hand/1",
+                "seq": 1,
+                "format": "jpeg",
+                "data_base64": "/9j/" + ("A" * 240),
+                "width": 640,
+                "height": 360,
+                "timestamp_ms": 1700000000001,
+                "fps_target": 12,
+            },
+            {
+                "hand_id": "hand/1",
+                "seq": 2,
+                "format": "png",
+                "data_base64": "iVBORw0KGgo" + ("B" * 240),
+                "width": 640,
+                "height": 360,
+                "timestamp_ms": 1700000000084,
+                "fps_target": 12,
+            },
+        ]
+
+        def handler(conn: socket.socket, info: dict[str, Any]) -> None:
+            _accept_ws_handshake(conn, info)
+            for f in frames_wire:
+                conn.sendall(
+                    _encode_server_frame(OPCODE_TEXT, json.dumps(f).encode("utf-8"))
+                )
+            conn.sendall(_encode_server_frame(OPCODE_CLOSE, struct.pack("!H", 1000)))
+            try:
+                _read_client_frame(conn)
+            except EOFError:
+                pass
+
+        # TCP: standalone + SahasraClient.stream_hand_screencast + AsyncSahasraClient
+        tcp_srv = _MockWSServer(handler, unix=False).start()
+        try:
+            sync_frames = list(
+                subscribe_screencast(
+                    "hand/1",
+                    base_url=tcp_srv.base_url,
+                    fps=12,
+                    quality=80,
+                    max_width=640,
+                    max_height=360,
+                    timeout=5.0,
+                )
+            )
+            self.assertEqual(len(sync_frames), 2)
+            self.assertIsInstance(sync_frames[0], ScreencastWireFrame)
+            self.assertEqual(sync_frames[0].format, "jpeg")
+            self.assertEqual(sync_frames[1].format, "png")
+
+            hs = tcp_srv.received_handshakes[-1]
+            self.assertEqual(hs["path"], "/v1/hands/hand%2F1/stream")
+            self.assertEqual(hs["query"]["fps"], ["12"])
+            self.assertEqual(hs["query"]["quality"], ["80"])
+            self.assertEqual(hs["query"]["max_width"], ["640"])
+            self.assertEqual(hs["query"]["max_height"], ["360"])
+
+            with SahasraClient(base_url=tcp_srv.base_url, timeout=5.0) as cli:
+                via_client = list(
+                    cli.stream_hand_screencast("hand/1", fps=12, quality=80)
+                )
+                via_alias = list(cli.subscribe_screencast("hand/1", fps=12))
+                self.assertEqual(len(via_client), 2)
+                self.assertEqual(len(via_alias), 2)
+
+            async with AsyncSahasraClient(base_url=tcp_srv.base_url, timeout=5.0) as acli:
+                async_frames = [
+                    f
+                    async for f in acli.stream_hand_screencast(
+                        "hand/1",
+                        fps=12,
+                        quality=80,
+                        max_width=640,
+                        max_height=360,
+                    )
+                ]
+            self.assertEqual(len(async_frames), 2)
+            self.assertEqual(tcp_srv.errors, [])
+        finally:
+            tcp_srv.close()
+
+        # AF_UNIX UDS screencast (sync + async)
+        if hasattr(socket, "AF_UNIX"):
+            uds_srv = _MockWSServer(handler, unix=True).start()
+            try:
+                assert uds_srv.socket_path is not None
+                with SahasraClient(socket_path=uds_srv.socket_path, timeout=5.0) as cli:
+                    uds_frames = list(
+                        cli.stream_hand_screencast(
+                            "hand/1",
+                            fps=12,
+                            quality=80,
+                            max_width=640,
+                            max_height=360,
+                        )
+                    )
+                self.assertEqual(len(uds_frames), 2)
+
+                uds_async_frames = [
+                    f
+                    async for f in async_subscribe_screencast(
+                        "hand/1",
+                        socket_path=uds_srv.socket_path,
+                        fps=12,
+                        quality=80,
+                        timeout=5.0,
+                    )
+                ]
+                self.assertEqual(len(uds_async_frames), 2)
+                self.assertEqual(uds_srv.errors, [])
+            finally:
+                uds_srv.close()
+
+    async def test_ws_non_101_errors_and_bad_accept_key(self) -> None:
+        def error_handler(conn: socket.socket, info: dict[str, Any]) -> None:
+            path = info["path"]
+            if path.endswith("/missing/stream"):
+                body = json.dumps(
+                    {
+                        "ok": False,
+                        "data": None,
+                        "error": {
+                            "code": "HAND_NOT_FOUND",
+                            "message": "hand not found: missing",
+                            "retryable": False,
+                        },
+                    }
+                ).encode("utf-8")
+                resp = (
+                    "HTTP/1.1 404 Not Found\r\n"
+                    "Content-Type: application/json\r\n"
+                    "X-Request-Id: ws-req-404\r\n"
+                    f"Content-Length: {len(body)}\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1") + body
+                conn.sendall(resp)
+                return
+
+            if path.endswith("/hibernated/stream"):
+                body = json.dumps(
+                    {
+                        "ok": False,
+                        "data": None,
+                        "error": {
+                            "code": "INVALID_STATE_TRANSITION",
+                            "message": "cannot stream hibernated hand",
+                            "retryable": False,
+                            "hint": "Resume the hand first.",
+                        },
+                    }
+                ).encode("utf-8")
+                chunk = f"{len(body):x}\r\n".encode("ascii") + body + b"\r\n0\r\n\r\n"
+                resp = (
+                    "HTTP/1.1 409 Conflict\r\n"
+                    "Content-Type: application/json\r\n"
+                    "Transfer-Encoding: chunked\r\n"
+                    "X-Request-Id: ws-req-409\r\n"
+                    "Connection: close\r\n\r\n"
+                ).encode("latin-1") + chunk
+                conn.sendall(resp)
+                return
+
+            if path == "/bad-accept":
+                resp = (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    "Sec-WebSocket-Accept: definitely-invalid-accept==\r\n\r\n"
+                ).encode("latin-1")
+                conn.sendall(resp)
+
+        srv = _MockWSServer(error_handler, unix=False).start()
+        try:
+            # Sync 404 HAND_NOT_FOUND
+            with self.assertRaises(SahasraApiError) as ctx_404:
+                next(subscribe_screencast("missing", base_url=srv.base_url, timeout=5.0))
+            self.assertEqual(ctx_404.exception.code, "HAND_NOT_FOUND")
+            self.assertEqual(ctx_404.exception.http_status, 404)
+            self.assertEqual(ctx_404.exception.request_id, "ws-req-404")
+
+            # Async 409 INVALID_STATE_TRANSITION (chunked body)
+            with self.assertRaises(SahasraApiError) as ctx_409:
+                async for _ in async_subscribe_screencast(
+                    "hibernated", base_url=srv.base_url, timeout=5.0
+                ):
+                    pass
+            self.assertEqual(ctx_409.exception.code, "INVALID_STATE_TRANSITION")
+            self.assertEqual(ctx_409.exception.http_status, 409)
+            self.assertEqual(ctx_409.exception.request_id, "ws-req-409")
+            self.assertEqual(ctx_409.exception.hint, "Resume the hand first.")
+
+            # Sync & async bad Sec-WebSocket-Accept -> PROTOCOL_ERROR (502)
+            with self.assertRaises(SahasraApiError) as ctx_bad:
+                WebSocketClient(base_url=srv.base_url, path="/bad-accept", timeout=5.0).connect()
+            self.assertEqual(ctx_bad.exception.code, "PROTOCOL_ERROR")
+            self.assertEqual(ctx_bad.exception.http_status, 502)
+
+            with self.assertRaises(SahasraApiError) as ctx_bad_async:
+                await AsyncWebSocketClient(
+                    base_url=srv.base_url, path="/bad-accept", timeout=5.0
+                ).connect()
+            self.assertEqual(ctx_bad_async.exception.code, "PROTOCOL_ERROR")
+            self.assertEqual(ctx_bad_async.exception.http_status, 502)
+        finally:
+            srv.close()
+
+    def test_event_and_screencast_parser_strict_validation(self) -> None:
+        with self.assertRaises(SahasraApiError) as bad_json:
+            parse_daemon_event("{broken")
+        self.assertEqual(bad_json.exception.code, "PROTOCOL_ERROR")
+        self.assertEqual(bad_json.exception.http_status, 502)
+
+        with self.assertRaises(SahasraApiError) as unknown_type:
+            parse_daemon_event({"type": "future_unknown_event"})
+        self.assertEqual(unknown_type.exception.code, "PROTOCOL_ERROR")
+        self.assertEqual(unknown_type.exception.http_status, 502)
+
+        with self.assertRaises(SahasraApiError) as bad_frame:
+            parse_screencast_frame({"hand_id": "h1", "seq": "not-an-int"})
+        self.assertEqual(bad_frame.exception.code, "PROTOCOL_ERROR")
+        self.assertEqual(bad_frame.exception.http_status, 502)
+
+
+class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
+    """Tests OpenAI, Anthropic, and MCP tool adapters + sync/async dispatch across all tools."""
+
+    fixture: _LocalHTTPServerFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _LocalHTTPServerFixture().start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.close()
+
+    def test_schema_catalogs_formats_filtering_and_deepcopy(self) -> None:
+        expected_14 = (
+            "hand_create",
+            "hand_list",
+            "hand_navigate",
+            "hand_snapshot",
+            "hand_act",
+            "hand_batch",
+            "swarm_run",
+            "swarm_status",
+            "hand_request_takeover",
+            "hand_close",
+            "hand_hibernate",
+            "hand_migrate",
+            "dag_run",
+            "dag_approve",
+        )
+        self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
+        self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 5)
+        self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
+        self.assertEqual(
+            ALL_READ_ONLY_TOOL_NAMES,
+            ("hand_list", "hand_snapshot", "swarm_status", "governor_status", "enclave_list"),
+        )
+
+        # MCP descriptors
+        mcp = get_mcp_tool_descriptors()
+        self.assertEqual([t["name"] for t in mcp], list(expected_14))
+        for item in mcp:
+            self.assertIn("description", item)
+            self.assertEqual(item["inputSchema"]["type"], "object")
+
+        # OpenAI / LangGraph / AutoGen / CrewAI schemas
+        openai_tools = get_openai_tool_schemas()
+        self.assertEqual(len(openai_tools), 14)
+        self.assertEqual(
+            [t["function"]["name"] for t in openai_tools], list(expected_14)
+        )
+        for item in openai_tools:
+            self.assertEqual(item["type"], "function")
+            self.assertEqual(item["function"]["parameters"]["type"], "object")
+
+        # Anthropic schemas
+        anthropic_tools = get_anthropic_tool_schemas()
+        self.assertEqual(len(anthropic_tools), 14)
+        self.assertEqual([t["name"] for t in anthropic_tools], list(expected_14))
+        for item in anthropic_tools:
+            self.assertEqual(item["input_schema"]["type"], "object")
+
+        # read_only & include_extended combinations
+        self.assertEqual(
+            [t["name"] for t in get_mcp_tool_descriptors(read_only=True)],
+            list(READ_ONLY_TOOL_NAMES),
+        )
+        self.assertEqual(
+            len(get_openai_tool_schemas(include_extended=True)),
+            19,
+        )
+        self.assertEqual(
+            [
+                t["name"]
+                for t in get_anthropic_tool_schemas(
+                    read_only=True, include_extended=True
+                )
+            ],
+            list(ALL_READ_ONLY_TOOL_NAMES),
+        )
+
+        # Deep-copy isolation
+        mcp[0]["inputSchema"]["properties"]["mutated"] = {"type": "string"}
+        fresh_mcp = get_mcp_tool_descriptors()
+        self.assertNotIn("mutated", fresh_mcp[0]["inputSchema"]["properties"])
+
+    def test_shorthand_action_normalization(self) -> None:
+        self.assertEqual(
+            normalize_action_step({"action": "fill", "ref": "@h1:e1", "value": "abc", "submit": True}),
+            {"kind": "type", "handle": "@h1:e1", "text": "abc", "submit": True},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "press", "key": "Enter"}),
+            {"kind": "key", "key": "Enter"},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "wait", "ms": 250}),
+            {"kind": "wait_ms", "ms": 250},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "goto", "url": "https://example.com"}),
+            {"kind": "navigate", "url": "https://example.com"},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "click", "handle": "@h1:e2"}),
+            {"kind": "click", "handle": "@h1:e2"},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "eval", "expression": "document.title"}),
+            {"kind": "eval", "expression": "document.title"},
+        )
+        with self.assertRaises(SahasraApiError) as bad_action:
+            normalize_action_step({"action": "teleport"})
+        self.assertEqual(bad_action.exception.code, "INVALID_CONFIG")
+
+    def test_dispatch_all_14_canonical_and_5_extended_tools_sync(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
+            calls: list[tuple[str, Any]] = [
+                # 14 canonical tools (including JSON-string arguments)
+                (
+                    "hand_create",
+                    json.dumps(
+                        {
+                            "name": "tool-hand",
+                            "enclave": "default",
+                            "engine": "eco",
+                            "interaction": "observe",
+                            "url": "https://example.com",
+                        }
+                    ),
+                ),
+                ("hand_list", {"state_filter": "running", "enclave": "default", "include_hibernated": True}),
+                ("hand_navigate", {"hand_id": "h1", "url": "https://example.org", "return_snapshot": True}),
+                ("hand_snapshot", {"hand_id": "h1", "mode": "diff", "since_rev": 1, "max_nodes": 20}),
+                (
+                    "hand_act",
+                    {
+                        "hand_id": "h1",
+                        "action": "fill",
+                        "ref": "@h1:e1",
+                        "value": "sahasra",
+                        "submit": True,
+                        "return_diff": True,
+                        "expected_rev": 4,
+                    },
+                ),
+                (
+                    "hand_batch",
+                    {
+                        "hand_id": "h1",
+                        "steps": [
+                            {"action": "press", "key": "Enter"},
+                            {"action": "wait", "ms": 30},
+                            {"action": "click", "ref": "@h1:e2"},
+                        ],
+                        "return_diff": True,
+                    },
+                ),
+                (
+                    "swarm_run",
+                    {
+                        "concurrency": 2,
+                        "enclave": "default",
+                        "tasks": [
+                            {
+                                "id": "t1",
+                                "url": "https://example.com",
+                                "actions": [{"action": "wait", "ms": 10}],
+                            }
+                        ],
+                    },
+                ),
+                ("swarm_status", '{"swarm_id": "sw-01"}'),
+                ("hand_request_takeover", {"hand_id": "h1", "reason": "solve captcha"}),
+                ("hand_close", {"hand_id": "h1", "mode": "close"}),
+                ("hand_close", {"hand_id": "h1", "mode": "hibernate", "reason": "idle"}),
+                ("hand_hibernate", {"hand_id": "h1", "reason": "reclaim"}),
+                ("hand_migrate", {"hand_id": "h1", "to": "full", "engine": "chromium", "reason": "webgl"}),
+                (
+                    "dag_run",
+                    {
+                        "name": "tool-dag",
+                        "max_parallel": 2,
+                        "nodes": [
+                            {
+                                "id": "n1",
+                                "kind": "browser",
+                                "url": "https://example.com",
+                                "actions": [{"action": "wait", "ms": 5}],
+                            }
+                        ],
+                    },
+                ),
+                ("dag_approve", {"run_id": "dag-run-1", "node": "gate-1", "approved": True, "note": "ok"}),
+                # 5 extended tools
+                ("hand_resume", {"hand_id": "h1", "note": "human finished"}),
+                ("governor_status", None),
+                ("governor_enforce", {"dry_run": True, "force_target_mb": 1024}),
+                ("hand_send_input", {"hand_id": "h1", "kind": "pointer", "event": "down", "x": 10, "y": 20}),
+                ("hand_send_input", {"hand_id": "h1", "kind": "key", "event": "down", "key": "Enter"}),
+                ("enclave_list", {}),
+            ]
+
+            for tool_name, arguments in calls:
+                out = dispatch_tool_call(client, tool_name, arguments)
+                self.assertEqual(out["tool"], tool_name)
+                self.assertIn("result", out)
+                # Must be strictly JSON-serializable
+                json.dumps(out)
+
+            # Spot-check composite return_snapshot / return_diff and shorthand mapping
+            nav_out = dispatch_tool_call(
+                client,
+                "hand_navigate",
+                {"hand_id": "h1", "url": "https://example.org", "return_snapshot": True},
+            )
+            self.assertIn("snapshot", nav_out["result"])
+
+            act_out = dispatch_tool_call(
+                client,
+                "hand_act",
+                {"hand_id": "h1", "action": "fill", "ref": "@h1:e1", "value": "hi"},
+            )
+            self.assertEqual(act_out["result"]["applied"], 1)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"actions": [{"kind": "type", "handle": "@h1:e1", "text": "hi", "submit": False}]},
+            )
+
+            # read_only=True allows read-only tools and denies mutating tools with POLICY_DENIED (403)
+            ro_ok = dispatch_tool_call(client, "hand_list", "{}", read_only=True)
+            self.assertIsInstance(ro_ok["result"], list)
+
+            with self.assertRaises(SahasraApiError) as denied:
+                dispatch_tool_call(
+                    client, "hand_create", {"name": "blocked"}, read_only=True
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied.exception.http_status, 403)
+
+            # Unknown tool -> INVALID_CONFIG (400)
+            with self.assertRaises(SahasraApiError) as unknown:
+                dispatch_tool_call(client, "no_such_tool", {})
+            self.assertEqual(unknown.exception.code, "INVALID_CONFIG")
+            self.assertEqual(unknown.exception.http_status, 400)
+
+            # Malformed JSON string & non-object JSON -> INVALID_CONFIG (400)
+            with self.assertRaises(SahasraApiError) as bad_json:
+                dispatch_tool_call(client, "hand_list", "{not-json")
+            self.assertEqual(bad_json.exception.code, "INVALID_CONFIG")
+            self.assertEqual(bad_json.exception.http_status, 400)
+
+            with self.assertRaises(SahasraApiError) as non_obj:
+                dispatch_tool_call(client, "hand_list", "[1, 2, 3]")
+            self.assertEqual(non_obj.exception.code, "INVALID_CONFIG")
+            self.assertEqual(non_obj.exception.http_status, 400)
+
+    async def test_async_dispatch_all_14_canonical_and_5_extended_tools(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url, timeout=5.0
+        ) as client:
+            calls: list[tuple[str, Any]] = [
+                ("hand_create", {"name": "async-tool-hand", "url": "https://example.com"}),
+                ("hand_list", "{}"),
+                ("hand_navigate", {"hand_id": "h1", "url": "https://example.org", "return_snapshot": True}),
+                ("hand_snapshot", {"hand_id": "h1", "mode": "full"}),
+                ("hand_act", {"hand_id": "h1", "action": "press", "key": "Enter", "return_diff": True}),
+                (
+                    "hand_batch",
+                    {
+                        "hand_id": "h1",
+                        "actions": [{"action": "wait", "ms": 15}],
+                        "return_diff": True,
+                    },
+                ),
+                ("swarm_run", {"tasks": [{"id": "t1", "url": "https://example.com"}]}),
+                ("swarm_status", {"swarm_id": "sw-01"}),
+                ("hand_request_takeover", {"hand_id": "h1", "reason": "approval"}),
+                ("hand_close", {"hand_id": "h1", "mode": "close"}),
+                ("hand_close", {"hand_id": "h1", "mode": "hibernate"}),
+                ("hand_hibernate", {"hand_id": "h1"}),
+                ("hand_migrate", {"hand_id": "h1", "target_mode": "full"}),
+                ("dag_run", {"nodes": [{"id": "n1", "kind": "browser", "url": "https://example.com"}]}),
+                ("dag_approve", {"run_id": "dag-run-1", "node_id": "gate-1", "approved": True}),
+                ("hand_resume", {"hand_id": "h1"}),
+                ("governor_status", None),
+                ("governor_enforce", {"dry_run": True}),
+                ("hand_send_input", {"hand_id": "h1", "kind": "key", "event": "char", "key": "x"}),
+                ("enclave_list", None),
+            ]
+
+            for tool_name, arguments in calls:
+                out = await async_dispatch_tool_call(client, tool_name, arguments)
+                self.assertEqual(out["tool"], tool_name)
+                json.dumps(out)
+
+            # Policy enforcement & unknown tool on async dispatcher
+            gov = await async_dispatch_tool_call(
+                client, "governor_status", read_only=True
+            )
+            self.assertEqual(gov["result"]["watermark"], "warn")
+
+            with self.assertRaises(SahasraApiError) as denied:
+                await async_dispatch_tool_call(
+                    client, "hand_hibernate", {"hand_id": "h1"}, read_only=True
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied.exception.http_status, 403)
+
+            with self.assertRaises(SahasraApiError) as unknown:
+                await async_dispatch_tool_call(client, "does_not_exist", {})
+            self.assertEqual(unknown.exception.code, "INVALID_CONFIG")
+
+
+if __name__ == "__main__":
+    unittest.main()
