@@ -13,6 +13,7 @@ pub mod phase456;
 pub mod routes;
 pub mod state;
 pub mod uds;
+pub mod v02_controls;
 pub mod ws;
 
 pub use backend::{
@@ -34,6 +35,10 @@ pub use phase456::{
 pub use routes::build_router;
 pub use state::AppState;
 pub use uds::ListenTarget;
+pub use v02_controls::{
+    HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
+    RamGovernorStatus, ScreencastQuery, ScreencastWireFrame, ValidatedHumanInput,
+};
 
 use std::ffi::OsStr;
 use std::fs;

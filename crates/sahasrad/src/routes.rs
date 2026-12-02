@@ -27,7 +27,11 @@ use crate::phase456::{
     ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
 use crate::state::AppState;
-use crate::ws::events_ws_handler;
+use crate::v02_controls::{
+    HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
+    RamGovernorStatus,
+};
+use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 
 /// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
 pub fn build_router(state: AppState) -> Router {
@@ -51,6 +55,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}/resume", post(resume_hand))
         .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
         .route("/v1/hands/{id}/migrate", post(migrate_hand))
+        .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
+        .route("/v1/hands/{id}/input", post(send_human_input_hand))
+        .route("/v1/governor/status", get(governor_status))
+        .route("/v1/governor/enforce", post(enforce_governor))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
         .route("/v1/swarm/runs/{id}", get(get_swarm_run))
         .route("/v1/swarms", get(list_swarm_runs).post(start_swarm_run))
@@ -204,6 +212,35 @@ async fn migrate_hand(
     let hand_id = HandId::new(id);
     let report = state.backend().migrate_hand(&hand_id, req).await?;
     ok_json(report)
+}
+
+async fn send_human_input_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<HumanInputResponse> {
+    let bytes = extract_body(body)?;
+    let req: HumanInputRequest = parse_json_body(&bytes)?;
+    let response = state
+        .backend()
+        .send_human_input(HandId::new(id), req)
+        .await?;
+    ok_json(response)
+}
+
+async fn governor_status(State(state): State<AppState>) -> ApiResult<RamGovernorStatus> {
+    let status = state.backend().governor_status().await?;
+    ok_json(status)
+}
+
+async fn enforce_governor(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<RamGovernorEnforceResponse> {
+    let bytes = extract_body(body)?;
+    let req: RamGovernorEnforceRequest = parse_optional_json_body(&bytes)?;
+    let response = state.backend().enforce_governor(req).await?;
+    ok_json(response)
 }
 
 async fn start_swarm_run(

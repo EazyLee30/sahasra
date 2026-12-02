@@ -39,18 +39,19 @@ use sahasra_core::{
 };
 use sahasra_proto::{
     BrowserDriver, CdpEvent, ChromiumCdpDriver, CookieRecord, DEFAULT_LITE_BLOCKED_URL_PATTERNS,
-    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, StorageSnapshot,
+    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, ScreencastConfig, ScreencastFrameData,
+    StorageSnapshot,
 };
 use sahasra_runtime::{
-    BrowserLaunchSpec, ManagedBrowserProcess, MemorySampler, ProcessLauncher, SysinfoMemorySampler,
-    TokioProcessLauncher, discover_chromium,
+    BrowserLaunchSpec, EvictionCandidate, ManagedBrowserProcess, MemorySampler, ProcessLauncher,
+    RamGovernor, SysinfoMemorySampler, TokioProcessLauncher, discover_chromium,
 };
 use sahasra_swarm::SwarmSchedulerConfig;
 use sahasra_vault::SessionCheckpoint;
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex as TokioMutex, RwLock, broadcast};
+use tokio::sync::{Mutex as TokioMutex, RwLock, broadcast, mpsc};
 
 use crate::backend::{
     AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, NavigateAction, NavigateRequest,
@@ -62,6 +63,12 @@ use crate::phase456::{
     EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
     MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
     Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
+use crate::v02_controls::{
+    HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
+    RamGovernorStatus, ScreencastWireFrame, ValidatedHumanInput, compute_overshoot_pct,
+    compute_utilization_pct, every_nth_frame_to_fps, sanitize_screencast_config,
+    target_mb_below_warn, watermark_for_usage,
 };
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -3219,6 +3226,285 @@ impl LiveChromiumBackend {
             closed_hands,
         })
     }
+
+    async fn start_hand_screencast_inner(
+        &self,
+        hand_id: HandId,
+        config: ScreencastConfig,
+    ) -> SahasraResult<mpsc::Receiver<ScreencastWireFrame>> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+
+        {
+            let meta = entry.meta.read().await;
+            if !matches!(meta.summary.state, HandState::Running | HandState::Paused) {
+                return Err(SahasraError::InvalidStateTransition {
+                    from: meta.summary.state,
+                    to: HandState::Running,
+                });
+            }
+        }
+
+        let driver = entry.current_driver().await?;
+        let sanitized = sanitize_screencast_config(&config);
+        let fps_target = every_nth_frame_to_fps(sanitized.every_nth_frame);
+        let cdp_rx = driver.start_screencast(sanitized.clone()).await?;
+        let (tx, rx) = mpsc::channel(8);
+
+        tokio::spawn(run_live_screencast_forwarder(
+            hand_id, driver, cdp_rx, tx, sanitized, fps_target,
+        ));
+
+        Ok(rx)
+    }
+
+    async fn send_human_input_inner(
+        &self,
+        hand_id: HandId,
+        req: HumanInputRequest,
+    ) -> SahasraResult<HumanInputResponse> {
+        let started = Instant::now();
+        let auth = self.auth_provider.authenticate(None).await?;
+        let validated = req.to_proto_event()?;
+        let kind = req.kind_str().to_owned();
+        let entry = self.get_hand_entry(&hand_id).await?;
+
+        let enclave_name = {
+            let meta = entry.meta.read().await;
+            if !matches!(meta.summary.state, HandState::Running | HandState::Paused) {
+                return Err(SahasraError::InvalidStateTransition {
+                    from: meta.summary.state,
+                    to: HandState::Paused,
+                });
+            }
+            meta.summary.enclave.clone()
+        };
+
+        let driver = entry.current_driver().await?;
+
+        let audit_detail = match validated {
+            ValidatedHumanInput::Pointer(ptr) => {
+                let detail = json!({
+                    "kind": kind,
+                    "event": ptr.kind.as_cdp_type(),
+                    "x": ptr.x,
+                    "y": ptr.y,
+                    "button": ptr.button.as_cdp_button(),
+                    "click_count": ptr.click_count,
+                });
+                driver.dispatch_pointer_input(ptr.clone()).await?;
+                self.emit_event(DaemonEvent::CursorMoved {
+                    hand_id: hand_id.clone(),
+                    actor: "human".to_owned(),
+                    color_token: "amber".to_owned(),
+                    x: ptr.x,
+                    y: ptr.y,
+                    viewport_width: DEFAULT_VIEWPORT_WIDTH,
+                    viewport_height: DEFAULT_VIEWPORT_HEIGHT,
+                    target_handle: None,
+                    label: Some(format!("human:{}", ptr.kind.as_cdp_type())),
+                    timestamp: Utc::now(),
+                });
+                detail
+            }
+            ValidatedHumanInput::Key(key) => {
+                let detail = json!({
+                    "kind": kind,
+                    "event": key.kind.as_cdp_type(),
+                    "key": key.key,
+                    "modifiers": key.modifiers,
+                });
+                driver.dispatch_key_input(key).await?;
+                detail
+            }
+        };
+
+        {
+            let mut meta = entry.meta.write().await;
+            meta.summary.updated_at = Utc::now();
+        }
+
+        if let Err(err) = self
+            .record_audit(AuditRecord::new(
+                &enclave_name,
+                Some(hand_id.clone()),
+                &auth.principal,
+                "hand.input",
+                "ok",
+                audit_detail,
+            ))
+            .await
+        {
+            tracing::warn!(
+                hand_id = %hand_id,
+                error = %err,
+                "failed to record hand.input audit"
+            );
+        }
+
+        let rtt_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(HumanInputResponse {
+            hand_id: hand_id.to_string(),
+            accepted: true,
+            kind,
+            rtt_ms,
+        })
+    }
+
+    async fn collect_governor_snapshot(&self) -> (u64, usize, usize, Vec<EvictionCandidate>) {
+        let entries = self.snapshot_live_entries().await;
+        let (active_hands, used_mb) = self.refresh_entries_rss(&entries).await;
+
+        let mut hibernated_hands = 0usize;
+        let mut candidates = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let candidate = {
+                let meta = entry.meta.read().await;
+                if meta.summary.state == HandState::Hibernated {
+                    hibernated_hands += 1;
+                }
+                let in_takeover = meta.summary.interaction_mode == InteractionMode::Takeover
+                    || meta.takeover_token.is_some()
+                    || (meta.summary.state == HandState::Paused && meta.agent_queue_frozen);
+                EvictionCandidate {
+                    hand_id: meta.summary.hand_id.clone(),
+                    state: meta.summary.state,
+                    rss_mb: meta.summary.rss_mb,
+                    last_active_at: meta.summary.updated_at,
+                    pinned: false,
+                    in_takeover,
+                }
+            };
+            candidates.push(candidate);
+        }
+
+        (used_mb, active_hands, hibernated_hands, candidates)
+    }
+
+    async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let limit_mb = self.config.max_ram_mb;
+        let (used_mb, active_hands, hibernated_hands, candidates) =
+            self.collect_governor_snapshot().await;
+
+        let utilization_pct = compute_utilization_pct(used_mb, limit_mb);
+        let overshoot_pct = compute_overshoot_pct(used_mb, limit_mb);
+        let watermark = watermark_for_usage(used_mb, limit_mb);
+        let recommended_evictions = if watermark == "critical" {
+            let target_reclaim_mb = used_mb.saturating_sub(target_mb_below_warn(limit_mb));
+            RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb)
+                .into_iter()
+                .map(|id| id.to_string())
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        Ok(RamGovernorStatus {
+            watermark: watermark.to_owned(),
+            used_mb,
+            limit_mb,
+            utilization_pct,
+            overshoot_pct,
+            active_hands,
+            hibernated_hands,
+            recommended_evictions,
+        })
+    }
+
+    async fn enforce_governor_inner(
+        &self,
+        req: RamGovernorEnforceRequest,
+    ) -> SahasraResult<RamGovernorEnforceResponse> {
+        let started = Instant::now();
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let dry_run = req.dry_run.unwrap_or(false);
+        let limit_mb = self.config.max_ram_mb;
+
+        let (used_mb_before, _active_before, _hibernated_before, candidates) =
+            self.collect_governor_snapshot().await;
+        let watermark_before = watermark_for_usage(used_mb_before, limit_mb);
+
+        let target_reclaim_mb = if let Some(force_target) = req.force_target_mb {
+            used_mb_before.saturating_sub(force_target)
+        } else if watermark_before == "critical" {
+            used_mb_before.saturating_sub(target_mb_below_warn(limit_mb))
+        } else {
+            0
+        };
+
+        let selected = RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb);
+
+        if dry_run {
+            let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return Ok(RamGovernorEnforceResponse {
+                watermark_before: watermark_before.to_owned(),
+                watermark_after: watermark_before.to_owned(),
+                used_mb_before,
+                used_mb_after: used_mb_before,
+                limit_mb,
+                overshoot_pct: compute_overshoot_pct(used_mb_before, limit_mb),
+                evicted_hands: selected.into_iter().map(|id| id.to_string()).collect(),
+                enforcement_ms,
+                dry_run: true,
+            });
+        }
+
+        let mut evicted_hands = Vec::with_capacity(selected.len());
+        let mut affected_ids = Vec::with_capacity(selected.len());
+        for hand_id in selected {
+            match self
+                .hibernate_hand_inner(
+                    hand_id.clone(),
+                    HibernateRequest {
+                        reason: Some("ram governor lru auto-eviction".to_owned()),
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    evicted_hands.push(hand_id.to_string());
+                    affected_ids.push(hand_id);
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        hand_id = %hand_id,
+                        error = %err,
+                        "RAM governor failed to hibernate candidate live hand"
+                    );
+                }
+            }
+        }
+
+        let entries_after = self.snapshot_live_entries().await;
+        let (active_hands_after, used_mb_after) = self.refresh_entries_rss(&entries_after).await;
+        let watermark_after = watermark_for_usage(used_mb_after, limit_mb);
+        let overshoot_pct = compute_overshoot_pct(used_mb_after, limit_mb);
+
+        if !evicted_hands.is_empty() || watermark_before != "normal" {
+            self.emit_event(DaemonEvent::RamPressureWarning {
+                used_mb: used_mb_after,
+                limit_mb,
+                active_hands: active_hands_after,
+                watermark: watermark_after.to_owned(),
+                affected_hands: affected_ids,
+                timestamp: Utc::now(),
+            });
+        }
+
+        let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(RamGovernorEnforceResponse {
+            watermark_before: watermark_before.to_owned(),
+            watermark_after: watermark_after.to_owned(),
+            used_mb_before,
+            used_mb_after,
+            limit_mb,
+            overshoot_pct,
+            evicted_hands,
+            enforcement_ms,
+            dry_run: false,
+        })
+    }
 }
 
 impl ControlPlaneBackend for LiveChromiumBackend {
@@ -3553,9 +3839,169 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(self.request_shutdown_inner(req))
     }
 
+    fn start_hand_screencast(
+        &self,
+        hand_id: HandId,
+        config: ScreencastConfig,
+    ) -> BoxFuture<'_, SahasraResult<mpsc::Receiver<ScreencastWireFrame>>> {
+        Box::pin(self.start_hand_screencast_inner(hand_id, config))
+    }
+
+    fn send_human_input(
+        &self,
+        hand_id: HandId,
+        req: HumanInputRequest,
+    ) -> BoxFuture<'_, SahasraResult<HumanInputResponse>> {
+        Box::pin(self.send_human_input_inner(hand_id, req))
+    }
+
+    fn governor_status(&self) -> BoxFuture<'_, SahasraResult<RamGovernorStatus>> {
+        Box::pin(self.governor_status_inner())
+    }
+
+    fn enforce_governor(
+        &self,
+        req: RamGovernorEnforceRequest,
+    ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>> {
+        Box::pin(self.enforce_governor_inner(req))
+    }
+
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
     }
+}
+
+fn now_timestamp_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
+async fn capture_screencast_fallback_frame(
+    hand_id: &HandId,
+    driver: &ChromiumCdpDriver,
+    tx: &mpsc::Sender<ScreencastWireFrame>,
+    sanitized: &ScreencastConfig,
+    fps_target: u8,
+    seq: &mut u64,
+) -> Option<ScreencastWireFrame> {
+    let params = if sanitized.format == "png" {
+        json!({ "format": "png" })
+    } else {
+        json!({
+            "format": sanitized.format,
+            "quality": sanitized.quality,
+        })
+    };
+
+    let screenshot_res = tokio::select! {
+        biased;
+        () = tx.closed() => return None,
+        res = driver.client().call_with_timeout(
+            "Page.captureScreenshot",
+            params,
+            Duration::from_secs(3),
+        ) => res,
+    };
+
+    let val = screenshot_res.ok()?;
+    let data = val
+        .get("data")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+    *seq = seq.saturating_add(1);
+    Some(ScreencastWireFrame {
+        hand_id: hand_id.to_string(),
+        seq: *seq,
+        format: sanitized.format.clone(),
+        data_base64: data.to_owned(),
+        width: sanitized.max_width,
+        height: sanitized.max_height,
+        timestamp_ms: now_timestamp_ms(),
+        fps_target,
+    })
+}
+
+async fn run_live_screencast_forwarder(
+    hand_id: HandId,
+    driver: Arc<ChromiumCdpDriver>,
+    mut cdp_rx: broadcast::Receiver<ScreencastFrameData>,
+    tx: mpsc::Sender<ScreencastWireFrame>,
+    sanitized: ScreencastConfig,
+    fps_target: u8,
+) {
+    let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(33));
+    let mut ticker = tokio::time::interval(frame_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    let mut seq: u64 = 0;
+    let mut last_frame_at: Option<Instant> = None;
+    let mut cdp_open = true;
+
+    loop {
+        tokio::select! {
+            biased;
+            () = tx.closed() => break,
+            recv = cdp_rx.recv(), if cdp_open => {
+                match recv {
+                    Ok(frame) => {
+                        if frame.data_b64.is_empty() {
+                            continue;
+                        }
+                        seq = seq.saturating_add(1);
+                        last_frame_at = Some(Instant::now());
+                        let wire = ScreencastWireFrame {
+                            hand_id: hand_id.to_string(),
+                            seq,
+                            format: frame.format,
+                            data_base64: frame.data_b64,
+                            width: frame.width.max(1),
+                            height: frame.height.max(1),
+                            timestamp_ms: frame
+                                .timestamp_ms
+                                .filter(|&ms| ms > 0)
+                                .unwrap_or_else(now_timestamp_ms),
+                            fps_target,
+                        };
+                        if tx.send(wire).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => {
+                        cdp_open = false;
+                        if driver.client().is_closed() {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if driver.client().is_closed() {
+                    break;
+                }
+                if last_frame_at.is_none_or(|t| t.elapsed() >= frame_interval) {
+                    if let Some(wire) = capture_screencast_fallback_frame(
+                        &hand_id,
+                        &driver,
+                        &tx,
+                        &sanitized,
+                        fps_target,
+                        &mut seq,
+                    )
+                    .await
+                    {
+                        last_frame_at = Some(Instant::now());
+                        if tx.send(wire).await.is_err() {
+                            break;
+                        }
+                    } else if tx.is_closed() || driver.client().is_closed() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver.stop_screencast()).await;
 }
 
 // -----------------------------------------------------------------------------
