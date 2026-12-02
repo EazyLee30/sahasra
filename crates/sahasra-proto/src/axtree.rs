@@ -18,6 +18,10 @@ pub const STALE_ELEMENT_REF_CODE: &str = "STALE_ELEMENT_REF";
 /// Maximum number of historical snapshot revisions retained per hand for `since_rev` diffs.
 const MAX_SNAPSHOT_HISTORY: usize = 32;
 
+/// Maximum character length retained for non-interactive `cell` prose before clean word-boundary
+/// truncation with `"..."`.
+const MAX_CELL_TEXT_CHARS: usize = 72;
+
 /// Axis-aligned bounding rectangle in CSS pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct BoundingBox {
@@ -96,6 +100,16 @@ impl Default for HandSnapshotState {
     }
 }
 
+#[derive(Debug, Clone)]
+struct PreparedNode {
+    role: String,
+    name: String,
+    value: Option<String>,
+    focusable: bool,
+    backend_dom_node_id: Option<i64>,
+    bounds: Option<BoundingBox>,
+}
+
 type AssignedHandles = (
     Vec<SnapshotNode>,
     Vec<(String, Option<i64>, Option<BoundingBox>, SnapshotNode)>,
@@ -139,7 +153,7 @@ impl HandSnapshotState {
         }
     }
 
-    fn assign_handles(&mut self, hand_id: &HandId, kept: &[&RawAxNode]) -> AssignedHandles {
+    fn assign_handles(&mut self, hand_id: &HandId, kept: &[PreparedNode]) -> AssignedHandles {
         let mut next_nodes = Vec::with_capacity(kept.len());
         let mut next_entries = Vec::with_capacity(kept.len());
         let mut used_handles = HashSet::with_capacity(kept.len());
@@ -147,17 +161,13 @@ impl HandSnapshotState {
         let mut next_dom_map = HashMap::new();
         let mut next_key_map = HashMap::new();
 
-        for raw in kept {
-            let role = normalize_role(&raw.role);
-            let name = normalize_inline_text(&raw.name);
-            let value = raw.value.as_deref().map(normalize_inline_text);
-
-            let occ_key = (role.clone(), name.clone());
+        for item in kept {
+            let occ_key = (item.role.clone(), item.name.clone());
             let occ_idx = *occurrence_counts.get(&occ_key).unwrap_or(&0);
             occurrence_counts.insert(occ_key, occ_idx + 1);
-            let fallback_key = (role.clone(), name.clone(), occ_idx);
+            let fallback_key = (item.role.clone(), item.name.clone(), occ_idx);
 
-            let existing_handle = raw
+            let existing_handle = item
                 .backend_dom_node_id
                 .and_then(|dom_id| self.dom_id_to_handle.get(&dom_id).cloned())
                 .or_else(|| self.key_to_handle.get(&fallback_key).cloned());
@@ -168,20 +178,20 @@ impl HandSnapshotState {
             };
             used_handles.insert(handle.clone());
 
-            if let Some(dom_id) = raw.backend_dom_node_id {
+            if let Some(dom_id) = item.backend_dom_node_id {
                 next_dom_map.insert(dom_id, handle.clone());
             }
             next_key_map.insert(fallback_key, handle.clone());
 
             let snap_node = SnapshotNode {
                 handle: handle.clone(),
-                role,
-                name,
-                value,
-                focusable: raw.focusable,
+                role: item.role.clone(),
+                name: item.name.clone(),
+                value: item.value.clone(),
+                focusable: item.focusable,
             };
             next_nodes.push(snap_node.clone());
-            next_entries.push((handle, raw.backend_dom_node_id, raw.bounds, snap_node));
+            next_entries.push((handle, item.backend_dom_node_id, item.bounds, snap_node));
         }
 
         (next_nodes, next_entries, next_dom_map, next_key_map)
@@ -233,15 +243,12 @@ impl SnapshotEngine {
     ) -> SnapshotResponse {
         let state = self.hands.entry(hand_id.clone()).or_default();
 
-        let kept: Vec<&RawAxNode> = raw_nodes
-            .iter()
-            .filter(|node| should_keep_node(node))
-            .collect();
+        let mut kept = compact_raw_nodes(raw_nodes);
         let limit = req.max_nodes.unwrap_or(usize::MAX);
-        let kept = &kept[..kept.len().min(limit)];
+        kept.truncate(limit);
 
         let (next_nodes, next_entries, next_dom_map, next_key_map) =
-            state.assign_handles(hand_id, kept);
+            state.assign_handles(hand_id, &kept);
 
         let prev_latest_rev = state.current_rev;
         let unchanged_vs_latest = !state.invalidated
@@ -391,66 +398,210 @@ impl SnapshotEngine {
     }
 }
 
+struct CdpNodeMeta {
+    raw_role_lower: String,
+    expanded: Option<bool>,
+}
+
 /// Parses a CDP `Accessibility.getFullAXTree` response payload into engine-neutral [`RawAxNode`]s.
 ///
 /// Tolerates missing or unknown fields so Chromium protocol updates do not cause deserialization
-/// crashes (ADR-002).
+/// crashes (ADR-002). Uses tree parent/child links when present to hide invisible closed
+/// `MenuListPopup` `<option>` subtrees and unnamed static prose tables with no interactive
+/// descendants.
 pub fn parse_cdp_ax_tree(payload: &Value) -> Vec<RawAxNode> {
     let Some(nodes) = payload.get("nodes").and_then(Value::as_array) else {
         return Vec::new();
     };
 
-    nodes
-        .iter()
-        .map(|raw| {
-            let ignored = raw.get("ignored").and_then(Value::as_bool).unwrap_or(false);
-            let role = extract_ax_value_string(raw.get("role")).unwrap_or_default();
-            let name = extract_ax_value_string(raw.get("name")).unwrap_or_default();
-            let value = extract_ax_value_string(raw.get("value"));
-            let backend_dom_node_id = raw.get("backendDOMNodeId").and_then(Value::as_i64);
+    let mut parsed = Vec::with_capacity(nodes.len());
+    let mut meta = Vec::with_capacity(nodes.len());
+    let mut id_to_idx: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
 
-            let mut focusable = raw
-                .get("focusable")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let mut hidden = raw.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    for (idx, raw) in nodes.iter().enumerate() {
+        if let Some(node_id) = raw.get("nodeId").and_then(value_as_node_id) {
+            id_to_idx.insert(node_id, idx);
+        }
+        let (ax_node, node_meta) = parse_single_cdp_node(raw);
+        parsed.push(ax_node);
+        meta.push(node_meta);
+    }
 
-            if let Some(props) = raw.get("properties").and_then(Value::as_array) {
-                for prop in props {
-                    let prop_name = prop.get("name").and_then(Value::as_str).unwrap_or_default();
-                    let prop_bool = prop
-                        .get("value")
-                        .and_then(|v| v.get("value").or(Some(v)))
-                        .and_then(Value::as_bool);
-                    match (prop_name, prop_bool) {
-                        ("focusable", Some(b)) => focusable = b,
-                        ("hidden", Some(b)) => hidden = b,
-                        _ => {}
-                    }
+    let children = build_cdp_children_index(nodes, &id_to_idx);
+    hide_collapsed_select_popups(&mut parsed, &meta, &children);
+    hide_unnamed_static_prose_tables(&mut parsed, &children);
+    parsed
+}
+
+fn parse_single_cdp_node(raw: &Value) -> (RawAxNode, CdpNodeMeta) {
+    let ignored = raw.get("ignored").and_then(Value::as_bool).unwrap_or(false);
+    let role = extract_ax_value_string(raw.get("role")).unwrap_or_default();
+    let name = extract_ax_value_string(raw.get("name")).unwrap_or_default();
+    let value = extract_ax_value_string(raw.get("value"));
+    let backend_dom_node_id = raw.get("backendDOMNodeId").and_then(Value::as_i64);
+
+    let mut focusable = raw
+        .get("focusable")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut hidden = raw.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let mut expanded = None;
+
+    if let Some(props) = raw.get("properties").and_then(Value::as_array) {
+        for prop in props {
+            let prop_name = prop.get("name").and_then(Value::as_str).unwrap_or_default();
+            let prop_bool = prop
+                .get("value")
+                .and_then(|v| v.get("value").or(Some(v)))
+                .and_then(Value::as_bool);
+            match (prop_name, prop_bool) {
+                ("focusable", Some(b)) => focusable = b,
+                ("hidden", Some(b)) => hidden = b,
+                ("expanded", Some(b)) => expanded = Some(b),
+                _ => {}
+            }
+        }
+    }
+
+    let bounds = raw.get("bounds").and_then(|b| {
+        Some(BoundingBox {
+            x: b.get("x")?.as_f64()?,
+            y: b.get("y")?.as_f64()?,
+            width: b.get("width")?.as_f64()?,
+            height: b.get("height")?.as_f64()?,
+        })
+    });
+
+    let raw_role_lower = role.trim().to_ascii_lowercase();
+    let ax_node = RawAxNode {
+        role,
+        name,
+        value,
+        focusable,
+        hidden,
+        ignored,
+        backend_dom_node_id,
+        bounds,
+    };
+    let node_meta = CdpNodeMeta {
+        raw_role_lower,
+        expanded,
+    };
+    (ax_node, node_meta)
+}
+
+fn value_as_node_id(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn build_cdp_children_index(
+    nodes: &[Value],
+    id_to_idx: &HashMap<String, usize>,
+) -> Vec<Vec<usize>> {
+    let mut children = vec![Vec::new(); nodes.len()];
+    for (idx, raw) in nodes.iter().enumerate() {
+        if let Some(child_ids) = raw.get("childIds").and_then(Value::as_array) {
+            for cid in child_ids {
+                if let Some(child_idx) = value_as_node_id(cid)
+                    .and_then(|id| id_to_idx.get(&id))
+                    .copied()
+                    && !children[idx].contains(&child_idx)
+                {
+                    children[idx].push(child_idx);
                 }
             }
+        }
+        if let Some(parent_idx) = raw
+            .get("parentId")
+            .and_then(value_as_node_id)
+            .and_then(|id| id_to_idx.get(&id))
+            .copied()
+            && !children[parent_idx].contains(&idx)
+        {
+            children[parent_idx].push(idx);
+        }
+    }
+    children
+}
 
-            let bounds = raw.get("bounds").and_then(|b| {
-                Some(BoundingBox {
-                    x: b.get("x")?.as_f64()?,
-                    y: b.get("y")?.as_f64()?,
-                    width: b.get("width")?.as_f64()?,
-                    height: b.get("height")?.as_f64()?,
-                })
-            });
-
-            RawAxNode {
-                role,
-                name,
-                value,
-                focusable,
-                hidden,
-                ignored,
-                backend_dom_node_id,
-                bounds,
+fn hide_collapsed_select_popups(
+    parsed: &mut [RawAxNode],
+    meta: &[CdpNodeMeta],
+    children: &[Vec<usize>],
+) {
+    for (idx, node_meta) in meta.iter().enumerate() {
+        let role = normalize_role(&parsed[idx].role);
+        if !matches!(role.as_str(), "combobox" | "select") || node_meta.expanded != Some(false) {
+            continue;
+        }
+        for &child_idx in &children[idx] {
+            if meta[child_idx].raw_role_lower != "menulistpopup" {
+                continue;
             }
-        })
-        .collect()
+            let mut stack = vec![child_idx];
+            let mut visited = HashSet::new();
+            while let Some(cur) = stack.pop() {
+                if !visited.insert(cur) {
+                    continue;
+                }
+                parsed[cur].hidden = true;
+                stack.extend(children[cur].iter().copied());
+            }
+        }
+    }
+}
+
+fn hide_unnamed_static_prose_tables(parsed: &mut [RawAxNode], children: &[Vec<usize>]) {
+    for idx in 0..parsed.len() {
+        if parsed[idx].hidden
+            || parsed[idx].ignored
+            || normalize_role(&parsed[idx].role) != "table"
+            || !normalize_inline_text(&parsed[idx].name).is_empty()
+            || children[idx].is_empty()
+        {
+            continue;
+        }
+
+        let mut stack: Vec<usize> = children[idx].clone();
+        let mut visited = HashSet::from([idx]);
+        let mut subtree = Vec::new();
+        let mut has_interactive = false;
+
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur) {
+                continue;
+            }
+            subtree.push(cur);
+            if !parsed[cur].hidden && !parsed[cur].ignored {
+                let role = normalize_role(&parsed[cur].role);
+                if is_interactive_role(&role)
+                    || (parsed[cur].focusable && !is_document_root_role(&role))
+                {
+                    has_interactive = true;
+                    break;
+                }
+            }
+            stack.extend(children[cur].iter().copied());
+        }
+
+        if !has_interactive {
+            for cur in subtree {
+                let role = normalize_role(&parsed[cur].role);
+                if !parsed[cur].focusable
+                    && matches!(
+                        role.as_str(),
+                        "cell" | "columnheader" | "rowheader" | "row" | "rowgroup"
+                    )
+                {
+                    parsed[cur].hidden = true;
+                }
+            }
+        }
+    }
 }
 
 fn extract_ax_value_string(field: Option<&Value>) -> Option<String> {
@@ -528,7 +679,7 @@ fn build_diff_response(
     for prev in &base.nodes {
         if !next_handles.contains(prev.handle.as_str()) {
             removed_handles.push(prev.handle.clone());
-            diff_lines.push(format!("- {}", format_node_line(prev)));
+            diff_lines.push(format!("- {}", format_removed_node_line(prev)));
         }
     }
 
@@ -572,13 +723,22 @@ fn render_full_snapshot(
     title: &str,
     nodes: &[SnapshotNode],
 ) -> String {
-    let mut out = format!(
-        "[hand={} rev={} url=\"{}\" title=\"{}\"]",
-        hand_id.as_str(),
-        rev,
-        escape_quoted(url),
-        escape_quoted(title)
-    );
+    let mut out = if title.is_empty() {
+        format!(
+            "[hand={} rev={} url=\"{}\"]",
+            hand_id.as_str(),
+            rev,
+            escape_quoted(url)
+        )
+    } else {
+        format!(
+            "[hand={} rev={} url=\"{}\" title=\"{}\"]",
+            hand_id.as_str(),
+            rev,
+            escape_quoted(url),
+            escape_quoted(title)
+        )
+    };
     for node in nodes {
         out.push('\n');
         out.push_str(&format_node_line(node));
@@ -593,10 +753,20 @@ fn format_node_line(node: &SnapshotNode) -> String {
         node.role,
         escape_quoted(&node.name)
     );
-    if let Some(val) = &node.value {
+    if let Some(val) = &node.value
+        && !val.is_empty()
+    {
         let _ = write!(line, " value=\"{}\"", escape_quoted(val));
     }
     line
+}
+
+fn format_removed_node_line(node: &SnapshotNode) -> String {
+    if !node.focusable && is_dedupable_table_role(&node.role) {
+        format!("{} {}", node.handle, node.role)
+    } else {
+        format_node_line(node)
+    }
 }
 
 fn escape_quoted(input: &str) -> String {
@@ -615,41 +785,216 @@ fn escape_quoted(input: &str) -> String {
 }
 
 fn normalize_role(role: &str) -> String {
-    role.trim().to_ascii_lowercase()
+    match role.trim().to_ascii_lowercase().as_str() {
+        "genericcontainer" => "generic".to_owned(),
+        "layouttable" | "layouttablerow" | "layouttablecell" | "listmarker" | "linebreak" => {
+            "presentation".to_owned()
+        }
+        "labeltext" => "label".to_owned(),
+        other => other.to_owned(),
+    }
 }
 
 fn normalize_inline_text(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn should_keep_node(node: &RawAxNode) -> bool {
-    if node.hidden || node.ignored {
+fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
+    let mut candidates = Vec::with_capacity(raw_nodes.len());
+    let mut interactive_names = HashSet::new();
+    let mut interactive_multi_word_tokens = HashSet::new();
+
+    for raw in raw_nodes {
+        if raw.hidden || raw.ignored {
+            continue;
+        }
+        let role = normalize_role(&raw.role);
+        if role.is_empty() {
+            continue;
+        }
+
+        let name = normalize_inline_text(&raw.name);
+        let value = raw.value.as_deref().map(normalize_inline_text);
+        let interactive = is_interactive_role(&role);
+        let has_content = !name.is_empty() || value.as_deref().is_some_and(|v| !v.is_empty());
+
+        let keep = if interactive {
+            true
+        } else if is_semantic_role(&role) {
+            has_content || raw.focusable
+        } else {
+            raw.focusable && !is_document_root_role(&role)
+        };
+        if !keep {
+            continue;
+        }
+
+        if (interactive || raw.focusable) && !name.is_empty() {
+            let lower = name.to_lowercase();
+            if lower.contains(' ') {
+                for token in lower.split(' ') {
+                    interactive_multi_word_tokens.insert(token.to_owned());
+                }
+            }
+            interactive_names.insert(lower);
+        }
+
+        candidates.push(PreparedNode {
+            role,
+            name,
+            value,
+            focusable: raw.focusable,
+            backend_dom_node_id: raw.backend_dom_node_id,
+            bounds: raw.bounds,
+        });
+    }
+
+    let mut interactive_sorted: Vec<String> = interactive_names.iter().cloned().collect();
+    interactive_sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut kept = Vec::with_capacity(candidates.len());
+    let mut seen_table_cells: HashSet<(String, String, Option<String>)> = HashSet::new();
+
+    for mut node in candidates {
+        let interactive_or_focusable = is_interactive_role(&node.role) || node.focusable;
+        if !interactive_or_focusable {
+            let has_value = node.value.as_deref().is_some_and(|v| !v.is_empty());
+            if node.role == "columnheader"
+                && !has_value
+                && interactive_names.contains(&node.name.to_lowercase())
+            {
+                continue;
+            }
+            if node.role == "cell"
+                && !has_value
+                && is_redundant_table_cell(
+                    &node.name.to_lowercase(),
+                    &interactive_names,
+                    &interactive_sorted,
+                    &interactive_multi_word_tokens,
+                )
+            {
+                continue;
+            }
+            if node.role == "cell" {
+                node.name = truncate_at_word_boundary(&node.name, MAX_CELL_TEXT_CHARS);
+            }
+            if is_dedupable_table_role(&node.role) {
+                let norm_val = node
+                    .value
+                    .as_deref()
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned);
+                let dedup_key = (node.role.clone(), node.name.clone(), norm_val);
+                if !seen_table_cells.insert(dedup_key) {
+                    continue;
+                }
+            }
+        }
+        kept.push(node);
+    }
+
+    kept
+}
+
+fn is_dedupable_table_role(role: &str) -> bool {
+    matches!(role, "cell" | "rowheader" | "columnheader")
+}
+
+fn is_redundant_table_cell(
+    lower_name: &str,
+    interactive_names: &HashSet<String>,
+    interactive_sorted: &[String],
+    interactive_multi_word_tokens: &HashSet<String>,
+) -> bool {
+    if lower_name.is_empty() {
         return false;
     }
-    let role = normalize_role(&node.role);
-    if role.is_empty() {
+    if interactive_names.contains(lower_name) {
+        return true;
+    }
+    if is_embedded_identifier_token(lower_name, interactive_multi_word_tokens) {
+        return true;
+    }
+    is_composed_of_interactive_names(lower_name, interactive_sorted)
+}
+
+fn is_embedded_identifier_token(
+    lower_name: &str,
+    interactive_multi_word_tokens: &HashSet<String>,
+) -> bool {
+    !lower_name.contains(' ')
+        && lower_name.len() >= 4
+        && lower_name
+            .bytes()
+            .any(|b| b.is_ascii_digit() || b == b'-' || b == b'_')
+        && interactive_multi_word_tokens.contains(lower_name)
+}
+
+fn strip_word_prefix<'a>(haystack: &'a str, needle: &str) -> Option<&'a str> {
+    let rest = haystack.strip_prefix(needle)?;
+    if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn is_composed_of_interactive_names(lower_name: &str, interactive_sorted: &[String]) -> bool {
+    let mut rem = lower_name;
+    let mut exact_matches = 0usize;
+
+    while !rem.is_empty() {
+        if let Some(rest) = interactive_sorted
+            .iter()
+            .find_map(|iname| strip_word_prefix(rem, iname))
+        {
+            rem = rest;
+            exact_matches += 1;
+            continue;
+        }
+
+        let Some(first_word) = rem.split_whitespace().next() else {
+            return false;
+        };
+        if first_word.len() >= 3
+            && interactive_sorted
+                .iter()
+                .any(|iname| iname.contains(' ') && strip_word_prefix(iname, first_word).is_some())
+            && let Some(rest) = strip_word_prefix(rem, first_word)
+        {
+            rem = rest;
+            continue;
+        }
+
         return false;
     }
 
-    if is_interactive_role(&role) {
-        return true;
+    exact_matches >= 1
+}
+
+fn truncate_at_word_boundary(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
     }
+    let budget = max_chars.saturating_sub(3);
+    let cut_byte = text
+        .char_indices()
+        .nth(budget)
+        .map_or(text.len(), |(idx, _)| idx);
+    let prefix = &text[..cut_byte];
 
-    let has_content = !normalize_inline_text(&node.name).is_empty()
-        || node
-            .value
-            .as_deref()
-            .is_some_and(|v| !normalize_inline_text(v).is_empty());
-
-    if is_semantic_role(&role) {
-        return has_content || node.focusable;
+    let trimmed = match prefix.rfind(char::is_whitespace) {
+        Some(ws_idx) if prefix[..ws_idx].chars().count() >= budget / 2 => &prefix[..ws_idx],
+        _ => prefix,
+    };
+    let clean =
+        trimmed.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
+    if clean.is_empty() {
+        format!("{prefix}...")
+    } else {
+        format!("{clean}...")
     }
-
-    if node.focusable && !is_document_root_role(&role) {
-        return true;
-    }
-
-    false
 }
 
 fn is_interactive_role(role: &str) -> bool {
@@ -690,11 +1035,9 @@ fn is_semantic_role(role: &str) -> bool {
             | "img"
             | "image"
             | "table"
-            | "row"
             | "cell"
             | "columnheader"
             | "rowheader"
-            | "label"
     )
 }
 
@@ -819,10 +1162,11 @@ mod tests {
         let expected = concat!(
             "[hand=h3 rev=1 url=\"https://shop.example.com/checkout\" title=\"Checkout\"]\n",
             "@h3:e1 heading \"Order Summary\"\n",
-            "@h3:e2 textbox \"Promo code\" value=\"\"\n",
+            "@h3:e2 textbox \"Promo code\"\n",
             "@h3:e3 button \"Apply\""
         );
         assert_eq!(resp.text, expected);
+        assert_eq!(resp.nodes[1].value.as_deref(), Some(""));
     }
 
     #[test]
@@ -1156,5 +1500,447 @@ mod tests {
                 .contains("~ @h1:e2 textbox \"Query\" value=\"rust\"")
         );
         assert!(r3.text.contains("+ @h1:e6 status \"Saved\""));
+    }
+
+    #[test]
+    fn drops_non_focusable_row_label_and_canonicalizes_chromium_noise_roles() {
+        let mut engine = SnapshotEngine::new();
+        let hand = HandId::new("h4");
+        let nodes = vec![
+            RawAxNode {
+                role: "row".to_owned(),
+                name: "hand-01 eco running Observe Takeover hand-01".to_owned(),
+                backend_dom_node_id: Some(1),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "label".to_owned(),
+                name: "Promo code".to_owned(),
+                backend_dom_node_id: Some(2),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "LabelText".to_owned(),
+                name: "Account email".to_owned(),
+                backend_dom_node_id: Some(3),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "LayoutTable".to_owned(),
+                name: "layout".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(4),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "LayoutTableRow".to_owned(),
+                name: "layout row".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(5),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "LayoutTableCell".to_owned(),
+                name: "layout cell".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(6),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "ListMarker".to_owned(),
+                name: "•".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(7),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "LineBreak".to_owned(),
+                name: "\n".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(8),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "GenericContainer".to_owned(),
+                name: "Custom Focusable Panel".to_owned(),
+                focusable: true,
+                backend_dom_node_id: Some(9),
+                ..RawAxNode::default()
+            },
+            RawAxNode {
+                role: "textbox".to_owned(),
+                name: "Promo code".to_owned(),
+                value: Some(String::new()),
+                focusable: true,
+                backend_dom_node_id: Some(10),
+                ..RawAxNode::default()
+            },
+        ];
+
+        let snap = engine.capture(
+            &hand,
+            "https://example.com/form",
+            "",
+            &nodes,
+            &SnapshotRequest::default(),
+        );
+        assert_eq!(snap.nodes.len(), 2);
+        assert_eq!(snap.nodes[0].role, "generic");
+        assert_eq!(snap.nodes[0].name, "Custom Focusable Panel");
+        assert_eq!(snap.nodes[1].role, "textbox");
+        assert_eq!(snap.nodes[1].name, "Promo code");
+        assert!(!snap.text.contains("title=\"\""));
+        assert!(!snap.text.contains("value=\"\""));
+        assert!(
+            snap.text
+                .starts_with("[hand=h4 rev=1 url=\"https://example.com/form\"]\n")
+        );
+    }
+
+    fn raw_node(role: &str, name: &str, focusable: bool, dom_id: i64) -> RawAxNode {
+        RawAxNode {
+            role: role.to_owned(),
+            name: name.to_owned(),
+            focusable,
+            backend_dom_node_id: Some(dom_id),
+            ..RawAxNode::default()
+        }
+    }
+
+    fn table_compaction_fixture() -> Vec<RawAxNode> {
+        let long_prose = "Complex technical documentation table prose explaining multi-engine routing, fallback policies, and zero-restart takeover constraints in detail";
+        vec![
+            raw_node("link", "Deployments", true, 1),
+            raw_node("heading", "Deployments", false, 2),
+            raw_node("columnheader", "Sort by Hand", false, 3),
+            raw_node("button", "Sort by Hand", true, 4),
+            raw_node("cell", "hand-01", false, 5),
+            raw_node("cell", "Healthy", false, 6),
+            raw_node("cell", "Healthy", false, 7),
+            raw_node("cell", "Observe hand-01 Takeover hand-01", false, 8),
+            raw_node("cell", "Observe Takeover hand-01", false, 9),
+            raw_node("cell", long_prose, false, 10),
+            raw_node("button", "Observe hand-01", true, 11),
+            raw_node("button", "Takeover hand-01", true, 12),
+            raw_node("button", "Delete", true, 13),
+            raw_node("button", "Delete", true, 14),
+        ]
+    }
+
+    #[test]
+    fn deduplicates_table_cells_and_drops_action_wrapper_cells_preserving_buttons_and_headings() {
+        let mut engine = SnapshotEngine::new();
+        let hand = HandId::new("h5");
+        let snap = engine.capture(
+            &hand,
+            "https://app.example.com/spa",
+            "Fleet",
+            &table_compaction_fixture(),
+            &SnapshotRequest::default(),
+        );
+
+        // Link + heading "Deployments" are BOTH kept (never drop headings matching links).
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "link" && n.name == "Deployments")
+        );
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "heading" && n.name == "Deployments")
+        );
+        // Duplicate sort columnheader is dropped while the button is kept.
+        assert!(
+            !snap
+                .nodes
+                .iter()
+                .any(|n| n.role == "columnheader" && n.name == "Sort by Hand")
+        );
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "button" && n.name == "Sort by Hand")
+        );
+        // Repeated "Healthy" cell is deduplicated to 1 occurrence.
+        assert_eq!(
+            snap.nodes
+                .iter()
+                .filter(|n| n.role == "cell" && n.name == "Healthy")
+                .count(),
+            1
+        );
+        // Redundant action-wrapper cells and embedded ID cell are dropped.
+        assert!(!snap.nodes.iter().any(|n| n.role == "cell"
+            && (n.name == "hand-01"
+                || n.name.contains("Observe hand-01")
+                || n.name.contains("Observe Takeover"))));
+        // Long cell prose is cleanly truncated at word boundary <= MAX_CELL_TEXT_CHARS.
+        let truncated_cell = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "cell" && n.name.starts_with("Complex technical"))
+            .unwrap();
+        assert!(truncated_cell.name.ends_with("..."));
+        assert!(truncated_cell.name.chars().count() <= MAX_CELL_TEXT_CHARS);
+        // Duplicate interactive buttons ("Delete", "Delete") are BOTH retained!
+        assert_eq!(
+            snap.nodes
+                .iter()
+                .filter(|n| n.role == "button" && n.name == "Delete")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn empty_value_and_title_omission_preserves_delta_diff_transitions() {
+        let mut engine = SnapshotEngine::new();
+        let hand = HandId::new("h6");
+        let mut nodes = vec![RawAxNode {
+            role: "textbox".to_owned(),
+            name: "Promo code".to_owned(),
+            value: Some(String::new()),
+            focusable: true,
+            backend_dom_node_id: Some(11),
+            ..RawAxNode::default()
+        }];
+
+        let rev1 = engine.capture(
+            &hand,
+            "https://shop.example.com/checkout",
+            "",
+            &nodes,
+            &SnapshotRequest::default(),
+        );
+        assert_eq!(
+            rev1.text,
+            "[hand=h6 rev=1 url=\"https://shop.example.com/checkout\"]\n@h6:e1 textbox \"Promo code\""
+        );
+        assert_eq!(rev1.nodes[0].value.as_deref(), Some(""));
+
+        // Mutate "" -> "SAVE10" must be detected and emitted in Diff mode.
+        nodes[0].value = Some("SAVE10".to_owned());
+        let rev2 = engine.capture(
+            &hand,
+            "https://shop.example.com/checkout",
+            "",
+            &nodes,
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(1),
+                max_nodes: None,
+            },
+        );
+        assert!(rev2.changed);
+        assert_eq!(rev2.rev, 2);
+        assert!(
+            rev2.text
+                .contains("~ @h6:e1 textbox \"Promo code\" value=\"SAVE10\"")
+        );
+
+        // Clearing "SAVE10" -> "" must also emit a modified diff line without empty value="".
+        nodes[0].value = Some(String::new());
+        let rev3 = engine.capture(
+            &hand,
+            "https://shop.example.com/checkout",
+            "",
+            &nodes,
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(2),
+                max_nodes: None,
+            },
+        );
+        assert!(rev3.changed);
+        assert_eq!(rev3.rev, 3);
+        assert!(rev3.text.contains("~ @h6:e1 textbox \"Promo code\""));
+        assert!(!rev3.text.contains("value=\"\""));
+    }
+
+    fn cdp_node(id: i64, role: &str, name: &str, child_ids: &[&str], props: &[Value]) -> Value {
+        serde_json::json!({
+            "nodeId": id.to_string(),
+            "ignored": false,
+            "role": { "type": "role", "value": role },
+            "name": { "type": "computedString", "value": name },
+            "properties": props,
+            "childIds": child_ids,
+            "backendDOMNodeId": id
+        })
+    }
+
+    fn bool_prop(name: &str, value: bool) -> Value {
+        serde_json::json!({ "name": name, "value": { "type": "boolean", "value": value } })
+    }
+
+    #[test]
+    fn parse_cdp_ax_tree_hides_closed_select_popups_and_unnamed_static_tables() {
+        let payload = serde_json::json!({
+            "nodes": [
+                cdp_node(1, "RootWebArea", "", &["2", "6", "10", "14"], &[]),
+                cdp_node(
+                    2,
+                    "combobox",
+                    "Status filter",
+                    &["3"],
+                    &[bool_prop("focusable", true), bool_prop("expanded", false)],
+                ),
+                cdp_node(3, "MenuListPopup", "", &["4", "5"], &[]),
+                cdp_node(4, "option", "All", &[], &[bool_prop("focusable", true)]),
+                cdp_node(5, "option", "Running", &[], &[bool_prop("focusable", true)]),
+                cdp_node(
+                    6,
+                    "combobox",
+                    "Open picker",
+                    &["7"],
+                    &[bool_prop("focusable", true), bool_prop("expanded", true)],
+                ),
+                cdp_node(7, "MenuListPopup", "", &["8"], &[]),
+                cdp_node(
+                    8,
+                    "option",
+                    "Expanded Choice",
+                    &[],
+                    &[bool_prop("focusable", true)],
+                ),
+                cdp_node(10, "table", "", &["11"], &[]),
+                cdp_node(11, "row", "", &["12", "13"], &[]),
+                cdp_node(12, "columnheader", "Static Column", &[], &[]),
+                cdp_node(13, "cell", "Static prose cell", &[], &[]),
+                cdp_node(14, "table", "Active Fleet", &["15"], &[]),
+                cdp_node(15, "cell", "48 MiB", &[], &[]),
+            ]
+        });
+
+        let parsed = parse_cdp_ax_tree(&payload);
+        let mut engine = SnapshotEngine::new();
+        let snap = engine.capture(
+            &HandId::new("h7"),
+            "https://example.com/tables",
+            "Tables",
+            &parsed,
+            &SnapshotRequest::default(),
+        );
+
+        assert!(snap.nodes.iter().any(|n| n.name == "Status filter"));
+        assert!(!snap.nodes.iter().any(|n| n.name == "Running"));
+        assert!(snap.nodes.iter().any(|n| n.name == "Expanded Choice"));
+        assert!(!snap.nodes.iter().any(|n| n.name == "Static prose cell"));
+        assert!(!snap.nodes.iter().any(|n| n.name == "Static Column"));
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "table" && n.name == "Active Fleet")
+        );
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "cell" && n.name == "48 MiB")
+        );
+    }
+
+    fn build_realistic_spa_cdp_payload() -> (Value, Vec<String>) {
+        let mut nodes = vec![
+            cdp_node(
+                1,
+                "RootWebArea",
+                "Fleet Console",
+                &[],
+                &[bool_prop("focusable", true)],
+            ),
+            serde_json::json!({
+                "nodeId": "2",
+                "ignored": false,
+                "role": { "type": "role", "value": "searchbox" },
+                "name": { "type": "computedString", "value": "Filter hands" },
+                "value": { "type": "string", "value": "" },
+                "properties": [bool_prop("focusable", true)],
+                "backendDOMNodeId": 2
+            }),
+            cdp_node(3, "table", "Active Swarm Hands", &[], &[]),
+        ];
+
+        let mut next_id = 10_i64;
+        let mut expected_buttons = Vec::new();
+        for idx in 1..=8 {
+            let hand_label = format!("hand-0{idx}");
+            let engine_val = if idx % 2 == 0 { "full" } else { "eco" };
+            let status_val = if idx % 3 == 0 { "paused" } else { "running" };
+            let obs = format!("Observe {hand_label}");
+            let act = format!("Takeover {hand_label}");
+            expected_buttons.push(obs.clone());
+            expected_buttons.push(act.clone());
+
+            for (role, name, focusable) in [
+                (
+                    "row",
+                    format!("{hand_label} {engine_val} {status_val} {obs} {act}"),
+                    false,
+                ),
+                ("LabelText", format!("Row {hand_label}"), false),
+                ("cell", hand_label.clone(), false),
+                ("cell", engine_val.to_owned(), false),
+                ("cell", status_val.to_owned(), false),
+                ("cell", format!("{obs} {act}"), false),
+                ("button", obs, true),
+                ("button", act, true),
+                (
+                    "StaticText",
+                    format!("Decorative subtitle for {hand_label}"),
+                    false,
+                ),
+            ] {
+                nodes.push(cdp_node(
+                    next_id,
+                    role,
+                    &name,
+                    &[],
+                    &[bool_prop("focusable", focusable)],
+                ));
+                next_id += 1;
+            }
+        }
+        (serde_json::json!({ "nodes": nodes }), expected_buttons)
+    }
+
+    #[test]
+    fn realistic_spa_and_docs_axtree_exceeds_ninety_percent_reduction_with_full_recall() {
+        let (payload, expected_buttons) = build_realistic_spa_cdp_payload();
+        let raw_json = serde_json::to_string(&payload).unwrap();
+        let parsed = parse_cdp_ax_tree(&payload);
+        let mut engine = SnapshotEngine::new();
+        let snap = engine.capture(
+            &HandId::new("h8"),
+            "https://console.example.com/spa",
+            "Fleet Console",
+            &parsed,
+            &SnapshotRequest::default(),
+        );
+
+        let raw_bytes = f64::from(u32::try_from(raw_json.len()).unwrap());
+        let compact_bytes = f64::from(u32::try_from(snap.text.len()).unwrap());
+        let reduction_pct = (1.0 - compact_bytes / raw_bytes) * 100.0;
+        assert!(
+            reduction_pct >= 90.0,
+            "expected >= 90% reduction on realistic SPA table AXTree, got {reduction_pct:.2}%"
+        );
+        assert!(
+            snap.nodes
+                .iter()
+                .any(|n| n.role == "searchbox" && n.name == "Filter hands")
+        );
+        for btn in &expected_buttons {
+            assert!(
+                snap.nodes
+                    .iter()
+                    .any(|n| n.role == "button" && &n.name == btn),
+                "missing interactive button `{btn}` in compact snapshot:\n{}",
+                snap.text
+            );
+        }
+        // Only unique data cells ("eco", "full", "running", "paused") remain; rows, labels,
+        // action cells, and embedded hand ID cells are compacted away.
+        assert_eq!(snap.nodes.iter().filter(|n| n.role == "cell").count(), 4);
     }
 }

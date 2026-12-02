@@ -1069,6 +1069,19 @@ pub struct AvailableEngines {
     pub camoufox: bool,
 }
 
+/// Lightweight summary combining built-in pure-Rust `NativeHttpEcoDriver` availability with
+/// external Eco binaries and `R-11` Lite Chromium fallback readiness.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeEcoSupportSummary {
+    /// Whether the built-in pure-Rust `NativeHttpEcoDriver` is compiled in (always `true`).
+    pub native_http_eco: bool,
+    /// Whether any external Eco browser binary (`obscura`, `moli`, or BYOB `lightpanda`)
+    /// is available on the host.
+    pub external_eco_binaries: bool,
+    /// Whether host Chromium is available for `R-11` Lite Profile Chromium fallback.
+    pub lite_chromium_fallback_ready: bool,
+}
+
 impl AvailableEngines {
     /// Returns `true` if `engine` is available on the host.
     #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1079,6 +1092,37 @@ impl AvailableEngines {
             BrowserEngine::Lightpanda => self.lightpanda_byob,
             BrowserEngine::Chromium => self.chromium,
             BrowserEngine::Camoufox => self.camoufox,
+        }
+    }
+
+    /// Returns `true` because the built-in pure-Rust `NativeHttpEcoDriver` is always
+    /// compiled in with zero external browser binaries required.
+    pub const fn native_http_eco_available() -> bool {
+        true
+    }
+
+    /// Returns `true` indicating the built-in pure-Rust `NativeHttpEcoDriver` is always
+    /// available regardless of host external binaries.
+    #[allow(clippy::unused_self, clippy::trivially_copy_pass_by_ref)]
+    pub const fn native_http_eco(&self) -> bool {
+        Self::native_http_eco_available()
+    }
+
+    /// Returns `true` if any external Eco binary or the built-in pure-Rust
+    /// `NativeHttpEcoDriver` is available.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn has_any_eco_engine(&self) -> bool {
+        self.obscura || self.moli || self.lightpanda_byob || self.native_http_eco()
+    }
+
+    /// Returns a [`NativeEcoSupportSummary`] combining built-in native HTTP Eco availability,
+    /// external Eco binary availability, and Lite Chromium fallback readiness.
+    #[allow(clippy::trivially_copy_pass_by_ref)]
+    pub const fn eco_support_summary(&self) -> NativeEcoSupportSummary {
+        NativeEcoSupportSummary {
+            native_http_eco: self.native_http_eco(),
+            external_eco_binaries: self.obscura || self.moli || self.lightpanda_byob,
+            lite_chromium_fallback_ready: self.chromium,
         }
     }
 }
@@ -1148,6 +1192,28 @@ impl Default for EcoRoutingPolicy {
 }
 
 impl EcoRoutingPolicy {
+    /// Returns `true` because the built-in pure-Rust `NativeHttpEcoDriver` is always
+    /// compiled in with zero external browser binaries required.
+    pub const fn native_http_eco_available() -> bool {
+        true
+    }
+
+    /// Returns `true` when the enclave policy, interaction mode, and page signals allow
+    /// running the session on the built-in pure-Rust `NativeHttpEcoDriver`.
+    #[allow(clippy::unused_self, clippy::trivially_copy_pass_by_ref)]
+    pub fn can_use_native_http_eco(
+        &self,
+        enclave: &EnclaveConfig,
+        interaction_mode: InteractionMode,
+        signals: &EcoPageSignals,
+    ) -> bool {
+        enclave.engine.migration_policy != MigrationPolicy::RequireFullFromStart
+            && interaction_mode != InteractionMode::Takeover
+            && !signals.requires_takeover
+            && !signals.heavy_spa
+            && !signals.eco_probe_failed
+    }
+
     /// Evaluates the requested engine mode, enclave policy, interaction mode, available binaries,
     /// and page signals to produce a deterministic [`EcoRouteDecision`].
     #[allow(clippy::trivially_copy_pass_by_ref)]
@@ -1581,4 +1647,168 @@ fn check_js_action_outcome(result: &Value, action: &str, target: &str) -> Sahasr
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use sahasra_core::{EnclaveConfig, InteractionMode, MigrationPolicy};
+
+    use super::{AvailableEngines, EcoPageSignals, EcoRoutingPolicy, NativeEcoSupportSummary};
+
+    #[test]
+    fn available_engines_native_http_eco_helpers_and_summary() -> Result<(), serde_json::Error> {
+        assert!(AvailableEngines::native_http_eco_available());
+
+        let none = AvailableEngines::default();
+        assert!(none.native_http_eco());
+        assert!(none.has_any_eco_engine());
+        assert_eq!(
+            none.eco_support_summary(),
+            NativeEcoSupportSummary {
+                native_http_eco: true,
+                external_eco_binaries: false,
+                lite_chromium_fallback_ready: false,
+            }
+        );
+
+        let chromium_only = AvailableEngines {
+            chromium: true,
+            ..AvailableEngines::default()
+        };
+        assert!(chromium_only.native_http_eco());
+        assert!(chromium_only.has_any_eco_engine());
+        assert_eq!(
+            chromium_only.eco_support_summary(),
+            NativeEcoSupportSummary {
+                native_http_eco: true,
+                external_eco_binaries: false,
+                lite_chromium_fallback_ready: true,
+            }
+        );
+
+        for external in [
+            AvailableEngines {
+                obscura: true,
+                ..AvailableEngines::default()
+            },
+            AvailableEngines {
+                moli: true,
+                ..AvailableEngines::default()
+            },
+            AvailableEngines {
+                lightpanda_byob: true,
+                ..AvailableEngines::default()
+            },
+        ] {
+            assert!(external.native_http_eco());
+            assert!(external.has_any_eco_engine());
+            let summary = external.eco_support_summary();
+            assert!(summary.native_http_eco);
+            assert!(summary.external_eco_binaries);
+            assert!(!summary.lite_chromium_fallback_ready);
+        }
+
+        let all = AvailableEngines {
+            obscura: true,
+            moli: true,
+            lightpanda_byob: true,
+            chromium: true,
+            camoufox: true,
+        };
+        let summary = all.eco_support_summary();
+        assert_eq!(
+            summary,
+            NativeEcoSupportSummary {
+                native_http_eco: true,
+                external_eco_binaries: true,
+                lite_chromium_fallback_ready: true,
+            }
+        );
+
+        let serialized = serde_json::to_string(&summary)?;
+        let decoded: NativeEcoSupportSummary = serde_json::from_str(&serialized)?;
+        assert_eq!(decoded, summary);
+        Ok(())
+    }
+
+    #[test]
+    fn eco_routing_policy_can_use_native_http_eco_matrix() {
+        assert!(EcoRoutingPolicy::native_http_eco_available());
+
+        let policy = EcoRoutingPolicy::default();
+        let strict_policy = EcoRoutingPolicy {
+            allow_lite_chromium_fallback: false,
+            allow_byob_lightpanda: false,
+        };
+        let default_enclave = EnclaveConfig::default_for("native-eco-default");
+        let no_signals = EcoPageSignals::default();
+
+        assert!(policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Headless,
+            &no_signals,
+        ));
+        assert!(strict_policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Headless,
+            &no_signals,
+        ));
+        assert!(policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Observe,
+            &no_signals,
+        ));
+
+        let mut forbid_enclave = EnclaveConfig::default_for("native-eco-forbid");
+        forbid_enclave.engine.migration_policy = MigrationPolicy::Forbid;
+        assert!(policy.can_use_native_http_eco(
+            &forbid_enclave,
+            InteractionMode::Headless,
+            &no_signals,
+        ));
+
+        assert!(!policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Takeover,
+            &no_signals,
+        ));
+
+        let takeover_signal = EcoPageSignals {
+            requires_takeover: true,
+            ..EcoPageSignals::default()
+        };
+        assert!(!policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Headless,
+            &takeover_signal,
+        ));
+
+        let heavy_spa_signal = EcoPageSignals {
+            heavy_spa: true,
+            ..EcoPageSignals::default()
+        };
+        assert!(!policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Headless,
+            &heavy_spa_signal,
+        ));
+
+        let probe_failed_signal = EcoPageSignals {
+            eco_probe_failed: true,
+            ..EcoPageSignals::default()
+        };
+        assert!(!policy.can_use_native_http_eco(
+            &default_enclave,
+            InteractionMode::Headless,
+            &probe_failed_signal,
+        ));
+
+        let mut require_full_enclave = EnclaveConfig::default_for("native-eco-require-full");
+        require_full_enclave.engine.migration_policy = MigrationPolicy::RequireFullFromStart;
+        assert!(!policy.can_use_native_http_eco(
+            &require_full_enclave,
+            InteractionMode::Headless,
+            &no_signals,
+        ));
+    }
 }
