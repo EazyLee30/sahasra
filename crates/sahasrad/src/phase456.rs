@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
@@ -195,6 +196,13 @@ pub struct DagApproveRequest {
     pub reviewer: Option<String>,
     #[serde(default, alias = "reason")]
     pub note: Option<String>,
+}
+
+/// Request DTO for `POST /v1/dags/runs/{id}/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DagResumeRequest {
+    #[serde(default)]
+    pub concurrency: Option<usize>,
 }
 
 /// Per-node status snapshot included inside [`DagRunSummary`].
@@ -762,6 +770,7 @@ pub struct DagService {
     executor: Arc<dyn HandTaskExecutor>,
     events: broadcast::Sender<DaemonEvent>,
     runs: RwLock<BTreeMap<String, StoredDagRun>>,
+    checkpoint_dir: Option<PathBuf>,
 }
 
 impl DagService {
@@ -784,7 +793,68 @@ impl DagService {
             executor,
             events,
             runs: RwLock::new(BTreeMap::new()),
+            checkpoint_dir: None,
         }
+    }
+
+    /// Configures an optional directory for atomic `<run_id>.dag.json` checkpoint persistence.
+    pub fn with_checkpoint_dir(mut self, dir: PathBuf) -> Self {
+        self.checkpoint_dir = Some(dir);
+        self
+    }
+
+    /// Returns the configured durable DAG checkpoint directory, if any.
+    pub fn checkpoint_dir(&self) -> Option<&Path> {
+        self.checkpoint_dir.as_deref()
+    }
+
+    fn checkpoint_path(&self, run_id: &str) -> SahasraResult<Option<PathBuf>> {
+        validate_checkpoint_run_id(run_id)?;
+        Ok(self
+            .checkpoint_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("{run_id}.dag.json"))))
+    }
+
+    async fn persist_checkpoint(&self, checkpoint: &DagCheckpoint) -> SahasraResult<()> {
+        let Some(path) = self.checkpoint_path(&checkpoint.run_id)? else {
+            return Ok(());
+        };
+        let checkpoint = checkpoint.clone();
+        tokio::task::spawn_blocking(move || checkpoint.save_to_path(&path))
+            .await
+            .map_err(|err| {
+                SahasraError::VaultError(format!("DAG checkpoint persistence task failed: {err}"))
+            })?
+            .map_err(map_dag_runtime_error)
+    }
+
+    async fn load_checkpoint_if_present(
+        &self,
+        run_id: &str,
+    ) -> SahasraResult<Option<DagCheckpoint>> {
+        let Some(path) = self.checkpoint_path(run_id)? else {
+            return Ok(None);
+        };
+        let expected_run_id = run_id.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if !path.is_file() {
+                return Ok(None);
+            }
+            let loaded = DagCheckpoint::load_from_path(&path).map_err(map_dag_runtime_error)?;
+            if loaded.run_id != expected_run_id {
+                return Err(SahasraError::VaultError(format!(
+                    "persisted DAG checkpoint `{}` belongs to run `{}`, expected `{expected_run_id}`",
+                    path.display(),
+                    loaded.run_id
+                )));
+            }
+            Ok(Some(loaded))
+        })
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!("DAG checkpoint load task failed: {err}"))
+        })?
     }
 
     /// Validates, compiles, and executes a workflow DAG request until completion, failure,
@@ -822,6 +892,7 @@ impl DagService {
             .with_event_sender(self.events.clone());
 
         let outcome = runner.execute(&dag).await.map_err(map_dag_runtime_error)?;
+        self.persist_checkpoint(&outcome.checkpoint).await?;
         let stored = stored_run_from_outcome(dag, req.concurrency, outcome);
         let summary = build_dag_run_summary(&stored);
         let run_id = summary.run_id.clone();
@@ -938,6 +1009,8 @@ impl DagService {
             .await
             .map_err(map_dag_runtime_error)?;
 
+        self.persist_checkpoint(&outcome.checkpoint).await?;
+
         let summary = {
             let mut runs = self.runs.write().await;
             let stored = runs
@@ -945,6 +1018,74 @@ impl DagService {
                 .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
             stored.state = outcome.state;
             stored.checkpoint = outcome.checkpoint;
+            stored.executed_waves.extend(outcome.executed_waves);
+            build_dag_run_summary(stored)
+        };
+
+        Ok(summary)
+    }
+
+    /// Resumes an existing workflow DAG run from its durable on-disk [`DagCheckpoint`] (when
+    /// configured and present) or in-memory checkpoint without holding the runs `RwLock` across
+    /// `.await`.
+    pub async fn resume_run(
+        &self,
+        run_id: &str,
+        concurrency_override: Option<usize>,
+    ) -> SahasraResult<DagRunSummary> {
+        if concurrency_override == Some(0) {
+            return Err(SahasraError::InvalidConfig(
+                "DAG concurrency must be at least 1".to_owned(),
+            ));
+        }
+
+        let op_lock = {
+            let runs = self.runs.read().await;
+            let stored = runs
+                .get(run_id)
+                .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
+            Arc::clone(&stored.op_lock)
+        };
+
+        let _op_guard = op_lock.lock().await;
+
+        let (dag, stored_concurrency, stored_checkpoint) = {
+            let runs = self.runs.read().await;
+            let stored = runs
+                .get(run_id)
+                .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
+            (
+                stored.dag.clone(),
+                stored.concurrency,
+                stored.checkpoint.clone(),
+            )
+        };
+
+        let checkpoint = self
+            .load_checkpoint_if_present(run_id)
+            .await?
+            .unwrap_or(stored_checkpoint);
+
+        let effective_concurrency = concurrency_override.unwrap_or(stored_concurrency);
+        let runner = DagRunner::new(Arc::clone(&self.executor), effective_concurrency)
+            .map_err(map_dag_runtime_error)?
+            .with_event_sender(self.events.clone());
+
+        let outcome = runner
+            .execute_from_checkpoint(&dag, checkpoint)
+            .await
+            .map_err(map_dag_runtime_error)?;
+
+        self.persist_checkpoint(&outcome.checkpoint).await?;
+
+        let summary = {
+            let mut runs = self.runs.write().await;
+            let stored = runs
+                .get_mut(run_id)
+                .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
+            stored.state = outcome.state;
+            stored.checkpoint = outcome.checkpoint;
+            stored.concurrency = effective_concurrency;
             stored.executed_waves.extend(outcome.executed_waves);
             build_dag_run_summary(stored)
         };
@@ -1174,6 +1315,21 @@ fn map_dag_approve_error(err: SwarmError) -> SahasraError {
     }
 }
 
+fn validate_checkpoint_run_id(run_id: &str) -> SahasraResult<()> {
+    if run_id.trim().is_empty()
+        || run_id == "."
+        || run_id.contains('/')
+        || run_id.contains('\\')
+        || run_id.contains("..")
+        || run_id.contains('\0')
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "invalid DAG run id `{run_id}` for checkpoint persistence"
+        )));
+    }
+    Ok(())
+}
+
 fn map_dag_runtime_error(err: SwarmError) -> SahasraError {
     match err {
         SwarmError::Core(core_err) => core_err,
@@ -1184,6 +1340,7 @@ fn map_dag_runtime_error(err: SwarmError) -> SahasraError {
         SwarmError::DagNodeNotFound(node_id) => {
             SahasraError::InvalidConfig(format!("workflow DAG node `{node_id}` not found"))
         }
+        SwarmError::CheckpointError(msg) => SahasraError::VaultError(msg),
         other => SahasraError::Internal(other.to_string()),
     }
 }
@@ -2005,6 +2162,12 @@ impl Phase456Manager {
         }
     }
 
+    /// Configures durable `<run_id>.dag.json` checkpoint persistence on the managed [`DagService`].
+    pub fn with_dag_checkpoint_dir(mut self, dir: PathBuf) -> Self {
+        self.dag = self.dag.with_checkpoint_dir(dir);
+        self
+    }
+
     /// Returns a reference to the [`DagService`].
     pub const fn dag(&self) -> &DagService {
         &self.dag
@@ -2047,6 +2210,16 @@ impl Phase456Manager {
         default_reviewer: &str,
     ) -> SahasraResult<DagRunSummary> {
         self.dag.approve_node(run_id, req, default_reviewer).await
+    }
+
+    /// Resumes a workflow DAG run from its durable or in-memory [`DagCheckpoint`].
+    #[allow(clippy::needless_pass_by_value)]
+    pub async fn resume_dag_run(
+        &self,
+        run_id: &str,
+        req: DagResumeRequest,
+    ) -> SahasraResult<DagRunSummary> {
+        self.dag.resume_run(run_id, req.concurrency).await
     }
 
     /// Creates a new Multi-Cursor synchronization group.
@@ -2544,6 +2717,286 @@ mod tests {
         let stopped_again = manager.stop_enclave_proxy("corp-fail-closed").await?;
         assert!(!stopped_again.running);
         assert!(stopped_again.listen_addr.is_none());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dag_persists_durable_checkpoints_on_start_and_approve() -> TestResult {
+        let temp_dir = tempfile::tempdir()?;
+        let ckpt_dir = temp_dir.path().join("dag-checkpoints");
+        let manager =
+            test_manager(Arc::new(NetPolicyGuard::new())).with_dag_checkpoint_dir(ckpt_dir.clone());
+
+        assert_eq!(manager.dag().checkpoint_dir(), Some(ckpt_dir.as_path()));
+
+        let paused = manager
+            .start_dag_run(
+                DagRunRequest {
+                    name: "durable-approval-pipeline".to_owned(),
+                    concurrency: 2,
+                    enclave: Some("default".to_owned()),
+                    nodes: vec![
+                        browser_node("fetch", "https://example.com/durable", vec![]),
+                        approval_node("gate", "Approve release?", vec!["fetch"]),
+                        cli_node("deploy", vec!["echo", "release-shipped"], vec!["gate"]),
+                    ],
+                },
+                "default",
+            )
+            .await?;
+
+        assert_eq!(paused.state, "paused_for_approval");
+        let ckpt_path = ckpt_dir.join(format!("{}.dag.json", paused.run_id));
+        assert!(ckpt_path.is_file());
+
+        let saved_paused = DagCheckpoint::load_from_path(&ckpt_path)?;
+        assert_eq!(saved_paused, paused.checkpoint);
+        assert_eq!(
+            saved_paused.nodes.get("fetch").map(|node| node.status),
+            Some(DagNodeStatus::Succeeded)
+        );
+        assert_eq!(
+            saved_paused.nodes.get("gate").map(|node| node.status),
+            Some(DagNodeStatus::WaitingApproval)
+        );
+
+        let completed = manager
+            .approve_dag_node(
+                &paused.run_id,
+                DagApproveRequest {
+                    node_id: "gate".to_owned(),
+                    approved: true,
+                    reviewer: Some("alice".to_owned()),
+                    note: Some("approved for release".to_owned()),
+                },
+                "fallback",
+            )
+            .await?;
+
+        assert_eq!(completed.state, "completed");
+        assert_eq!(completed.completed_nodes, 3);
+
+        let saved_completed = DagCheckpoint::load_from_path(&ckpt_path)?;
+        assert_eq!(saved_completed, completed.checkpoint);
+        assert_eq!(
+            saved_completed.nodes.get("deploy").map(|node| node.status),
+            Some(DagNodeStatus::Succeeded)
+        );
+        assert!(saved_completed.approvals.contains_key("gate"));
+
+        // Confirm atomic rename left no stray temporary checkpoint files.
+        let mut entries = Vec::new();
+        for entry in std::fs::read_dir(&ckpt_dir)? {
+            entries.push(entry?.file_name().to_string_lossy().into_owned());
+        }
+        assert_eq!(entries, vec![format!("{}.dag.json", paused.run_id)]);
+
+        Ok(())
+    }
+
+    fn build_crash_recovery_request(counter_path: &Path, marker_path: &Path) -> DagRunRequest {
+        let mut wave1 = cli_node(
+            "wave1_once",
+            vec![
+                "sh",
+                "-c",
+                "printf x >> \"$COUNTER_FILE\" && printf 'wave1-ok'",
+            ],
+            vec![],
+        );
+        wave1.env.insert(
+            "COUNTER_FILE".to_owned(),
+            counter_path.to_string_lossy().into_owned(),
+        );
+
+        let mut wave2 = cli_node(
+            "wave2_guarded",
+            vec![
+                "sh",
+                "-c",
+                "test -f \"$MARKER_FILE\" && printf 'wave2-ok:{{upstream.wave1_once.output}}'",
+            ],
+            vec!["wave1_once"],
+        );
+        wave2.env.insert(
+            "MARKER_FILE".to_owned(),
+            marker_path.to_string_lossy().into_owned(),
+        );
+
+        let wave3 = cli_node(
+            "wave3_finish",
+            vec!["echo", "wave3-ok:{{upstream.wave2_guarded.output}}"],
+            vec!["wave2_guarded"],
+        );
+
+        DagRunRequest {
+            name: "crash-recovery-pipeline".to_owned(),
+            concurrency: 1,
+            enclave: Some("default".to_owned()),
+            nodes: vec![wave1, wave2, wave3],
+        }
+    }
+
+    fn find_summary_node<'a>(
+        summary: &'a DagRunSummary,
+        node_id: &str,
+    ) -> Result<&'a DagNodeStatusDto, String> {
+        summary
+            .nodes
+            .iter()
+            .find(|node| node.node_id == node_id)
+            .ok_or_else(|| format!("missing `{node_id}` node"))
+    }
+
+    #[tokio::test]
+    async fn dag_resume_recovers_failed_run_without_rerunning_succeeded_waves() -> TestResult {
+        let temp_dir = tempfile::tempdir()?;
+        let ckpt_dir = temp_dir.path().join("checkpoints");
+        let counter_path = temp_dir.path().join("wave1.counter");
+        let marker_path = temp_dir.path().join("wave2.ready");
+
+        let manager =
+            test_manager(Arc::new(NetPolicyGuard::new())).with_dag_checkpoint_dir(ckpt_dir.clone());
+
+        let failed = manager
+            .start_dag_run(
+                build_crash_recovery_request(&counter_path, &marker_path),
+                "default",
+            )
+            .await?;
+
+        assert_eq!(failed.state, "failed");
+        assert_eq!(failed.failed_nodes, vec!["wave2_guarded".to_owned()]);
+        assert_eq!(failed.completed_nodes, 1);
+        assert_eq!(std::fs::read_to_string(&counter_path)?, "x");
+
+        let ckpt_path = ckpt_dir.join(format!("{}.dag.json", failed.run_id));
+        assert!(ckpt_path.is_file());
+        let saved_failed = DagCheckpoint::load_from_path(&ckpt_path)?;
+        assert_eq!(saved_failed, failed.checkpoint);
+        assert_eq!(
+            saved_failed
+                .nodes
+                .get("wave1_once")
+                .map(|node| (node.status, node.attempts)),
+            Some((DagNodeStatus::Succeeded, 1))
+        );
+        assert_eq!(
+            saved_failed
+                .nodes
+                .get("wave2_guarded")
+                .map(|node| (node.status, node.attempts)),
+            Some((DagNodeStatus::Failed, 1))
+        );
+
+        // Fix the external prerequisite before resuming.
+        std::fs::write(&marker_path, b"ready")?;
+
+        let resumed = manager
+            .resume_dag_run(
+                &failed.run_id,
+                DagResumeRequest {
+                    concurrency: Some(2),
+                },
+            )
+            .await?;
+
+        assert_eq!(resumed.state, "completed");
+        assert!(resumed.failed_nodes.is_empty());
+        assert_eq!(resumed.completed_nodes, 3);
+        // Wave 1 must NOT have been re-executed on resume.
+        assert_eq!(std::fs::read_to_string(&counter_path)?, "x");
+
+        let wave1_dto = find_summary_node(&resumed, "wave1_once")?;
+        assert_eq!(wave1_dto.status, DagNodeStatus::Succeeded);
+        assert_eq!(wave1_dto.attempts, 1);
+
+        let wave2_dto = find_summary_node(&resumed, "wave2_guarded")?;
+        assert_eq!(wave2_dto.status, DagNodeStatus::Succeeded);
+        assert_eq!(wave2_dto.attempts, 2);
+        assert_eq!(wave2_dto.output.as_deref(), Some("wave2-ok:wave1-ok"));
+
+        let wave3_dto = find_summary_node(&resumed, "wave3_finish")?;
+        assert_eq!(wave3_dto.status, DagNodeStatus::Succeeded);
+        assert_eq!(wave3_dto.attempts, 1);
+        assert_eq!(
+            wave3_dto.output.as_deref(),
+            Some("wave3-ok:wave2-ok:wave1-ok")
+        );
+
+        let saved_resumed = DagCheckpoint::load_from_path(&ckpt_path)?;
+        assert_eq!(saved_resumed, resumed.checkpoint);
+        assert_eq!(manager.get_dag_run(&failed.run_id).await?, resumed);
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dag_resume_validates_inputs_and_checkpoint_paths() -> TestResult {
+        let temp_dir = tempfile::tempdir()?;
+        let ckpt_dir = temp_dir.path().join("checkpoints");
+        let manager =
+            test_manager(Arc::new(NetPolicyGuard::new())).with_dag_checkpoint_dir(ckpt_dir.clone());
+
+        assert_eq!(DagResumeRequest::default().concurrency, None);
+
+        let zero_err = manager
+            .resume_dag_run(
+                "dag-does-not-exist",
+                DagResumeRequest {
+                    concurrency: Some(0),
+                },
+            )
+            .await
+            .err()
+            .ok_or("expected invalid concurrency error")?;
+        assert_eq!(zero_err.code(), ErrorCode::InvalidConfig);
+
+        let missing_err = manager
+            .resume_dag_run("dag-does-not-exist", DagResumeRequest::default())
+            .await
+            .err()
+            .ok_or("expected missing run error")?;
+        assert_eq!(missing_err.code(), ErrorCode::HandNotFound);
+
+        assert_eq!(
+            manager.dag().checkpoint_path("dag-abc123")?,
+            Some(ckpt_dir.join("dag-abc123.dag.json"))
+        );
+
+        for invalid_id in ["", ".", "../escape", "nested/run", "nested\\run", "bad\0id"] {
+            let err = manager
+                .dag()
+                .checkpoint_path(invalid_id)
+                .err()
+                .ok_or_else(|| format!("expected invalid run_id rejection for `{invalid_id}`"))?;
+            assert_eq!(err.code(), ErrorCode::InvalidConfig);
+        }
+
+        // Verify mismatched on-disk checkpoint run_id is rejected on resume.
+        let run = manager
+            .start_dag_run(
+                DagRunRequest {
+                    name: "mismatch-check".to_owned(),
+                    concurrency: 1,
+                    enclave: None,
+                    nodes: vec![browser_node("only", "https://example.com/only", vec![])],
+                },
+                "default",
+            )
+            .await?;
+        let ckpt_path = ckpt_dir.join(format!("{}.dag.json", run.run_id));
+        let mut tampered = DagCheckpoint::load_from_path(&ckpt_path)?;
+        tampered.run_id = "dag-other-run".to_owned();
+        tampered.save_to_path(&ckpt_path)?;
+
+        let mismatch_err = manager
+            .resume_dag_run(&run.run_id, DagResumeRequest::default())
+            .await
+            .err()
+            .ok_or("expected checkpoint run_id mismatch error")?;
+        assert_eq!(mismatch_err.code(), ErrorCode::VaultError);
 
         Ok(())
     }

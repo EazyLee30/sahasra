@@ -6,11 +6,17 @@ use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, post};
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
+use axum::routing::{delete, get, post};
 use sahasra_core::{
-    ActRequest, ActResponse, AuditRecord, CreateHandRequest, EnclaveConfig, HandId, HandSummary,
-    HealthResponse, LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    ActRequest, ActResponse, AuditRecord, CloudNodeSpec, CreateHandRequest, EnclaveConfig,
+    FleetPlacementDecision, FleetSnapshot, HandId, HandSummary, HealthResponse,
+    LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
+    SwarmRunStatus, TakeoverRequest,
+};
+use sahasra_runtime::{
+    ApiResponseResult, DesktopActionResult, EngineMatrixReport, McpToolCallResult,
 };
 
 use crate::backend::{
@@ -20,11 +26,17 @@ use crate::backend::{
 use crate::error::{
     ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
 };
+use crate::phase7_control::{
+    ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
+    DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
+    LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
+    RbacStatusResponse, RegisterFleetNodeRequest,
+};
 use crate::phase456::{
-    CreateMultiCursorGroupRequest, DagApproveRequest, DagRunRequest, DagRunSummary,
-    EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
-    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
-    ShutdownRequest, ShutdownResponse, StartProxyRequest,
+    CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
+    DagRunSummary, EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest,
+    MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
+    MultiCursorGroupInfo, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
 use crate::state::AppState;
 use crate::v02_controls::{
@@ -37,8 +49,20 @@ use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/v1/engines", get(engine_matrix))
         .route("/v1/license", get(license_status))
+        .route("/v1/license/activate", post(activate_license))
+        .route("/v1/license/verify", post(verify_license))
+        .route("/v1/rbac/status", get(rbac_status))
+        .route("/v1/rbac/tokens", post(mint_rbac_token))
+        .route(
+            "/v1/fleet/nodes",
+            get(list_fleet_nodes).post(register_fleet_node),
+        )
+        .route("/v1/fleet/nodes/{id}", delete(delete_fleet_node))
+        .route("/v1/fleet/plan", post(plan_fleet_placement))
         .route("/v1/enclaves", get(list_enclaves))
+        .route("/v1/enclaves/{name}/isolation", get(enclave_isolation))
         .route("/v1/enclaves/{name}/proxy/start", post(start_enclave_proxy))
         .route("/v1/enclaves/{name}/proxy/stop", post(stop_enclave_proxy))
         .route(
@@ -46,6 +70,9 @@ pub fn build_router(state: AppState) -> Router {
             get(enclave_proxy_status),
         )
         .route("/v1/hands", get(list_hands).post(create_hand))
+        .route("/v1/hands/api/invoke", post(invoke_api_hand))
+        .route("/v1/hands/mcp/call", post(call_mcp_hand))
+        .route("/v1/hands/desktop/action", post(execute_desktop_action))
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
@@ -66,6 +93,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/dags/runs", get(list_dag_runs).post(start_dag_run))
         .route("/v1/dags/runs/{id}", get(get_dag_run))
         .route("/v1/dags/runs/{id}/approve", post(approve_dag_node))
+        .route("/v1/dags/runs/{id}/resume", post(resume_dag_run))
         .route(
             "/v1/multicursor/groups",
             get(list_multicursor_groups).post(create_multicursor_group),
@@ -75,6 +103,7 @@ pub fn build_router(state: AppState) -> Router {
             post(broadcast_multicursor),
         )
         .route("/v1/audit", get(list_audit_records))
+        .route("/v1/audit/export", get(export_audit))
         .route("/v1/events", get(events_ws_handler))
         .route("/v1/shutdown", post(shutdown_daemon))
         .fallback(fallback_handler)
@@ -298,6 +327,151 @@ async fn approve_dag_node(
     let req: DagApproveRequest = parse_json_body(&bytes)?;
     let summary = state.backend().approve_dag_node(&id, req).await?;
     ok_json(summary)
+}
+
+async fn resume_dag_run(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<DagRunSummary> {
+    let bytes = extract_body(body)?;
+    let req: DagResumeRequest = parse_optional_json_body(&bytes)?;
+    let summary = state.backend().resume_dag_run(&id, req).await?;
+    ok_json(summary)
+}
+
+async fn engine_matrix(State(state): State<AppState>) -> ApiResult<EngineMatrixReport> {
+    let report = state.backend().engine_matrix().await?;
+    ok_json(report)
+}
+
+async fn enclave_isolation(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<EnclaveIsolationReport> {
+    let report = state.backend().enclave_isolation(&name).await?;
+    ok_json(report)
+}
+
+async fn export_audit(
+    State(state): State<AppState>,
+    query: Result<Query<AuditExportQuery>, QueryRejection>,
+) -> ApiResult<AuditExportResponse> {
+    let filter = extract_query(query)?;
+    let exported = state.backend().export_audit(filter).await?;
+    ok_json(exported)
+}
+
+async fn invoke_api_hand(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ApiResponseResult> {
+    let bytes = extract_body(body)?;
+    let req: ApiHandInvokeRequest = parse_json_body(&bytes)?;
+    let response = state.backend().invoke_api_hand(req).await?;
+    ok_json(response)
+}
+
+async fn call_mcp_hand(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<McpToolCallResult> {
+    let bytes = extract_body(body)?;
+    let req: McpHandCallRequest = parse_json_body(&bytes)?;
+    let response = state.backend().call_mcp_hand(req).await?;
+    ok_json(response)
+}
+
+async fn execute_desktop_action(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<DesktopActionResult> {
+    let bytes = extract_body(body)?;
+    let req: DesktopHandActionRequest = parse_json_body(&bytes)?;
+    let response = state.backend().execute_desktop_action(req).await?;
+    ok_json(response)
+}
+
+async fn activate_license(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<LicenseStatusResponse> {
+    let bytes = extract_body(body)?;
+    let req: LicenseKeyRequest = parse_json_body(&bytes)?;
+    let status = state.backend().activate_license(req).await?;
+    ok_json(status)
+}
+
+async fn verify_license(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<LicenseVerifyResponse> {
+    let bytes = extract_body(body)?;
+    let req: LicenseKeyRequest = parse_json_body(&bytes)?;
+    let report = state.backend().verify_license(req).await?;
+    ok_json(report)
+}
+
+async fn rbac_status(
+    State(state): State<AppState>,
+    mut headers: HeaderMap,
+) -> ApiResult<RbacStatusResponse> {
+    let auth_header = match headers.remove(AUTHORIZATION) {
+        Some(raw) => {
+            let value = raw.to_str().map_err(|_| {
+                ApiError(SahasraError::PolicyDenied(
+                    "invalid non-ASCII Authorization header".to_owned(),
+                ))
+            })?;
+            Some(value.to_owned())
+        }
+        None => None,
+    };
+    let status = state.backend().rbac_status(auth_header).await?;
+    ok_json(status)
+}
+
+async fn mint_rbac_token(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<MintTokenResponse> {
+    let bytes = extract_body(body)?;
+    let req: MintTokenRequest = parse_json_body(&bytes)?;
+    let minted = state.backend().mint_rbac_token(req).await?;
+    created_json(minted)
+}
+
+async fn list_fleet_nodes(State(state): State<AppState>) -> ApiResult<FleetSnapshot> {
+    let snapshot = state.backend().list_fleet_nodes().await?;
+    ok_json(snapshot)
+}
+
+async fn register_fleet_node(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<CloudNodeSpec> {
+    let bytes = extract_body(body)?;
+    let req: RegisterFleetNodeRequest = parse_json_body(&bytes)?;
+    let node = state.backend().register_fleet_node(req).await?;
+    created_json(node)
+}
+
+async fn delete_fleet_node(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<DeleteFleetNodeResponse> {
+    let response = state.backend().delete_fleet_node(&id).await?;
+    ok_json(response)
+}
+
+async fn plan_fleet_placement(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<FleetPlacementDecision> {
+    let bytes = extract_body(body)?;
+    let req: FleetPlanRequest = parse_json_body(&bytes)?;
+    let decision = state.backend().plan_fleet_placement(req).await?;
+    ok_json(decision)
 }
 
 async fn list_multicursor_groups(
