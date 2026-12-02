@@ -10,6 +10,7 @@ pub mod error;
 pub mod integrations;
 pub mod live_backend;
 pub mod phase456;
+pub mod phase7_control;
 pub mod routes;
 pub mod state;
 pub mod uds;
@@ -24,10 +25,17 @@ pub use cli::{CliArgs, DaemonDriverKind, LogFormat};
 pub use error::{ApiError, ApiResult};
 pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, VaultPersistence};
 pub use live_backend::LiveChromiumBackend;
+pub use phase7_control::{
+    ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
+    DesktopHandActionRequest, EnclaveIsolationReport, FleetManager, FleetPlanRequest,
+    L3HostCapabilities, LicenseKeyRequest, LicenseManager, LicenseVerifyResponse,
+    McpHandCallRequest, MintTokenRequest, MintTokenResponse, Phase7EcosystemManager, RbacManager,
+    RbacStatusResponse, RegisterFleetNodeRequest, TRUSTED_LICENSE_KEYS_ENV,
+};
 pub use phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagNodeSpecDto, DagNodeStatusDto,
-    DagRunRequest, DagRunSummary, DagService, EnclaveProxyManager, EnclaveProxyStatus,
-    HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
+    DagResumeRequest, DagRunRequest, DagRunSummary, DagService, EnclaveProxyManager,
+    EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
     MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorDeliveryDto,
     MultiCursorFollowerSpec, MultiCursorGroupInfo, MultiCursorService, Phase456Manager,
     ShutdownRequest, ShutdownResponse, StartProxyRequest,

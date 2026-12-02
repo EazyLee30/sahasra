@@ -3,35 +3,45 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt::{self, Write as _};
 use std::future::Future;
-use std::path::Path;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
-    BrowserEngine, CallerSource, CommercialFeature, CreateHandRequest, DaemonEvent,
-    DefaultPolicyHook, EnclaveConfig, EngineMode, EntitlementGate, GlobalConfig, HandId, HandKind,
-    HandState, HandSummary, HealthResponse, InteractionMode, LicenseStatusResponse,
-    LocalOnlyOverflowScheduler, LocalUidAuthProvider, NoopAuditSink, OverflowMode,
-    OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction, PolicyEnforcementHook,
-    SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, CreateHandRequest, DaemonEvent,
+    DefaultPolicyHook, EnclaveConfig, EngineMode, EntitlementGate, FleetPlacementDecision,
+    FleetSnapshot, GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse,
+    InteractionMode, LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider,
+    NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction,
+    PolicyEnforcementHook, SahasraError, SahasraResult, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
-use sahasra_runtime::{EvictionCandidate, RamGovernor};
+use sahasra_runtime::{
+    ApiResponseResult, DesktopActionResult, EngineMatrixReport, EvictionCandidate,
+    McpToolCallResult, RamGovernor,
+};
 use sahasra_swarm::SwarmSchedulerConfig;
 use sahasra_vault::SessionCheckpoint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, mpsc};
 
 use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
+use crate::phase7_control::{
+    ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
+    DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
+    LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
+    Phase7EcosystemManager, RbacStatusResponse, RegisterFleetNodeRequest,
+};
 use crate::phase456::{
-    CreateMultiCursorGroupRequest, DagApproveRequest, DagRunRequest, DagRunSummary,
-    EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
-    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorGroupInfo,
-    Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
+    CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
+    DagRunSummary, EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest,
+    MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
+    MultiCursorGroupInfo, Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
 use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
@@ -240,6 +250,76 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         run_id: &str,
         req: DagApproveRequest,
     ) -> BoxFuture<'_, SahasraResult<DagRunSummary>>;
+
+    fn resume_dag_run(
+        &self,
+        run_id: &str,
+        req: DagResumeRequest,
+    ) -> BoxFuture<'_, SahasraResult<DagRunSummary>>;
+
+    fn engine_matrix(&self) -> BoxFuture<'_, SahasraResult<EngineMatrixReport>>;
+
+    fn enclave_isolation(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveIsolationReport>>;
+
+    fn export_audit(
+        &self,
+        query: AuditExportQuery,
+    ) -> BoxFuture<'_, SahasraResult<AuditExportResponse>>;
+
+    fn invoke_api_hand(
+        &self,
+        req: ApiHandInvokeRequest,
+    ) -> BoxFuture<'_, SahasraResult<ApiResponseResult>>;
+
+    fn call_mcp_hand(
+        &self,
+        req: McpHandCallRequest,
+    ) -> BoxFuture<'_, SahasraResult<McpToolCallResult>>;
+
+    fn execute_desktop_action(
+        &self,
+        req: DesktopHandActionRequest,
+    ) -> BoxFuture<'_, SahasraResult<DesktopActionResult>>;
+
+    fn activate_license(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> BoxFuture<'_, SahasraResult<LicenseStatusResponse>>;
+
+    fn verify_license(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> BoxFuture<'_, SahasraResult<LicenseVerifyResponse>>;
+
+    fn rbac_status(
+        &self,
+        auth_header: Option<String>,
+    ) -> BoxFuture<'_, SahasraResult<RbacStatusResponse>>;
+
+    fn mint_rbac_token(
+        &self,
+        req: MintTokenRequest,
+    ) -> BoxFuture<'_, SahasraResult<MintTokenResponse>>;
+
+    fn list_fleet_nodes(&self) -> BoxFuture<'_, SahasraResult<FleetSnapshot>>;
+
+    fn register_fleet_node(
+        &self,
+        req: RegisterFleetNodeRequest,
+    ) -> BoxFuture<'_, SahasraResult<CloudNodeSpec>>;
+
+    fn delete_fleet_node(
+        &self,
+        node_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<DeleteFleetNodeResponse>>;
+
+    fn plan_fleet_placement(
+        &self,
+        req: FleetPlanRequest,
+    ) -> BoxFuture<'_, SahasraResult<FleetPlacementDecision>>;
 
     fn create_multicursor_group(
         &self,
@@ -673,8 +753,10 @@ pub struct LocalDaemonBackend {
     vault: Option<VaultPersistence>,
     vault_owns_audit_sink: bool,
     net_guard: Arc<NetPolicyGuard>,
-    swarm_bridge: SwarmRunnerBridge,
+    swarm_bridge: StdRwLock<SwarmRunnerBridge>,
     phase456: Phase456Manager,
+    phase7: Phase7EcosystemManager,
+    dag_checkpoint_dir: Option<PathBuf>,
 }
 
 impl fmt::Debug for LocalDaemonBackend {
@@ -682,10 +764,11 @@ impl fmt::Debug for LocalDaemonBackend {
         f.debug_struct("LocalDaemonBackend")
             .field("config", &self.config)
             .field("socket_path", &self.socket_path)
-            .field("edition", &self.entitlement_gate.edition())
+            .field("edition", &self.phase7.license().edition())
             .field("license_path", &self.license_path)
             .field("audit_capacity", &self.audit_capacity)
             .field("has_vault", &self.vault.is_some())
+            .field("dag_checkpoint_dir", &self.dag_checkpoint_dir)
             .finish_non_exhaustive()
     }
 }
@@ -716,6 +799,7 @@ impl LocalDaemonBackend {
             Arc::clone(&auth_provider),
             Arc::clone(&audit_sink),
         );
+        let phase7 = Phase7EcosystemManager::new(entitlement_gate.clone(), None);
 
         Self {
             config,
@@ -733,8 +817,10 @@ impl LocalDaemonBackend {
             vault: None,
             vault_owns_audit_sink: false,
             net_guard,
-            swarm_bridge,
+            swarm_bridge: StdRwLock::new(swarm_bridge),
             phase456,
+            phase7,
+            dag_checkpoint_dir: None,
         }
     }
 
@@ -747,7 +833,14 @@ impl LocalDaemonBackend {
         vault_path: &Path,
     ) -> SahasraResult<Self> {
         let vault = VaultPersistence::open(vault_path).await?;
-        Self::init_with_vault(config, socket_path.into(), vault).await
+        let mut backend = Self::init_with_vault(config, socket_path.into(), vault).await?;
+        if let Some(parent) = vault_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            backend = backend.with_dag_checkpoint_dir(parent.join("dag_checkpoints"));
+        }
+        Ok(backend)
     }
 
     /// Opens an in-memory SQLite vault, ensures `config.default_enclave` is persisted and
@@ -780,27 +873,56 @@ impl LocalDaemonBackend {
             .with_vault(vault))
     }
 
-    fn rebuild_swarm_bridge(&mut self) {
-        self.swarm_bridge = SwarmRunnerBridge::new(
-            self.entitlement_gate.clone(),
+    fn build_swarm_bridge(&self, gate: EntitlementGate) -> SwarmRunnerBridge {
+        SwarmRunnerBridge::new(
+            gate,
             SwarmSchedulerConfig::default(),
             self.events.clone(),
             Arc::clone(&self.policy_hook),
             Arc::clone(&self.net_guard),
             Arc::clone(&self.auth_provider),
             Arc::clone(&self.audit_sink),
-        );
-        self.phase456 = Phase456Manager::new(
+        )
+    }
+
+    fn refresh_swarm_bridge_gate(&self) {
+        let bridge = self.build_swarm_bridge(self.phase7.license().current_gate());
+        *self
+            .swarm_bridge
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = bridge;
+    }
+
+    fn rebuild_swarm_bridge(&mut self) {
+        self.entitlement_gate = self.phase7.license().current_gate();
+        let bridge = self.build_swarm_bridge(self.entitlement_gate.clone());
+        *self
+            .swarm_bridge
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = bridge;
+        let mut phase456 = Phase456Manager::new(
             self.events.clone(),
             Arc::clone(&self.policy_hook),
             Arc::clone(&self.net_guard),
             Arc::clone(&self.auth_provider),
             Arc::clone(&self.audit_sink),
         );
+        if let Some(dir) = self.dag_checkpoint_dir.clone() {
+            phase456 = phase456.with_dag_checkpoint_dir(dir);
+        }
+        self.phase456 = phase456;
+    }
+
+    /// Configures a durable directory for atomic `<run_id>.dag.json` workflow DAG checkpoints.
+    pub fn with_dag_checkpoint_dir(mut self, dir: PathBuf) -> Self {
+        self.dag_checkpoint_dir = Some(dir);
+        self.rebuild_swarm_bridge();
+        self
     }
 
     /// Overrides the active [`EntitlementGate`].
     pub fn with_entitlement_gate(mut self, gate: EntitlementGate) -> Self {
+        self.phase7.license().set_gate(gate.clone());
         self.entitlement_gate = gate;
         self.rebuild_swarm_bridge();
         self
@@ -808,8 +930,37 @@ impl LocalDaemonBackend {
 
     /// Sets the reported license file path returned by `GET /v1/license`.
     pub fn with_license_path(mut self, license_path: Option<String>) -> Self {
+        self.phase7.license().set_license_path(license_path.clone());
         self.license_path = license_path;
         self
+    }
+
+    /// Decodes and registers an additional trusted Ed25519 verifying key for offline license checks.
+    pub fn with_license_key_b64(
+        self,
+        key_id: impl Into<String>,
+        verifying_key_b64: &str,
+    ) -> SahasraResult<Self> {
+        self.phase7
+            .license()
+            .register_key_b64(key_id, verifying_key_b64)?;
+        Ok(self)
+    }
+
+    /// Decodes and registers an additional trusted Ed25519 verifying key at runtime.
+    pub fn register_license_key_b64(
+        &self,
+        key_id: impl Into<String>,
+        verifying_key_b64: &str,
+    ) -> SahasraResult<()> {
+        self.phase7
+            .license()
+            .register_key_b64(key_id, verifying_key_b64)
+    }
+
+    /// Returns a reference to the unified Phase 4–7 [`Phase7EcosystemManager`].
+    pub const fn phase7(&self) -> &Phase7EcosystemManager {
+        &self.phase7
     }
 
     /// Overrides the [`AuthProvider`] extension hook.
@@ -1031,13 +1182,13 @@ impl LocalDaemonBackend {
         requested_mb: u64,
         enforce_ram: bool,
     ) -> SahasraResult<()> {
+        let gate = self.phase7.license().current_gate();
         if active_hands >= self.config.max_concurrent_hands {
             if matches!(
                 self.config.overflow_mode,
                 OverflowMode::CloudOnPressure | OverflowMode::CloudOnly
             ) {
-                self.entitlement_gate
-                    .require(CommercialFeature::CloudHandPoolOverflow)?;
+                gate.require(CommercialFeature::CloudHandPoolOverflow)?;
             }
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
@@ -1047,8 +1198,7 @@ impl LocalDaemonBackend {
         }
         if enforce_ram && used_mb.saturating_add(requested_mb) > self.config.max_ram_mb {
             if self.config.overflow_mode == OverflowMode::CloudOnPressure {
-                self.entitlement_gate
-                    .require(CommercialFeature::CloudHandPoolOverflow)?;
+                gate.require(CommercialFeature::CloudHandPoolOverflow)?;
             }
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
@@ -1134,8 +1284,8 @@ impl LocalDaemonBackend {
 
     async fn create_hand_inner(&self, req: CreateHandRequest) -> SahasraResult<HandSummary> {
         let validated = validate_create_hand_request(req)?;
-        self.entitlement_gate
-            .require(CommercialFeature::CoreRuntime)?;
+        let gate = self.phase7.license().current_gate();
+        gate.require(CommercialFeature::CoreRuntime)?;
         let auth = self.auth_provider.authenticate(None).await?;
         let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
         let _ = self
@@ -1163,7 +1313,7 @@ impl LocalDaemonBackend {
         let target = self
             .overflow_scheduler
             .schedule(
-                &self.entitlement_gate,
+                &gate,
                 &PlacementRequest {
                     enclave: validated.enclave.clone(),
                     estimated_ram_mb,
@@ -2175,6 +2325,303 @@ impl LocalDaemonBackend {
         Ok(summary)
     }
 
+    async fn resume_dag_run_inner(
+        &self,
+        run_id: String,
+        req: DagResumeRequest,
+    ) -> SahasraResult<DagRunSummary> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let summary = self.phase456.resume_dag_run(&run_id, req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "dag.resume",
+            "ok",
+            serde_json::json!({
+                "run_id": summary.run_id,
+                "state": summary.state,
+                "total_nodes": summary.total_nodes,
+                "completed_nodes": summary.completed_nodes,
+            }),
+        ))
+        .await?;
+        Ok(summary)
+    }
+
+    fn resolve_enclave_name(&self, requested: Option<&str>) -> SahasraResult<String> {
+        let enclave_name = requested
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&self.config.default_enclave)
+            .to_owned();
+        EnclaveConfig::default_for(&enclave_name).validate()?;
+        Ok(enclave_name)
+    }
+
+    async fn enclave_isolation_inner(
+        &self,
+        enclave: String,
+    ) -> SahasraResult<EnclaveIsolationReport> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        EnclaveConfig::default_for(&enclave).validate()?;
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave).await;
+        let proxy_status = self.phase456.enclave_proxy_status(&enclave).await?;
+        let live_proxy_addr = proxy_status
+            .listen_addr
+            .as_deref()
+            .and_then(|raw| raw.parse::<SocketAddr>().ok());
+        self.phase7.enclave_isolation(&enclave_cfg, live_proxy_addr)
+    }
+
+    async fn export_audit_inner(
+        &self,
+        query: AuditExportQuery,
+    ) -> SahasraResult<AuditExportResponse> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let enclave = query
+            .enclave
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(ToOwned::to_owned);
+        let records = self
+            .list_audit_records(AuditQuery {
+                limit: query.limit,
+                enclave,
+                hand_id: None,
+            })
+            .await?;
+        self.phase7.export_audit(&records, &query)
+    }
+
+    async fn invoke_api_hand_inner(
+        &self,
+        req: ApiHandInvokeRequest,
+    ) -> SahasraResult<ApiResponseResult> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
+        let response = self.phase7.invoke_api_hand(enclave_cfg, req).await?;
+
+        let target_host = NetPolicyGuard::parse_url_host_port(&response.url)
+            .map(|(host, port)| format!("{host}:{port}"));
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(response.hand_id.clone()),
+            &auth.principal,
+            "hand.api.invoke",
+            "ok",
+            serde_json::json!({
+                "method": response.method.as_str(),
+                "target_host": target_host,
+                "status_code": response.status_code,
+                "truncated": response.truncated,
+                "latency_ms": response.latency_ms,
+            }),
+        ))
+        .await?;
+        Ok(response)
+    }
+
+    async fn call_mcp_hand_inner(
+        &self,
+        req: McpHandCallRequest,
+    ) -> SahasraResult<McpToolCallResult> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
+        let mock = req.mock;
+        let result = self.phase7.call_mcp_hand(enclave_cfg, req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(result.hand_id.clone()),
+            &auth.principal,
+            "hand.mcp.call",
+            if result.is_error { "error" } else { "ok" },
+            serde_json::json!({
+                "tool_name": result.tool_name,
+                "mock": mock,
+                "is_error": result.is_error,
+                "latency_ms": result.latency_ms,
+            }),
+        ))
+        .await?;
+        Ok(result)
+    }
+
+    async fn execute_desktop_action_inner(
+        &self,
+        req: DesktopHandActionRequest,
+    ) -> SahasraResult<DesktopActionResult> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
+        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
+        let approved = req.approved;
+        let use_mock = req.use_mock;
+        let result = self.phase7.execute_desktop_action(enclave_cfg, req).await?;
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(result.hand_id.clone()),
+            &auth.principal,
+            "hand.desktop.action",
+            if result.ok { "ok" } else { "error" },
+            serde_json::json!({
+                "action_kind": result.action_kind,
+                "approved": approved,
+                "use_mock": use_mock,
+                "ok": result.ok,
+                "latency_ms": result.latency_ms,
+            }),
+        ))
+        .await?;
+        Ok(result)
+    }
+
+    async fn activate_license_inner(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> SahasraResult<LicenseStatusResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let status = self.phase7.license().activate_license(&req.license_key)?;
+        self.refresh_swarm_bridge_gate();
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "license.activate",
+            "ok",
+            serde_json::json!({
+                "edition": status.edition,
+                "license_id": status.license_id,
+                "seats": status.seats,
+            }),
+        ))
+        .await?;
+        Ok(status)
+    }
+
+    async fn verify_license_inner(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> SahasraResult<LicenseVerifyResponse> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        Ok(self.phase7.license().verify_license(&req.license_key))
+    }
+
+    async fn rbac_status_inner(
+        &self,
+        auth_header: Option<String>,
+    ) -> SahasraResult<RbacStatusResponse> {
+        let auth = match auth_header
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(cred) => self.phase7.rbac().authenticate(Some(cred))?,
+            None => self.auth_provider.authenticate(None).await?,
+        };
+        Ok(self.phase7.rbac().status(&auth))
+    }
+
+    async fn mint_rbac_token_inner(
+        &self,
+        req: MintTokenRequest,
+    ) -> SahasraResult<MintTokenResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let minted = self.phase7.rbac().mint_token(req)?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "rbac.token.mint",
+            "ok",
+            serde_json::json!({
+                "token_id": minted.token_id,
+                "principal": minted.principal,
+                "role": minted.role,
+            }),
+        ))
+        .await?;
+        Ok(minted)
+    }
+
+    async fn list_fleet_nodes_inner(&self) -> SahasraResult<FleetSnapshot> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        Ok(self.phase7.fleet().snapshot(self.config.overflow_mode))
+    }
+
+    async fn register_fleet_node_inner(
+        &self,
+        req: RegisterFleetNodeRequest,
+    ) -> SahasraResult<CloudNodeSpec> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let spec = self.phase7.fleet().register_node(req)?;
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "fleet.node.register",
+            "ok",
+            serde_json::json!({
+                "node_id": spec.node_id,
+                "region": spec.region,
+                "total_ram_mb": spec.total_ram_mb,
+                "max_hands": spec.max_hands,
+            }),
+        ))
+        .await?;
+        Ok(spec)
+    }
+
+    async fn delete_fleet_node_inner(
+        &self,
+        node_id: String,
+    ) -> SahasraResult<DeleteFleetNodeResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let response = self.phase7.fleet().remove_node(&node_id);
+
+        self.record_audit(AuditRecord::new(
+            &self.config.default_enclave,
+            None,
+            &auth.principal,
+            "fleet.node.delete",
+            "ok",
+            serde_json::json!({
+                "node_id": response.node_id,
+                "removed": response.removed,
+            }),
+        ))
+        .await?;
+        Ok(response)
+    }
+
+    async fn plan_fleet_placement_inner(
+        &self,
+        req: FleetPlanRequest,
+    ) -> SahasraResult<FleetPlacementDecision> {
+        let _auth = self.auth_provider.authenticate(None).await?;
+        let current_ram_mb = {
+            let store = self.store.read().await;
+            store.total_rss_mb()
+        };
+        let gate = self.phase7.license().current_gate();
+        self.phase7.fleet().plan_placement(
+            &gate,
+            &req,
+            &self.config.default_enclave,
+            self.config.overflow_mode,
+            current_ram_mb,
+            self.config.max_ram_mb,
+        )
+    }
+
     async fn create_multicursor_group_inner(
         &self,
         req: CreateMultiCursorGroupRequest,
@@ -2299,13 +2746,20 @@ impl LocalDaemonBackend {
 
     async fn start_swarm_run_inner(&self, req: SwarmRunRequest) -> SahasraResult<SwarmRunStatus> {
         validate_swarm_request(&req)?;
-        self.entitlement_gate
+        self.phase7
+            .license()
+            .current_gate()
             .require(CommercialFeature::LocalEnclaveAndSwarm)?;
         let auth = self.auth_provider.authenticate(None).await?;
 
         let enclave = req.enclave.clone();
         let concurrency = req.concurrency;
-        let status = self.swarm_bridge.run(req).await?;
+        let bridge = self
+            .swarm_bridge
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let status = bridge.run(req).await?;
 
         {
             let mut store = self.store.write().await;
@@ -2646,7 +3100,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 pid: std::process::id(),
                 uptime_secs: self.started_at.elapsed().as_secs(),
-                edition: self.entitlement_gate.edition(),
+                edition: self.phase7.license().edition(),
                 active_hands,
                 total_rss_mb,
                 max_ram_mb: self.config.max_ram_mb,
@@ -2656,7 +3110,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     }
 
     fn license_status(&self) -> BoxFuture<'_, SahasraResult<LicenseStatusResponse>> {
-        Box::pin(async move { Ok(self.entitlement_gate.status(self.license_path.clone())) })
+        Box::pin(async move { Ok(self.phase7.license().status()) })
     }
 
     fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>> {
@@ -2912,6 +3366,114 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     ) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
         let run_id = run_id.to_owned();
         Box::pin(self.approve_dag_node_inner(run_id, req))
+    }
+
+    fn resume_dag_run(
+        &self,
+        run_id: &str,
+        req: DagResumeRequest,
+    ) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
+        let run_id = run_id.to_owned();
+        Box::pin(self.resume_dag_run_inner(run_id, req))
+    }
+
+    fn engine_matrix(&self) -> BoxFuture<'_, SahasraResult<EngineMatrixReport>> {
+        Box::pin(async move {
+            let _auth = self.auth_provider.authenticate(None).await?;
+            Ok(self
+                .phase7
+                .engine_matrix(self.config.chromium_bin.as_deref()))
+        })
+    }
+
+    fn enclave_isolation(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<EnclaveIsolationReport>> {
+        let enclave = enclave.to_owned();
+        Box::pin(self.enclave_isolation_inner(enclave))
+    }
+
+    fn export_audit(
+        &self,
+        query: AuditExportQuery,
+    ) -> BoxFuture<'_, SahasraResult<AuditExportResponse>> {
+        Box::pin(self.export_audit_inner(query))
+    }
+
+    fn invoke_api_hand(
+        &self,
+        req: ApiHandInvokeRequest,
+    ) -> BoxFuture<'_, SahasraResult<ApiResponseResult>> {
+        Box::pin(self.invoke_api_hand_inner(req))
+    }
+
+    fn call_mcp_hand(
+        &self,
+        req: McpHandCallRequest,
+    ) -> BoxFuture<'_, SahasraResult<McpToolCallResult>> {
+        Box::pin(self.call_mcp_hand_inner(req))
+    }
+
+    fn execute_desktop_action(
+        &self,
+        req: DesktopHandActionRequest,
+    ) -> BoxFuture<'_, SahasraResult<DesktopActionResult>> {
+        Box::pin(self.execute_desktop_action_inner(req))
+    }
+
+    fn activate_license(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> BoxFuture<'_, SahasraResult<LicenseStatusResponse>> {
+        Box::pin(self.activate_license_inner(req))
+    }
+
+    fn verify_license(
+        &self,
+        req: LicenseKeyRequest,
+    ) -> BoxFuture<'_, SahasraResult<LicenseVerifyResponse>> {
+        Box::pin(self.verify_license_inner(req))
+    }
+
+    fn rbac_status(
+        &self,
+        auth_header: Option<String>,
+    ) -> BoxFuture<'_, SahasraResult<RbacStatusResponse>> {
+        Box::pin(self.rbac_status_inner(auth_header))
+    }
+
+    fn mint_rbac_token(
+        &self,
+        req: MintTokenRequest,
+    ) -> BoxFuture<'_, SahasraResult<MintTokenResponse>> {
+        Box::pin(self.mint_rbac_token_inner(req))
+    }
+
+    fn list_fleet_nodes(&self) -> BoxFuture<'_, SahasraResult<FleetSnapshot>> {
+        Box::pin(self.list_fleet_nodes_inner())
+    }
+
+    fn register_fleet_node(
+        &self,
+        req: RegisterFleetNodeRequest,
+    ) -> BoxFuture<'_, SahasraResult<CloudNodeSpec>> {
+        Box::pin(self.register_fleet_node_inner(req))
+    }
+
+    fn delete_fleet_node(
+        &self,
+        node_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<DeleteFleetNodeResponse>> {
+        let node_id = node_id.to_owned();
+        Box::pin(self.delete_fleet_node_inner(node_id))
+    }
+
+    fn plan_fleet_placement(
+        &self,
+        req: FleetPlanRequest,
+    ) -> BoxFuture<'_, SahasraResult<FleetPlacementDecision>> {
+        Box::pin(self.plan_fleet_placement_inner(req))
     }
 
     fn create_multicursor_group(
