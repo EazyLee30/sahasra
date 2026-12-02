@@ -863,8 +863,8 @@ export function App() {
 
         if (!dryRun) {
           setGovernorStatus(result.status);
-          if (result.evicted_hand_ids.length > 0) {
-            const evictedSet = new Set(result.evicted_hand_ids);
+          if (result.evicted_hands.length > 0) {
+            const evictedSet = new Set(result.evicted_hands);
             setHands((prev) =>
               prev.map((h) =>
                 evictedSet.has(h.hand_id)

@@ -1539,8 +1539,8 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     const frames: ScreencastWireFrameDto[] = [];
 
     await client.sendHandInput('h1', {
-      kind: 'click',
-      takeover_token: 'tk_demo_h1',
+      kind: 'pointer',
+      event: 'down',
       x: 420,
       y: 260,
       button: 'left',
@@ -1552,6 +1552,8 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
       {
         fps: 20,
         quality: 80,
+        max_width: 1280,
+        max_height: 720,
         profile: 'focus',
         hand: {
           hand_id: 'h1',
@@ -1572,18 +1574,20 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     expect(frames.length).toBe(1);
     const first = frames[0]!;
     expect(first.hand_id).toBe('h1');
-    expect(first.frame_id).toBe(1);
+    expect(first.seq).toBe(1);
     expect(first.format).toBe('svg');
     expect(first.source).toBe('demo');
     expect(first.width).toBe(1280);
     expect(first.height).toBe(720);
+    expect(first.fps_target).toBe(20);
+    expect(first.timestamp_ms).toBeGreaterThan(0);
     expect(first.measured_fps).toBeGreaterThan(0);
     expect(first.byte_length).toBeGreaterThan(0);
 
-    const decodedSvg = decodeBase64Utf8(first.data_b64);
+    const decodedSvg = decodeBase64Utf8(first.data_base64);
     expect(decodedSvg).toContain('<svg');
     expect(decodedSvg).toContain('Pull Requests');
-    expect(decodedSvg).toContain('CLICK 420,260');
+    expect(decodedSvg).toContain('PTR DOWN 420,260');
 
     // Wait for at least one interval tick so rolling measured_fps updates across multiple frames
     await sleep(130);
@@ -1597,7 +1601,7 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     expect(frames.length).toBe(countAtUnsub);
   });
 
-  test('live-http opens /v1/hands/:id/stream WebSocket, delivers frames with measured_fps, sends screencast.ack, and closes cleanly', async () => {
+  test('live-http opens /v1/hands/:id/stream WebSocket with canonical query params, parses ScreencastWireFrame, sends ack, and closes cleanly', async () => {
     MockScreencastWebSocket.instances = [];
     globalThis.WebSocket = MockScreencastWebSocket as unknown as typeof WebSocket;
 
@@ -1608,41 +1612,42 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     const frames: ScreencastWireFrameDto[] = [];
     const unsubscribe = client.subscribeScreencast(
       'h3',
-      { fps: 16, quality: 75, profile: 'focus' },
+      { fps: 24, quality: 70, max_width: 1280, max_height: 720 },
       (frame) => frames.push(frame)
     );
 
     expect(MockScreencastWebSocket.instances.length).toBe(1);
     const socket = MockScreencastWebSocket.instances[0]!;
     expect(socket.url).toBe(
-      'ws://127.0.0.1:47821/v1/hands/h3/stream?fps=16&quality=75&profile=focus&token=tok'
+      'ws://127.0.0.1:47821/v1/hands/h3/stream?fps=24&quality=70&max_width=1280&max_height=720&token=tok'
     );
 
-    // 1. Top-level JSON frame
+    // 1. Canonical v0.2.0-mvp ScreencastWireFrame JSON text frame
     socket.emitJson({
       hand_id: 'h3',
-      frame_id: 101,
+      seq: 101,
       format: 'jpeg',
+      data_base64: 'ZmFrZS1qcGVnLTE=',
       width: 1280,
       height: 720,
-      data_b64: 'ZmFrZS1qcGVnLTE=',
-      timestamp: '2026-12-02T10:00:00.000Z',
+      timestamp_ms: 1764678600000,
+      fps_target: 24,
     });
 
     await sleep(40);
 
-    // 2. Envelope JSON frame
+    // 2. Canonical png frame inside optional envelope
     socket.emitJson({
       type: 'screencast.frame',
       payload: {
         hand_id: 'h3',
-        frame_id: 102,
-        format: 'webp',
+        seq: 102,
+        format: 'png',
+        data_base64: 'ZmFrZS1wbmctMg==',
         width: 1280,
         height: 720,
-        device_scale: 2,
-        data_b64: 'ZmFrZS13ZWJwLTI=',
-        timestamp: '2026-12-02T10:00:00.050Z',
+        timestamp_ms: 1764678600050,
+        fps_target: 24,
       },
     });
 
@@ -1651,20 +1656,24 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
 
     expect(frames.length).toBe(2);
     expect(frames[0]?.hand_id).toBe('h3');
-    expect(frames[0]?.frame_id).toBe(101);
+    expect(frames[0]?.seq).toBe(101);
     expect(frames[0]?.format).toBe('jpeg');
+    expect(frames[0]?.data_base64).toBe('ZmFrZS1qcGVnLTE=');
+    expect(frames[0]?.timestamp_ms).toBe(1764678600000);
+    expect(frames[0]?.fps_target).toBe(24);
     expect(frames[0]?.source).toBe('ws');
     expect(frames[0]?.measured_fps).toBeGreaterThan(0);
 
-    expect(frames[1]?.frame_id).toBe(102);
-    expect(frames[1]?.format).toBe('webp');
-    expect(frames[1]?.device_scale).toBe(2);
+    expect(frames[1]?.seq).toBe(102);
+    expect(frames[1]?.format).toBe('png');
+    expect(frames[1]?.data_base64).toBe('ZmFrZS1wbmctMg==');
+    expect(frames[1]?.timestamp_ms).toBe(1764678600050);
     expect(frames[1]?.source).toBe('ws');
     expect(frames[1]?.measured_fps).toBeGreaterThan(0);
 
     expect(socket.sent.length).toBe(2);
-    expect(JSON.parse(socket.sent[0]!)).toEqual({ type: 'screencast.ack', frame_id: 101 });
-    expect(JSON.parse(socket.sent[1]!)).toEqual({ type: 'screencast.ack', frame_id: 102 });
+    expect(JSON.parse(socket.sent[0]!)).toEqual({ type: 'screencast.ack', seq: 101 });
+    expect(JSON.parse(socket.sent[1]!)).toEqual({ type: 'screencast.ack', seq: 102 });
 
     unsubscribe();
     expect(socket.closed).toBe(true);
@@ -1673,77 +1682,85 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     // Emitting after unsubscribe must not invoke callback
     socket.emitJson({
       hand_id: 'h3',
-      frame_id: 103,
+      seq: 103,
       format: 'jpeg',
+      data_base64: 'YWZ0ZXItdW5zdWI=',
       width: 1280,
       height: 720,
-      data_b64: 'YWZ0ZXItdW5zdWI=',
+      timestamp_ms: 1764678600100,
+      fps_target: 24,
     });
     expect(frames.length).toBe(2);
   });
 });
 
 describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () => {
-  test('demo-simulation accepts click, mouse_move, wheel, key_down, and type_text and emits events only for non-mouse_move', async () => {
+  test('demo-simulation accepts canonical pointer/key events and skips event bus spam only for pointer move', async () => {
     const client = createDaemonClient();
     const events: DaemonEventDto[] = [];
     client.subscribeEvents((ev) => events.push(ev));
 
-    const clickRes = await client.sendHandInput('h3', {
-      kind: 'click',
-      takeover_token: 'tk_demo_3',
+    const downRes = await client.sendHandInput('h3', {
+      kind: 'pointer',
+      event: 'down',
       x: 640,
       y: 360,
       button: 'left',
       click_count: 1,
     });
     const moveRes = await client.sendHandInput('h3', {
-      kind: 'mouse_move',
-      takeover_token: 'tk_demo_3',
+      kind: 'pointer',
+      event: 'move',
       x: 680,
       y: 390,
+      button: 'none',
     });
     const wheelRes = await client.sendHandInput('h3', {
-      kind: 'wheel',
-      takeover_token: 'tk_demo_3',
+      kind: 'pointer',
+      event: 'wheel',
       x: 680,
       y: 390,
       delta_x: 0,
-      delta_y: 120,
+      delta_y: -120,
     });
     const keyRes = await client.sendHandInput('h3', {
-      kind: 'key_down',
-      takeover_token: 'tk_demo_3',
+      kind: 'key',
+      event: 'down',
       key: 'Enter',
       code: 'Enter',
+      text: '\r',
+      modifiers: 0,
     });
-    const textRes = await client.sendHandInput('h3', {
-      kind: 'type_text',
-      takeover_token: 'tk_demo_3',
-      text: '482910',
+    const charRes = await client.sendHandInput('h3', {
+      kind: 'key',
+      event: 'char',
+      key: 'a',
+      code: 'KeyA',
+      text: 'a',
+      modifiers: 0,
     });
 
-    for (const res of [clickRes, moveRes, wheelRes, keyRes, textRes]) {
+    for (const res of [downRes, moveRes, wheelRes, keyRes, charRes]) {
       expect(res.hand_id).toBe('h3');
       expect(res.accepted).toBe(true);
       expect(res.dispatched_to).toBe('demo');
       expect(res.rtt_ms).toBeGreaterThanOrEqual(0.1);
       expect(res.error).toBeNull();
     }
-    expect(clickRes.kind).toBe('click');
-    expect(moveRes.kind).toBe('mouse_move');
-    expect(wheelRes.kind).toBe('wheel');
-    expect(keyRes.kind).toBe('key_down');
-    expect(textRes.kind).toBe('type_text');
+    expect(downRes.kind).toBe('pointer');
+    expect(moveRes.kind).toBe('pointer');
+    expect(wheelRes.kind).toBe('pointer');
+    expect(keyRes.kind).toBe('key');
+    expect(charRes.kind).toBe('key');
 
-    // mouse_move is silent; click, wheel, key_down, type_text emit takeover.input events
+    // pointer/move is silent; pointer/down, pointer/wheel, key/down, key/char emit takeover.input events
     expect(events.length).toBe(4);
     expect(events.every((e) => e.type === 'takeover.input' && e.category === 'takeover')).toBe(
       true
     );
   });
 
-  test('live-http sends POST /v1/hands/:id/input for pointer and keyboard inputs and falls back cleanly when offline', async () => {
+  test('live-http sends canonical POST /v1/hands/:id/input payloads and falls back cleanly when offline', async () => {
     let failNext = false;
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
       if (url.endsWith('/v1/hands/h3/input') && method === 'POST') {
@@ -1755,12 +1772,8 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
           data: {
             hand_id: 'h3',
             accepted: true,
-            kind: body?.kind ?? 'click',
-            dispatched_to: 'cdp',
-            rtt_ms: 4.2,
-            seq: 51,
-            timestamp: '2026-12-02T10:05:00Z',
-            error: null,
+            kind: body?.kind ?? 'pointer',
+            rtt_ms: 4,
           },
           error: null,
         });
@@ -1768,60 +1781,69 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
       return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
     });
 
-    const clickRes = await client.sendHandInput('h3', {
-      kind: 'click',
-      takeover_token: 'tk_http',
-      x: 310,
-      y: 220,
+    const pointerRes = await client.sendHandInput('h3', {
+      kind: 'pointer',
+      event: 'down',
+      x: 120.5,
+      y: 240.0,
       button: 'left',
       click_count: 1,
     });
-    expect(clickRes.accepted).toBe(true);
-    expect(clickRes.dispatched_to).toBe('cdp');
-    expect(clickRes.rtt_ms).toBe(4.2);
-    expect(clickRes.seq).toBe(51);
+    expect(pointerRes.accepted).toBe(true);
+    expect(pointerRes.kind).toBe('pointer');
+    expect(pointerRes.dispatched_to).toBe('http');
+    expect(pointerRes.rtt_ms).toBe(4);
 
-    const typeRes = await client.sendHandInput('h3', {
-      kind: 'type_text',
-      takeover_token: 'tk_http',
-      text: 'ok',
+    const keyRes = await client.sendHandInput('h3', {
+      kind: 'key',
+      event: 'down',
+      key: 'Enter',
+      code: 'Enter',
+      text: '\r',
+      modifiers: 0,
     });
-    expect(typeRes.accepted).toBe(true);
-    expect(typeRes.kind).toBe('type_text');
-    expect(typeRes.dispatched_to).toBe('cdp');
+    expect(keyRes.accepted).toBe(true);
+    expect(keyRes.kind).toBe('key');
+    expect(keyRes.dispatched_to).toBe('http');
+    expect(keyRes.rtt_ms).toBe(4);
 
     const inputReqs = requests.filter((r) => r.url.endsWith('/v1/hands/h3/input'));
     expect(inputReqs.length).toBe(2);
     expect(inputReqs[0]?.method).toBe('POST');
     expect(inputReqs[0]?.body).toEqual({
-      kind: 'click',
-      takeover_token: 'tk_http',
-      x: 310,
-      y: 220,
+      kind: 'pointer',
+      event: 'down',
+      x: 120.5,
+      y: 240.0,
       button: 'left',
       click_count: 1,
     });
     expect(inputReqs[1]?.body).toEqual({
-      kind: 'type_text',
-      takeover_token: 'tk_http',
-      text: 'ok',
+      kind: 'key',
+      event: 'down',
+      key: 'Enter',
+      code: 'Enter',
+      text: '\r',
+      modifiers: 0,
     });
 
     // Offline fallback degrades cleanly to demo response
     failNext = true;
     const fallbackRes = await client.sendHandInput('h3', {
-      kind: 'wheel',
+      kind: 'pointer',
+      event: 'wheel',
       x: 500,
       y: 300,
       delta_x: 0,
-      delta_y: -80,
+      delta_y: -120,
     });
     expect(fallbackRes.accepted).toBe(true);
+    expect(fallbackRes.kind).toBe('pointer');
     expect(fallbackRes.dispatched_to).toBe('demo');
     expect(fallbackRes.rtt_ms).toBeGreaterThanOrEqual(0.1);
   });
 
-  test('live-tauri invokes send_hand_input and falls back cleanly when daemon_connected is false', async () => {
+  test('live-tauri invokes send_hand_input with canonical payload and falls back cleanly when daemon_connected is false', async () => {
     let returnOffline = false;
     const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
       if (cmd === 'send_hand_input') {
@@ -1840,12 +1862,8 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
           data: {
             hand_id: 'h3',
             accepted: true,
-            kind: payload?.kind ?? 'key_down',
-            dispatched_to: 'tauri_uds',
-            rtt_ms: 1.8,
-            seq: 88,
-            timestamp: '2026-12-02T10:06:00Z',
-            error: null,
+            kind: payload?.kind ?? 'key',
+            rtt_ms: 2,
           },
           error_message: null,
         };
@@ -1854,43 +1872,51 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
     });
 
     const keyRes = await client.sendHandInput('h3', {
-      kind: 'key_down',
-      takeover_token: 'tk_uds',
+      kind: 'key',
+      event: 'down',
       key: 'Tab',
       code: 'Tab',
-      modifiers: { shift: true },
+      modifiers: 8,
     });
     expect(keyRes.accepted).toBe(true);
     expect(keyRes.dispatched_to).toBe('tauri_uds');
-    expect(keyRes.rtt_ms).toBe(1.8);
-    expect(keyRes.kind).toBe('key_down');
+    expect(keyRes.rtt_ms).toBe(2);
+    expect(keyRes.kind).toBe('key');
 
     const moveRes = await client.sendHandInput('h3', {
-      kind: 'mouse_move',
+      kind: 'pointer',
+      event: 'move',
       x: 120,
       y: 240,
+      button: 'none',
     });
     expect(moveRes.accepted).toBe(true);
+    expect(moveRes.kind).toBe('pointer');
     expect(moveRes.dispatched_to).toBe('tauri_uds');
 
     const inputCall = calls.find((c) => c.cmd === 'send_hand_input');
     expect(inputCall?.args).toEqual({
       handId: 'h3',
       payload: {
-        kind: 'key_down',
-        takeover_token: 'tk_uds',
+        kind: 'key',
+        event: 'down',
         key: 'Tab',
         code: 'Tab',
-        modifiers: { shift: true },
+        modifiers: 8,
       },
     });
 
     returnOffline = true;
     const fallback = await client.sendHandInput('h3', {
-      kind: 'type_text',
-      text: 'fallback',
+      kind: 'key',
+      event: 'char',
+      key: 'x',
+      code: 'KeyX',
+      text: 'x',
+      modifiers: 0,
     });
     expect(fallback.accepted).toBe(true);
+    expect(fallback.kind).toBe('key');
     expect(fallback.dispatched_to).toBe('demo');
     expect(fallback.rtt_ms).toBeGreaterThanOrEqual(0.1);
   });
@@ -1983,11 +2009,13 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
     expect(dryRun.watermark_before).toBe('critical');
     expect(dryRun.used_mb_before).toBe(1880);
     expect(dryRun.target_mb).toBe(900);
-    expect(dryRun.evicted_hand_ids).toEqual(['h_idle_old', 'h_idle_mid']);
-    expect(dryRun.evicted_hand_ids).not.toContain('h_takeover');
+    expect(dryRun.evicted_hands).toEqual(['h_idle_old', 'h_idle_mid']);
+    expect(dryRun.evicted_hands).not.toContain('h_takeover');
     expect(dryRun.skipped_hand_ids).toContain('h_takeover');
     expect(dryRun.reclaimed_mb).toBe(1020);
     expect(dryRun.used_mb_after).toBe(860);
+    expect(dryRun.overshoot_pct).toBe(0);
+    expect(dryRun.enforcement_ms).toBeGreaterThanOrEqual(0);
     expect(dryRun.watermark_after).toBe('normal');
     // Original hands array was not mutated, nor were any budget events emitted
     expect(pressureHands.find((h) => h.hand_id === 'h_idle_old')?.state).toBe('Running');
@@ -2001,8 +2029,8 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
       hands: pressureHands,
     });
     expect(applied.dry_run).toBe(false);
-    expect(applied.evicted_hand_ids).toEqual(['h_idle_old', 'h_idle_mid', 'h_idle_new']);
-    expect(applied.evicted_hand_ids).not.toContain('h_takeover');
+    expect(applied.evicted_hands).toEqual(['h_idle_old', 'h_idle_mid', 'h_idle_new']);
+    expect(applied.evicted_hands).not.toContain('h_takeover');
     expect(applied.skipped_hand_ids).toEqual(['h_takeover']);
     expect(applied.reclaimed_mb).toBe(1260);
     expect(applied.used_mb_after).toBe(620);
@@ -2029,8 +2057,8 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
       force_target_mb: 500,
     });
     expect(dryDefault.dry_run).toBe(true);
-    expect(dryDefault.evicted_hand_ids.length).toBeGreaterThan(0);
-    expect(dryDefault.evicted_hand_ids).not.toContain('h3');
+    expect(dryDefault.evicted_hands.length).toBeGreaterThan(0);
+    expect(dryDefault.evicted_hands).not.toContain('h3');
     expect(dryDefault.skipped_hand_ids).toContain('h3');
     const afterDryDefault = await defaultClient.getGovernorStatus();
     expect(afterDryDefault.used_mb).toBe(beforeDefault.used_mb);
@@ -2041,54 +2069,29 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
       force_target_mb: 500,
     });
     expect(realDefault.dry_run).toBe(false);
-    expect(realDefault.evicted_hand_ids).not.toContain('h3');
+    expect(realDefault.evicted_hands).not.toContain('h3');
     expect(realDefault.skipped_hand_ids).toContain('h3');
     const afterRealDefault = await defaultClient.getGovernorStatus();
     expect(afterRealDefault.used_mb).toBeLessThan(beforeDefault.used_mb);
     expect(afterRealDefault.hibernated_hands).toBe(
-      beforeDefault.hibernated_hands + realDefault.evicted_hand_ids.length
+      beforeDefault.hibernated_hands + realDefault.evicted_hands.length
     );
   });
 
-  test('live-http calls GET /v1/governor/status and POST /v1/governor/enforce and normalizes watermarks', async () => {
+  test('live-http calls GET /v1/governor/status and POST /v1/governor/enforce with canonical v0.2.0-mvp wire schema', async () => {
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
       if (url.endsWith('/v1/governor/status') && method === 'GET') {
         return makeJsonResponse({
           ok: true,
           data: {
+            watermark: 'warn',
             used_mb: 1620,
-            max_ram_mb: 2048,
-            watermark: 'soft',
-            warn_threshold_pct: 75,
-            critical_threshold_pct: 85,
-            hysteresis_pct: 5,
+            limit_mb: 2048,
+            utilization_pct: 79,
+            overshoot_pct: 4.1,
             active_hands: 5,
             hibernated_hands: 1,
             recommended_evictions: ['h7'],
-            protected_hands: ['h3'],
-            candidates: [
-              {
-                hand_id: 'h7',
-                name: 'Pricing',
-                state: 'Running',
-                rss_mb: 210,
-                last_active_at: '2026-12-01T15:00:00Z',
-                pinned: false,
-                in_takeover: false,
-                eligible: true,
-              },
-              {
-                hand_id: 'h3',
-                name: 'Notion',
-                state: 'Paused',
-                rss_mb: 240,
-                last_active_at: '2026-12-01T14:55:00Z',
-                pinned: false,
-                in_takeover: true,
-                eligible: false,
-              },
-            ],
-            sampled_at: '2026-12-02T10:10:00Z',
           },
           error: null,
         });
@@ -2098,29 +2101,15 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
         return makeJsonResponse({
           ok: true,
           data: {
-            dry_run: isDry,
-            watermark_before: 'soft',
+            watermark_before: 'critical',
             watermark_after: 'normal',
-            used_mb_before: 1620,
-            used_mb_after: 1410,
+            used_mb_before: 1900,
+            used_mb_after: 900,
             limit_mb: 2048,
-            target_mb: (body?.force_target_mb as number | undefined) ?? 1535,
-            evicted_hand_ids: ['h7'],
-            skipped_hand_ids: ['h3'],
-            reclaimed_mb: 210,
-            enforced_at: '2026-12-02T10:11:00Z',
-            status: {
-              used_mb: 1410,
-              limit_mb: 2048,
-              watermark: 'normal',
-              active_hands: 4,
-              hibernated_hands: 2,
-              recommended_evictions: [],
-              protected_hands: ['h3'],
-              candidates: [],
-              last_eviction_hand_id: 'h7',
-              sampled_at: '2026-12-02T10:11:00Z',
-            },
+            overshoot_pct: 0.0,
+            evicted_hands: ['h2'],
+            enforcement_ms: 12,
+            dry_run: isDry,
           },
           error: null,
         });
@@ -2128,31 +2117,45 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
       return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
     });
 
-    const status = await client.getGovernorStatus();
+    const status = await client.getGovernorStatus(INITIAL_DEMO_HANDS);
     expect(status.used_mb).toBe(1620);
     expect(status.limit_mb).toBe(2048);
+    expect(status.utilization_pct).toBe(79);
+    expect(status.overshoot_pct).toBe(4.1);
     expect(status.watermark).toBe('warn');
+    expect(status.active_hands).toBe(5);
+    expect(status.hibernated_hands).toBe(1);
     expect(status.recommended_evictions).toEqual(['h7']);
-    expect(status.protected_hands).toEqual(['h3']);
+    // Live candidates enriched from active hands include protected takeover hand h3
+    expect(status.protected_hands).toContain('h3');
 
-    const dryRes = await client.enforceRamGovernor({ dry_run: true, force_target_mb: 1450 });
+    const dryRes = await client.enforceRamGovernor({
+      dry_run: true,
+      force_target_mb: 1024,
+      hands: INITIAL_DEMO_HANDS,
+    });
     expect(dryRes.dry_run).toBe(true);
-    expect(dryRes.watermark_before).toBe('warn');
+    expect(dryRes.watermark_before).toBe('critical');
     expect(dryRes.watermark_after).toBe('normal');
-    expect(dryRes.evicted_hand_ids).toEqual(['h7']);
-    expect(dryRes.skipped_hand_ids).toEqual(['h3']);
+    expect(dryRes.used_mb_before).toBe(1900);
+    expect(dryRes.used_mb_after).toBe(900);
+    expect(dryRes.overshoot_pct).toBe(0);
+    expect(dryRes.evicted_hands).toEqual(['h2']);
+    expect(dryRes.enforcement_ms).toBe(12);
+    expect(dryRes.reclaimed_mb).toBe(1000);
 
     const applyRes = await client.enforceRamGovernor({ dry_run: false });
     expect(applyRes.dry_run).toBe(false);
-    expect(applyRes.reclaimed_mb).toBe(210);
+    expect(applyRes.evicted_hands).toEqual(['h2']);
+    expect(applyRes.enforcement_ms).toBe(12);
 
     const enforceReqs = requests.filter((r) => r.url.endsWith('/v1/governor/enforce'));
     expect(enforceReqs.length).toBe(2);
-    expect(enforceReqs[0]?.body).toEqual({ dry_run: true, force_target_mb: 1450 });
+    expect(enforceReqs[0]?.body).toEqual({ dry_run: true, force_target_mb: 1024 });
     expect(enforceReqs[1]?.body).toEqual({ dry_run: false });
   });
 
-  test('live-tauri invokes governor_status and enforce_ram_governor and falls back when offline', async () => {
+  test('live-tauri invokes governor_status and enforce_ram_governor with canonical wire schema and falls back when offline', async () => {
     let returnOffline = false;
     const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
       if (cmd === 'governor_status') {
@@ -2168,18 +2171,14 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
           daemon_connected: true,
           ok: true,
           data: {
+            watermark: 'critical',
             used_mb: 1840,
             limit_mb: 2048,
-            watermark: 'hard',
-            warn_threshold_pct: 75,
-            critical_threshold_pct: 85,
-            hysteresis_pct: 5,
+            utilization_pct: 90,
+            overshoot_pct: 15.0,
             active_hands: 6,
             hibernated_hands: 2,
             recommended_evictions: ['h9', 'h7'],
-            protected_hands: ['h3'],
-            candidates: [],
-            sampled_at: '2026-12-02T10:15:00Z',
           },
           error_message: null,
         };
@@ -2197,29 +2196,15 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
           daemon_connected: true,
           ok: true,
           data: {
-            dry_run: Boolean(args?.dryRun),
-            watermark_before: 'hard',
+            watermark_before: 'critical',
             watermark_after: 'normal',
             used_mb_before: 1840,
             used_mb_after: 1320,
             limit_mb: 2048,
-            target_mb: (args?.forceTargetMb as number | null) ?? 1535,
-            evicted_hand_ids: ['h9', 'h7'],
-            skipped_hand_ids: ['h3'],
-            reclaimed_mb: 520,
-            enforced_at: '2026-12-02T10:16:00Z',
-            status: {
-              used_mb: 1320,
-              limit_mb: 2048,
-              watermark: 'normal',
-              active_hands: 4,
-              hibernated_hands: 4,
-              recommended_evictions: [],
-              protected_hands: ['h3'],
-              candidates: [],
-              last_eviction_hand_id: 'h7',
-              sampled_at: '2026-12-02T10:16:00Z',
-            },
+            overshoot_pct: 0.0,
+            evicted_hands: ['h9', 'h7'],
+            enforcement_ms: 15,
+            dry_run: Boolean(args?.dryRun),
           },
           error_message: null,
         };
@@ -2230,6 +2215,8 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
     const status = await client.getGovernorStatus();
     expect(status.watermark).toBe('critical');
     expect(status.used_mb).toBe(1840);
+    expect(status.utilization_pct).toBe(90);
+    expect(status.overshoot_pct).toBe(15);
     expect(status.recommended_evictions).toEqual(['h9', 'h7']);
 
     const enforced = await client.enforceRamGovernor({
@@ -2238,8 +2225,8 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
     });
     expect(enforced.watermark_before).toBe('critical');
     expect(enforced.watermark_after).toBe('normal');
-    expect(enforced.evicted_hand_ids).toEqual(['h9', 'h7']);
-    expect(enforced.skipped_hand_ids).toEqual(['h3']);
+    expect(enforced.evicted_hands).toEqual(['h9', 'h7']);
+    expect(enforced.enforcement_ms).toBe(15);
     expect(enforced.reclaimed_mb).toBe(520);
 
     const enforceCall = calls.find((c) => c.cmd === 'enforce_ram_governor');
@@ -2259,7 +2246,7 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
       force_target_mb: 500,
     });
     expect(fallbackDry.dry_run).toBe(true);
-    expect(fallbackDry.evicted_hand_ids).not.toContain('h3');
+    expect(fallbackDry.evicted_hands).not.toContain('h3');
     expect(fallbackDry.skipped_hand_ids).toContain('h3');
   });
 });

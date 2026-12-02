@@ -1232,8 +1232,10 @@ export function computeDemoGovernorStatus(
 
 export interface DemoScreencastInputFeedback {
   kind: HumanInputKind;
+  event: string;
   x?: number;
   y?: number;
+  button?: string;
   key?: string;
   text?: string;
   delta_x?: number;
@@ -1337,14 +1339,18 @@ export function renderDemoScreencastSvgBase64(options: DemoScreencastSvgOptions)
   let inputSummary = 'Awaiting live human pointer or keyboard input on Focus Canvas';
   if (lastInput) {
     const seqTag = typeof lastInput.seq === 'number' ? `#${lastInput.seq} ` : '';
-    if (lastInput.kind === 'type_text') {
-      inputSummary = `${seqTag}TYPE "${truncateText(lastInput.text ?? '', 34)}"`;
-    } else if (lastInput.kind === 'key_down' || lastInput.kind === 'key_up') {
-      inputSummary = `${seqTag}${lastInput.kind.toUpperCase()} [${lastInput.key ?? 'key'}]`;
-    } else if (lastInput.kind === 'wheel') {
-      inputSummary = `${seqTag}WHEEL (${pointerX}, ${pointerY}) dx=${Math.round(lastInput.delta_x ?? 0)} dy=${Math.round(lastInput.delta_y ?? 0)}`;
+    if (lastInput.kind === 'key') {
+      if (lastInput.event === 'char') {
+        inputSummary = `${seqTag}KEY CHAR "${truncateText(lastInput.text ?? lastInput.key ?? '', 34)}"`;
+      } else {
+        inputSummary = `${seqTag}KEY ${lastInput.event.toUpperCase()} [${lastInput.key ?? 'key'}]`;
+      }
+    } else if (lastInput.event === 'wheel') {
+      inputSummary = `${seqTag}POINTER WHEEL (${pointerX}, ${pointerY}) dx=${Math.round(lastInput.delta_x ?? 0)} dy=${Math.round(lastInput.delta_y ?? 0)}`;
     } else {
-      inputSummary = `${seqTag}${lastInput.kind.toUpperCase()} at (${pointerX}, ${pointerY})`;
+      const btnSuffix =
+        lastInput.button && lastInput.button !== 'none' ? ` [${lastInput.button}]` : '';
+      inputSummary = `${seqTag}POINTER ${lastInput.event.toUpperCase()}${btnSuffix} at (${pointerX}, ${pointerY})`;
     }
   }
 
@@ -1355,7 +1361,14 @@ export function renderDemoScreencastSvgBase64(options: DemoScreencastSvgOptions)
   const policyColor =
     policy === 'human_only' ? '#ef5d6c' : policy === 'supervised' ? '#e6b85c' : '#2dd4a8';
   const inputRingColor =
-    lastInput?.kind === 'click' || lastInput?.kind === 'mouse_down' ? '#e6b85c' : '#2dd4a8';
+    lastInput?.kind === 'pointer' && (lastInput.event === 'down' || lastInput.event === 'up')
+      ? '#e6b85c'
+      : '#2dd4a8';
+  const pointerTagLabel = lastInput
+    ? lastInput.kind === 'pointer'
+      ? `PTR ${lastInput.event.toUpperCase()}`
+      : `KEY ${lastInput.event.toUpperCase()}`
+    : 'PTR';
 
   const safeHandId = escapeXml(options.handId);
   const safeName = escapeXml(truncateText(handName, 26));
@@ -1375,8 +1388,8 @@ export function renderDemoScreencastSvgBase64(options: DemoScreencastSvgOptions)
     <line x1="${pointerX + 9}" y1="${pointerY}" x2="${pointerX + 16}" y2="${pointerY}" stroke="${inputRingColor}" stroke-width="1.5"/>
     <line x1="${pointerX}" y1="${pointerY - 16}" x2="${pointerX}" y2="${pointerY - 9}" stroke="${inputRingColor}" stroke-width="1.5"/>
     <line x1="${pointerX}" y1="${pointerY + 9}" x2="${pointerX}" y2="${pointerY + 16}" stroke="${inputRingColor}" stroke-width="1.5"/>
-    <rect x="${Math.min(1090, pointerX + 14)}" y="${Math.max(92, pointerY - 28)}" width="154" height="24" rx="5" fill="#0c121b" fill-opacity="0.94" stroke="${inputRingColor}" stroke-width="1"/>
-    <text x="${Math.min(1090, pointerX + 14) + 10}" y="${Math.max(92, pointerY - 28) + 16}" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">${escapeXml(lastInput.kind.toUpperCase())} ${pointerX},${pointerY}</text>
+    <rect x="${Math.min(1090, pointerX + 14)}" y="${Math.max(92, pointerY - 28)}" width="168" height="24" rx="5" fill="#0c121b" fill-opacity="0.94" stroke="${inputRingColor}" stroke-width="1"/>
+    <text x="${Math.min(1090, pointerX + 14) + 10}" y="${Math.max(92, pointerY - 28) + 16}" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">${escapeXml(pointerTagLabel)} ${pointerX},${pointerY}</text>
   </g>`
     : '';
 

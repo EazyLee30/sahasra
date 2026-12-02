@@ -516,6 +516,8 @@ export type ScreencastQualityPreset = 'low' | 'balanced' | 'high';
 export interface ScreencastSubscribeOptions {
   fps?: number;
   quality?: number;
+  max_width?: number;
+  max_height?: number;
   profile?: 'grid' | 'focus';
   hand?: Pick<
     HandSummary,
@@ -523,59 +525,61 @@ export interface ScreencastSubscribeOptions {
   >;
 }
 
+/**
+ * Canonical v0.2.0-mvp ScreencastWireFrame (`GET /v1/hands/{id}/stream`)
+ * enriched with client-side rolling FPS and transport source metadata.
+ */
 export interface ScreencastWireFrameDto {
   hand_id: string;
-  frame_id: number;
+  seq: number;
   format: ScreencastFormat;
+  data_base64: string;
   width: number;
   height: number;
-  device_scale?: number;
-  data_b64: string;
-  timestamp: string;
+  timestamp_ms: number;
+  fps_target: number;
   measured_fps: number;
   source: 'ws' | 'demo';
   byte_length?: number;
+  device_scale?: number;
 }
 
-export type HumanInputKind =
-  | 'mouse_move'
-  | 'mouse_down'
-  | 'mouse_up'
-  | 'click'
-  | 'wheel'
-  | 'key_down'
-  | 'key_up'
-  | 'type_text';
+export type HumanPointerEvent = 'move' | 'down' | 'up' | 'wheel';
 
-export type HumanMouseButton = 'left' | 'middle' | 'right';
+export type HumanMouseButton = 'left' | 'middle' | 'right' | 'none';
 
-export interface HumanInputRequestDto {
-  kind: HumanInputKind;
-  takeover_token?: string | null;
-  x?: number;
-  y?: number;
+export type HumanKeyEvent = 'down' | 'up' | 'char';
+
+export interface HumanPointerInputRequestDto {
+  kind: 'pointer';
+  event: HumanPointerEvent;
+  x: number;
+  y: number;
   button?: HumanMouseButton;
   click_count?: number;
   delta_x?: number;
   delta_y?: number;
-  key?: string;
+}
+
+export interface HumanKeyInputRequestDto {
+  kind: 'key';
+  event: HumanKeyEvent;
+  key: string;
   code?: string;
   text?: string;
-  modifiers?: {
-    alt?: boolean;
-    ctrl?: boolean;
-    meta?: boolean;
-    shift?: boolean;
-  };
+  modifiers?: number;
 }
+
+export type HumanInputRequestDto = HumanPointerInputRequestDto | HumanKeyInputRequestDto;
+
+export type HumanInputKind = HumanInputRequestDto['kind'];
 
 export interface HumanInputResponseDto {
   hand_id: string;
   accepted: boolean;
   kind: HumanInputKind;
-  dispatched_to: 'cdp' | 'tauri_uds' | 'http' | 'demo';
   rtt_ms: number;
-  seq?: number;
+  dispatched_to: 'cdp' | 'tauri_uds' | 'http' | 'demo';
   timestamp: string;
   error?: string | null;
 }
@@ -596,19 +600,19 @@ export interface GovernorEvictionCandidateDto {
 }
 
 export interface RamGovernorStatusDto {
+  watermark: GovernorWatermark;
   used_mb: number;
   limit_mb: number;
   utilization_pct: number;
   overshoot_pct: number;
   overshoot_mb: number;
-  watermark: GovernorWatermark;
+  active_hands: number;
+  hibernated_hands: number;
+  recommended_evictions: string[];
   previous_watermark?: GovernorWatermark;
   warn_threshold_pct: number;
   critical_threshold_pct: number;
   hysteresis_pct: number;
-  active_hands: number;
-  hibernated_hands: number;
-  recommended_evictions: string[];
   protected_hands: string[];
   candidates: GovernorEvictionCandidateDto[];
   last_eviction_hand_id?: string | null;
@@ -622,14 +626,16 @@ export interface RamGovernorEnforceRequestDto {
 }
 
 export interface RamGovernorEnforceResponseDto {
-  dry_run: boolean;
   watermark_before: GovernorWatermark;
   watermark_after: GovernorWatermark;
   used_mb_before: number;
   used_mb_after: number;
   limit_mb: number;
+  overshoot_pct: number;
+  evicted_hands: string[];
+  enforcement_ms: number;
+  dry_run: boolean;
   target_mb: number;
-  evicted_hand_ids: string[];
   skipped_hand_ids: string[];
   reclaimed_mb: number;
   enforced_at: string;

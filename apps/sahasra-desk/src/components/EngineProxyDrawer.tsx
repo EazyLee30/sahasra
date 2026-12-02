@@ -709,6 +709,7 @@ export function EngineProxyDrawer({
                         className="governor-sampled-at"
                         title={displayedEnforceResult.enforced_at}
                       >
+                        {displayedEnforceResult.enforcement_ms} ms ·{' '}
                         {formatShortTimestamp(displayedEnforceResult.enforced_at)}
                       </span>
                     </div>
@@ -741,11 +742,11 @@ export function EngineProxyDrawer({
                       <div className="governor-result-chip-row">
                         <span className="governor-result-chip-label">
                           {displayedEnforceResult.dry_run ? 'Would Evict' : 'Evicted'} (
-                          {displayedEnforceResult.evicted_hand_ids.length})
+                          {displayedEnforceResult.evicted_hands.length})
                         </span>
-                        {displayedEnforceResult.evicted_hand_ids.length > 0 ? (
+                        {displayedEnforceResult.evicted_hands.length > 0 ? (
                           <div className="governor-chip-list">
-                            {displayedEnforceResult.evicted_hand_ids.map((id) => (
+                            {displayedEnforceResult.evicted_hands.map((id) => (
                               <code
                                 key={id}
                                 className="governor-hand-chip governor-hand-chip--evicted"

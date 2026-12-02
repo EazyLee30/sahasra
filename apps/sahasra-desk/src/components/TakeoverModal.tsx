@@ -58,8 +58,8 @@ const QUALITY_PRESETS: Record<
   ScreencastQualityPreset,
   { label: string; fps: number; quality: number }
 > = {
-  low: { label: 'Low', fps: 8, quality: 55 },
-  balanced: { label: 'Balanced', fps: 16, quality: 75 },
+  low: { label: 'Low', fps: 8, quality: 50 },
+  balanced: { label: 'Balanced', fps: 16, quality: 70 },
   high: { label: 'High', fps: 24, quality: 85 },
 };
 
@@ -164,21 +164,39 @@ function mapClientPointToFrame(
   return { x, y, xPct, yPct };
 }
 
-function extractModifiers(event: {
+function extractModifierBits(event: {
   altKey: boolean;
   ctrlKey: boolean;
   metaKey: boolean;
   shiftKey: boolean;
-}): HumanInputRequestDto['modifiers'] {
-  if (!event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
-    return undefined;
+}): number {
+  let mask = 0;
+  if (event.altKey) {
+    mask |= 1;
   }
-  return {
-    alt: event.altKey,
-    ctrl: event.ctrlKey,
-    meta: event.metaKey,
-    shift: event.shiftKey,
-  };
+  if (event.ctrlKey) {
+    mask |= 2;
+  }
+  if (event.metaKey) {
+    mask |= 4;
+  }
+  if (event.shiftKey) {
+    mask |= 8;
+  }
+  return mask;
+}
+
+function mouseButtonFromEvent(buttonCode: number): 'left' | 'middle' | 'right' | 'none' {
+  switch (buttonCode) {
+    case 0:
+      return 'left';
+    case 1:
+      return 'middle';
+    case 2:
+      return 'right';
+    default:
+      return 'none';
+  }
 }
 
 function formatKeyTelemetry(event: KeyboardEvent<HTMLDivElement>): string {
@@ -339,6 +357,8 @@ export function TakeoverModal({
       {
         fps: preset.fps,
         quality: preset.quality,
+        max_width: DEFAULT_FRAME_WIDTH,
+        max_height: DEFAULT_FRAME_HEIGHT,
         profile: 'focus',
         hand: handMeta,
       },
@@ -453,19 +473,17 @@ export function TakeoverModal({
 
       const deltaX = Math.round(event.deltaX);
       const deltaY = Math.round(event.deltaY);
-      const modifiers = extractModifiers(event);
 
       dispatchHandInputRef.current(
         {
-          kind: 'wheel',
-          takeover_token: takeoverTokenRef.current,
+          kind: 'pointer',
+          event: 'wheel',
           x: mapped.x,
           y: mapped.y,
           delta_x: deltaX,
           delta_y: deltaY,
-          modifiers,
         },
-        `wheel (${deltaX}, ${deltaY}) @ (${mapped.x}, ${mapped.y})`
+        `pointer wheel (${deltaX}, ${deltaY}) @ (${mapped.x}, ${mapped.y})`
       );
     };
 
@@ -482,7 +500,7 @@ export function TakeoverModal({
   const queueDepth = hand.agent_queue_depth ?? 1;
   const activePreset = QUALITY_PRESETS[qualityPreset];
   const frameDataUrl = latestFrame
-    ? `data:image/${latestFrame.format === 'svg' ? 'svg+xml' : latestFrame.format};base64,${latestFrame.data_b64}`
+    ? `data:image/${latestFrame.format === 'svg' ? 'svg+xml' : latestFrame.format};base64,${latestFrame.data_base64}`
     : null;
 
   const handleCopyToken = async () => {
@@ -546,20 +564,18 @@ export function TakeoverModal({
 
     dispatchHandInput(
       {
-        kind: 'mouse_move',
-        takeover_token: takeoverToken,
+        kind: 'pointer',
+        event: 'move',
         x: mapped.x,
         y: mapped.y,
+        button: 'none',
       },
-      `mouse_move (${mapped.x}, ${mapped.y})`,
+      `pointer move (${mapped.x}, ${mapped.y})`,
       { logTelemetry: false }
     );
   };
 
-  const handlePointerClick = (
-    event: MouseEvent<HTMLDivElement>,
-    button: 'left' | 'middle' | 'right'
-  ) => {
+  const handleStageMouseDown = (event: MouseEvent<HTMLDivElement>) => {
     viewportRef.current?.focus({ preventScroll: true });
 
     const mapped = mapClientPointToFrame(
@@ -574,45 +590,64 @@ export function TakeoverModal({
       return;
     }
 
+    const button = mouseButtonFromEvent(event.button);
+    const clickCount = Math.max(1, event.detail || 1);
+
     setHumanCursor({ xPct: mapped.xPct, yPct: mapped.yPct });
 
     const burstId = Date.now() + Math.random();
     setBursts((prev) => [...prev.slice(-4), { id: burstId, xPct: mapped.xPct, yPct: mapped.yPct }]);
 
-    const modifiers = extractModifiers(event);
     const label =
       button === 'left'
-        ? `click (${mapped.x}, ${mapped.y})`
-        : `${button}-click (${mapped.x}, ${mapped.y})`;
+        ? `pointer down (${mapped.x}, ${mapped.y})`
+        : `pointer ${button}-down (${mapped.x}, ${mapped.y})`;
 
     dispatchHandInput(
       {
-        kind: 'click',
-        takeover_token: takeoverToken,
+        kind: 'pointer',
+        event: 'down',
         x: mapped.x,
         y: mapped.y,
         button,
-        click_count: 1,
-        modifiers,
+        click_count: clickCount,
       },
       label
     );
   };
 
-  const handleStageClick = (event: MouseEvent<HTMLDivElement>) => {
-    handlePointerClick(event, 'left');
+  const handleStageMouseUp = (event: MouseEvent<HTMLDivElement>) => {
+    const mapped = mapClientPointToFrame(
+      event.clientX,
+      event.clientY,
+      event.currentTarget.getBoundingClientRect(),
+      frameImgRef.current?.getBoundingClientRect() ?? null,
+      frameWidth,
+      frameHeight
+    );
+    if (!mapped) {
+      return;
+    }
+
+    const button = mouseButtonFromEvent(event.button);
+    const clickCount = Math.max(1, event.detail || 1);
+
+    dispatchHandInput(
+      {
+        kind: 'pointer',
+        event: 'up',
+        x: mapped.x,
+        y: mapped.y,
+        button,
+        click_count: clickCount,
+      },
+      `pointer up (${mapped.x}, ${mapped.y})`,
+      { logTelemetry: false }
+    );
   };
 
   const handleStageContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
-    handlePointerClick(event, 'right');
-  };
-
-  const handleStageAuxClick = (event: MouseEvent<HTMLDivElement>) => {
-    if (event.button === 1) {
-      event.preventDefault();
-      handlePointerClick(event, 'middle');
-    }
   };
 
   const handleStageKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
@@ -630,7 +665,7 @@ export function TakeoverModal({
       return;
     }
 
-    const modifiers = extractModifiers(event);
+    const modifiers = extractModifierBits(event);
     const isPrintable =
       event.key.length === 1 && !event.ctrlKey && !event.metaKey && !event.altKey;
 
@@ -640,27 +675,49 @@ export function TakeoverModal({
       const displayChar = event.key === ' ' ? 'Space' : event.key;
       dispatchHandInput(
         {
-          kind: 'type_text',
-          takeover_token: takeoverToken,
-          text: event.key,
+          kind: 'key',
+          event: 'char',
           key: event.key,
           code: event.code,
+          text: event.key,
           modifiers,
         },
-        `type_text "${displayChar}"`
+        `key char "${displayChar}"`
       );
       return;
     }
 
     dispatchHandInput(
       {
-        kind: 'key_down',
-        takeover_token: takeoverToken,
+        kind: 'key',
+        event: 'down',
         key: event.key,
         code: event.code,
+        ...(event.key === 'Enter' ? { text: '\r' } : {}),
         modifiers,
       },
-      `key_down ${formatKeyTelemetry(event)}`
+      `key down ${formatKeyTelemetry(event)}`
+    );
+  };
+
+  const handleStageKeyUp = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.target !== event.currentTarget) {
+      return;
+    }
+    if (event.key === 'Escape' || BARE_MODIFIER_KEYS.has(event.key)) {
+      return;
+    }
+    event.preventDefault();
+    dispatchHandInput(
+      {
+        kind: 'key',
+        event: 'up',
+        key: event.key,
+        code: event.code,
+        modifiers: extractModifierBits(event),
+      },
+      `key up ${formatKeyTelemetry(event)}`,
+      { logTelemetry: false }
     );
   };
 
@@ -779,7 +836,7 @@ export function TakeoverModal({
                   {latestFrame ? latestFrame.source.toUpperCase() : 'STANDBY'}
                 </span>
                 <span className="screencast-hud-pill screencast-hud-pill--meta">
-                  {frameWidth}×{frameHeight} · #{latestFrame ? latestFrame.frame_id : 0}
+                  {frameWidth}×{frameHeight} · #{latestFrame ? latestFrame.seq : 0}
                 </span>
               </div>
 
@@ -831,17 +888,18 @@ export function TakeoverModal({
                 onFocus={() => setViewportFocused(true)}
                 onBlur={() => setViewportFocused(false)}
                 onMouseMove={handleStageMove}
-                onClick={handleStageClick}
-                onAuxClick={handleStageAuxClick}
+                onMouseDown={handleStageMouseDown}
+                onMouseUp={handleStageMouseUp}
                 onContextMenu={handleStageContextMenu}
                 onKeyDown={handleStageKeyDown}
+                onKeyUp={handleStageKeyUp}
               >
                 {frameDataUrl && latestFrame ? (
                   <img
                     ref={frameImgRef}
                     className="screencast-frame-img"
                     src={frameDataUrl}
-                    alt={`Live screencast frame #${latestFrame.frame_id} for ${hand.name}`}
+                    alt={`Live screencast frame #${latestFrame.seq} for ${hand.name}`}
                     draggable={false}
                   />
                 ) : (
