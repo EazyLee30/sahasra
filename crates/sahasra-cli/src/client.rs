@@ -158,6 +158,7 @@ pub struct DagRunRequest {
 /// Per-node execution summary nested inside [`DagRunSummary`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagNodeSummary {
+    #[serde(alias = "node_id")]
     pub id: String,
     #[serde(default)]
     pub status: String,
@@ -1313,11 +1314,14 @@ mod tests {
             r#"{
                 "run_id": "dag-2",
                 "workflow_name": "scrape",
-                "state": "completed"
+                "state": "completed",
+                "nodes": [{"node_id": "fetch", "kind": "browser", "status": "succeeded"}]
             }"#,
         )
         .unwrap();
         assert_eq!(plain.state_label(), "completed");
+        assert_eq!(plain.nodes.len(), 1);
+        assert_eq!(plain.nodes[0].id, "fetch");
 
         let proxy_a: EnclaveProxyStatus = serde_json::from_str(
             r#"{"enclave":"dev","running":true,"addr":"127.0.0.1:8888","isolation_level":"l2"}"#,
