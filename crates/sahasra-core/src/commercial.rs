@@ -4,7 +4,11 @@
 //! Higher tiers (`Pro`, `Team`, `CloudHybrid`) are unlocked offline via Ed25519-signed
 //! `SAHASRA-LIC-V1` license keys with zero network phone-home requirement.
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::path::Path;
 use std::str::FromStr;
 
 use base64::Engine as _;
@@ -20,6 +24,21 @@ pub const LICENSE_TEXT_PREFIX: &str = "SAHASRA-LIC-V1";
 
 /// Maximum permitted encoded payload length (24 KiB) to guard against oversized license DoS.
 pub const MAX_LICENSE_PAYLOAD_B64_LEN: usize = 24_576;
+
+/// Default built-in key identifier for official Sahasra offline license verification.
+pub const DEFAULT_LICENSE_KEY_ID: &str = "sahasra-prod-2026-v1";
+
+/// Built-in default Ed25519 verifying key (32-byte compressed Edwards25519 public point).
+///
+/// Only the public verifying key is embedded in production builds; the corresponding
+/// signing key is never stored in the repository or distributed with binaries.
+pub const DEFAULT_LICENSE_VERIFYING_KEY_BYTES: [u8; 32] = [
+    0x2e, 0x02, 0x43, 0x74, 0xa4, 0x35, 0xe7, 0x17, 0x98, 0x1c, 0x73, 0xfc, 0x10, 0xe3, 0xca, 0x6e,
+    0xfe, 0x4a, 0xf6, 0xf9, 0xe9, 0x15, 0x4b, 0x09, 0xd5, 0xdc, 0xd7, 0x91, 0x42, 0xc3, 0x97, 0x05,
+];
+
+/// Maximum permitted license file size (64 KiB) to guard against oversized file DoS in [`load_license_file`].
+pub const MAX_LICENSE_FILE_BYTES: u64 = 65_536;
 
 /// 4-tier Open-Core edition ladder (`Community < Pro < Team < CloudHybrid`).
 #[derive(
@@ -419,6 +438,235 @@ impl SignedLicense {
             key_id: key_id.to_owned(),
         })
     }
+}
+
+/// Offline Ed25519 verifying key ring supporting key rotation and multi-key verification.
+///
+/// Maps validated `key_id` strings to trusted [`VerifyingKey`] entries in deterministic order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LicenseKeyRing {
+    keys: BTreeMap<String, VerifyingKey>,
+}
+
+impl LicenseKeyRing {
+    /// Creates an empty [`LicenseKeyRing`] with no registered verifying keys.
+    pub const fn new() -> Self {
+        Self {
+            keys: BTreeMap::new(),
+        }
+    }
+
+    /// Creates a [`LicenseKeyRing`] preloaded with [`DEFAULT_LICENSE_KEY_ID`] mapped to
+    /// [`DEFAULT_LICENSE_VERIFYING_KEY_BYTES`].
+    pub fn with_default_key() -> Self {
+        let mut ring = Self::new();
+        if let Ok(vk) = VerifyingKey::from_bytes(&DEFAULT_LICENSE_VERIFYING_KEY_BYTES) {
+            ring.keys.insert(DEFAULT_LICENSE_KEY_ID.to_owned(), vk);
+        }
+        ring
+    }
+
+    /// Validates `key_id` and inserts or replaces its trusted Ed25519 [`VerifyingKey`].
+    pub fn register_key(
+        &mut self,
+        key_id: impl Into<String>,
+        verifying_key: VerifyingKey,
+    ) -> Result<(), SahasraError> {
+        let key_id = key_id.into();
+        validate_key_id(&key_id)?;
+        self.keys.insert(key_id, verifying_key);
+        Ok(())
+    }
+
+    /// Decodes a `URL_SAFE_NO_PAD` base64-encoded 32-byte Ed25519 public key and registers it under `key_id`.
+    pub fn register_key_b64(
+        &mut self,
+        key_id: impl Into<String>,
+        verifying_key_b64: &str,
+    ) -> Result<(), SahasraError> {
+        let raw_bytes = URL_SAFE_NO_PAD
+            .decode(verifying_key_b64.trim().as_bytes())
+            .map_err(|err| {
+                SahasraError::InvalidLicense(format!(
+                    "invalid base64 verifying key encoding: {err}"
+                ))
+            })?;
+        let key_bytes: [u8; 32] = raw_bytes.try_into().map_err(|_| {
+            SahasraError::InvalidLicense(
+                "Ed25519 verifying key must be exactly 32 bytes".to_owned(),
+            )
+        })?;
+        let verifying_key = VerifyingKey::from_bytes(&key_bytes).map_err(|err| {
+            SahasraError::InvalidLicense(format!("invalid Ed25519 verifying key point: {err}"))
+        })?;
+        self.register_key(key_id, verifying_key)
+    }
+
+    /// Looks up the registered [`VerifyingKey`] for `key_id`, if present.
+    pub fn get_key(&self, key_id: &str) -> Option<&VerifyingKey> {
+        self.keys.get(key_id)
+    }
+
+    /// Removes and returns the [`VerifyingKey`] associated with `key_id`, if present.
+    pub fn remove_key(&mut self, key_id: &str) -> Option<VerifyingKey> {
+        self.keys.remove(key_id)
+    }
+
+    /// Returns all registered key identifiers in deterministic sorted order.
+    pub fn key_ids(&self) -> Vec<&str> {
+        self.keys.keys().map(String::as_str).collect()
+    }
+
+    /// Returns the number of registered verifying keys.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Returns `true` if no verifying keys are registered.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    /// Verifies a [`SignedLicense`] against the trusted key identified by `signed.key_id`
+    /// and validates expiry against `now`.
+    pub fn verify_signed(
+        &self,
+        signed: &SignedLicense,
+        now: DateTime<Utc>,
+    ) -> Result<LicenseClaims, SahasraError> {
+        validate_key_id(&signed.key_id)?;
+        let Some(verifying_key) = self.keys.get(&signed.key_id) else {
+            return Err(SahasraError::InvalidLicense(format!(
+                "untrusted or unknown license key_id `{}`",
+                signed.key_id
+            )));
+        };
+        signed.verify_with_key(verifying_key, now)
+    }
+
+    /// Parses a portable `SAHASRA-LIC-V1` text license and verifies it with [`Self::verify_signed`].
+    pub fn verify_text(
+        &self,
+        raw: &str,
+        now: DateTime<Utc>,
+    ) -> Result<LicenseClaims, SahasraError> {
+        let signed = SignedLicense::parse_license_text(raw)?;
+        self.verify_signed(&signed, now)
+    }
+}
+
+/// Persists a [`SignedLicense`] as a portable single-line `SAHASRA-LIC-V1` file at `path`.
+///
+/// Validates the formatted envelope with [`SignedLicense::parse_license_text`] before touching
+/// the filesystem, creates missing parent directories automatically, and enforces `0600` file
+/// permissions on Unix platforms both at creation time and when overwriting existing files.
+pub fn save_license_file(path: &Path, signed: &SignedLicense) -> Result<(), SahasraError> {
+    let text = signed.to_license_text();
+    SignedLicense::parse_license_text(&text)?;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            SahasraError::InvalidLicense(format!(
+                "failed to create license directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+
+    let mut file = options.open(path).map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "failed to open license file `{}` for writing: {err}",
+            path.display()
+        ))
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|err| {
+            SahasraError::InvalidLicense(format!(
+                "failed to restrict license file `{}` permissions to 0600: {err}",
+                path.display()
+            ))
+        })?;
+    }
+
+    let content = format!("{text}\n");
+    file.write_all(content.as_bytes()).map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "failed to write license file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    file.flush().map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "failed to flush license file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+
+    Ok(())
+}
+
+/// Loads and parses a [`SignedLicense`] from an offline license file at `path`.
+///
+/// Inspects file metadata first and rejects files exceeding [`MAX_LICENSE_FILE_BYTES`] with
+/// [`SahasraError::InvalidLicense`] before reading UTF-8 contents and parsing with
+/// [`SignedLicense::parse_license_text`].
+pub fn load_license_file(path: &Path) -> Result<SignedLicense, SahasraError> {
+    let metadata = fs::metadata(path).map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "failed to read metadata for license file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    if metadata.len() > MAX_LICENSE_FILE_BYTES {
+        return Err(SahasraError::InvalidLicense(format!(
+            "license file `{}` exceeds maximum allowed size of {MAX_LICENSE_FILE_BYTES} bytes ({} bytes)",
+            path.display(),
+            metadata.len()
+        )));
+    }
+
+    let file = fs::File::open(path).map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "failed to open license file `{}`: {err}",
+            path.display()
+        ))
+    })?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LICENSE_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| {
+            SahasraError::InvalidLicense(format!(
+                "failed to read license file `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_LICENSE_FILE_BYTES {
+        return Err(SahasraError::InvalidLicense(format!(
+            "license file `{}` exceeds maximum allowed size of {MAX_LICENSE_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+
+    let raw = String::from_utf8(bytes).map_err(|err| {
+        SahasraError::InvalidLicense(format!(
+            "license file `{}` does not contain valid UTF-8: {err}",
+            path.display()
+        ))
+    })?;
+    SignedLicense::parse_license_text(&raw)
 }
 
 /// Structured result of an entitlement evaluation for a single [`CommercialFeature`].
@@ -909,5 +1157,377 @@ mod tests {
         assert_eq!(default_gate.edition(), Edition::Community);
         assert!(default_gate.claims().is_none());
         assert!(default_gate.supports_major_version(99));
+    }
+
+    struct TempTestDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("sahasra-lic-test-{}", uuid::Uuid::new_v4()));
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn default_license_key_ring_loads_valid_key_and_rejects_forged_and_untrusted() {
+        let default_vk = VerifyingKey::from_bytes(&DEFAULT_LICENSE_VERIFYING_KEY_BYTES)
+            .expect("DEFAULT_LICENSE_VERIFYING_KEY_BYTES must decode to a valid Ed25519 point");
+        assert!(!default_vk.is_weak());
+
+        let empty_ring = LicenseKeyRing::new();
+        assert!(empty_ring.is_empty());
+        assert_eq!(empty_ring.len(), 0);
+        assert!(empty_ring.key_ids().is_empty());
+        assert_eq!(LicenseKeyRing::default(), empty_ring);
+
+        let ring = LicenseKeyRing::with_default_key();
+        assert!(!ring.is_empty());
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.key_ids(), vec![DEFAULT_LICENSE_KEY_ID]);
+        assert_eq!(ring.get_key(DEFAULT_LICENSE_KEY_ID), Some(&default_vk));
+
+        let now = Utc::now();
+        let claims = sample_claims(Edition::Pro, Some(now + Duration::days(30)));
+        let attacker_sk = test_signing_key(77);
+
+        // Forged license claiming DEFAULT_LICENSE_KEY_ID must fail signature verification
+        let forged_default =
+            SignedLicense::sign_with_key(&claims, &attacker_sk, DEFAULT_LICENSE_KEY_ID).unwrap();
+        let forged_err = ring.verify_signed(&forged_default, now).unwrap_err();
+        assert_eq!(forged_err.code(), ErrorCode::InvalidLicense);
+        assert_eq!(
+            ring.verify_text(&forged_default.to_license_text(), now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // License signed with an untrusted key_id must fail lookup
+        let untrusted = SignedLicense::sign_with_key(&claims, &attacker_sk, "rogue-key").unwrap();
+        let untrusted_err = ring.verify_signed(&untrusted, now).unwrap_err();
+        assert_eq!(untrusted_err.code(), ErrorCode::InvalidLicense);
+        assert!(untrusted_err.to_string().contains("rogue-key"));
+    }
+
+    #[test]
+    fn key_ring_multi_key_rotation_verification_and_removal() {
+        let sk_2026 = test_signing_key(101);
+        let vk_2026 = sk_2026.verifying_key();
+        let sk_2027 = test_signing_key(202);
+        let vk_2027 = sk_2027.verifying_key();
+        let sk_unknown = test_signing_key(203);
+
+        let mut ring = LicenseKeyRing::new();
+        ring.register_key("k-2027", vk_2027).unwrap();
+        ring.register_key("k-2026", vk_2026).unwrap();
+
+        assert_eq!(ring.len(), 2);
+        assert!(!ring.is_empty());
+        // BTreeMap yields deterministic sorted key_id order
+        assert_eq!(ring.key_ids(), vec!["k-2026", "k-2027"]);
+        assert_eq!(ring.get_key("k-2026"), Some(&vk_2026));
+        assert_eq!(ring.get_key("k-2027"), Some(&vk_2027));
+        assert_eq!(ring.get_key("k-2028"), None);
+
+        let now = Utc::now();
+        let claims_2026 = sample_claims(Edition::Pro, Some(now + Duration::days(180)));
+        let mut claims_2027 = sample_claims(Edition::Team, Some(now + Duration::days(365)));
+        claims_2027.license_id = "lic_01JEV8ROTATED".to_owned();
+        claims_2027.seats = 10;
+
+        let lic_2026 = SignedLicense::sign_with_key(&claims_2026, &sk_2026, "k-2026").unwrap();
+        let lic_2027 = SignedLicense::sign_with_key(&claims_2027, &sk_2027, "k-2027").unwrap();
+
+        assert_eq!(ring.verify_signed(&lic_2026, now).unwrap(), claims_2026);
+        assert_eq!(
+            ring.verify_text(&lic_2026.to_license_text(), now).unwrap(),
+            claims_2026
+        );
+        assert_eq!(ring.verify_signed(&lic_2027, now).unwrap(), claims_2027);
+        assert_eq!(
+            ring.verify_text(&lic_2027.to_license_text(), now).unwrap(),
+            claims_2027
+        );
+
+        // Reject unknown key_id
+        let lic_unknown =
+            SignedLicense::sign_with_key(&claims_2026, &sk_unknown, "k-2028").unwrap();
+        assert_eq!(
+            ring.verify_signed(&lic_unknown, now).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+        assert_eq!(
+            ring.verify_text(&lic_unknown.to_license_text(), now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Reject tampered key_id mismatch (signed with k-2026 claiming k-2027)
+        let tampered_key_id = SignedLicense {
+            key_id: "k-2027".to_owned(),
+            ..lic_2026.clone()
+        };
+        assert_eq!(
+            ring.verify_signed(&tampered_key_id, now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+        assert_eq!(
+            ring.verify_text(&tampered_key_id.to_license_text(), now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Reject invalid key_id syntax
+        assert_eq!(
+            ring.register_key("bad.key", vk_2026).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+        let bad_key_id_signed = SignedLicense {
+            key_id: String::new(),
+            ..lic_2026.clone()
+        };
+        assert_eq!(
+            ring.verify_signed(&bad_key_id_signed, now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Reject expired license
+        let expired_claims = sample_claims(Edition::Pro, Some(now - Duration::seconds(5)));
+        let expired_lic =
+            SignedLicense::sign_with_key(&expired_claims, &sk_2026, "k-2026").unwrap();
+        let exp_err = ring.verify_signed(&expired_lic, now).unwrap_err();
+        assert_eq!(exp_err.code(), ErrorCode::InvalidLicense);
+        assert!(exp_err.to_string().contains("expired"));
+        assert_eq!(
+            ring.verify_text(&expired_lic.to_license_text(), now)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Removing k-2026 invalidates its licenses while keeping k-2027 active
+        assert_eq!(ring.remove_key("k-2026"), Some(vk_2026));
+        assert_eq!(ring.remove_key("k-2026"), None);
+        assert_eq!(ring.len(), 1);
+        assert_eq!(ring.key_ids(), vec!["k-2027"]);
+        assert_eq!(
+            ring.verify_signed(&lic_2026, now).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+        assert_eq!(ring.verify_signed(&lic_2027, now).unwrap(), claims_2027);
+    }
+
+    #[test]
+    fn key_ring_register_key_b64_valid_replacement_and_invalid_inputs() {
+        let sk1 = test_signing_key(31);
+        let vk1 = sk1.verifying_key();
+        let vk1_b64 = URL_SAFE_NO_PAD.encode(vk1.to_bytes());
+
+        let sk2 = test_signing_key(32);
+        let vk2 = sk2.verifying_key();
+        let vk2_b64 = URL_SAFE_NO_PAD.encode(vk2.to_bytes());
+
+        let mut ring = LicenseKeyRing::new();
+        ring.register_key_b64("k-b64", &vk1_b64).unwrap();
+        assert_eq!(ring.get_key("k-b64"), Some(&vk1));
+
+        let now = Utc::now();
+        let claims = sample_claims(Edition::CloudHybrid, None);
+        let lic1 = SignedLicense::sign_with_key(&claims, &sk1, "k-b64").unwrap();
+        assert_eq!(ring.verify_signed(&lic1, now).unwrap(), claims);
+
+        // Re-registering the same key_id replaces the verifying key
+        ring.register_key_b64("k-b64", &vk2_b64).unwrap();
+        assert_eq!(ring.get_key("k-b64"), Some(&vk2));
+        assert_eq!(
+            ring.verify_signed(&lic1, now).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+        let lic2 = SignedLicense::sign_with_key(&claims, &sk2, "k-b64").unwrap();
+        assert_eq!(ring.verify_signed(&lic2, now).unwrap(), claims);
+
+        // Invalid base64 syntax
+        assert_eq!(
+            ring.register_key_b64("k-bad-b64", "not!valid!base64")
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Empty / wrong-length byte payloads
+        assert_eq!(
+            ring.register_key_b64("k-empty", "").unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+        assert_eq!(
+            ring.register_key_b64("k-short", &URL_SAFE_NO_PAD.encode([7u8; 16]))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+        assert_eq!(
+            ring.register_key_b64("k-long", &URL_SAFE_NO_PAD.encode([7u8; 33]))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Invalid compressed Edwards25519 point (32 bytes that do not decompress to a curve point)
+        let mut invalid_point = None;
+        for byte in 0u8..=u8::MAX {
+            let mut candidate = [0u8; 32];
+            candidate[0] = byte;
+            if VerifyingKey::from_bytes(&candidate).is_err() {
+                invalid_point = Some(candidate);
+                break;
+            }
+        }
+        let invalid_point = invalid_point.expect("non-curve 32-byte value must exist");
+        assert_eq!(
+            ring.register_key_b64("k-nonpoint", &URL_SAFE_NO_PAD.encode(invalid_point))
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Valid key bytes with invalid key_id
+        assert_eq!(
+            ring.register_key_b64("bad/id", &vk1_b64)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+    }
+
+    #[test]
+    fn save_and_load_license_file_roundtrip_permissions_and_tightening() {
+        let temp_dir = TempTestDir::new();
+        let license_path = temp_dir
+            .path()
+            .join("nested")
+            .join("config")
+            .join("license.key");
+
+        let sk = test_signing_key(55);
+        let vk = sk.verifying_key();
+        let now = Utc::now();
+        let claims = sample_claims(Edition::Pro, Some(now + Duration::days(365)));
+        let signed = SignedLicense::sign_with_key(&claims, &sk, "k-file").unwrap();
+
+        let mut ring = LicenseKeyRing::new();
+        ring.register_key("k-file", vk).unwrap();
+
+        // Save into non-existent nested directory
+        save_license_file(&license_path, &signed).unwrap();
+        assert!(license_path.exists());
+
+        let raw = fs::read_to_string(&license_path).unwrap();
+        assert!(raw.starts_with("SAHASRA-LIC-V1.k-file."));
+        assert!(raw.ends_with('\n'));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&license_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Load back and verify with LicenseKeyRing
+        let loaded = load_license_file(&license_path).unwrap();
+        assert_eq!(loaded, signed);
+        assert_eq!(ring.verify_signed(&loaded, now).unwrap(), claims);
+
+        // Overwriting an existing looser-permission (0o644) file tightens it back to 0o600
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let loose_path = temp_dir.path().join("existing-loose.key");
+            fs::write(&loose_path, "stale-placeholder\n").unwrap();
+            fs::set_permissions(&loose_path, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                fs::metadata(&loose_path).unwrap().permissions().mode() & 0o777,
+                0o644
+            );
+
+            save_license_file(&loose_path, &signed).unwrap();
+            let tightened_mode = fs::metadata(&loose_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(tightened_mode, 0o600);
+            assert_eq!(load_license_file(&loose_path).unwrap(), signed);
+        }
+    }
+
+    #[test]
+    fn license_file_rejects_missing_oversized_corrupted_and_invalid_envelope() {
+        let temp_dir = TempTestDir::new();
+        fs::create_dir_all(temp_dir.path()).unwrap();
+
+        // Missing file
+        let missing = temp_dir.path().join("does-not-exist.key");
+        assert_eq!(
+            load_license_file(&missing).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Oversized file (> MAX_LICENSE_FILE_BYTES)
+        let oversized = temp_dir.path().join("oversized.key");
+        let oversized_len = usize::try_from(MAX_LICENSE_FILE_BYTES).unwrap() + 1;
+        fs::write(&oversized, vec![b'A'; oversized_len]).unwrap();
+        let oversized_err = load_license_file(&oversized).unwrap_err();
+        assert_eq!(oversized_err.code(), ErrorCode::InvalidLicense);
+        assert!(
+            oversized_err
+                .to_string()
+                .contains("exceeds maximum allowed size")
+        );
+
+        // Corrupted UTF-8 text content
+        let corrupted = temp_dir.path().join("corrupted.key");
+        fs::write(&corrupted, "CORRUPTED-CONTENT-WITHOUT-PREFIX\n").unwrap();
+        assert_eq!(
+            load_license_file(&corrupted).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Non-UTF-8 binary content
+        let binary = temp_dir.path().join("binary.key");
+        fs::write(&binary, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+        assert_eq!(
+            load_license_file(&binary).unwrap_err().code(),
+            ErrorCode::InvalidLicense
+        );
+
+        // Saving an invalid SignedLicense envelope fails before creating the file
+        let bad_path = temp_dir.path().join("should-not-exist.key");
+        let bad_signed = SignedLicense {
+            payload_b64: "abc".to_owned(),
+            signature_b64: "def".to_owned(),
+            key_id: "invalid.key.id".to_owned(),
+        };
+        assert_eq!(
+            save_license_file(&bad_path, &bad_signed)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidLicense
+        );
+        assert!(!bad_path.exists());
     }
 }

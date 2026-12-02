@@ -6,11 +6,15 @@ pub mod config;
 pub mod domain;
 pub mod error;
 pub mod ext;
+pub mod fleet;
 pub mod protocol;
+pub mod rbac;
 
 pub use commercial::{
-    CommercialFeature, Edition, EntitlementDecision, EntitlementGate, LICENSE_TEXT_PREFIX,
-    LicenseClaims, LicenseStatusResponse, SignedLicense,
+    CommercialFeature, DEFAULT_LICENSE_KEY_ID, DEFAULT_LICENSE_VERIFYING_KEY_BYTES, Edition,
+    EntitlementDecision, EntitlementGate, LICENSE_TEXT_PREFIX, LicenseClaims, LicenseKeyRing,
+    LicenseStatusResponse, MAX_LICENSE_FILE_BYTES, SignedLicense, load_license_file,
+    save_license_file,
 };
 pub use config::{
     AuditLogLevel, CURRENT_SCHEMA_VERSION, EnclaveConfig, EnclaveSection, EngineSection,
@@ -28,8 +32,16 @@ pub use ext::{
     OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction, PolicyDecision,
     PolicyEnforcementHook,
 };
+pub use fleet::{
+    CloudNodeHealth, CloudNodeSpec, CloudOverflowScheduler, FleetPlacementDecision, FleetSnapshot,
+};
 pub use protocol::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, CreateHandRequest, DaemonEvent,
     HealthResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
     SwarmRunStatus, SwarmTaskResult, SwarmTaskState, TakeoverRequest,
+};
+pub use rbac::{
+    ApiTokenRecord, BearerTokenAuthProvider, RbacPermission, RbacPolicyHook, RbacRole, ct_eq,
+    required_permission_for_action, resolve_highest_role, sha256_bytes, sha256_hex,
+    try_resolve_highest_role,
 };
