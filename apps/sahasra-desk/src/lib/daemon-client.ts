@@ -16,11 +16,16 @@ import type {
   EnclavePolicy,
   EnclaveProxyStatusDto,
   EngineMode,
+  GovernorEvictionCandidateDto,
+  GovernorWatermark,
   HandKind,
   HandState,
   HandSummary,
   HealthResponse,
   HibernateResultDto,
+  HumanInputKind,
+  HumanInputRequestDto,
+  HumanInputResponseDto,
   InteractionMode,
   LicenseStatusResponse,
   MigrationReportDto,
@@ -30,7 +35,13 @@ import type {
   MultiCursorTargetPreview,
   PauseReason,
   RamBudgetSummary,
+  RamGovernorEnforceRequestDto,
+  RamGovernorEnforceResponseDto,
+  RamGovernorStatusDto,
   ResumeResult,
+  ScreencastFormat,
+  ScreencastSubscribeOptions,
+  ScreencastWireFrameDto,
   StartDagRunRequestDto,
   SwarmRunDto,
   SwarmRunRequestDto,
@@ -39,12 +50,19 @@ import type {
 } from '../types/control-plane';
 import {
   buildLicenseStatus,
+  computeDemoGovernorStatus,
   computeDemoHealth,
+  DEFAULT_GOVERNOR_CRITICAL_PCT,
+  DEFAULT_GOVERNOR_HYSTERESIS_PCT,
+  DEFAULT_GOVERNOR_LIMIT_MB,
+  DEFAULT_GOVERNOR_WARN_PCT,
   DEMO_ENCLAVE_TEMPLATE_VARS,
+  type DemoScreencastInputFeedback,
   INITIAL_DEMO_AUDIT_RECORDS,
   INITIAL_DEMO_DAG_RUNS,
   INITIAL_DEMO_ENCLAVE_PROXIES,
   INITIAL_DEMO_HANDS,
+  renderDemoScreencastSvgBase64,
 } from '../data/demo-fixtures';
 
 export interface DaemonClientConfig {
@@ -1671,6 +1689,603 @@ function buildUpstreamPreview(
   return lines.length > 0 ? lines.join('\n') : null;
 }
 
+function estimateBase64ByteLength(b64: string): number {
+  if (!b64) {
+    return 0;
+  }
+  const padding = b64.endsWith('==') ? 2 : b64.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((b64.length * 3) / 4) - padding);
+}
+
+function normalizeScreencastFormat(raw: unknown): ScreencastFormat {
+  const value = String(raw ?? 'jpeg')
+    .trim()
+    .toLowerCase();
+  if (value === 'png') {
+    return 'png';
+  }
+  if (value === 'webp') {
+    return 'webp';
+  }
+  if (value === 'svg' || value === 'svg+xml') {
+    return 'svg';
+  }
+  return 'jpeg';
+}
+
+function createRollingFpsTracker(
+  windowMs = 1500,
+  maxSamples = 15
+): (sampleTimeMs: number, fallbackFps: number) => number {
+  const timestamps: number[] = [];
+
+  return (sampleTimeMs: number, fallbackFps: number): number => {
+    timestamps.push(sampleTimeMs);
+    const cutoff = sampleTimeMs - windowMs;
+    while (timestamps.length > 1 && (timestamps[0] ?? sampleTimeMs) < cutoff) {
+      timestamps.shift();
+    }
+    while (timestamps.length > maxSamples) {
+      timestamps.shift();
+    }
+
+    if (timestamps.length < 2) {
+      return Number(Math.max(0.1, fallbackFps).toFixed(1));
+    }
+    const oldest = timestamps[0] ?? sampleTimeMs;
+    const newest = timestamps[timestamps.length - 1] ?? sampleTimeMs;
+    const elapsedMs = newest - oldest;
+    if (elapsedMs < 1) {
+      return Number(Math.max(0.1, fallbackFps).toFixed(1));
+    }
+    const computed = ((timestamps.length - 1) * 1000) / elapsedMs;
+    return Number(Math.min(120, Math.max(0.1, computed)).toFixed(1));
+  };
+}
+
+function parseScreencastWsFrame(
+  raw: unknown,
+  defaultHandId: string,
+  defaultFpsTarget: number,
+  nextSeq: () => number,
+  computeFps: () => number
+): ScreencastWireFrameDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+
+  let payload: Record<string, unknown>;
+  if (
+    (raw.type === 'screencast.frame' || raw.type === 'screencast_frame') &&
+    isRecord(raw.payload)
+  ) {
+    payload = raw.payload;
+  } else if (
+    typeof raw.type === 'string' &&
+    raw.type !== 'screencast.frame' &&
+    raw.type !== 'screencast_frame' &&
+    !('data_base64' in raw) &&
+    !('data_b64' in raw) &&
+    !('data' in raw)
+  ) {
+    return null;
+  } else {
+    payload = raw;
+  }
+
+  const dataBase64 =
+    nonEmptyStringOrNull(payload.data_base64) ??
+    nonEmptyStringOrNull(payload.data_b64) ??
+    nonEmptyStringOrNull(payload.data);
+  if (!dataBase64) {
+    return null;
+  }
+
+  const handId =
+    nonEmptyStringOrNull(payload.hand_id) ??
+    nonEmptyStringOrNull(raw.hand_id) ??
+    defaultHandId;
+  const rawSeq = payload.seq ?? payload.frame_id ?? raw.seq ?? raw.frame_id;
+  const seq =
+    typeof rawSeq === 'number' && Number.isFinite(rawSeq)
+      ? Math.max(0, Math.round(rawSeq))
+      : nextSeq();
+  const format = normalizeScreencastFormat(payload.format ?? raw.format);
+  const width = Math.max(1, Math.round(finiteNumberOr(payload.width ?? raw.width, 1280)));
+  const height = Math.max(1, Math.round(finiteNumberOr(payload.height ?? raw.height, 720)));
+  const rawTimestampMs = payload.timestamp_ms ?? raw.timestamp_ms;
+  let timestampMs: number;
+  if (typeof rawTimestampMs === 'number' && Number.isFinite(rawTimestampMs)) {
+    timestampMs = Math.round(rawTimestampMs);
+  } else {
+    const isoCandidate =
+      nonEmptyStringOrNull(payload.timestamp) ??
+      nonEmptyStringOrNull(payload.ts) ??
+      nonEmptyStringOrNull(raw.timestamp) ??
+      nonEmptyStringOrNull(raw.ts);
+    const parsedIso = isoCandidate ? Date.parse(isoCandidate) : Number.NaN;
+    timestampMs = Number.isFinite(parsedIso) ? parsedIso : Date.now();
+  }
+  const fpsTarget = Math.max(
+    1,
+    Math.min(60, Math.round(finiteNumberOr(payload.fps_target ?? raw.fps_target, defaultFpsTarget)))
+  );
+  const byteLength =
+    typeof payload.byte_length === 'number' &&
+    Number.isFinite(payload.byte_length) &&
+    payload.byte_length >= 0
+      ? Math.round(payload.byte_length)
+      : estimateBase64ByteLength(dataBase64);
+
+  const frame: ScreencastWireFrameDto = {
+    hand_id: handId,
+    seq,
+    format,
+    data_base64: dataBase64,
+    width,
+    height,
+    timestamp_ms: timestampMs,
+    fps_target: fpsTarget,
+    measured_fps: computeFps(),
+    source: 'ws',
+    byte_length: byteLength,
+  };
+
+  const deviceScale = payload.device_scale ?? raw.device_scale;
+  if (typeof deviceScale === 'number' && Number.isFinite(deviceScale) && deviceScale > 0) {
+    frame.device_scale = deviceScale;
+  }
+
+  return frame;
+}
+
+function normalizeHumanInputKind(raw: unknown, fallback: HumanInputKind): HumanInputKind {
+  switch (String(raw ?? '').trim().toLowerCase()) {
+    case 'pointer':
+      return 'pointer';
+    case 'key':
+      return 'key';
+    default:
+      return fallback;
+  }
+}
+
+function normalizeInputDispatchedTo(
+  raw: unknown,
+  fallback: HumanInputResponseDto['dispatched_to']
+): HumanInputResponseDto['dispatched_to'] {
+  const value = String(raw ?? '').trim().toLowerCase();
+  if (value === 'cdp' || value === 'tauri_uds' || value === 'http' || value === 'demo') {
+    return value;
+  }
+  return fallback;
+}
+
+function normalizeHumanInputResponse(
+  raw: unknown,
+  handId: string,
+  fallbackKind: HumanInputKind,
+  defaultDispatchedTo: HumanInputResponseDto['dispatched_to'],
+  measuredRttMs: number
+): HumanInputResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const rttMs =
+    typeof raw.rtt_ms === 'number' && Number.isFinite(raw.rtt_ms) && raw.rtt_ms >= 0
+      ? Number(raw.rtt_ms.toFixed(1))
+      : Math.max(0.1, Number(measuredRttMs.toFixed(1)));
+
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? handId,
+    accepted: typeof raw.accepted === 'boolean' ? raw.accepted : true,
+    kind: normalizeHumanInputKind(raw.kind, fallbackKind),
+    rtt_ms: rttMs,
+    dispatched_to: normalizeInputDispatchedTo(raw.dispatched_to, defaultDispatchedTo),
+    timestamp: nonEmptyStringOrNull(raw.timestamp) ?? new Date().toISOString(),
+    error: raw.error === null ? null : nonEmptyStringOrNull(raw.error),
+  };
+}
+
+function formatHumanInputSummary(
+  handId: string,
+  input: HumanInputRequestDto,
+  result: HumanInputResponseDto
+): string {
+  const suffix = `[${result.dispatched_to}, ${result.rtt_ms.toFixed(1)}ms]`;
+  if (input.kind === 'pointer') {
+    if (input.event === 'wheel') {
+      return `${handId} · human pointer wheel (dx=${Math.round(input.delta_x ?? 0)}, dy=${Math.round(input.delta_y ?? 0)}) ${suffix}`;
+    }
+    const buttonPart = input.button && input.button !== 'none' ? ` ${input.button}` : '';
+    return `${handId} · human pointer ${input.event}${buttonPart} (${Math.round(input.x)}, ${Math.round(input.y)}) ${suffix}`;
+  }
+  if (input.event === 'char') {
+    const snippet = (input.text ?? input.key).slice(0, 24);
+    return `${handId} · human key char "${snippet}" ${suffix}`;
+  }
+  return `${handId} · human key ${input.event} ${input.key || input.code || 'key'} ${suffix}`;
+}
+
+function normalizeGovernorWatermark(raw: unknown): GovernorWatermark | null {
+  const value = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (value === 'normal') {
+    return 'normal';
+  }
+  if (value === 'warn' || value === 'warning' || value === 'soft') {
+    return 'warn';
+  }
+  if (value === 'critical' || value === 'hard' || value === 'danger') {
+    return 'critical';
+  }
+  return null;
+}
+
+function normalizeGovernorCandidate(
+  raw: unknown,
+  fallbackIndex: number
+): GovernorEvictionCandidateDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const handId =
+    nonEmptyStringOrNull(raw.hand_id) ??
+    nonEmptyStringOrNull(raw.id) ??
+    `h${fallbackIndex + 1}`;
+  const state = normalizeHandState(raw.state ?? 'Running');
+  const pinned = Boolean(raw.pinned);
+  const inTakeover = Boolean(raw.in_takeover);
+  const eligible =
+    typeof raw.eligible === 'boolean'
+      ? raw.eligible
+      : !pinned && !inTakeover && (state === 'Running' || state === 'Paused');
+
+  const candidate: GovernorEvictionCandidateDto = {
+    hand_id: handId,
+    state,
+    rss_mb: Math.max(0, Math.round(finiteNumberOr(raw.rss_mb, 0))),
+    last_active_at:
+      nonEmptyStringOrNull(raw.last_active_at) ??
+      nonEmptyStringOrNull(raw.updated_at) ??
+      new Date().toISOString(),
+    pinned,
+    in_takeover: inTakeover,
+    eligible,
+    reason:
+      raw.reason === null
+        ? null
+        : (nonEmptyStringOrNull(raw.reason) ??
+          (inTakeover
+            ? 'Protected: active human takeover'
+            : pinned
+              ? 'Protected: pinned hand'
+              : null)),
+  };
+
+  const name = nonEmptyStringOrNull(raw.name);
+  if (name) {
+    candidate.name = name;
+  }
+  const enclave = nonEmptyStringOrNull(raw.enclave);
+  if (enclave) {
+    candidate.enclave = enclave;
+  }
+
+  return candidate;
+}
+
+function normalizeGovernorStatus(
+  raw: unknown,
+  hands?: HandSummary[]
+): RamGovernorStatusDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const budget = isRecord(raw.ram_budget) ? raw.ram_budget : {};
+  const sample = isRecord(raw.sample) ? raw.sample : {};
+
+  const usedMb = Math.max(
+    0,
+    Math.round(
+      finiteNumberOr(
+        raw.used_mb ?? raw.total_rss_mb ?? sample.total_tracked_rss_mb ?? budget.used_mb,
+        0
+      )
+    )
+  );
+  const limitMb = Math.max(
+    1,
+    Math.round(
+      finiteNumberOr(
+        raw.limit_mb ?? raw.max_ram_mb ?? raw.ram_budget_mb ?? budget.limit_mb,
+        DEFAULT_GOVERNOR_LIMIT_MB
+      )
+    )
+  );
+  const softRatioPct =
+    typeof raw.soft_watermark_ratio === 'number' && Number.isFinite(raw.soft_watermark_ratio)
+      ? raw.soft_watermark_ratio * 100
+      : typeof budget.soft_watermark_ratio === 'number' &&
+          Number.isFinite(budget.soft_watermark_ratio)
+        ? budget.soft_watermark_ratio * 100
+        : undefined;
+  const hardRatioPct =
+    typeof raw.hard_watermark_ratio === 'number' && Number.isFinite(raw.hard_watermark_ratio)
+      ? raw.hard_watermark_ratio * 100
+      : typeof budget.hard_watermark_ratio === 'number' &&
+          Number.isFinite(budget.hard_watermark_ratio)
+        ? budget.hard_watermark_ratio * 100
+        : undefined;
+
+  const warnThresholdPct = Math.max(
+    1,
+    Math.min(
+      99,
+      Math.round(
+        finiteNumberOr(raw.warn_threshold_pct ?? softRatioPct, DEFAULT_GOVERNOR_WARN_PCT)
+      )
+    )
+  );
+  const criticalThresholdPct = Math.max(
+    warnThresholdPct + 1,
+    Math.min(
+      100,
+      Math.round(
+        finiteNumberOr(
+          raw.critical_threshold_pct ?? hardRatioPct,
+          DEFAULT_GOVERNOR_CRITICAL_PCT
+        )
+      )
+    )
+  );
+  const hysteresisPct = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.hysteresis_pct, DEFAULT_GOVERNOR_HYSTERESIS_PCT))
+  );
+
+  const utilizationPct =
+    typeof raw.utilization_pct === 'number' && Number.isFinite(raw.utilization_pct)
+      ? Number(Math.max(0, raw.utilization_pct).toFixed(1))
+      : Number(((usedMb / limitMb) * 100).toFixed(1));
+
+  const watermark: GovernorWatermark =
+    normalizeGovernorWatermark(raw.watermark ?? budget.watermark) ??
+    (utilizationPct >= criticalThresholdPct
+      ? 'critical'
+      : utilizationPct >= warnThresholdPct
+        ? 'warn'
+        : 'normal');
+  const previousWatermark = normalizeGovernorWatermark(raw.previous_watermark) ?? undefined;
+
+  const targetMb = Math.max(0, Math.floor((limitMb * warnThresholdPct - 1) / 100));
+  const overshootMb =
+    typeof raw.overshoot_mb === 'number' && Number.isFinite(raw.overshoot_mb)
+      ? Math.max(0, Math.round(raw.overshoot_mb))
+      : usedMb > targetMb
+        ? usedMb - targetMb
+        : 0;
+  const overshootPct =
+    typeof raw.overshoot_pct === 'number' && Number.isFinite(raw.overshoot_pct)
+      ? Math.max(0, Number(raw.overshoot_pct.toFixed(1)))
+      : Math.max(0, Number((utilizationPct - warnThresholdPct).toFixed(1)));
+
+  const recommendedEvictions = Array.isArray(raw.recommended_evictions)
+    ? raw.recommended_evictions
+        .map((entry) => String(entry).trim())
+        .filter((entry) => entry.length > 0)
+    : [];
+
+  let candidates: GovernorEvictionCandidateDto[] = Array.isArray(raw.candidates)
+    ? raw.candidates
+        .map((entry, idx) => normalizeGovernorCandidate(entry, idx))
+        .filter((entry): entry is GovernorEvictionCandidateDto => entry !== null)
+    : [];
+
+  // Enrich UI candidate table when live daemon returns the compact canonical /v1/governor/status
+  if (candidates.length === 0) {
+    if (hands && hands.length > 0) {
+      candidates = computeDemoGovernorStatus(hands, {
+        limitMb,
+        warnPct: warnThresholdPct,
+        criticalPct: criticalThresholdPct,
+        hysteresisPct,
+      }).candidates;
+    } else if (recommendedEvictions.length > 0) {
+      const nowIso = new Date().toISOString();
+      candidates = recommendedEvictions.map((handId) => ({
+        hand_id: handId,
+        state: 'Running',
+        rss_mb: 0,
+        last_active_at: nowIso,
+        pinned: false,
+        in_takeover: false,
+        eligible: true,
+        reason: null,
+      }));
+    }
+  }
+
+  const protectedHands = Array.isArray(raw.protected_hands)
+    ? raw.protected_hands
+        .map((entry) => String(entry).trim())
+        .filter((entry) => entry.length > 0)
+    : candidates
+        .filter((candidate) => candidate.in_takeover || candidate.pinned)
+        .map((candidate) => candidate.hand_id);
+
+  const fallbackActiveHands = candidates.filter(
+    (c) => c.state === 'Running' || c.state === 'Paused' || c.state === 'Starting'
+  ).length;
+  const activeHands = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.active_hands, fallbackActiveHands))
+  );
+  const hibernatedHands = Math.max(0, Math.round(finiteNumberOr(raw.hibernated_hands, 0)));
+
+  const status: RamGovernorStatusDto = {
+    watermark,
+    used_mb: usedMb,
+    limit_mb: limitMb,
+    utilization_pct: utilizationPct,
+    overshoot_pct: overshootPct,
+    overshoot_mb: overshootMb,
+    active_hands: activeHands,
+    hibernated_hands: hibernatedHands,
+    recommended_evictions: recommendedEvictions,
+    warn_threshold_pct: warnThresholdPct,
+    critical_threshold_pct: criticalThresholdPct,
+    hysteresis_pct: hysteresisPct,
+    protected_hands: protectedHands,
+    candidates,
+    last_eviction_hand_id:
+      raw.last_eviction_hand_id === null
+        ? null
+        : (nonEmptyStringOrNull(raw.last_eviction_hand_id) ??
+          nonEmptyStringOrNull(budget.last_eviction_hand_id)),
+    sampled_at:
+      nonEmptyStringOrNull(raw.sampled_at) ??
+      nonEmptyStringOrNull(raw.timestamp) ??
+      new Date().toISOString(),
+  };
+
+  if (previousWatermark !== undefined) {
+    status.previous_watermark = previousWatermark;
+  }
+
+  return status;
+}
+
+function normalizeGovernorEnforceResponse(
+  raw: unknown,
+  dryRun: boolean,
+  forceTargetMb: number | null,
+  measuredEnforcementMs: number,
+  hands?: HandSummary[]
+): RamGovernorEnforceResponseDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+
+  const enforcedAt =
+    nonEmptyStringOrNull(raw.enforced_at) ??
+    nonEmptyStringOrNull(raw.timestamp) ??
+    new Date().toISOString();
+
+  const rawEvicted = Array.isArray(raw.evicted_hands)
+    ? raw.evicted_hands
+    : Array.isArray(raw.evicted_hand_ids)
+      ? raw.evicted_hand_ids
+      : [];
+  const evictedHands = rawEvicted
+    .map((entry) => String(entry).trim())
+    .filter((entry) => entry.length > 0);
+
+  const nestedStatus = isRecord(raw.status) ? normalizeGovernorStatus(raw.status, hands) : null;
+  const limitMb = Math.max(
+    1,
+    Math.round(
+      finiteNumberOr(
+        raw.limit_mb ?? raw.max_ram_mb ?? nestedStatus?.limit_mb,
+        DEFAULT_GOVERNOR_LIMIT_MB
+      )
+    )
+  );
+  const usedMbAfter = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.used_mb_after, nestedStatus?.used_mb ?? 0))
+  );
+  const usedMbBefore = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.used_mb_before, usedMbAfter))
+  );
+  const reclaimedMb = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.reclaimed_mb, Math.max(0, usedMbBefore - usedMbAfter)))
+  );
+  const overshootPct =
+    typeof raw.overshoot_pct === 'number' && Number.isFinite(raw.overshoot_pct)
+      ? Math.max(0, Number(raw.overshoot_pct.toFixed(1)))
+      : (nestedStatus?.overshoot_pct ??
+        Math.max(0, Number(((usedMbAfter / limitMb) * 100 - DEFAULT_GOVERNOR_WARN_PCT).toFixed(1))));
+  const enforcementMs =
+    typeof raw.enforcement_ms === 'number' &&
+    Number.isFinite(raw.enforcement_ms) &&
+    raw.enforcement_ms >= 0
+      ? Math.round(raw.enforcement_ms)
+      : Math.max(0, Math.round(measuredEnforcementMs));
+
+  const evictedSet = new Set(evictedHands);
+  const postHands = hands
+    ? hands.map((h) =>
+        evictedSet.has(h.hand_id)
+          ? { ...h, state: 'Hibernated' as HandState, rss_mb: 0 }
+          : h
+      )
+    : undefined;
+
+  const fallbackStatus =
+    nestedStatus ??
+    normalizeGovernorStatus(
+      {
+        used_mb: usedMbAfter,
+        limit_mb: limitMb,
+        overshoot_pct: overshootPct,
+        watermark: raw.watermark_after,
+        previous_watermark: raw.watermark_before,
+        protected_hands: Array.isArray(raw.skipped_hand_ids) ? raw.skipped_hand_ids : undefined,
+        last_eviction_hand_id:
+          evictedHands.length > 0 ? evictedHands[evictedHands.length - 1] : null,
+        sampled_at: enforcedAt,
+      },
+      postHands
+    );
+
+  if (!fallbackStatus) {
+    return null;
+  }
+
+  const watermarkAfter =
+    normalizeGovernorWatermark(raw.watermark_after) ?? fallbackStatus.watermark;
+  const watermarkBefore =
+    normalizeGovernorWatermark(raw.watermark_before) ??
+    fallbackStatus.previous_watermark ??
+    watermarkAfter;
+  const targetMb = Math.max(
+    0,
+    Math.round(
+      finiteNumberOr(
+        raw.target_mb,
+        forceTargetMb ??
+          Math.floor((limitMb * fallbackStatus.warn_threshold_pct - 1) / 100)
+      )
+    )
+  );
+  const skippedHandIds = Array.isArray(raw.skipped_hand_ids)
+    ? raw.skipped_hand_ids
+        .map((entry) => String(entry).trim())
+        .filter((entry) => entry.length > 0)
+    : [...fallbackStatus.protected_hands];
+
+  return {
+    watermark_before: watermarkBefore,
+    watermark_after: watermarkAfter,
+    used_mb_before: usedMbBefore,
+    used_mb_after: usedMbAfter,
+    limit_mb: limitMb,
+    overshoot_pct: overshootPct,
+    evicted_hands: evictedHands,
+    enforcement_ms: enforcementMs,
+    dry_run: typeof raw.dry_run === 'boolean' ? raw.dry_run : dryRun,
+    target_mb: targetMb,
+    skipped_hand_ids: skippedHandIds,
+    reclaimed_mb: reclaimedMb,
+    enforced_at: enforcedAt,
+    status: fallbackStatus,
+  };
+}
+
 interface DemoHandRuntimeTrack {
   state: HandState;
   engine_mode: EngineMode;
@@ -1678,6 +2293,11 @@ interface DemoHandRuntimeTrack {
   snapshot_rev: number;
   checkpoint_rev: number;
   url: string;
+}
+
+interface DemoHandInputTrack {
+  lastInput: DemoScreencastInputFeedback;
+  typedText: string;
 }
 
 export class DaemonControlClient {
@@ -1690,9 +2310,12 @@ export class DaemonControlClient {
   private demoHandCounter = 10;
   private demoDagCounter = 1;
   private demoProxyPortCounter = 49110;
+  private demoInputSeq = 0;
+  private demoLastEvictionHandId: string | null = null;
   private demoDagRuns: DagRunSummaryDto[];
   private demoEnclaveProxies: Map<string, EnclaveProxyStatusDto>;
   private demoHandState: Map<string, DemoHandRuntimeTrack>;
+  private demoInputState: Map<string, DemoHandInputTrack> = new Map();
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -3420,6 +4043,631 @@ export class DaemonControlClient {
       }
     }
     return Promise.all(unique.map((enclave) => this.getEnclaveProxyStatus(enclave)));
+  }
+
+  private recordDemoInput(
+    handId: string,
+    input: HumanInputRequestDto,
+    seq: number,
+    timestamp: string
+  ): void {
+    const prev = this.demoInputState.get(handId);
+    let typedText = prev?.typedText ?? '';
+    if (input.kind === 'key') {
+      if (input.event === 'char') {
+        const ch = input.text ?? input.key;
+        if (ch.length > 0) {
+          typedText = `${typedText}${ch}`.slice(-48);
+        }
+      } else if (input.event === 'down') {
+        if (input.key === 'Backspace') {
+          typedText = typedText.slice(0, -1);
+        } else if (input.key === 'Enter') {
+          typedText = `${typedText} ↵ `.slice(-48);
+        }
+      }
+    }
+
+    const x =
+      input.kind === 'pointer' && Number.isFinite(input.x)
+        ? Math.round(input.x)
+        : prev?.lastInput.x;
+    const y =
+      input.kind === 'pointer' && Number.isFinite(input.y)
+        ? Math.round(input.y)
+        : prev?.lastInput.y;
+
+    const lastInput: DemoScreencastInputFeedback = {
+      kind: input.kind,
+      event: input.event,
+      seq,
+      timestamp,
+    };
+    if (x !== undefined) {
+      lastInput.x = x;
+    }
+    if (y !== undefined) {
+      lastInput.y = y;
+    }
+    if (input.kind === 'pointer') {
+      if (typeof input.button === 'string') {
+        lastInput.button = input.button;
+      }
+      if (typeof input.delta_x === 'number' && Number.isFinite(input.delta_x)) {
+        lastInput.delta_x = input.delta_x;
+      }
+      if (typeof input.delta_y === 'number' && Number.isFinite(input.delta_y)) {
+        lastInput.delta_y = input.delta_y;
+      }
+    } else {
+      if (typeof input.key === 'string') {
+        lastInput.key = input.key;
+      }
+      if (typeof input.text === 'string') {
+        lastInput.text = input.text;
+      }
+    }
+
+    this.demoInputState.set(handId, { lastInput, typedText });
+  }
+
+  private startDemoScreencast(
+    handId: string,
+    targetFps: number,
+    quality: number,
+    profile: 'grid' | 'focus',
+    hand: ScreencastSubscribeOptions['hand'],
+    onFrame: (frame: ScreencastWireFrameDto) => void
+  ): () => void {
+    let unsubscribed = false;
+    let seq = 0;
+    let timer: ReturnType<typeof globalThis.setInterval> | null = null;
+    const trackFps = createRollingFpsTracker(1500, 15);
+
+    const emitFrame = () => {
+      if (unsubscribed) {
+        return;
+      }
+      seq += 1;
+      const measuredFps = trackFps(nowMs(), targetFps);
+      const trackedInput = this.demoInputState.get(handId);
+      const dataBase64 = renderDemoScreencastSvgBase64({
+        handId,
+        frameId: seq,
+        fps: targetFps,
+        quality,
+        profile,
+        hand,
+        lastInput: trackedInput?.lastInput ?? null,
+        typedText: trackedInput?.typedText ?? '',
+      });
+      const frame: ScreencastWireFrameDto = {
+        hand_id: handId,
+        seq,
+        format: 'svg',
+        data_base64: dataBase64,
+        width: 1280,
+        height: 720,
+        timestamp_ms: Date.now(),
+        fps_target: targetFps,
+        device_scale: 1,
+        measured_fps: measuredFps,
+        source: 'demo',
+        byte_length: estimateBase64ByteLength(dataBase64),
+      };
+
+      try {
+        onFrame(frame);
+      } catch {
+        // Isolate subscriber exceptions so interval teardown remains reliable.
+      }
+    };
+
+    emitFrame();
+
+    if (!unsubscribed) {
+      const intervalMs = Math.max(33, Math.round(1000 / targetFps));
+      timer = globalThis.setInterval(() => {
+        emitFrame();
+      }, intervalMs);
+    }
+
+    return () => {
+      if (unsubscribed) {
+        return;
+      }
+      unsubscribed = true;
+      if (timer !== null) {
+        globalThis.clearInterval(timer);
+        timer = null;
+      }
+    };
+  }
+
+  public subscribeScreencast(
+    handId: string,
+    opts: ScreencastSubscribeOptions,
+    onFrame: (frame: ScreencastWireFrameDto) => void
+  ): () => void {
+    const targetFps = Math.max(1, Math.min(30, Math.round(opts.fps ?? 24)));
+    const quality = Math.max(10, Math.min(100, Math.round(opts.quality ?? 70)));
+    const maxWidth = Math.max(64, Math.round(opts.max_width ?? 1280));
+    const maxHeight = Math.max(64, Math.round(opts.max_height ?? 720));
+    const profile: 'grid' | 'focus' = opts.profile ?? 'focus';
+
+    if (this._connectionMode === 'live-http' && typeof WebSocket !== 'undefined') {
+      const base = this.config.baseUrl.replace(/\/+$/, '');
+      const wsBase = base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
+      const trimmedToken = this.config.bearerToken.trim();
+      const tokenParam = trimmedToken ? `&token=${encodeURIComponent(trimmedToken)}` : '';
+      const wsUrl = `${wsBase}/v1/hands/${encodeURIComponent(handId)}/stream?fps=${targetFps}&quality=${quality}&max_width=${maxWidth}&max_height=${maxHeight}${tokenParam}`;
+
+      let socket: WebSocket;
+      try {
+        socket = new WebSocket(wsUrl);
+      } catch {
+        return this.startDemoScreencast(handId, targetFps, quality, profile, opts.hand, onFrame);
+      }
+
+      let unsubscribed = false;
+      let wsFrameSeq = 0;
+      const trackFps = createRollingFpsTracker(1500, 15);
+
+      socket.onmessage = (msgEvent: MessageEvent) => {
+        if (unsubscribed || typeof msgEvent.data !== 'string') {
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(msgEvent.data);
+        } catch {
+          return;
+        }
+
+        const frame = parseScreencastWsFrame(
+          parsed,
+          handId,
+          targetFps,
+          () => ++wsFrameSeq,
+          () => trackFps(nowMs(), targetFps)
+        );
+        if (!frame || unsubscribed) {
+          return;
+        }
+
+        const openState =
+          typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number'
+            ? WebSocket.OPEN
+            : 1;
+        if (
+          typeof socket.send === 'function' &&
+          (socket.readyState === openState || socket.readyState === 1)
+        ) {
+          try {
+            socket.send(
+              JSON.stringify({
+                type: 'screencast.ack',
+                seq: frame.seq,
+              })
+            );
+          } catch {
+            // Ignore ack send failures on closing sockets.
+          }
+        }
+
+        try {
+          onFrame(frame);
+        } catch {
+          // Isolate subscriber callback exceptions.
+        }
+      };
+
+      socket.onerror = () => {
+        // Errors are tolerated silently; teardown handles socket cleanup.
+      };
+
+      socket.onclose = () => {
+        if (!unsubscribed) {
+          socket.onmessage = null;
+        }
+      };
+
+      return () => {
+        if (unsubscribed) {
+          return;
+        }
+        unsubscribed = true;
+        socket.onmessage = null;
+        socket.onerror = null;
+        socket.onclose = null;
+        socket.onopen = null;
+        try {
+          socket.close();
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      };
+    }
+
+    return this.startDemoScreencast(handId, targetFps, quality, profile, opts.hand, onFrame);
+  }
+
+  public async sendHandInput(
+    handId: string,
+    input: HumanInputRequestDto
+  ): Promise<HumanInputResponseDto> {
+    const started = nowMs();
+    let result: HumanInputResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('send_hand_input', {
+            handId,
+            payload: input,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeHumanInputResponse(
+              unwrapped.data,
+              handId,
+              input.kind,
+              'tauri_uds',
+              nowMs() - started
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(handId)}/input`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(input),
+            }
+          );
+          result = normalizeHumanInputResponse(
+            resp,
+            handId,
+            input.kind,
+            'http',
+            nowMs() - started
+          );
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    const seq = ++this.demoInputSeq;
+    if (!result) {
+      const timestamp = new Date().toISOString();
+      const rttMs = Math.max(0.1, Number((nowMs() - started).toFixed(1)));
+      this.recordDemoInput(handId, input, seq, timestamp);
+      result = {
+        hand_id: handId,
+        accepted: true,
+        kind: input.kind,
+        rtt_ms: rttMs,
+        dispatched_to: 'demo',
+        timestamp,
+        error: null,
+      };
+    } else {
+      this.recordDemoInput(handId, input, seq, result.timestamp);
+    }
+
+    const isNoisyPointerMove = input.kind === 'pointer' && input.event === 'move';
+    if (!isNoisyPointerMove) {
+      this.emitEvent({
+        type: 'takeover.input',
+        category: 'takeover',
+        level: result.accepted ? 'info' : 'warn',
+        hand_id: handId,
+        summary: formatHumanInputSummary(handId, input, result),
+        payload:
+          input.kind === 'pointer'
+            ? {
+                hand_id: result.hand_id,
+                kind: result.kind,
+                event: input.event,
+                accepted: result.accepted,
+                dispatched_to: result.dispatched_to,
+                rtt_ms: result.rtt_ms,
+                x: input.x,
+                y: input.y,
+                button: input.button ?? null,
+                click_count: input.click_count ?? null,
+                delta_x: input.delta_x ?? null,
+                delta_y: input.delta_y ?? null,
+                error: result.error ?? null,
+              }
+            : {
+                hand_id: result.hand_id,
+                kind: result.kind,
+                event: input.event,
+                accepted: result.accepted,
+                dispatched_to: result.dispatched_to,
+                rtt_ms: result.rtt_ms,
+                key: input.key,
+                code: input.code ?? null,
+                text: input.text ?? null,
+                modifiers: input.modifiers ?? 0,
+                error: result.error ?? null,
+              },
+      });
+    }
+
+    return result;
+  }
+
+  private buildDemoHandsSnapshot(
+    hands?: HandSummary[],
+    syncInternalState = false
+  ): HandSummary[] {
+    if (hands) {
+      if (syncInternalState) {
+        for (const hand of hands) {
+          this.demoHandState.set(hand.hand_id, {
+            state: hand.state,
+            engine_mode: hand.engine_mode,
+            rss_mb: hand.rss_mb,
+            snapshot_rev: hand.snapshot_rev,
+            checkpoint_rev: hand.checkpoint_rev ?? hand.snapshot_rev,
+            url: hand.url,
+          });
+        }
+      }
+      return hands.map((hand) => ({ ...hand }));
+    }
+
+    return INITIAL_DEMO_HANDS.map((hand) => {
+      const tracked = this.demoHandState.get(hand.hand_id);
+      if (!tracked) {
+        return { ...hand };
+      }
+      return {
+        ...hand,
+        state: tracked.state,
+        engine_mode: tracked.engine_mode,
+        rss_mb: tracked.rss_mb,
+        snapshot_rev: tracked.snapshot_rev,
+        checkpoint_rev: tracked.checkpoint_rev,
+        url: tracked.url,
+      };
+    });
+  }
+
+  public async getGovernorStatus(hands?: HandSummary[]): Promise<RamGovernorStatusDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('governor_status');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            const normalized = normalizeGovernorStatus(unwrapped.data, hands);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo governor computation below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/governor/status`, this.config);
+          const normalized = normalizeGovernorStatus(resp, hands);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo governor computation below.
+        }
+      }
+    }
+
+    const effectiveHands = this.buildDemoHandsSnapshot(hands, Boolean(hands));
+    return computeDemoGovernorStatus(effectiveHands, {
+      lastEvictionHandId: this.demoLastEvictionHandId ?? undefined,
+    });
+  }
+
+  public async enforceRamGovernor(
+    req?: RamGovernorEnforceRequestDto
+  ): Promise<RamGovernorEnforceResponseDto> {
+    const started = nowMs();
+    const dryRun = Boolean(req?.dry_run);
+    const forceTargetMb =
+      typeof req?.force_target_mb === 'number' && Number.isFinite(req.force_target_mb)
+        ? Math.max(0, Math.round(req.force_target_mb))
+        : null;
+
+    let result: RamGovernorEnforceResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('enforce_ram_governor', {
+            dryRun,
+            forceTargetMb,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
+            result = normalizeGovernorEnforceResponse(
+              unwrapped.data,
+              dryRun,
+              forceTargetMb,
+              nowMs() - started,
+              req?.hands
+            );
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const body: Record<string, unknown> = {
+            dry_run: dryRun,
+            ...(forceTargetMb !== null ? { force_target_mb: forceTargetMb } : {}),
+          };
+          const resp = await fetchJson<unknown>(`${base}/v1/governor/enforce`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(body),
+          });
+          result = normalizeGovernorEnforceResponse(
+            resp,
+            dryRun,
+            forceTargetMb,
+            nowMs() - started,
+            req?.hands
+          );
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const workingHands = this.buildDemoHandsSnapshot(req?.hands, false);
+      const before = computeDemoGovernorStatus(workingHands, {
+        lastEvictionHandId: this.demoLastEvictionHandId ?? undefined,
+      });
+
+      const targetMb =
+        forceTargetMb !== null
+          ? Math.max(0, Math.min(before.limit_mb, forceTargetMb))
+          : Math.max(0, Math.floor((before.limit_mb * before.warn_threshold_pct - 1) / 100));
+      const targetReclaimMb = Math.max(0, before.used_mb - targetMb);
+
+      const skippedHandIds = before.candidates
+        .filter((candidate) => candidate.in_takeover || candidate.pinned)
+        .map((candidate) => candidate.hand_id);
+
+      const evictedHands: string[] = [];
+      let reclaimedMb = 0;
+
+      if (targetReclaimMb > 0) {
+        for (const candidate of before.candidates) {
+          if (!candidate.eligible || candidate.in_takeover || candidate.pinned) {
+            continue;
+          }
+          evictedHands.push(candidate.hand_id);
+          reclaimedMb += candidate.rss_mb;
+          if (reclaimedMb >= targetReclaimMb) {
+            break;
+          }
+        }
+      }
+
+      const enforcedAt = new Date().toISOString();
+      const evictedSet = new Set(evictedHands);
+      const afterHands: HandSummary[] = workingHands.map((hand) => {
+        if (!evictedSet.has(hand.hand_id)) {
+          return hand;
+        }
+        const nextCheckpoint = (hand.checkpoint_rev ?? hand.snapshot_rev) + 1;
+        return {
+          ...hand,
+          state: 'Hibernated',
+          rss_mb: 0,
+          checkpoint_rev: nextCheckpoint,
+          chromium_pid: null,
+          cursor: null,
+          last_action: 'evicted by RAM governor',
+          updated_at: enforcedAt,
+        };
+      });
+
+      const lastEvictedId =
+        evictedHands.length > 0 ? (evictedHands[evictedHands.length - 1] ?? null) : null;
+
+      if (!dryRun && evictedHands.length > 0) {
+        for (const hand of afterHands) {
+          if (!evictedSet.has(hand.hand_id)) {
+            continue;
+          }
+          this.demoHandState.set(hand.hand_id, {
+            state: 'Hibernated',
+            engine_mode: hand.engine_mode,
+            rss_mb: 0,
+            snapshot_rev: hand.snapshot_rev,
+            checkpoint_rev: hand.checkpoint_rev ?? hand.snapshot_rev + 1,
+            url: hand.url,
+          });
+        }
+        if (lastEvictedId) {
+          this.demoLastEvictionHandId = lastEvictedId;
+        }
+      }
+
+      const afterRaw = computeDemoGovernorStatus(afterHands, {
+        limitMb: before.limit_mb,
+        warnPct: before.warn_threshold_pct,
+        criticalPct: before.critical_threshold_pct,
+        hysteresisPct: before.hysteresis_pct,
+        lastEvictionHandId: lastEvictedId ?? this.demoLastEvictionHandId ?? undefined,
+      });
+
+      const afterStatus: RamGovernorStatusDto = {
+        ...afterRaw,
+        previous_watermark: before.watermark,
+        sampled_at: enforcedAt,
+      };
+
+      result = {
+        watermark_before: before.watermark,
+        watermark_after: afterStatus.watermark,
+        used_mb_before: before.used_mb,
+        used_mb_after: afterStatus.used_mb,
+        limit_mb: before.limit_mb,
+        overshoot_pct: afterStatus.overshoot_pct,
+        evicted_hands: evictedHands,
+        enforcement_ms: Math.max(0, Math.round(nowMs() - started)),
+        dry_run: dryRun,
+        target_mb: targetMb,
+        skipped_hand_ids: skippedHandIds,
+        reclaimed_mb: reclaimedMb,
+        enforced_at: enforcedAt,
+        status: afterStatus,
+      };
+    }
+
+    if (!result.dry_run && result.evicted_hands.length > 0) {
+      this.emitEvent({
+        type: 'budget.action_taken',
+        category: 'ram',
+        level: 'warn',
+        hand_id: result.evicted_hands[0] ?? null,
+        summary: `RAM governor evicted ${result.evicted_hands.length} LRU hand(s) (${result.evicted_hands.join(', ')}) · reclaimed ${result.reclaimed_mb} MiB (${result.used_mb_before}→${result.used_mb_after} MiB)`,
+        payload: {
+          used_mb: result.used_mb_after,
+          used_mb_before: result.used_mb_before,
+          limit_mb: result.limit_mb,
+          target_mb: result.target_mb,
+          overshoot_pct: result.overshoot_pct,
+          enforcement_ms: result.enforcement_ms,
+          ratio: Number((result.used_mb_after / Math.max(1, result.limit_mb)).toFixed(3)),
+          watermark: result.watermark_after === 'critical' ? 'hard' : 'soft',
+          watermark_before: result.watermark_before,
+          watermark_after: result.watermark_after,
+          affected_hands: result.evicted_hands,
+          skipped_hands: result.skipped_hand_ids,
+          reclaimed_mb: result.reclaimed_mb,
+          action: 'hibernate_idle',
+        },
+      });
+    }
+
+    return result;
   }
 }
 

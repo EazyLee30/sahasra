@@ -508,3 +508,136 @@ export interface EnclaveProxyStatusDto {
   last_checked_at: string;
   last_error?: string | null;
 }
+
+export type ScreencastFormat = 'jpeg' | 'png' | 'webp' | 'svg';
+
+export type ScreencastQualityPreset = 'low' | 'balanced' | 'high';
+
+export interface ScreencastSubscribeOptions {
+  fps?: number;
+  quality?: number;
+  max_width?: number;
+  max_height?: number;
+  profile?: 'grid' | 'focus';
+  hand?: Pick<
+    HandSummary,
+    'hand_id' | 'name' | 'title' | 'url' | 'enclave' | 'policy' | 'engine_mode'
+  >;
+}
+
+/**
+ * Canonical v0.2.0-mvp ScreencastWireFrame (`GET /v1/hands/{id}/stream`)
+ * enriched with client-side rolling FPS and transport source metadata.
+ */
+export interface ScreencastWireFrameDto {
+  hand_id: string;
+  seq: number;
+  format: ScreencastFormat;
+  data_base64: string;
+  width: number;
+  height: number;
+  timestamp_ms: number;
+  fps_target: number;
+  measured_fps: number;
+  source: 'ws' | 'demo';
+  byte_length?: number;
+  device_scale?: number;
+}
+
+export type HumanPointerEvent = 'move' | 'down' | 'up' | 'wheel';
+
+export type HumanMouseButton = 'left' | 'middle' | 'right' | 'none';
+
+export type HumanKeyEvent = 'down' | 'up' | 'char';
+
+export interface HumanPointerInputRequestDto {
+  kind: 'pointer';
+  event: HumanPointerEvent;
+  x: number;
+  y: number;
+  button?: HumanMouseButton;
+  click_count?: number;
+  delta_x?: number;
+  delta_y?: number;
+}
+
+export interface HumanKeyInputRequestDto {
+  kind: 'key';
+  event: HumanKeyEvent;
+  key: string;
+  code?: string;
+  text?: string;
+  modifiers?: number;
+}
+
+export type HumanInputRequestDto = HumanPointerInputRequestDto | HumanKeyInputRequestDto;
+
+export type HumanInputKind = HumanInputRequestDto['kind'];
+
+export interface HumanInputResponseDto {
+  hand_id: string;
+  accepted: boolean;
+  kind: HumanInputKind;
+  rtt_ms: number;
+  dispatched_to: 'cdp' | 'tauri_uds' | 'http' | 'demo';
+  timestamp: string;
+  error?: string | null;
+}
+
+export type GovernorWatermark = 'normal' | 'warn' | 'critical';
+
+export interface GovernorEvictionCandidateDto {
+  hand_id: string;
+  name?: string;
+  enclave?: string;
+  state: HandState;
+  rss_mb: number;
+  last_active_at: string;
+  pinned: boolean;
+  in_takeover: boolean;
+  eligible: boolean;
+  reason?: string | null;
+}
+
+export interface RamGovernorStatusDto {
+  watermark: GovernorWatermark;
+  used_mb: number;
+  limit_mb: number;
+  utilization_pct: number;
+  overshoot_pct: number;
+  overshoot_mb: number;
+  active_hands: number;
+  hibernated_hands: number;
+  recommended_evictions: string[];
+  previous_watermark?: GovernorWatermark;
+  warn_threshold_pct: number;
+  critical_threshold_pct: number;
+  hysteresis_pct: number;
+  protected_hands: string[];
+  candidates: GovernorEvictionCandidateDto[];
+  last_eviction_hand_id?: string | null;
+  sampled_at: string;
+}
+
+export interface RamGovernorEnforceRequestDto {
+  dry_run?: boolean;
+  force_target_mb?: number | null;
+  hands?: HandSummary[];
+}
+
+export interface RamGovernorEnforceResponseDto {
+  watermark_before: GovernorWatermark;
+  watermark_after: GovernorWatermark;
+  used_mb_before: number;
+  used_mb_after: number;
+  limit_mb: number;
+  overshoot_pct: number;
+  evicted_hands: string[];
+  enforcement_ms: number;
+  dry_run: boolean;
+  target_mb: number;
+  skipped_hand_ids: string[];
+  reclaimed_mb: number;
+  enforced_at: string;
+  status: RamGovernorStatusDto;
+}

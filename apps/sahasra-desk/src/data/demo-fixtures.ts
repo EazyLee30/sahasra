@@ -5,10 +5,14 @@ import type {
   Edition,
   EnclaveProxyStatusDto,
   EntitlementCapability,
+  GovernorEvictionCandidateDto,
+  GovernorWatermark,
   HandSummary,
   HealthResponse,
+  HumanInputKind,
   LicenseStatusResponse,
   MultiCursorGroupDto,
+  RamGovernorStatusDto,
   SwarmRunDto,
   SwarmSummary,
 } from '../types/control-plane';
@@ -1075,3 +1079,421 @@ export const INITIAL_DEMO_ENCLAVE_PROXIES: Record<string, EnclaveProxyStatusDto>
     last_error: null,
   },
 };
+
+export const DEFAULT_GOVERNOR_LIMIT_MB = 2048;
+export const DEFAULT_GOVERNOR_WARN_PCT = 75;
+export const DEFAULT_GOVERNOR_CRITICAL_PCT = 85;
+export const DEFAULT_GOVERNOR_HYSTERESIS_PCT = 5;
+
+function compareIsoTimestamps(a: string, b: string): number {
+  const parsedA = Date.parse(a);
+  const parsedB = Date.parse(b);
+  if (Number.isFinite(parsedA) && Number.isFinite(parsedB) && parsedA !== parsedB) {
+    return parsedA - parsedB;
+  }
+  if (a < b) {
+    return -1;
+  }
+  if (a > b) {
+    return 1;
+  }
+  return 0;
+}
+
+export function computeDemoGovernorStatus(
+  hands: HandSummary[],
+  options?: {
+    limitMb?: number;
+    warnPct?: number;
+    criticalPct?: number;
+    hysteresisPct?: number;
+    lastEvictionHandId?: string | null;
+  }
+): RamGovernorStatusDto {
+  const limitMb = Math.max(1, Math.round(options?.limitMb ?? DEFAULT_GOVERNOR_LIMIT_MB));
+  const warnPct = Math.max(1, Math.min(99, Math.round(options?.warnPct ?? DEFAULT_GOVERNOR_WARN_PCT)));
+  const criticalPct = Math.max(
+    warnPct + 1,
+    Math.min(100, Math.round(options?.criticalPct ?? DEFAULT_GOVERNOR_CRITICAL_PCT))
+  );
+  const hysteresisPct = Math.max(
+    0,
+    Math.round(options?.hysteresisPct ?? DEFAULT_GOVERNOR_HYSTERESIS_PCT)
+  );
+
+  let usedMb = 0;
+  let activeHands = 0;
+  let hibernatedHands = 0;
+  const candidates: GovernorEvictionCandidateDto[] = [];
+
+  for (const hand of hands) {
+    if (hand.state === 'Hibernated') {
+      hibernatedHands += 1;
+      continue;
+    }
+    if (hand.state === 'Closed') {
+      continue;
+    }
+
+    const rssMb = Math.max(0, Math.round(hand.rss_mb));
+    usedMb += rssMb;
+
+    if (hand.state === 'Running' || hand.state === 'Paused' || hand.state === 'Starting') {
+      activeHands += 1;
+    }
+
+    if (hand.state === 'Running' || hand.state === 'Paused') {
+      const inTakeover =
+        hand.interaction_mode === 'takeover' ||
+        (hand.state === 'Paused' && hand.pause_reason === 'Takeover');
+      const pinned = false;
+      const eligible = !inTakeover && !pinned && (hand.state === 'Running' || hand.state === 'Paused');
+      candidates.push({
+        hand_id: hand.hand_id,
+        name: hand.name,
+        enclave: hand.enclave,
+        state: hand.state,
+        rss_mb: rssMb,
+        last_active_at: hand.updated_at,
+        pinned,
+        in_takeover: inTakeover,
+        eligible,
+        reason: inTakeover ? 'Protected: active human takeover' : null,
+      });
+    }
+  }
+
+  candidates.sort((left, right) => {
+    if (left.eligible !== right.eligible) {
+      return left.eligible ? -1 : 1;
+    }
+    const tsDiff = compareIsoTimestamps(left.last_active_at, right.last_active_at);
+    if (tsDiff !== 0) {
+      return tsDiff;
+    }
+    if (right.rss_mb !== left.rss_mb) {
+      return right.rss_mb - left.rss_mb;
+    }
+    return left.hand_id.localeCompare(right.hand_id);
+  });
+
+  const utilizationPct = Number(((usedMb / limitMb) * 100).toFixed(1));
+  const watermark: GovernorWatermark =
+    utilizationPct >= criticalPct ? 'critical' : utilizationPct >= warnPct ? 'warn' : 'normal';
+  const targetMb = Math.max(0, Math.floor((limitMb * warnPct - 1) / 100));
+  const overshootMb = usedMb > targetMb ? Math.max(0, usedMb - targetMb) : 0;
+  const overshootPct = Math.max(0, Number((utilizationPct - warnPct).toFixed(1)));
+
+  const protectedHands = candidates
+    .filter((candidate) => candidate.in_takeover || candidate.pinned)
+    .map((candidate) => candidate.hand_id);
+
+  const recommendedEvictions: string[] = [];
+  if (usedMb > targetMb) {
+    const targetReclaim = usedMb - targetMb;
+    let reclaimed = 0;
+    for (const candidate of candidates) {
+      if (!candidate.eligible) {
+        continue;
+      }
+      recommendedEvictions.push(candidate.hand_id);
+      reclaimed += candidate.rss_mb;
+      if (reclaimed >= targetReclaim) {
+        break;
+      }
+    }
+  }
+
+  const lastEvictionHandId =
+    options?.lastEvictionHandId !== undefined
+      ? options.lastEvictionHandId
+      : (hands.find((hand) => hand.state === 'Hibernated')?.hand_id ?? null);
+
+  return {
+    used_mb: usedMb,
+    limit_mb: limitMb,
+    utilization_pct: utilizationPct,
+    overshoot_pct: overshootPct,
+    overshoot_mb: overshootMb,
+    watermark,
+    previous_watermark: watermark,
+    warn_threshold_pct: warnPct,
+    critical_threshold_pct: criticalPct,
+    hysteresis_pct: hysteresisPct,
+    active_hands: activeHands,
+    hibernated_hands: hibernatedHands,
+    recommended_evictions: recommendedEvictions,
+    protected_hands: protectedHands,
+    candidates,
+    last_eviction_hand_id: lastEvictionHandId,
+    sampled_at: new Date().toISOString(),
+  };
+}
+
+export interface DemoScreencastInputFeedback {
+  kind: HumanInputKind;
+  event: string;
+  x?: number;
+  y?: number;
+  button?: string;
+  key?: string;
+  text?: string;
+  delta_x?: number;
+  delta_y?: number;
+  seq?: number;
+  timestamp?: string;
+}
+
+export interface DemoScreencastSvgOptions {
+  handId: string;
+  frameId: number;
+  fps?: number;
+  quality?: number;
+  profile?: 'grid' | 'focus';
+  hand?: Pick<
+    HandSummary,
+    'hand_id' | 'name' | 'title' | 'url' | 'enclave' | 'policy' | 'engine_mode'
+  >;
+  lastInput?: DemoScreencastInputFeedback | null;
+  typedText?: string;
+}
+
+interface NodeBufferStatic {
+  from: (input: string, encoding: string) => { toString: (encoding: string) => string };
+}
+
+function escapeXml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function truncateText(raw: string, maxLen: number): string {
+  if (raw.length <= maxLen) {
+    return raw;
+  }
+  return `${raw.slice(0, Math.max(0, maxLen - 1))}…`;
+}
+
+function encodeUtf8ToBase64(text: string): string {
+  const maybeBuffer = (globalThis as { Buffer?: NodeBufferStatic }).Buffer;
+  if (maybeBuffer && typeof maybeBuffer.from === 'function') {
+    return maybeBuffer.from(text, 'utf8').toString('base64');
+  }
+  const bytes = new TextEncoder().encode(text);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    let chunk = '';
+    for (let j = 0; j < slice.length; j += 1) {
+      chunk += String.fromCharCode(slice[j] ?? 0);
+    }
+    binary += chunk;
+  }
+  return btoa(binary);
+}
+
+export function renderDemoScreencastSvgBase64(options: DemoScreencastSvgOptions): string {
+  const fallbackHand = INITIAL_DEMO_HANDS.find((h) => h.hand_id === options.handId);
+  const handName = options.hand?.name ?? fallbackHand?.name ?? `Hand ${options.handId}`;
+  const handTitle = options.hand?.title ?? fallbackHand?.title ?? handName;
+  const handUrl = options.hand?.url ?? fallbackHand?.url ?? 'https://sahasra.local/takeover';
+  const enclave = options.hand?.enclave ?? fallbackHand?.enclave ?? 'default';
+  const policy = options.hand?.policy ?? fallbackHand?.policy ?? 'supervised';
+  const engineMode = (options.hand?.engine_mode ?? fallbackHand?.engine_mode ?? 'full').toUpperCase();
+
+  const frameId = Math.max(1, Math.round(options.frameId));
+  const fps = Math.max(1, Math.round(options.fps ?? 16));
+  const quality = Math.max(20, Math.min(100, Math.round(options.quality ?? 75)));
+  const profile = (options.profile ?? 'focus').toUpperCase();
+
+  // Animated telemetry waveform & scan progress pulse driven by frameId
+  const wavePoints: string[] = [];
+  const sampleCount = 34;
+  for (let i = 0; i < sampleCount; i += 1) {
+    const px = 88 + i * 21;
+    const phase = frameId * 0.42 + i * 0.55;
+    const amp = 18 * Math.sin(phase) + 9 * Math.cos(phase * 0.57 + 0.8);
+    const py = Math.round(456 + amp);
+    wavePoints.push(`${px},${py}`);
+  }
+  const progressPct = ((frameId * 7) % 100) / 100;
+  const progressWidth = Math.max(28, Math.round(714 * progressPct));
+  const pulseRadius = 5 + (frameId % 4);
+  const pulseOpacity = (0.85 - (frameId % 4) * 0.16).toFixed(2);
+
+  const lastInput = options.lastInput ?? null;
+  const hasPointer =
+    lastInput !== null &&
+    typeof lastInput.x === 'number' &&
+    Number.isFinite(lastInput.x) &&
+    typeof lastInput.y === 'number' &&
+    Number.isFinite(lastInput.y);
+  const pointerX = hasPointer ? Math.max(24, Math.min(1256, Math.round(lastInput.x!))) : 640;
+  const pointerY = hasPointer ? Math.max(88, Math.min(696, Math.round(lastInput.y!))) : 360;
+
+  let inputSummary = 'Awaiting live human pointer or keyboard input on Focus Canvas';
+  if (lastInput) {
+    const seqTag = typeof lastInput.seq === 'number' ? `#${lastInput.seq} ` : '';
+    if (lastInput.kind === 'key') {
+      if (lastInput.event === 'char') {
+        inputSummary = `${seqTag}KEY CHAR "${truncateText(lastInput.text ?? lastInput.key ?? '', 34)}"`;
+      } else {
+        inputSummary = `${seqTag}KEY ${lastInput.event.toUpperCase()} [${lastInput.key ?? 'key'}]`;
+      }
+    } else if (lastInput.event === 'wheel') {
+      inputSummary = `${seqTag}POINTER WHEEL (${pointerX}, ${pointerY}) dx=${Math.round(lastInput.delta_x ?? 0)} dy=${Math.round(lastInput.delta_y ?? 0)}`;
+    } else {
+      const btnSuffix =
+        lastInput.button && lastInput.button !== 'none' ? ` [${lastInput.button}]` : '';
+      inputSummary = `${seqTag}POINTER ${lastInput.event.toUpperCase()}${btnSuffix} at (${pointerX}, ${pointerY})`;
+    }
+  }
+
+  const typedPreview = options.typedText?.trim()
+    ? truncateText(options.typedText.trim(), 48)
+    : 'Focus viewport & type to stream keystrokes (Esc hands back control)';
+
+  const policyColor =
+    policy === 'human_only' ? '#ef5d6c' : policy === 'supervised' ? '#e6b85c' : '#2dd4a8';
+  const inputRingColor =
+    lastInput?.kind === 'pointer' && (lastInput.event === 'down' || lastInput.event === 'up')
+      ? '#e6b85c'
+      : '#2dd4a8';
+  const pointerTagLabel = lastInput
+    ? lastInput.kind === 'pointer'
+      ? `PTR ${lastInput.event.toUpperCase()}`
+      : `KEY ${lastInput.event.toUpperCase()}`
+    : 'PTR';
+
+  const safeHandId = escapeXml(options.handId);
+  const safeName = escapeXml(truncateText(handName, 26));
+  const safeTitle = escapeXml(truncateText(handTitle, 52));
+  const safeUrl = escapeXml(truncateText(handUrl, 68));
+  const safeEnclavePolicy = escapeXml(`${enclave} · ${policy}`);
+  const safeEngineMode = escapeXml(engineMode);
+  const safeInputSummary = escapeXml(truncateText(inputSummary, 74));
+  const safeTypedPreview = escapeXml(typedPreview);
+
+  const pointerOverlay = hasPointer
+    ? `
+  <g>
+    <circle cx="${pointerX}" cy="${pointerY}" r="24" fill="${inputRingColor}" fill-opacity="0.14" stroke="${inputRingColor}" stroke-width="1.5" stroke-dasharray="4 3"/>
+    <circle cx="${pointerX}" cy="${pointerY}" r="7" fill="${inputRingColor}" fill-opacity="0.92" stroke="#070a0f" stroke-width="2"/>
+    <line x1="${pointerX - 16}" y1="${pointerY}" x2="${pointerX - 9}" y2="${pointerY}" stroke="${inputRingColor}" stroke-width="1.5"/>
+    <line x1="${pointerX + 9}" y1="${pointerY}" x2="${pointerX + 16}" y2="${pointerY}" stroke="${inputRingColor}" stroke-width="1.5"/>
+    <line x1="${pointerX}" y1="${pointerY - 16}" x2="${pointerX}" y2="${pointerY - 9}" stroke="${inputRingColor}" stroke-width="1.5"/>
+    <line x1="${pointerX}" y1="${pointerY + 9}" x2="${pointerX}" y2="${pointerY + 16}" stroke="${inputRingColor}" stroke-width="1.5"/>
+    <rect x="${Math.min(1090, pointerX + 14)}" y="${Math.max(92, pointerY - 28)}" width="168" height="24" rx="5" fill="#0c121b" fill-opacity="0.94" stroke="${inputRingColor}" stroke-width="1"/>
+    <text x="${Math.min(1090, pointerX + 14) + 10}" y="${Math.max(92, pointerY - 28) + 16}" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">${escapeXml(pointerTagLabel)} ${pointerX},${pointerY}</text>
+  </g>`
+    : '';
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="720" viewBox="0 0 1280 720">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070a0f"/>
+      <stop offset="55%" stop-color="#0c121c"/>
+      <stop offset="100%" stop-color="#091018"/>
+    </linearGradient>
+    <linearGradient id="goldBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2dd4a8"/>
+      <stop offset="55%" stop-color="#e6b85c"/>
+      <stop offset="100%" stop-color="#f3d285"/>
+    </linearGradient>
+    <pattern id="obsGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#162131" stroke-width="1" stroke-opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <rect width="1280" height="720" fill="url(#bgGrad)"/>
+  <rect width="1280" height="720" fill="url(#obsGrid)"/>
+
+  <!-- Browser Chrome Header -->
+  <rect x="0" y="0" width="1280" height="68" fill="#0b1018" stroke="#1e2a3b" stroke-width="1"/>
+  <circle cx="28" cy="34" r="6" fill="#ef5d6c"/>
+  <circle cx="48" cy="34" r="6" fill="#e6b85c"/>
+  <circle cx="68" cy="34" r="6" fill="#2dd4a8"/>
+
+  <rect x="94" y="16" width="136" height="36" rx="8" fill="#111926" stroke="#283548" stroke-width="1"/>
+  <text x="110" y="39" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" font-weight="700">${safeHandId} · ${safeEngineMode}</text>
+
+  <rect x="244" y="16" width="600" height="36" rx="8" fill="#080d14" stroke="#243144" stroke-width="1"/>
+  <circle cx="264" cy="34" r="4.5" fill="#2dd4a8"/>
+  <text x="278" y="39" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">${safeUrl}</text>
+
+  <rect x="858" y="16" width="212" height="36" rx="8" fill="#111926" stroke="${policyColor}" stroke-width="1.2"/>
+  <text x="872" y="39" fill="${policyColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">${safeEnclavePolicy}</text>
+
+  <rect x="1084" y="16" width="172" height="36" rx="8" fill="#131c2a" stroke="#2dd4a8" stroke-width="1"/>
+  <circle cx="1102" cy="34" r="${pulseRadius}" fill="#2dd4a8" fill-opacity="${pulseOpacity}"/>
+  <text x="1116" y="39" fill="#e2e8f0" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">FRAME #${frameId}</text>
+
+  <!-- Main Workspace Surface -->
+  <rect x="44" y="96" width="796" height="510" rx="14" fill="#0d1420" fill-opacity="0.92" stroke="#1e2c40" stroke-width="1.2"/>
+  <text x="74" y="142" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" letter-spacing="1.4" font-weight="700">SAHASRA LIVE FOCUS STREAM · ${profile} · ${fps} FPS · Q${quality}</text>
+  <text x="74" y="182" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="28" font-weight="700">${safeTitle}</text>
+  <text x="74" y="212" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="14">Hand: ${safeName} (${safeHandId}) · Zero-Restart Takeover Viewport (1280×720)</text>
+
+  <!-- Simulated Interactive App Cards -->
+  <rect x="74" y="238" width="352" height="122" rx="10" fill="#101a29" stroke="#233349" stroke-width="1"/>
+  <text x="94" y="268" fill="#2dd4a8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">DOM SESSION CHECKPOINT</text>
+  <text x="94" y="298" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="17" font-weight="600">Agent Queue Frozen · Same PID</text>
+  <text x="94" y="328" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Click, scroll, or type directly on canvas</text>
+
+  <rect x="444" y="238" width="366" height="122" rx="10" fill="#101a29" stroke="#2c3a50" stroke-width="1"/>
+  <text x="464" y="268" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">HUMAN INPUT BUFFER</text>
+  <rect x="464" y="284" width="326" height="44" rx="6" fill="#070c13" stroke="#314158" stroke-width="1"/>
+  <text x="478" y="311" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">${safeTypedPreview}</text>
+
+  <!-- Live Frame Waveform & Progress Bar -->
+  <rect x="74" y="382" width="736" height="148" rx="10" fill="#090f18" stroke="#1d2c40" stroke-width="1"/>
+  <text x="92" y="408" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="600">SYNTHETIC FRAME TELEMETRY PULSE · 1280×720 SVG</text>
+  <polyline points="${wavePoints.join(' ')}" fill="none" stroke="#2dd4a8" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <rect x="88" y="504" width="714" height="8" rx="4" fill="#162131"/>
+  <rect x="88" y="504" width="${progressWidth}" height="8" rx="4" fill="url(#goldBar)"/>
+
+  <!-- Action Buttons Preview inside Simulated Page -->
+  <rect x="74" y="546" width="168" height="38" rx="8" fill="#e6b85c"/>
+  <text x="106" y="570" fill="#070a0f" font-family="-apple-system, BlinkMacSystemFont, Segoe UI, sans-serif" font-size="13" font-weight="700">Approve &amp; Continue</text>
+  <rect x="256" y="546" width="144" height="38" rx="8" fill="#121e2e" stroke="#2dd4a8" stroke-width="1.2"/>
+  <text x="284" y="570" fill="#2dd4a8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">Inspect DOM</text>
+
+  <!-- Right Diagnostics Column -->
+  <rect x="864" y="96" width="372" height="510" rx="14" fill="#0b111b" fill-opacity="0.94" stroke="#1e2c40" stroke-width="1.2"/>
+  <text x="890" y="136" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">STREAM DIAGNOSTICS</text>
+
+  <rect x="890" y="156" width="320" height="78" rx="9" fill="#101826" stroke="#203047" stroke-width="1"/>
+  <text x="908" y="184" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">FRAME SEQUENCE</text>
+  <text x="908" y="216" fill="#f8fafc" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="22" font-weight="700">#${frameId} · ${fps} FPS</text>
+
+  <rect x="890" y="250" width="320" height="78" rx="9" fill="#101826" stroke="#203047" stroke-width="1"/>
+  <text x="908" y="278" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">ENCLAVE ISOLATION</text>
+  <text x="908" y="310" fill="${policyColor}" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="18" font-weight="700">${safeEnclavePolicy}</text>
+
+  <rect x="890" y="344" width="320" height="106" rx="9" fill="#101826" stroke="#203047" stroke-width="1"/>
+  <text x="908" y="372" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">POINTER COORDINATES</text>
+  <text x="908" y="404" fill="#2dd4a8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="20" font-weight="700">(${pointerX}, ${pointerY})</text>
+  <text x="908" y="432" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Viewport 1280×720 · DPR 1.0</text>
+
+  <rect x="890" y="466" width="320" height="118" rx="9" fill="#101826" stroke="#2a3a52" stroke-width="1"/>
+  <text x="908" y="494" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11" font-weight="700">DEMO SIMULATION BRIDGE</text>
+  <text x="908" y="522" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">Synthetic SVG frames mirror live</text>
+  <text x="908" y="542" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">WebSocket /v1/hands/{id}/stream</text>
+  <text x="908" y="562" fill="#2dd4a8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12">with real input echo &amp; RTT.</text>
+
+  <!-- Bottom Live Human Input Feedback Strip -->
+  <rect x="44" y="626" width="1192" height="58" rx="10" fill="#0b111b" stroke="#26364c" stroke-width="1.2"/>
+  <circle cx="72" cy="655" r="5.5" fill="#e6b85c"/>
+  <text x="90" y="660" fill="#e6b85c" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="700">LAST INPUT</text>
+  <text x="192" y="660" fill="#f1f5f9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13">${safeInputSummary}</text>
+  <text x="1080" y="660" fill="#2dd4a8" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12" font-weight="600">ESC → RESUME</text>
+  ${pointerOverlay}
+</svg>`;
+
+  return encodeUtf8ToBase64(svg);
+}

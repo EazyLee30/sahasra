@@ -3,8 +3,10 @@ import type {
   DaemonConnectionState,
   DataSourceMode,
   Edition,
+  GovernorWatermark,
   GridLayout,
   HealthResponse,
+  RamGovernorStatusDto,
 } from '../types/control-plane';
 import { editionDisplayName } from '../data/demo-fixtures';
 import { isTauriRuntime, type DaemonClientConfig } from '../lib/daemon-client';
@@ -24,6 +26,7 @@ export interface HeaderBarProps {
   dataSourceMode: DataSourceMode;
   daemonConfig: DaemonClientConfig;
   liveError: string | null;
+  governorStatus?: RamGovernorStatusDto | null;
   onGridLayoutChange: (layout: GridLayout) => void;
   onDataSourceModeChange: (mode: DataSourceMode) => void;
   onDaemonConfigChange: (config: DaemonClientConfig) => void;
@@ -33,6 +36,7 @@ export interface HeaderBarProps {
   onOpenEventTimeline: () => void;
   onOpenDagDrawer: () => void;
   onOpenEngineProxyDrawer: () => void;
+  onOpenGovernor?: () => void;
 }
 
 const GRID_LAYOUTS: readonly GridLayout[] = ['2x2', '3x2', '3x3'];
@@ -105,6 +109,7 @@ export function HeaderBar({
   dataSourceMode,
   daemonConfig,
   liveError,
+  governorStatus = null,
   onGridLayoutChange,
   onDataSourceModeChange,
   onDaemonConfigChange,
@@ -114,9 +119,32 @@ export function HeaderBar({
   onOpenEventTimeline,
   onOpenDagDrawer,
   onOpenEngineProxyDrawer,
+  onOpenGovernor,
 }: HeaderBarProps) {
-  const ramPct = Math.round(health.ram_budget.ratio * 100);
-  const ramWatermark = health.ram_budget.watermark;
+  const usedMb = governorStatus ? governorStatus.used_mb : health.ram_budget.used_mb;
+  const limitMb = governorStatus ? governorStatus.limit_mb : health.ram_budget.limit_mb;
+  const ramPct = governorStatus
+    ? Math.round(governorStatus.utilization_pct)
+    : Math.round(health.ram_budget.ratio * 100);
+  const warnTickPct = governorStatus ? governorStatus.warn_threshold_pct : 75;
+  const criticalTickPct = governorStatus ? governorStatus.critical_threshold_pct : 85;
+  const governorWatermark: GovernorWatermark = governorStatus
+    ? governorStatus.watermark
+    : health.ram_budget.watermark === 'hard'
+      ? 'critical'
+      : health.ram_budget.watermark === 'soft'
+        ? 'warn'
+        : 'normal';
+  const overshootPct = governorStatus
+    ? governorStatus.overshoot_pct
+    : Math.max(0, Number((health.ram_budget.ratio * 100 - warnTickPct).toFixed(1)));
+  const ramTone: 'normal' | 'soft' | 'hard' =
+    governorWatermark === 'critical'
+      ? 'hard'
+      : governorWatermark === 'warn'
+        ? 'soft'
+        : 'normal';
+  const handleOpenGovernor = onOpenGovernor ?? onOpenEngineProxyDrawer;
   const activeTotal = runningCount + takeoverCount;
   const isTauri = isTauriRuntime();
 
@@ -207,26 +235,53 @@ export function HeaderBar({
 
           <div className="ram-budget" aria-label="Global RAM budget">
             <div className="ram-budget-top">
-              <span className="telemetry-label">RAM Budget</span>
+              <div className="ram-budget-label-row">
+                <span className="telemetry-label">RAM</span>
+                <button
+                  type="button"
+                  className={`ram-watermark-badge ram-watermark-badge--${governorWatermark}`}
+                  onClick={handleOpenGovernor}
+                  title={`RAM Governor: ${governorWatermark.toUpperCase()} (${usedMb}/${limitMb} MB${
+                    overshootPct > 0 ? `, +${overshootPct.toFixed(1)}% overshoot` : ''
+                  }) — Click to open RAM Governor & LRU Auto-Evict drawer`}
+                  aria-label={`RAM watermark ${governorWatermark}${
+                    overshootPct > 0 ? `, overshoot ${overshootPct.toFixed(1)} percent` : ''
+                  }. Open RAM Governor drawer`}
+                >
+                  <span className="ram-watermark-dot" aria-hidden="true" />
+                  <span>{governorWatermark.toUpperCase()}</span>
+                  {overshootPct > 0 && (
+                    <span className="ram-watermark-overshoot">+{overshootPct.toFixed(1)}%</span>
+                  )}
+                </button>
+              </div>
               <span
                 className={`ram-value ${
-                  ramWatermark === 'hard'
+                  ramTone === 'hard'
                     ? 'ram-value--hard'
-                    : ramWatermark === 'soft'
+                    : ramTone === 'soft'
                       ? 'ram-value--soft'
                       : ''
                 }`}
               >
-                {health.ram_budget.used_mb} / {health.ram_budget.limit_mb} MB ({ramPct}%)
+                {usedMb} / {limitMb} MB ({ramPct}%)
               </span>
             </div>
             <div className="ram-track">
               <div
-                className={`ram-fill ram-fill--${ramWatermark}`}
-                style={{ width: `${Math.min(100, ramPct)}%` }}
+                className={`ram-fill ram-fill--${ramTone}`}
+                style={{ width: `${Math.min(100, Math.max(0, ramPct))}%` }}
               />
-              <span className="ram-tick" style={{ left: '70%' }} title="70% soft watermark" />
-              <span className="ram-tick" style={{ left: '85%' }} title="85% hard watermark" />
+              <span
+                className="ram-tick"
+                style={{ left: `${warnTickPct}%` }}
+                title={`${warnTickPct}% warn watermark`}
+              />
+              <span
+                className="ram-tick"
+                style={{ left: `${criticalTickPct}%` }}
+                title={`${criticalTickPct}% critical watermark`}
+              />
             </div>
           </div>
         </div>

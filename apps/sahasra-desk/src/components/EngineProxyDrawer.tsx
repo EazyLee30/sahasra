@@ -5,6 +5,8 @@ import type {
   HandState,
   HandSummary,
   MigrationReportDto,
+  RamGovernorEnforceResponseDto,
+  RamGovernorStatusDto,
 } from '../types/control-plane';
 
 export interface EngineProxyDrawerProps {
@@ -15,6 +17,9 @@ export interface EngineProxyDrawerProps {
   connectionMode: ConnectionMode;
   busyHandId?: string | null;
   busyEnclave?: string | null;
+  governorStatus?: RamGovernorStatusDto | null;
+  lastGovernorEnforce?: RamGovernorEnforceResponseDto | null;
+  governorBusy?: boolean;
   onClose: () => void;
   onHibernateHand: (handId: string, reason?: string) => Promise<void> | void;
   onWakeHand: (handId: string) => void;
@@ -29,6 +34,11 @@ export interface EngineProxyDrawerProps {
     options?: { upstreamUrl?: string; failClosed?: boolean }
   ) => Promise<void> | void;
   onRefreshProxies: () => Promise<void> | void;
+  onRefreshGovernor?: () => Promise<void> | void;
+  onEnforceGovernor?: (
+    dryRun: boolean,
+    forceTargetMb?: number | null
+  ) => Promise<RamGovernorEnforceResponseDto | void> | void;
 }
 
 function connectionModeLabel(mode: ConnectionMode): string {
@@ -72,6 +82,13 @@ function formatShortTimestamp(ts: string | null | undefined): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+function clampPct(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, value));
+}
+
 export function EngineProxyDrawer({
   open,
   hands,
@@ -80,18 +97,27 @@ export function EngineProxyDrawer({
   connectionMode,
   busyHandId = null,
   busyEnclave = null,
+  governorStatus = null,
+  lastGovernorEnforce = null,
+  governorBusy = false,
   onClose,
   onHibernateHand,
   onWakeHand,
   onMigrateHand,
   onToggleProxy,
   onRefreshProxies,
+  onRefreshGovernor,
+  onEnforceGovernor,
 }: EngineProxyDrawerProps) {
   const [upstreamDrafts, setUpstreamDrafts] = useState<Record<string, string>>({});
   const [failClosedDrafts, setFailClosedDrafts] = useState<Record<string, boolean>>({});
   const [refreshingProxies, setRefreshingProxies] = useState(false);
   const [localBusyHandId, setLocalBusyHandId] = useState<string | null>(null);
   const [localBusyEnclave, setLocalBusyEnclave] = useState<string | null>(null);
+  const [localGovernorBusy, setLocalGovernorBusy] = useState(false);
+  const [targetCeilingDraft, setTargetCeilingDraft] = useState('');
+  const [localEnforceResult, setLocalEnforceResult] =
+    useState<RamGovernorEnforceResponseDto | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
   const handStats = useMemo(() => {
@@ -114,9 +140,100 @@ export function EngineProxyDrawer({
     [proxies]
   );
 
+  const recommendedEvictionSet = useMemo(
+    () => new Set(governorStatus?.recommended_evictions ?? []),
+    [governorStatus]
+  );
+
+  const protectedHandSet = useMemo(
+    () => new Set(governorStatus?.protected_hands ?? []),
+    [governorStatus]
+  );
+
+  const displayedEnforceResult = useMemo(() => {
+    if (lastGovernorEnforce && localEnforceResult) {
+      return lastGovernorEnforce.enforced_at >= localEnforceResult.enforced_at
+        ? lastGovernorEnforce
+        : localEnforceResult;
+    }
+    return lastGovernorEnforce ?? localEnforceResult;
+  }, [lastGovernorEnforce, localEnforceResult]);
+
   if (!open) {
     return null;
   }
+
+  const isGovernorBusy = Boolean(governorBusy || localGovernorBusy);
+  const governorWatermark = governorStatus?.watermark ?? 'normal';
+  const presetTargetMb = governorStatus
+    ? governorStatus.used_mb > 0
+      ? Math.max(128, Math.floor((governorStatus.used_mb * 0.6) / 32) * 32)
+      : Math.round(governorStatus.limit_mb * 0.5)
+    : 512;
+
+  const parseTargetCeiling = ():
+    | { ok: true; value: number | null }
+    | { ok: false; error: string } => {
+    const trimmed = targetCeilingDraft.trim();
+    if (trimmed.length === 0) {
+      return { ok: true, value: null };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      return {
+        ok: false,
+        error: 'Target Ceiling (MiB) must be a valid non-negative number.',
+      };
+    }
+    return { ok: true, value: Math.round(parsed) };
+  };
+
+  const handleRefreshGovernor = async () => {
+    if (!onRefreshGovernor || isGovernorBusy) {
+      return;
+    }
+    setActionError(null);
+    setLocalGovernorBusy(true);
+    try {
+      await onRefreshGovernor();
+    } catch (err) {
+      setActionError(
+        err instanceof Error ? err.message : 'Failed to refresh RAM Governor status.'
+      );
+    } finally {
+      setLocalGovernorBusy(false);
+    }
+  };
+
+  const handleEnforceGovernor = async (dryRun: boolean) => {
+    if (!onEnforceGovernor || isGovernorBusy) {
+      return;
+    }
+    const parsedTarget = parseTargetCeiling();
+    if (!parsedTarget.ok) {
+      setActionError(parsedTarget.error);
+      return;
+    }
+
+    setActionError(null);
+    setLocalGovernorBusy(true);
+    try {
+      const result = await onEnforceGovernor(dryRun, parsedTarget.value);
+      if (result && typeof result === 'object' && 'enforced_at' in result) {
+        setLocalEnforceResult(result);
+      }
+    } catch (err) {
+      setActionError(
+        err instanceof Error
+          ? err.message
+          : dryRun
+            ? 'Failed to run RAM Governor dry-run preview.'
+            : 'Failed to enforce RAM Governor LRU eviction.'
+      );
+    } finally {
+      setLocalGovernorBusy(false);
+    }
+  };
 
   const handleRefreshProxies = async () => {
     if (refreshingProxies) {
@@ -238,7 +355,7 @@ export function EngineProxyDrawer({
           <div className="ep-header-meta">
             <div className="ep-title-row">
               <h2 id="engine-proxy-drawer-title" className="drawer-title">
-                Phase 5–6 · Engines, Hibernation &amp; Enclave Proxy
+                Phase 5–6 · Engines, RAM Governor &amp; Enclave Proxy
               </h2>
               <span className={`ep-mode-badge ep-mode-badge--${connectionMode}`}>
                 {connectionModeLabel(connectionMode)}
@@ -273,6 +390,421 @@ export function EngineProxyDrawer({
               {actionError}
             </div>
           )}
+
+          {/* Top Section: RAM Governor Pressure & LRU Auto-Evict */}
+          <section id="ram-governor-section" className="drawer-card governor-section-card">
+            <div className="drawer-card-header">
+              <h3 className="drawer-section-heading">
+                RAM Governor Pressure &amp; LRU Auto-Evict
+              </h3>
+              <div className="governor-header-meta">
+                <span
+                  className={`governor-watermark-pill governor-watermark-pill--${governorWatermark}`}
+                >
+                  {governorWatermark.toUpperCase()}
+                </span>
+                {governorStatus && (
+                  <span
+                    className="governor-sampled-at"
+                    title={`Sampled at ${governorStatus.sampled_at}`}
+                  >
+                    {formatShortTimestamp(governorStatus.sampled_at)}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {governorStatus ? (
+              <>
+                <div className="governor-bar-block">
+                  <div className="governor-bar-labels">
+                    <span className="governor-bar-usage">
+                      {governorStatus.used_mb} / {governorStatus.limit_mb} MiB (
+                      {governorStatus.utilization_pct.toFixed(1)}%)
+                    </span>
+                    <span className="governor-bar-thresholds">
+                      Warn {governorStatus.warn_threshold_pct}% · Critical{' '}
+                      {governorStatus.critical_threshold_pct}% · Hyst ±
+                      {governorStatus.hysteresis_pct}%
+                    </span>
+                  </div>
+                  <div
+                    className="governor-bar-track"
+                    role="progressbar"
+                    aria-label="RAM Governor memory utilization"
+                    aria-valuenow={Math.round(governorStatus.utilization_pct)}
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                  >
+                    <div
+                      className={`governor-bar-fill governor-bar-fill--${governorWatermark}`}
+                      style={{ width: `${clampPct(governorStatus.utilization_pct)}%` }}
+                    />
+                    <span
+                      className="governor-bar-tick governor-bar-tick--warn"
+                      style={{ left: `${clampPct(governorStatus.warn_threshold_pct)}%` }}
+                      title={`Warn threshold: ${governorStatus.warn_threshold_pct}%`}
+                    />
+                    <span
+                      className="governor-bar-tick governor-bar-tick--critical"
+                      style={{ left: `${clampPct(governorStatus.critical_threshold_pct)}%` }}
+                      title={`Critical threshold: ${governorStatus.critical_threshold_pct}%`}
+                    />
+                  </div>
+                </div>
+
+                <div className="governor-metrics-grid">
+                  <div className="governor-metric-tile">
+                    <span className="governor-metric-label">Used / Limit</span>
+                    <span className="governor-metric-value">
+                      {governorStatus.used_mb} / {governorStatus.limit_mb} MiB
+                    </span>
+                    <span className="governor-metric-sub">
+                      {governorStatus.utilization_pct.toFixed(1)}% utilization
+                    </span>
+                  </div>
+
+                  <div className="governor-metric-tile">
+                    <span className="governor-metric-label">Overshoot</span>
+                    <span
+                      className={`governor-metric-value ${
+                        governorStatus.overshoot_pct > 0 || governorStatus.overshoot_mb > 0
+                          ? `governor-metric-value--${governorWatermark}`
+                          : ''
+                      }`}
+                    >
+                      {governorStatus.overshoot_pct.toFixed(1)}%
+                      {governorStatus.overshoot_mb > 0
+                        ? ` (+${governorStatus.overshoot_mb} MiB)`
+                        : ''}
+                    </span>
+                    <span className="governor-metric-sub">
+                      {governorStatus.overshoot_mb > 0
+                        ? 'Above warn ceiling'
+                        : 'Within warn ceiling'}
+                    </span>
+                  </div>
+
+                  <div className="governor-metric-tile">
+                    <span className="governor-metric-label">Thresholds</span>
+                    <span className="governor-metric-value">
+                      Warn {governorStatus.warn_threshold_pct}% / Critical{' '}
+                      {governorStatus.critical_threshold_pct}%
+                    </span>
+                    <span className="governor-metric-sub">
+                      Hysteresis {governorStatus.hysteresis_pct}%
+                    </span>
+                  </div>
+
+                  <div className="governor-metric-tile">
+                    <span className="governor-metric-label">Fleet Status</span>
+                    <span className="governor-metric-value">
+                      {governorStatus.active_hands} active · {governorStatus.hibernated_hands}{' '}
+                      hibernated
+                    </span>
+                    <span className="governor-metric-sub">
+                      {governorStatus.protected_hands.length} protected
+                    </span>
+                  </div>
+                </div>
+
+                <div className="governor-candidates-block">
+                  <div className="governor-candidates-header">
+                    <span className="governor-sub-heading">
+                      Recommended Eviction Candidates (LRU · {governorStatus.candidates.length})
+                    </span>
+                    {governorStatus.last_eviction_hand_id && (
+                      <span className="governor-last-eviction-note">
+                        Last evicted:{' '}
+                        <code className="governor-hand-chip governor-hand-chip--evicted">
+                          {governorStatus.last_eviction_hand_id}
+                        </code>
+                      </span>
+                    )}
+                  </div>
+
+                  {governorStatus.candidates.length === 0 ? (
+                    <p className="ep-empty-note">
+                      No active hands registered for LRU eviction evaluation.
+                    </p>
+                  ) : (
+                    <div className="governor-candidate-list">
+                      {governorStatus.candidates.map((candidate) => {
+                        const isRecommended = recommendedEvictionSet.has(candidate.hand_id);
+                        const isTakeoverProtected = candidate.in_takeover;
+                        const isPinnedProtected = candidate.pinned;
+                        const isProtected =
+                          isTakeoverProtected ||
+                          isPinnedProtected ||
+                          protectedHandSet.has(candidate.hand_id) ||
+                          !candidate.eligible;
+
+                        return (
+                          <div
+                            key={candidate.hand_id}
+                            className={[
+                              'governor-candidate-row',
+                              isRecommended ? 'governor-candidate-row--evict' : '',
+                              isProtected ? 'governor-candidate-row--protected' : '',
+                            ]
+                              .filter(Boolean)
+                              .join(' ')}
+                          >
+                            <div className="governor-candidate-info">
+                              <div className="governor-candidate-top">
+                                <span
+                                  className={`status-dot ${stateDotClass(candidate.state)}`}
+                                />
+                                <span className="governor-candidate-name">
+                                  {candidate.name ?? candidate.hand_id}
+                                </span>
+                                <code className="governor-candidate-id">
+                                  {candidate.hand_id}
+                                </code>
+                                {candidate.enclave && (
+                                  <span className="ep-enclave-pill">{candidate.enclave}</span>
+                                )}
+                              </div>
+                              <div className="governor-candidate-meta">
+                                <span className="governor-candidate-rss">
+                                  {candidate.rss_mb} MiB
+                                </span>
+                                <span title={candidate.last_active_at}>
+                                  LRU {formatShortTimestamp(candidate.last_active_at)}
+                                </span>
+                                {candidate.reason && (
+                                  <span className="governor-candidate-reason">
+                                    {candidate.reason}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="governor-candidate-badges">
+                              {isTakeoverProtected ? (
+                                <span className="governor-badge governor-badge--protected-takeover">
+                                  PROTECTED · TAKEOVER
+                                </span>
+                              ) : isPinnedProtected ? (
+                                <span className="governor-badge governor-badge--protected">
+                                  PROTECTED · PINNED
+                                </span>
+                              ) : isProtected ? (
+                                <span className="governor-badge governor-badge--protected">
+                                  PROTECTED
+                                </span>
+                              ) : isRecommended ? (
+                                <span className="governor-badge governor-badge--evict">
+                                  EVICT NEXT
+                                </span>
+                              ) : (
+                                <span className="governor-badge governor-badge--eligible">
+                                  LRU ELIGIBLE
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                <div className="governor-controls-row">
+                  <div className="governor-target-field">
+                    <label htmlFor="governor-target-mb" className="governor-target-label">
+                      Target Ceiling (MiB)
+                    </label>
+                    <input
+                      id="governor-target-mb"
+                      type="number"
+                      min={0}
+                      max={governorStatus.limit_mb}
+                      step={32}
+                      className="governor-target-input"
+                      value={targetCeilingDraft}
+                      onChange={(e) => setTargetCeilingDraft(e.target.value)}
+                      placeholder="Auto (<warn)"
+                      aria-label="Target ceiling in MiB"
+                      disabled={isGovernorBusy}
+                    />
+                    <button
+                      type="button"
+                      className="governor-preset-chip"
+                      disabled={isGovernorBusy}
+                      onClick={() =>
+                        setTargetCeilingDraft((prev) =>
+                          prev.trim() === String(presetTargetMb) ? '' : String(presetTargetMb)
+                        )
+                      }
+                      title={
+                        targetCeilingDraft.trim() === String(presetTargetMb)
+                          ? 'Reset to automatic (<warn) target'
+                          : `Fill ${presetTargetMb} MiB target ceiling to test LRU pressure`
+                      }
+                    >
+                      {targetCeilingDraft.trim() === String(presetTargetMb)
+                        ? 'Auto'
+                        : `${presetTargetMb} MiB`}
+                    </button>
+                  </div>
+
+                  <div className="governor-action-buttons">
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--jade"
+                      disabled={isGovernorBusy || !onEnforceGovernor}
+                      onClick={() => {
+                        void handleEnforceGovernor(true);
+                      }}
+                    >
+                      {isGovernorBusy ? 'Working…' : 'Dry-Run Preview'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--gold"
+                      disabled={isGovernorBusy || !onEnforceGovernor}
+                      onClick={() => {
+                        void handleEnforceGovernor(false);
+                      }}
+                    >
+                      {isGovernorBusy ? 'Working…' : 'Enforce LRU Eviction'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs"
+                      disabled={isGovernorBusy || !onRefreshGovernor}
+                      onClick={() => {
+                        void handleRefreshGovernor();
+                      }}
+                    >
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+
+                {displayedEnforceResult && (
+                  <div
+                    className={`governor-result-panel ${
+                      displayedEnforceResult.dry_run
+                        ? 'governor-result-panel--dry-run'
+                        : 'governor-result-panel--applied'
+                    }`}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <div className="governor-result-header">
+                      <span
+                        className={`governor-result-badge ${
+                          displayedEnforceResult.dry_run
+                            ? 'governor-result-badge--dry-run'
+                            : 'governor-result-badge--applied'
+                        }`}
+                      >
+                        {displayedEnforceResult.dry_run
+                          ? 'DRY-RUN PREVIEW'
+                          : 'LRU EVICTION APPLIED'}
+                      </span>
+                      <span
+                        className="governor-sampled-at"
+                        title={displayedEnforceResult.enforced_at}
+                      >
+                        {displayedEnforceResult.enforcement_ms} ms ·{' '}
+                        {formatShortTimestamp(displayedEnforceResult.enforced_at)}
+                      </span>
+                    </div>
+
+                    <div className="governor-result-summary">
+                      <span className="governor-result-rss">
+                        {displayedEnforceResult.used_mb_before} →{' '}
+                        {displayedEnforceResult.used_mb_after} MiB (target{' '}
+                        {displayedEnforceResult.target_mb} MiB)
+                      </span>
+                      <span className="governor-reclaimed-chip">
+                        {displayedEnforceResult.reclaimed_mb} MiB reclaimed
+                      </span>
+                      <span className="governor-result-watermark-transition">
+                        <span
+                          className={`governor-watermark-pill governor-watermark-pill--${displayedEnforceResult.watermark_before}`}
+                        >
+                          {displayedEnforceResult.watermark_before.toUpperCase()}
+                        </span>
+                        <span aria-hidden="true">→</span>
+                        <span
+                          className={`governor-watermark-pill governor-watermark-pill--${displayedEnforceResult.watermark_after}`}
+                        >
+                          {displayedEnforceResult.watermark_after.toUpperCase()}
+                        </span>
+                      </span>
+                    </div>
+
+                    <div className="governor-result-chips-group">
+                      <div className="governor-result-chip-row">
+                        <span className="governor-result-chip-label">
+                          {displayedEnforceResult.dry_run ? 'Would Evict' : 'Evicted'} (
+                          {displayedEnforceResult.evicted_hands.length})
+                        </span>
+                        {displayedEnforceResult.evicted_hands.length > 0 ? (
+                          <div className="governor-chip-list">
+                            {displayedEnforceResult.evicted_hands.map((id) => (
+                              <code
+                                key={id}
+                                className="governor-hand-chip governor-hand-chip--evicted"
+                              >
+                                {id}
+                              </code>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="governor-chip-none">None (within target)</span>
+                        )}
+                      </div>
+
+                      <div className="governor-result-chip-row">
+                        <span className="governor-result-chip-label">
+                          Protected / Skipped (
+                          {displayedEnforceResult.skipped_hand_ids.length})
+                        </span>
+                        {displayedEnforceResult.skipped_hand_ids.length > 0 ? (
+                          <div className="governor-chip-list">
+                            {displayedEnforceResult.skipped_hand_ids.map((id) => (
+                              <code
+                                key={id}
+                                className="governor-hand-chip governor-hand-chip--skipped"
+                              >
+                                {id}
+                              </code>
+                            ))}
+                          </div>
+                        ) : (
+                          <span className="governor-chip-none">None</span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </>
+            ) : (
+              <div className="governor-empty-state">
+                <p className="ep-empty-note">
+                  RAM Governor telemetry not loaded yet. Click Refresh to sample memory
+                  pressure and LRU eviction candidates.
+                </p>
+                {onRefreshGovernor && (
+                  <button
+                    type="button"
+                    className="btn btn--xs btn--jade"
+                    disabled={isGovernorBusy}
+                    onClick={() => {
+                      void handleRefreshGovernor();
+                    }}
+                  >
+                    {isGovernorBusy ? 'Refreshing…' : 'Refresh'}
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Section 1: Latest Engine MigrationReport Fidelity Card */}
           <section className="drawer-card migration-report-card">

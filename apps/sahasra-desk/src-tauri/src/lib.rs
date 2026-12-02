@@ -77,7 +77,8 @@ pub struct HandsListDto {
 }
 
 /// Generic structured response for UDS bridge commands (`create_hand`, `delete_hand`,
-/// `hibernate_hand`, `migrate_hand`, `launch_swarm_run`, DAG workflows, and enclave proxies).
+/// `send_hand_input`, `hibernate_hand`, `migrate_hand`, `launch_swarm_run`,
+/// DAG workflows, enclave proxies, and RAM governor controls).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BridgeResponseDto {
     pub daemon_connected: bool,
@@ -566,6 +567,20 @@ fn resume_hand_with_client(
     }
 }
 
+fn send_hand_input_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    if !payload.is_object() {
+        return Err("hand input payload must be a JSON object".to_owned());
+    }
+    let path = format!("/v1/hands/{valid_id}/input");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &payload))
+}
+
 fn hibernate_hand_with_client(
     client: &UdsClient,
     hand_id: String,
@@ -753,6 +768,55 @@ fn toggle_enclave_proxy_with_client(
     map_bridge_result(client.post_json::<Value, Value>(&path, &body))
 }
 
+fn governor_status_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    match client.get_json::<Value>("/v1/governor/status") {
+        Ok(data) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(data),
+            error_message: None,
+        }),
+        Err(err) if is_unreachable(&err) => Ok(BridgeResponseDto {
+            daemon_connected: false,
+            ok: false,
+            data: None,
+            error_message: Some(err.to_string()),
+        }),
+        Err(err) if err.is_http_not_found() => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({
+                "watermark": "normal",
+                "used_mb": 0,
+                "limit_mb": DEFAULT_RAM_LIMIT_MB,
+                "utilization_pct": 0,
+                "overshoot_pct": 0.0,
+                "active_hands": 0,
+                "hibernated_hands": 0,
+                "recommended_evictions": [],
+            })),
+            error_message: None,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn enforce_ram_governor_with_client(
+    client: &UdsClient,
+    dry_run: Option<bool>,
+    force_target_mb: Option<u64>,
+) -> Result<BridgeResponseDto, String> {
+    let mut body = Map::new();
+    body.insert("dry_run".to_owned(), Value::Bool(dry_run.unwrap_or(false)));
+    if let Some(target_mb) = force_target_mb {
+        body.insert("force_target_mb".to_owned(), Value::from(target_mb));
+    }
+
+    map_bridge_result(
+        client.post_json::<Value, Value>("/v1/governor/enforce", &Value::Object(body)),
+    )
+}
+
 fn list_audit_events_with_client(
     client: &UdsClient,
     limit: Option<usize>,
@@ -865,6 +929,11 @@ fn resume_hand(
 }
 
 #[tauri::command]
+fn send_hand_input(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
+    send_hand_input_with_client(&UdsClient::from_env(), hand_id, payload)
+}
+
+#[tauri::command]
 fn hibernate_hand(hand_id: String, reason: Option<String>) -> Result<BridgeResponseDto, String> {
     hibernate_hand_with_client(&UdsClient::from_env(), hand_id, reason)
 }
@@ -932,6 +1001,19 @@ fn toggle_enclave_proxy(
 }
 
 #[tauri::command]
+fn governor_status() -> Result<BridgeResponseDto, String> {
+    governor_status_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn enforce_ram_governor(
+    dry_run: Option<bool>,
+    force_target_mb: Option<u64>,
+) -> Result<BridgeResponseDto, String> {
+    enforce_ram_governor_with_client(&UdsClient::from_env(), dry_run, force_target_mb)
+}
+
+#[tauri::command]
 fn list_audit_events(limit: Option<usize>) -> Result<AuditEventsDto, String> {
     list_audit_events_with_client(&UdsClient::from_env(), limit)
 }
@@ -950,6 +1032,7 @@ pub fn run() {
         delete_hand,
         takeover_hand,
         resume_hand,
+        send_hand_input,
         hibernate_hand,
         migrate_hand,
         launch_swarm_run,
@@ -958,6 +1041,8 @@ pub fn run() {
         approve_dag_node,
         enclave_proxy_status,
         toggle_enclave_proxy,
+        governor_status,
+        enforce_ram_governor,
         list_audit_events,
         license_status,
     ]);
@@ -1913,5 +1998,325 @@ mod tests {
         assert!(!offline.ok);
         assert!(offline.data.is_none());
         assert!(offline.error_message.is_some());
+    }
+
+    #[test]
+    fn send_hand_input_validates_forwards_and_handles_offline() {
+        let missing = TestSocket::new("inpbad");
+        for bad in INVALID_PATH_SEGMENTS
+            .into_iter()
+            .chain(["h1 h2", "h1\nh2", "h1\th2"])
+        {
+            assert!(
+                send_hand_input_with_client(
+                    &missing.client(),
+                    bad.to_owned(),
+                    json!({ "kind": "click", "x": 120, "y": 240 })
+                )
+                .is_err(),
+                "expected hand_id `{bad}` to be rejected"
+            );
+        }
+
+        for bad_payload in [
+            json!([]),
+            json!("click"),
+            json!(42),
+            json!(true),
+            Value::Null,
+        ] {
+            let err = send_hand_input_with_client(&missing.client(), "h7".to_owned(), bad_payload)
+                .unwrap_err();
+            assert_eq!(err, "hand input payload must be a JSON object");
+        }
+
+        // Online forwarding: canonical pointer input payload
+        let sock = TestSocket::new("inp1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","accepted":true,"kind":"pointer","rtt_ms":4},"error":null}"#,
+        );
+        let pointer_payload = json!({
+            "kind": "pointer",
+            "event": "down",
+            "x": 120.5,
+            "y": 240.0,
+            "button": "left",
+            "click_count": 1,
+        });
+        let res =
+            send_hand_input_with_client(&sock.client(), "h7".to_owned(), pointer_payload.clone())
+                .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h7/input HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            pointer_payload
+        );
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["hand_id"], "h7");
+        assert_eq!(data["accepted"], true);
+        assert_eq!(data["kind"], "pointer");
+        assert_eq!(data["rtt_ms"], 4);
+
+        // Online forwarding: canonical keyboard input payload
+        let sock2 = TestSocket::new("inp2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","accepted":true,"kind":"key","rtt_ms":3},"error":null}"#,
+        );
+        let key_payload = json!({
+            "kind": "key",
+            "event": "down",
+            "key": "Enter",
+            "code": "Enter",
+            "text": "\r",
+            "modifiers": 0,
+        });
+        let res2 =
+            send_hand_input_with_client(&sock2.client(), "h7".to_owned(), key_payload.clone())
+                .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h7/input HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            key_payload
+        );
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert!(res2.error_message.is_none());
+        assert_eq!(res2.data.unwrap()["kind"], "key");
+
+        // Offline fallback
+        let offline = send_hand_input_with_client(
+            &missing.client(),
+            "h7".to_owned(),
+            json!({ "kind": "pointer", "event": "move", "x": 10.0, "y": 20.0, "button": "none" }),
+        )
+        .unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock409 = TestSocket::new("inp409");
+        let handle = serve_once(
+            &sock409,
+            "409 Conflict",
+            r#"{"ok":false,"data":null,"error":{"code":"TAKEOVER_REQUIRED","message":"hand is not in takeover mode","retryable":false}}"#,
+        );
+        let err409 = send_hand_input_with_client(
+            &sock409.client(),
+            "h7".to_owned(),
+            json!({ "kind": "pointer", "event": "down", "x": 1.0, "y": 2.0 }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err409.contains("hand is not in takeover mode"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock500 = TestSocket::new("inp500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"CDP_DISPATCH_FAILED","message":"cdp target disconnected","retryable":true}}"#,
+        );
+        let err500 = send_hand_input_with_client(
+            &sock500.client(),
+            "h7".to_owned(),
+            json!({ "kind": "key", "event": "down", "key": "Enter" }),
+        )
+        .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("cdp target disconnected"));
+    }
+
+    #[test]
+    fn governor_status_forwards_handles_404_offline_and_errors() {
+        // Online 200 OK (canonical v0.2.0-mvp RamGovernorStatus)
+        let sock = TestSocket::new("govst1");
+        let handle = serve_once(
+            &sock,
+            "200 OK",
+            r#"{"ok":true,"data":{"watermark":"critical","used_mb":1820,"limit_mb":2048,"utilization_pct":88,"overshoot_pct":13.9,"active_hands":5,"hibernated_hands":1,"recommended_evictions":["h2","h5"]},"error":null}"#,
+        );
+        let res = governor_status_with_client(&sock.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/governor/status HTTP/1.1");
+        assert!(res.daemon_connected);
+        assert!(res.ok);
+        assert!(res.error_message.is_none());
+        let data = res.data.unwrap();
+        assert_eq!(data["used_mb"], 1820);
+        assert_eq!(data["limit_mb"], 2048);
+        assert_eq!(data["watermark"], "critical");
+        assert_eq!(data["utilization_pct"], 88);
+        assert_eq!(data["recommended_evictions"], json!(["h2", "h5"]));
+
+        // Online 404 Not Found -> default normal governor status DTO
+        let sock404 = TestSocket::new("govst404");
+        let handle = serve_once(
+            &sock404,
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"governor route unavailable","retryable":false}}"#,
+        );
+        let res404 = governor_status_with_client(&sock404.client()).unwrap();
+        let (req_line, _) = handle.join().unwrap();
+        assert_eq!(req_line, "GET /v1/governor/status HTTP/1.1");
+        assert!(res404.daemon_connected);
+        assert!(res404.ok);
+        assert!(res404.error_message.is_none());
+        assert_eq!(
+            res404.data.unwrap(),
+            json!({
+                "watermark": "normal",
+                "used_mb": 0,
+                "limit_mb": DEFAULT_RAM_LIMIT_MB,
+                "utilization_pct": 0,
+                "overshoot_pct": 0.0,
+                "active_hands": 0,
+                "hibernated_hands": 0,
+                "recommended_evictions": [],
+            })
+        );
+
+        // Offline fallback
+        let missing = TestSocket::new("govstoff");
+        let offline = governor_status_with_client(&missing.client()).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-404 HTTP 4xx error propagation
+        let sock403 = TestSocket::new("govst403");
+        let handle = serve_once(
+            &sock403,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"FORBIDDEN","message":"governor telemetry disabled","retryable":false}}"#,
+        );
+        let err403 = governor_status_with_client(&sock403.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err403.contains("governor telemetry disabled"));
+
+        // Non-404 HTTP 5xx error propagation
+        let sock500 = TestSocket::new("govst500");
+        let handle = serve_once(
+            &sock500,
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"INTERNAL","message":"ram sample collector failed","retryable":true}}"#,
+        );
+        let err500 = governor_status_with_client(&sock500.client()).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err500.contains("ram sample collector failed"));
+    }
+
+    #[test]
+    fn enforce_ram_governor_forwards_body_handles_offline_and_errors() {
+        // Online dry_run=true with explicit force_target_mb (canonical v0.2.0-mvp RamGovernorEnforceResponse)
+        let sock1 = TestSocket::new("govenf1");
+        let handle = serve_once(
+            &sock1,
+            "200 OK",
+            r#"{"ok":true,"data":{"watermark_before":"critical","watermark_after":"normal","used_mb_before":1820,"used_mb_after":1480,"limit_mb":2048,"overshoot_pct":0.0,"evicted_hands":["h2"],"enforcement_ms":9,"dry_run":true},"error":null}"#,
+        );
+        let res1 =
+            enforce_ram_governor_with_client(&sock1.client(), Some(true), Some(1536)).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/governor/enforce HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "dry_run": true,
+                "force_target_mb": 1536,
+            })
+        );
+        assert!(res1.daemon_connected);
+        assert!(res1.ok);
+        assert!(res1.error_message.is_none());
+        let data1 = res1.data.unwrap();
+        assert_eq!(data1["dry_run"], true);
+        assert_eq!(data1["evicted_hands"], json!(["h2"]));
+        assert_eq!(data1["enforcement_ms"], 9);
+
+        // Online default args (None, None) -> dry_run=false and force_target_mb omitted
+        let sock2 = TestSocket::new("govenf2");
+        let handle = serve_once(
+            &sock2,
+            "200 OK",
+            r#"{"ok":true,"data":{"watermark_before":"warn","watermark_after":"normal","used_mb_before":1610,"used_mb_after":1400,"limit_mb":2048,"overshoot_pct":0.0,"evicted_hands":["h4"],"enforcement_ms":12,"dry_run":false},"error":null}"#,
+        );
+        let res2 = enforce_ram_governor_with_client(&sock2.client(), None, None).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/governor/enforce HTTP/1.1");
+        let parsed2: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(parsed2, json!({ "dry_run": false }));
+        assert!(parsed2.get("force_target_mb").is_none());
+        assert!(res2.daemon_connected);
+        assert!(res2.ok);
+        assert!(res2.error_message.is_none());
+        assert_eq!(res2.data.unwrap()["evicted_hands"], json!(["h4"]));
+
+        // Online explicit dry_run=false with force_target_mb
+        let sock3 = TestSocket::new("govenf3");
+        let handle = serve_once(
+            &sock3,
+            "200 OK",
+            r#"{"ok":true,"data":{"watermark_before":"critical","watermark_after":"normal","used_mb_before":1900,"used_mb_after":900,"limit_mb":2048,"overshoot_pct":0.0,"evicted_hands":["h2","h3"],"enforcement_ms":14,"dry_run":false},"error":null}"#,
+        );
+        let res3 =
+            enforce_ram_governor_with_client(&sock3.client(), Some(false), Some(1024)).unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/governor/enforce HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "dry_run": false,
+                "force_target_mb": 1024,
+            })
+        );
+        assert!(res3.daemon_connected);
+        assert!(res3.ok);
+        assert_eq!(res3.data.unwrap()["used_mb_after"], 900);
+
+        // Offline fallback
+        let missing = TestSocket::new("govenfoff");
+        let offline =
+            enforce_ram_governor_with_client(&missing.client(), Some(true), None).unwrap();
+        assert!(!offline.daemon_connected);
+        assert!(!offline.ok);
+        assert!(offline.data.is_none());
+        assert!(offline.error_message.is_some());
+
+        // Non-offline HTTP 4xx error propagation
+        let sock422 = TestSocket::new("govenf422");
+        let handle = serve_once(
+            &sock422,
+            "422 Unprocessable Entity",
+            r#"{"ok":false,"data":null,"error":{"code":"INVALID_TARGET","message":"force_target_mb exceeds ram limit","retryable":false}}"#,
+        );
+        let err422 =
+            enforce_ram_governor_with_client(&sock422.client(), Some(false), Some(999_999))
+                .unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err422.contains("force_target_mb exceeds ram limit"));
+
+        // Non-offline HTTP 5xx error propagation
+        let sock503 = TestSocket::new("govenf503");
+        let handle = serve_once(
+            &sock503,
+            "503 Service Unavailable",
+            r#"{"ok":false,"data":null,"error":{"code":"GOVERNOR_BUSY","message":"eviction sweep already in progress","retryable":true}}"#,
+        );
+        let err503 =
+            enforce_ram_governor_with_client(&sock503.client(), Some(false), None).unwrap_err();
+        let _ = handle.join().unwrap();
+        assert!(err503.contains("eviction sweep already in progress"));
     }
 }
