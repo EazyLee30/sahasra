@@ -344,14 +344,18 @@ test_release_and_verify_scripts() {
     return 0
   fi
 
+  local expected_ver=""
+  expected_ver="$(read_workspace_version)"
+
   if python3 -c '
 import json, sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+expected_ver = sys.argv[2]
 
 assert data.get("ok") is True, "expected ok=True, got %r" % (data.get("ok"),)
-assert data.get("version") == "0.1.0", "expected version=0.1.0, got %r" % (data.get("version"),)
+assert data.get("version") == expected_ver, "expected version=%s, got %r" % (expected_ver, data.get("version"))
 
 versions = data.get("versions")
 assert isinstance(versions, dict), "versions must be a JSON object"
@@ -362,7 +366,7 @@ expected_manifests = [
     "apps/sahasra-desk/src-tauri/tauri.conf.json",
 ]
 for mf in expected_manifests:
-    assert versions.get(mf) == "0.1.0", "expected %s=0.1.0, got %r" % (mf, versions.get(mf))
+    assert versions.get(mf) == expected_ver, "expected %s=%s, got %r" % (mf, expected_ver, versions.get(mf))
 
 checks = {c["id"]: c for c in data.get("checks", [])}
 for required_pass in ("version_alignment", "compliance_license", "compliance_deny_toml", "compliance_rust_toolchain"):
@@ -377,15 +381,15 @@ assert isinstance(git_info, dict), "git metadata must be a JSON object"
 assert git_info.get("allow_dirty") is True, "expected git.allow_dirty=True, got %r" % (git_info,)
 assert isinstance(git_info.get("dirty"), bool), "git.dirty must be bool"
 assert data.get("timestamp"), "timestamp must be non-empty"
-' "${json_file}"; then
-    pass "release-check.sh --json assertions (ok=True, version=0.1.0, LICENSE, deny.toml, git metadata)"
+' "${json_file}" "${expected_ver}"; then
+    pass "release-check.sh --json assertions (ok=True, version=${expected_ver}, LICENSE, deny.toml, git metadata)"
   else
     fail "release-check.sh --json semantic assertions failed"
   fi
 
   local human_out=""
   if human_out="$("${REPO_ROOT}/scripts/release-check.sh" --allow-dirty 2>&1)" \
-    && assert_contains "${human_out}" "0.1.0" \
+    && assert_contains "${human_out}" "${expected_ver}" \
     && assert_contains "${human_out}" "[PASS]" \
     && assert_contains "${human_out}" "version_alignment" \
     && assert_contains "${human_out}" "compliance_license" \
@@ -713,6 +717,8 @@ test_tauri_desk_packaging() {
   local default_cap="${REPO_ROOT}/apps/sahasra-desk/src-tauri/capabilities/default.json"
   local tauri_cargo="${REPO_ROOT}/apps/sahasra-desk/src-tauri/Cargo.toml"
   local app_bundle="${REPO_ROOT}/apps/sahasra-desk/src-tauri/target/release/bundle/macos/Sahasra Desk.app"
+  local expected_ver=""
+  expected_ver="$(read_workspace_version)"
 
   assert_file_nonempty "Tauri desk package.json" "apps/sahasra-desk/package.json"
   if [ -f "${pkg_json}" ] && [ -s "${pkg_json}" ]; then
@@ -723,9 +729,10 @@ import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+expected_ver = sys.argv[2]
 
 assert isinstance(data, dict), "package.json root must be a JSON object"
-assert data.get("version") == "0.1.0", "expected version=0.1.0, got %r" % (data.get("version"),)
+assert data.get("version") == expected_ver, "expected version=%s, got %r" % (expected_ver, data.get("version"))
 
 scripts = data.get("scripts")
 assert isinstance(scripts, dict), "scripts must be a JSON object"
@@ -741,8 +748,8 @@ assert isinstance(cli_ver, str) and cli_ver.strip(), "devDependencies must inclu
 assert re.match(r"^(?:\^|~|=)?2(?:\.[0-9x*][0-9A-Za-z.*+-]*)?$", cli_ver.strip()), (
     "@tauri-apps/cli must target v2 (e.g. ^2, ~2, or 2.x), got %r" % (cli_ver,)
 )
-' "${pkg_json}"; then
-      pass "Tauri desk package.json checks (version=0.1.0, scripts.build/tauri, @tauri-apps/cli v2)"
+' "${pkg_json}" "${expected_ver}"; then
+      pass "Tauri desk package.json checks (version=${expected_ver}, scripts.build/tauri, @tauri-apps/cli v2)"
     else
       fail "Tauri desk package.json validation failed"
     fi
@@ -757,9 +764,10 @@ import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+expected_ver = sys.argv[2]
 
 assert isinstance(data, dict), "tauri.conf.json root must be a JSON object"
-assert data.get("version") == "0.1.0", "expected version=0.1.0, got %r" % (data.get("version"),)
+assert data.get("version") == expected_ver, "expected version=%s, got %r" % (expected_ver, data.get("version"))
 assert data.get("identifier") == "dev.sahasra.desk", (
     "expected identifier=dev.sahasra.desk, got %r" % (data.get("identifier"),)
 )
@@ -807,8 +815,8 @@ for directive in directives:
             assert localhost_port_re.match(tok), (
                 "app.security.csp contains disallowed wildcard token: %r" % (tok,)
             )
-' "${tauri_conf}"; then
-      pass "Tauri config checks (version=0.1.0, identifier, frontendDist, bundle.active/icon, strict CSP)"
+' "${tauri_conf}" "${expected_ver}"; then
+      pass "Tauri config checks (version=${expected_ver}, identifier, frontendDist, bundle.active/icon, strict CSP)"
     else
       fail "Tauri config validation failed"
     fi
@@ -921,14 +929,14 @@ else:
     assert saw_package, "Cargo.toml missing [package] section"
     assert saw_deps, "Cargo.toml missing [dependencies] section"
 
-assert pkg_version == "0.1.0", "expected package.version=0.1.0, got %r" % (pkg_version,)
+assert pkg_version == sys.argv[2], "expected package.version=%s, got %r" % (sys.argv[2], pkg_version)
 assert pkg_license == "Apache-2.0", "expected package.license=Apache-2.0, got %r" % (pkg_license,)
 assert isinstance(tauri_version, str) and re.match(
     r"^(?:\^|~|=)?2(?:\.[0-9x*][0-9A-Za-z.*+-]*)?$",
     tauri_version.strip(),
 ), "expected dependencies.tauri v2, got %r" % (tauri_version,)
-' "${tauri_cargo}"; then
-      pass "Tauri Cargo.toml checks (version=0.1.0, license=Apache-2.0, dependencies.tauri v2)"
+' "${tauri_cargo}" "${expected_ver}"; then
+      pass "Tauri Cargo.toml checks (version=${expected_ver}, license=Apache-2.0, dependencies.tauri v2)"
     else
       fail "Tauri Cargo.toml validation failed"
     fi
@@ -951,17 +959,18 @@ assert isinstance(tauri_version, str) and re.match(
 
       if python3 -c '
 import plistlib
+import re
 import sys
 
 with open(sys.argv[1], "rb") as fh:
     data = plistlib.load(fh)
 
 ver = data.get("CFBundleShortVersionString")
-assert ver == "0.1.0", "expected CFBundleShortVersionString=0.1.0, got %r" % (ver,)
+assert isinstance(ver, str) and re.match(r"^[0-9]+\.[0-9]+\.[0-9]+", ver), "expected SemVer CFBundleShortVersionString, got %r" % (ver,)
 ident = data.get("CFBundleIdentifier")
 assert ident == "dev.sahasra.desk", "expected CFBundleIdentifier=dev.sahasra.desk, got %r" % (ident,)
 ' "${info_plist}"; then
-        pass "Tauri macOS .app bundle: Info.plist plistlib checks (CFBundleShortVersionString=0.1.0, CFBundleIdentifier=dev.sahasra.desk)"
+        pass "Tauri macOS .app bundle: Info.plist plistlib checks (SemVer CFBundleShortVersionString, CFBundleIdentifier=dev.sahasra.desk)"
       else
         fail "Tauri macOS .app bundle: Info.plist plistlib assertions failed"
       fi
@@ -1065,7 +1074,7 @@ with open(inst_path, "r", encoding="utf-8") as fh:
 with open(loc_path, "r", encoding="utf-8") as fh:
     loc_doc = json.load(fh)
 
-assert cargo_ver == "0.1.0", "expected Cargo.toml workspace version 0.1.0, got %r" % (cargo_ver,)
+assert re.match(r"^[0-9]+\.[0-9]+\.[0-9]+", cargo_ver), "expected SemVer Cargo.toml workspace version, got %r" % (cargo_ver,)
 
 for name, doc in (("version", ver_doc), ("installer", inst_doc), ("locale", loc_doc)):
     assert isinstance(doc, dict), "%s manifest must be a YAML mapping" % (name,)
@@ -1174,7 +1183,7 @@ with open(scoop_path, "r", encoding="utf-8") as fh:
     data = json.load(fh)
 
 assert isinstance(data, dict), "Scoop manifest root must be a JSON object"
-assert cargo_ver == "0.1.0", "expected Cargo.toml workspace version 0.1.0, got %r" % (cargo_ver,)
+assert re.match(r"^[0-9]+\.[0-9]+\.[0-9]+", cargo_ver), "expected SemVer Cargo.toml workspace version, got %r" % (cargo_ver,)
 assert data.get("version") == cargo_ver, "Scoop version (%r) != Cargo.toml (%r)" % (data.get("version"), cargo_ver)
 assert data.get("license") == "Apache-2.0", "unexpected Scoop license: %r" % (data.get("license"),)
 assert data.get("homepage") == "https://github.com/EazyLee30/sahasra", "unexpected Scoop homepage: %r" % (data.get("homepage"),)

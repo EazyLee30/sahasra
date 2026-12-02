@@ -39,8 +39,8 @@ use sahasra_core::{
 };
 use sahasra_proto::{
     BrowserDriver, CdpEvent, ChromiumCdpDriver, CookieRecord, DEFAULT_LITE_BLOCKED_URL_PATTERNS,
-    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, ScreencastConfig, ScreencastFrameData,
-    StorageSnapshot,
+    KeyInputEvent, LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver,
+    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
     BrowserLaunchSpec, EvictionCandidate, ManagedBrowserProcess, MemorySampler, ProcessLauncher,
@@ -75,7 +75,7 @@ const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_WAIT_ACTION_MS: u64 = 2_000;
 const FULL_ENGINE_ESTIMATED_RAM_MB: u64 = 160;
-const ECO_ENGINE_ESTIMATED_RAM_MB: u64 = 48;
+const ECO_ENGINE_ESTIMATED_RAM_MB: u64 = 2;
 const RAM_PRESSURE_SOFT_PCT: u64 = 70;
 const RAM_PRESSURE_HARD_PCT: u64 = 90;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
@@ -123,18 +123,139 @@ struct LiveHandMeta {
     hibernated_checkpoint: Option<StorageSnapshot>,
 }
 
-struct LiveBrowserRuntime {
-    profile_dir: PathBuf,
-    driver: Arc<ChromiumCdpDriver>,
-    process: Arc<dyn ManagedBrowserProcess>,
+#[derive(Clone)]
+enum LiveHandDriver {
+    Chromium(Arc<ChromiumCdpDriver>),
+    NativeEco(Arc<NativeHttpEcoDriver>),
+}
+
+impl LiveHandDriver {
+    fn as_browser_driver(&self) -> &dyn BrowserDriver {
+        match self {
+            Self::Chromium(driver) => driver.as_ref(),
+            Self::NativeEco(driver) => driver.as_ref(),
+        }
+    }
+
+    async fn current_url(&self) -> SahasraResult<String> {
+        self.as_browser_driver().current_url().await
+    }
+
+    async fn title(&self) -> SahasraResult<String> {
+        self.as_browser_driver().title().await
+    }
+
+    async fn snapshot(
+        &self,
+        hand_id: &HandId,
+        req: &SnapshotRequest,
+    ) -> SahasraResult<SnapshotResponse> {
+        self.as_browser_driver().snapshot(hand_id, req).await
+    }
+
+    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        self.as_browser_driver().act(hand_id, req).await
+    }
+
+    async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
+        self.as_browser_driver().export_storage().await
+    }
+
+    #[cfg(test)]
+    async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
+        self.as_browser_driver().import_storage(snapshot).await
+    }
+
+    async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
+        self.as_browser_driver().dispatch_pointer_input(event).await
+    }
+
+    async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
+        self.as_browser_driver().dispatch_key_input(event).await
+    }
+}
+
+enum LiveBrowserRuntime {
+    Chromium {
+        profile_dir: PathBuf,
+        driver: Arc<ChromiumCdpDriver>,
+        process: Arc<dyn ManagedBrowserProcess>,
+    },
+    NativeEco {
+        driver: Arc<NativeHttpEcoDriver>,
+    },
+}
+
+impl LiveBrowserRuntime {
+    fn driver(&self) -> LiveHandDriver {
+        match self {
+            Self::Chromium { driver, .. } => LiveHandDriver::Chromium(Arc::clone(driver)),
+            Self::NativeEco { driver } => LiveHandDriver::NativeEco(Arc::clone(driver)),
+        }
+    }
+
+    fn pid(&self) -> Option<u32> {
+        match self {
+            Self::Chromium { process, .. } => Some(process.pid()),
+            Self::NativeEco { .. } => None,
+        }
+    }
+
+    const fn engine(&self) -> BrowserEngine {
+        match self {
+            Self::Chromium { .. } => BrowserEngine::Chromium,
+            Self::NativeEco { .. } => BrowserEngine::Obscura,
+        }
+    }
+
+    fn cleanup_entry(&self) -> Option<CleanupEntry> {
+        match self {
+            Self::Chromium {
+                profile_dir,
+                process,
+                ..
+            } => Some(CleanupEntry {
+                pid: process.pid(),
+                profile_dir: profile_dir.clone(),
+            }),
+            Self::NativeEco { .. } => None,
+        }
+    }
+
+    async fn cleanup(self, probe_os_processes: bool) {
+        match self {
+            Self::Chromium {
+                profile_dir,
+                driver,
+                process,
+            } => {
+                cleanup_unregistered_hand(&driver, &process, &profile_dir, probe_os_processes)
+                    .await;
+            }
+            Self::NativeEco { driver } => {
+                let _ = driver.close().await;
+            }
+        }
+    }
 }
 
 impl fmt::Debug for LiveBrowserRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("LiveBrowserRuntime")
-            .field("pid", &self.process.pid())
-            .field("profile_dir", &self.profile_dir)
-            .finish_non_exhaustive()
+        match self {
+            Self::Chromium {
+                profile_dir,
+                process,
+                ..
+            } => f
+                .debug_struct("LiveBrowserRuntime::Chromium")
+                .field("pid", &process.pid())
+                .field("profile_dir", profile_dir)
+                .finish_non_exhaustive(),
+            Self::NativeEco { .. } => f
+                .debug_struct("LiveBrowserRuntime::NativeEco")
+                .field("engine", &BrowserEngine::Obscura)
+                .finish_non_exhaustive(),
+        }
     }
 }
 
@@ -146,19 +267,20 @@ struct LiveHandEntry {
 }
 
 impl LiveHandEntry {
-    async fn current_driver(&self) -> SahasraResult<Arc<ChromiumCdpDriver>> {
+    async fn current_driver(&self) -> SahasraResult<LiveHandDriver> {
         let guard = self.runtime.read().await;
-        guard.as_ref().map(|rt| Arc::clone(&rt.driver)).ok_or(
-            SahasraError::InvalidStateTransition {
+        guard
+            .as_ref()
+            .map(LiveBrowserRuntime::driver)
+            .ok_or(SahasraError::InvalidStateTransition {
                 from: HandState::Hibernated,
                 to: HandState::Running,
-            },
-        )
+            })
     }
 
     async fn current_pid(&self) -> Option<u32> {
         let guard = self.runtime.read().await;
-        guard.as_ref().map(|rt| rt.process.pid())
+        guard.as_ref().and_then(LiveBrowserRuntime::pid)
     }
 }
 
@@ -168,7 +290,7 @@ impl fmt::Debug for LiveHandEntry {
             .runtime
             .try_read()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|rt| rt.process.pid()));
+            .and_then(|guard| guard.as_ref().and_then(LiveBrowserRuntime::pid));
         f.debug_struct("LiveHandEntry")
             .field("hand_id", &self.hand_id)
             .field("pid", &pid)
@@ -205,9 +327,7 @@ struct LaunchedHandRegistration {
     validated: ValidatedCreateHand,
     estimated_ram_mb: u64,
     target: OverflowTarget,
-    profile_dir: PathBuf,
-    driver: Arc<ChromiumCdpDriver>,
-    process: Arc<dyn ManagedBrowserProcess>,
+    runtime: LiveBrowserRuntime,
     summary_url: Option<String>,
     summary_title: Option<String>,
     rss_mb: u64,
@@ -1077,23 +1197,34 @@ impl LiveChromiumBackend {
         })
     }
 
-    async fn create_hand_inner(&self, req: CreateHandRequest) -> SahasraResult<HandSummary> {
-        let AdmittedCreateHand {
-            validated,
-            auth,
-            estimated_ram_mb,
-            target,
-            mut spawn_guard,
-        } = self.admit_create_hand(req).await?;
+    async fn launch_initial_runtime(
+        &self,
+        hand_id: &HandId,
+        validated: &ValidatedCreateHand,
+        spawn_guard: &mut InFlightSpawnGuard,
+    ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
+        if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
+            let driver = Arc::new(NativeHttpEcoDriver::new());
+            if let Some(url) = validated.url.as_deref() {
+                driver.navigate(url).await?;
+            }
+            let live_driver = LiveHandDriver::NativeEco(Arc::clone(&driver));
+            let (summary_url, summary_title) =
+                resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
+            let rss_mb = driver
+                .memory_rss_mb()
+                .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+                .max(1);
+            return Ok((
+                LiveBrowserRuntime::NativeEco { driver },
+                summary_url,
+                summary_title,
+                rss_mb,
+            ));
+        }
+
         let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
-
-        let hand_id = {
-            let mut store = self.store.write().await;
-            store.next_hand_seq = store.next_hand_seq.saturating_add(1);
-            HandId::new(format!("h{}", store.next_hand_seq))
-        };
-
-        let profile_dir = self.allocate_profile_dir(&validated.enclave, &hand_id);
+        let profile_dir = self.allocate_profile_dir(&validated.enclave, hand_id);
         tokio::fs::create_dir_all(&profile_dir)
             .await
             .map_err(|err| {
@@ -1106,7 +1237,7 @@ impl LiveChromiumBackend {
 
         let debug_port = allocate_ephemeral_port()?;
         let spec = build_chromium_launch_spec(
-            &hand_id,
+            hand_id,
             discovered.path,
             profile_dir.clone(),
             debug_port,
@@ -1138,10 +1269,42 @@ impl LiveChromiumBackend {
             }
         };
 
+        let live_driver = LiveHandDriver::Chromium(Arc::clone(&driver));
         let (summary_url, summary_title) =
-            resolve_initial_page_metadata(&driver, validated.url.as_deref()).await;
+            resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
         let sampled = self.sample_rss_for_pids(&[pid]).await;
         let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
+
+        Ok((
+            LiveBrowserRuntime::Chromium {
+                profile_dir,
+                driver,
+                process,
+            },
+            summary_url,
+            summary_title,
+            rss_mb,
+        ))
+    }
+
+    async fn create_hand_inner(&self, req: CreateHandRequest) -> SahasraResult<HandSummary> {
+        let AdmittedCreateHand {
+            validated,
+            auth,
+            estimated_ram_mb,
+            target,
+            mut spawn_guard,
+        } = self.admit_create_hand(req).await?;
+
+        let hand_id = {
+            let mut store = self.store.write().await;
+            store.next_hand_seq = store.next_hand_seq.saturating_add(1);
+            HandId::new(format!("h{}", store.next_hand_seq))
+        };
+
+        let (runtime, summary_url, summary_title, rss_mb) = self
+            .launch_initial_runtime(&hand_id, &validated, &mut spawn_guard)
+            .await?;
 
         let (summary, ram_warning) = self
             .register_launched_hand(
@@ -1150,9 +1313,7 @@ impl LiveChromiumBackend {
                     validated,
                     estimated_ram_mb,
                     target,
-                    profile_dir,
-                    driver,
-                    process,
+                    runtime,
                     summary_url,
                     summary_title,
                     rss_mb,
@@ -1188,7 +1349,9 @@ impl LiveChromiumBackend {
         spawn_guard: &mut InFlightSpawnGuard,
     ) -> SahasraResult<(HandSummary, Option<DaemonEvent>)> {
         let now = Utc::now();
-        let pid = reg_input.process.pid();
+        let pid = reg_input.runtime.pid();
+        let engine = reg_input.runtime.engine();
+        let cleanup_entry = reg_input.runtime.cleanup_entry();
         let (state, agent_queue_frozen, previous_interaction_mode) =
             if reg_input.validated.interaction_mode == InteractionMode::Takeover {
                 (HandState::Paused, true, InteractionMode::Headless)
@@ -1228,13 +1391,13 @@ impl LiveChromiumBackend {
             enclave: reg_input.validated.enclave,
             kind: HandKind::Browser,
             engine_mode: reg_input.validated.engine_mode,
-            engine: BrowserEngine::Chromium,
+            engine,
             interaction_mode: reg_input.validated.interaction_mode,
             state,
             url: reg_input.summary_url,
             title: reg_input.summary_title,
             rss_mb: reg_input.rss_mb,
-            pid: Some(pid),
+            pid,
             snapshot_rev: 0,
             created_at: now,
             updated_at: now,
@@ -1242,11 +1405,7 @@ impl LiveChromiumBackend {
 
         let entry = Arc::new(LiveHandEntry {
             hand_id: reg_input.hand_id.clone(),
-            runtime: RwLock::new(Some(LiveBrowserRuntime {
-                profile_dir: reg_input.profile_dir.clone(),
-                driver: reg_input.driver,
-                process: reg_input.process,
-            })),
+            runtime: RwLock::new(Some(reg_input.runtime)),
             op_lock: TokioMutex::new(()),
             meta: RwLock::new(LiveHandMeta {
                 summary: summary.clone(),
@@ -1258,18 +1417,12 @@ impl LiveChromiumBackend {
             }),
         });
 
-        {
+        if let Some(cleanup) = cleanup_entry {
             let mut reg = self
                 .cleanup_registry
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            reg.insert(
-                reg_input.hand_id.clone(),
-                CleanupEntry {
-                    pid,
-                    profile_dir: reg_input.profile_dir,
-                },
-            );
+            reg.insert(reg_input.hand_id.clone(), cleanup);
         }
         store.hands.insert(reg_input.hand_id, entry);
         spawn_guard.disarm();
@@ -1291,13 +1444,7 @@ impl LiveChromiumBackend {
         spawn_guard: &mut InFlightSpawnGuard,
         err: SahasraError,
     ) -> SahasraError {
-        cleanup_unregistered_hand(
-            &reg_input.driver,
-            &reg_input.process,
-            &reg_input.profile_dir,
-            self.probe_os_processes,
-        )
-        .await;
+        reg_input.runtime.cleanup(self.probe_os_processes).await;
         spawn_guard.disarm();
         err
     }
@@ -1549,80 +1696,97 @@ impl LiveChromiumBackend {
     async fn execute_browser_navigation(
         &self,
         hand_id: &HandId,
-        driver: &ChromiumCdpDriver,
+        driver: &LiveHandDriver,
         enclave_name: &str,
         principal: &str,
         action: NavigateAction,
         goto_url: Option<&str>,
         previous_url: &str,
     ) -> BrowserNavOutcome {
-        match action {
-            NavigateAction::Goto => {
-                let target_url = goto_url.unwrap_or("about:blank");
-                let mut events = driver.client().subscribe_events();
-                let result = match driver.navigate(target_url).await {
-                    Ok(_) => {
-                        wait_for_page_ready(
-                            driver,
-                            &mut events,
-                            Some(previous_url),
-                            Some(target_url),
+        match driver {
+            LiveHandDriver::NativeEco(eco) => {
+                let result = match action {
+                    NavigateAction::Goto => {
+                        let target_url = goto_url.unwrap_or("about:blank");
+                        eco.navigate(target_url).await.map(|_| ())
+                    }
+                    NavigateAction::Reload => eco.reload().await.map(|_| ()),
+                    NavigateAction::Back => eco.go_back().await.map(|_| ()),
+                    NavigateAction::Forward => eco.go_forward().await.map(|_| ()),
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
+            }
+            LiveHandDriver::Chromium(cdp) => match action {
+                NavigateAction::Goto => {
+                    let target_url = goto_url.unwrap_or("about:blank");
+                    let mut events = cdp.client().subscribe_events();
+                    let result = match cdp.navigate(target_url).await {
+                        Ok(_) => {
+                            wait_for_page_ready(
+                                cdp,
+                                &mut events,
+                                Some(previous_url),
+                                Some(target_url),
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    BrowserNavOutcome {
+                        result,
+                        net_audit: None,
+                    }
+                }
+                NavigateAction::Reload => {
+                    let mut events = cdp.client().subscribe_events();
+                    let result = match cdp.client().call("Page.reload", json!({})).await {
+                        Ok(_) => {
+                            cdp.invalidate_snapshots().await;
+                            wait_for_page_ready(cdp, &mut events, Some(previous_url), None).await
+                        }
+                        Err(err) => Err(err),
+                    };
+                    BrowserNavOutcome {
+                        result,
+                        net_audit: None,
+                    }
+                }
+                NavigateAction::Back => {
+                    let outcome = self
+                        .navigate_history_step(
+                            hand_id,
+                            cdp,
+                            enclave_name,
+                            principal,
+                            previous_url,
+                            -1,
                         )
-                        .await
+                        .await;
+                    if outcome.result.is_ok() {
+                        cdp.invalidate_snapshots().await;
                     }
-                    Err(err) => Err(err),
-                };
-                BrowserNavOutcome {
-                    result,
-                    net_audit: None,
+                    outcome
                 }
-            }
-            NavigateAction::Reload => {
-                let mut events = driver.client().subscribe_events();
-                let result = match driver.client().call("Page.reload", json!({})).await {
-                    Ok(_) => {
-                        driver.invalidate_snapshots().await;
-                        wait_for_page_ready(driver, &mut events, Some(previous_url), None).await
+                NavigateAction::Forward => {
+                    let outcome = self
+                        .navigate_history_step(
+                            hand_id,
+                            cdp,
+                            enclave_name,
+                            principal,
+                            previous_url,
+                            1,
+                        )
+                        .await;
+                    if outcome.result.is_ok() {
+                        cdp.invalidate_snapshots().await;
                     }
-                    Err(err) => Err(err),
-                };
-                BrowserNavOutcome {
-                    result,
-                    net_audit: None,
+                    outcome
                 }
-            }
-            NavigateAction::Back => {
-                let outcome = self
-                    .navigate_history_step(
-                        hand_id,
-                        driver,
-                        enclave_name,
-                        principal,
-                        previous_url,
-                        -1,
-                    )
-                    .await;
-                if outcome.result.is_ok() {
-                    driver.invalidate_snapshots().await;
-                }
-                outcome
-            }
-            NavigateAction::Forward => {
-                let outcome = self
-                    .navigate_history_step(
-                        hand_id,
-                        driver,
-                        enclave_name,
-                        principal,
-                        previous_url,
-                        1,
-                    )
-                    .await;
-                if outcome.result.is_ok() {
-                    driver.invalidate_snapshots().await;
-                }
-                outcome
-            }
+            },
         }
     }
 
@@ -1869,7 +2033,7 @@ impl LiveChromiumBackend {
 
     async fn execute_act_batch(
         &self,
-        driver: &ChromiumCdpDriver,
+        driver: &LiveHandDriver,
         hand_id: &HandId,
         principal: &str,
         actions: &[ActKind],
@@ -1882,11 +2046,23 @@ impl LiveChromiumBackend {
             match action {
                 ActKind::Navigate { url } => {
                     let trimmed = url.trim();
-                    let prev_url = driver.current_url().await.ok();
-                    let mut events = driver.client().subscribe_events();
-                    driver.navigate(trimmed).await?;
-                    wait_for_page_ready(driver, &mut events, prev_url.as_deref(), Some(trimmed))
-                        .await?;
+                    match driver {
+                        LiveHandDriver::Chromium(cdp) => {
+                            let prev_url = cdp.current_url().await.ok();
+                            let mut events = cdp.client().subscribe_events();
+                            cdp.navigate(trimmed).await?;
+                            wait_for_page_ready(
+                                cdp,
+                                &mut events,
+                                prev_url.as_deref(),
+                                Some(trimmed),
+                            )
+                            .await?;
+                        }
+                        LiveHandDriver::NativeEco(eco) => {
+                            eco.navigate(trimmed).await?;
+                        }
+                    }
                     applied += 1;
                 }
                 ActKind::WaitMs { ms } => {
@@ -2178,9 +2354,20 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         enclave: &str,
         engine_mode: EngineMode,
+        target_engine: Option<BrowserEngine>,
         storage: &StorageSnapshot,
         guard: &mut G,
     ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
+        if should_use_native_eco(engine_mode, Some(&storage.url), target_engine) {
+            let driver = Arc::new(NativeHttpEcoDriver::new());
+            let restored = restore_storage_to_native_eco(&driver, storage).await?;
+            let rss_mb = driver
+                .memory_rss_mb()
+                .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+                .max(1);
+            return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
+        }
+
         let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
         let profile_dir = self.allocate_profile_dir(enclave, hand_id);
         tokio::fs::create_dir_all(&profile_dir)
@@ -2230,7 +2417,7 @@ impl LiveChromiumBackend {
         let sampled = self.sample_rss_for_pids(&[pid]).await;
         let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
         Ok((
-            LiveBrowserRuntime {
+            LiveBrowserRuntime::Chromium {
                 profile_dir,
                 driver,
                 process,
@@ -2249,15 +2436,16 @@ impl LiveChromiumBackend {
         req: &ResumeRequest,
         refreshed_snapshot: Option<SnapshotResponse>,
     ) -> SahasraResult<HandSummary> {
-        let pid = runtime.process.pid();
-        let profile_dir = runtime.profile_dir.clone();
-        let resolved_url = runtime
-            .driver
+        let pid = runtime.pid();
+        let engine = runtime.engine();
+        let cleanup_entry = runtime.cleanup_entry();
+        let live_driver = runtime.driver();
+        let resolved_url = live_driver
             .current_url()
             .await
             .ok()
             .filter(|u| !u.is_empty());
-        let resolved_title = runtime.driver.title().await.ok();
+        let resolved_title = live_driver.title().await.ok();
 
         {
             let mut rt_guard = entry.runtime.write().await;
@@ -2268,7 +2456,11 @@ impl LiveChromiumBackend {
                 .cleanup_registry
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            reg.insert(hand_id.clone(), CleanupEntry { pid, profile_dir });
+            if let Some(cleanup) = cleanup_entry {
+                reg.insert(hand_id.clone(), cleanup);
+            } else {
+                reg.remove(hand_id);
+            }
         }
 
         let mut meta = entry.meta.write().await;
@@ -2280,8 +2472,9 @@ impl LiveChromiumBackend {
         };
 
         meta.summary.state = running;
+        meta.summary.engine = engine;
         meta.summary.interaction_mode = restored_mode;
-        meta.summary.pid = Some(pid);
+        meta.summary.pid = pid;
         meta.summary.rss_mb = rss_mb;
         meta.agent_queue_frozen = false;
         meta.takeover_token = None;
@@ -2339,6 +2532,7 @@ impl LiveChromiumBackend {
                 hand_id,
                 &enclave_name,
                 engine_mode,
+                None,
                 &storage,
                 &mut spawn_guard,
             )
@@ -2353,19 +2547,13 @@ impl LiveChromiumBackend {
 
         let refreshed_snapshot = if req.snapshot {
             match runtime
-                .driver
+                .driver()
                 .snapshot(hand_id, &SnapshotRequest::default())
                 .await
             {
                 Ok(snap) => Some(snap),
                 Err(err) => {
-                    cleanup_unregistered_hand(
-                        &runtime.driver,
-                        &runtime.process,
-                        &runtime.profile_dir,
-                        self.probe_os_processes,
-                    )
-                    .await;
+                    runtime.cleanup(self.probe_os_processes).await;
                     spawn_guard.disarm();
                     return Err(err);
                 }
@@ -2536,10 +2724,9 @@ impl LiveChromiumBackend {
 
         let driver_opt = {
             let guard = entry.runtime.read().await;
-            guard.as_ref().map(|rt| Arc::clone(&rt.driver))
+            guard.as_ref().map(LiveBrowserRuntime::driver)
         };
-        let storage =
-            export_storage_best_effort(hand_id, driver_opt.as_deref(), &fallback_url).await;
+        let storage = export_storage_best_effort(hand_id, driver_opt.as_ref(), &fallback_url).await;
 
         if let Some(vault) = &self.vault {
             save_storage_checkpoint_to_vault(
@@ -2565,13 +2752,7 @@ impl LiveChromiumBackend {
             guard.take()
         };
         if let Some(rt) = runtime {
-            cleanup_unregistered_hand(
-                &rt.driver,
-                &rt.process,
-                &rt.profile_dir,
-                self.probe_os_processes,
-            )
-            .await;
+            rt.cleanup(self.probe_os_processes).await;
         }
         {
             let mut reg = self
@@ -2677,15 +2858,16 @@ impl LiveChromiumBackend {
         new_runtime: LiveBrowserRuntime,
         new_rss_mb: u64,
     ) -> HandSummary {
-        let new_pid = new_runtime.process.pid();
-        let new_profile_dir = new_runtime.profile_dir.clone();
-        let new_url = new_runtime
-            .driver
+        let new_pid = new_runtime.pid();
+        let new_engine = new_runtime.engine();
+        let cleanup_entry = new_runtime.cleanup_entry();
+        let live_driver = new_runtime.driver();
+        let new_url = live_driver
             .current_url()
             .await
             .ok()
             .filter(|u| !u.is_empty());
-        let new_title = new_runtime.driver.title().await.ok();
+        let new_title = live_driver.title().await.ok();
 
         let old_runtime = {
             let mut rt_guard = entry.runtime.write().await;
@@ -2696,20 +2878,18 @@ impl LiveChromiumBackend {
                 .cleanup_registry
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            reg.insert(
-                hand_id.clone(),
-                CleanupEntry {
-                    pid: new_pid,
-                    profile_dir: new_profile_dir,
-                },
-            );
+            if let Some(cleanup) = cleanup_entry {
+                reg.insert(hand_id.clone(), cleanup);
+            } else {
+                reg.remove(hand_id);
+            }
         }
 
         let summary = {
             let mut meta = entry.meta.write().await;
             meta.summary.engine_mode = to_mode;
-            meta.summary.engine = BrowserEngine::Chromium;
-            meta.summary.pid = Some(new_pid);
+            meta.summary.engine = new_engine;
+            meta.summary.pid = new_pid;
             meta.summary.rss_mb = new_rss_mb;
             if let Some(url) = new_url
                 && (url != "about:blank" || meta.summary.url.is_some())
@@ -2732,13 +2912,7 @@ impl LiveChromiumBackend {
         };
 
         if let Some(old_rt) = old_runtime {
-            cleanup_unregistered_hand(
-                &old_rt.driver,
-                &old_rt.process,
-                &old_rt.profile_dir,
-                self.probe_os_processes,
-            )
-            .await;
+            old_rt.cleanup(self.probe_os_processes).await;
         }
         summary
     }
@@ -2772,8 +2946,7 @@ impl LiveChromiumBackend {
             .clone()
             .unwrap_or_else(|| "about:blank".to_owned());
         let old_driver = entry.current_driver().await?;
-        let exported =
-            export_storage_best_effort(hand_id, Some(old_driver.as_ref()), &fallback_url).await;
+        let exported = export_storage_best_effort(hand_id, Some(&old_driver), &fallback_url).await;
 
         if from_mode == to_mode && req.target_engine.is_none_or(|eng| eng == from_engine) {
             let cookies_total = exported.cookies.len();
@@ -2807,6 +2980,7 @@ impl LiveChromiumBackend {
                 hand_id,
                 &enclave_name,
                 to_mode,
+                req.target_engine,
                 &exported,
                 &mut spawn_guard,
             )
@@ -2920,7 +3094,9 @@ impl LiveChromiumBackend {
         .await?;
 
         let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let fallback_reason = (!outcome.noop && outcome.to_mode == EngineMode::Eco)
+        let fallback_reason = (!outcome.noop
+            && outcome.to_mode == EngineMode::Eco
+            && to_engine == BrowserEngine::Chromium)
             .then(|| "lite_chromium_profile".to_owned());
 
         let (warnings, non_migratable_items) =
@@ -3245,7 +3421,15 @@ impl LiveChromiumBackend {
             }
         }
 
-        let driver = entry.current_driver().await?;
+        let driver = match entry.current_driver().await? {
+            LiveHandDriver::Chromium(cdp) => cdp,
+            LiveHandDriver::NativeEco(_) => {
+                return Err(SahasraError::PolicyDenied(
+                    "native Eco engine hands do not support visual screencast; migrate hand to `full` mode first"
+                        .to_owned(),
+                ));
+            }
+        };
         let sanitized = sanitize_screencast_config(&config);
         let fps_target = every_nth_frame_to_fps(sanitized.every_nth_frame);
         let cdp_rx = driver.start_screencast(sanitized.clone()).await?;
@@ -3884,11 +4068,12 @@ async fn capture_screencast_fallback_frame(
     seq: &mut u64,
 ) -> Option<ScreencastWireFrame> {
     let params = if sanitized.format == "png" {
-        json!({ "format": "png" })
+        json!({ "format": "png", "optimizeForSpeed": true })
     } else {
         json!({
             "format": sanitized.format,
             "quality": sanitized.quality,
+            "optimizeForSpeed": true,
         })
     };
 
@@ -3928,12 +4113,12 @@ async fn run_live_screencast_forwarder(
     sanitized: ScreencastConfig,
     fps_target: u8,
 ) {
-    let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(33));
+    let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(16));
     let mut ticker = tokio::time::interval(frame_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let mut seq: u64 = 0;
-    let mut last_frame_at: Option<Instant> = None;
+    let mut last_cdp_frame_at: Option<Instant> = None;
     let mut cdp_open = true;
 
     loop {
@@ -3947,7 +4132,7 @@ async fn run_live_screencast_forwarder(
                             continue;
                         }
                         seq = seq.saturating_add(1);
-                        last_frame_at = Some(Instant::now());
+                        last_cdp_frame_at = Some(Instant::now());
                         let wire = ScreencastWireFrame {
                             hand_id: hand_id.to_string(),
                             seq,
@@ -3978,7 +4163,7 @@ async fn run_live_screencast_forwarder(
                 if driver.client().is_closed() {
                     break;
                 }
-                if last_frame_at.is_none_or(|t| t.elapsed() >= frame_interval) {
+                if last_cdp_frame_at.is_none_or(|t| t.elapsed() >= frame_interval) {
                     if let Some(wire) = capture_screencast_fallback_frame(
                         &hand_id,
                         &driver,
@@ -3989,7 +4174,6 @@ async fn run_live_screencast_forwarder(
                     )
                     .await
                     {
-                        last_frame_at = Some(Instant::now());
                         if tx.send(wire).await.is_err() {
                             break;
                         }
@@ -4035,9 +4219,53 @@ async fn apply_eco_network_blocking(driver: &ChromiumCdpDriver) {
     }
 }
 
+fn is_native_eco_compatible_url(url: Option<&str>) -> bool {
+    let Some(raw) = url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return true;
+    };
+    raw.eq_ignore_ascii_case("about:blank")
+        || (raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:"))
+        || (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://"))
+}
+
+fn should_use_native_eco(
+    engine_mode: EngineMode,
+    url: Option<&str>,
+    target_engine: Option<BrowserEngine>,
+) -> bool {
+    engine_mode == EngineMode::Eco
+        && target_engine != Some(BrowserEngine::Chromium)
+        && is_native_eco_compatible_url(url)
+}
+
+async fn restore_storage_to_native_eco(
+    driver: &NativeHttpEcoDriver,
+    storage: &StorageSnapshot,
+) -> SahasraResult<RestoredStorageCounts> {
+    driver.import_storage(storage).await?;
+
+    let target_url = storage.url.trim();
+    let has_target_url = !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank");
+    let url_preserved = if has_target_url {
+        driver
+            .current_url()
+            .await
+            .ok()
+            .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+    } else {
+        true
+    };
+
+    Ok(RestoredStorageCounts {
+        url_preserved,
+        cookies_restored: storage.cookies.len(),
+        local_storage_restored: storage.local_storage.len(),
+    })
+}
+
 async fn export_storage_best_effort(
     hand_id: &HandId,
-    driver: Option<&ChromiumCdpDriver>,
+    driver: Option<&LiveHandDriver>,
     fallback_url: &str,
 ) -> StorageSnapshot {
     let mut storage = if let Some(driver) = driver {
@@ -4307,7 +4535,7 @@ fn build_chromium_launch_spec(
 }
 
 async fn resolve_initial_page_metadata(
-    driver: &ChromiumCdpDriver,
+    driver: &LiveHandDriver,
     requested_url: Option<&str>,
 ) -> (Option<String>, Option<String>) {
     let Some(url) = requested_url else {
@@ -4333,8 +4561,7 @@ async fn terminate_live_hand(
         guard.take()
     };
     if let Some(rt) = runtime {
-        cleanup_unregistered_hand(&rt.driver, &rt.process, &rt.profile_dir, probe_os_processes)
-            .await;
+        rt.cleanup(probe_os_processes).await;
     }
     let mut reg = cleanup_registry
         .lock()

@@ -1457,7 +1457,7 @@ mod unix_e2e {
         Ok(())
     }
 
-    async fn seed_live_eco_hand(socket_path: &Path, state_url: &str) -> TestResult<(String, u32)> {
+    async fn seed_live_eco_hand(socket_path: &Path, state_url: &str) -> TestResult<String> {
         let create_req = CreateHandRequest {
             name: "live-phase456-hand".to_owned(),
             enclave: "default".to_owned(),
@@ -1470,10 +1470,13 @@ mod unix_e2e {
         assert_eq!(status, StatusCode::CREATED);
         let created = require_ok(created_env, "create live Eco hand")?;
         let hand_id = created.hand_id.as_str().to_owned();
-        let eco_pid = created
-            .pid
-            .ok_or_else(|| fail("missing initial Eco Chrome PID"))?;
-        assert!(process_is_alive(eco_pid));
+        assert_eq!(created.engine_mode, EngineMode::Eco);
+        assert_eq!(created.engine, BrowserEngine::Obscura);
+        assert_eq!(
+            created.pid, None,
+            "native pure-Rust Eco hand must spawn zero Chromium processes"
+        );
+        assert!(created.rss_mb > 0 && created.rss_mb <= 8);
 
         let nav_uri = format!("/v1/hands/{hand_id}/navigate");
         let nav_req = NavigateRequest {
@@ -1495,13 +1498,12 @@ mod unix_e2e {
             send_uds_json(socket_path, Method::POST, &act_uri, &seed_req).await?;
         assert_eq!(status, StatusCode::OK);
         let _ = require_ok(seed_env, "seed cookie and localStorage")?;
-        Ok((hand_id, eco_pid))
+        Ok(hand_id)
     }
 
     async fn exercise_live_migrate_eco_to_full(
         socket_path: &Path,
         hand_id: &str,
-        eco_pid: u32,
         state_url: &str,
     ) -> TestResult<u32> {
         let mig_uri = format!("/v1/hands/{hand_id}/migrate");
@@ -1516,7 +1518,7 @@ mod unix_e2e {
         let report = require_ok(mig_env, "live Eco -> Full migrate")?;
         assert_eq!(report.from_mode, EngineMode::Eco);
         assert_eq!(report.to_mode, EngineMode::Full);
-        assert_eq!(report.from_engine, BrowserEngine::Chromium);
+        assert_eq!(report.from_engine, BrowserEngine::Obscura);
         assert_eq!(report.to_engine, BrowserEngine::Chromium);
         assert!(report.url_preserved);
         assert!(
@@ -1532,21 +1534,16 @@ mod unix_e2e {
         assert!(!report.dom_state_preserved);
         assert!(report.duration_ms > 0);
 
-        assert!(
-            wait_for_pid_exit(eco_pid, PROCESS_EXIT_TIMEOUT).await,
-            "expected old Eco Chrome pid={eco_pid} to exit after migrate"
-        );
-
         let hand_uri = format!("/v1/hands/{hand_id}");
         let (status, full_env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
             send_uds_raw(socket_path, Method::GET, &hand_uri, None).await?;
         assert_eq!(status, StatusCode::OK);
         let full_hand = require_ok(full_env, "GET live migrated hand")?;
         assert_eq!(full_hand.engine_mode, EngineMode::Full);
+        assert_eq!(full_hand.engine, BrowserEngine::Chromium);
         let full_pid = full_hand
             .pid
             .ok_or_else(|| fail("missing new Full Chrome PID after migrate"))?;
-        assert_ne!(full_pid, eco_pid);
         assert!(process_is_alive(full_pid));
 
         let migrated_probe = probe_live_cookie_and_storage(socket_path, hand_id, "MIG").await?;
@@ -1669,7 +1666,7 @@ mod unix_e2e {
         socket_path: &Path,
         hand_id: &str,
         woken_pid: u32,
-    ) -> TestResult<u32> {
+    ) -> TestResult {
         let mig_uri = format!("/v1/hands/{hand_id}/migrate");
         let (status, eco_mig_env, _): (StatusCode, ApiEnvelope<MigrationReport>, String) =
             send_uds_json(
@@ -1687,10 +1684,8 @@ mod unix_e2e {
         let eco_mig = require_ok(eco_mig_env, "live Full -> Eco migrate")?;
         assert_eq!(eco_mig.from_mode, EngineMode::Full);
         assert_eq!(eco_mig.to_mode, EngineMode::Eco);
-        assert_eq!(
-            eco_mig.fallback_reason.as_deref(),
-            Some("lite_chromium_profile")
-        );
+        assert_eq!(eco_mig.to_engine, BrowserEngine::Obscura);
+        assert_eq!(eco_mig.fallback_reason, None);
         assert!(eco_mig.url_preserved);
         assert!(wait_for_pid_exit(woken_pid, PROCESS_EXIT_TIMEOUT).await);
 
@@ -1698,9 +1693,14 @@ mod unix_e2e {
         let (status, final_hand_env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
             send_uds_raw(socket_path, Method::GET, &hand_uri, None).await?;
         assert_eq!(status, StatusCode::OK);
-        let final_pid = require_ok(final_hand_env, "GET hand after Full -> Eco")?
-            .pid
-            .ok_or_else(|| fail("missing Chrome PID after Full -> Eco"))?;
+        let final_hand = require_ok(final_hand_env, "GET hand after Full -> Eco")?;
+        assert_eq!(final_hand.engine_mode, EngineMode::Eco);
+        assert_eq!(final_hand.engine, BrowserEngine::Obscura);
+        assert_eq!(
+            final_hand.pid, None,
+            "migrated native Eco hand must hold zero Chrome processes"
+        );
+        assert!(final_hand.rss_mb > 0 && final_hand.rss_mb <= 8);
 
         let (status, shut_env, _): (StatusCode, ApiEnvelope<ShutdownResponse>, String) =
             send_uds_json(
@@ -1714,8 +1714,7 @@ mod unix_e2e {
         let shut = require_ok(shut_env, "live POST /v1/shutdown")?;
         assert!(shut.shutting_down);
         assert!(shut.closed_hands >= 1);
-        assert!(wait_for_pid_exit(final_pid, PROCESS_EXIT_TIMEOUT).await);
-        Ok(final_pid)
+        Ok(())
     }
 
     #[tokio::test]
@@ -1770,10 +1769,9 @@ mod unix_e2e {
 
         let _ = wait_for_uds_health(&socket_path).await?;
 
-        let (hand_id, eco_pid) = seed_live_eco_hand(&socket_path, &fixture.state_url).await?;
+        let hand_id = seed_live_eco_hand(&socket_path, &fixture.state_url).await?;
         let full_pid =
-            exercise_live_migrate_eco_to_full(&socket_path, &hand_id, eco_pid, &fixture.state_url)
-                .await?;
+            exercise_live_migrate_eco_to_full(&socket_path, &hand_id, &fixture.state_url).await?;
         let woken_pid = exercise_live_hibernate_and_wake(
             &socket_path,
             &vault_path,
@@ -1782,15 +1780,14 @@ mod unix_e2e {
             &fixture.state_url,
         )
         .await?;
-        let final_pid =
-            exercise_live_full_to_eco_and_shutdown(&socket_path, &hand_id, woken_pid).await?;
+        exercise_live_full_to_eco_and_shutdown(&socket_path, &hand_id, woken_pid).await?;
 
         timeout(UDS_IO_TIMEOUT, server_task).await???;
         live.shutdown().await;
         fixture.stop().await;
 
         println!(
-            "live_chromium_migrate_and_hibernate_wake_e2e: hand={hand_id} eco_pid={eco_pid} full_pid={full_pid} woken_pid={woken_pid} final_pid={final_pid}"
+            "live_chromium_migrate_and_hibernate_wake_e2e: hand={hand_id} eco=native_http_eco full_pid={full_pid} woken_pid={woken_pid}"
         );
         Ok(())
     }

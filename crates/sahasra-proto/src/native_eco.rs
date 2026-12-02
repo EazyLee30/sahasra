@@ -1241,6 +1241,16 @@ impl NativeDriverState {
                     self.session_storage.entry(origin.clone()).or_default(),
                     rest,
                 )?;
+            } else if let Some(rest) = normalized.strip_prefix("document.cookie")
+                && let Some(rhs) = rest.trim_start().strip_prefix('=')
+            {
+                let args = parse_js_string_args(rhs.trim())?;
+                if let Some(cookie_line) = args.first()
+                    && let Some(parsed) = parse_url(&self.current_url)
+                {
+                    self.cookies
+                        .ingest_set_cookies(&parsed, std::slice::from_ref(cookie_line));
+                }
             }
         }
         Ok(())

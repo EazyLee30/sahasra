@@ -2,7 +2,7 @@
 # Winget default locale (en-US) manifest for Sahasra
 
 PackageIdentifier: EazyLee30.Sahasra
-PackageVersion: 0.1.0
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: Eazy Lee
 PublisherUrl: https://github.com/EazyLee30
@@ -36,6 +36,6 @@ Tags:
   - rust
   - swarm
   - tauri
-ReleaseNotesUrl: https://github.com/EazyLee30/sahasra/releases/tag/v0.1.0
+ReleaseNotesUrl: https://github.com/EazyLee30/sahasra/releases/tag/v0.2.0
 ManifestType: defaultLocale
 ManifestVersion: 1.6.0
