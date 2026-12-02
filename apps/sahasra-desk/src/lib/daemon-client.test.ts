@@ -8,6 +8,7 @@ import {
   fetchLiveDaemonSnapshot,
 } from './daemon-client';
 import {
+  EDITION_CATALOG,
   INITIAL_DEMO_AUDIT_RECORDS,
   INITIAL_DEMO_DAG_RUNS,
   INITIAL_DEMO_ENCLAVE_PROXIES,
@@ -749,7 +750,7 @@ async function connectClientToMockHttp(
     if (url.endsWith('/v1/license')) {
       return makeJsonResponse({ ok: true, data: { edition: 'pro' }, error: null });
     }
-    if (url.includes('/v1/audit')) {
+    if (url.includes('/v1/audit') && !url.includes('/v1/audit/export')) {
       return makeJsonResponse({ ok: true, data: { records: [] }, error: null });
     }
 
@@ -2248,5 +2249,1670 @@ describe('DaemonControlClient — v0.2 RAM Governor (getGovernorStatus & enforce
     expect(fallbackDry.dry_run).toBe(true);
     expect(fallbackDry.evicted_hands).not.toContain('h3');
     expect(fallbackDry.skipped_hand_ids).toContain('h3');
+  });
+});
+
+// ===========================================================================
+// Phase 5–7 Ecosystem & Commercial Plane (Wave D `/v1` contract)
+// ===========================================================================
+
+describe('DaemonControlClient — Wave D resumeDagRun', () => {
+  test('demo mode resumes failed checkpoint run, completes pending waves, persists state, and emits dag.run_resumed', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const initialRuns = await client.listDagRuns();
+    const failedRun = initialRuns.find((r) => r.run_id === 'dag_01JEV8F3');
+    expect(failedRun?.status).toBe('failed');
+    expect(failedRun?.completed_nodes).toBe(1);
+    expect(failedRun?.nodes.find((n) => n.node_id === 'run-smoke-suite')?.status).toBe('failed');
+
+    const resumed = await client.resumeDagRun('dag_01JEV8F3', 4);
+    expect(resumed.run_id).toBe('dag_01JEV8F3');
+    expect(resumed.status).toBe('completed');
+    expect(resumed.total_nodes).toBe(3);
+    expect(resumed.completed_nodes).toBe(3);
+    expect(resumed.pending_approval_nodes).toEqual([]);
+    expect(resumed.nodes.find((n) => n.node_id === 'run-smoke-suite')?.status).toBe('succeeded');
+    expect(resumed.nodes.find((n) => n.node_id === 'run-smoke-suite')?.error).toBeNull();
+    expect(resumed.nodes.find((n) => n.node_id === 'publish-canary-report')?.status).toBe(
+      'succeeded'
+    );
+
+    const updatedRuns = await client.listDagRuns();
+    expect(updatedRuns.find((r) => r.run_id === 'dag_01JEV8F3')?.status).toBe('completed');
+
+    expect(events.length).toBe(1);
+    expect(events[0]?.type).toBe('dag.run_resumed');
+    expect(events[0]?.category).toBe('dag');
+    expect(events[0]?.level).toBe('info');
+    expect(events[0]?.payload.run_id).toBe('dag_01JEV8F3');
+    expect(events[0]?.payload.concurrency).toBe(4);
+
+    // Unknown run ID degrades cleanly to a synthetic resumed checkpoint
+    const synthetic = await client.resumeDagRun('dag_unknown_ckpt');
+    expect(synthetic.run_id).toBe('dag_unknown_ckpt');
+    expect(synthetic.status).toBe('completed');
+    expect(synthetic.completed_nodes).toBe(1);
+  });
+
+  test('live-tauri invokes resume_dag_run and falls back cleanly when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'resume_dag_run') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            run_id: String(args?.runId ?? 'dag_live_1'),
+            workflow_name: 'tauri-resumed-dag',
+            status: 'completed',
+            created_at: '2026-12-01T15:00:00Z',
+            updated_at: '2026-12-01T15:05:00Z',
+            total_nodes: 2,
+            completed_nodes: 2,
+            pending_approval_nodes: [],
+            nodes: [
+              {
+                node_id: 'n1',
+                name: 'Wave 0 Check',
+                kind: 'cli',
+                status: 'succeeded',
+                depends_on: [],
+                wave: 0,
+              },
+              {
+                node_id: 'n2',
+                name: 'Wave 1 Verify',
+                kind: 'browser',
+                status: 'succeeded',
+                depends_on: ['n1'],
+                wave: 1,
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const resumed = await client.resumeDagRun('dag_live_1', 3);
+    expect(resumed.run_id).toBe('dag_live_1');
+    expect(resumed.workflow_name).toBe('tauri-resumed-dag');
+    expect(resumed.status).toBe('completed');
+    expect(resumed.completed_nodes).toBe(2);
+
+    const resumeCall = calls.find((c) => c.cmd === 'resume_dag_run');
+    expect(resumeCall?.args).toEqual({ runId: 'dag_live_1', concurrency: 3 });
+
+    returnOffline = true;
+    const fallback = await client.resumeDagRun('dag_01JEV8F3');
+    expect(fallback.run_id).toBe('dag_01JEV8F3');
+    expect(fallback.status).toBe('completed');
+  });
+
+  test('live-http calls POST /v1/dags/runs/{run_id}/resume and falls back on network failure', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/dags/runs/dag_http_1/resume') && method === 'POST') {
+        if (failNext) {
+          throw new Error('ECONNRESET');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            run_id: 'dag_http_1',
+            workflow_name: 'http-resumed-dag',
+            status: 'paused_for_approval',
+            created_at: '2026-12-01T15:00:00Z',
+            updated_at: '2026-12-01T15:06:00Z',
+            total_nodes: 2,
+            completed_nodes: 1,
+            pending_approval_nodes: ['gate-1'],
+            nodes: [
+              {
+                node_id: 'step-1',
+                name: 'Step 1',
+                kind: 'cli',
+                status: 'succeeded',
+                depends_on: [],
+                wave: 0,
+              },
+              {
+                node_id: 'gate-1',
+                name: 'Approve',
+                kind: 'approval',
+                status: 'waiting_approval',
+                depends_on: ['step-1'],
+                wave: 1,
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const resumed = await client.resumeDagRun('dag_http_1', 2);
+    expect(resumed.run_id).toBe('dag_http_1');
+    expect(resumed.status).toBe('paused_for_approval');
+    expect(resumed.pending_approval_nodes).toEqual(['gate-1']);
+
+    const resumeReq = requests.find((r) => r.url.endsWith('/v1/dags/runs/dag_http_1/resume'));
+    expect(resumeReq?.method).toBe('POST');
+    expect(resumeReq?.body).toEqual({ concurrency: 2 });
+
+    failNext = true;
+    const fallback = await client.resumeDagRun('dag_01JEV8F3');
+    expect(fallback.status).toBe('completed');
+  });
+});
+
+describe('DaemonControlClient — Wave D getEngineMatrix', () => {
+  test('demo mode exposes all 6 engines including native_http_eco, chromium, obscura, moli, lightpanda BYOB AGPL flag, and camoufox', async () => {
+    const client = createDaemonClient();
+    const matrix = await client.getEngineMatrix();
+
+    expect(matrix.host_os).toBe('macos');
+    expect(matrix.default_full_engine).toBe('chromium');
+    expect(matrix.default_eco_engine).toBe('obscura');
+    expect(matrix.entries.map((e) => e.engine_id)).toEqual([
+      'native_http_eco',
+      'chromium',
+      'obscura',
+      'moli',
+      'lightpanda',
+      'camoufox',
+    ]);
+
+    const nativeEco = matrix.entries.find((e) => e.engine_id === 'native_http_eco')!;
+    expect(nativeEco.engine).toBeNull();
+    expect(nativeEco.engine_mode).toBe('eco');
+    expect(nativeEco.built_in).toBe(true);
+    expect(nativeEco.available).toBe(true);
+    expect(nativeEco.byob_agpl_external).toBe(false);
+
+    const chromium = matrix.entries.find((e) => e.engine_id === 'chromium')!;
+    expect(chromium.engine).toBe('chromium');
+    expect(chromium.engine_mode).toBe('full');
+    expect(chromium.supports_zero_restart_takeover).toBe(true);
+    expect(chromium.byob_agpl_external).toBe(false);
+
+    const obscura = matrix.entries.find((e) => e.engine_id === 'obscura')!;
+    expect(obscura.engine).toBe('obscura');
+    expect(obscura.engine_mode).toBe('eco');
+    expect(obscura.byob_agpl_external).toBe(false);
+
+    const moli = matrix.entries.find((e) => e.engine_id === 'moli')!;
+    expect(moli.engine).toBe('moli');
+    expect(moli.engine_mode).toBe('eco');
+    expect(moli.byob_agpl_external).toBe(false);
+
+    const lightpanda = matrix.entries.find((e) => e.engine_id === 'lightpanda')!;
+    expect(lightpanda.engine).toBe('lightpanda');
+    expect(lightpanda.engine_mode).toBe('eco');
+    expect(lightpanda.built_in).toBe(false);
+    expect(lightpanda.byob_agpl_external).toBe(true);
+    expect(lightpanda.license).toBe('AGPL-3.0-only');
+
+    const camoufox = matrix.entries.find((e) => e.engine_id === 'camoufox')!;
+    expect(camoufox.engine).toBe('camoufox');
+    expect(camoufox.engine_mode).toBe('full');
+    expect(camoufox.supports_zero_restart_takeover).toBe(true);
+    expect(camoufox.byob_agpl_external).toBe(false);
+  });
+
+  test('live-tauri invokes get_engine_matrix and falls back to demo matrix when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'get_engine_matrix') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'socket unavailable',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            host_os: 'linux',
+            host_arch: 'x86_64',
+            default_full_engine: 'chromium',
+            default_eco_engine: 'native_http_eco',
+            entries: [
+              {
+                engine_id: 'native_http_eco',
+                engine: null,
+                engine_mode: 'eco',
+                available: true,
+                built_in: true,
+                byob_agpl_external: false,
+                license: 'Apache-2.0',
+              },
+              {
+                engine_id: 'chromium',
+                engine: 'chromium',
+                engine_mode: 'full',
+                available: true,
+                built_in: false,
+                byob_agpl_external: false,
+                binary_path: '/usr/bin/chromium',
+                discovery_source: 'standard_path',
+                license: 'BSD-3-Clause',
+                supports_zero_restart_takeover: true,
+              },
+              {
+                engine_id: 'lightpanda',
+                engine: 'lightpanda',
+                engine_mode: 'eco',
+                available: true,
+                built_in: false,
+                byob_agpl_external: true,
+                binary_path: '/opt/byob/lightpanda',
+                discovery_source: 'env_override',
+                license: 'AGPL-3.0-only',
+                supports_zero_restart_takeover: false,
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const matrix = await client.getEngineMatrix();
+    expect(matrix.host_os).toBe('linux');
+    expect(matrix.host_arch).toBe('x86_64');
+    expect(matrix.entries.length).toBe(3);
+    const lp = matrix.entries.find((e) => e.engine_id === 'lightpanda');
+    expect(lp?.byob_agpl_external).toBe(true);
+    expect(lp?.discovery_source).toBe('env_override');
+    expect(lp?.binary_path).toBe('/opt/byob/lightpanda');
+    expect(calls.some((c) => c.cmd === 'get_engine_matrix')).toBe(true);
+
+    returnOffline = true;
+    const fallback = await client.getEngineMatrix();
+    expect(fallback.entries.length).toBe(6);
+  });
+
+  test('live-http calls GET /v1/engines and falls back cleanly on HTTP error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/engines') && method === 'GET') {
+        if (failNext) {
+          return makeJsonResponse({ ok: false, data: null, error: { message: 'boom' } }, 500);
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            host_os: 'linux',
+            host_arch: 'aarch64',
+            default_full_engine: 'camoufox',
+            default_eco_engine: 'moli',
+            entries: [
+              {
+                engine_id: 'moli',
+                engine: 'moli',
+                engine_mode: 'eco',
+                available: true,
+                built_in: false,
+                binary_path: '/usr/local/bin/moli',
+                discovery_source: 'path_lookup',
+                license: 'MIT/Apache-2.0',
+              },
+              {
+                engine_id: 'lightpanda',
+                engine: 'lightpanda',
+                engine_mode: 'eco',
+                available: false,
+                built_in: false,
+                license: 'AGPL-3.0-only',
+              },
+              {
+                engine_id: 'camoufox',
+                engine: 'camoufox',
+                engine_mode: 'full',
+                available: true,
+                built_in: false,
+                binary_path: '/usr/local/bin/camoufox',
+                discovery_source: 'config_override',
+                license: 'MPL-2.0',
+                supports_zero_restart_takeover: true,
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const matrix = await client.getEngineMatrix();
+    expect(matrix.default_full_engine).toBe('camoufox');
+    expect(matrix.default_eco_engine).toBe('moli');
+    expect(matrix.entries.find((e) => e.engine_id === 'lightpanda')?.byob_agpl_external).toBe(true);
+    expect(requests.some((r) => r.url.endsWith('/v1/engines') && r.method === 'GET')).toBe(true);
+
+    failNext = true;
+    const fallback = await client.getEngineMatrix();
+    expect(fallback.entries.length).toBe(6);
+  });
+});
+
+describe('DaemonControlClient — Wave D getEnclaveIsolation', () => {
+  test('demo mode builds honest L1/L2/L3 preflight reports with Linux nftables ruleset and macOS NEFilterDataProvider advisory', async () => {
+    const client = createDaemonClient();
+
+    // L1 direct enclave
+    const l1 = await client.getEnclaveIsolation('default');
+    expect(l1.enclave).toBe('default');
+    expect(l1.isolation_level).toBe('l1');
+    expect(l1.routing_mode).toBe('direct');
+    expect(l1.preflight_passed).toBe(true);
+    expect(l1.capabilities.kernel_enforcement_ready).toBe(false);
+
+    // L2 strict proxied enclave
+    const l2 = await client.getEnclaveIsolation('work');
+    expect(l2.enclave).toBe('work');
+    expect(l2.isolation_level).toBe('l2');
+    expect(l2.routing_mode).toBe('proxy');
+    expect(l2.strict_isolation).toBe(true);
+    expect(l2.preflight_passed).toBe(true);
+    expect(l2.plan.linux_nftables_table).toBe('sahasra_work');
+    expect(l2.plan.linux_nftables_ruleset).toContain('policy drop');
+    expect(l2.plan.linux_nftables_ruleset).toContain('udp dport 53 drop');
+    expect(l2.plan.linux_nftables_ruleset).toContain('oifname "lo"');
+    expect(l2.plan.linux_unshare_args).toContain('--net');
+    expect(l2.plan.macos_advisory.network_extension_class).toBe('NEFilterDataProvider');
+    expect(l2.plan.macos_advisory.requires_apple_entitlement).toBe(true);
+    expect(l2.plan.macos_advisory.pf_anchor_name).toBe('com.sahasra.enclave.work');
+    expect(l2.plan.macos_advisory.pf_anchor_rules).toContain('block drop out all');
+    expect(l2.plan.macos_advisory.leak_check_assertions.map((a) => a.id)).toEqual([
+      'dns_leak',
+      'webrtc_non_proxied_udp',
+      'ipv6_fallback',
+      'direct_egress_bypass',
+    ]);
+
+    // L3 candidate enclave on macOS emits honest warn preflight item (never claims fake native kernel blocking)
+    const l3 = await client.getEnclaveIsolation('banking-l3');
+    expect(l3.isolation_level).toBe('l3');
+    expect(l3.strict_isolation).toBe(true);
+    const hostCheck = l3.preflight_items.find((item) => item.id === 'host_isolation_level');
+    expect(hostCheck?.status).toBe('warn');
+    expect(hostCheck?.message).toContain('NEFilterDataProvider');
+    expect(hostCheck?.remediation).toContain('l3_container');
+  });
+
+  test('live-tauri invokes get_enclave_isolation and falls back cleanly when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'get_enclave_isolation') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            enclave: String(args?.enclave ?? 'work'),
+            os: 'linux',
+            arch: 'x86_64',
+            isolation_level: 'l3_linux',
+            routing_mode: 'proxy',
+            strict_isolation: true,
+            preflight_passed: true,
+            capabilities: {
+              os: 'linux',
+              arch: 'x86_64',
+              backend: 'linux_net_ns_nftables',
+              kernel_enforcement_ready: true,
+              requires_privileged_helper: false,
+              unprivileged_userns_available: true,
+              nft_binary_available: true,
+              unshare_binary_available: true,
+              container_runtime_available: 'podman',
+              advisory_notes: ['Unprivileged user+net namespace ready.'],
+            },
+            preflight_items: [
+              { id: 'host_isolation_level', status: 'pass', message: 'L3 Linux ready', remediation: null },
+            ],
+            plan: {
+              enclave_name: 'work',
+              isolation_level: 'l3',
+              routing_mode: 'proxy',
+              strict_isolation: true,
+              backend: 'linux_net_ns_nftables',
+              loopback_proxy_addr: '127.0.0.1:49102',
+              linux_nftables_table: 'sahasra_work',
+              linux_nftables_ruleset: 'table inet sahasra_work { chain output { policy drop; } }',
+              linux_unshare_args: ['--user', '--net'],
+            },
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const report = await client.getEnclaveIsolation('work');
+    expect(report.os).toBe('linux');
+    expect(report.isolation_level).toBe('l3');
+    expect(report.capabilities.backend).toBe('linux_net_ns_nftables');
+    expect(report.capabilities.kernel_enforcement_ready).toBe(true);
+    expect(report.plan.linux_nftables_ruleset).toContain('sahasra_work');
+    expect(calls.find((c) => c.cmd === 'get_enclave_isolation')?.args).toEqual({ enclave: 'work' });
+
+    returnOffline = true;
+    const fallback = await client.getEnclaveIsolation('work');
+    expect(fallback.os).toBe('macos');
+    expect(fallback.plan.macos_advisory.network_extension_class).toBe('NEFilterDataProvider');
+  });
+
+  test('live-http calls GET /v1/enclaves/{enclave}/isolation and falls back on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/enclaves/staging/isolation') && method === 'GET') {
+        if (failNext) {
+          throw new Error('network error');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'staging',
+            os: 'macos',
+            arch: 'aarch64',
+            isolation_level: 'l2',
+            routing_mode: 'proxy',
+            strict_isolation: true,
+            preflight_passed: true,
+            capabilities: {
+              os: 'macos',
+              arch: 'aarch64',
+              backend: 'mac_os_network_extension',
+              kernel_enforcement_ready: false,
+              requires_privileged_helper: true,
+              nft_binary_available: false,
+              unshare_binary_available: false,
+              container_runtime_available: 'docker',
+              advisory_notes: ['Advisory only on stock macOS'],
+            },
+            preflight_items: [
+              { id: 'fail_closed_enforcement', status: 'pass', message: 'Verified', remediation: null },
+            ],
+            plan: {
+              enclave_name: 'staging',
+              loopback_proxy_addr: '127.0.0.1:49103',
+              linux_nftables_table: 'sahasra_staging',
+              linux_nftables_ruleset: 'table inet sahasra_staging { chain output { policy drop; } }',
+              macos_advisory: {
+                network_extension_class: 'NEFilterDataProvider',
+                requires_apple_entitlement: true,
+                pf_anchor_name: 'com.sahasra.enclave.staging',
+                pf_anchor_rules: 'block drop out all',
+                leak_check_assertions: [
+                  {
+                    id: 'dns_leak',
+                    description: 'Block direct DNS',
+                    expected_outcome: 'Dropped',
+                    verification_command: 'dig @1.1.1.1 example.com',
+                    requires_kernel_boundary: true,
+                  },
+                ],
+              },
+            },
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const report = await client.getEnclaveIsolation('staging');
+    expect(report.enclave).toBe('staging');
+    expect(report.capabilities.container_runtime_available).toBe('docker');
+    expect(report.plan.macos_advisory.leak_check_assertions.length).toBe(1);
+    expect(requests.some((r) => r.url.endsWith('/v1/enclaves/staging/isolation'))).toBe(true);
+
+    failNext = true;
+    const fallback = await client.getEnclaveIsolation('staging');
+    expect(fallback.enclave).toBe('staging');
+    expect(fallback.plan.macos_advisory.leak_check_assertions.length).toBe(4);
+  });
+});
+
+describe('DaemonControlClient — Wave D exportAuditChain', () => {
+  test('demo mode exports verifiable SHA-256 JSONL & CSV hash chains with secret redaction', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    // JSONL export over all demo audit records
+    const jsonlRes = await client.exportAuditChain({ format: 'jsonl' });
+    expect(jsonlRes.format).toBe('jsonl');
+    expect(jsonlRes.enclave).toBeNull();
+    expect(jsonlRes.entry_count).toBe(INITIAL_DEMO_AUDIT_RECORDS.length);
+    expect(jsonlRes.chain_valid).toBe(true);
+    expect(jsonlRes.failures).toEqual([]);
+    expect(jsonlRes.genesis_prev_hash).toBe('0'.repeat(64));
+    expect(jsonlRes.head_hash).toMatch(/^[0-9a-f]{64}$/);
+
+    const lines = jsonlRes.content.trim().split('\n');
+    expect(lines.length).toBe(INITIAL_DEMO_AUDIT_RECORDS.length);
+    let expectedPrev = jsonlRes.genesis_prev_hash;
+    let lastHash = '';
+    for (let i = 0; i < lines.length; i += 1) {
+      const parsed = JSON.parse(lines[i]!) as {
+        sequence: number;
+        prev_hash: string;
+        entry_hash: string;
+        record: AuditRecordDto;
+      };
+      expect(parsed.sequence).toBe(i);
+      expect(parsed.prev_hash).toBe(expectedPrev);
+      expect(parsed.entry_hash).toMatch(/^[0-9a-f]{64}$/);
+      expectedPrev = parsed.entry_hash;
+      lastHash = parsed.entry_hash;
+    }
+    expect(jsonlRes.head_hash).toBe(lastHash);
+    // Secret token metadata must be redacted from exported audit chain
+    expect(jsonlRes.content).not.toContain('tk_01JEV8A3');
+    expect(jsonlRes.content).toContain('[REDACTED]');
+
+    // CSV export filtered to enclave=work with limit=2
+    const csvRes = await client.exportAuditChain({
+      format: 'csv',
+      enclave: 'work',
+      limit: 2,
+    });
+    expect(csvRes.format).toBe('csv');
+    expect(csvRes.enclave).toBe('work');
+    expect(csvRes.entry_count).toBe(2);
+    expect(csvRes.chain_valid).toBe(true);
+    expect(csvRes.head_hash).toMatch(/^[0-9a-f]{64}$/);
+    const csvLines = csvRes.content.trim().split(/\r?\n/);
+    expect(csvLines[0]).toBe(
+      'sequence,id,timestamp,enclave,hand_id,actor,action,outcome,metadata_json,prev_hash,entry_hash'
+    );
+    expect(csvLines.length).toBe(3);
+    expect(csvLines[1]).toContain(',work,');
+    expect(csvLines[2]).toContain(',work,');
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('audit.exported');
+    expect(events[0]?.category).toBe('audit');
+    expect(events[0]?.level).toBe('info');
+  });
+
+  test('live-tauri invokes export_audit_chain, surfaces tamper failures, and falls back when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'export_audit_chain') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            format: args?.format ?? 'jsonl',
+            enclave: args?.enclave ?? null,
+            entry_count: 1,
+            chain_valid: false,
+            genesis_prev_hash: '0'.repeat(64),
+            head_hash: 'a'.repeat(64),
+            failures: [
+              {
+                index: 0,
+                sequence: 0,
+                kind: 'entry_hash_mismatch',
+                detail: 'Tampered entry detected',
+              },
+            ],
+            content: '{"sequence":0}\n',
+            exported_at: '2026-12-01T16:30:00Z',
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const res = await client.exportAuditChain({ format: 'csv', enclave: 'work', limit: 25 });
+    expect(res.format).toBe('csv');
+    expect(res.enclave).toBe('work');
+    expect(res.chain_valid).toBe(false);
+    expect(res.head_hash).toBe('a'.repeat(64));
+    expect(res.failures.length).toBe(1);
+    expect(events[0]?.level).toBe('error');
+    expect(calls.find((c) => c.cmd === 'export_audit_chain')?.args).toEqual({
+      format: 'csv',
+      enclave: 'work',
+      limit: 25,
+    });
+
+    returnOffline = true;
+    const fallback = await client.exportAuditChain({ format: 'jsonl' });
+    expect(fallback.chain_valid).toBe(true);
+    expect(fallback.entry_count).toBe(INITIAL_DEMO_AUDIT_RECORDS.length);
+  });
+
+  test('live-http calls GET /v1/audit/export with query params and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.includes('/v1/audit/export') && method === 'GET') {
+        if (failNext) {
+          throw new Error('timeout');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            format: 'jsonl',
+            enclave: 'research',
+            entry_count: 3,
+            chain_valid: true,
+            genesis_prev_hash: '0'.repeat(64),
+            head_hash: 'b'.repeat(64),
+            failures: [],
+            content: '{"sequence":0}\n{"sequence":1}\n{"sequence":2}\n',
+            exported_at: '2026-12-01T16:40:00Z',
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const res = await client.exportAuditChain({ format: 'jsonl', enclave: 'research', limit: 10 });
+    expect(res.chain_valid).toBe(true);
+    expect(res.head_hash).toBe('b'.repeat(64));
+    expect(res.entry_count).toBe(3);
+
+    const exportReq = requests.find((r) => r.url.includes('/v1/audit/export'));
+    expect(exportReq?.url).toContain('format=jsonl');
+    expect(exportReq?.url).toContain('enclave=research');
+    expect(exportReq?.url).toContain('limit=10');
+
+    failNext = true;
+    const fallback = await client.exportAuditChain({ format: 'csv', enclave: 'research' });
+    expect(fallback.format).toBe('csv');
+    expect(fallback.chain_valid).toBe(true);
+  });
+});
+
+describe('DaemonControlClient — Wave D invokeApiHand', () => {
+  test('demo mode executes REST HTTP and GraphQL requests and rejects invalid URL schemes', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const restRes = await client.invokeApiHand({
+      enclave: 'research',
+      method: 'POST',
+      url: 'https://api.example.com/v1/items',
+      headers: { 'x-trace-id': 'tr-01' },
+      body: { query: 'sahasra' },
+    });
+    expect(restRes.status_code).toBe(200);
+    expect(restRes.enclave).toBe('research');
+    expect(restRes.method).toBe('POST');
+    expect((restRes.body_json as Record<string, unknown>)?.ok).toBe(true);
+    expect((restRes.body_json as Record<string, unknown>)?.echo_body).toEqual({
+      query: 'sahasra',
+    });
+
+    const gqlRes = await client.invokeApiHand({
+      enclave: 'work',
+      method: 'POST',
+      url: 'https://api.example.com/graphql',
+      graphql_query: 'query Releases($limit: Int!) { releases(limit: $limit) { tag } }',
+      graphql_variables: { limit: 5 },
+    });
+    expect(gqlRes.status_code).toBe(200);
+    const gqlData = (gqlRes.body_json as { data?: Record<string, unknown> })?.data;
+    expect(gqlData?.status).toBe('ok');
+    expect(gqlData?.variables).toEqual({ limit: 5 });
+
+    const badUrlRes = await client.invokeApiHand({
+      enclave: 'default',
+      method: 'GET',
+      url: 'ftp://not-allowed.local/file',
+    });
+    expect(badUrlRes.status_code).toBe(400);
+    expect((badUrlRes.body_json as Record<string, unknown>)?.error).toBe('invalid_url');
+
+    expect(events.length).toBe(3);
+    expect(events[0]?.type).toBe('hand.api_invoked');
+    expect(events[1]?.payload.graphql).toBe(true);
+    expect(events[2]?.level).toBe('warn');
+  });
+
+  test('live-tauri invokes invoke_api_hand and falls back cleanly when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'invoke_api_hand') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        const payload = args?.payload as Record<string, unknown>;
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'api_uds_1',
+            enclave: payload.enclave,
+            method: payload.method,
+            url: payload.url,
+            status_code: 201,
+            headers: { 'content-type': 'application/json' },
+            body_text: '{"created":true}',
+            body_json: { created: true },
+            truncated: false,
+            latency_ms: 9,
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const res = await client.invokeApiHand({
+      enclave: 'staging',
+      method: 'POST',
+      url: 'https://staging.example.com/graphql',
+      graphql_query: '{ health }',
+    });
+    expect(res.hand_id).toBe('api_uds_1');
+    expect(res.status_code).toBe(201);
+    expect(res.latency_ms).toBe(9);
+    expect(calls.find((c) => c.cmd === 'invoke_api_hand')?.args).toEqual({
+      payload: {
+        enclave: 'staging',
+        method: 'POST',
+        url: 'https://staging.example.com/graphql',
+        graphql_query: '{ health }',
+      },
+    });
+
+    returnOffline = true;
+    const fallback = await client.invokeApiHand({
+      enclave: 'staging',
+      method: 'GET',
+      url: 'https://staging.example.com/health',
+    });
+    expect(fallback.status_code).toBe(200);
+    expect(fallback.hand_id.startsWith('api_demo_')).toBe(true);
+  });
+
+  test('live-http calls POST /v1/hands/api/invoke for HTTP & GraphQL and falls back on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/hands/api/invoke') && method === 'POST') {
+        if (failNext) {
+          throw new Error('connection refused');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'api_http_1',
+            enclave: body?.enclave ?? 'research',
+            method: body?.method ?? 'POST',
+            url: body?.url ?? '',
+            status_code: 200,
+            headers: { 'content-type': 'application/json' },
+            body_text: '{"data":{"viewer":{"login":"sahasra-bot"}}}',
+            body_json: { data: { viewer: { login: 'sahasra-bot' } } },
+            truncated: false,
+            latency_ms: 11,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const res = await client.invokeApiHand({
+      enclave: 'research',
+      method: 'POST',
+      url: 'https://api.github.com/graphql',
+      graphql_query: '{ viewer { login } }',
+      graphql_variables: {},
+    });
+    expect(res.hand_id).toBe('api_http_1');
+    expect(res.status_code).toBe(200);
+    expect(res.latency_ms).toBe(11);
+
+    const req = requests.find((r) => r.url.endsWith('/v1/hands/api/invoke'));
+    expect(req?.method).toBe('POST');
+    expect(req?.body?.graphql_query).toBe('{ viewer { login } }');
+
+    failNext = true;
+    const fallback = await client.invokeApiHand({
+      enclave: 'research',
+      method: 'GET',
+      url: 'https://api.github.com/zen',
+    });
+    expect(fallback.status_code).toBe(200);
+  });
+});
+
+describe('DaemonControlClient — Wave D invokeMcpHand', () => {
+  test('demo mode allows allowlisted MCP tools and fails closed on disallowed tools', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const allowedRes = await client.invokeMcpHand({
+      enclave: 'research',
+      server_command: 'npx',
+      server_args: ['-y', '@modelcontextprotocol/server-filesystem'],
+      tool_name: 'read_file',
+      arguments: { path: 'README.md' },
+      allowed_tools: ['read_file', 'list_directory'],
+    });
+    expect(allowedRes.is_error).toBe(false);
+    expect(allowedRes.tool_name).toBe('read_file');
+    expect(allowedRes.simulated).toBe(true);
+
+    const blockedRes = await client.invokeMcpHand({
+      enclave: 'research',
+      server_command: 'npx',
+      tool_name: 'delete_file',
+      arguments: { path: '/etc/hosts' },
+      allowed_tools: ['read_file', 'list_directory'],
+    });
+    expect(blockedRes.is_error).toBe(true);
+    expect(blockedRes.tool_name).toBe('delete_file');
+    expect(JSON.stringify(blockedRes.content)).toContain('PolicyDenied');
+    expect(JSON.stringify(blockedRes.content)).toContain('delete_file');
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('hand.mcp_invoked');
+    expect(events[0]?.level).toBe('info');
+    expect(events[1]?.level).toBe('warn');
+  });
+
+  test('live-http calls POST /v1/hands/mcp/invoke for allowed & denied tools and falls back on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/hands/mcp/invoke') && method === 'POST') {
+        if (failNext) {
+          throw new Error('503 unavailable');
+        }
+        const allowed = Array.isArray(body?.allowed_tools)
+          ? (body.allowed_tools as string[])
+          : [];
+        const toolName = String(body?.tool_name ?? '');
+        const denied = allowed.length > 0 && !allowed.includes(toolName);
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'mcp_http_1',
+            enclave: body?.enclave ?? 'work',
+            tool_name: toolName,
+            is_error: denied,
+            content: denied
+              ? [{ type: 'text', text: `PolicyDenied: ${toolName}` }]
+              : [{ type: 'text', text: '{"files":["Cargo.toml"]}' }],
+            latency_ms: 18,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const okRes = await client.invokeMcpHand({
+      enclave: 'work',
+      server_command: 'uvx',
+      tool_name: 'list_directory',
+      allowed_tools: ['list_directory'],
+    });
+    expect(okRes.hand_id).toBe('mcp_http_1');
+    expect(okRes.is_error).toBe(false);
+    expect(okRes.simulated).toBeUndefined();
+
+    const deniedRes = await client.invokeMcpHand({
+      enclave: 'work',
+      server_command: 'uvx',
+      tool_name: 'shell_exec',
+      allowed_tools: ['list_directory'],
+    });
+    expect(deniedRes.is_error).toBe(true);
+    expect(JSON.stringify(deniedRes.content)).toContain('PolicyDenied');
+
+    expect(requests.filter((r) => r.url.endsWith('/v1/hands/mcp/invoke')).length).toBe(2);
+
+    failNext = true;
+    const fallbackBlocked = await client.invokeMcpHand({
+      enclave: 'work',
+      server_command: 'uvx',
+      tool_name: 'shell_exec',
+      allowed_tools: ['list_directory'],
+    });
+    expect(fallbackBlocked.is_error).toBe(true);
+    expect(fallbackBlocked.simulated).toBe(true);
+  });
+
+  test('live-tauri safely uses fail-closed simulated fallback for invokeMcpHand without unknown IPC errors', async () => {
+    const { client } = await connectClientToMockTauri(async (cmd) => {
+      throw new Error(`Unexpected Tauri IPC command: ${cmd}`);
+    });
+
+    const allowed = await client.invokeMcpHand({
+      enclave: 'research',
+      server_command: 'npx',
+      tool_name: 'list_directory',
+      allowed_tools: ['list_directory'],
+    });
+    expect(allowed.is_error).toBe(false);
+    expect(allowed.simulated).toBe(true);
+
+    const denied = await client.invokeMcpHand({
+      enclave: 'research',
+      server_command: 'npx',
+      tool_name: 'drop_table',
+      allowed_tools: ['list_directory'],
+    });
+    expect(denied.is_error).toBe(true);
+    expect(JSON.stringify(denied.content)).toContain('PolicyDenied');
+  });
+});
+
+describe('DaemonControlClient — Wave D invokeDesktopAction', () => {
+  test('demo mode lists windows, enforces supervised mutation guard when unapproved, and executes approved mutations', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const listed = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'list_windows' },
+    });
+    expect(listed.ok).toBe(true);
+    expect(listed.action_kind).toBe('list_windows');
+    expect(listed.windows.length).toBe(4);
+    expect(listed.windows[0]?.focused).toBe(true);
+
+    // Mutating click WITHOUT approved: true MUST fail closed
+    const blockedClick = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'click', x: 320, y: 240, button: 'left' },
+    });
+    expect(blockedClick.ok).toBe(false);
+    expect(blockedClick.action_kind).toBe('click');
+    expect(blockedClick.summary).toContain('requires explicit operator approval');
+    expect((blockedClick.data as Record<string, unknown>)?.policy_decision).toBe(
+      'require_approval'
+    );
+
+    // Mutating focus_window WITH approved: true succeeds and updates focus state
+    const approvedFocus = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'focus_window', app_name: 'Visual Studio Code' },
+      approved: true,
+    });
+    expect(approvedFocus.ok).toBe(true);
+    expect(approvedFocus.windows.find((w) => w.app_name === 'Visual Studio Code')?.focused).toBe(
+      true
+    );
+
+    expect(events[0]?.type).toBe('hand.desktop_action');
+    expect(events[0]?.level).toBe('info');
+    expect(events[1]?.level).toBe('warn');
+    expect(events[2]?.level).toBe('info');
+  });
+
+  test('live-tauri invokes invoke_desktop_action for list_windows & supervised guard and falls back when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'invoke_desktop_action') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        const payload = args?.payload as {
+          action?: { kind?: string };
+          approved?: boolean;
+        };
+        const kind = payload?.action?.kind ?? 'list_windows';
+        if (kind === 'list_windows') {
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              hand_id: 'desktop_uds_1',
+              action_kind: 'list_windows',
+              ok: true,
+              summary: 'Listed 1 live window',
+              windows: [
+                {
+                  window_id: 'Term:0',
+                  app_name: 'Terminal',
+                  title: 'sahasrad',
+                  bounds: { x: 0, y: 0, width: 800, height: 600 },
+                  focused: true,
+                },
+              ],
+              data: { count: 1 },
+              latency_ms: 5,
+            },
+            error_message: null,
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'desktop_uds_2',
+            action_kind: kind,
+            ok: Boolean(payload?.approved),
+            summary: payload?.approved ? 'Approved mutation executed' : 'Blocked: approval required',
+            windows: [],
+            data: { approved: Boolean(payload?.approved) },
+            latency_ms: 4,
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const listed = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'list_windows' },
+    });
+    expect(listed.hand_id).toBe('desktop_uds_1');
+    expect(listed.windows.length).toBe(1);
+    expect(listed.windows[0]?.app_name).toBe('Terminal');
+
+    const guarded = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'type_text', text: 'hello' },
+      approved: false,
+    });
+    expect(guarded.ok).toBe(false);
+    expect(calls.filter((c) => c.cmd === 'invoke_desktop_action').length).toBe(2);
+
+    returnOffline = true;
+    const fallback = await client.invokeDesktopAction({
+      enclave: 'work',
+      action: { kind: 'click', x: 10, y: 10, button: 'left' },
+    });
+    expect(fallback.ok).toBe(false);
+  });
+
+  test('live-http calls POST /v1/hands/desktop/action and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/hands/desktop/action') && method === 'POST') {
+        if (failNext) {
+          throw new Error('ECONNREFUSED');
+        }
+        const action = body?.action as { kind?: string } | undefined;
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'desktop_http_1',
+            action_kind: action?.kind ?? 'list_windows',
+            ok: true,
+            summary: 'HTTP desktop action succeeded',
+            windows: [
+              {
+                window_id: 'Code:1',
+                app_name: 'Code',
+                title: 'App.tsx',
+                bounds: { x: 10, y: 20, width: 1200, height: 800 },
+                focused: true,
+              },
+            ],
+            data: { count: 1 },
+            latency_ms: 7,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const res = await client.invokeDesktopAction({
+      enclave: 'staging',
+      action: { kind: 'list_windows' },
+    });
+    expect(res.hand_id).toBe('desktop_http_1');
+    expect(res.windows[0]?.app_name).toBe('Code');
+    expect(requests.some((r) => r.url.endsWith('/v1/hands/desktop/action'))).toBe(true);
+
+    failNext = true;
+    const fallback = await client.invokeDesktopAction({
+      enclave: 'staging',
+      action: { kind: 'press_key', key: 'Enter', modifiers: ['Meta'] },
+    });
+    expect(fallback.ok).toBe(false);
+  });
+});
+
+describe('DaemonControlClient — Wave D verifyLicenseKey & activateLicenseKey', () => {
+  const sampleTeamKey = EDITION_CATALOG.find((t) => t.id === 'team')?.sample_key!;
+
+  test('demo mode verifies & activates valid SHSR and SAHASRA-LIC-V1 keys, rejects invalid keys, and syncs RBAC state', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    // Invalid key rejected
+    const badVerify = await client.verifyLicenseKey('INVALID-KEY-123');
+    expect(badVerify.valid).toBe(false);
+    expect(badVerify.activated).toBe(false);
+    expect(badVerify.edition).toBe('community');
+
+    const badActivate = await client.activateLicenseKey('');
+    expect(badActivate.valid).toBe(false);
+    expect(badActivate.activated).toBe(false);
+
+    // Valid SHSR Team sample key verifies (not activated) then activates + enables Team RBAC
+    const verified = await client.verifyLicenseKey(sampleTeamKey);
+    expect(verified.valid).toBe(true);
+    expect(verified.activated).toBe(false);
+    expect(verified.edition).toBe('team');
+    expect(verified.seats).toBe(10);
+    expect(verified.offline_verified).toBe(true);
+
+    const activated = await client.activateLicenseKey(sampleTeamKey);
+    expect(activated.valid).toBe(true);
+    expect(activated.activated).toBe(true);
+    expect(activated.edition).toBe('team');
+    expect(activated.enabled_features).toContain('rbac_isolation');
+
+    const rbacAfter = await client.getRbacStatus();
+    expect(rbacAfter.enabled).toBe(true);
+    expect(rbacAfter.edition).toBe('team');
+    expect(rbacAfter.fallback_local_community).toBe(false);
+
+    // Valid compact SAHASRA-LIC-V1 JSON payload token
+    const payloadJson = JSON.stringify({
+      edition: 'cloud_hybrid',
+      license_id: 'LIC-CLOUD-TEST-01',
+      holder: 'Acme Automation',
+      seats: 25,
+      expires_at: '2029-01-01T00:00:00Z',
+    });
+    const payloadB64 = btoa(payloadJson)
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/g, '');
+    const v1Token = `SAHASRA-LIC-V1.key2026.${payloadB64}.ed25519sigmock0123456789`;
+    const v1Verify = await client.verifyLicenseKey(v1Token);
+    expect(v1Verify.valid).toBe(true);
+    expect(v1Verify.edition).toBe('cloud_hybrid');
+    expect(v1Verify.license_id).toBe('LIC-CLOUD-TEST-01');
+    expect(v1Verify.holder).toBe('Acme Automation');
+    expect(v1Verify.seats).toBe(25);
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('license.activated');
+    expect(events[0]?.level).toBe('warn');
+    expect(events[1]?.type).toBe('license.activated');
+    expect(events[1]?.level).toBe('info');
+  });
+
+  test('live-tauri invokes verify_license_key & activate_license_key for valid/rejected keys and falls back when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'verify_license_key' || cmd === 'activate_license_key') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        const key = String(args?.licenseKey ?? '');
+        if (key === 'BAD-KEY') {
+          return {
+            daemon_connected: true,
+            ok: false,
+            data: null,
+            error_message: 'Ed25519 signature verification failed',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            valid: true,
+            activated: cmd === 'activate_license_key',
+            edition: 'pro',
+            license_id: 'LIC-PRO-LIVE-1',
+            holder: 'Live UDS User',
+            seats: 1,
+            offline_verified: true,
+            message: 'Verified via daemon Ed25519',
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const verified = await client.verifyLicenseKey(sampleTeamKey);
+    expect(verified.valid).toBe(true);
+    expect(verified.activated).toBe(false);
+    expect(verified.license_id).toBe('LIC-PRO-LIVE-1');
+
+    const activated = await client.activateLicenseKey(sampleTeamKey);
+    expect(activated.valid).toBe(true);
+    expect(activated.activated).toBe(true);
+    expect(activated.edition).toBe('pro');
+
+    const rejected = await client.verifyLicenseKey('BAD-KEY');
+    expect(rejected.valid).toBe(false);
+    expect(rejected.activated).toBe(false);
+    expect(rejected.message).toContain('Ed25519 signature verification failed');
+
+    expect(calls.find((c) => c.cmd === 'verify_license_key')?.args).toEqual({
+      licenseKey: sampleTeamKey,
+    });
+    expect(calls.find((c) => c.cmd === 'activate_license_key')?.args).toEqual({
+      licenseKey: sampleTeamKey,
+    });
+
+    returnOffline = true;
+    const fallback = await client.verifyLicenseKey(sampleTeamKey);
+    expect(fallback.valid).toBe(true);
+    expect(fallback.edition).toBe('team');
+  });
+
+  test('live-http calls POST /v1/license/verify and /v1/license/activate and falls back on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (
+        (url.endsWith('/v1/license/verify') || url.endsWith('/v1/license/activate')) &&
+        method === 'POST'
+      ) {
+        if (failNext) {
+          throw new Error('ECONNREFUSED');
+        }
+        const key = String(body?.license_key ?? '');
+        const valid = key.startsWith('SHSR-');
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            valid,
+            activated: valid && url.endsWith('/activate'),
+            edition: valid ? 'team' : 'community',
+            license_id: valid ? 'LIC-HTTP-TEAM' : null,
+            holder: valid ? 'HTTP Team Org' : null,
+            seats: valid ? 15 : 1,
+            offline_verified: true,
+            message: valid ? 'OK' : 'Invalid signature',
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const verified = await client.verifyLicenseKey(sampleTeamKey);
+    expect(verified.valid).toBe(true);
+    expect(verified.activated).toBe(false);
+    expect(verified.seats).toBe(15);
+
+    const activated = await client.activateLicenseKey(sampleTeamKey);
+    expect(activated.valid).toBe(true);
+    expect(activated.activated).toBe(true);
+    expect(activated.license_id).toBe('LIC-HTTP-TEAM');
+
+    const invalid = await client.verifyLicenseKey('garbage');
+    expect(invalid.valid).toBe(false);
+    expect(invalid.message).toBe('Invalid signature');
+
+    expect(requests.some((r) => r.url.endsWith('/v1/license/verify'))).toBe(true);
+    expect(requests.some((r) => r.url.endsWith('/v1/license/activate'))).toBe(true);
+
+    failNext = true;
+    const fallback = await client.verifyLicenseKey('garbage');
+    expect(fallback.valid).toBe(false);
+  });
+});
+
+describe('DaemonControlClient — Wave D getRbacStatus', () => {
+  test('demo mode returns community fallback RBAC status with roles, permissions, and metadata-only tokens', async () => {
+    const client = createDaemonClient();
+    const status = await client.getRbacStatus();
+
+    expect(status.enabled).toBe(false);
+    expect(status.edition).toBe('community');
+    expect(status.fallback_local_community).toBe(true);
+    expect(status.active_principal).toBe('local-user');
+    expect(status.active_role).toBe('owner');
+    expect(status.roles).toEqual(['viewer', 'operator', 'admin', 'owner']);
+    expect(status.permissions).toContain('manage_hands');
+    expect(status.token_count).toBe(3);
+    expect(status.active_token_count).toBe(2);
+    expect(status.tokens.length).toBe(3);
+  });
+
+  test('live-tauri invokes get_rbac_status and falls back cleanly when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'get_rbac_status') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            enabled: true,
+            edition: 'team',
+            fallback_local_community: false,
+            active_principal: 'sec-lead@acme.io',
+            active_role: 'admin',
+            token_count: 1,
+            active_token_count: 1,
+            roles: ['viewer', 'operator', 'admin', 'owner'],
+            permissions: ['read_hands', 'export_audit', 'manage_tokens'],
+            tokens: [
+              {
+                token_id: 'tok_live_1',
+                principal: 'sec-lead@acme.io',
+                role: 'admin',
+                allowed_enclaves: ['work'],
+                created_at: '2026-12-01T10:00:00Z',
+                expires_at: null,
+                revoked: false,
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const status = await client.getRbacStatus();
+    expect(status.enabled).toBe(true);
+    expect(status.edition).toBe('team');
+    expect(status.active_principal).toBe('sec-lead@acme.io');
+    expect(status.active_role).toBe('admin');
+    expect(status.tokens[0]?.token_id).toBe('tok_live_1');
+    expect(calls.some((c) => c.cmd === 'get_rbac_status')).toBe(true);
+
+    returnOffline = true;
+    const fallback = await client.getRbacStatus();
+    expect(fallback.fallback_local_community).toBe(true);
+  });
+
+  test('live-http calls GET /v1/rbac/status and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/rbac/status') && method === 'GET') {
+        if (failNext) {
+          throw new Error('500');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enabled: true,
+            edition: 'cloud_hybrid',
+            fallback_local_community: false,
+            active_principal: 'fleet-admin@acme.io',
+            active_role: 'owner',
+            token_count: 2,
+            active_token_count: 2,
+            roles: ['viewer', 'operator', 'admin', 'owner'],
+            permissions: ['manage_fleet', 'manage_tokens'],
+            tokens: [],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const status = await client.getRbacStatus();
+    expect(status.enabled).toBe(true);
+    expect(status.edition).toBe('cloud_hybrid');
+    expect(status.active_principal).toBe('fleet-admin@acme.io');
+    expect(requests.some((r) => r.url.endsWith('/v1/rbac/status'))).toBe(true);
+
+    failNext = true;
+    const fallback = await client.getRbacStatus();
+    expect(fallback.active_principal).toBe('local-user');
+  });
+});
+
+describe('DaemonControlClient — Wave D getFleetSnapshot & registerFleetNode', () => {
+  test('demo mode returns regional fleet snapshot, upserts registered nodes, and emits fleet.node_registered', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    const initial = await client.getFleetSnapshot();
+    expect(initial.overflow_mode).toBe('cloud_on_pressure');
+    expect(initial.total_nodes).toBe(3);
+    expect(initial.healthy_nodes).toBe(2);
+    expect(initial.nodes.map((n) => n.node_id)).toEqual([
+      'cloud-ap-east-1',
+      'cloud-eu-central-1',
+      'cloud-us-west-1',
+    ]);
+
+    const afterAdd = await client.registerFleetNode({
+      node_id: 'cloud-us-east-1',
+      region: 'us-east-1',
+      endpoint_url: 'https://east-1.fleet.sahasra.cloud',
+      total_ram_mb: 16384,
+      used_ram_mb: 2048,
+      active_hands: 4,
+      max_hands: 32,
+      supported_engines: ['chromium', 'obscura'],
+      health: 'healthy',
+      labels: { tier: 'burst-east' },
+    });
+
+    expect(afterAdd.total_nodes).toBe(4);
+    expect(afterAdd.healthy_nodes).toBe(3);
+    expect(afterAdd.total_ram_mb).toBe(initial.total_ram_mb + 16384);
+    expect(afterAdd.used_ram_mb).toBe(initial.used_ram_mb + 2048);
+    expect(afterAdd.total_active_hands).toBe(initial.total_active_hands + 4);
+
+    // Persisted in subsequent getFleetSnapshot and upserting same node_id updates without duplicating
+    const fetched = await client.getFleetSnapshot();
+    expect(fetched.total_nodes).toBe(4);
+    expect(fetched.nodes.find((n) => n.node_id === 'cloud-us-east-1')?.region).toBe('us-east-1');
+
+    const afterUpsert = await client.registerFleetNode({
+      node_id: 'cloud-us-east-1',
+      region: 'us-east-1',
+      endpoint_url: 'https://east-1.fleet.sahasra.cloud',
+      total_ram_mb: 32768,
+      max_hands: 64,
+      health: 'draining',
+    });
+    expect(afterUpsert.total_nodes).toBe(4);
+    expect(afterUpsert.healthy_nodes).toBe(2);
+
+    expect(events.length).toBe(2);
+    expect(events[0]?.type).toBe('fleet.node_registered');
+    expect(events[0]?.category).toBe('swarm');
+    expect(events[0]?.payload.node_id).toBe('cloud-us-east-1');
+  });
+
+  test('live-tauri invokes get_fleet_snapshot & register_fleet_node and falls back when offline', async () => {
+    let returnOffline = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'get_fleet_snapshot' || cmd === 'register_fleet_node') {
+        if (returnOffline) {
+          return {
+            daemon_connected: false,
+            ok: false,
+            data: null,
+            error_message: 'UDS socket offline',
+          };
+        }
+        const payload = args?.payload as Record<string, unknown> | undefined;
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            overflow_mode: 'cloud_only',
+            total_nodes: cmd === 'register_fleet_node' ? 2 : 1,
+            healthy_nodes: cmd === 'register_fleet_node' ? 2 : 1,
+            total_ram_mb: cmd === 'register_fleet_node' ? 24576 : 16384,
+            used_ram_mb: 4096,
+            total_active_hands: 6,
+            nodes: [
+              {
+                node_id: String(payload?.node_id ?? 'uds-node-1'),
+                region: String(payload?.region ?? 'eu-west-1'),
+                endpoint_url: String(payload?.endpoint_url ?? 'https://uds-1.sahasra.cloud'),
+                total_ram_mb: 16384,
+                used_ram_mb: 4096,
+                active_hands: 6,
+                max_hands: 32,
+                supported_engines: ['chromium', 'obscura'],
+                health: 'healthy',
+                labels: {},
+                last_heartbeat_at: '2026-12-01T16:50:00Z',
+              },
+            ],
+          },
+          error_message: null,
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const snap = await client.getFleetSnapshot();
+    expect(snap.overflow_mode).toBe('cloud_only');
+    expect(snap.total_nodes).toBe(1);
+
+    const registered = await client.registerFleetNode({
+      node_id: 'uds-node-2',
+      region: 'ap-south-1',
+      endpoint_url: 'https://uds-2.sahasra.cloud',
+      total_ram_mb: 8192,
+      max_hands: 16,
+    });
+    expect(registered.total_nodes).toBe(2);
+    expect(registered.total_ram_mb).toBe(24576);
+    expect(calls.find((c) => c.cmd === 'register_fleet_node')?.args).toEqual({
+      payload: {
+        node_id: 'uds-node-2',
+        region: 'ap-south-1',
+        endpoint_url: 'https://uds-2.sahasra.cloud',
+        total_ram_mb: 8192,
+        max_hands: 16,
+      },
+    });
+
+    returnOffline = true;
+    const fallback = await client.getFleetSnapshot();
+    expect(fallback.total_nodes).toBe(3);
+  });
+
+  test('live-http calls GET /v1/fleet/nodes and POST /v1/fleet/nodes and falls back on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/fleet/nodes') && (method === 'GET' || method === 'POST')) {
+        if (failNext) {
+          throw new Error('gateway timeout');
+        }
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            overflow_mode: 'cloud_on_pressure',
+            total_nodes: method === 'POST' ? 2 : 1,
+            healthy_nodes: method === 'POST' ? 2 : 1,
+            total_ram_mb: method === 'POST' ? 32768 : 16384,
+            used_ram_mb: 2048,
+            total_active_hands: 3,
+            nodes: [
+              {
+                node_id: String(body?.node_id ?? 'http-node-1'),
+                region: String(body?.region ?? 'us-west-2'),
+                endpoint_url: String(body?.endpoint_url ?? 'https://http-1.sahasra.cloud'),
+                total_ram_mb: 16384,
+                used_ram_mb: 2048,
+                active_hands: 3,
+                max_hands: 24,
+                supported_engines: ['chromium'],
+                health: 'healthy',
+                labels: { pool: 'http-test' },
+                last_heartbeat_at: '2026-12-01T16:55:00Z',
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const snap = await client.getFleetSnapshot();
+    expect(snap.total_nodes).toBe(1);
+    expect(snap.nodes[0]?.node_id).toBe('http-node-1');
+
+    const reg = await client.registerFleetNode({
+      node_id: 'http-node-2',
+      region: 'eu-north-1',
+      endpoint_url: 'https://http-2.sahasra.cloud',
+      total_ram_mb: 16384,
+      max_hands: 24,
+    });
+    expect(reg.total_nodes).toBe(2);
+    expect(reg.total_ram_mb).toBe(32768);
+
+    const postReq = requests.find((r) => r.url.endsWith('/v1/fleet/nodes') && r.method === 'POST');
+    expect(postReq?.body?.node_id).toBe('http-node-2');
+
+    failNext = true;
+    const fallback = await client.getFleetSnapshot();
+    expect(fallback.total_nodes).toBe(3);
   });
 });

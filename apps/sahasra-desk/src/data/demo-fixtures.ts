@@ -1,18 +1,32 @@
 import type {
+  AuditExportFormat,
+  AuditExportResponseDto,
   AuditRecordDto,
+  CloudNodeSpecDto,
   DaemonEvent,
   DagRunSummaryDto,
+  DesktopWindowInfoDto,
   Edition,
+  EnclaveIsolationReportDto,
   EnclaveProxyStatusDto,
+  EngineMatrixReportDto,
   EntitlementCapability,
+  FleetSnapshotDto,
   GovernorEvictionCandidateDto,
   GovernorWatermark,
   HandSummary,
   HealthResponse,
   HumanInputKind,
+  IsolationLevelDto,
+  LeakCheckAssertionDto,
   LicenseStatusResponse,
   MultiCursorGroupDto,
+  OverflowModeDto,
+  PreflightCheckItemDto,
   RamGovernorStatusDto,
+  RbacRoleDto,
+  RbacStatusDto,
+  RbacTokenSummaryDto,
   SwarmRunDto,
   SwarmSummary,
 } from '../types/control-plane';
@@ -1019,6 +1033,79 @@ export const INITIAL_DEMO_DAG_RUNS: DagRunSummaryDto[] = [
       },
     ],
   },
+  {
+    run_id: 'dag_01JEV8F3',
+    workflow_name: 'canary-smoke-checkpoint-dag',
+    status: 'failed',
+    created_at: '2026-12-01T15:10:00Z',
+    updated_at: '2026-12-01T15:12:44Z',
+    total_nodes: 3,
+    completed_nodes: 1,
+    pending_approval_nodes: [],
+    nodes: [
+      {
+        node_id: 'fetch-canary-metrics',
+        name: 'Fetch Canary Telemetry',
+        kind: 'browser',
+        status: 'succeeded',
+        depends_on: [],
+        wave: 0,
+        enclave: 'staging',
+        hand_id: 'h5',
+        command_or_url: 'https://staging.sahasra.internal/deploy/checks',
+        prompt: null,
+        upstream_preview: null,
+        output: 'Canary p95 latency 118ms, error rate 0.02% — checkpoint wave 0 persisted.',
+        error: null,
+        reviewer: null,
+        approval_note: null,
+        decided_at: null,
+        started_at: '2026-12-01T15:10:05Z',
+        finished_at: '2026-12-01T15:11:12Z',
+      },
+      {
+        node_id: 'run-smoke-suite',
+        name: 'Staging Smoke Verification',
+        kind: 'cli',
+        status: 'failed',
+        depends_on: ['fetch-canary-metrics'],
+        wave: 1,
+        enclave: 'staging',
+        hand_id: 'h6',
+        command_or_url: 'sahasra exec --enclave staging -- ./scripts/canary-smoke.sh',
+        prompt: null,
+        upstream_preview: '[fetch-canary-metrics] Canary p95 latency 118ms, error rate 0.02%.',
+        output: null,
+        error:
+          'Transient staging ingress 503 during wave 1 — wave 0 checkpoint intact; resume from checkpoint to retry.',
+        reviewer: null,
+        approval_note: null,
+        decided_at: null,
+        started_at: '2026-12-01T15:11:13Z',
+        finished_at: '2026-12-01T15:12:44Z',
+      },
+      {
+        node_id: 'publish-canary-report',
+        name: 'Publish Canary Report',
+        kind: 'browser',
+        status: 'pending',
+        depends_on: ['run-smoke-suite'],
+        wave: 2,
+        enclave: 'work',
+        hand_id: 'h3',
+        command_or_url: 'https://www.notion.so/sahasra/release-approval',
+        prompt: null,
+        upstream_preview: null,
+        output: null,
+        error: null,
+        reviewer: null,
+        approval_note: null,
+        decided_at: null,
+        started_at: null,
+        finished_at: null,
+      },
+    ],
+  },
 ];
 
 export const INITIAL_DEMO_ENCLAVE_PROXIES: Record<string, EnclaveProxyStatusDto> = {
@@ -1497,3 +1584,859 @@ export function renderDemoScreencastSvgBase64(options: DemoScreencastSvgOptions)
 
   return encodeUtf8ToBase64(svg);
 }
+
+// ---------------------------------------------------------------------------
+// Phase 5–7 Ecosystem & Commercial Plane Demo Fixtures & Builders
+// ---------------------------------------------------------------------------
+
+export const GENESIS_AUDIT_PREV_HASH =
+  '0000000000000000000000000000000000000000000000000000000000000000';
+
+export const DEMO_ENGINE_MATRIX: EngineMatrixReportDto = {
+  host_os: 'macos',
+  host_arch: 'aarch64',
+  default_full_engine: 'chromium',
+  default_eco_engine: 'obscura',
+  entries: [
+    {
+      engine_id: 'native_http_eco',
+      engine: null,
+      engine_mode: 'eco',
+      available: true,
+      built_in: true,
+      byob_agpl_external: false,
+      binary_path: null,
+      discovery_source: null,
+      license: 'Apache-2.0',
+      supports_zero_restart_takeover: false,
+      cold_start_class: '<5ms / ~2 MiB RSS',
+      notes:
+        'Built-in Rust native HTTP/API Eco execution surface; always available with zero external browser dependencies.',
+    },
+    {
+      engine_id: 'chromium',
+      engine: 'chromium',
+      engine_mode: 'full',
+      available: true,
+      built_in: false,
+      byob_agpl_external: false,
+      binary_path: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      discovery_source: 'standard_path',
+      license: 'BSD-3-Clause',
+      supports_zero_restart_takeover: true,
+      cold_start_class: '~400-900ms / ~120-250 MiB RSS',
+      notes:
+        'Full CDP browser engine with zero-restart visual takeover; also provides R-11 Lite Profile Eco fallback when no native Eco binary is installed.',
+    },
+    {
+      engine_id: 'obscura',
+      engine: 'obscura',
+      engine_mode: 'eco',
+      available: true,
+      built_in: false,
+      byob_agpl_external: false,
+      binary_path: '/usr/local/bin/obscura',
+      discovery_source: 'path_lookup',
+      license: 'Apache-2.0',
+      supports_zero_restart_takeover: false,
+      cold_start_class: '~20-60ms / ~15-35 MiB RSS',
+      notes:
+        'Lightweight Rust headless Eco browser engine (preferred Eco browser when installed via SAHASRA_OBSCURA_BIN or PATH).',
+    },
+    {
+      engine_id: 'moli',
+      engine: 'moli',
+      engine_mode: 'eco',
+      available: false,
+      built_in: false,
+      byob_agpl_external: false,
+      binary_path: null,
+      discovery_source: null,
+      license: 'MIT/Apache-2.0',
+      supports_zero_restart_takeover: false,
+      cold_start_class: '~25-80ms / ~20-45 MiB RSS',
+      notes:
+        'Lightweight Rust structure-first headless Eco browser engine (discovered via SAHASRA_MOLI_BIN or PATH).',
+    },
+    {
+      engine_id: 'lightpanda',
+      engine: 'lightpanda',
+      engine_mode: 'eco',
+      available: false,
+      built_in: false,
+      byob_agpl_external: true,
+      binary_path: null,
+      discovery_source: null,
+      license: 'AGPL-3.0-only',
+      supports_zero_restart_takeover: false,
+      cold_start_class: '~30-100ms / ~25-60 MiB RSS',
+      notes:
+        'Out-of-process BYOB external Eco engine (AGPL-3.0-only); never bundled or linked into Sahasra. Set SAHASRA_LIGHTPANDA_BIN or install on PATH to opt in.',
+    },
+    {
+      engine_id: 'camoufox',
+      engine: 'camoufox',
+      engine_mode: 'full',
+      available: false,
+      built_in: false,
+      byob_agpl_external: false,
+      binary_path: null,
+      discovery_source: null,
+      license: 'MPL-2.0',
+      supports_zero_restart_takeover: true,
+      cold_start_class: '~500-1100ms / ~150-300 MiB RSS',
+      notes:
+        'Optional Firefox/Gecko-based Full engine discovered from PATH with zero-restart takeover support.',
+    },
+  ],
+};
+
+function sanitizeEnclaveId(enclave: string): string {
+  const cleaned = enclave
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_]/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return cleaned || 'default';
+}
+
+function parseLoopbackHostPort(addr: string): { ip: string; port: number } {
+  const match = /^(127(?:\.\d{1,3}){3}):(\d+)$/.exec(addr.trim());
+  if (match && match[1] && match[2]) {
+    const port = Number(match[2]);
+    if (Number.isFinite(port) && port > 0 && port <= 65535) {
+      return { ip: match[1], port };
+    }
+  }
+  return { ip: '127.0.0.1', port: 49101 };
+}
+
+export function buildDemoEnclaveIsolationReport(enclave: string): EnclaveIsolationReportDto {
+  const cleanEnclave = enclave.trim() || 'default';
+  const sanitized = sanitizeEnclaveId(cleanEnclave);
+  const proxyFixture = INITIAL_DEMO_ENCLAVE_PROXIES[cleanEnclave];
+
+  const isStrictL3Candidate =
+    sanitized.includes('l3') || sanitized.includes('vault') || sanitized.includes('banking');
+  const routingMode: 'direct' | 'proxy' =
+    proxyFixture?.routing_mode ?? (cleanEnclave === 'default' ? 'direct' : 'proxy');
+  const strictIsolation =
+    isStrictL3Candidate || cleanEnclave === 'work' || cleanEnclave === 'staging';
+  const isolationLevel: IsolationLevelDto = isStrictL3Candidate
+    ? 'l3'
+    : routingMode === 'proxy' || strictIsolation
+      ? 'l2'
+      : 'l1';
+
+  const loopbackProxyAddr =
+    proxyFixture?.listen_addr ??
+    (cleanEnclave === 'work'
+      ? '127.0.0.1:49102'
+      : cleanEnclave === 'staging'
+        ? '127.0.0.1:49103'
+        : '127.0.0.1:49101');
+  const { ip: proxyIp, port: proxyPort } = parseLoopbackHostPort(loopbackProxyAddr);
+
+  const linuxNftablesTable = `sahasra_${sanitized}`;
+  const linuxNftablesRuleset = [
+    `# Sahasra L3-Linux Fail-Closed nftables ruleset for enclave \`${cleanEnclave}\``,
+    `# Loopback proxy endpoint: ${loopbackProxyAddr}`,
+    `# Isolation level: ${isolationLevel}, routing_mode: ${routingMode}, strict_isolation: ${String(strictIsolation)}`,
+    `table inet ${linuxNftablesTable} {`,
+    `    chain output {`,
+    `        type filter hook output priority 0; policy drop;`,
+    ``,
+    `        # Allow established loopback proxy sessions`,
+    `        ct state established,related accept`,
+    ``,
+    `        # Explicitly drop direct DNS egress (UDP & TCP port 53)`,
+    `        udp dport 53 drop`,
+    `        tcp dport 53 drop`,
+    ``,
+    `        # Allow ONLY loopback traffic targeting the exact Sahasra enclave proxy`,
+    `        oifname "lo" ip daddr ${proxyIp} tcp dport ${proxyPort} accept`,
+    ``,
+    `        # Drop all remaining UDP (prevents raw UDP, QUIC, and WebRTC STUN leaks)`,
+    `        meta l4proto udp drop`,
+    ``,
+    `        # Block IPv6 direct fallback while IPv4 loopback proxy is active`,
+    `        meta nfproto ipv6 drop`,
+    ``,
+    `        # Explicitly drop all non-loopback egress before default policy drop`,
+    `        oifname != "lo" drop`,
+    `    }`,
+    `}`,
+    ``,
+  ].join('\n');
+
+  const linuxUnshareArgs = ['--user', '--map-root-user', '--net', '--mount-proc', '--'];
+
+  const pfAnchorName = `com.sahasra.enclave.${sanitized}`;
+  const pfAnchorRules = [
+    `# Advisory macOS pf anchor for enclave \`${cleanEnclave}\``,
+    `# Anchor: ${pfAnchorName}`,
+    `# Loopback proxy endpoint: ${loopbackProxyAddr}`,
+    `# NOTE: Advisory specification only. Native macOS kernel enforcement requires an`,
+    `# Apple-entitled, notarized Network Extension (NEFilterDataProvider) or \`l3_container\`.`,
+    `block drop out quick proto { udp, tcp } to any port 53`,
+    `block drop out quick proto udp from any to any`,
+    `pass out quick on lo0 inet proto tcp to ${proxyIp} port ${proxyPort} keep state`,
+    `block drop out quick inet6 all`,
+    `block drop out all`,
+    ``,
+  ].join('\n');
+
+  const leakCheckAssertions: LeakCheckAssertionDto[] = [
+    {
+      id: 'dns_leak',
+      description:
+        'Direct UDP/TCP port-53 DNS egress must be blocked and hostnames must resolve remotely through the enclave proxy (`remote_socks5h` / HTTP CONNECT / `--host-resolver-rules`).',
+      expected_outcome:
+        'Direct UDP and TCP port-53 queries fail closed; zero host-local DNS queries bypass the proxy.',
+      verification_command:
+        'dig +tries=1 +time=2 @1.1.1.1 example.com && dig +tcp +tries=1 +time=2 @1.1.1.1 example.com',
+      requires_kernel_boundary: true,
+    },
+    {
+      id: 'webrtc_non_proxied_udp',
+      description:
+        'WebRTC non-proxied UDP candidates and raw STUN/TURN sockets must be disabled.',
+      expected_outcome:
+        'Chromium enforces `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and `--enforce-webrtc-ip-permission-check`, and L3 rules drop raw UDP egress.',
+      verification_command:
+        'verify Chromium WebRTC flags and confirm UDP STUN probe to stun.l.google.com:19302 fails closed',
+      requires_kernel_boundary: false,
+    },
+    {
+      id: 'ipv6_fallback',
+      description:
+        'Direct IPv6 fallback egress must be blocked while the IPv4 loopback proxy is active.',
+      expected_outcome:
+        'Direct IPv6 fallback connections (Happy Eyeballs AAAA sockets) are dropped fail-closed.',
+      verification_command:
+        "curl -6 --noproxy '*' --max-time 2 https://[2606:4700:4700::1111]/",
+      requires_kernel_boundary: true,
+    },
+    {
+      id: 'direct_egress_bypass',
+      description:
+        "Hardcoded direct outbound sockets and proxy-ignoring binaries (`curl --noproxy '*'`) must fail closed.",
+      expected_outcome:
+        'All outbound non-loopback TCP and UDP sockets bypassing the Sahasra loopback proxy are dropped with zero direct fallback.',
+      verification_command: "curl --noproxy '*' --max-time 2 https://example.com",
+      requires_kernel_boundary: true,
+    },
+  ];
+
+  const preflightItems: PreflightCheckItemDto[] = [
+    isolationLevel === 'l3'
+      ? {
+          id: 'host_isolation_level',
+          status: 'warn',
+          message:
+            'isolation_level `l3` on `macos` requires `l3_container` (`orb` --network=none + proxy bridge) or an Apple-entitled notarized `NEFilterDataProvider`; native stock macOS kernel blocking is never falsely claimed.',
+          remediation:
+            'Run under `l3_container` using detected runtime `orb` or deploy on Linux with unprivileged `unshare --net` + `nftables`.',
+        }
+      : {
+          id: 'host_isolation_level',
+          status: 'pass',
+          message:
+            isolationLevel === 'l2'
+              ? 'isolation_level `l2` is supported on `macos` (kernel_enforced=false): application-layer loopback proxy, remote DNS host-resolver rules, and WebRTC UDP blocking.'
+              : 'isolation_level `l1` is supported on `macos` (kernel_enforced=false): application-layer loopback proxy multiplexer and unified CLI env injection.',
+          remediation: null,
+        },
+    {
+      id: 'strict_isolation_cache',
+      status: 'pass',
+      message: strictIsolation
+        ? 'strict_isolation = true guarantees effective_shared_asset_cache() is false.'
+        : 'strict_isolation = false; effective_shared_asset_cache() is false.',
+      remediation: null,
+    },
+    routingMode === 'proxy' || proxyFixture?.running
+      ? {
+          id: 'loopback_proxy_addr',
+          status: 'pass',
+          message: `loopback proxy endpoint \`${loopbackProxyAddr}\` is bound exclusively to a loopback interface on non-zero port ${proxyPort}.`,
+          remediation: null,
+        }
+      : {
+          id: 'loopback_proxy_addr',
+          status: 'warn',
+          message:
+            'no active loopback proxy listener bound for L1 direct mode; loopback proxy multiplexing and policy telemetry are inactive.',
+          remediation:
+            'Start the enclave loopback proxy to enforce domain gates and record metadata-only audit telemetry.',
+        },
+    {
+      id: 'webrtc_non_proxied_udp',
+      status: 'pass',
+      message:
+        'WebRTC non-proxied UDP is disabled; Chromium flags emit `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` and `--enforce-webrtc-ip-permission-check`.',
+      remediation: null,
+    },
+    {
+      id: 'remote_dns_safety',
+      status: 'pass',
+      message:
+        routingMode === 'proxy'
+          ? 'remote DNS safety verified: Chromium emits `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1` and upstream_proxy_ref uses `vault://` indirection.'
+          : 'L1 direct mode permits local DNS resolution by design; upstream_proxy_ref contains no disallowed plaintext or `socks5://` scheme.',
+      remediation: null,
+    },
+    {
+      id: 'fail_closed_enforcement',
+      status: 'pass',
+      message:
+        routingMode === 'proxy'
+          ? 'Fail-Closed enforcement verified: valid `vault://` upstream_proxy_ref, bound loopback proxy, and NetworkPolicyEvaluator blocks Fail-Closed when upstream is missing or unhealthy.'
+          : 'routing_mode is `direct`; upstream proxy Fail-Closed gate is not required.',
+      remediation: null,
+    },
+  ];
+
+  const preflightPassed = preflightItems.every((item) => item.status !== 'fail');
+
+  return {
+    enclave: cleanEnclave,
+    os: 'macos',
+    arch: 'aarch64',
+    isolation_level: isolationLevel,
+    routing_mode: routingMode,
+    strict_isolation: strictIsolation,
+    preflight_passed: preflightPassed,
+    capabilities: {
+      os: 'macos',
+      arch: 'aarch64',
+      backend: 'mac_os_network_extension',
+      kernel_enforcement_ready: false,
+      requires_privileged_helper: true,
+      unprivileged_userns_available: null,
+      nft_binary_available: false,
+      unshare_binary_available: false,
+      container_runtime_available: 'orb',
+      advisory_notes: [
+        'macOS has no unprivileged Linux network namespace equivalent; native kernel L3 enforcement requires an Apple-entitled, notarized Network Extension (NEFilterDataProvider / NETransparentProxyProvider) and is never claimed active without one.',
+        'Use `l3_container` (--network=none container/micro-VM with UDS proxy bridge) for hard egress containment on macOS, or explicitly run at `l2`.',
+        'Container runtime `orb` detected in PATH for `l3_container` (--network=none + proxy bridge) isolation.',
+      ],
+    },
+    preflight_items: preflightItems,
+    plan: {
+      enclave_name: cleanEnclave,
+      isolation_level: isolationLevel,
+      routing_mode: routingMode,
+      strict_isolation: strictIsolation,
+      backend: 'mac_os_network_extension',
+      loopback_proxy_addr: loopbackProxyAddr,
+      linux_nftables_table: linuxNftablesTable,
+      linux_nftables_ruleset: linuxNftablesRuleset,
+      linux_unshare_args: linuxUnshareArgs,
+      macos_advisory: {
+        network_extension_class: 'NEFilterDataProvider',
+        requires_apple_entitlement: true,
+        pf_anchor_name: pfAnchorName,
+        pf_anchor_rules: pfAnchorRules,
+        leak_check_assertions: leakCheckAssertions,
+      },
+      windows_wfp_advisory: `Advisory Windows Filtering Platform (WFP) boundary for enclave \`${cleanEnclave}\`: native Windows kernel egress containment requires a signed WFP callout/sublayer provider at FWPM_LAYER_ALE_AUTH_CONNECT_V4/V6 that blocks direct UDP/TCP port 53, drops raw UDP and non-loopback IPv4/IPv6 egress, and permits only loopback TCP to \`${loopbackProxyAddr}\`; use \`l3_container\` (Docker/WSL2) or explicit \`l2\` until a signed WFP driver is deployed.`,
+    },
+  };
+}
+
+// Pure synchronous FIPS 180-4 SHA-256 implementation for deterministic demo audit hash chains
+const SHA256_INIT_STATE = [
+  0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+] as const;
+
+const SHA256_ROUND_K = [
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+] as const;
+
+function rotr32(value: number, bits: number): number {
+  return ((value >>> bits) | (value << (32 - bits))) >>> 0;
+}
+
+function sha256HexUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  const bitLenHi = Math.floor((bytes.length * 8) / 0x100000000) >>> 0;
+  const bitLenLo = (bytes.length * 8) >>> 0;
+
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, bitLenHi, false);
+  view.setUint32(paddedLen - 4, bitLenLo, false);
+
+  let h0: number = SHA256_INIT_STATE[0];
+  let h1: number = SHA256_INIT_STATE[1];
+  let h2: number = SHA256_INIT_STATE[2];
+  let h3: number = SHA256_INIT_STATE[3];
+  let h4: number = SHA256_INIT_STATE[4];
+  let h5: number = SHA256_INIT_STATE[5];
+  let h6: number = SHA256_INIT_STATE[6];
+  let h7: number = SHA256_INIT_STATE[7];
+
+  const w = new Uint32Array(64);
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const w15 = w[i - 15] ?? 0;
+      const w2 = w[i - 2] ?? 0;
+      const w16 = w[i - 16] ?? 0;
+      const w7 = w[i - 7] ?? 0;
+      const s0 = (rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >>> 3)) >>> 0;
+      const s1 = (rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >>> 10)) >>> 0;
+      w[i] = (w16 + s0 + w7 + s1) >>> 0;
+    }
+
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+
+    for (let i = 0; i < 64; i += 1) {
+      const sum1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const k = SHA256_ROUND_K[i] ?? 0;
+      const wi = w[i] ?? 0;
+      const temp1 = (h + sum1 + ch + k + wi) >>> 0;
+      const sum0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (sum0 + maj) >>> 0;
+
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  return [h0, h1, h2, h3, h4, h5, h6, h7]
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+const AUDIT_SENSITIVE_KEY_INDICATORS = [
+  'password',
+  'passwd',
+  'secret',
+  'token',
+  'cookie',
+  'authorization',
+  'api_key',
+  'apikey',
+  'private_key',
+  'privatekey',
+  'credential',
+  'totp',
+  'otp',
+  'session_id',
+  'sessionid',
+  'local_storage',
+  'localstorage',
+  'bearer',
+  'passphrase',
+] as const;
+
+function redactDemoAuditValue(value: unknown): unknown {
+  if (value === null || value === undefined) {
+    return value ?? null;
+  }
+  if (typeof value === 'string') {
+    return value
+      .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+      .replace(/Basic\s+[A-Za-z0-9+/]+=*/gi, 'Basic [REDACTED]')
+      .replace(/:\/\/([^/\s:@]+):([^/\s@]+)@/g, '://[REDACTED]:[REDACTED]@');
+  }
+  if (Array.isArray(value)) {
+    return value.map(redactDemoAuditValue);
+  }
+  if (typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const normalizedKey = key.toLowerCase().replace(/-/g, '_');
+      const isSensitive = AUDIT_SENSITIVE_KEY_INDICATORS.some((ind) =>
+        normalizedKey.includes(ind)
+      );
+      if (isSensitive) {
+        out[key] = '[REDACTED]';
+      } else {
+        out[key] = redactDemoAuditValue((value as Record<string, unknown>)[key]);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function escapeCsvField(field: string): string {
+  if (!/[",\r\n]/.test(field)) {
+    return field;
+  }
+  return `"${field.replace(/"/g, '""')}"`;
+}
+
+export function buildDemoAuditExport(
+  records: AuditRecordDto[],
+  options?: { format?: AuditExportFormat; enclave?: string | null; limit?: number }
+): AuditExportResponseDto {
+  const format: AuditExportFormat = options?.format === 'csv' ? 'csv' : 'jsonl';
+  const enclaveFilter = options?.enclave?.trim() || null;
+  const limit =
+    typeof options?.limit === 'number' && Number.isFinite(options.limit) && options.limit > 0
+      ? Math.round(options.limit)
+      : undefined;
+
+  let filtered = enclaveFilter
+    ? records.filter((rec) => rec.enclave === enclaveFilter)
+    : [...records];
+  if (limit !== undefined && filtered.length > limit) {
+    filtered = filtered.slice(0, limit);
+  }
+
+  let prevHash = GENESIS_AUDIT_PREV_HASH;
+  const signedEntries = filtered.map((record, idx) => {
+    const redactedMetadata = redactDemoAuditValue(record.metadata) as Record<string, unknown>;
+    const sanitizedRecord: AuditRecordDto = {
+      ...record,
+      metadata: redactedMetadata,
+    };
+    const canonicalMetadata = JSON.stringify(redactedMetadata);
+    const preimage = [
+      'sahasra-audit-chain-v1',
+      String(idx),
+      prevHash,
+      sanitizedRecord.id,
+      sanitizedRecord.timestamp,
+      sanitizedRecord.enclave,
+      sanitizedRecord.hand_id ?? '',
+      sanitizedRecord.actor,
+      sanitizedRecord.action,
+      sanitizedRecord.outcome,
+      canonicalMetadata,
+    ].join('\0');
+    const entryHash = sha256HexUtf8(preimage);
+    const signed = {
+      sequence: idx,
+      prev_hash: prevHash,
+      entry_hash: entryHash,
+      record: sanitizedRecord,
+      canonicalMetadata,
+    };
+    prevHash = entryHash;
+    return signed;
+  });
+
+  let content: string;
+  if (format === 'csv') {
+    const header =
+      'sequence,id,timestamp,enclave,hand_id,actor,action,outcome,metadata_json,prev_hash,entry_hash';
+    const rows = signedEntries.map((entry) =>
+      [
+        String(entry.sequence),
+        entry.record.id,
+        entry.record.timestamp,
+        entry.record.enclave,
+        entry.record.hand_id ?? '',
+        entry.record.actor,
+        entry.record.action,
+        entry.record.outcome,
+        entry.canonicalMetadata,
+        entry.prev_hash,
+        entry.entry_hash,
+      ]
+        .map(escapeCsvField)
+        .join(',')
+    );
+    content = `${header}\r\n${rows.map((row) => `${row}\r\n`).join('')}`;
+  } else {
+    content = signedEntries
+      .map((entry) =>
+        JSON.stringify({
+          sequence: entry.sequence,
+          prev_hash: entry.prev_hash,
+          entry_hash: entry.entry_hash,
+          record: entry.record,
+        })
+      )
+      .join('\n');
+    if (signedEntries.length > 0) {
+      content += '\n';
+    }
+  }
+
+  const firstEntry = signedEntries[0];
+  const lastEntry = signedEntries[signedEntries.length - 1];
+
+  return {
+    format,
+    enclave: enclaveFilter,
+    entry_count: signedEntries.length,
+    chain_valid: true,
+    genesis_prev_hash: GENESIS_AUDIT_PREV_HASH,
+    head_hash: lastEntry ? lastEntry.entry_hash : null,
+    first_timestamp: firstEntry ? firstEntry.record.timestamp : null,
+    last_timestamp: lastEntry ? lastEntry.record.timestamp : null,
+    failures: [],
+    content,
+    exported_at: new Date().toISOString(),
+  };
+}
+
+export const DEMO_DESKTOP_WINDOWS: DesktopWindowInfoDto[] = [
+  {
+    window_id: 'Sahasra Control Deck:0',
+    app_name: 'Sahasra Control Deck',
+    title: 'Sahasra Desk · Swarm Grid (9 Hands)',
+    bounds: { x: 40, y: 48, width: 1440, height: 900 },
+    focused: true,
+  },
+  {
+    window_id: 'Visual Studio Code:1',
+    app_name: 'Visual Studio Code',
+    title: 'daemon-client.ts — sahasra',
+    bounds: { x: 120, y: 84, width: 1380, height: 860 },
+    focused: false,
+  },
+  {
+    window_id: 'Google Chrome:2',
+    app_name: 'Google Chrome',
+    title: 'Release Sign-off · Notion',
+    bounds: { x: 220, y: 112, width: 1280, height: 820 },
+    focused: false,
+  },
+  {
+    window_id: 'Terminal:3',
+    app_name: 'Terminal',
+    title: 'sahasra top — ~/.sahasra/sahasrad.sock',
+    bounds: { x: 860, y: 520, width: 620, height: 420 },
+    focused: false,
+  },
+];
+
+export const ALL_RBAC_ROLES: readonly RbacRoleDto[] = [
+  'viewer',
+  'operator',
+  'admin',
+  'owner',
+] as const;
+
+export const ALL_RBAC_PERMISSIONS: readonly string[] = [
+  'read_hands',
+  'read_enclaves',
+  'read_audit',
+  'read_fleet',
+  'read_license',
+  'manage_hands',
+  'takeover_hand',
+  'run_dag',
+  'approve_dag',
+  'multi_cursor_sync',
+  'manage_enclaves',
+  'export_audit',
+  'manage_fleet',
+  'manage_license',
+  'manage_tokens',
+] as const;
+
+const INITIAL_DEMO_RBAC_TOKENS: readonly RbacTokenSummaryDto[] = [
+  {
+    token_id: 'tok_ci_operator_01',
+    principal: 'ci-release-bot@sahasra.local',
+    role: 'operator',
+    allowed_enclaves: ['research', 'staging'],
+    created_at: '2026-11-18T09:00:00Z',
+    expires_at: '2027-05-18T09:00:00Z',
+    revoked: false,
+  },
+  {
+    token_id: 'tok_sec_auditor_02',
+    principal: 'compliance-siem@sahasra.local',
+    role: 'viewer',
+    allowed_enclaves: ['*'],
+    created_at: '2026-11-22T14:30:00Z',
+    expires_at: '2027-11-22T14:30:00Z',
+    revoked: false,
+  },
+  {
+    token_id: 'tok_legacy_admin_03',
+    principal: 'former-ops@sahasra.local',
+    role: 'admin',
+    allowed_enclaves: ['work', 'staging'],
+    created_at: '2026-09-01T08:00:00Z',
+    expires_at: '2026-12-31T23:59:59Z',
+    revoked: true,
+  },
+];
+
+export function buildDemoRbacStatus(edition: Edition = 'community'): RbacStatusDto {
+  const isTeamOrHigher = editionRank(edition) >= editionRank('team');
+  const tokens = INITIAL_DEMO_RBAC_TOKENS.map((tok) => ({
+    ...tok,
+    allowed_enclaves: [...tok.allowed_enclaves],
+  }));
+  const activeTokenCount = tokens.filter((tok) => !tok.revoked).length;
+
+  return {
+    enabled: isTeamOrHigher,
+    edition,
+    fallback_local_community: !isTeamOrHigher,
+    active_principal: isTeamOrHigher ? 'ops-lead@sahasra.local' : 'local-user',
+    active_role: 'owner',
+    token_count: tokens.length,
+    active_token_count: activeTokenCount,
+    roles: [...ALL_RBAC_ROLES],
+    permissions: [...ALL_RBAC_PERMISSIONS],
+    tokens,
+  };
+}
+
+export const DEMO_RBAC_STATUS: RbacStatusDto = buildDemoRbacStatus('community');
+
+export function editionEnabledFeatures(edition: Edition): string[] {
+  const rank = editionRank(edition);
+  const features: string[] = [
+    'core_runtime',
+    'cli_and_tui',
+    'local_enclave_and_swarm',
+    'standard_mcp',
+    'open_source_drivers',
+  ];
+  if (rank >= editionRank('pro')) {
+    features.push(
+      'desk_advanced_swarm_grid',
+      'semantic_multi_window_sync_pro',
+      'network_audit_replay',
+      'vault_encrypted_backup_and_templates'
+    );
+  }
+  if (rank >= editionRank('team')) {
+    features.push(
+      'team_policy_templates_and_approvals',
+      'central_compliance_audit_sink',
+      'rbac_isolation',
+      'strict_policy_enforcement'
+    );
+  }
+  if (rank >= editionRank('cloud_hybrid')) {
+    features.push('cloud_hand_pool_overflow', 'remote_live_takeover');
+  }
+  return features;
+}
+
+const INITIAL_DEMO_FLEET_NODES: readonly CloudNodeSpecDto[] = [
+  {
+    node_id: 'cloud-ap-east-1',
+    region: 'ap-northeast-1',
+    endpoint_url: 'https://ap-1.fleet.sahasra.cloud',
+    total_ram_mb: 8192,
+    used_ram_mb: 7168,
+    active_hands: 14,
+    max_hands: 16,
+    supported_engines: ['chromium', 'lightpanda'],
+    health: 'degraded',
+    labels: { tier: 'overflow-ap', profile: 'burst-eco' },
+    last_heartbeat_at: '2026-12-01T15:28:12Z',
+  },
+  {
+    node_id: 'cloud-eu-central-1',
+    region: 'eu-central-1',
+    endpoint_url: 'https://eu-1.fleet.sahasra.cloud',
+    total_ram_mb: 16384,
+    used_ram_mb: 11264,
+    active_hands: 21,
+    max_hands: 32,
+    supported_engines: ['chromium', 'obscura', 'camoufox'],
+    health: 'healthy',
+    labels: { tier: 'compliance-eu', gdpr: 'strict' },
+    last_heartbeat_at: '2026-12-01T15:28:14Z',
+  },
+  {
+    node_id: 'cloud-us-west-1',
+    region: 'us-west-2',
+    endpoint_url: 'https://west-1.fleet.sahasra.cloud',
+    total_ram_mb: 16384,
+    used_ram_mb: 6144,
+    active_hands: 12,
+    max_hands: 32,
+    supported_engines: ['chromium', 'obscura', 'moli'],
+    health: 'healthy',
+    labels: { tier: 'gpu-lite', pool: 'burst-west' },
+    last_heartbeat_at: '2026-12-01T15:28:14Z',
+  },
+];
+
+export function buildFleetSnapshotFromNodes(
+  nodes: readonly CloudNodeSpecDto[],
+  overflowMode: OverflowModeDto = 'cloud_on_pressure'
+): FleetSnapshotDto {
+  const sortedNodes = [...nodes]
+    .sort((a, b) => a.node_id.localeCompare(b.node_id))
+    .map((node) => ({
+      ...node,
+      supported_engines: [...node.supported_engines],
+      labels: { ...node.labels },
+    }));
+
+  let healthyNodes = 0;
+  let totalRamMb = 0;
+  let usedRamMb = 0;
+  let totalActiveHands = 0;
+
+  for (const node of sortedNodes) {
+    if (node.health === 'healthy') {
+      healthyNodes += 1;
+    }
+    totalRamMb += node.total_ram_mb;
+    usedRamMb += node.used_ram_mb;
+    totalActiveHands += node.active_hands;
+  }
+
+  return {
+    overflow_mode: overflowMode,
+    total_nodes: sortedNodes.length,
+    healthy_nodes: healthyNodes,
+    total_ram_mb: totalRamMb,
+    used_ram_mb: usedRamMb,
+    total_active_hands: totalActiveHands,
+    nodes: sortedNodes,
+  };
+}
+
+export const INITIAL_DEMO_FLEET_SNAPSHOT: FleetSnapshotDto = buildFleetSnapshotFromNodes(
+  INITIAL_DEMO_FLEET_NODES,
+  'cloud_on_pressure'
+);

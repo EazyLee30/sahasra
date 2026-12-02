@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CommercialDrawer } from './components/CommercialDrawer';
 import { DagWorkflowDrawer } from './components/DagWorkflowDrawer';
+import { EcosystemDrawer } from './components/EcosystemDrawer';
 import { EngineProxyDrawer } from './components/EngineProxyDrawer';
 import { EventTimeline } from './components/EventTimeline';
 import { HeaderBar } from './components/HeaderBar';
@@ -42,6 +43,7 @@ import type {
   HumanInputRequestDto,
   HumanInputResponseDto,
   LicenseStatusResponse,
+  LicenseVerifyResponseDto,
   MigrationReportDto,
   MultiCursorActionKind,
   MultiCursorDispatchResult,
@@ -139,6 +141,7 @@ export function App() {
   const [governorBusy, setGovernorBusy] = useState(false);
   const [dagDrawerOpen, setDagDrawerOpen] = useState(false);
   const [engineProxyDrawerOpen, setEngineProxyDrawerOpen] = useState(false);
+  const [ecosystemDrawerOpen, setEcosystemDrawerOpen] = useState(false);
   const [dagBusy, setDagBusy] = useState(false);
   const [busyHandId, setBusyHandId] = useState<string | null>(null);
   const [busyEnclave, setBusyEnclave] = useState<string | null>(null);
@@ -375,6 +378,8 @@ export function App() {
     () => enclaveProxies.filter((proxy) => proxy.running).length,
     [enclaveProxies]
   );
+
+  const trackedEnclaves = useMemo(() => collectTrackedEnclaves(hands), [hands]);
 
   const mergedEventCount = useMemo(() => {
     const ids = new Set<string>();
@@ -694,6 +699,19 @@ export function App() {
     []
   );
 
+  const handleLicenseActivated = useCallback((result: LicenseVerifyResponseDto) => {
+    if (!result.valid || !result.activated) {
+      return;
+    }
+    setLicenseStatus(
+      buildLicenseStatus(result.edition, {
+        licenseId: result.license_id,
+        holder: result.holder,
+        note: result.message,
+      })
+    );
+  }, []);
+
   const handleHibernateHand = useCallback(
     async (handId: string, reason?: string) => {
       const targetHand = handsRef.current.find((h) => h.hand_id === handId);
@@ -794,6 +812,25 @@ export function App() {
       setDagBusy(true);
       try {
         const updatedRun = await daemonClient.approveDagNode(runId, nodeId, approved, note);
+        setDagRuns((prev) => {
+          const exists = prev.some((r) => r.run_id === updatedRun.run_id);
+          if (!exists) {
+            return [updatedRun, ...prev];
+          }
+          return prev.map((r) => (r.run_id === updatedRun.run_id ? updatedRun : r));
+        });
+      } finally {
+        setDagBusy(false);
+      }
+    },
+    [daemonClient]
+  );
+
+  const handleResumeDagRun = useCallback(
+    async (runId: string, concurrency?: number) => {
+      setDagBusy(true);
+      try {
+        const updatedRun = await daemonClient.resumeDagRun(runId, concurrency);
         setDagRuns((prev) => {
           const exists = prev.some((r) => r.run_id === updatedRun.run_id);
           if (!exists) {
@@ -917,6 +954,11 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
+        if (ecosystemDrawerOpen) {
+          event.preventDefault();
+          setEcosystemDrawerOpen(false);
+          return;
+        }
         if (dagDrawerOpen) {
           event.preventDefault();
           setDagDrawerOpen(false);
@@ -952,6 +994,7 @@ export function App() {
 
       if (
         event.key.toLowerCase() === 'e' &&
+        !ecosystemDrawerOpen &&
         !dagDrawerOpen &&
         !engineProxyDrawerOpen &&
         !commercialDrawerOpen &&
@@ -965,6 +1008,7 @@ export function App() {
       }
 
       if (
+        ecosystemDrawerOpen ||
         dagDrawerOpen ||
         engineProxyDrawerOpen ||
         commercialDrawerOpen ||
@@ -1032,6 +1076,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    ecosystemDrawerOpen,
     dagDrawerOpen,
     engineProxyDrawerOpen,
     commercialDrawerOpen,
@@ -1081,6 +1126,7 @@ export function App() {
         onOpenEventTimeline={() => setEventTimelineOpen(true)}
         onOpenDagDrawer={handleOpenDagDrawer}
         onOpenEngineProxyDrawer={handleOpenEngineProxyDrawer}
+        onOpenEcosystemDrawer={() => setEcosystemDrawerOpen(true)}
         onOpenGovernor={handleOpenEngineProxyDrawer}
       />
 
@@ -1230,6 +1276,17 @@ export function App() {
         onRefresh={handleRefreshDagRuns}
         onStartDemoDag={handleStartDemoDag}
         onDecideApproval={handleDecideDagApproval}
+        onResumeRun={handleResumeDagRun}
+      />
+
+      <EcosystemDrawer
+        open={ecosystemDrawerOpen}
+        connectionMode={connectionMode}
+        daemonClient={daemonClient}
+        enclaves={trackedEnclaves}
+        licenseStatus={licenseStatus}
+        onClose={() => setEcosystemDrawerOpen(false)}
+        onLicenseActivated={handleLicenseActivated}
       />
 
       <EngineProxyDrawer
