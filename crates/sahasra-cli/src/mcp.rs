@@ -1,9 +1,10 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 14 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 18 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 4 Phase 7 tools).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use sahasra_core::{
@@ -15,7 +16,10 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::cli::McpClientKind;
-use crate::client::{DaemonClient, DagApproveRequest, DagRunRequest, MigrateHandRequest};
+use crate::client::{
+    ApiHttpMethod, ApiRequestSpec, DaemonClient, DagApproveRequest, DagRunRequest,
+    InvokeApiHandRequest, MigrateHandRequest,
+};
 use crate::error::CliError;
 
 /// MCP JSON-RPC protocol revision negotiated during `initialize`.
@@ -39,8 +43,16 @@ pub const MVP_TOOL_NAMES: [&str; 10] = [
 pub const PHASE456_TOOL_NAMES: [&str; 4] =
     ["hand_hibernate", "hand_migrate", "dag_run", "dag_approve"];
 
-/// Canonical names of all 14 Sahasra MCP tools (10 MVP + 4 Phase 4–6).
-pub const ALL_TOOL_NAMES: [&str; 14] = [
+/// Canonical names of the 4 Phase 7 MCP tools.
+pub const PHASE7_TOOL_NAMES: [&str; 4] = [
+    "sahasra_engines_matrix",
+    "sahasra_audit_export",
+    "sahasra_api_invoke",
+    "sahasra_fleet_status",
+];
+
+/// Canonical names of all 18 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 4 Phase 7).
+pub const ALL_TOOL_NAMES: [&str; 18] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -55,6 +67,10 @@ pub const ALL_TOOL_NAMES: [&str; 14] = [
     "hand_migrate",
     "dag_run",
     "dag_approve",
+    "sahasra_engines_matrix",
+    "sahasra_audit_export",
+    "sahasra_api_invoke",
+    "sahasra_fleet_status",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -62,7 +78,8 @@ pub const ALL_TOOL_NAMES: [&str; 14] = [
 pub struct McpConfig {
     /// Optional non-empty allowlist of Enclaves accessible in this MCP session.
     pub enclave_allow: Vec<String>,
-    /// When `true`, only read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`) may run.
+    /// When `true`, only read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`,
+    /// `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`) may run.
     pub read_only: bool,
     /// Optional explicit client label overriding `initialize.params.clientInfo.name`.
     pub client_name: Option<String>,
@@ -76,7 +93,15 @@ impl McpConfig {
 
     /// Returns `true` if the tool is strictly read-only (`docs/05` §2.2).
     pub fn is_read_only_tool(tool_name: &str) -> bool {
-        matches!(tool_name, "hand_list" | "hand_snapshot" | "swarm_status")
+        matches!(
+            tool_name,
+            "hand_list"
+                | "hand_snapshot"
+                | "swarm_status"
+                | "sahasra_engines_matrix"
+                | "sahasra_audit_export"
+                | "sahasra_fleet_status"
+        )
     }
 }
 
@@ -297,7 +322,7 @@ async fn handle_tools_call(
             hand_id,
             snapshot_rev: None,
             suggested_action:
-                "Restart `sahasra mcp` without `--read-only` or use read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`)."
+                "Restart `sahasra mcp` without `--read-only` or use read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`, `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`)."
                     .to_owned(),
         };
         return jsonrpc_ok(id, &tool_error_result(&payload));
@@ -318,6 +343,10 @@ async fn handle_tools_call(
         "hand_migrate" => call_hand_migrate(&args, config, client).await,
         "dag_run" => call_dag_run(&args, config, client).await,
         "dag_approve" => call_dag_approve(&args, client).await,
+        "sahasra_engines_matrix" => call_sahasra_engines_matrix(client).await,
+        "sahasra_audit_export" => call_sahasra_audit_export(&args, config, client).await,
+        "sahasra_api_invoke" => call_sahasra_api_invoke(&args, config, client).await,
+        "sahasra_fleet_status" => call_sahasra_fleet_status(client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -1020,6 +1049,317 @@ async fn call_dag_approve(
     serde_json::to_value(run).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
+async fn call_sahasra_engines_matrix(client: &DaemonClient) -> Result<Value, McpToolErrorPayload> {
+    let report = client
+        .get_engine_matrix()
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(report).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+async fn call_sahasra_audit_export(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let format = match args.get("format") {
+        None | Some(Value::Null) => "jsonl",
+        Some(raw) => {
+            let Some(fmt_str) = raw.as_str() else {
+                return Err(invalid_arg_error(
+                    "`format` must be a string (`jsonl` or `csv`)",
+                    None,
+                ));
+            };
+            match fmt_str.trim().to_ascii_lowercase().as_str() {
+                "jsonl" => "jsonl",
+                "csv" => "csv",
+                other => {
+                    return Err(invalid_arg_error(
+                        &format!(
+                            "invalid audit export `format` `{other}`; expected `jsonl` or `csv`"
+                        ),
+                        None,
+                    ));
+                }
+            }
+        }
+    };
+
+    let enclave = match args.get("enclave") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let Some(enclave_str) = raw.as_str() else {
+                return Err(invalid_arg_error("`enclave` must be a string", None));
+            };
+            let trimmed = enclave_str.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+    };
+    if let Some(requested_enclave) = enclave {
+        if !config.is_enclave_allowed(requested_enclave) {
+            return Err(policy_forbidden_enclave(requested_enclave, None));
+        }
+    } else if !config.enclave_allow.is_empty() {
+        return Err(McpToolErrorPayload {
+            code: "POLICY_FORBIDDEN".to_owned(),
+            message:
+                "unscoped audit export is not permitted when `--enclave-allow` policy is active"
+                    .to_owned(),
+            hand_id: None,
+            snapshot_rev: None,
+            suggested_action:
+                "Pass an explicit `enclave` granted in `--enclave-allow` when exporting audit logs."
+                    .to_owned(),
+        });
+    }
+
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| invalid_arg_error("`limit` must be a positive integer", None))?;
+            if parsed == 0 {
+                return Err(invalid_arg_error("`limit` must be at least 1", None));
+            }
+            Some(parsed)
+        }
+    };
+
+    let export = client
+        .export_audit(format, enclave, limit)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(export).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+async fn call_sahasra_api_invoke(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let enclave = match args.get("enclave") {
+        None | Some(Value::Null) => "default".to_owned(),
+        Some(raw) => {
+            let Some(s) = raw.as_str() else {
+                return Err(invalid_arg_error("`enclave` must be a string", None));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                "default".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+    };
+    if !config.is_enclave_allowed(&enclave) {
+        return Err(policy_forbidden_enclave(&enclave, None));
+    }
+
+    let hand_id = parse_optional_trimmed_str(args, "hand_id", None)?;
+    let request = parse_mcp_api_request_spec(args, hand_id.as_deref())?;
+    let req = InvokeApiHandRequest {
+        enclave: Some(enclave),
+        hand_id: hand_id.clone(),
+        request,
+    };
+    let resp = client
+        .invoke_api_hand(&req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, hand_id.as_deref()))?;
+    serde_json::to_value(resp)
+        .map_err(|err| internal_mcp_error(&err.to_string(), hand_id.as_deref()))
+}
+
+fn parse_mcp_api_request_spec(
+    args: &Value,
+    hand_id: Option<&str>,
+) -> Result<ApiRequestSpec, McpToolErrorPayload> {
+    let method_str = match args.get("method") {
+        None | Some(Value::Null) => "GET",
+        Some(raw) => raw.as_str().ok_or_else(|| {
+            invalid_arg_error(
+                "`method` must be one of GET, POST, PUT, PATCH, DELETE, HEAD",
+                hand_id,
+            )
+        })?,
+    };
+    let method = match method_str.trim().to_ascii_uppercase().as_str() {
+        "GET" => ApiHttpMethod::Get,
+        "POST" => ApiHttpMethod::Post,
+        "PUT" => ApiHttpMethod::Put,
+        "PATCH" => ApiHttpMethod::Patch,
+        "DELETE" => ApiHttpMethod::Delete,
+        "HEAD" => ApiHttpMethod::Head,
+        other => {
+            return Err(invalid_arg_error(
+                &format!(
+                    "invalid HTTP `method` `{other}`; expected GET, POST, PUT, PATCH, DELETE, or HEAD"
+                ),
+                hand_id,
+            ));
+        }
+    };
+
+    let url = required_str(args, "url", hand_id)?.trim().to_owned();
+    let headers = parse_mcp_headers(args.get("headers"), hand_id)?;
+    let body = args.get("body").filter(|v| !v.is_null()).cloned();
+
+    let graphql_query = match args.get("graphql_query") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let Some(query) = raw.as_str() else {
+                return Err(invalid_arg_error(
+                    "`graphql_query` must be a string",
+                    hand_id,
+                ));
+            };
+            if query.trim().is_empty() {
+                return Err(invalid_arg_error(
+                    "`graphql_query` must not be empty",
+                    hand_id,
+                ));
+            }
+            Some(query.to_owned())
+        }
+    };
+    let graphql_variables = args
+        .get("graphql_variables")
+        .filter(|v| !v.is_null())
+        .cloned();
+    let timeout_ms = parse_optional_positive_u64(args, "timeout_ms", hand_id)?;
+    let max_response_bytes = parse_optional_positive_usize(args, "max_response_bytes", hand_id)?;
+
+    Ok(ApiRequestSpec {
+        method,
+        url,
+        headers,
+        body,
+        graphql_query,
+        graphql_variables,
+        timeout_ms,
+        max_response_bytes,
+    })
+}
+
+fn parse_optional_trimmed_str(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<String>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let Some(s) = raw.as_str() else {
+                return Err(invalid_arg_error(
+                    &format!("`{field}` must be a string"),
+                    hand_id,
+                ));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_owned()))
+            }
+        }
+    }
+}
+
+async fn call_sahasra_fleet_status(client: &DaemonClient) -> Result<Value, McpToolErrorPayload> {
+    let snapshot = client
+        .get_fleet_nodes()
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(snapshot).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+fn parse_mcp_headers(
+    raw: Option<&Value>,
+    hand_id: Option<&str>,
+) -> Result<BTreeMap<String, String>, McpToolErrorPayload> {
+    let mut headers = BTreeMap::new();
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(headers);
+    };
+    let Some(map) = val.as_object() else {
+        return Err(invalid_arg_error(
+            "`headers` must be a JSON object mapping header names to string values",
+            hand_id,
+        ));
+    };
+    for (key, value) in map {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(invalid_arg_error(
+                "`headers` contains an empty header name",
+                hand_id,
+            ));
+        }
+        let Some(str_val) = value.as_str() else {
+            return Err(invalid_arg_error(
+                &format!("header `{trimmed_key}` value must be a string"),
+                hand_id,
+            ));
+        };
+        headers.insert(trimmed_key.to_owned(), str_val.to_owned());
+    }
+    Ok(headers)
+}
+
+fn parse_optional_positive_u64(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<u64>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw.as_u64().ok_or_else(|| {
+                invalid_arg_error(&format!("`{field}` must be a positive integer"), hand_id)
+            })?;
+            if parsed == 0 {
+                return Err(invalid_arg_error(
+                    &format!("`{field}` must be at least 1"),
+                    hand_id,
+                ));
+            }
+            Ok(Some(parsed))
+        }
+    }
+}
+
+fn parse_optional_positive_usize(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<usize>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| usize::try_from(v).ok())
+                .ok_or_else(|| {
+                    invalid_arg_error(&format!("`{field}` must be a positive integer"), hand_id)
+                })?;
+            if parsed == 0 {
+                return Err(invalid_arg_error(
+                    &format!("`{field}` must be at least 1"),
+                    hand_id,
+                ));
+            }
+            Ok(Some(parsed))
+        }
+    }
+}
+
 fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpToolErrorPayload> {
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
@@ -1299,11 +1639,112 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     defs
 }
 
-/// Returns the JSON Schema definitions for all 14 Sahasra MCP tools (10 MVP + 4 Phase 4–6).
+/// Returns the JSON Schema definitions for all 18 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 4 Phase 7).
 pub fn all_tool_definitions() -> Vec<Value> {
     let mut defs = mvp_tool_definitions();
     defs.extend(phase456_tool_definitions());
+    defs.extend(phase7_tool_definitions());
     defs
+}
+
+fn phase7_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "sahasra_engines_matrix",
+            "description": "Inspect the host browser engine capability matrix (built-in engines, discovered binaries, licenses, and takeover support).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+        json!({
+            "name": "sahasra_audit_export",
+            "description": "Export hash-chained compliance audit logs in JSONL or CSV format with optional Enclave and row-limit filters.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["jsonl", "csv"],
+                        "default": "jsonl",
+                        "description": "Export serialization format (`jsonl` or `csv`)"
+                    },
+                    "enclave": {
+                        "type": "string",
+                        "description": "Optional Enclave name filter"
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional maximum number of audit entries to return"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "sahasra_api_invoke",
+            "description": "Invoke an Enclave-governed REST or GraphQL API Hand request through sahasrad.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "enclave": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target Enclave name"
+                    },
+                    "hand_id": {
+                        "type": "string",
+                        "description": "Optional API Hand identifier"
+                    },
+                    "method": {
+                        "type": "string",
+                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+                        "default": "GET",
+                        "description": "HTTP request method"
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "Target HTTP/HTTPS endpoint URL"
+                    },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional HTTP headers map (string keys and values)"
+                    },
+                    "body": {
+                        "description": "Optional JSON request body payload"
+                    },
+                    "graphql_query": {
+                        "type": "string",
+                        "description": "Optional GraphQL query document"
+                    },
+                    "graphql_variables": {
+                        "description": "Optional GraphQL variables JSON value"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional request timeout in milliseconds"
+                    },
+                    "max_response_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional response body byte limit"
+                    }
+                },
+                "required": ["url"]
+            }
+        }),
+        json!({
+            "name": "sahasra_fleet_status",
+            "description": "Query registered Cloud Hybrid fleet nodes, capacity headroom, and node health.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        }),
+    ]
 }
 
 fn phase456_tool_definitions() -> Vec<Value> {

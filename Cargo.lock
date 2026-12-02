@@ -1745,9 +1745,11 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 name = "sahasra-cli"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "chrono",
  "clap",
  "crossterm",
+ "ed25519-dalek",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -1819,6 +1821,9 @@ dependencies = [
  "async-trait",
  "chrono",
  "dashmap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "sahasra-core",
  "sahasra-net",
  "sahasra-proto",

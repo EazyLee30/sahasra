@@ -17,7 +17,8 @@ use sahasra_cli::error::{
     EXIT_LICENSE_REQUIRED, EXIT_NOT_FOUND, EXIT_OK, EXIT_POLICY_OR_TAKEOVER, EXIT_USAGE_OR_CONFIG,
 };
 use sahasra_cli::mcp::{
-    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE456_TOOL_NAMES, serve_io,
+    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
+    PHASE456_TOOL_NAMES, serve_io,
 };
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_cli::top::TopSnapshot;
@@ -925,7 +926,7 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 18);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tool_names, ALL_TOOL_NAMES);
     for name in MVP_TOOL_NAMES {
@@ -936,6 +937,9 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
             tool_names.contains(&name),
             "missing Phase 4-6 tool `{name}`"
         );
+    }
+    for name in PHASE7_TOOL_NAMES {
+        assert!(tool_names.contains(&name), "missing Phase 7 tool `{name}`");
     }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");

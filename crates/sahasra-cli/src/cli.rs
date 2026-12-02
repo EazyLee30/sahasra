@@ -3,7 +3,12 @@
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
-use sahasra_core::{ActKind, EngineMode, InteractionMode};
+use sahasra_core::{
+    ActKind, BrowserEngine, CloudNodeHealth, Edition, EngineMode, InteractionMode, OverflowMode,
+    RbacRole,
+};
+
+use crate::client::ApiHttpMethod;
 
 /// Sahasra — The Agent Runtime for the Web.
 ///
@@ -42,7 +47,7 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Top-level `sahasra` subcommands (MVP + Phase 4–6 workflow, enclave CLI, and sync commands).
+/// Top-level `sahasra` subcommands (MVP + Phase 4–7 workflow, enclave, API/Desktop, audit, fleet, and RBAC commands).
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// Start the local `sahasrad` Runtime Supervisor / Control Plane daemon.
@@ -81,7 +86,7 @@ pub enum Command {
     /// Launch the interactive Ratatui terminal control deck (`sahasra top`).
     Top(TopArgs),
 
-    /// Inspect local Open-Core edition status or verify an offline Ed25519 license key.
+    /// Inspect local Open-Core edition status, activate/verify licenses, or issue offline dev keys.
     License(LicenseArgs),
 
     /// Run the Agent-Agnostic JSON-RPC 2.0 stdio MCP bridge or print client config.
@@ -99,6 +104,24 @@ pub enum Command {
 
     /// Manage semantic Human Multi-Cursor multi-window sync groups.
     Sync(SyncArgs),
+
+    /// Inspect discovered browser engines, modes, licenses, and availability matrix.
+    Engines,
+
+    /// Export tamper-evident hash-chained audit logs.
+    Audit(AuditArgs),
+
+    /// Invoke an Enclave-scoped HTTP/GraphQL API Hand request through `sahasrad`.
+    Api(ApiArgs),
+
+    /// Execute supervised native desktop automation actions via `sahasrad`.
+    Desktop(DesktopArgs),
+
+    /// Inspect and manage Cloud Hybrid fleet nodes and overflow placement plans.
+    Fleet(FleetArgs),
+
+    /// Inspect RBAC enforcement status and mint scoped Bearer API tokens.
+    Rbac(RbacArgs),
 }
 
 /// Arguments for `sahasra start`.
@@ -141,6 +164,12 @@ pub struct EnclaveArgs {
 pub enum EnclaveCommand {
     /// List configured Enclaves and their policy/isolation modes.
     List,
+
+    /// Inspect host L3 capability probe, preflight checks, and isolation plan for an Enclave.
+    Isolation {
+        /// Target Enclave name.
+        name: String,
+    },
 }
 
 /// Arguments for `sahasra hand`.
@@ -449,17 +478,73 @@ pub struct LicenseArgs {
     pub command: LicenseCommand,
 }
 
+/// Open-Core edition tier accepted by `sahasra license issue-dev`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliEdition {
+    /// Free Apache-2.0 Community Edition.
+    Community,
+    /// Personal buy-once Pro Edition.
+    #[default]
+    Pro,
+    /// Team governance and RBAC Edition.
+    Team,
+    /// Cloud Hybrid elastic fleet overflow Edition.
+    #[value(name = "cloud-hybrid", alias = "cloud_hybrid")]
+    CloudHybrid,
+}
+
+impl From<CliEdition> for Edition {
+    fn from(value: CliEdition) -> Self {
+        match value {
+            CliEdition::Community => Self::Community,
+            CliEdition::Pro => Self::Pro,
+            CliEdition::Team => Self::Team,
+            CliEdition::CloudHybrid => Self::CloudHybrid,
+        }
+    }
+}
+
 /// Subcommands under `sahasra license`.
 #[derive(Subcommand, Debug, Clone)]
 pub enum LicenseCommand {
-    /// Display local Open-Core edition and offline license status.
+    /// Display Open-Core edition and license status (from `sahasrad` or offline fallback).
     Status,
 
-    /// Offline-verify a `SAHASRA-LIC-V1` key string or license file path.
+    /// Activate a `SAHASRA-LIC-V1` license key string or license file path on `sahasrad`.
+    Activate {
+        /// Portable `SAHASRA-LIC-V1...` license string or path to a `.key`/`.lic` file.
+        #[arg(value_name = "KEY_OR_PATH")]
+        key: String,
+    },
+
+    /// Verify a `SAHASRA-LIC-V1` key string or license file path via `sahasrad` or offline.
     Verify {
         /// Portable `SAHASRA-LIC-V1...` license string or path to a `.key`/`.lic` file.
         #[arg(value_name = "KEY_OR_PATH")]
-        key_or_path: String,
+        key: String,
+    },
+
+    /// Generate and sign an offline development Ed25519 `SAHASRA-LIC-V1` license key locally.
+    IssueDev {
+        /// Target Open-Core edition tier.
+        #[arg(long, value_enum, default_value_t = CliEdition::Pro)]
+        edition: CliEdition,
+
+        /// License holder email or identifier.
+        #[arg(long, default_value = "dev@local.sahasra", value_name = "HOLDER")]
+        holder: String,
+
+        /// Seat count encoded in the license claims.
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        seats: u32,
+
+        /// Validity duration in days from issuance time.
+        #[arg(long, default_value_t = 30, value_name = "DAYS")]
+        days: u32,
+
+        /// Optional output file path for the signed license (also writes `<FILE>.pub`).
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
     },
 }
 
@@ -556,6 +641,16 @@ pub enum DagCommand {
 
     /// Approve or reject a pending human-in-the-loop approval gate node.
     Approve(DagApproveArgs),
+
+    /// Resume a paused or interrupted workflow DAG run from its last checkpoint.
+    Resume {
+        /// Workflow DAG run identifier.
+        run_id: String,
+
+        /// Maximum number of DAG nodes executed concurrently on resume.
+        #[arg(long, value_name = "N")]
+        concurrency: Option<usize>,
+    },
 }
 
 /// Arguments for `sahasra dag run`.
@@ -702,6 +797,442 @@ pub struct SyncBroadcastArgs {
     pub template: Option<String>,
 }
 
+/// Export format accepted by `sahasra audit export`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliAuditFormat {
+    /// Newline-delimited JSON records (`jsonl`).
+    #[default]
+    Jsonl,
+    /// Comma-separated tabular values (`csv`).
+    Csv,
+}
+
+impl CliAuditFormat {
+    /// Returns the canonical lowercase wire format name (`"jsonl"` or `"csv"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Jsonl => "jsonl",
+            Self::Csv => "csv",
+        }
+    }
+}
+
+/// Arguments for `sahasra audit`.
+#[derive(Args, Debug, Clone)]
+pub struct AuditArgs {
+    /// Audit subcommand to execute.
+    #[command(subcommand)]
+    pub command: AuditCommand,
+}
+
+/// Subcommands under `sahasra audit`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum AuditCommand {
+    /// Export hash-chained audit records in JSONL or CSV format.
+    Export {
+        /// Output serialization format (`jsonl` or `csv`).
+        #[arg(long, value_enum, default_value_t = CliAuditFormat::Jsonl)]
+        format: CliAuditFormat,
+
+        /// Filter exported audit records by Enclave name.
+        #[arg(long, value_name = "ENCLAVE")]
+        enclave: Option<String>,
+
+        /// Maximum number of audit records to export.
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Optional file path to write the exported audit content.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
+}
+
+/// HTTP request method accepted by `sahasra api`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliApiHttpMethod {
+    /// HTTP `GET` request.
+    #[default]
+    Get,
+    /// HTTP `POST` request.
+    Post,
+    /// HTTP `PUT` request.
+    Put,
+    /// HTTP `PATCH` request.
+    Patch,
+    /// HTTP `DELETE` request.
+    Delete,
+    /// HTTP `HEAD` request.
+    Head,
+}
+
+impl From<CliApiHttpMethod> for ApiHttpMethod {
+    fn from(value: CliApiHttpMethod) -> Self {
+        match value {
+            CliApiHttpMethod::Get => Self::Get,
+            CliApiHttpMethod::Post => Self::Post,
+            CliApiHttpMethod::Put => Self::Put,
+            CliApiHttpMethod::Patch => Self::Patch,
+            CliApiHttpMethod::Delete => Self::Delete,
+            CliApiHttpMethod::Head => Self::Head,
+        }
+    }
+}
+
+/// Arguments for `sahasra api`.
+#[derive(Args, Debug, Clone)]
+pub struct ApiArgs {
+    /// HTTP method (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, or `HEAD`; case-insensitive).
+    #[arg(value_enum, ignore_case = true)]
+    pub method: CliApiHttpMethod,
+
+    /// Target HTTP/HTTPS endpoint URL.
+    pub url: String,
+
+    /// Target Enclave name for proxy routing and policy enforcement.
+    #[arg(long, value_name = "ENCLAVE")]
+    pub enclave: Option<String>,
+
+    /// Optional existing API Hand ID to reuse for audit attribution.
+    #[arg(long, value_name = "HAND_ID")]
+    pub hand_id: Option<String>,
+
+    /// Additional HTTP request header in `KEY:VALUE` format (repeatable).
+    #[arg(long = "header", short = 'H', value_name = "KEY:VALUE")]
+    pub headers: Vec<String>,
+
+    /// Optional JSON request body payload (`--body`, `--json-body`, or `--data`).
+    #[arg(long, visible_alias = "json-body", alias = "data", value_name = "JSON")]
+    pub body: Option<String>,
+
+    /// Optional GraphQL query string to execute against the endpoint.
+    #[arg(long, value_name = "QUERY")]
+    pub graphql: Option<String>,
+
+    /// Optional JSON object of GraphQL variables paired with `--graphql`.
+    #[arg(long, value_name = "JSON")]
+    pub graphql_vars: Option<String>,
+
+    /// Per-request timeout in milliseconds.
+    #[arg(long, value_name = "MS")]
+    pub timeout_ms: Option<u64>,
+
+    /// Maximum response body size in bytes before truncation.
+    #[arg(long, value_name = "BYTES")]
+    pub max_response_bytes: Option<usize>,
+}
+
+/// Arguments for `sahasra desktop`.
+#[derive(Args, Debug, Clone)]
+pub struct DesktopArgs {
+    /// Target Enclave name for desktop policy enforcement.
+    #[arg(long, global = true, value_name = "ENCLAVE")]
+    pub enclave: Option<String>,
+
+    /// Optional existing Desktop Hand ID to reuse.
+    #[arg(long, global = true, value_name = "HAND_ID")]
+    pub hand_id: Option<String>,
+
+    /// Explicitly mark this desktop GUI action as human-approved.
+    #[arg(long, global = true)]
+    pub approved: bool,
+
+    /// Route the action to the deterministic mock desktop driver instead of host OS APIs.
+    #[arg(long, global = true)]
+    pub mock: bool,
+
+    /// Desktop action subcommand to execute.
+    #[command(subcommand)]
+    pub command: DesktopCommand,
+}
+
+/// Subcommands under `sahasra desktop`.
+#[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
+pub enum DesktopCommand {
+    /// List visible desktop application windows and bounds.
+    ListWindows,
+
+    /// Bring a named desktop application window into focus.
+    Focus {
+        /// Target application name.
+        app_name: String,
+    },
+
+    /// Click at desktop screen coordinates `(x, y)`.
+    Click {
+        /// Horizontal screen coordinate (may be negative on multi-monitor setups).
+        #[arg(allow_hyphen_values = true)]
+        x: i32,
+
+        /// Vertical screen coordinate (may be negative on multi-monitor setups).
+        #[arg(allow_hyphen_values = true)]
+        y: i32,
+
+        /// Mouse button (`left`, `right`, or `middle`).
+        #[arg(long, default_value = "left")]
+        button: String,
+    },
+
+    /// Type text into the currently focused desktop control.
+    Type {
+        /// Text string to type.
+        text: String,
+    },
+
+    /// Dispatch a keyboard key press with optional modifier keys.
+    Key {
+        /// Key name to press (e.g. `Return`, `Escape`, `s`).
+        key: String,
+
+        /// Comma-separated modifier keys (e.g. `cmd,shift` or `ctrl,alt`).
+        #[arg(long, value_delimiter = ',')]
+        modifiers: Vec<String>,
+    },
+
+    /// Read the OS accessibility tree for a desktop application (`axtree`).
+    #[command(visible_alias = "axtree")]
+    ReadAccessibilityTree {
+        /// Target application name.
+        app_name: String,
+
+        /// Maximum accessibility tree traversal depth.
+        #[arg(long, default_value_t = 3)]
+        max_depth: u32,
+    },
+}
+
+/// Browser engine driver identifier accepted by `sahasra fleet add`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliBrowserEngine {
+    /// Full Chromium engine controlled via CDP.
+    #[default]
+    Chromium,
+    /// Lightweight Rust-based Obscura headless engine.
+    Obscura,
+    /// Lightweight Rust structure-first Moli headless engine.
+    Moli,
+    /// Out-of-process BYOB Lightpanda CDP engine.
+    Lightpanda,
+    /// Optional Firefox/Gecko-based Camoufox engine.
+    Camoufox,
+}
+
+impl From<CliBrowserEngine> for BrowserEngine {
+    fn from(value: CliBrowserEngine) -> Self {
+        match value {
+            CliBrowserEngine::Chromium => Self::Chromium,
+            CliBrowserEngine::Obscura => Self::Obscura,
+            CliBrowserEngine::Moli => Self::Moli,
+            CliBrowserEngine::Lightpanda => Self::Lightpanda,
+            CliBrowserEngine::Camoufox => Self::Camoufox,
+        }
+    }
+}
+
+/// Cloud Hybrid worker node health state accepted by `sahasra fleet add`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliCloudNodeHealth {
+    /// Healthy and accepting new Hand placements.
+    #[default]
+    Healthy,
+    /// Elevated latency or partial degradation; still schedulable.
+    Degraded,
+    /// Draining existing Hands; refuses new placements.
+    Draining,
+    /// Offline or unreachable; refuses new placements.
+    Offline,
+}
+
+impl From<CliCloudNodeHealth> for CloudNodeHealth {
+    fn from(value: CliCloudNodeHealth) -> Self {
+        match value {
+            CliCloudNodeHealth::Healthy => Self::Healthy,
+            CliCloudNodeHealth::Degraded => Self::Degraded,
+            CliCloudNodeHealth::Draining => Self::Draining,
+            CliCloudNodeHealth::Offline => Self::Offline,
+        }
+    }
+}
+
+/// Local vs. Cloud Hybrid overflow placement policy accepted by `sahasra fleet plan`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliOverflowMode {
+    /// Schedule exclusively on the local machine.
+    #[default]
+    #[value(name = "local-only", alias = "local_only")]
+    LocalOnly,
+    /// Prefer local execution and overflow to Cloud Hybrid nodes under RAM pressure.
+    #[value(name = "cloud-on-pressure", alias = "cloud_on_pressure")]
+    CloudOnPressure,
+    /// Schedule all eligible Hands directly onto Cloud Hybrid nodes.
+    #[value(name = "cloud-only", alias = "cloud_only")]
+    CloudOnly,
+}
+
+impl From<CliOverflowMode> for OverflowMode {
+    fn from(value: CliOverflowMode) -> Self {
+        match value {
+            CliOverflowMode::LocalOnly => Self::LocalOnly,
+            CliOverflowMode::CloudOnPressure => Self::CloudOnPressure,
+            CliOverflowMode::CloudOnly => Self::CloudOnly,
+        }
+    }
+}
+
+/// Arguments for `sahasra fleet`.
+#[derive(Args, Debug, Clone)]
+pub struct FleetArgs {
+    /// Fleet management subcommand to execute.
+    #[command(subcommand)]
+    pub command: FleetCommand,
+}
+
+/// Subcommands under `sahasra fleet`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum FleetCommand {
+    /// List registered Cloud Hybrid fleet nodes and aggregate capacity telemetry.
+    List,
+
+    /// Register or update a Cloud Hybrid worker node in the fleet registry.
+    Add(FleetAddArgs),
+
+    /// Remove a registered Cloud Hybrid worker node by ID.
+    Remove {
+        /// Identifier of the fleet node to remove.
+        node_id: String,
+    },
+
+    /// Evaluate local vs. Cloud Hybrid placement for a hypothetical Hand allocation.
+    Plan(FleetPlanArgs),
+}
+
+/// Arguments for `sahasra fleet add`.
+#[derive(Args, Debug, Clone)]
+pub struct FleetAddArgs {
+    /// Unique worker node identifier (`--node-id` or `--id`).
+    #[arg(long, alias = "id")]
+    pub node_id: String,
+
+    /// Geographic or logical region identifier (e.g. `us-east-1`).
+    #[arg(long)]
+    pub region: String,
+
+    /// Worker control endpoint URL (`--endpoint` or `--endpoint-url`).
+    #[arg(long, alias = "endpoint-url")]
+    pub endpoint: String,
+
+    /// Total worker RAM capacity in MiB (`--total-ram-mb` or `--ram-mb`).
+    #[arg(long, alias = "ram-mb")]
+    pub total_ram_mb: u64,
+
+    /// Currently consumed worker RAM in MiB.
+    #[arg(long)]
+    pub used_ram_mb: Option<u64>,
+
+    /// Currently active Hand count on the worker node.
+    #[arg(long)]
+    pub active_hands: Option<u32>,
+
+    /// Maximum concurrent Hands permitted on this worker node.
+    #[arg(long)]
+    pub max_hands: u32,
+
+    /// Comma-separated list of supported browser engines on this worker.
+    #[arg(long, value_enum, value_delimiter = ',')]
+    pub engines: Vec<CliBrowserEngine>,
+
+    /// Initial worker health status.
+    #[arg(long, value_enum)]
+    pub health: Option<CliCloudNodeHealth>,
+
+    /// Optional metadata label in `KEY=VALUE` format (repeatable).
+    #[arg(long = "label", value_name = "KEY=VALUE")]
+    pub labels: Vec<String>,
+}
+
+/// Arguments for `sahasra fleet plan`.
+#[derive(Args, Debug, Clone)]
+pub struct FleetPlanArgs {
+    /// Target Enclave name for placement planning.
+    #[arg(long)]
+    pub enclave: Option<String>,
+
+    /// Estimated RAM footprint in MiB for the planned Hand (`--estimated-ram-mb` or `--ram-mb`).
+    #[arg(long, alias = "ram-mb", default_value_t = 256)]
+    pub estimated_ram_mb: u64,
+
+    /// Override overflow placement mode (`local-only`, `cloud-on-pressure`, `cloud-only`).
+    #[arg(long, value_enum)]
+    pub mode: Option<CliOverflowMode>,
+
+    /// Preferred cloud region (`--preferred-region` or `--region`).
+    #[arg(long, alias = "region")]
+    pub preferred_region: Option<String>,
+}
+
+/// RBAC role tier accepted by `sahasra rbac mint`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliRbacRole {
+    /// Read-only inspection role.
+    Viewer,
+    /// Interactive and automated Hand execution role.
+    #[default]
+    Operator,
+    /// Administrative enclave, audit, fleet, and token management role.
+    Admin,
+    /// Full unrestricted owner role.
+    Owner,
+}
+
+impl From<CliRbacRole> for RbacRole {
+    fn from(value: CliRbacRole) -> Self {
+        match value {
+            CliRbacRole::Viewer => Self::Viewer,
+            CliRbacRole::Operator => Self::Operator,
+            CliRbacRole::Admin => Self::Admin,
+            CliRbacRole::Owner => Self::Owner,
+        }
+    }
+}
+
+/// Arguments for `sahasra rbac`.
+#[derive(Args, Debug, Clone)]
+pub struct RbacArgs {
+    /// RBAC subcommand to execute.
+    #[command(subcommand)]
+    pub command: RbacCommand,
+}
+
+/// Subcommands under `sahasra rbac`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum RbacCommand {
+    /// Display current RBAC enforcement mode, active principal, and minted token count.
+    Status,
+
+    /// Mint a new scoped Bearer API token for a principal and role.
+    Mint(RbacMintArgs),
+}
+
+/// Arguments for `sahasra rbac mint`.
+#[derive(Args, Debug, Clone)]
+pub struct RbacMintArgs {
+    /// Principal identifier (e.g. `ci-bot` or `alice@example.com`).
+    #[arg(long)]
+    pub principal: String,
+
+    /// RBAC role granted to the minted token.
+    #[arg(long, value_enum, default_value_t = CliRbacRole::Operator)]
+    pub role: CliRbacRole,
+
+    /// Optional comma-separated Enclave allowlist restricting token scope.
+    #[arg(long, value_delimiter = ',')]
+    pub enclaves: Vec<String>,
+
+    /// Optional token lifetime in seconds.
+    #[arg(long)]
+    pub ttl_secs: Option<u64>,
+}
+
 /// Parses `--ram-budget` values specified as raw MiB (`2048`) or unit-suffixed (`2048MiB`, `4GiB`).
 pub fn parse_ram_budget_mb(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
@@ -738,7 +1269,14 @@ pub fn parse_ram_budget_mb(raw: &str) -> Result<u64, String> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use clap::CommandFactory as _;
+
     use super::*;
+
+    #[test]
+    fn clap_command_definition_has_no_conflicts() {
+        Cli::command().debug_assert();
+    }
 
     #[test]
     fn parses_global_flags_and_mvp_subcommands() {
@@ -1162,6 +1700,539 @@ mod tests {
                 assert_eq!(args.action, "type");
                 assert_eq!(args.target.as_deref(), Some("@h1:e4"));
                 assert_eq!(args.template.as_deref(), Some("{{email}}"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_dag_resume_engines_and_enclave_isolation() {
+        let resume =
+            Cli::try_parse_from(["sahasra", "dag", "resume", "run-99", "--concurrency", "6"])
+                .unwrap();
+        match resume.command {
+            Command::Dag(DagArgs {
+                command:
+                    DagCommand::Resume {
+                        run_id,
+                        concurrency,
+                    },
+            }) => {
+                assert_eq!(run_id, "run-99");
+                assert_eq!(concurrency, Some(6));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let resume_default = Cli::try_parse_from(["sahasra", "dag", "resume", "run-100"]).unwrap();
+        match resume_default.command {
+            Command::Dag(DagArgs {
+                command:
+                    DagCommand::Resume {
+                        run_id,
+                        concurrency,
+                    },
+            }) => {
+                assert_eq!(run_id, "run-100");
+                assert!(concurrency.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let engines = Cli::try_parse_from(["sahasra", "--json", "engines"]).unwrap();
+        assert!(engines.json);
+        assert!(matches!(engines.command, Command::Engines));
+
+        let iso = Cli::try_parse_from(["sahasra", "enclave", "isolation", "staging"]).unwrap();
+        match iso.command {
+            Command::Enclave(EnclaveArgs {
+                command: EnclaveCommand::Isolation { name },
+            }) => assert_eq!(name, "staging"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_audit_export_subcommand() {
+        let audit_default = Cli::try_parse_from(["sahasra", "audit", "export"]).unwrap();
+        match audit_default.command {
+            Command::Audit(AuditArgs {
+                command:
+                    AuditCommand::Export {
+                        format,
+                        enclave,
+                        limit,
+                        out,
+                    },
+            }) => {
+                assert_eq!(format, CliAuditFormat::Jsonl);
+                assert_eq!(format.as_str(), "jsonl");
+                assert!(enclave.is_none());
+                assert!(limit.is_none());
+                assert!(out.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let audit_csv = Cli::try_parse_from([
+            "sahasra",
+            "audit",
+            "export",
+            "--format",
+            "csv",
+            "--enclave",
+            "prod",
+            "--limit",
+            "50",
+            "--out",
+            "/tmp/audit.csv",
+        ])
+        .unwrap();
+        match audit_csv.command {
+            Command::Audit(AuditArgs {
+                command:
+                    AuditCommand::Export {
+                        format,
+                        enclave,
+                        limit,
+                        out,
+                    },
+            }) => {
+                assert_eq!(format, CliAuditFormat::Csv);
+                assert_eq!(format.as_str(), "csv");
+                assert_eq!(enclave.as_deref(), Some("prod"));
+                assert_eq!(limit, Some(50));
+                assert_eq!(out, Some(PathBuf::from("/tmp/audit.csv")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_api_subcommand_and_body_aliases() {
+        let api_post = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "api",
+            "POST",
+            "https://api.example.com/v1/items",
+            "--enclave",
+            "dev",
+            "--hand-id",
+            "h-api-1",
+            "-H",
+            "Authorization: Bearer tok",
+            "--header",
+            "X-Trace: 123",
+            "--json-body",
+            "{\"ok\":true}",
+            "--graphql",
+            "query { ping }",
+            "--graphql-vars",
+            "{\"id\":1}",
+            "--timeout-ms",
+            "5000",
+            "--max-response-bytes",
+            "65536",
+        ])
+        .unwrap();
+        assert!(api_post.json);
+        match api_post.command {
+            Command::Api(args) => {
+                assert_eq!(args.method, CliApiHttpMethod::Post);
+                assert_eq!(ApiHttpMethod::from(args.method), ApiHttpMethod::Post);
+                assert_eq!(args.url, "https://api.example.com/v1/items");
+                assert_eq!(args.enclave.as_deref(), Some("dev"));
+                assert_eq!(args.hand_id.as_deref(), Some("h-api-1"));
+                assert_eq!(
+                    args.headers,
+                    vec!["Authorization: Bearer tok", "X-Trace: 123"]
+                );
+                assert_eq!(args.body.as_deref(), Some("{\"ok\":true}"));
+                assert_eq!(args.graphql.as_deref(), Some("query { ping }"));
+                assert_eq!(args.graphql_vars.as_deref(), Some("{\"id\":1}"));
+                assert_eq!(args.timeout_ms, Some(5000));
+                assert_eq!(args.max_response_bytes, Some(65536));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let api_data = Cli::try_parse_from([
+            "sahasra",
+            "api",
+            "patch",
+            "https://api.example.com/v1/items/1",
+            "--data",
+            "{\"name\":\"x\"}",
+        ])
+        .unwrap();
+        match api_data.command {
+            Command::Api(args) => {
+                assert_eq!(args.method, CliApiHttpMethod::Patch);
+                assert_eq!(ApiHttpMethod::from(args.method), ApiHttpMethod::Patch);
+                assert_eq!(args.body.as_deref(), Some("{\"name\":\"x\"}"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let api_body = Cli::try_parse_from([
+            "sahasra",
+            "api",
+            "put",
+            "https://api.example.com/v1/items/1",
+            "--body",
+            "{\"a\":1}",
+        ])
+        .unwrap();
+        match api_body.command {
+            Command::Api(args) => {
+                assert_eq!(args.method, CliApiHttpMethod::Put);
+                assert_eq!(ApiHttpMethod::from(args.method), ApiHttpMethod::Put);
+                assert_eq!(args.body.as_deref(), Some("{\"a\":1}"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_desktop_flags_before_and_after_subcommands() {
+        let before = Cli::try_parse_from([
+            "sahasra",
+            "desktop",
+            "--enclave",
+            "ops",
+            "--hand-id",
+            "d1",
+            "--approved",
+            "--mock",
+            "list-windows",
+        ])
+        .unwrap();
+        match before.command {
+            Command::Desktop(args) => {
+                assert_eq!(args.enclave.as_deref(), Some("ops"));
+                assert_eq!(args.hand_id.as_deref(), Some("d1"));
+                assert!(args.approved);
+                assert!(args.mock);
+                assert_eq!(args.command, DesktopCommand::ListWindows);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let click_after = Cli::try_parse_from([
+            "sahasra",
+            "desktop",
+            "click",
+            "-120",
+            "-45",
+            "--button",
+            "right",
+            "--enclave",
+            "ops",
+            "--approved",
+            "--mock",
+        ])
+        .unwrap();
+        match click_after.command {
+            Command::Desktop(args) => {
+                assert_eq!(args.enclave.as_deref(), Some("ops"));
+                assert!(args.approved);
+                assert!(args.mock);
+                assert_eq!(
+                    args.command,
+                    DesktopCommand::Click {
+                        x: -120,
+                        y: -45,
+                        button: "right".to_owned(),
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_desktop_focus_type_key_and_axtree() {
+        let focus = Cli::try_parse_from(["sahasra", "desktop", "focus", "Safari"]).unwrap();
+        match focus.command {
+            Command::Desktop(args) => {
+                assert_eq!(
+                    args.command,
+                    DesktopCommand::Focus {
+                        app_name: "Safari".to_owned(),
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let typed = Cli::try_parse_from(["sahasra", "desktop", "type", "hello world"]).unwrap();
+        match typed.command {
+            Command::Desktop(args) => {
+                assert_eq!(
+                    args.command,
+                    DesktopCommand::Type {
+                        text: "hello world".to_owned(),
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let key =
+            Cli::try_parse_from(["sahasra", "desktop", "key", "s", "--modifiers", "cmd,shift"])
+                .unwrap();
+        match key.command {
+            Command::Desktop(args) => {
+                assert_eq!(
+                    args.command,
+                    DesktopCommand::Key {
+                        key: "s".to_owned(),
+                        modifiers: vec!["cmd".to_owned(), "shift".to_owned()],
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let axtree =
+            Cli::try_parse_from(["sahasra", "desktop", "axtree", "Finder", "--max-depth", "5"])
+                .unwrap();
+        match axtree.command {
+            Command::Desktop(args) => {
+                assert_eq!(
+                    args.command,
+                    DesktopCommand::ReadAccessibilityTree {
+                        app_name: "Finder".to_owned(),
+                        max_depth: 5,
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_license_subcommands() {
+        let lic_activate =
+            Cli::try_parse_from(["sahasra", "license", "activate", "SAHASRA-LIC-V1.abc"]).unwrap();
+        match lic_activate.command {
+            Command::License(LicenseArgs {
+                command: LicenseCommand::Activate { key },
+            }) => assert_eq!(key, "SAHASRA-LIC-V1.abc"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let lic_verify =
+            Cli::try_parse_from(["sahasra", "license", "verify", "/tmp/dev.key"]).unwrap();
+        match lic_verify.command {
+            Command::License(LicenseArgs {
+                command: LicenseCommand::Verify { key },
+            }) => assert_eq!(key, "/tmp/dev.key"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let lic_issue_default = Cli::try_parse_from(["sahasra", "license", "issue-dev"]).unwrap();
+        match lic_issue_default.command {
+            Command::License(LicenseArgs {
+                command:
+                    LicenseCommand::IssueDev {
+                        edition,
+                        holder,
+                        seats,
+                        days,
+                        out,
+                    },
+            }) => {
+                assert_eq!(edition, CliEdition::Pro);
+                assert_eq!(Edition::from(edition), Edition::Pro);
+                assert_eq!(holder, "dev@local.sahasra");
+                assert_eq!(seats, 1);
+                assert_eq!(days, 30);
+                assert!(out.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let lic_issue = Cli::try_parse_from([
+            "sahasra",
+            "license",
+            "issue-dev",
+            "--edition",
+            "cloud-hybrid",
+            "--holder",
+            "qa@sahasra.dev",
+            "--seats",
+            "5",
+            "--days",
+            "90",
+            "--out",
+            "/tmp/dev.key",
+        ])
+        .unwrap();
+        match lic_issue.command {
+            Command::License(LicenseArgs {
+                command:
+                    LicenseCommand::IssueDev {
+                        edition,
+                        holder,
+                        seats,
+                        days,
+                        out,
+                    },
+            }) => {
+                assert_eq!(edition, CliEdition::CloudHybrid);
+                assert_eq!(Edition::from(edition), Edition::CloudHybrid);
+                assert_eq!(holder, "qa@sahasra.dev");
+                assert_eq!(seats, 5);
+                assert_eq!(days, 90);
+                assert_eq!(out, Some(PathBuf::from("/tmp/dev.key")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_fleet_list_add_and_remove() {
+        let fleet_list = Cli::try_parse_from(["sahasra", "fleet", "list"]).unwrap();
+        assert!(matches!(
+            fleet_list.command,
+            Command::Fleet(FleetArgs {
+                command: FleetCommand::List
+            })
+        ));
+
+        let fleet_add = Cli::try_parse_from([
+            "sahasra",
+            "fleet",
+            "add",
+            "--id",
+            "node-us-1",
+            "--region",
+            "us-east-1",
+            "--endpoint-url",
+            "https://node1.sahasra.cloud",
+            "--ram-mb",
+            "16384",
+            "--used-ram-mb",
+            "2048",
+            "--active-hands",
+            "3",
+            "--max-hands",
+            "32",
+            "--engines",
+            "chromium,obscura,lightpanda",
+            "--health",
+            "degraded",
+            "--label",
+            "tier=gpu",
+            "--label",
+            "az=1a",
+        ])
+        .unwrap();
+        match fleet_add.command {
+            Command::Fleet(FleetArgs {
+                command: FleetCommand::Add(args),
+            }) => {
+                assert_eq!(args.node_id, "node-us-1");
+                assert_eq!(args.region, "us-east-1");
+                assert_eq!(args.endpoint, "https://node1.sahasra.cloud");
+                assert_eq!(args.total_ram_mb, 16384);
+                assert_eq!(args.used_ram_mb, Some(2048));
+                assert_eq!(args.active_hands, Some(3));
+                assert_eq!(args.max_hands, 32);
+                assert_eq!(
+                    args.engines
+                        .into_iter()
+                        .map(BrowserEngine::from)
+                        .collect::<Vec<_>>(),
+                    vec![
+                        BrowserEngine::Chromium,
+                        BrowserEngine::Obscura,
+                        BrowserEngine::Lightpanda,
+                    ]
+                );
+                assert_eq!(
+                    args.health.map(CloudNodeHealth::from),
+                    Some(CloudNodeHealth::Degraded)
+                );
+                assert_eq!(args.labels, vec!["tier=gpu", "az=1a"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let fleet_remove =
+            Cli::try_parse_from(["sahasra", "fleet", "remove", "node-us-1"]).unwrap();
+        match fleet_remove.command {
+            Command::Fleet(FleetArgs {
+                command: FleetCommand::Remove { node_id },
+            }) => assert_eq!(node_id, "node-us-1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_fleet_plan_and_rbac_subcommands() {
+        let fleet_plan = Cli::try_parse_from([
+            "sahasra",
+            "fleet",
+            "plan",
+            "--enclave",
+            "scrape",
+            "--ram-mb",
+            "512",
+            "--mode",
+            "cloud-on-pressure",
+            "--region",
+            "eu-west-1",
+        ])
+        .unwrap();
+        match fleet_plan.command {
+            Command::Fleet(FleetArgs {
+                command: FleetCommand::Plan(args),
+            }) => {
+                assert_eq!(args.enclave.as_deref(), Some("scrape"));
+                assert_eq!(args.estimated_ram_mb, 512);
+                assert_eq!(
+                    args.mode.map(OverflowMode::from),
+                    Some(OverflowMode::CloudOnPressure)
+                );
+                assert_eq!(args.preferred_region.as_deref(), Some("eu-west-1"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let rbac_status = Cli::try_parse_from(["sahasra", "rbac", "status"]).unwrap();
+        assert!(matches!(
+            rbac_status.command,
+            Command::Rbac(RbacArgs {
+                command: RbacCommand::Status
+            })
+        ));
+
+        let rbac_mint = Cli::try_parse_from([
+            "sahasra",
+            "rbac",
+            "mint",
+            "--principal",
+            "ci-bot",
+            "--role",
+            "admin",
+            "--enclaves",
+            "dev,staging",
+            "--ttl-secs",
+            "3600",
+        ])
+        .unwrap();
+        match rbac_mint.command {
+            Command::Rbac(RbacArgs {
+                command: RbacCommand::Mint(args),
+            }) => {
+                assert_eq!(args.principal, "ci-bot");
+                assert_eq!(args.role, CliRbacRole::Admin);
+                assert_eq!(RbacRole::from(args.role), RbacRole::Admin);
+                assert_eq!(args.enclaves, vec!["dev", "staging"]);
+                assert_eq!(args.ttl_secs, Some(3600));
             }
             other => panic!("unexpected command: {other:?}"),
         }
