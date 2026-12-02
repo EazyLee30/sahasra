@@ -1,6 +1,7 @@
 //! Async HTTP/1.1 client over Unix Domain Socket (`sahasrad.sock`) using `hyper` + `tokio`.
 
-use std::fmt::Write as _;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use http_body_util::{BodyExt as _, Full};
@@ -9,9 +10,11 @@ use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use sahasra_core::{
-    ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, CreateHandRequest, EnclaveConfig,
-    EnclavePolicyMode, EngineMode, ErrorCode, HandSummary, HealthResponse, IsolationLevel,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
+    CloudNodeSpec, CommercialFeature, CreateHandRequest, Edition, EnclaveConfig, EnclavePolicyMode,
+    EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse,
+    IsolationLevel, LicenseStatusResponse, OverflowMode, RbacRole, RoutingMode, SnapshotRequest,
+    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -213,6 +216,13 @@ pub struct DagApproveRequest {
     pub note: Option<String>,
 }
 
+/// Request payload for `POST /v1/dags/runs/{id}/resume`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct DagResumeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<usize>,
+}
+
 /// Request payload for `POST /v1/multicursor/groups`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSyncGroupRequest {
@@ -271,6 +281,411 @@ pub struct EnclaveProxyStatus {
     pub listen_addr: Option<String>,
     #[serde(default)]
     pub isolation_level: IsolationLevel,
+}
+
+/// Capability, provenance, and licensing entry nested inside [`EngineMatrixReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct EngineMatrixEntry {
+    pub engine_id: String,
+    #[serde(default)]
+    pub engine: Option<BrowserEngine>,
+    pub engine_mode: EngineMode,
+    pub available: bool,
+    pub built_in: bool,
+    pub byob_agpl_external: bool,
+    #[serde(default)]
+    pub binary_path: Option<PathBuf>,
+    #[serde(default)]
+    pub discovery_source: Option<String>,
+    pub license: String,
+    pub supports_zero_restart_takeover: bool,
+    pub cold_start_class: String,
+    pub notes: String,
+}
+
+/// Multi-engine host capability matrix returned by `GET /v1/engines`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineMatrixReport {
+    pub host_os: String,
+    pub host_arch: String,
+    pub default_full_engine: String,
+    pub default_eco_engine: String,
+    #[serde(default)]
+    pub entries: Vec<EngineMatrixEntry>,
+}
+
+/// Host L3 capability probe DTO nested inside [`EnclaveIsolationReport`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct L3CapabilityProbeDto {
+    pub os: String,
+    pub arch: String,
+    pub backend: String,
+    pub kernel_enforcement_ready: bool,
+    pub requires_privileged_helper: bool,
+    #[serde(default)]
+    pub unprivileged_userns_available: Option<bool>,
+    #[serde(default)]
+    pub nft_binary_available: bool,
+    #[serde(default)]
+    pub unshare_binary_available: bool,
+    #[serde(default)]
+    pub container_runtime_available: Option<String>,
+    #[serde(default)]
+    pub advisory_notes: Vec<String>,
+}
+
+/// Individual isolation preflight check item nested inside [`PreflightCheckReportDto`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightCheckItemDto {
+    pub id: String,
+    pub status: String,
+    pub message: String,
+    #[serde(default)]
+    pub remediation: Option<String>,
+}
+
+/// Isolation preflight check report DTO nested inside [`EnclaveIsolationReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PreflightCheckReportDto {
+    pub os: String,
+    pub arch: String,
+    pub isolation_level: IsolationLevel,
+    pub routing_mode: RoutingMode,
+    #[serde(default)]
+    pub host_isolation: serde_json::Value,
+    #[serde(default)]
+    pub items: Vec<PreflightCheckItemDto>,
+}
+
+/// Cross-platform L3 isolation plan DTO nested inside [`EnclaveIsolationReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct L3IsolationPlanDto {
+    pub enclave_name: String,
+    pub isolation_level: IsolationLevel,
+    pub routing_mode: RoutingMode,
+    pub strict_isolation: bool,
+    pub backend: String,
+    pub loopback_proxy_addr: String,
+    #[serde(default)]
+    pub linux_nftables_table: String,
+    #[serde(default)]
+    pub linux_nftables_ruleset: String,
+    #[serde(default)]
+    pub linux_unshare_args: Vec<String>,
+    #[serde(default)]
+    pub macos_advisory: serde_json::Value,
+    #[serde(default)]
+    pub windows_wfp_advisory: Option<String>,
+}
+
+/// Enclave isolation capability, preflight, and L3 plan report returned by `GET /v1/enclaves/{name}/isolation`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnclaveIsolationReport {
+    pub enclave: String,
+    pub isolation_level: IsolationLevel,
+    pub host_capabilities: L3CapabilityProbeDto,
+    pub preflight: PreflightCheckReportDto,
+    pub l3_plan: L3IsolationPlanDto,
+}
+
+/// Response payload returned by `GET /v1/audit/export`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditExportResponse {
+    pub format: String,
+    pub count: usize,
+    pub chain_valid: bool,
+    #[serde(default)]
+    pub head_hash: Option<String>,
+    pub content: String,
+}
+
+/// HTTP method supported by `POST /v1/hands/api/invoke`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ApiHttpMethod {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+    Head,
+}
+
+impl ApiHttpMethod {
+    /// Returns the canonical uppercase HTTP method string (e.g. `"GET"`, `"POST"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+            Self::Head => "HEAD",
+        }
+    }
+}
+
+impl fmt::Display for ApiHttpMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Structured HTTP/REST/GraphQL request specification nested inside [`InvokeApiHandRequest`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiRequestSpec {
+    pub method: ApiHttpMethod,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphql_variables: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_response_bytes: Option<usize>,
+}
+
+/// Request payload for `POST /v1/hands/api/invoke`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InvokeApiHandRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_id: Option<String>,
+    pub request: ApiRequestSpec,
+}
+
+/// Response payload returned by `POST /v1/hands/api/invoke`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApiResponseResult {
+    pub hand_id: String,
+    pub enclave: String,
+    pub method: ApiHttpMethod,
+    pub url: String,
+    pub status_code: u16,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body_text: String,
+    #[serde(default)]
+    pub body_json: Option<serde_json::Value>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub latency_ms: u64,
+}
+
+/// Request payload for `POST /v1/hands/mcp/call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CallMcpHandRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_command: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_args: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mock: Option<bool>,
+    pub tool_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<serde_json::Value>,
+}
+
+/// Response payload returned by `POST /v1/hands/mcp/call`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpToolCallResult {
+    pub hand_id: String,
+    pub tool_name: String,
+    pub is_error: bool,
+    pub content: serde_json::Value,
+    #[serde(default)]
+    pub latency_ms: u64,
+}
+
+/// Screen-space bounding rectangle of a desktop window.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Visible desktop application window metadata returned inside [`DesktopActionResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopWindowInfo {
+    pub window_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub bounds: DesktopRect,
+    pub focused: bool,
+}
+
+/// Internally tagged desktop GUI inspection or input action nested inside [`DesktopActionRequest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DesktopAction {
+    ListWindows,
+    FocusWindow {
+        app_name: String,
+    },
+    Click {
+        x: i32,
+        y: i32,
+        button: String,
+    },
+    TypeText {
+        text: String,
+    },
+    PressKey {
+        key: String,
+        #[serde(default)]
+        modifiers: Vec<String>,
+    },
+    ReadAccessibilityTree {
+        app_name: String,
+        max_depth: u32,
+    },
+}
+
+/// Request payload for `POST /v1/hands/desktop/action`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopActionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_mock: Option<bool>,
+    pub action: DesktopAction,
+}
+
+/// Response payload returned by `POST /v1/hands/desktop/action`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DesktopActionResult {
+    pub hand_id: String,
+    pub action_kind: String,
+    pub ok: bool,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub windows: Vec<DesktopWindowInfo>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub latency_ms: u64,
+}
+
+/// Request payload for `POST /v1/license/activate` and `POST /v1/license/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LicenseKeyRequest {
+    pub license_key: String,
+}
+
+/// Response payload returned by `POST /v1/license/verify`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LicenseVerifyResponse {
+    pub valid: bool,
+    #[serde(default)]
+    pub edition: Option<Edition>,
+    #[serde(default)]
+    pub license_id: Option<String>,
+    #[serde(default)]
+    pub holder: Option<String>,
+    #[serde(default)]
+    pub seats: Option<u32>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub enabled_features: Vec<CommercialFeature>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// Response payload returned by `GET /v1/rbac/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RbacStatusResponse {
+    pub enabled: bool,
+    pub mode: String,
+    pub token_count: usize,
+    pub current_principal: String,
+    #[serde(default)]
+    pub current_roles: Vec<String>,
+}
+
+/// Request payload for `POST /v1/rbac/tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintTokenRequest {
+    pub principal: String,
+    pub role: RbacRole,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_enclaves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+}
+
+/// Response payload returned by `POST /v1/rbac/tokens`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MintTokenResponse {
+    pub token_id: String,
+    pub principal: String,
+    pub role: RbacRole,
+    pub token: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
+/// Request payload for `POST /v1/fleet/nodes`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterFleetNodeRequest {
+    pub node_id: String,
+    pub region: String,
+    pub endpoint_url: String,
+    pub total_ram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_ram_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_hands: Option<u32>,
+    pub max_hands: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supported_engines: Vec<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<CloudNodeHealth>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Response payload returned by `DELETE /v1/fleet/nodes/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveFleetNodeResponse {
+    pub removed: bool,
+    pub node_id: String,
+}
+
+/// Request payload for `POST /v1/fleet/plan`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetPlanRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    pub estimated_ram_mb: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<OverflowMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preferred_region: Option<String>,
 }
 
 /// Async HTTP/1.1 client talking to `sahasrad` over a local Unix Domain Socket.
@@ -464,6 +879,17 @@ impl DaemonClient {
         self.post(&path, req).await
     }
 
+    /// `POST /v1/dags/runs/{id}/resume`
+    pub async fn resume_dag_run(
+        &self,
+        run_id: &str,
+        concurrency: Option<usize>,
+    ) -> Result<DagRunSummary, CliError> {
+        let path = format!("/v1/dags/runs/{}/resume", encode_uri_component(run_id));
+        let req = DagResumeRequest { concurrency };
+        self.post(&path, &req).await
+    }
+
     /// `POST /v1/multicursor/groups`
     pub async fn create_sync_group(
         &self,
@@ -511,6 +937,117 @@ impl DaemonClient {
     pub async fn get_swarm(&self, swarm_id: &str) -> Result<SwarmRunStatus, CliError> {
         let path = format!("/v1/swarms/{}", encode_uri_component(swarm_id));
         self.get(&path).await
+    }
+
+    /// `GET /v1/engines`
+    pub async fn get_engine_matrix(&self) -> Result<EngineMatrixReport, CliError> {
+        self.get("/v1/engines").await
+    }
+
+    /// `GET /v1/enclaves/{name}/isolation`
+    pub async fn get_enclave_isolation(
+        &self,
+        name: &str,
+    ) -> Result<EnclaveIsolationReport, CliError> {
+        let path = format!("/v1/enclaves/{}/isolation", encode_uri_component(name));
+        self.get(&path).await
+    }
+
+    /// `GET /v1/audit/export` with `format` and optional `enclave` and `limit` query filters.
+    pub async fn export_audit(
+        &self,
+        format: &str,
+        enclave: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<AuditExportResponse, CliError> {
+        let path = audit_export_path(format, enclave, limit);
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/api/invoke`
+    pub async fn invoke_api_hand(
+        &self,
+        req: &InvokeApiHandRequest,
+    ) -> Result<ApiResponseResult, CliError> {
+        self.post("/v1/hands/api/invoke", req).await
+    }
+
+    /// `POST /v1/hands/mcp/call`
+    pub async fn call_mcp_hand(
+        &self,
+        req: &CallMcpHandRequest,
+    ) -> Result<McpToolCallResult, CliError> {
+        self.post("/v1/hands/mcp/call", req).await
+    }
+
+    /// `POST /v1/hands/desktop/action`
+    pub async fn run_desktop_action(
+        &self,
+        req: &DesktopActionRequest,
+    ) -> Result<DesktopActionResult, CliError> {
+        self.post("/v1/hands/desktop/action", req).await
+    }
+
+    /// `GET /v1/license`
+    pub async fn get_license_status(&self) -> Result<LicenseStatusResponse, CliError> {
+        self.get("/v1/license").await
+    }
+
+    /// `POST /v1/license/activate`
+    pub async fn activate_license(&self, key: &str) -> Result<LicenseStatusResponse, CliError> {
+        let req = LicenseKeyRequest {
+            license_key: key.to_owned(),
+        };
+        self.post("/v1/license/activate", &req).await
+    }
+
+    /// `POST /v1/license/verify`
+    pub async fn verify_license(&self, key: &str) -> Result<LicenseVerifyResponse, CliError> {
+        let req = LicenseKeyRequest {
+            license_key: key.to_owned(),
+        };
+        self.post("/v1/license/verify", &req).await
+    }
+
+    /// `GET /v1/rbac/status`
+    pub async fn get_rbac_status(&self) -> Result<RbacStatusResponse, CliError> {
+        self.get("/v1/rbac/status").await
+    }
+
+    /// `POST /v1/rbac/tokens`
+    pub async fn mint_rbac_token(
+        &self,
+        req: &MintTokenRequest,
+    ) -> Result<MintTokenResponse, CliError> {
+        self.post("/v1/rbac/tokens", req).await
+    }
+
+    /// `GET /v1/fleet/nodes`
+    pub async fn get_fleet_nodes(&self) -> Result<FleetSnapshot, CliError> {
+        self.get("/v1/fleet/nodes").await
+    }
+
+    /// `POST /v1/fleet/nodes`
+    pub async fn register_fleet_node(
+        &self,
+        req: &RegisterFleetNodeRequest,
+    ) -> Result<CloudNodeSpec, CliError> {
+        self.post("/v1/fleet/nodes", req).await
+    }
+
+    /// `DELETE /v1/fleet/nodes/{id}`
+    pub async fn remove_fleet_node(&self, id: &str) -> Result<RemoveFleetNodeResponse, CliError> {
+        let path = format!("/v1/fleet/nodes/{}", encode_uri_component(id));
+        self.request::<(), RemoveFleetNodeResponse>(Method::DELETE, &path, None)
+            .await
+    }
+
+    /// `POST /v1/fleet/plan`
+    pub async fn plan_fleet_placement(
+        &self,
+        req: &FleetPlanRequest,
+    ) -> Result<FleetPlacementDecision, CliError> {
+        self.post("/v1/fleet/plan", req).await
     }
 
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
@@ -671,6 +1208,17 @@ fn decode_envelope_response<Resp: DeserializeOwned>(
     )))
 }
 
+fn audit_export_path(format: &str, enclave: Option<&str>, limit: Option<usize>) -> String {
+    let mut path = format!("/v1/audit/export?format={}", encode_uri_component(format));
+    if let Some(enclave_val) = enclave.filter(|s| !s.trim().is_empty()) {
+        let _ = write!(path, "&enclave={}", encode_uri_component(enclave_val));
+    }
+    if let Some(limit_val) = limit {
+        let _ = write!(path, "&limit={limit_val}");
+    }
+    path
+}
+
 /// Percent-encodes a URI path segment or query parameter value (RFC 3986 unreserved set).
 pub fn encode_uri_component(raw: &str) -> String {
     let mut encoded = String::with_capacity(raw.len());
@@ -690,7 +1238,7 @@ pub fn encode_uri_component(raw: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use chrono::Utc;
-    use sahasra_core::{BrowserEngine, HandId, HandKind, HandState, InteractionMode};
+    use sahasra_core::{HandId, HandKind, HandState, InteractionMode};
 
     use super::*;
     use crate::error::{EXIT_NOT_FOUND, EXIT_USAGE_OR_CONFIG};
@@ -815,5 +1363,489 @@ mod tests {
             }
             other => panic!("expected CliError::Server, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn dag_resume_and_engine_matrix_dtos_roundtrip() {
+        let empty_resume = DagResumeRequest::default();
+        let empty_json = serde_json::to_string(&empty_resume).unwrap();
+        assert_eq!(empty_json, "{}");
+        assert_eq!(
+            serde_json::from_str::<DagResumeRequest>(&empty_json).unwrap(),
+            empty_resume
+        );
+
+        let resume = DagResumeRequest {
+            concurrency: Some(4),
+        };
+        let resume_json = serde_json::to_string(&resume).unwrap();
+        assert_eq!(resume_json, r#"{"concurrency":4}"#);
+        assert_eq!(
+            serde_json::from_str::<DagResumeRequest>(&resume_json).unwrap(),
+            resume
+        );
+
+        let report = EngineMatrixReport {
+            host_os: "macos".to_owned(),
+            host_arch: "aarch64".to_owned(),
+            default_full_engine: "chromium".to_owned(),
+            default_eco_engine: "native_http_eco".to_owned(),
+            entries: vec![
+                EngineMatrixEntry {
+                    engine_id: "native_http_eco".to_owned(),
+                    engine: None,
+                    engine_mode: EngineMode::Eco,
+                    available: true,
+                    built_in: true,
+                    byob_agpl_external: false,
+                    binary_path: None,
+                    discovery_source: None,
+                    license: "Apache-2.0".to_owned(),
+                    supports_zero_restart_takeover: false,
+                    cold_start_class: "<5ms".to_owned(),
+                    notes: "Built-in HTTP eco".to_owned(),
+                },
+                EngineMatrixEntry {
+                    engine_id: "chromium".to_owned(),
+                    engine: Some(BrowserEngine::Chromium),
+                    engine_mode: EngineMode::Full,
+                    available: true,
+                    built_in: false,
+                    byob_agpl_external: false,
+                    binary_path: Some(PathBuf::from("/usr/bin/chromium")),
+                    discovery_source: Some("path_lookup".to_owned()),
+                    license: "BSD-3-Clause".to_owned(),
+                    supports_zero_restart_takeover: true,
+                    cold_start_class: "~400ms".to_owned(),
+                    notes: "Full CDP browser".to_owned(),
+                },
+            ],
+        };
+        let encoded = serde_json::to_string(&report).unwrap();
+        let decoded: EngineMatrixReport = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn enclave_isolation_and_audit_export_dtos_roundtrip() {
+        let report = EnclaveIsolationReport {
+            enclave: "prod".to_owned(),
+            isolation_level: IsolationLevel::L3Linux,
+            host_capabilities: L3CapabilityProbeDto {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                backend: "linux_net_ns_nftables".to_owned(),
+                kernel_enforcement_ready: true,
+                requires_privileged_helper: false,
+                unprivileged_userns_available: Some(true),
+                nft_binary_available: true,
+                unshare_binary_available: true,
+                container_runtime_available: Some("docker".to_owned()),
+                advisory_notes: vec!["ready".to_owned()],
+            },
+            preflight: PreflightCheckReportDto {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                isolation_level: IsolationLevel::L3Linux,
+                routing_mode: RoutingMode::Proxy,
+                host_isolation: serde_json::json!({"status": "supported"}),
+                items: vec![PreflightCheckItemDto {
+                    id: "nft_binary".to_owned(),
+                    status: "pass".to_owned(),
+                    message: "nft available".to_owned(),
+                    remediation: None,
+                }],
+            },
+            l3_plan: L3IsolationPlanDto {
+                enclave_name: "prod".to_owned(),
+                isolation_level: IsolationLevel::L3Linux,
+                routing_mode: RoutingMode::Proxy,
+                strict_isolation: true,
+                backend: "linux_net_ns_nftables".to_owned(),
+                loopback_proxy_addr: "127.0.0.1:8899".to_owned(),
+                linux_nftables_table: "sahasra_prod".to_owned(),
+                linux_nftables_ruleset: "table inet sahasra_prod {}".to_owned(),
+                linux_unshare_args: vec!["--user".to_owned(), "--net".to_owned()],
+                macos_advisory: serde_json::json!({"pf_anchor_name": "com.sahasra/prod"}),
+                windows_wfp_advisory: Some("requires WFP driver".to_owned()),
+            },
+        };
+        let encoded = serde_json::to_string(&report).unwrap();
+        let decoded: EnclaveIsolationReport = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, report);
+
+        let audit = AuditExportResponse {
+            format: "jsonl".to_owned(),
+            count: 2,
+            chain_valid: true,
+            head_hash: Some("abc123".to_owned()),
+            content: "{\"seq\":1}\n{\"seq\":2}\n".to_owned(),
+        };
+        let audit_json = serde_json::to_string(&audit).unwrap();
+        assert_eq!(
+            serde_json::from_str::<AuditExportResponse>(&audit_json).unwrap(),
+            audit
+        );
+
+        assert_eq!(
+            audit_export_path("jsonl", None, None),
+            "/v1/audit/export?format=jsonl"
+        );
+        assert_eq!(
+            audit_export_path("csv", Some("team/a b"), Some(50)),
+            "/v1/audit/export?format=csv&enclave=team%2Fa%20b&limit=50"
+        );
+        assert_eq!(
+            audit_export_path("jsonl", Some("   "), Some(10)),
+            "/v1/audit/export?format=jsonl&limit=10"
+        );
+    }
+
+    #[test]
+    fn api_http_method_and_api_hand_dtos_roundtrip() {
+        let method_cases = [
+            (ApiHttpMethod::Get, "GET"),
+            (ApiHttpMethod::Post, "POST"),
+            (ApiHttpMethod::Put, "PUT"),
+            (ApiHttpMethod::Patch, "PATCH"),
+            (ApiHttpMethod::Delete, "DELETE"),
+            (ApiHttpMethod::Head, "HEAD"),
+        ];
+        for (method, expected) in method_cases {
+            assert_eq!(method.as_str(), expected);
+            assert_eq!(method.to_string(), expected);
+            let json = serde_json::to_string(&method).unwrap();
+            assert_eq!(json, format!("\"{expected}\""));
+            assert_eq!(
+                serde_json::from_str::<ApiHttpMethod>(&json).unwrap(),
+                method
+            );
+        }
+
+        let minimal_api_req = InvokeApiHandRequest {
+            enclave: None,
+            hand_id: None,
+            request: ApiRequestSpec {
+                method: ApiHttpMethod::Get,
+                url: "https://api.example.com/v1/items".to_owned(),
+                headers: BTreeMap::new(),
+                body: None,
+                graphql_query: None,
+                graphql_variables: None,
+                timeout_ms: None,
+                max_response_bytes: None,
+            },
+        };
+        let minimal_val = serde_json::to_value(&minimal_api_req).unwrap();
+        assert!(minimal_val.get("enclave").is_none());
+        assert!(minimal_val["request"].get("headers").is_none());
+        assert!(minimal_val["request"].get("body").is_none());
+
+        let mut headers = BTreeMap::new();
+        headers.insert("Authorization".to_owned(), "Bearer tok".to_owned());
+        let graphql_req = InvokeApiHandRequest {
+            enclave: Some("corp".to_owned()),
+            hand_id: Some("api-1".to_owned()),
+            request: ApiRequestSpec {
+                method: ApiHttpMethod::Post,
+                url: "https://api.example.com/graphql".to_owned(),
+                headers: headers.clone(),
+                body: None,
+                graphql_query: Some("query($id: ID!) { node(id: $id) { id } }".to_owned()),
+                graphql_variables: Some(serde_json::json!({"id": "42"})),
+                timeout_ms: Some(5_000),
+                max_response_bytes: Some(65_536),
+            },
+        };
+        let graphql_json = serde_json::to_string(&graphql_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<InvokeApiHandRequest>(&graphql_json).unwrap(),
+            graphql_req
+        );
+
+        let api_resp = ApiResponseResult {
+            hand_id: "api-1".to_owned(),
+            enclave: "corp".to_owned(),
+            method: ApiHttpMethod::Post,
+            url: "https://api.example.com/graphql".to_owned(),
+            status_code: 200,
+            headers,
+            body_text: r#"{"data":{"node":{"id":"42"}}}"#.to_owned(),
+            body_json: Some(serde_json::json!({"data": {"node": {"id": "42"}}})),
+            truncated: false,
+            latency_ms: 42,
+        };
+        let api_resp_json = serde_json::to_string(&api_resp).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ApiResponseResult>(&api_resp_json).unwrap(),
+            api_resp
+        );
+    }
+
+    #[test]
+    fn mcp_hand_dtos_roundtrip() {
+        let minimal_req = CallMcpHandRequest {
+            enclave: None,
+            hand_id: None,
+            server_command: None,
+            server_args: Vec::new(),
+            allowed_tools: Vec::new(),
+            mock: None,
+            tool_name: "ping".to_owned(),
+            arguments: None,
+        };
+        let minimal_val = serde_json::to_value(&minimal_req).unwrap();
+        assert!(minimal_val.get("server_args").is_none());
+        assert!(minimal_val.get("allowed_tools").is_none());
+        assert!(minimal_val.get("mock").is_none());
+
+        let mcp_req = CallMcpHandRequest {
+            enclave: Some("default".to_owned()),
+            hand_id: None,
+            server_command: Some("npx".to_owned()),
+            server_args: vec!["-y".to_owned(), "@modelcontextprotocol/server".to_owned()],
+            allowed_tools: vec!["read_file".to_owned()],
+            mock: Some(true),
+            tool_name: "read_file".to_owned(),
+            arguments: Some(serde_json::json!({"path": "/tmp/a.txt"})),
+        };
+        let mcp_req_json = serde_json::to_string(&mcp_req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CallMcpHandRequest>(&mcp_req_json).unwrap(),
+            mcp_req
+        );
+
+        let mcp_output = McpToolCallResult {
+            hand_id: "mcp-1".to_owned(),
+            tool_name: "read_file".to_owned(),
+            is_error: false,
+            content: serde_json::json!([{"type": "text", "text": "hello"}]),
+            latency_ms: 17,
+        };
+        let mcp_output_json = serde_json::to_string(&mcp_output).unwrap();
+        assert_eq!(
+            serde_json::from_str::<McpToolCallResult>(&mcp_output_json).unwrap(),
+            mcp_output
+        );
+    }
+
+    #[test]
+    fn desktop_action_variants_serialize_with_kind_tag() {
+        let action_cases = [
+            (DesktopAction::ListWindows, "list_windows"),
+            (
+                DesktopAction::FocusWindow {
+                    app_name: "Safari".to_owned(),
+                },
+                "focus_window",
+            ),
+            (
+                DesktopAction::Click {
+                    x: -10,
+                    y: 250,
+                    button: "left".to_owned(),
+                },
+                "click",
+            ),
+            (
+                DesktopAction::TypeText {
+                    text: "hello world".to_owned(),
+                },
+                "type_text",
+            ),
+            (
+                DesktopAction::PressKey {
+                    key: "Enter".to_owned(),
+                    modifiers: vec!["cmd".to_owned(), "shift".to_owned()],
+                },
+                "press_key",
+            ),
+            (
+                DesktopAction::ReadAccessibilityTree {
+                    app_name: "Notes".to_owned(),
+                    max_depth: 3,
+                },
+                "read_accessibility_tree",
+            ),
+        ];
+
+        for (action, expected_kind) in action_cases {
+            let val = serde_json::to_value(&action).unwrap();
+            assert_eq!(val["kind"], expected_kind);
+            let roundtrip: DesktopAction = serde_json::from_value(val).unwrap();
+            assert_eq!(roundtrip, action);
+        }
+
+        let press_no_mods: DesktopAction =
+            serde_json::from_str(r#"{"kind":"press_key","key":"Tab"}"#).unwrap();
+        assert_eq!(
+            press_no_mods,
+            DesktopAction::PressKey {
+                key: "Tab".to_owned(),
+                modifiers: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn desktop_action_request_and_result_roundtrip() {
+        let req = DesktopActionRequest {
+            enclave: Some("desk".to_owned()),
+            hand_id: Some("d1".to_owned()),
+            approved: Some(true),
+            use_mock: Some(true),
+            action: DesktopAction::ListWindows,
+        };
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DesktopActionRequest>(&req_json).unwrap(),
+            req
+        );
+
+        let desktop_output = DesktopActionResult {
+            hand_id: "d1".to_owned(),
+            action_kind: "list_windows".to_owned(),
+            ok: true,
+            summary: "1 window".to_owned(),
+            windows: vec![DesktopWindowInfo {
+                window_id: "Safari:0".to_owned(),
+                app_name: "Safari".to_owned(),
+                title: "Home".to_owned(),
+                bounds: DesktopRect {
+                    x: 0,
+                    y: 24,
+                    width: 1440,
+                    height: 900,
+                },
+                focused: true,
+            }],
+            data: serde_json::json!({"count": 1}),
+            latency_ms: 8,
+        };
+        let desktop_output_json = serde_json::to_string(&desktop_output).unwrap();
+        assert_eq!(
+            serde_json::from_str::<DesktopActionResult>(&desktop_output_json).unwrap(),
+            desktop_output
+        );
+    }
+
+    #[test]
+    fn license_and_rbac_dtos_roundtrip() {
+        let key_req = LicenseKeyRequest {
+            license_key: "SAHASRA-LIC-V1.dev.payload.sig".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<LicenseKeyRequest>(&serde_json::to_string(&key_req).unwrap())
+                .unwrap(),
+            key_req
+        );
+
+        let verify_ok = LicenseVerifyResponse {
+            valid: true,
+            edition: Some(Edition::Team),
+            license_id: Some("lic_123".to_owned()),
+            holder: Some("ops@acme.test".to_owned()),
+            seats: Some(10),
+            expires_at: Some("2027-01-01T00:00:00Z".to_owned()),
+            enabled_features: vec![CommercialFeature::RbacIsolation],
+            error: None,
+        };
+        assert_eq!(
+            serde_json::from_str::<LicenseVerifyResponse>(
+                &serde_json::to_string(&verify_ok).unwrap()
+            )
+            .unwrap(),
+            verify_ok
+        );
+
+        let rbac_status = RbacStatusResponse {
+            enabled: true,
+            mode: "enforced".to_owned(),
+            token_count: 3,
+            current_principal: "alice".to_owned(),
+            current_roles: vec!["admin".to_owned()],
+        };
+        assert_eq!(
+            serde_json::from_str::<RbacStatusResponse>(
+                &serde_json::to_string(&rbac_status).unwrap()
+            )
+            .unwrap(),
+            rbac_status
+        );
+
+        let mint_req = MintTokenRequest {
+            principal: "ci-bot".to_owned(),
+            role: RbacRole::Operator,
+            allowed_enclaves: vec!["staging".to_owned()],
+            ttl_secs: Some(3600),
+        };
+        assert_eq!(
+            serde_json::from_str::<MintTokenRequest>(&serde_json::to_string(&mint_req).unwrap())
+                .unwrap(),
+            mint_req
+        );
+
+        let mint_resp = MintTokenResponse {
+            token_id: "tok_01".to_owned(),
+            principal: "ci-bot".to_owned(),
+            role: RbacRole::Operator,
+            token: "shs_live_secret".to_owned(),
+            created_at: "2026-12-02T00:00:00Z".to_owned(),
+            expires_at: Some("2026-12-02T01:00:00Z".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<MintTokenResponse>(&serde_json::to_string(&mint_resp).unwrap())
+                .unwrap(),
+            mint_resp
+        );
+    }
+
+    #[test]
+    fn fleet_dtos_roundtrip() {
+        let mut labels = BTreeMap::new();
+        labels.insert("tier".to_owned(), "gpu".to_owned());
+        let reg_req = RegisterFleetNodeRequest {
+            node_id: "eu-west-1a".to_owned(),
+            region: "eu-west".to_owned(),
+            endpoint_url: "https://eu-west-1a.sahasra.internal".to_owned(),
+            total_ram_mb: 16_384,
+            used_ram_mb: Some(2_048),
+            active_hands: Some(4),
+            max_hands: 32,
+            supported_engines: vec![BrowserEngine::Chromium, BrowserEngine::Obscura],
+            health: Some(CloudNodeHealth::Healthy),
+            labels,
+        };
+        assert_eq!(
+            serde_json::from_str::<RegisterFleetNodeRequest>(
+                &serde_json::to_string(&reg_req).unwrap()
+            )
+            .unwrap(),
+            reg_req
+        );
+
+        let rem_resp = RemoveFleetNodeResponse {
+            removed: true,
+            node_id: "eu-west-1a".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<RemoveFleetNodeResponse>(
+                &serde_json::to_string(&rem_resp).unwrap()
+            )
+            .unwrap(),
+            rem_resp
+        );
+
+        let plan_req = FleetPlanRequest {
+            enclave: Some("default".to_owned()),
+            estimated_ram_mb: 512,
+            mode: Some(OverflowMode::CloudOnPressure),
+            preferred_region: Some("eu-west".to_owned()),
+        };
+        assert_eq!(
+            serde_json::from_str::<FleetPlanRequest>(&serde_json::to_string(&plan_req).unwrap())
+                .unwrap(),
+            plan_req
+        );
     }
 }

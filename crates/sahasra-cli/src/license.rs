@@ -1,14 +1,169 @@
-//! Offline license status inspection and `SAHASRA-LIC-V1` verification via `sahasra_core::commercial`.
+//! Offline license status inspection, `SAHASRA-LIC-V1` verification, and offline dev license
+//! issuance via `sahasra_core::commercial`.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::Utc;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use chrono::{DateTime, Duration, Utc};
+use ed25519_dalek::SigningKey;
 use sahasra_core::{
-    EntitlementGate, LICENSE_TEXT_PREFIX, LicenseClaims, LicenseStatusResponse, SahasraError,
-    SahasraPaths, SignedLicense,
+    Edition, EntitlementGate, LICENSE_TEXT_PREFIX, LicenseClaims, LicenseStatusResponse,
+    SahasraError, SahasraPaths, SignedLicense,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::error::CliError;
+
+/// Result of offline Ed25519 development/test license issuance (`sahasra license issue-dev`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssuedDevLicense {
+    pub key_id: String,
+    pub license_id: String,
+    pub edition: Edition,
+    pub holder: String,
+    pub seats: u32,
+    pub issued_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    pub license_key: String,
+    pub verifying_key_b64: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifying_key_path: Option<String>,
+}
+
+/// Generates an offline Ed25519-signed `SAHASRA-LIC-V1` development/testing license and optional
+/// `.key` / `.pub` artifacts with zero network calls.
+pub fn issue_dev_license(
+    edition: Edition,
+    holder: &str,
+    seats: u32,
+    days: u32,
+    out: Option<&Path>,
+) -> Result<IssuedDevLicense, CliError> {
+    let trimmed_holder = holder.trim();
+    if trimmed_holder.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "license `--holder` must not be empty",
+            None,
+        ));
+    }
+    if seats == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "license `--seats` must be at least 1",
+            None,
+        ));
+    }
+    if days == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "license `--days` must be at least 1",
+            None,
+        ));
+    }
+    if let Some(out_path) = out
+        && out_path.as_os_str().is_empty()
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "license `--out` path must not be empty",
+            None,
+        ));
+    }
+
+    let seed = generate_ed25519_seed();
+    let signing_key = SigningKey::from_bytes(&seed);
+    let verifying_key = signing_key.verifying_key();
+    let verifying_key_b64 = URL_SAFE_NO_PAD.encode(verifying_key.to_bytes());
+
+    let vk_hash = sahasra_core::sha256_hex(&verifying_key.to_bytes());
+    let seed_hash = sahasra_core::sha256_hex(&seed);
+    let key_id = format!("dev-{}", &vk_hash[..12]);
+    let license_id = format!("lic_dev_{}", &seed_hash[..16]);
+
+    let issued_at = Utc::now();
+    let expires_at = issued_at + Duration::days(i64::from(days));
+    let claims = LicenseClaims {
+        license_id: license_id.clone(),
+        edition,
+        holder: trimmed_holder.to_owned(),
+        seats,
+        issued_at,
+        expires_at: Some(expires_at),
+        allowed_features: Vec::new(),
+        major_version_cap: (edition == Edition::Pro).then_some(1),
+    };
+
+    let signed = SignedLicense::sign_with_key(&claims, &signing_key, &key_id)?;
+    signed.verify_with_key(&verifying_key, issued_at)?;
+    let license_key = signed.to_license_text();
+
+    let (output_path, verifying_key_path) = if let Some(out_path) = out {
+        sahasra_core::save_license_file(out_path, &signed)?;
+        let mut pub_os = out_path.as_os_str().to_os_string();
+        pub_os.push(".pub");
+        let pub_path = PathBuf::from(pub_os);
+        std::fs::write(&pub_path, format!("{verifying_key_b64}\n")).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed to write verifying key file `{}`: {err}",
+                pub_path.display()
+            ))
+        })?;
+        (
+            Some(out_path.display().to_string()),
+            Some(pub_path.display().to_string()),
+        )
+    } else {
+        (None, None)
+    };
+
+    Ok(IssuedDevLicense {
+        key_id,
+        license_id,
+        edition,
+        holder: trimmed_holder.to_owned(),
+        seats,
+        issued_at,
+        expires_at,
+        license_key,
+        verifying_key_b64,
+        output_path,
+        verifying_key_path,
+    })
+}
+
+fn generate_ed25519_seed() -> [u8; 32] {
+    static FALLBACK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+    #[cfg(unix)]
+    {
+        use std::io::Read as _;
+        if let Ok(mut urandom) = std::fs::File::open("/dev/urandom") {
+            let mut seed = [0u8; 32];
+            if urandom.read_exact(&mut seed).is_ok() {
+                return seed;
+            }
+        }
+    }
+
+    let seq = FALLBACK_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |dur| dur.as_nanos());
+    let pid = std::process::id();
+
+    let mut material = Vec::with_capacity(64);
+    material.extend_from_slice(b"sahasra-dev-license-seed-v1:");
+    material.extend_from_slice(&now_nanos.to_le_bytes());
+    material.extend_from_slice(&pid.to_le_bytes());
+    material.extend_from_slice(&seq.to_le_bytes());
+    sahasra_core::sha256_bytes(&material)
+}
 
 /// Resolved offline license source candidate.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,8 +415,7 @@ const fn b64url_val(byte: u8) -> Result<u8, &'static str> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use chrono::Duration;
-    use sahasra_core::{Edition, ErrorCode};
+    use sahasra_core::{ErrorCode, LicenseKeyRing, load_license_file};
 
     use super::*;
     use crate::error::EXIT_USAGE_OR_CONFIG;
@@ -361,5 +515,90 @@ mod tests {
                 .to_string()
                 .contains("untrusted signing key_id")
         );
+    }
+
+    #[test]
+    fn issue_dev_license_roundtrips_with_keyring_and_writes_out_files() {
+        let issued = issue_dev_license(Edition::Pro, "  dev@local.sahasra  ", 3, 45, None).unwrap();
+        assert!(issued.key_id.starts_with("dev-"));
+        assert_eq!(issued.key_id.len(), 16);
+        assert!(issued.license_id.starts_with("lic_dev_"));
+        assert_eq!(issued.license_id.len(), 24);
+        assert_eq!(issued.edition, Edition::Pro);
+        assert_eq!(issued.holder, "dev@local.sahasra");
+        assert_eq!(issued.seats, 3);
+        assert!(issued.expires_at > issued.issued_at);
+        assert!(issued.license_key.starts_with(LICENSE_TEXT_PREFIX));
+        assert!(issued.output_path.is_none());
+        assert!(issued.verifying_key_path.is_none());
+
+        let mut ring = LicenseKeyRing::new();
+        ring.register_key_b64(&issued.key_id, &issued.verifying_key_b64)
+            .unwrap();
+        let claims = ring
+            .verify_text(&issued.license_key, issued.issued_at)
+            .unwrap();
+        assert_eq!(claims.license_id, issued.license_id);
+        assert_eq!(claims.edition, Edition::Pro);
+        assert_eq!(claims.holder, "dev@local.sahasra");
+        assert_eq!(claims.seats, 3);
+        assert_eq!(claims.major_version_cap, Some(1));
+        assert!(claims.allowed_features.is_empty());
+
+        let pid = std::process::id();
+        let dir = PathBuf::from(format!("/tmp/sahasra-dev-lic-test-{pid}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let out_file = dir.join("nested").join("dev.key");
+
+        let persisted =
+            issue_dev_license(Edition::Team, "team@sahasra.dev", 5, 14, Some(&out_file)).unwrap();
+        assert_eq!(
+            persisted.output_path.as_deref(),
+            Some(out_file.to_string_lossy().as_ref())
+        );
+        let pub_file = PathBuf::from(format!("{}.pub", out_file.display()));
+        assert_eq!(
+            persisted.verifying_key_path.as_deref(),
+            Some(pub_file.to_string_lossy().as_ref())
+        );
+        assert!(out_file.is_file());
+        assert!(pub_file.is_file());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&out_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let loaded = load_license_file(&out_file).unwrap();
+        assert_eq!(loaded.to_license_text(), persisted.license_key);
+        let pub_b64 = std::fs::read_to_string(&pub_file).unwrap();
+        assert_eq!(pub_b64.trim(), persisted.verifying_key_b64);
+
+        let mut team_ring = LicenseKeyRing::new();
+        team_ring
+            .register_key_b64(&persisted.key_id, pub_b64.trim())
+            .unwrap();
+        let team_claims = team_ring
+            .verify_signed(&loaded, persisted.issued_at)
+            .unwrap();
+        assert_eq!(team_claims.edition, Edition::Team);
+        assert_eq!(team_claims.seats, 5);
+        assert_eq!(team_claims.major_version_cap, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_dev_license_validates_inputs() {
+        let empty_holder = issue_dev_license(Edition::Pro, "   ", 1, 30, None).unwrap_err();
+        assert_eq!(empty_holder.exit_code(), EXIT_USAGE_OR_CONFIG);
+
+        let zero_seats = issue_dev_license(Edition::Pro, "dev@local", 0, 30, None).unwrap_err();
+        assert_eq!(zero_seats.exit_code(), EXIT_USAGE_OR_CONFIG);
+
+        let zero_days = issue_dev_license(Edition::Pro, "dev@local", 1, 0, None).unwrap_err();
+        assert_eq!(zero_days.exit_code(), EXIT_USAGE_OR_CONFIG);
     }
 }

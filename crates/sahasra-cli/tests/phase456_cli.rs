@@ -23,7 +23,8 @@ use sahasra_cli::error::{
     CliError, EXIT_ENGINE_TIMEOUT, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE_OR_CONFIG,
 };
 use sahasra_cli::mcp::{
-    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE456_TOOL_NAMES, serve_io,
+    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
+    PHASE456_TOOL_NAMES, serve_io,
 };
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_core::{
@@ -1483,7 +1484,7 @@ async fn mcp_phase456_tools_list_and_live_calls_over_uds() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 14);
+    assert_eq!(tools.len(), 18);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ALL_TOOL_NAMES);
     for mvp in MVP_TOOL_NAMES {
@@ -1491,6 +1492,9 @@ async fn mcp_phase456_tools_list_and_live_calls_over_uds() {
     }
     for p456 in PHASE456_TOOL_NAMES {
         assert!(names.contains(&p456), "missing Phase 4-6 tool `{p456}`");
+    }
+    for p7 in PHASE7_TOOL_NAMES {
+        assert!(names.contains(&p7), "missing Phase 7 tool `{p7}`");
     }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");

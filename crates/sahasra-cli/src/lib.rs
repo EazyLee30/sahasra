@@ -10,29 +10,35 @@ pub mod mcp;
 pub mod output;
 pub mod top;
 
+use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use sahasra_core::{
-    ActKind, ActRequest, CreateHandRequest, EngineMode, SahasraPaths, SnapshotMode,
+    ActKind, ActRequest, CreateHandRequest, EngineMode, SahasraError, SahasraPaths, SnapshotMode,
     SnapshotRequest, SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState,
     TakeoverRequest,
 };
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
-    Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs, EnclaveCommand, EnvArgs,
-    ExecArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand, StartArgs,
-    SwarmArgs, SyncCommand,
+    ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
+    DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
+    FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
+    RbacCommand, RbacMintArgs, StartArgs, SwarmArgs, SyncCommand,
 };
 use crate::client::{
-    CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest, MigrateHandRequest,
+    ApiRequestSpec, CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest,
+    DesktopAction, DesktopActionRequest, FleetPlanRequest, InvokeApiHandRequest,
+    LicenseVerifyResponse, MigrateHandRequest, MintTokenRequest, RegisterFleetNodeRequest,
     ResumeRequest, SyncBroadcastRequest,
 };
 use crate::enclave_exec::ShellKind;
-use crate::error::{CliError, EXIT_ENGINE_TIMEOUT, EXIT_OK, EXIT_RUNTIME_ERR};
+use crate::error::{
+    CliError, EXIT_ENGINE_TIMEOUT, EXIT_OK, EXIT_RUNTIME_ERR, EXIT_USAGE_OR_CONFIG,
+};
 use crate::mcp::McpConfig;
 use crate::output::OutputConfig;
 
@@ -120,7 +126,9 @@ pub async fn execute(cli: Cli, out_cfg: OutputConfig) -> Result<CommandOutcome, 
     match cli.command {
         Command::Exec(exec_args) => execute_exec(&exec_args, cli.socket.as_deref(), out_cfg).await,
         Command::Env(env_args) => execute_env(&env_args, cli.socket.as_deref(), out_cfg).await,
-        Command::License(license_args) => execute_license(license_args.command, out_cfg),
+        Command::License(license_args) => {
+            execute_license(license_args.command, cli.socket.as_deref(), out_cfg).await
+        }
         Command::Mcp(mcp_args) => execute_mcp(mcp_args, cli.socket.as_deref(), out_cfg).await,
         Command::Start(start_args) => {
             let socket_path = resolve_socket_path(cli.socket.as_deref())?;
@@ -235,13 +243,133 @@ async fn execute_env(
     Ok(CommandOutcome::ok(rendered))
 }
 
-fn execute_license(cmd: LicenseCommand, out_cfg: OutputConfig) -> Result<CommandOutcome, CliError> {
-    let status = match cmd {
-        LicenseCommand::Status => license::inspect_local_license_status()?,
-        LicenseCommand::Verify { key_or_path } => license::verify_key_or_path(&key_or_path)?,
-    };
-    let rendered = output::format_success(out_cfg, &status, output::format_license_status);
-    Ok(CommandOutcome::ok(rendered))
+async fn execute_license(
+    cmd: LicenseCommand,
+    socket: Option<&Path>,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        LicenseCommand::IssueDev {
+            edition,
+            holder,
+            seats,
+            days,
+            out,
+        } => {
+            let issued =
+                license::issue_dev_license(edition.into(), &holder, seats, days, out.as_deref())?;
+            let rendered =
+                output::format_success(out_cfg, &issued, output::format_issued_dev_license);
+            Ok(CommandOutcome::ok(rendered))
+        }
+        LicenseCommand::Activate { key } => {
+            let raw_key = resolve_license_key_text(&key)?;
+            let socket_path = resolve_socket_path(socket)?;
+            let client = DaemonClient::new(socket_path);
+            let status = client.activate_license(&raw_key).await?;
+            let rendered = output::format_success(out_cfg, &status, output::format_license_status);
+            Ok(CommandOutcome::ok(rendered))
+        }
+        LicenseCommand::Verify { key } => {
+            let raw_key = resolve_license_key_text(&key)?;
+            let resp = if let Some(explicit_socket) = socket {
+                let client = DaemonClient::new(explicit_socket);
+                client.verify_license(&raw_key).await?
+            } else if let Ok(default_socket) = resolve_socket_path(None) {
+                let client = DaemonClient::new(default_socket);
+                match client.verify_license(&raw_key).await {
+                    Ok(verified) => verified,
+                    Err(CliError::DaemonUnreachable { .. }) => offline_verify_license(&key)?,
+                    Err(err) => return Err(err),
+                }
+            } else {
+                offline_verify_license(&key)?
+            };
+            let rendered = output::format_success(out_cfg, &resp, output::format_license_verify);
+            let exit_code = if resp.valid {
+                EXIT_OK
+            } else {
+                EXIT_USAGE_OR_CONFIG
+            };
+            Ok(CommandOutcome {
+                stdout: rendered,
+                exit_code,
+            })
+        }
+        LicenseCommand::Status => {
+            let status = if let Some(explicit_socket) = socket {
+                let client = DaemonClient::new(explicit_socket);
+                client.get_license_status().await?
+            } else if let Ok(default_socket) = resolve_socket_path(None) {
+                let client = DaemonClient::new(default_socket);
+                match client.get_license_status().await {
+                    Ok(status) => status,
+                    Err(CliError::DaemonUnreachable { .. }) => {
+                        license::inspect_local_license_status()?
+                    }
+                    Err(err) => return Err(err),
+                }
+            } else {
+                license::inspect_local_license_status()?
+            };
+            let rendered = output::format_success(out_cfg, &status, output::format_license_status);
+            Ok(CommandOutcome::ok(rendered))
+        }
+    }
+}
+
+fn resolve_license_key_text(key_or_path: &str) -> Result<String, CliError> {
+    let trimmed = key_or_path.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Core(SahasraError::InvalidLicense(
+            "license key or file path must not be empty".to_owned(),
+        )));
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        let raw = std::fs::read_to_string(path).map_err(|err| {
+            CliError::Core(SahasraError::InvalidLicense(format!(
+                "failed to read license file `{}`: {err}",
+                path.display()
+            )))
+        })?;
+        let content = raw.trim();
+        if content.is_empty() {
+            return Err(CliError::Core(SahasraError::InvalidLicense(format!(
+                "license file `{}` is empty",
+                path.display()
+            ))));
+        }
+        Ok(content.to_owned())
+    } else {
+        Ok(trimmed.to_owned())
+    }
+}
+
+fn offline_verify_license(key_or_path: &str) -> Result<LicenseVerifyResponse, CliError> {
+    match license::verify_key_or_path(key_or_path) {
+        Ok(status) => Ok(LicenseVerifyResponse {
+            valid: status.valid,
+            edition: Some(status.edition),
+            license_id: status.license_id,
+            holder: status.holder,
+            seats: Some(status.seats),
+            expires_at: status.expires_at.map(|dt| dt.to_rfc3339()),
+            enabled_features: status.enabled_features,
+            error: None,
+        }),
+        Err(CliError::Core(SahasraError::InvalidLicense(msg))) => Ok(LicenseVerifyResponse {
+            valid: false,
+            edition: None,
+            license_id: None,
+            holder: None,
+            seats: None,
+            expires_at: None,
+            enabled_features: Vec::new(),
+            error: Some(msg),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 async fn execute_mcp(
@@ -313,7 +441,36 @@ async fn execute_daemon_command(
                     |list| output::format_enclaves(list),
                 )))
             }
+            EnclaveCommand::Isolation { name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err(CliError::usage(
+                        "INVALID_CONFIG",
+                        "enclave `name` must not be empty",
+                        None,
+                    ));
+                }
+                let report = client.get_enclave_isolation(trimmed).await?;
+                Ok(CommandOutcome::ok(output::format_success(
+                    out_cfg,
+                    &report,
+                    output::format_enclave_isolation,
+                )))
+            }
         },
+        Command::Engines => {
+            let matrix = client.get_engine_matrix().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &matrix,
+                output::format_engine_matrix,
+            )))
+        }
+        Command::Audit(args) => execute_audit_command(args.command, client, out_cfg).await,
+        Command::Api(args) => execute_api_command(args, client, out_cfg).await,
+        Command::Desktop(args) => execute_desktop_command(args, client, out_cfg).await,
+        Command::Fleet(args) => execute_fleet_command(args.command, client, out_cfg).await,
+        Command::Rbac(args) => execute_rbac_command(args.command, client, out_cfg).await,
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
@@ -569,6 +726,549 @@ async fn execute_dag_command(
                 output::format_dag_run,
             )))
         }
+        DagCommand::Resume {
+            run_id,
+            concurrency,
+        } => {
+            let trimmed_id = run_id.trim();
+            if trimmed_id.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "DAG `run_id` must not be empty",
+                    None,
+                ));
+            }
+            if concurrency == Some(0) {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--concurrency` must be at least 1",
+                    None,
+                ));
+            }
+            let summary = client.resume_dag_run(trimmed_id, concurrency).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &summary,
+                output::format_dag_run,
+            )))
+        }
+    }
+}
+
+async fn execute_audit_command(
+    cmd: AuditCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        AuditCommand::Export {
+            format,
+            enclave,
+            limit,
+            out,
+        } => {
+            if limit == Some(0) {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--limit` must be at least 1",
+                    None,
+                ));
+            }
+            let enclave_opt = normalize_optional_nonempty(enclave, "`--enclave`")?;
+            if let Some(ref out_path) = out
+                && out_path.as_os_str().is_empty()
+            {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--out` path must not be empty",
+                    None,
+                ));
+            }
+
+            let resp = client
+                .export_audit(format.as_str(), enclave_opt.as_deref(), limit)
+                .await?;
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    std::fs::create_dir_all(parent).map_err(|err| {
+                        CliError::Runtime(format!(
+                            "failed to create audit export directory `{}`: {err}",
+                            parent.display()
+                        ))
+                    })?;
+                }
+                std::fs::write(&out_path, &resp.content).map_err(|err| {
+                    CliError::Runtime(format!(
+                        "failed writing audit export to `{}`: {err}",
+                        out_path.display()
+                    ))
+                })?;
+            }
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_audit_export,
+            )))
+        }
+    }
+}
+
+async fn execute_api_command(
+    args: ApiArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let url = args.url.trim();
+    if url.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`sahasra api` URL must not be empty",
+            None,
+        ));
+    }
+    if args.timeout_ms == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--timeout-ms` must be at least 1",
+            None,
+        ));
+    }
+    if args.max_response_bytes == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--max-response-bytes` must be at least 1",
+            None,
+        ));
+    }
+
+    let enclave = normalize_optional_nonempty(args.enclave, "`--enclave`")?;
+    let hand_id = normalize_optional_nonempty(args.hand_id, "`--hand-id`")?;
+    let headers = parse_cli_headers(&args.headers)?;
+
+    let body = match args.body {
+        Some(raw) => Some(
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
+                CliError::usage(
+                    "INVALID_CONFIG",
+                    format!("invalid `--body` JSON: {err}"),
+                    Some("Pass valid JSON to `--body` / `--json-body` / `--data`.".to_owned()),
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    let graphql_query = match args.graphql {
+        Some(raw) => {
+            if raw.trim().is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--graphql` query must not be empty",
+                    None,
+                ));
+            }
+            Some(raw)
+        }
+        None => None,
+    };
+
+    let graphql_variables = match args.graphql_vars {
+        Some(raw) => Some(
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
+                CliError::usage(
+                    "INVALID_CONFIG",
+                    format!("invalid `--graphql-vars` JSON: {err}"),
+                    Some("Pass valid JSON to `--graphql-vars`.".to_owned()),
+                )
+            })?,
+        ),
+        None => None,
+    };
+
+    let req = InvokeApiHandRequest {
+        enclave,
+        hand_id,
+        request: ApiRequestSpec {
+            method: args.method.into(),
+            url: url.to_owned(),
+            headers,
+            body,
+            graphql_query,
+            graphql_variables,
+            timeout_ms: args.timeout_ms,
+            max_response_bytes: args.max_response_bytes,
+        },
+    };
+    let resp = client.invoke_api_hand(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        output::format_api_response,
+    )))
+}
+
+fn parse_cli_headers(raw_headers: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    let mut headers = BTreeMap::new();
+    for raw in raw_headers {
+        let Some((key, value)) = raw.split_once(':') else {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--header` `{raw}`; expected `KEY:VALUE`"),
+                Some("Example: `-H 'Authorization: Bearer <token>'`".to_owned()),
+            ));
+        };
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--header` `{raw}`; header name must not be empty"),
+                None,
+            ));
+        }
+        headers.insert(trimmed_key.to_owned(), value.trim().to_owned());
+    }
+    Ok(headers)
+}
+
+async fn execute_desktop_command(
+    args: DesktopArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let enclave = normalize_optional_nonempty(args.enclave, "`--enclave`")?;
+    let hand_id = normalize_optional_nonempty(args.hand_id, "`--hand-id`")?;
+    let action = build_desktop_action(args.command)?;
+    let req = DesktopActionRequest {
+        enclave,
+        hand_id,
+        approved: args.approved.then_some(true),
+        use_mock: args.mock.then_some(true),
+        action,
+    };
+    let resp = client.run_desktop_action(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        output::format_desktop_action,
+    )))
+}
+
+fn build_desktop_action(cmd: DesktopCommand) -> Result<DesktopAction, CliError> {
+    match cmd {
+        DesktopCommand::ListWindows => Ok(DesktopAction::ListWindows),
+        DesktopCommand::Focus { app_name } => {
+            let trimmed = app_name.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "desktop focus `app_name` must not be empty",
+                    None,
+                ));
+            }
+            Ok(DesktopAction::FocusWindow {
+                app_name: trimmed.to_owned(),
+            })
+        }
+        DesktopCommand::Click { x, y, button } => {
+            let trimmed = button.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--button` must not be empty",
+                    None,
+                ));
+            }
+            Ok(DesktopAction::Click {
+                x,
+                y,
+                button: trimmed.to_owned(),
+            })
+        }
+        DesktopCommand::Type { text } => {
+            if text.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "desktop type `text` must not be empty",
+                    None,
+                ));
+            }
+            Ok(DesktopAction::TypeText { text })
+        }
+        DesktopCommand::Key { key, modifiers } => {
+            let trimmed = key.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "desktop key `key` must not be empty",
+                    None,
+                ));
+            }
+            let cleaned_modifiers: Vec<String> = modifiers
+                .into_iter()
+                .map(|m| m.trim().to_owned())
+                .filter(|m| !m.is_empty())
+                .collect();
+            Ok(DesktopAction::PressKey {
+                key: trimmed.to_owned(),
+                modifiers: cleaned_modifiers,
+            })
+        }
+        DesktopCommand::ReadAccessibilityTree {
+            app_name,
+            max_depth,
+        } => {
+            let trimmed = app_name.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "desktop accessibility tree `app_name` must not be empty",
+                    None,
+                ));
+            }
+            if max_depth == 0 {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "`--max-depth` must be at least 1",
+                    None,
+                ));
+            }
+            Ok(DesktopAction::ReadAccessibilityTree {
+                app_name: trimmed.to_owned(),
+                max_depth,
+            })
+        }
+    }
+}
+
+async fn execute_fleet_command(
+    cmd: FleetCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        FleetCommand::List => {
+            let snap = client.get_fleet_nodes().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &snap,
+                output::format_fleet_snapshot,
+            )))
+        }
+        FleetCommand::Add(add_args) => execute_fleet_add(add_args, client, out_cfg).await,
+        FleetCommand::Remove { node_id } => {
+            let trimmed = node_id.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "fleet `node_id` must not be empty",
+                    None,
+                ));
+            }
+            let resp = client.remove_fleet_node(trimmed).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_fleet_remove,
+            )))
+        }
+        FleetCommand::Plan(plan_args) => execute_fleet_plan(plan_args, client, out_cfg).await,
+    }
+}
+
+async fn execute_fleet_add(
+    add_args: FleetAddArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let node_id = add_args.node_id.trim();
+    if node_id.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--node-id` must not be empty",
+            None,
+        ));
+    }
+    let region = add_args.region.trim();
+    if region.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--region` must not be empty",
+            None,
+        ));
+    }
+    let endpoint_url = add_args.endpoint.trim();
+    if endpoint_url.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--endpoint` must not be empty",
+            None,
+        ));
+    }
+    if add_args.total_ram_mb == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--total-ram-mb` must be at least 1",
+            None,
+        ));
+    }
+    if add_args.max_hands == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--max-hands` must be at least 1",
+            None,
+        ));
+    }
+
+    let labels = parse_cli_labels(&add_args.labels)?;
+    let req = RegisterFleetNodeRequest {
+        node_id: node_id.to_owned(),
+        region: region.to_owned(),
+        endpoint_url: endpoint_url.to_owned(),
+        total_ram_mb: add_args.total_ram_mb,
+        used_ram_mb: add_args.used_ram_mb,
+        active_hands: add_args.active_hands,
+        max_hands: add_args.max_hands,
+        supported_engines: add_args.engines.into_iter().map(Into::into).collect(),
+        health: add_args.health.map(Into::into),
+        labels,
+    };
+    let node = client.register_fleet_node(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &node,
+        |registered| output::format_cloud_node("registered", registered),
+    )))
+}
+
+async fn execute_fleet_plan(
+    plan_args: FleetPlanArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    if plan_args.estimated_ram_mb == 0 {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--estimated-ram-mb` must be at least 1",
+            None,
+        ));
+    }
+    let enclave = normalize_optional_nonempty(plan_args.enclave, "`--enclave`")?;
+    let preferred_region =
+        normalize_optional_nonempty(plan_args.preferred_region, "`--preferred-region`")?;
+    let req = FleetPlanRequest {
+        enclave,
+        estimated_ram_mb: plan_args.estimated_ram_mb,
+        mode: plan_args.mode.map(Into::into),
+        preferred_region,
+    };
+    let decision = client.plan_fleet_placement(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &decision,
+        output::format_fleet_placement,
+    )))
+}
+
+fn parse_cli_labels(raw_labels: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    let mut labels = BTreeMap::new();
+    for raw in raw_labels {
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--label` `{raw}`; expected `KEY=VALUE`"),
+                Some("Example: `--label tier=gpu`".to_owned()),
+            ));
+        };
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--label` `{raw}`; label key must not be empty"),
+                None,
+            ));
+        }
+        labels.insert(trimmed_key.to_owned(), value.trim().to_owned());
+    }
+    Ok(labels)
+}
+
+async fn execute_rbac_command(
+    cmd: RbacCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        RbacCommand::Status => {
+            let status = client.get_rbac_status().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &status,
+                output::format_rbac_status,
+            )))
+        }
+        RbacCommand::Mint(mint_args) => execute_rbac_mint(mint_args, client, out_cfg).await,
+    }
+}
+
+async fn execute_rbac_mint(
+    mint_args: RbacMintArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let principal = mint_args.principal.trim();
+    if principal.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--principal` must not be empty",
+            None,
+        ));
+    }
+    if mint_args.ttl_secs == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--ttl-secs` must be at least 1",
+            None,
+        ));
+    }
+    let allowed_enclaves: Vec<String> = mint_args
+        .enclaves
+        .into_iter()
+        .map(|item| item.trim().to_owned())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let req = MintTokenRequest {
+        principal: principal.to_owned(),
+        role: mint_args.role.into(),
+        allowed_enclaves,
+        ttl_secs: mint_args.ttl_secs,
+    };
+    let minted = client.mint_rbac_token(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &minted,
+        output::format_minted_token,
+    )))
+}
+
+fn normalize_optional_nonempty(
+    raw: Option<String>,
+    flag_label: &str,
+) -> Result<Option<String>, CliError> {
+    match raw {
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    format!("{flag_label} must not be empty"),
+                    None,
+                ));
+            }
+            Ok(Some(trimmed.to_owned()))
+        }
+        None => Ok(None),
     }
 }
 

@@ -3,16 +3,21 @@
 use std::fmt::Write as _;
 
 use sahasra_core::{
-    ActResponse, ApiEnvelope, HandSummary, HealthResponse, LicenseStatusResponse, SnapshotResponse,
-    SwarmRunStatus,
+    ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, FleetPlacementDecision, FleetSnapshot,
+    HandSummary, HealthResponse, LicenseStatusResponse, OverflowMode, OverflowTarget, RoutingMode,
+    SnapshotResponse, SwarmRunStatus,
 };
 use serde::Serialize;
 
 use crate::client::{
-    DagRunSummary, EnclaveInfo, MigrateHandResponse, SyncBroadcastResponse, SyncGroupSummary,
+    ApiResponseResult, AuditExportResponse, DagRunSummary, DesktopActionResult, EnclaveInfo,
+    EnclaveIsolationReport, EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse,
+    MintTokenResponse, RbacStatusResponse, RemoveFleetNodeResponse, SyncBroadcastResponse,
+    SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
+use crate::license::IssuedDevLicense;
 
 /// Runtime output presentation settings derived from global CLI flags and environment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -489,6 +494,398 @@ pub fn format_env_export(export: &EnvExportOutput) -> String {
     export.script.clone()
 }
 
+const fn routing_mode_str(mode: RoutingMode) -> &'static str {
+    match mode {
+        RoutingMode::Direct => "direct",
+        RoutingMode::Proxy => "proxy",
+    }
+}
+
+const fn overflow_mode_str(mode: OverflowMode) -> &'static str {
+    match mode {
+        OverflowMode::LocalOnly => "local_only",
+        OverflowMode::CloudOnPressure => "cloud_on_pressure",
+        OverflowMode::CloudOnly => "cloud_only",
+    }
+}
+
+const fn overflow_target_str(target: OverflowTarget) -> &'static str {
+    match target {
+        OverflowTarget::Local => "local",
+        OverflowTarget::Cloud => "cloud",
+    }
+}
+
+/// Formats an [`EngineMatrixReport`] for `sahasra engines`.
+pub fn format_engine_matrix(report: &EngineMatrixReport) -> String {
+    let mut out = format!(
+        "Sahasra Engine Matrix ({}/{})\n  default_full : {}\n  default_eco  : {}",
+        report.host_os, report.host_arch, report.default_full_engine, report.default_eco_engine,
+    );
+    if report.entries.is_empty() {
+        out.push_str("\nNo engines reported.");
+        return out;
+    }
+    out.push_str("\n\nENGINE           MODE   AVAILABLE  ORIGIN    TAKEOVER  COLD_START  LICENSE");
+    for entry in &report.entries {
+        let avail = if entry.available { "yes" } else { "no" };
+        let origin = if entry.byob_agpl_external {
+            "byob"
+        } else if entry.built_in {
+            "built-in"
+        } else {
+            "external"
+        };
+        let takeover = if entry.supports_zero_restart_takeover {
+            "yes"
+        } else {
+            "no"
+        };
+        let _ = write!(
+            out,
+            "\n{:<16} {:<6} {:<10} {:<9} {:<9} {:<11} {}",
+            entry.engine_id,
+            entry.engine_mode,
+            avail,
+            origin,
+            takeover,
+            entry.cold_start_class,
+            entry.license,
+        );
+        if let Some(path) = &entry.binary_path {
+            let source = entry.discovery_source.as_deref().unwrap_or("discovered");
+            let _ = write!(out, "\n  path ({source}): {}", path.display());
+        }
+        if !entry.notes.trim().is_empty() {
+            let _ = write!(out, "\n  note: {}", entry.notes.trim());
+        }
+    }
+    out
+}
+
+/// Formats an [`EnclaveIsolationReport`] for `sahasra enclave isolation`.
+pub fn format_enclave_isolation(report: &EnclaveIsolationReport) -> String {
+    let cap = &report.host_capabilities;
+    let plan = &report.l3_plan;
+    let mut out = format!(
+        "enclave {} isolation ({})\n  host             : {}/{} (backend={})\n  kernel_ready     : {}\n  privileged_help  : {}\n  routing          : {}\n  strict_isolation : {}\n  loopback_proxy   : {}",
+        report.enclave,
+        report.isolation_level,
+        cap.os,
+        cap.arch,
+        plan.backend,
+        cap.kernel_enforcement_ready,
+        cap.requires_privileged_helper,
+        routing_mode_str(plan.routing_mode),
+        plan.strict_isolation,
+        plan.loopback_proxy_addr,
+    );
+    if let Some(userns) = cap.unprivileged_userns_available {
+        let _ = write!(out, "\n  userns_available : {userns}");
+    }
+    if cap.nft_binary_available || cap.unshare_binary_available {
+        let _ = write!(
+            out,
+            "\n  linux_tools      : nft={} unshare={}",
+            cap.nft_binary_available, cap.unshare_binary_available
+        );
+    }
+    if let Some(runtime) = &cap.container_runtime_available {
+        let _ = write!(out, "\n  container_rt     : {runtime}");
+    }
+    if !plan.linux_nftables_table.is_empty() {
+        let _ = write!(out, "\n  nftables_table   : {}", plan.linux_nftables_table);
+    }
+    if let Some(wfp) = &plan.windows_wfp_advisory {
+        let _ = write!(out, "\n  windows_wfp      : {wfp}");
+    }
+    if !cap.advisory_notes.is_empty() {
+        out.push_str("\n  advisory         :");
+        for note in &cap.advisory_notes {
+            let _ = write!(out, "\n    - {note}");
+        }
+    }
+    if !report.preflight.items.is_empty() {
+        let _ = write!(
+            out,
+            "\n  preflight ({}/{} routing={}):",
+            report.preflight.os,
+            report.preflight.arch,
+            routing_mode_str(report.preflight.routing_mode),
+        );
+        for item in &report.preflight.items {
+            let _ = write!(
+                out,
+                "\n    - [{}] {}: {}",
+                item.status, item.id, item.message
+            );
+            if let Some(remediation) = &item.remediation {
+                let _ = write!(out, " (remediation: {remediation})");
+            }
+        }
+    }
+    out
+}
+
+/// Formats an [`AuditExportResponse`] for `sahasra audit export`.
+pub fn format_audit_export(resp: &AuditExportResponse) -> String {
+    let head = resp.head_hash.as_deref().unwrap_or("-");
+    let mut out = format!(
+        "audit export (format={}, count={}, chain_valid={}, head_hash={head})",
+        resp.format, resp.count, resp.chain_valid,
+    );
+    let body = resp.content.trim_end_matches('\n');
+    if !body.is_empty() {
+        out.push('\n');
+        out.push_str(body);
+    }
+    out
+}
+
+/// Formats an [`ApiResponseResult`] for `sahasra api`.
+pub fn format_api_response(resp: &ApiResponseResult) -> String {
+    let mut out = format!(
+        "{} {} -> HTTP {} ({}ms)\n  hand      : {}\n  enclave   : {}",
+        resp.method, resp.url, resp.status_code, resp.latency_ms, resp.hand_id, resp.enclave,
+    );
+    if resp.truncated {
+        out.push_str("\n  truncated : true");
+    }
+    if !resp.headers.is_empty() {
+        out.push_str("\n  headers   :");
+        for (key, value) in &resp.headers {
+            let _ = write!(out, "\n    {key}: {value}");
+        }
+    }
+    if let Some(pretty) = resp
+        .body_json
+        .as_ref()
+        .and_then(|val| serde_json::to_string_pretty(val).ok())
+    {
+        let _ = write!(out, "\n\n{pretty}");
+    } else if !resp.body_text.is_empty() {
+        let _ = write!(out, "\n\n{}", resp.body_text.trim_end_matches('\n'));
+    }
+    out
+}
+
+/// Formats a [`DesktopActionResult`] for `sahasra desktop`.
+pub fn format_desktop_action(resp: &DesktopActionResult) -> String {
+    let status = if resp.ok { "ok" } else { "failed" };
+    let mut out = format!(
+        "desktop {} [{}] (hand={}, {}ms)",
+        resp.action_kind, status, resp.hand_id, resp.latency_ms,
+    );
+    if !resp.summary.trim().is_empty() {
+        let _ = write!(out, "\n  summary : {}", resp.summary.trim());
+    }
+    if !resp.windows.is_empty() {
+        out.push_str("\n  windows :");
+        for win in &resp.windows {
+            let focused = if win.focused { " [focused]" } else { "" };
+            let _ = write!(
+                out,
+                "\n    - {} ({}) \"{}\" ({},{} {}x{}){focused}",
+                win.window_id,
+                win.app_name,
+                win.title,
+                win.bounds.x,
+                win.bounds.y,
+                win.bounds.width,
+                win.bounds.height,
+            );
+        }
+    }
+    if !resp.data.is_null()
+        && let Ok(pretty) = serde_json::to_string_pretty(&resp.data)
+    {
+        let _ = write!(out, "\n  data    :\n{pretty}");
+    }
+    out
+}
+
+/// Formats a [`LicenseVerifyResponse`] for `sahasra license verify`.
+pub fn format_license_verify(resp: &LicenseVerifyResponse) -> String {
+    let mut out = format!(
+        "Sahasra License Verification\n  valid            : {}",
+        resp.valid,
+    );
+    if let Some(edition) = resp.edition {
+        let _ = write!(out, "\n  edition          : {edition}");
+    }
+    if let Some(id) = &resp.license_id {
+        let _ = write!(out, "\n  license_id       : {id}");
+    }
+    if let Some(holder) = &resp.holder {
+        let _ = write!(out, "\n  holder           : {holder}");
+    }
+    if let Some(seats) = resp.seats {
+        let _ = write!(out, "\n  seats            : {seats}");
+    }
+    if let Some(expires_at) = &resp.expires_at {
+        let _ = write!(out, "\n  expires_at       : {expires_at}");
+    }
+    if let Some(err) = &resp.error {
+        let _ = write!(out, "\n  error            : {err}");
+    }
+    if !resp.enabled_features.is_empty() {
+        let _ = write!(
+            out,
+            "\n  enabled_features : {} enabled",
+            resp.enabled_features.len()
+        );
+        for feature in &resp.enabled_features {
+            let _ = write!(
+                out,
+                "\n    - {} ({})",
+                feature.as_str(),
+                feature.description()
+            );
+        }
+    }
+    out
+}
+
+/// Formats an [`IssuedDevLicense`] for `sahasra license issue-dev`.
+pub fn format_issued_dev_license(issued: &IssuedDevLicense) -> String {
+    let mut out = format!(
+        "Issued offline dev license\n  edition            : {}\n  license_id         : {}\n  key_id             : {}\n  holder             : {}\n  seats              : {}\n  issued_at          : {}\n  expires_at         : {}\n  verifying_key_b64  : {}\n  license_key        : {}",
+        issued.edition,
+        issued.license_id,
+        issued.key_id,
+        issued.holder,
+        issued.seats,
+        issued.issued_at.to_rfc3339(),
+        issued.expires_at.to_rfc3339(),
+        issued.verifying_key_b64,
+        issued.license_key,
+    );
+    if let Some(path) = &issued.output_path {
+        let _ = write!(out, "\n  output_path        : {path}");
+    }
+    if let Some(pub_path) = &issued.verifying_key_path {
+        let _ = write!(out, "\n  verifying_key_path : {pub_path}");
+    }
+    out
+}
+
+/// Formats an [`RbacStatusResponse`] for `sahasra rbac status`.
+pub fn format_rbac_status(status: &RbacStatusResponse) -> String {
+    let roles = if status.current_roles.is_empty() {
+        "-".to_owned()
+    } else {
+        status.current_roles.join(", ")
+    };
+    format!(
+        "Sahasra RBAC Status\n  enabled           : {}\n  mode              : {}\n  token_count       : {}\n  current_principal : {}\n  current_roles     : {roles}",
+        status.enabled, status.mode, status.token_count, status.current_principal,
+    )
+}
+
+/// Formats a [`MintTokenResponse`] for `sahasra rbac mint`.
+pub fn format_minted_token(minted: &MintTokenResponse) -> String {
+    let mut out = format!(
+        "Minted RBAC API token {}\n  principal  : {}\n  role       : {}\n  created_at : {}",
+        minted.token_id, minted.principal, minted.role, minted.created_at,
+    );
+    if let Some(expires_at) = &minted.expires_at {
+        let _ = write!(out, "\n  expires_at : {expires_at}");
+    }
+    let _ = write!(out, "\n  token      : {}", minted.token);
+    out
+}
+
+/// Formats a [`FleetSnapshot`] for `sahasra fleet list`.
+pub fn format_fleet_snapshot(snap: &FleetSnapshot) -> String {
+    let mut out = format!(
+        "Sahasra Cloud Fleet (mode={}, nodes={}/{} healthy, hands={}, ram={}/{} MiB)",
+        overflow_mode_str(snap.overflow_mode),
+        snap.healthy_nodes,
+        snap.total_nodes,
+        snap.total_active_hands,
+        snap.used_ram_mb,
+        snap.total_ram_mb,
+    );
+    if snap.nodes.is_empty() {
+        out.push_str("\nNo fleet nodes registered.");
+        return out;
+    }
+    out.push_str(
+        "\n\nNODE_ID          REGION        HEALTH    HANDS     RAM (MiB)        ENDPOINT",
+    );
+    for node in &snap.nodes {
+        let hands_col = format!("{}/{}", node.active_hands, node.max_hands);
+        let ram_col = format!("{}/{}", node.used_ram_mb, node.total_ram_mb);
+        let _ = write!(
+            out,
+            "\n{:<16} {:<13} {:<9} {:<9} {:<16} {}",
+            node.node_id, node.region, node.health, hands_col, ram_col, node.endpoint_url,
+        );
+    }
+    out
+}
+
+/// Formats a single [`CloudNodeSpec`] for `sahasra fleet add`.
+pub fn format_cloud_node(action_label: &str, node: &CloudNodeSpec) -> String {
+    let engines = if node.supported_engines.is_empty() {
+        "-".to_owned()
+    } else {
+        node.supported_engines
+            .iter()
+            .copied()
+            .map(BrowserEngine::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = format!(
+        "{action_label} fleet node {}\n  region    : {}\n  endpoint  : {}\n  health    : {}\n  hands     : {}/{}\n  ram       : {}/{} MiB\n  engines   : {engines}\n  heartbeat : {}",
+        node.node_id,
+        node.region,
+        node.endpoint_url,
+        node.health,
+        node.active_hands,
+        node.max_hands,
+        node.used_ram_mb,
+        node.total_ram_mb,
+        node.last_heartbeat_at.to_rfc3339(),
+    );
+    if !node.labels.is_empty() {
+        let labels = node
+            .labels
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(out, "\n  labels    : {labels}");
+    }
+    out
+}
+
+/// Formats a [`RemoveFleetNodeResponse`] for `sahasra fleet remove`.
+pub fn format_fleet_remove(resp: &RemoveFleetNodeResponse) -> String {
+    if resp.removed {
+        format!("removed fleet node {}", resp.node_id)
+    } else {
+        format!("fleet node {} was not registered", resp.node_id)
+    }
+}
+
+/// Formats a [`FleetPlacementDecision`] for `sahasra fleet plan`.
+pub fn format_fleet_placement(decision: &FleetPlacementDecision) -> String {
+    let mut out = format!(
+        "Fleet placement decision\n  target   : {}",
+        overflow_target_str(decision.target),
+    );
+    if let Some(node_id) = &decision.selected_node_id {
+        let _ = write!(out, "\n  node_id  : {node_id}");
+    }
+    if let Some(endpoint) = &decision.selected_endpoint {
+        let _ = write!(out, "\n  endpoint : {endpoint}");
+    }
+    let _ = write!(out, "\n  reason   : {}", decision.reason);
+    out
+}
+
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
@@ -510,11 +907,19 @@ pub fn format_uptime(secs: u64) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::path::PathBuf;
 
-    use sahasra_core::{Edition, EngineMode, EntitlementGate};
+    use chrono::Utc;
+    use sahasra_core::{
+        CloudNodeHealth, CommercialFeature, Edition, EngineMode, EntitlementGate, IsolationLevel,
+        RbacRole,
+    };
 
     use super::*;
-    use crate::client::DagNodeSummary;
+    use crate::client::{
+        ApiHttpMethod, DagNodeSummary, DesktopRect, DesktopWindowInfo, EngineMatrixEntry,
+        L3CapabilityProbeDto, L3IsolationPlanDto, PreflightCheckItemDto, PreflightCheckReportDto,
+    };
     use crate::enclave_exec::ShellKind;
 
     #[test]
@@ -680,5 +1085,309 @@ mod tests {
             script: "export SAHASRA_ENCLAVE='dev'".to_owned(),
         };
         assert_eq!(format_env_export(&export), "export SAHASRA_ENCLAVE='dev'");
+    }
+
+    #[test]
+    fn formats_engine_matrix_and_enclave_isolation() {
+        let matrix = EngineMatrixReport {
+            host_os: "macos".to_owned(),
+            host_arch: "aarch64".to_owned(),
+            default_full_engine: "chromium".to_owned(),
+            default_eco_engine: "obscura".to_owned(),
+            entries: vec![
+                EngineMatrixEntry {
+                    engine_id: "chromium".to_owned(),
+                    engine: Some(BrowserEngine::Chromium),
+                    engine_mode: EngineMode::Full,
+                    available: true,
+                    built_in: true,
+                    byob_agpl_external: false,
+                    binary_path: Some(PathBuf::from("/usr/bin/chromium")),
+                    discovery_source: Some("system_path".to_owned()),
+                    license: "BSD-3-Clause".to_owned(),
+                    supports_zero_restart_takeover: true,
+                    cold_start_class: "medium".to_owned(),
+                    notes: "default CDP driver".to_owned(),
+                },
+                EngineMatrixEntry {
+                    engine_id: "lightpanda".to_owned(),
+                    engine: Some(BrowserEngine::Lightpanda),
+                    engine_mode: EngineMode::Eco,
+                    available: false,
+                    built_in: false,
+                    byob_agpl_external: true,
+                    binary_path: None,
+                    discovery_source: None,
+                    license: "AGPL-3.0-only".to_owned(),
+                    supports_zero_restart_takeover: false,
+                    cold_start_class: "fast".to_owned(),
+                    notes: String::new(),
+                },
+            ],
+        };
+        let rendered_matrix = format_engine_matrix(&matrix);
+        assert!(rendered_matrix.contains("Sahasra Engine Matrix (macos/aarch64)"));
+        assert!(rendered_matrix.contains("chromium"));
+        assert!(rendered_matrix.contains("built-in"));
+        assert!(rendered_matrix.contains("byob"));
+        assert!(rendered_matrix.contains("/usr/bin/chromium"));
+
+        let isolation = EnclaveIsolationReport {
+            enclave: "prod".to_owned(),
+            isolation_level: IsolationLevel::L3Linux,
+            host_capabilities: L3CapabilityProbeDto {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                backend: "linux_netns_nftables".to_owned(),
+                kernel_enforcement_ready: true,
+                requires_privileged_helper: false,
+                unprivileged_userns_available: Some(true),
+                nft_binary_available: true,
+                unshare_binary_available: true,
+                container_runtime_available: Some("podman".to_owned()),
+                advisory_notes: vec!["kernel netns ready".to_owned()],
+            },
+            preflight: PreflightCheckReportDto {
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                isolation_level: IsolationLevel::L3Linux,
+                routing_mode: RoutingMode::Proxy,
+                host_isolation: serde_json::json!({}),
+                items: vec![PreflightCheckItemDto {
+                    id: "dns_leak".to_owned(),
+                    status: "pass".to_owned(),
+                    message: "remote DNS active".to_owned(),
+                    remediation: None,
+                }],
+            },
+            l3_plan: L3IsolationPlanDto {
+                enclave_name: "prod".to_owned(),
+                isolation_level: IsolationLevel::L3Linux,
+                routing_mode: RoutingMode::Proxy,
+                strict_isolation: true,
+                backend: "linux_netns_nftables".to_owned(),
+                loopback_proxy_addr: "127.0.0.1:18080".to_owned(),
+                linux_nftables_table: "sahasra_prod".to_owned(),
+                linux_nftables_ruleset: String::new(),
+                linux_unshare_args: vec!["--net".to_owned()],
+                macos_advisory: serde_json::Value::Null,
+                windows_wfp_advisory: None,
+            },
+        };
+        let rendered_iso = format_enclave_isolation(&isolation);
+        assert!(rendered_iso.contains("enclave prod isolation (l3_linux)"));
+        assert!(rendered_iso.contains("nftables_table   : sahasra_prod"));
+        assert!(rendered_iso.contains("[pass] dns_leak: remote DNS active"));
+    }
+
+    #[test]
+    fn formats_audit_api_and_desktop_outputs() {
+        let audit = AuditExportResponse {
+            format: "jsonl".to_owned(),
+            count: 2,
+            chain_valid: true,
+            head_hash: Some("abcdef123456".to_owned()),
+            content: "{\"seq\":1}\n{\"seq\":2}\n".to_owned(),
+        };
+        let rendered_audit = format_audit_export(&audit);
+        assert!(rendered_audit.contains("format=jsonl, count=2, chain_valid=true"));
+        assert!(rendered_audit.contains("head_hash=abcdef123456"));
+        assert!(rendered_audit.contains("{\"seq\":2}"));
+
+        let mut headers = BTreeMap::new();
+        headers.insert("content-type".to_owned(), "application/json".to_owned());
+        let api_resp = ApiResponseResult {
+            hand_id: "h-api-1".to_owned(),
+            enclave: "dev".to_owned(),
+            method: ApiHttpMethod::Post,
+            url: "https://api.example.com/v1/items".to_owned(),
+            status_code: 201,
+            headers,
+            body_text: "{\"id\":42}".to_owned(),
+            body_json: Some(serde_json::json!({"id": 42})),
+            truncated: true,
+            latency_ms: 19,
+        };
+        let rendered_api = format_api_response(&api_resp);
+        assert!(rendered_api.contains("POST https://api.example.com/v1/items -> HTTP 201 (19ms)"));
+        assert!(rendered_api.contains("truncated : true"));
+        assert!(rendered_api.contains("content-type: application/json"));
+        assert!(rendered_api.contains("\"id\": 42"));
+
+        let desktop = DesktopActionResult {
+            hand_id: "d1".to_owned(),
+            action_kind: "list_windows".to_owned(),
+            ok: true,
+            summary: "listed 1 window".to_owned(),
+            windows: vec![DesktopWindowInfo {
+                window_id: "w-1".to_owned(),
+                app_name: "Finder".to_owned(),
+                title: "Desktop".to_owned(),
+                bounds: DesktopRect {
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                },
+                focused: true,
+            }],
+            data: serde_json::json!({"count": 1}),
+            latency_ms: 7,
+        };
+        let rendered_desktop = format_desktop_action(&desktop);
+        assert!(rendered_desktop.contains("desktop list_windows [ok] (hand=d1, 7ms)"));
+        assert!(rendered_desktop.contains("w-1 (Finder) \"Desktop\" (10,20 800x600) [focused]"));
+        assert!(rendered_desktop.contains("\"count\": 1"));
+    }
+
+    #[test]
+    fn formats_license_verify_dev_license_and_rbac_outputs() {
+        let verify_ok = LicenseVerifyResponse {
+            valid: true,
+            edition: Some(Edition::Pro),
+            license_id: Some("lic_123".to_owned()),
+            holder: Some("dev@sahasra.dev".to_owned()),
+            seats: Some(2),
+            expires_at: Some("2027-01-01T00:00:00Z".to_owned()),
+            enabled_features: vec![CommercialFeature::CoreRuntime],
+            error: None,
+        };
+        let rendered_verify = format_license_verify(&verify_ok);
+        assert!(rendered_verify.contains("valid            : true"));
+        assert!(rendered_verify.contains("edition          : Pro"));
+        assert!(rendered_verify.contains("core_runtime"));
+
+        let verify_err = LicenseVerifyResponse {
+            valid: false,
+            edition: None,
+            license_id: None,
+            holder: None,
+            seats: None,
+            expires_at: None,
+            enabled_features: Vec::new(),
+            error: Some("invalid signature".to_owned()),
+        };
+        let rendered_verify_err = format_license_verify(&verify_err);
+        assert!(rendered_verify_err.contains("valid            : false"));
+        assert!(rendered_verify_err.contains("error            : invalid signature"));
+
+        let now = Utc::now();
+        let issued = IssuedDevLicense {
+            key_id: "dev-abcdef012345".to_owned(),
+            license_id: "lic_dev_0123456789abcdef".to_owned(),
+            edition: Edition::Team,
+            holder: "qa@sahasra.dev".to_owned(),
+            seats: 5,
+            issued_at: now,
+            expires_at: now,
+            license_key: "SAHASRA-LIC-V1.mock".to_owned(),
+            verifying_key_b64: "AAAA".to_owned(),
+            output_path: Some("/tmp/dev.key".to_owned()),
+            verifying_key_path: Some("/tmp/dev.key.pub".to_owned()),
+        };
+        let rendered_issued = format_issued_dev_license(&issued);
+        assert!(rendered_issued.contains("Issued offline dev license"));
+        assert!(rendered_issued.contains("key_id             : dev-abcdef012345"));
+        assert!(rendered_issued.contains("output_path        : /tmp/dev.key"));
+        assert!(rendered_issued.contains("verifying_key_path : /tmp/dev.key.pub"));
+
+        let rbac_status = RbacStatusResponse {
+            enabled: true,
+            mode: "enforced".to_owned(),
+            token_count: 3,
+            current_principal: "admin@sahasra.dev".to_owned(),
+            current_roles: vec!["admin".to_owned(), "operator".to_owned()],
+        };
+        let rendered_rbac = format_rbac_status(&rbac_status);
+        assert!(rendered_rbac.contains("enabled           : true"));
+        assert!(rendered_rbac.contains("token_count       : 3"));
+        assert!(rendered_rbac.contains("admin, operator"));
+
+        let minted = MintTokenResponse {
+            token_id: "tok_99".to_owned(),
+            principal: "ci-bot".to_owned(),
+            role: RbacRole::Operator,
+            token: "shs_live_secret".to_owned(),
+            created_at: "2026-12-02T00:00:00Z".to_owned(),
+            expires_at: Some("2026-12-03T00:00:00Z".to_owned()),
+        };
+        let rendered_mint = format_minted_token(&minted);
+        assert!(rendered_mint.contains("Minted RBAC API token tok_99"));
+        assert!(rendered_mint.contains("role       : operator"));
+        assert!(rendered_mint.contains("token      : shs_live_secret"));
+    }
+
+    #[test]
+    fn formats_fleet_snapshot_node_remove_and_placement() {
+        let mut labels = BTreeMap::new();
+        labels.insert("tier".to_owned(), "gpu".to_owned());
+        let node = CloudNodeSpec {
+            node_id: "node-us-1".to_owned(),
+            region: "us-east-1".to_owned(),
+            endpoint_url: "https://node1.sahasra.cloud".to_owned(),
+            total_ram_mb: 16384,
+            used_ram_mb: 2048,
+            active_hands: 3,
+            max_hands: 32,
+            supported_engines: vec![BrowserEngine::Chromium, BrowserEngine::Obscura],
+            health: CloudNodeHealth::Healthy,
+            labels,
+            last_heartbeat_at: Utc::now(),
+        };
+
+        let rendered_node = format_cloud_node("registered", &node);
+        assert!(rendered_node.contains("registered fleet node node-us-1"));
+        assert!(rendered_node.contains("engines   : chromium, obscura"));
+        assert!(rendered_node.contains("labels    : tier=gpu"));
+
+        let snap = FleetSnapshot {
+            overflow_mode: OverflowMode::CloudOnPressure,
+            total_nodes: 1,
+            healthy_nodes: 1,
+            total_ram_mb: 16384,
+            used_ram_mb: 2048,
+            total_active_hands: 3,
+            nodes: vec![node],
+        };
+        let rendered_snap = format_fleet_snapshot(&snap);
+        assert!(rendered_snap.contains("mode=cloud_on_pressure"));
+        assert!(rendered_snap.contains("node-us-1"));
+        assert!(rendered_snap.contains("3/32"));
+
+        let empty_snap = FleetSnapshot {
+            overflow_mode: OverflowMode::LocalOnly,
+            total_nodes: 0,
+            healthy_nodes: 0,
+            total_ram_mb: 0,
+            used_ram_mb: 0,
+            total_active_hands: 0,
+            nodes: Vec::new(),
+        };
+        assert!(format_fleet_snapshot(&empty_snap).contains("No fleet nodes registered."));
+
+        let removed = RemoveFleetNodeResponse {
+            removed: true,
+            node_id: "node-us-1".to_owned(),
+        };
+        assert_eq!(
+            format_fleet_remove(&removed),
+            "removed fleet node node-us-1"
+        );
+        let not_removed = RemoveFleetNodeResponse {
+            removed: false,
+            node_id: "node-missing".to_owned(),
+        };
+        assert!(format_fleet_remove(&not_removed).contains("was not registered"));
+
+        let decision = FleetPlacementDecision {
+            target: OverflowTarget::Cloud,
+            selected_node_id: Some("node-us-1".to_owned()),
+            selected_endpoint: Some("https://node1.sahasra.cloud".to_owned()),
+            reason: "local RAM exceeded".to_owned(),
+        };
+        let rendered_plan = format_fleet_placement(&decision);
+        assert!(rendered_plan.contains("target   : cloud"));
+        assert!(rendered_plan.contains("node_id  : node-us-1"));
+        assert!(rendered_plan.contains("reason   : local RAM exceeded"));
     }
 }
