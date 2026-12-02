@@ -9,6 +9,7 @@ from __future__ import annotations
 import http.server
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import socketserver
@@ -1538,7 +1539,13 @@ class TestSyncClientAllRoutes(unittest.TestCase):
         self.client.close()
 
     def test_version_and_context_manager(self) -> None:
-        self.assertEqual(__version__, "0.2.0")
+        pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(
+            encoding="utf-8"
+        )
+        version_match = re.search(r'^version\s*=\s*"([^"]+)"', pyproject_text, re.MULTILINE)
+        self.assertIsNotNone(version_match)
+        assert version_match is not None
+        self.assertEqual(__version__, version_match.group(1))
         with SahasraClient(base_url=self.fixture.base_url) as cli:
             self.assertEqual(cli.base_url, self.fixture.base_url)
             self.assertIsNone(cli.socket_path)

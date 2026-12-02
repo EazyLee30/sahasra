@@ -10,7 +10,7 @@
 
 services:
   sahasrad:
-    image: ${SAHASRA_IMAGE:-sahasra:0.5.0}
+    image: ${SAHASRA_IMAGE:-sahasra:1.0.0}
     build:
       context: ../..
       dockerfile: packaging/docker/Dockerfile

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sahasra-sdk"
-version = "0.5.0"
+version = "1.0.0"
 description = "Official zero-dependency Python SDK for the Sahasra Control Plane (sahasrad)"
 readme = "README.md"
 license = { text = "Apache-2.0" }
