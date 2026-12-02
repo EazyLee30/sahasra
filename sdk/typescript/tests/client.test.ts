@@ -9,9 +9,13 @@ import {
   ERROR_CODES,
   isDaemonEvent,
   isSahasraApiError,
+  isScreencastWireFrame,
   parseDaemonEvent,
+  parseScreencastWireFrame,
+  resolveScreencastUrl,
   SahasraApiError,
   SahasraClient,
+  subscribeScreencast,
   type ActKind,
   type ActResponse,
   type ApiEnvelope,
@@ -31,12 +35,20 @@ import {
   type HealthResponse,
   type HibernateHandRequest,
   type HibernateHandResponse,
+  type HumanInputRequest,
+  type HumanInputResponse,
+  type HumanKeyInputRequest,
+  type HumanPointerInputRequest,
   type LicenseStatusResponse,
   type MigrateHandRequest,
   type MigrateHandResponse,
   type MigrationReport,
   type MultiCursorGroupSummary,
+  type RamGovernorEnforceRequest,
+  type RamGovernorEnforceResponse,
+  type RamGovernorStatus,
   type ResumeHandResponse,
+  type ScreencastWireFrame,
   type SemanticAction,
   type ShutdownDaemonRequest,
   type ShutdownDaemonResponse,
@@ -44,6 +56,7 @@ import {
   type StartDagRunRequest,
   type StartEnclaveProxyRequest,
   type SwarmRunStatus,
+  type WebSocketFactoryOptions,
 } from '../src/index.ts';
 
 interface RecordedRequest {
@@ -56,10 +69,22 @@ interface RecordedRequest {
 }
 
 interface WsClientState {
+  channel: 'events' | 'screencast';
   mode: string;
+  handId?: string;
+  fpsTarget?: number;
   authHeader: string | null;
   tokenQuery: string | null;
   receivedFrames: string[];
+}
+
+interface ObservedStreamRequest {
+  pathname: string;
+  handId: string;
+  searchParams: Record<string, string>;
+  authHeader: string | null;
+  tokenQuery: string | null;
+  customHeader: string | null;
 }
 
 const TEST_TOKEN = 'sahasra-test-bearer-token-256bit';
@@ -470,6 +495,71 @@ function makeShutdownDaemonResponse(
   };
 }
 
+function makeScreencastFrame(
+  handId = 'h1',
+  seq = 1,
+  overrides: Partial<ScreencastWireFrame> = {},
+): ScreencastWireFrame {
+  return {
+    hand_id: handId,
+    seq,
+    format: 'jpeg',
+    data_base64: btoa(`frame-${handId}-${seq}`),
+    width: 1280,
+    height: 720,
+    timestamp_ms: 1_764_600_000_000 + seq * 42,
+    fps_target: 24,
+    ...overrides,
+  };
+}
+
+function makeHumanInputResponse(
+  handId = 'h1',
+  kind: 'pointer' | 'key' = 'pointer',
+  overrides: Partial<HumanInputResponse> = {},
+): HumanInputResponse {
+  return {
+    hand_id: handId,
+    accepted: true,
+    kind,
+    rtt_ms: kind === 'pointer' ? 3.2 : 2.1,
+    ...overrides,
+  };
+}
+
+function makeGovernorStatus(
+  overrides: Partial<RamGovernorStatus> = {},
+): RamGovernorStatus {
+  return {
+    watermark: 'warn',
+    used_mb: 1720,
+    limit_mb: 2048,
+    utilization_pct: 83.98,
+    overshoot_pct: 0,
+    active_hands: 4,
+    hibernated_hands: 1,
+    recommended_evictions: ['h1', 'h2'],
+    ...overrides,
+  };
+}
+
+function makeGovernorEnforceResponse(
+  overrides: Partial<RamGovernorEnforceResponse> = {},
+): RamGovernorEnforceResponse {
+  return {
+    watermark_before: 'critical',
+    watermark_after: 'normal',
+    used_mb_before: 2150,
+    used_mb_after: 980,
+    limit_mb: 2048,
+    overshoot_pct: 4.98,
+    evicted_hands: ['h1', 'h2'],
+    enforcement_ms: 18.4,
+    dry_run: false,
+    ...overrides,
+  };
+}
+
 function makeAllDaemonEvents(): DaemonEvent[] {
   return [
     {
@@ -562,6 +652,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
   let wsObservedAuthHeaders: Array<string | null> = [];
   let wsObservedTokenQueries: Array<string | null> = [];
   let wsObservedSubscribeFrames: EventSubscribeFrame[] = [];
+  let wsObservedStreamRequests: ObservedStreamRequest[] = [];
   let wsClosedCount = 0;
   let activeServerSockets = new Set<Bun.ServerWebSocket<WsClientState>>();
 
@@ -581,7 +672,9 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     | 'slow_response'
     | 'invalid_state_409'
     | 'policy_denied_403'
-    | 'network_blocked_403' = null;
+    | 'network_blocked_403'
+    | 'not_found_404'
+    | 'stream_404' = null;
 
   beforeAll(() => {
     server = Bun.serve<WsClientState>({
@@ -594,6 +687,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           const mode = url.searchParams.get('mode') ?? 'all_events';
           const upgraded = srv.upgrade(req, {
             data: {
+              channel: 'events',
               mode,
               authHeader: req.headers.get('authorization'),
               tokenQuery: url.searchParams.get('token'),
@@ -604,6 +698,63 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             return undefined;
           }
           return new Response('WebSocket upgrade failed', { status: 400 });
+        }
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/stream')
+        ) {
+          if (nextErrorMode === 'stream_404') {
+            nextErrorMode = null;
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: `Screencast endpoint unavailable for ${url.pathname}`,
+                  retryable: false,
+                },
+                meta: { request_id: 'req_stream_404' },
+              }),
+              { status: 404, headers: { 'content-type': 'application/json' } },
+            );
+          }
+
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/stream'.length),
+          );
+          const streamParams: Record<string, string> = {};
+          url.searchParams.forEach((value, key) => {
+            streamParams[key] = value;
+          });
+          wsObservedStreamRequests.push({
+            pathname: url.pathname,
+            handId,
+            searchParams: streamParams,
+            authHeader: req.headers.get('authorization'),
+            tokenQuery: url.searchParams.get('token'),
+            customHeader: req.headers.get('x-stream-client'),
+          });
+
+          const mode = url.searchParams.get('mode') ?? 'burst_frames';
+          const fpsParam = Number(url.searchParams.get('fps') ?? '24');
+          const upgraded = srv.upgrade(req, {
+            data: {
+              channel: 'screencast',
+              mode,
+              handId,
+              fpsTarget: Number.isFinite(fpsParam) ? fpsParam : 24,
+              authHeader: req.headers.get('authorization'),
+              tokenQuery: url.searchParams.get('token'),
+              receivedFrames: [],
+            },
+          });
+          if (upgraded) {
+            return undefined;
+          }
+          return new Response('Screencast WebSocket upgrade failed', { status: 400 });
         }
 
         const headers: Record<string, string> = {};
@@ -798,6 +949,27 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             };
             return new Response(JSON.stringify(envelope), {
               status: 403,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (mode === 'not_found_404') {
+            const envelope: ApiEnvelope<null> = {
+              ok: false,
+              data: null,
+              error: {
+                code: 'HAND_NOT_FOUND',
+                message: `endpoint or resource not found: ${url.pathname}`,
+                hint: 'Upgrade sahasrad to v0.2.0-mvp or verify the target hand ID.',
+                retryable: false,
+              },
+              meta: {
+                request_id: 'req_v02_404',
+                daemon_version: '0.1.0',
+                timestamp: ISO_NOW,
+              },
+            };
+            return new Response(JSON.stringify(envelope), {
+              status: 404,
               headers: { 'content-type': 'application/json' },
             });
           }
@@ -1280,6 +1452,40 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             }),
           );
         }
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/input')
+        ) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/input'.length),
+          );
+          const inputReq = body as HumanInputRequest;
+          return jsonEnvelope(
+            makeHumanInputResponse(handId, inputReq.kind, {
+              rtt_ms: inputReq.kind === 'pointer' ? 3.2 : 2.1,
+            }),
+          );
+        }
+        if (req.method === 'GET' && url.pathname === '/v1/governor/status') {
+          return jsonEnvelope(makeGovernorStatus());
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/governor/enforce') {
+          const enforceReq = (body ?? {}) as RamGovernorEnforceRequest;
+          const dryRun = enforceReq.dry_run ?? false;
+          const targetMb = enforceReq.force_target_mb ?? 1536;
+          return jsonEnvelope(
+            makeGovernorEnforceResponse({
+              dry_run: dryRun,
+              watermark_before: 'critical',
+              watermark_after: dryRun ? 'critical' : 'normal',
+              used_mb_before: 2150,
+              used_mb_after: dryRun ? 2150 : Math.min(2150, targetMb),
+              evicted_hands: dryRun ? ['h1'] : ['h1', 'h2'],
+              enforcement_ms: dryRun ? 2.4 : 18.4,
+            }),
+          );
+        }
 
         return new Response(
           JSON.stringify({
@@ -1297,6 +1503,49 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       websocket: {
         open(ws) {
           activeServerSockets.add(ws);
+
+          if (ws.data.channel === 'screencast') {
+            const handId = ws.data.handId ?? 'h1';
+            const fpsTarget = ws.data.fpsTarget ?? 24;
+            if (ws.data.mode === 'burst_frames') {
+              ws.send(JSON.stringify(makeScreencastFrame(handId, 1, { format: 'jpeg', fps_target: fpsTarget })));
+              ws.send(JSON.stringify(makeScreencastFrame(handId, 2, { format: 'jpeg', fps_target: fpsTarget })));
+              ws.send(
+                JSON.stringify(
+                  makeScreencastFrame(handId, 3, {
+                    format: 'png',
+                    width: 640,
+                    height: 360,
+                    fps_target: fpsTarget,
+                  }),
+                ),
+              );
+              ws.close(1000, 'screencast_batch_complete');
+            } else if (ws.data.mode === 'stream_until_closed') {
+              ws.send(JSON.stringify(makeScreencastFrame(handId, 1, { fps_target: fpsTarget })));
+            } else if (ws.data.mode === 'multi_for_break') {
+              for (let seq = 1; seq <= 5; seq += 1) {
+                ws.send(JSON.stringify(makeScreencastFrame(handId, seq, { fps_target: fpsTarget })));
+              }
+            } else if (ws.data.mode === 'invalid_json') {
+              ws.send('{malformed-screencast-json');
+            } else if (ws.data.mode === 'invalid_schema') {
+              ws.send(
+                JSON.stringify({
+                  hand_id: handId,
+                  seq: 1,
+                  format: 'webp',
+                  data_base64: 'AAAA',
+                  width: 640,
+                  height: 360,
+                  timestamp_ms: 1_764_600_000_000,
+                  fps_target: fpsTarget,
+                }),
+              );
+            }
+            return;
+          }
+
           wsObservedAuthHeaders.push(ws.data.authHeader);
           wsObservedTokenQueries.push(ws.data.tokenQuery);
 
@@ -1361,6 +1610,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     wsObservedAuthHeaders = [];
     wsObservedTokenQueries = [];
     wsObservedSubscribeFrames = [];
+    wsObservedStreamRequests = [];
     wsClosedCount = 0;
     listHandsWrapped = false;
     listSwarmsWrapped = false;
@@ -2471,6 +2721,391 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       }
     }
   });
+
+  test('v0.2.0-mvp subscribeScreencast(): URL/query params, auth headers/token, streaming ScreencastWireFrame messages, and schema guards', async () => {
+    const encodedHandId = 'h/stream 02?tab=1';
+
+    // 1. resolveScreencastUrl covers baseUrl, explicit url, socketPath, query params, authTransport, and validation
+    const fromBase = resolveScreencastUrl(encodedHandId, {
+      baseUrl: 'https://daemon.local:9443/api/',
+      fps: 24,
+      quality: 70,
+      max_width: 1280,
+      max_height: 720,
+      bearerToken: TEST_TOKEN,
+      authTransport: 'query',
+    });
+    expect(fromBase.protocol).toBe('wss:');
+    expect(fromBase.pathname).toBe(`/api/v1/hands/${encodeURIComponent(encodedHandId)}/stream`);
+    expect(fromBase.searchParams.get('fps')).toBe('24');
+    expect(fromBase.searchParams.get('quality')).toBe('70');
+    expect(fromBase.searchParams.get('max_width')).toBe('1280');
+    expect(fromBase.searchParams.get('max_height')).toBe('720');
+    expect(fromBase.searchParams.get('token')).toBe(TEST_TOKEN);
+
+    const fromSocket = resolveScreencastUrl('h1', {
+      socketPath: '/tmp/sahasrad.sock',
+      fps: 15,
+      quality: 60,
+    });
+    expect(fromSocket.toString()).toBe('ws://localhost/v1/hands/h1/stream?fps=15&quality=60');
+
+    expect(() => resolveScreencastUrl('   ', { baseUrl })).toThrow(SahasraApiError);
+    expect(() => resolveScreencastUrl('h1', { url: 'ftp://127.0.0.1/stream' })).toThrow(
+      SahasraApiError,
+    );
+    expect(() => resolveScreencastUrl('h1', {})).toThrow(SahasraApiError);
+
+    // 2. isScreencastWireFrame & parseScreencastWireFrame validation
+    const validFrame = makeScreencastFrame('h1', 1, { format: 'png' });
+    expect(isScreencastWireFrame(validFrame)).toBe(true);
+    expect(parseScreencastWireFrame(JSON.stringify(validFrame))).toEqual(validFrame);
+    expect(isScreencastWireFrame({ ...validFrame, format: 'webp' })).toBe(false);
+    expect(isScreencastWireFrame({ ...validFrame, seq: Number.NaN })).toBe(false);
+    expect(isScreencastWireFrame({ ...validFrame, width: Number.POSITIVE_INFINITY })).toBe(false);
+    expect(isScreencastWireFrame(null)).toBe(false);
+    expect(() => parseScreencastWireFrame('{not-json')).toThrow(SahasraApiError);
+    expect(() =>
+      parseScreencastWireFrame(JSON.stringify({ ...validFrame, format: 'gif' })),
+    ).toThrow(SahasraApiError);
+
+    // 3. Live loopback WebSocket streaming with query params, authTransport='both', and custom headers
+    const client = new SahasraClient({
+      baseUrl,
+      bearerToken: TEST_TOKEN,
+      headers: { 'X-Client-Default': 'sdk-v02' },
+    });
+    const received: ScreencastWireFrame[] = [];
+
+    for await (const frame of client.subscribeScreencast(encodedHandId, {
+      fps: 24,
+      quality: 70,
+      max_width: 1280,
+      max_height: 720,
+      authTransport: 'both',
+      headers: { 'X-Stream-Client': 'desk-focus' },
+    })) {
+      expect(isScreencastWireFrame(frame)).toBe(true);
+      received.push(frame);
+    }
+
+    expect(received).toHaveLength(3);
+    expect(received.map((f) => f.seq)).toEqual([1, 2, 3]);
+    expect(received.map((f) => f.format)).toEqual(['jpeg', 'jpeg', 'png']);
+    expect(received[0]?.hand_id).toBe(encodedHandId);
+    expect(received[0]?.width).toBe(1280);
+    expect(received[0]?.height).toBe(720);
+    expect(received[0]?.fps_target).toBe(24);
+    expect(received[2]?.width).toBe(640);
+    expect(received[2]?.height).toBe(360);
+
+    expect(wsObservedStreamRequests).toHaveLength(1);
+    const req = wsObservedStreamRequests[0];
+    expect(req?.pathname).toBe(`/v1/hands/${encodeURIComponent(encodedHandId)}/stream`);
+    expect(req?.handId).toBe(encodedHandId);
+    expect(req?.searchParams).toEqual({
+      fps: '24',
+      quality: '70',
+      max_width: '1280',
+      max_height: '720',
+      token: TEST_TOKEN,
+    });
+    expect(req?.authHeader).toBe(`Bearer ${TEST_TOKEN}`);
+    expect(req?.tokenQuery).toBe(TEST_TOKEN);
+    expect(req?.customHeader).toBe('desk-focus');
+  });
+
+  test('v0.2.0-mvp subscribeScreencast(): clean AbortSignal, for-await break, pre-aborted signal, malformed frame & 404 upgrade errors', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+    const wsOrigin = baseUrl.replace(/^http/, 'ws');
+
+    // 1. AbortSignal teardown mid-stream
+    const ac = new AbortController();
+    const abortedFrames: ScreencastWireFrame[] = [];
+    for await (const frame of client.subscribeScreencast('h1', {
+      url: `${wsOrigin}/v1/hands/h1/stream?mode=stream_until_closed`,
+      fps: 24,
+      signal: ac.signal,
+    })) {
+      abortedFrames.push(frame);
+      setTimeout(() => ac.abort(), 15);
+    }
+    expect(abortedFrames).toHaveLength(1);
+    expect(abortedFrames[0]?.seq).toBe(1);
+    await Bun.sleep(40);
+    expect(wsClosedCount).toBeGreaterThanOrEqual(1);
+
+    // 2. Break teardown closes socket cleanly after consuming 2 of 5 frames
+    const prevClosed = wsClosedCount;
+    const breakFrames: ScreencastWireFrame[] = [];
+    for await (const frame of client.subscribeScreencast('h1', {
+      url: `${wsOrigin}/v1/hands/h1/stream?mode=multi_for_break`,
+      fps: 30,
+    })) {
+      breakFrames.push(frame);
+      if (breakFrames.length === 2) {
+        break;
+      }
+    }
+    expect(breakFrames).toHaveLength(2);
+    expect(breakFrames.map((f) => f.seq)).toEqual([1, 2]);
+    await Bun.sleep(40);
+    expect(wsClosedCount).toBeGreaterThan(prevClosed);
+
+    // 3. Pre-aborted signal yields immediately without opening a WebSocket
+    const reqCountBeforePreAbort = wsObservedStreamRequests.length;
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const emptyFrames: ScreencastWireFrame[] = [];
+    for await (const frame of client.subscribeScreencast('h1', {
+      fps: 24,
+      signal: preAborted.signal,
+    })) {
+      emptyFrames.push(frame);
+    }
+    expect(emptyFrames).toHaveLength(0);
+    expect(wsObservedStreamRequests).toHaveLength(reqCountBeforePreAbort);
+
+    // 4. Malformed JSON frame -> PROTOCOL_ERROR (502)
+    let caughtJsonErr: unknown = null;
+    try {
+      for await (const _frame of client.subscribeScreencast('h1', {
+        url: `${wsOrigin}/v1/hands/h1/stream?mode=invalid_json`,
+      })) {
+        // should reject
+      }
+    } catch (err) {
+      caughtJsonErr = err;
+    }
+    expect(isSahasraApiError(caughtJsonErr)).toBe(true);
+    if (isSahasraApiError(caughtJsonErr)) {
+      expect(caughtJsonErr.code).toBe('PROTOCOL_ERROR');
+      expect(caughtJsonErr.httpStatus).toBe(502);
+    }
+
+    // 5. Invalid ScreencastWireFrame schema (format: 'webp') -> PROTOCOL_ERROR (502)
+    let caughtSchemaErr: unknown = null;
+    try {
+      for await (const _frame of client.subscribeScreencast('h1', {
+        url: `${wsOrigin}/v1/hands/h1/stream?mode=invalid_schema`,
+      })) {
+        // should reject
+      }
+    } catch (err) {
+      caughtSchemaErr = err;
+    }
+    expect(isSahasraApiError(caughtSchemaErr)).toBe(true);
+    if (isSahasraApiError(caughtSchemaErr)) {
+      expect(caughtSchemaErr.code).toBe('PROTOCOL_ERROR');
+      expect(caughtSchemaErr.httpStatus).toBe(502);
+    }
+
+    // 6. Server returns HTTP 404 on WS upgrade -> rejects cleanly with SahasraApiError
+    nextErrorMode = 'stream_404';
+    let caughtUpgradeErr: unknown = null;
+    try {
+      for await (const _frame of client.subscribeScreencast('h-missing', { fps: 24 })) {
+        // should reject
+      }
+    } catch (err) {
+      caughtUpgradeErr = err;
+    }
+    expect(isSahasraApiError(caughtUpgradeErr)).toBe(true);
+    if (isSahasraApiError(caughtUpgradeErr)) {
+      expect(caughtUpgradeErr.code).toBe('PROTOCOL_ERROR');
+    }
+
+    // 7. Empty handId eagerly rejected with INVALID_CONFIG
+    expect(() => client.subscribeScreencast('')).toThrow(SahasraApiError);
+    expect(() => subscribeScreencast('', { baseUrl })).toThrow(SahasraApiError);
+  });
+
+  test('v0.2.0-mvp sendHandInput(): all pointer (move/down/up/wheel) and key (down/up/char) variants over HTTP + error handling', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+    const encodedHandId = 'h/takeover 01?slot=a';
+
+    const pointerInputs: HumanPointerInputRequest[] = [
+      { kind: 'pointer', event: 'move', x: 120.5, y: 240.25, button: 'none' },
+      { kind: 'pointer', event: 'down', x: 640, y: 360, button: 'left', click_count: 1 },
+      { kind: 'pointer', event: 'up', x: 640, y: 360, button: 'left', click_count: 1 },
+      { kind: 'pointer', event: 'wheel', x: 640, y: 360, delta_x: 0, delta_y: -120 },
+    ];
+    const keyInputs: HumanKeyInputRequest[] = [
+      { kind: 'key', event: 'down', key: 'Enter', code: 'Enter', modifiers: 0 },
+      { kind: 'key', event: 'up', key: 'Enter', code: 'Enter', modifiers: 0 },
+      { kind: 'key', event: 'char', key: 'a', code: 'KeyA', text: 'a', modifiers: 2 },
+    ];
+
+    for (const req of pointerInputs) {
+      const resp = await client.sendHandInput(encodedHandId, req, {
+        headers: { 'X-Input-Source': 'human-mouse' },
+      });
+      expect(resp.hand_id).toBe(encodedHandId);
+      expect(resp.accepted).toBe(true);
+      expect(resp.kind).toBe('pointer');
+      expect(resp.rtt_ms).toBe(3.2);
+    }
+
+    for (const req of keyInputs) {
+      const resp = await client.sendHandInput(encodedHandId, req);
+      expect(resp.hand_id).toBe(encodedHandId);
+      expect(resp.accepted).toBe(true);
+      expect(resp.kind).toBe('key');
+      expect(resp.rtt_ms).toBe(2.1);
+    }
+
+    expect(recordedRequests).toHaveLength(pointerInputs.length + keyInputs.length);
+    const expectedPath = `/v1/hands/${encodeURIComponent(encodedHandId)}/input`;
+    for (let i = 0; i < pointerInputs.length; i += 1) {
+      expect(recordedRequests[i]?.method).toBe('POST');
+      expect(recordedRequests[i]?.pathname).toBe(expectedPath);
+      expect(recordedRequests[i]?.headers['authorization']).toBe(`Bearer ${TEST_TOKEN}`);
+      expect(recordedRequests[i]?.headers['x-input-source']).toBe('human-mouse');
+      expect(recordedRequests[i]?.body).toEqual(pointerInputs[i]);
+    }
+    for (let i = 0; i < keyInputs.length; i += 1) {
+      const rec = recordedRequests[pointerInputs.length + i];
+      expect(rec?.method).toBe('POST');
+      expect(rec?.pathname).toBe(expectedPath);
+      expect(rec?.body).toEqual(keyInputs[i]);
+    }
+
+    // Empty handId rejected client-side without issuing HTTP request
+    const countBeforeEmpty = recordedRequests.length;
+    try {
+      await client.sendHandInput('', { kind: 'key', event: 'down', key: 'Escape' });
+      throw new Error('Expected empty handId to reject');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_CONFIG');
+        expect(err.httpStatus).toBe(0);
+      }
+    }
+    expect(recordedRequests).toHaveLength(countBeforeEmpty);
+
+    // 404 and malformed envelope error handling
+    nextErrorMode = 'not_found_404';
+    try {
+      await client.sendHandInput('h1', { kind: 'pointer', event: 'move', x: 1, y: 2 });
+      throw new Error('Expected 404 from sendHandInput');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+        expect(err.requestId).toBe('req_v02_404');
+      }
+    }
+
+    nextErrorMode = 'invalid_json_200';
+    try {
+      await client.sendHandInput('h1', { kind: 'key', event: 'char', key: 'x', text: 'x' });
+      throw new Error('Expected PROTOCOL_ERROR on invalid JSON');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('PROTOCOL_ERROR');
+      }
+    }
+  });
+
+  test('v0.2.0-mvp RAM Governor: getGovernorStatus() and enforceGovernor() (default, dry_run, force_target_mb) + error handling', async () => {
+    const client = new SahasraClient({ baseUrl, bearerToken: TEST_TOKEN });
+
+    // 1. GET /v1/governor/status
+    const status = await client.getGovernorStatus({ headers: { 'X-Probe': 'bg02-status' } });
+    expect(status).toEqual({
+      watermark: 'warn',
+      used_mb: 1720,
+      limit_mb: 2048,
+      utilization_pct: 83.98,
+      overshoot_pct: 0,
+      active_hands: 4,
+      hibernated_hands: 1,
+      recommended_evictions: ['h1', 'h2'],
+    });
+    expect(recordedRequests[0]?.method).toBe('GET');
+    expect(recordedRequests[0]?.pathname).toBe('/v1/governor/status');
+    expect(recordedRequests[0]?.headers['authorization']).toBe(`Bearer ${TEST_TOKEN}`);
+    expect(recordedRequests[0]?.headers['x-probe']).toBe('bg02-status');
+
+    // 2. POST /v1/governor/enforce with omitted body -> sends `{}`
+    const defaultEnforce = await client.enforceGovernor();
+    expect(defaultEnforce.dry_run).toBe(false);
+    expect(defaultEnforce.watermark_before).toBe('critical');
+    expect(defaultEnforce.watermark_after).toBe('normal');
+    expect(defaultEnforce.evicted_hands).toEqual(['h1', 'h2']);
+    expect(recordedRequests[1]?.method).toBe('POST');
+    expect(recordedRequests[1]?.pathname).toBe('/v1/governor/enforce');
+    expect(recordedRequests[1]?.body).toEqual({});
+
+    // 3. POST /v1/governor/enforce with `{ dry_run: true }`
+    const dryRun = await client.enforceGovernor({ dry_run: true });
+    expect(dryRun.dry_run).toBe(true);
+    expect(dryRun.watermark_before).toBe('critical');
+    expect(dryRun.watermark_after).toBe('critical');
+    expect(dryRun.used_mb_before).toBe(2150);
+    expect(dryRun.used_mb_after).toBe(2150);
+    expect(dryRun.limit_mb).toBe(2048);
+    expect(dryRun.overshoot_pct).toBe(4.98);
+    expect(dryRun.evicted_hands).toEqual(['h1']);
+    expect(dryRun.enforcement_ms).toBe(2.4);
+    expect(recordedRequests[2]?.body).toEqual({ dry_run: true });
+
+    // 4. POST /v1/governor/enforce with `{ dry_run: false, force_target_mb: 1024 }`
+    const liveEnforce = await client.enforceGovernor(
+      { dry_run: false, force_target_mb: 1024 },
+      { headers: { 'X-Trigger': 'bg02-evict' } },
+    );
+    expect(liveEnforce.dry_run).toBe(false);
+    expect(liveEnforce.watermark_before).toBe('critical');
+    expect(liveEnforce.watermark_after).toBe('normal');
+    expect(liveEnforce.used_mb_before).toBe(2150);
+    expect(liveEnforce.used_mb_after).toBe(1024);
+    expect(liveEnforce.evicted_hands).toEqual(['h1', 'h2']);
+    expect(liveEnforce.enforcement_ms).toBe(18.4);
+    expect(recordedRequests[3]?.headers['x-trigger']).toBe('bg02-evict');
+    expect(recordedRequests[3]?.body).toEqual({ dry_run: false, force_target_mb: 1024 });
+
+    // 5. Error handling: 404 on getGovernorStatus, null_data_200 and invalid_json_200 on enforceGovernor
+    nextErrorMode = 'not_found_404';
+    try {
+      await client.getGovernorStatus();
+      throw new Error('Expected 404 from getGovernorStatus');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+        expect(err.requestId).toBe('req_v02_404');
+      }
+    }
+
+    nextErrorMode = 'null_data_200';
+    try {
+      await client.enforceGovernor({ dry_run: true });
+      throw new Error('Expected PROTOCOL_ERROR on null data envelope');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('PROTOCOL_ERROR');
+        expect(err.requestId).toBe('req_null_data');
+      }
+    }
+
+    nextErrorMode = 'invalid_json_200';
+    try {
+      await client.getGovernorStatus();
+      throw new Error('Expected PROTOCOL_ERROR on invalid JSON');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('PROTOCOL_ERROR');
+        expect(err.requestId).toBe('req_bad_json');
+      }
+    }
+  });
 });
 
 describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport', () => {
@@ -2678,6 +3313,64 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
           );
         }
 
+        if (
+          req.method === 'POST' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/input')
+        ) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/input'.length),
+          );
+          const inputReq = parsedBody as HumanInputRequest;
+          return jsonEnvelope(
+            makeHumanInputResponse(handId, inputReq.kind, {
+              rtt_ms: inputReq.kind === 'pointer' ? 1.8 : 1.4,
+            }),
+            200,
+            undefined,
+            'req_uds_input',
+          );
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/governor/status') {
+          return jsonEnvelope(
+            makeGovernorStatus({
+              watermark: 'normal',
+              used_mb: 640,
+              limit_mb: 2048,
+              utilization_pct: 31.25,
+              overshoot_pct: 0,
+              active_hands: 2,
+              hibernated_hands: 0,
+              recommended_evictions: [],
+            }),
+            200,
+            undefined,
+            'req_uds_gov_status',
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/governor/enforce') {
+          const enforceReq = (parsedBody ?? {}) as RamGovernorEnforceRequest;
+          const dryRun = enforceReq.dry_run ?? false;
+          const targetMb = enforceReq.force_target_mb ?? 512;
+          return jsonEnvelope(
+            makeGovernorEnforceResponse({
+              dry_run: dryRun,
+              watermark_before: 'warn',
+              watermark_after: dryRun ? 'warn' : 'normal',
+              used_mb_before: 1800,
+              used_mb_after: dryRun ? 1800 : Math.min(1800, targetMb),
+              overshoot_pct: 0,
+              evicted_hands: dryRun ? ['h-uds-1'] : ['h-uds-1', 'h-uds-2'],
+              enforcement_ms: dryRun ? 1.5 : 11.2,
+            }),
+            200,
+            undefined,
+            'req_uds_gov_enforce',
+          );
+        }
+
         const errEnvelope: ApiEnvelope<null> = {
           ok: false,
           data: null,
@@ -2852,5 +3545,158 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
       force: true,
       reason: 'uds_test_complete',
     });
+  });
+
+  test('SahasraClient({ socketPath }) executes v0.2.0-mvp sendHandInput, getGovernorStatus, enforceGovernor over real UDS and validates UDS subscribeScreencast behavior', async () => {
+    const client = new SahasraClient({
+      socketPath: tmpSockPath,
+      bearerToken: 'uds-v02-token',
+    });
+
+    // 1. sendHandInput (pointer & key) over real UDS
+    const pointerRes = await client.sendHandInput('h-uds-1', {
+      kind: 'pointer',
+      event: 'down',
+      x: 320,
+      y: 240,
+      button: 'left',
+      click_count: 1,
+    });
+    expect(pointerRes).toEqual({
+      hand_id: 'h-uds-1',
+      accepted: true,
+      kind: 'pointer',
+      rtt_ms: 1.8,
+    });
+
+    const keyRes = await client.sendHandInput('h-uds-1', {
+      kind: 'key',
+      event: 'char',
+      key: 'k',
+      code: 'KeyK',
+      text: 'k',
+    });
+    expect(keyRes).toEqual({
+      hand_id: 'h-uds-1',
+      accepted: true,
+      kind: 'key',
+      rtt_ms: 1.4,
+    });
+
+    // 2. getGovernorStatus & enforceGovernor (dry_run & live force_target_mb) over real UDS
+    const govStatus = await client.getGovernorStatus();
+    expect(govStatus).toEqual({
+      watermark: 'normal',
+      used_mb: 640,
+      limit_mb: 2048,
+      utilization_pct: 31.25,
+      overshoot_pct: 0,
+      active_hands: 2,
+      hibernated_hands: 0,
+      recommended_evictions: [],
+    });
+
+    const govDryRun = await client.enforceGovernor({ dry_run: true });
+    expect(govDryRun.dry_run).toBe(true);
+    expect(govDryRun.used_mb_before).toBe(1800);
+    expect(govDryRun.used_mb_after).toBe(1800);
+    expect(govDryRun.evicted_hands).toEqual(['h-uds-1']);
+
+    const govEnforced = await client.enforceGovernor({
+      dry_run: false,
+      force_target_mb: 512,
+    });
+    expect(govEnforced.dry_run).toBe(false);
+    expect(govEnforced.watermark_before).toBe('warn');
+    expect(govEnforced.watermark_after).toBe('normal');
+    expect(govEnforced.used_mb_after).toBe(512);
+    expect(govEnforced.evicted_hands).toEqual(['h-uds-1', 'h-uds-2']);
+    expect(govEnforced.enforcement_ms).toBe(11.2);
+
+    expect(udsObservedRequests.map((r) => `${r.method} ${r.pathname}`)).toEqual([
+      'POST /v1/hands/h-uds-1/input',
+      'POST /v1/hands/h-uds-1/input',
+      'GET /v1/governor/status',
+      'POST /v1/governor/enforce',
+      'POST /v1/governor/enforce',
+    ]);
+    expect(udsObservedRequests.every((r) => r.auth === 'Bearer uds-v02-token')).toBe(true);
+    expect(udsObservedRequests[3]?.body).toEqual({ dry_run: true });
+    expect(udsObservedRequests[4]?.body).toEqual({ dry_run: false, force_target_mb: 512 });
+
+    // 3. UDS-only subscribeScreencast without webSocketFactory eagerly rejects with INVALID_CONFIG
+    try {
+      client.subscribeScreencast('h-uds-1', { fps: 24, quality: 70 });
+      throw new Error('Expected UDS-only subscribeScreencast without factory to throw');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_CONFIG');
+        expect(err.httpStatus).toBe(0);
+        expect(err.details).toEqual({
+          socket_path: tmpSockPath,
+          resolved_url: 'ws://localhost/v1/hands/h-uds-1/stream?fps=24&quality=70',
+        });
+      }
+    }
+
+    expect(() => subscribeScreencast('h-uds-1', { socketPath: tmpSockPath })).toThrow(
+      SahasraApiError,
+    );
+
+    // 4. UDS client with custom webSocketFactory forwards `{ unix: tmpSockPath }` and streams real frames
+    const bridgeServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        if (srv.upgrade(req)) {
+          return undefined;
+        }
+        return new Response('upgrade required', { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify(makeScreencastFrame('h-uds-1', 1, { fps_target: 24 })));
+          ws.send(JSON.stringify(makeScreencastFrame('h-uds-1', 2, { format: 'png', fps_target: 24 })));
+          ws.close(1000, 'uds_factory_done');
+        },
+        message() {
+          // no-op
+        },
+      },
+    });
+
+    try {
+      let observedUrl = '';
+      let observedFactoryOpts: WebSocketFactoryOptions | undefined;
+      const factoryFrames: ScreencastWireFrame[] = [];
+
+      for await (const frame of client.subscribeScreencast('h-uds-1', {
+        fps: 24,
+        quality: 70,
+        max_width: 800,
+        max_height: 600,
+        webSocketFactory: (url, opts) => {
+          observedUrl = url;
+          observedFactoryOpts = opts;
+          return new WebSocket(`ws://127.0.0.1:${bridgeServer.port}`);
+        },
+      })) {
+        factoryFrames.push(frame);
+      }
+
+      expect(observedUrl).toBe(
+        'ws://localhost/v1/hands/h-uds-1/stream?fps=24&quality=70&max_width=800&max_height=600',
+      );
+      expect(observedFactoryOpts).toEqual({
+        unix: tmpSockPath,
+        headers: { Authorization: 'Bearer uds-v02-token' },
+      });
+      expect(factoryFrames).toHaveLength(2);
+      expect(factoryFrames.map((f) => f.seq)).toEqual([1, 2]);
+      expect(factoryFrames[1]?.format).toBe('png');
+    } finally {
+      bridgeServer.stop(true);
+    }
   });
 });

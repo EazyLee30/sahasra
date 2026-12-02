@@ -34,7 +34,10 @@ import {
   type EnclaveProxyStatus,
   type EngineMode,
   type HandSummary,
+  type HumanInputRequest,
   type MigrationReport,
+  type RamGovernorEnforceResponse,
+  type ScreencastWireFrame,
   type SnapshotNode,
 } from '../sdk/typescript/src/index.ts';
 
@@ -1604,9 +1607,138 @@ async function runDaemonGates(
           if (ecoSkipReason !== null) {
             notes.push(`eco_to_full_rss_ratio_pct left SKIP: ${ecoSkipReason}.`);
           }
-          notes.push(
-            '24-hand RAM Governor overshoot/eviction metrics (governor_overshoot_pct, governor_response_ms) left SKIP on single-hand smoke probe.',
-          );
+
+          // Probe v0.2.0-mvp RAM Governor status, dry-run enforcement, and live multi-hand LRU eviction.
+          try {
+            const observedOvershoots: number[] = [];
+            const governorLatencies: number[] = [];
+
+            const initialGovStatus = await client.getGovernorStatus();
+            if (Number.isFinite(initialGovStatus.overshoot_pct)) {
+              observedOvershoots.push(initialGovStatus.overshoot_pct);
+            }
+
+            const dryRunStart = performance.now();
+            const dryRunResp = await client.enforceGovernor({ dry_run: true });
+            const dryRunWallMs = performance.now() - dryRunStart;
+            const dryRunObservedMs = Math.max(
+              dryRunWallMs,
+              Number.isFinite(dryRunResp.enforcement_ms) && dryRunResp.enforcement_ms >= 0
+                ? dryRunResp.enforcement_ms
+                : 0,
+            );
+            governorLatencies.push(dryRunObservedMs);
+            if (Number.isFinite(dryRunResp.overshoot_pct)) {
+              observedOvershoots.push(dryRunResp.overshoot_pct);
+            }
+
+            const govProbeHands: HandSummary[] = [];
+            let preEvictStatus = initialGovStatus;
+            let forceTargetMb = 1;
+            let liveEnforceResp: RamGovernorEnforceResponse;
+            try {
+              const govHand1 = await createTrackedHand({
+                name: 'bench-bg02-gov-1',
+                enclave: 'default',
+                url: `${server.url}/docs`,
+                engine_mode: 'full',
+                interaction_mode: 'headless',
+              });
+              govProbeHands.push(govHand1);
+
+              try {
+                const govHand2 = await createTrackedHand({
+                  name: 'bench-bg02-gov-2',
+                  enclave: 'default',
+                  url: `${server.url}/docs`,
+                  engine_mode: 'full',
+                  interaction_mode: 'headless',
+                });
+                govProbeHands.push(govHand2);
+              } catch (secondHandErr) {
+                if (
+                  secondHandErr instanceof SahasraApiError &&
+                  secondHandErr.code === 'RAM_BUDGET_EXCEEDED'
+                ) {
+                  notes.push(
+                    `RAM Governor admission control blocked second probe hand (bench-bg02-gov-2): ${errorMessage(secondHandErr)}.`,
+                  );
+                } else {
+                  throw secondHandErr;
+                }
+              }
+
+              preEvictStatus = await client.getGovernorStatus();
+              if (Number.isFinite(preEvictStatus.overshoot_pct)) {
+                observedOvershoots.push(preEvictStatus.overshoot_pct);
+              }
+
+              forceTargetMb =
+                preEvictStatus.used_mb > 1 ? Math.max(1, Math.floor(preEvictStatus.used_mb / 2)) : 1;
+
+              const liveEnforceStart = performance.now();
+              liveEnforceResp = await client.enforceGovernor({
+                dry_run: false,
+                force_target_mb: forceTargetMb,
+              });
+              const liveEnforceWallMs = performance.now() - liveEnforceStart;
+              const liveEnforceObservedMs = Math.max(
+                liveEnforceWallMs,
+                Number.isFinite(liveEnforceResp.enforcement_ms) && liveEnforceResp.enforcement_ms >= 0
+                  ? liveEnforceResp.enforcement_ms
+                  : 0,
+              );
+              governorLatencies.push(liveEnforceObservedMs);
+              if (Number.isFinite(liveEnforceResp.overshoot_pct)) {
+                observedOvershoots.push(liveEnforceResp.overshoot_pct);
+              }
+            } finally {
+              for (const probeHand of govProbeHands) {
+                await deleteTrackedHand(probeHand.hand_id);
+              }
+            }
+
+            const evictedSummary =
+              liveEnforceResp.evicted_hands.length > 0
+                ? liveEnforceResp.evicted_hands.join(', ')
+                : 'none';
+
+            if (observedOvershoots.length > 0) {
+              const maxOvershootPct = observedOvershoots.reduce(
+                (acc, value) => Math.max(acc, value),
+                0,
+              );
+              metrics['governor_overshoot_pct'] = {
+                metric: 'governor_overshoot_pct',
+                value: round2(maxOvershootPct),
+                unit: '%',
+                samples: observedOvershoots.length,
+                note: `used_mb=${preEvictStatus.used_mb} -> ${liveEnforceResp.used_mb_after}, limit_mb=${liveEnforceResp.limit_mb}, watermark=${liveEnforceResp.watermark_before}->${liveEnforceResp.watermark_after}, evicted_hands=[${evictedSummary}]`,
+              };
+            }
+
+            if (governorLatencies.length > 0) {
+              metrics['governor_response_ms'] = makeLatencyMetric(
+                'governor_response_ms',
+                summarizeSamples(governorLatencies),
+                `Live POST /v1/governor/enforce latency across dry_run (${round2(dryRunResp.enforcement_ms)} ms reported) and live eviction (force_target_mb=${forceTargetMb}, ${round2(liveEnforceResp.enforcement_ms)} ms reported, evicted_hands=[${evictedSummary}])`,
+              );
+            }
+
+            notes.push(
+              `Live RAM Governor probe: initial status watermark=${initialGovStatus.watermark} (${initialGovStatus.used_mb}/${initialGovStatus.limit_mb} MiB), multi-hand enforce (force_target_mb=${forceTargetMb}) ${liveEnforceResp.used_mb_before} -> ${liveEnforceResp.used_mb_after} MiB (watermark ${liveEnforceResp.watermark_before} -> ${liveEnforceResp.watermark_after}, evicted_hands=[${evictedSummary}]).`,
+            );
+          } catch (govErr) {
+            if (isUnsupportedEndpointError(govErr)) {
+              notes.push(
+                `governor_overshoot_pct and governor_response_ms left SKIP: target sahasrad does not expose v0.2.0-mvp /v1/governor/* endpoints (HTTP ${(govErr as SahasraApiError).httpStatus}).`,
+              );
+            } else {
+              notes.push(
+                `governor_overshoot_pct and governor_response_ms left SKIP: live RAM Governor probe failed (${errorMessage(govErr)}).`,
+              );
+            }
+          }
         } catch (err) {
           notes.push(`Live BG-02 probe skipped due to daemon response: ${errorMessage(err)}`);
         }
@@ -2005,8 +2137,19 @@ async function runDaemonGates(
             interaction_mode: 'headless',
           });
           try {
+            const STREAM_WINDOW_MS = 500;
+            const SCREENCAST_FPS_TARGET = 24;
+            const SCREENCAST_QUALITY = 70;
+
             const takeoverLatencies: number[] = [];
+            const inputLatencies: number[] = [];
+            const serverReportedInputRtts: number[] = [];
             const resumeLatencies: number[] = [];
+            let inputEndpointSupported = true;
+            let inputUnsupportedHttpStatus: number | null = null;
+            let inputProbeError: string | null = null;
+            let screencastProbed = false;
+
             const totalRuns = warmupRounds + sampleRounds;
 
             for (let r = 0; r < totalRuns; r += 1) {
@@ -2014,6 +2157,106 @@ async function runDaemonGates(
               const t0 = performance.now();
               await client.takeover(hand.hand_id, { reason: `bench-bg05-round-${r}` });
               const tTakeover = performance.now() - t0;
+
+              // Probe live v0.2.0-mvp POST /v1/hands/{id}/input while Hand is in Takeover mode.
+              if (inputEndpointSupported) {
+                const inputPayload: HumanInputRequest =
+                  r % 2 === 0
+                    ? {
+                        kind: 'pointer',
+                        event: 'move',
+                        x: 120 + r * 8,
+                        y: 180 + r * 4,
+                        button: 'none',
+                      }
+                    : {
+                        kind: 'key',
+                        event: 'down',
+                        key: 'ArrowDown',
+                        code: 'ArrowDown',
+                      };
+                try {
+                  const tInputStart = performance.now();
+                  const inputResp = await client.sendHandInput(hand.hand_id, inputPayload);
+                  const tInput = performance.now() - tInputStart;
+                  if (isMeasured) {
+                    inputLatencies.push(tInput);
+                    if (Number.isFinite(inputResp.rtt_ms) && inputResp.rtt_ms >= 0) {
+                      serverReportedInputRtts.push(inputResp.rtt_ms);
+                    }
+                  }
+                } catch (inputErr) {
+                  inputEndpointSupported = false;
+                  if (isUnsupportedEndpointError(inputErr)) {
+                    inputUnsupportedHttpStatus = (inputErr as SahasraApiError).httpStatus;
+                  } else {
+                    inputProbeError = errorMessage(inputErr);
+                  }
+                }
+              }
+
+              // Probe live v0.2.0-mvp WS /v1/hands/{id}/stream during an active Takeover window.
+              if (!screencastProbed && isMeasured) {
+                screencastProbed = true;
+                const streamAbort = new AbortController();
+                let streamTimer: ReturnType<typeof setTimeout> | undefined;
+                let frameCount = 0;
+                let lastFrame: ScreencastWireFrame | null = null;
+                const streamStart = performance.now();
+                let streamError: unknown = null;
+
+                try {
+                  streamTimer = setTimeout(() => {
+                    streamAbort.abort();
+                  }, STREAM_WINDOW_MS);
+
+                  const stream = client.subscribeScreencast(hand.hand_id, {
+                    fps: SCREENCAST_FPS_TARGET,
+                    quality: SCREENCAST_QUALITY,
+                    signal: streamAbort.signal,
+                  });
+
+                  for await (const frame of stream) {
+                    frameCount += 1;
+                    lastFrame = frame;
+                    if (streamAbort.signal.aborted) {
+                      break;
+                    }
+                  }
+                } catch (err) {
+                  if (!streamAbort.signal.aborted) {
+                    streamError = err;
+                  }
+                } finally {
+                  if (streamTimer !== undefined) {
+                    clearTimeout(streamTimer);
+                  }
+                  if (!streamAbort.signal.aborted) {
+                    streamAbort.abort();
+                  }
+                }
+
+                const elapsedMs = performance.now() - streamStart;
+                const elapsedSec = Math.max(elapsedMs / 1000, 0.001);
+
+                if (streamError === null && frameCount > 0 && lastFrame !== null) {
+                  metrics['focus_measured_fps'] = {
+                    metric: 'focus_measured_fps',
+                    value: round2(frameCount / elapsedSec),
+                    unit: 'fps',
+                    samples: frameCount,
+                    note: `Live WS /v1/hands/${hand.hand_id}/stream: ${frameCount} frames in ${round2(elapsedMs)} ms (format=${lastFrame.format}, ${lastFrame.width}x${lastFrame.height}, fps_target=${lastFrame.fps_target})`,
+                  };
+                } else if (streamError !== null) {
+                  notes.push(
+                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream probe failed (${errorMessage(streamError)}).`,
+                  );
+                } else {
+                  notes.push(
+                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream yielded 0 frames within ${round2(elapsedMs)} ms window (target ${STREAM_WINDOW_MS} ms).`,
+                  );
+                }
+              }
 
               const t1 = performance.now();
               await client.resume(hand.hand_id);
@@ -2030,13 +2273,40 @@ async function runDaemonGates(
               summarizeSamples(takeoverLatencies),
               'Live POST /v1/hands/{id}/takeover control transition latency',
             );
-            metrics['input_rtt_p95_ms'] = makeLatencyMetric(
-              'input_rtt_p95_ms',
-              summarizeSamples(resumeLatencies),
-              'Live POST /v1/hands/{id}/resume roundtrip latency',
-            );
+
+            if (inputLatencies.length > 0) {
+              const serverRttSummary =
+                serverReportedInputRtts.length > 0
+                  ? summarizeSamples(serverReportedInputRtts)
+                  : null;
+              const serverRttNote =
+                serverRttSummary !== null
+                  ? ` (server-reported rtt_ms p50=${round2(serverRttSummary.p50)} ms, p95=${round2(serverRttSummary.p95)} ms)`
+                  : '';
+              metrics['input_rtt_p95_ms'] = makeLatencyMetric(
+                'input_rtt_p95_ms',
+                summarizeSamples(inputLatencies),
+                `Live POST /v1/hands/{id}/input human input RTT${serverRttNote}`,
+              );
+            } else if (resumeLatencies.length > 0) {
+              const fallbackReason =
+                inputUnsupportedHttpStatus !== null
+                  ? `POST /v1/hands/{id}/input returned HTTP ${inputUnsupportedHttpStatus}`
+                  : inputProbeError !== null
+                    ? `POST /v1/hands/{id}/input failed (${inputProbeError})`
+                    : 'POST /v1/hands/{id}/input unavailable';
+              metrics['input_rtt_p95_ms'] = makeLatencyMetric(
+                'input_rtt_p95_ms',
+                summarizeSamples(resumeLatencies),
+                `Fallback to live POST /v1/hands/{id}/resume RTT (${fallbackReason})`,
+              );
+              notes.push(
+                `input_rtt_p95_ms fell back to POST /v1/hands/{id}/resume RTT because ${fallbackReason}.`,
+              );
+            }
+
             notes.push(
-              'focus_measured_fps and grid6_desk_cpu_pct left SKIP: require live Tauri Control Deck screencast harness.',
+              'grid6_desk_cpu_pct left SKIP: requires live Tauri Control Deck 6-tile renderer (never fabricated per §4.1 Iron Rule).',
             );
           } finally {
             await deleteTrackedHand(hand.hand_id);

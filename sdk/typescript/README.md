@@ -3,9 +3,9 @@
 Zero-dependency TypeScript SDK for the **Sahasra Control Plane** (`sahasrad`).
 
 - **Zero runtime npm dependencies** — pure TypeScript using Bun / Web standard `fetch`, `WebSocket`, `AbortController`, and `URL`.
-- **1:1 Rust wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), Phase 4–6 hibernation/migration/DAG/Multi-Cursor/proxy contracts, and `DaemonEvent` discriminated unions mirroring `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net`.
+- **1:1 Rust wire parity** — exact `snake_case` DTOs, enums, error taxonomy (`ErrorCode`), Phase 4–6 hibernation/migration/DAG/Multi-Cursor/proxy contracts, `v0.2.0-mvp` screencast/input/RAM Governor contracts, and `DaemonEvent` discriminated unions mirroring `sahasra-core`, `sahasra-runtime`, `sahasra-swarm`, and `sahasra-net`.
 - **Dual transport** — native Unix Domain Socket (`~/.sahasra/sahasrad.sock` via Bun `fetch(..., { unix })`) and HTTP + Bearer token (`SAHASRA_DEBUG_HTTP` / remote control planes).
-- **Live WebSocket events** — typed `AsyncIterable<DaemonEvent>` over `/v1/events` with clean `AbortSignal` and `break` teardown.
+- **Live WebSocket streams** — typed `AsyncIterable<DaemonEvent>` over `/v1/events` and `AsyncIterable<ScreencastWireFrame>` over `/v1/hands/{id}/stream` with clean `AbortSignal` and `break` teardown.
 
 ## Quick Start
 
@@ -135,6 +135,61 @@ await client.stopEnclaveProxy('default');
 await client.shutdownDaemon({ reason: 'maintenance' });
 ```
 
+## Live Screencast, Human Takeover Input & RAM Governor (`v0.2.0-mvp`)
+
+```ts
+import { createSahasraClient } from './src/index.ts';
+
+const client = createSahasraClient({
+  baseUrl: 'http://127.0.0.1:8787',
+  bearerToken: process.env.SAHASRA_TOKEN,
+});
+
+// 1. Live Screencast WebSocket streaming (/v1/hands/{id}/stream)
+// Note: Standard and Bun native WebSocket constructors do not support Unix Domain
+// Sockets (`{ unix }`). Use `baseUrl`/`url`, or pass a custom `webSocketFactory`.
+const streamAbort = new AbortController();
+setTimeout(() => streamAbort.abort(), 1_000);
+
+for await (const frame of client.subscribeScreencast('h1', {
+  fps: 24,
+  quality: 70,
+  max_width: 1280,
+  max_height: 720,
+  signal: streamAbort.signal,
+})) {
+  console.log(frame.seq, frame.format, `${frame.width}x${frame.height}`, frame.fps_target);
+}
+
+// 2. Human Takeover input forwarding (/v1/hands/{id}/input)
+const clickAck = await client.sendHandInput('h1', {
+  kind: 'pointer',
+  event: 'down',
+  x: 640,
+  y: 360,
+  button: 'left',
+  click_count: 1,
+});
+const keyAck = await client.sendHandInput('h1', {
+  kind: 'key',
+  event: 'char',
+  key: 'a',
+  text: 'a',
+});
+console.log(clickAck.accepted, clickAck.rtt_ms, keyAck.accepted, keyAck.rtt_ms);
+
+// 3. RAM Governor status & dry-run / live eviction enforcement
+const govStatus = await client.getGovernorStatus();
+console.log(govStatus.watermark, govStatus.used_mb, govStatus.limit_mb, govStatus.overshoot_pct);
+
+const dryRun = await client.enforceGovernor({ dry_run: true });
+const enforced = await client.enforceGovernor({
+  dry_run: false,
+  force_target_mb: 1024,
+});
+console.log(dryRun.evicted_hands, enforced.evicted_hands, enforced.enforcement_ms);
+```
+
 ## Client API Surface
 
 | Method | Endpoint | Return Type |
@@ -153,6 +208,10 @@ await client.shutdownDaemon({ reason: 'maintenance' });
 | `resume(handId, req?, signal?)` | `POST /v1/hands/{id}/resume` | `ResumeHandResponse` |
 | `hibernateHand(handId, req?, signal?)` | `POST /v1/hands/{id}/hibernate` | `HibernateHandResponse` |
 | `migrateHand(handId, req, signal?)` | `POST /v1/hands/{id}/migrate` | `MigrationReport` |
+| `sendHandInput(handId, req, signal?)` | `POST /v1/hands/{id}/input` | `HumanInputResponse` |
+| `subscribeScreencast(handId, options?)` | `WS /v1/hands/{id}/stream` | `AsyncIterable<ScreencastWireFrame>` |
+| `getGovernorStatus(signal?)` | `GET /v1/governor/status` | `RamGovernorStatus` |
+| `enforceGovernor(req?, signal?)` | `POST /v1/governor/enforce` | `RamGovernorEnforceResponse` |
 | `startSwarmRun(req, signal?)` | `POST /v1/swarms` | `SwarmRunStatus` |
 | `getSwarmRun(swarmId, signal?)` | `GET /v1/swarms/{id}` | `SwarmRunStatus` |
 | `listSwarmRuns(signal?)` | `GET /v1/swarms` | `SwarmRunStatus[]` |

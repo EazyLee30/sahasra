@@ -932,3 +932,106 @@ export interface EventSubscribeFrame {
   topics?: string[];
   hand_ids?: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Live Screencast, Human Takeover Input & RAM Governor (v0.2.0-mvp)
+// ---------------------------------------------------------------------------
+
+/** Image encoding format emitted by `WS /v1/hands/{id}/stream`. */
+export type ScreencastFormat = 'jpeg' | 'png';
+
+/** Query configuration for `WS /v1/hands/{id}/stream`. */
+export interface ScreencastOptions {
+  fps?: number;
+  quality?: number;
+  max_width?: number;
+  max_height?: number;
+}
+
+/** Wire JSON frame streamed by `WS /v1/hands/{id}/stream`. */
+export interface ScreencastWireFrame {
+  hand_id: HandId;
+  seq: number;
+  format: ScreencastFormat;
+  data_base64: string;
+  width: number;
+  height: number;
+  timestamp_ms: number;
+  fps_target: number;
+}
+
+/** Pointer event sub-kind forwarded via `POST /v1/hands/{id}/input`. */
+export type HumanPointerEventKind = 'move' | 'down' | 'up' | 'wheel';
+
+/** Mouse button identifier for pointer takeover input events. */
+export type HumanMouseButton = 'left' | 'middle' | 'right' | 'none';
+
+/** Keyboard event sub-kind forwarded via `POST /v1/hands/{id}/input`. */
+export type HumanKeyEventKind = 'down' | 'up' | 'char';
+
+/** Human pointer input payload for `POST /v1/hands/{id}/input`. */
+export interface HumanPointerInputRequest {
+  kind: 'pointer';
+  event: HumanPointerEventKind;
+  x: number;
+  y: number;
+  button?: HumanMouseButton;
+  click_count?: number;
+  delta_x?: number;
+  delta_y?: number;
+}
+
+/** Human keyboard input payload for `POST /v1/hands/{id}/input`. */
+export interface HumanKeyInputRequest {
+  kind: 'key';
+  event: HumanKeyEventKind;
+  key: string;
+  code?: string;
+  text?: string;
+  modifiers?: number;
+}
+
+/** Tagged union request DTO for `POST /v1/hands/{id}/input`. */
+export type HumanInputRequest = HumanPointerInputRequest | HumanKeyInputRequest;
+
+/** Response DTO for `POST /v1/hands/{id}/input`. */
+export interface HumanInputResponse {
+  hand_id: HandId;
+  accepted: boolean;
+  kind: 'pointer' | 'key';
+  rtt_ms: number;
+}
+
+/** Memory pressure watermark reported by the RAM Governor. */
+export type RamWatermark = 'normal' | 'warn' | 'critical';
+
+/** Response DTO for `GET /v1/governor/status`. */
+export interface RamGovernorStatus {
+  watermark: RamWatermark;
+  used_mb: number;
+  limit_mb: number;
+  utilization_pct: number;
+  overshoot_pct: number;
+  active_hands: number;
+  hibernated_hands: number;
+  recommended_evictions: HandId[];
+}
+
+/** Request DTO for `POST /v1/governor/enforce`. */
+export interface RamGovernorEnforceRequest {
+  dry_run?: boolean;
+  force_target_mb?: number;
+}
+
+/** Response DTO for `POST /v1/governor/enforce`. */
+export interface RamGovernorEnforceResponse {
+  watermark_before: RamWatermark;
+  watermark_after: RamWatermark;
+  used_mb_before: number;
+  used_mb_after: number;
+  limit_mb: number;
+  overshoot_pct: number;
+  evicted_hands: HandId[];
+  enforcement_ms: number;
+  dry_run: boolean;
+}

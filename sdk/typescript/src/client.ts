@@ -1,5 +1,10 @@
 import { apiErrorFromResponse, extractRequestId, SahasraApiError } from './errors.ts';
-import { subscribeEvents, type SubscribeEventsOptions } from './events.ts';
+import {
+  subscribeEvents,
+  subscribeScreencast,
+  type SubscribeEventsOptions,
+  type SubscribeScreencastOptions,
+} from './events.ts';
 import type {
   ActRequest,
   ActResponse,
@@ -19,6 +24,8 @@ import type {
   HealthResponse,
   HibernateHandRequest,
   HibernateHandResponse,
+  HumanInputRequest,
+  HumanInputResponse,
   LicenseStatusResponse,
   ListAuditQuery,
   ListHandsQuery,
@@ -26,8 +33,12 @@ import type {
   MigrationReport,
   MultiCursorGroupSummary,
   NavigateRequest,
+  RamGovernorEnforceRequest,
+  RamGovernorEnforceResponse,
+  RamGovernorStatus,
   ResumeHandResponse,
   ResumeRequest,
+  ScreencastWireFrame,
   ShutdownDaemonRequest,
   ShutdownDaemonResponse,
   SnapshotRequest,
@@ -70,6 +81,11 @@ export type CallSignalOrOptions = AbortSignal | RequestOptions;
 
 /** Options for {@link SahasraClient.subscribeEvents} (inherits client URL, token, and headers). */
 export type ClientSubscribeEventsOptions = Omit<SubscribeEventsOptions, 'baseUrl'> & {
+  baseUrl?: string;
+};
+
+/** Options for {@link SahasraClient.subscribeScreencast} (inherits client URL, socketPath, token, and headers). */
+export type ClientSubscribeScreencastOptions = Omit<SubscribeScreencastOptions, 'baseUrl'> & {
   baseUrl?: string;
 };
 
@@ -717,6 +733,64 @@ export class SahasraClient {
       bearerToken: options.bearerToken ?? this.bearerToken,
       headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
     });
+  }
+
+  /** `WS /v1/hands/{id}/stream` — Subscribes to live {@link ScreencastWireFrame} frames for a Hand. */
+  subscribeScreencast(
+    handId: HandId,
+    options: ClientSubscribeScreencastOptions = {},
+  ): AsyncIterable<ScreencastWireFrame> {
+    encodePathSegment(handId, 'handId');
+
+    const mergedHeaders: Record<string, string> = {
+      ...(this.defaultHeaders ?? {}),
+      ...(options.headers ?? {}),
+    };
+    const effectiveBaseUrl =
+      options.baseUrl ?? (options.socketPath ? undefined : this.wsBaseUrl);
+    const effectiveSocketPath =
+      options.url || effectiveBaseUrl ? undefined : (options.socketPath ?? this.socketPath);
+
+    return subscribeScreencast(handId, {
+      ...options,
+      baseUrl: effectiveBaseUrl,
+      socketPath: effectiveSocketPath,
+      bearerToken: options.bearerToken ?? this.bearerToken,
+      headers: Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined,
+    });
+  }
+
+  /** `POST /v1/hands/{id}/input` — Forwards a human pointer or keyboard input event to a Hand. */
+  async sendHandInput(
+    handId: HandId,
+    req: HumanInputRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HumanInputResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HumanInputResponse>(
+      'POST',
+      `/v1/hands/${id}/input`,
+      { body: req },
+      options,
+    );
+  }
+
+  /** `GET /v1/governor/status` — Retrieves live RAM Governor watermark, usage, and eviction recommendations. */
+  async getGovernorStatus(options?: CallSignalOrOptions): Promise<RamGovernorStatus> {
+    return this.request<RamGovernorStatus>('GET', '/v1/governor/status', undefined, options);
+  }
+
+  /** `POST /v1/governor/enforce` — Runs a dry-run or live RAM Governor enforcement and eviction pass. */
+  async enforceGovernor(
+    req?: RamGovernorEnforceRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<RamGovernorEnforceResponse> {
+    return this.request<RamGovernorEnforceResponse>(
+      'POST',
+      '/v1/governor/enforce',
+      { body: req ?? {} },
+      options,
+    );
   }
 
   private async request<T>(
