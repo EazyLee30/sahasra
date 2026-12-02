@@ -1,10 +1,18 @@
 import { SahasraApiError } from './errors.ts';
-import type { DaemonEvent, EventSubscribeFrame, HandId } from './types.ts';
+import type {
+  DaemonEvent,
+  EventSubscribeFrame,
+  HandId,
+  ScreencastOptions,
+  ScreencastWireFrame,
+} from './types.ts';
 
 /** Options forwarded to a custom {@link SubscribeEventsOptions.webSocketFactory}. */
 export interface WebSocketFactoryOptions {
   headers?: Record<string, string>;
   protocols?: string | string[];
+  /** Optional Unix Domain Socket path for custom UDS WebSocket transports. */
+  unix?: string;
 }
 
 /** Configuration for subscribing to `sahasrad`'s `/v1/events` WebSocket stream. */
@@ -38,6 +46,39 @@ export interface SubscribeEventsOptions {
   webSocketFactory?: (url: string, options?: WebSocketFactoryOptions) => WebSocket;
 }
 
+/** Configuration for subscribing to `sahasrad`'s `/v1/hands/{id}/stream` screencast WebSocket. */
+export interface SubscribeScreencastOptions extends ScreencastOptions {
+  /** Explicit WebSocket endpoint URL (e.g. `ws://127.0.0.1:8787/v1/hands/h1/stream`). */
+  url?: string;
+  /** HTTP or WebSocket base URL (e.g. `http://127.0.0.1:8787`). `/v1/hands/{id}/stream` is appended automatically. */
+  baseUrl?: string;
+  /**
+   * Optional Unix Domain Socket path.
+   *
+   * Resolves to `ws://localhost/v1/hands/{id}/stream` and forwards `{ unix: socketPath }`
+   * when used with a custom {@link webSocketFactory}. Standard and Bun native `WebSocket`
+   * constructors do not support UDS connections directly.
+   */
+  socketPath?: string;
+  /** Optional bearer token sent on the WebSocket upgrade request. */
+  bearerToken?: string;
+  /**
+   * How `bearerToken` is transmitted during the WebSocket handshake:
+   * - `'header'` (default): `Authorization: Bearer <token>` upgrade header (native in Bun)
+   * - `'query'`: `?token=<token>` query parameter
+   * - `'both'`: both upgrade header and query parameter
+   */
+  authTransport?: 'header' | 'query' | 'both';
+  /** Extra HTTP headers attached to the WebSocket upgrade request (supported in Bun). */
+  headers?: Record<string, string>;
+  /** Optional WebSocket subprotocols. */
+  protocols?: string | string[];
+  /** AbortSignal to cleanly terminate iteration and close the underlying WebSocket. */
+  signal?: AbortSignal;
+  /** Optional custom WebSocket factory for custom transports (including UDS) or test injection. */
+  webSocketFactory?: (url: string, options?: WebSocketFactoryOptions) => WebSocket;
+}
+
 type BunWebSocketCtor = new (
   url: string | URL,
   options?:
@@ -49,8 +90,17 @@ type BunWebSocketCtor = new (
       },
 ) => WebSocket;
 
-interface IteratorWaiter {
-  resolve: (result: IteratorResult<DaemonEvent>) => void;
+interface WebSocketConnectionOptions {
+  bearerToken?: string;
+  authTransport?: 'header' | 'query' | 'both';
+  headers?: Record<string, string>;
+  protocols?: string | string[];
+  unix?: string;
+  webSocketFactory?: (url: string, options?: WebSocketFactoryOptions) => WebSocket;
+}
+
+interface IteratorWaiter<T> {
+  resolve: (result: IteratorResult<T>) => void;
   reject: (err: unknown) => void;
 }
 
@@ -176,6 +226,57 @@ export function parseDaemonEvent(rawText: string): DaemonEvent {
   return parsed;
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/** Validates that an unknown decoded JSON value matches the `ScreencastWireFrame` wire schema. */
+export function isScreencastWireFrame(value: unknown): value is ScreencastWireFrame {
+  if (!isRecord(value)) {
+    return false;
+  }
+
+  const format = value['format'];
+  return (
+    typeof value['hand_id'] === 'string' &&
+    isFiniteNumber(value['seq']) &&
+    (format === 'jpeg' || format === 'png') &&
+    typeof value['data_base64'] === 'string' &&
+    isFiniteNumber(value['width']) &&
+    isFiniteNumber(value['height']) &&
+    isFiniteNumber(value['timestamp_ms']) &&
+    isFiniteNumber(value['fps_target'])
+  );
+}
+
+/** Parses and validates a JSON text payload into a strongly typed {@link ScreencastWireFrame}. */
+export function parseScreencastWireFrame(rawText: string): ScreencastWireFrame {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (err) {
+    throw new SahasraApiError({
+      code: 'PROTOCOL_ERROR',
+      message: `Failed to parse WebSocket screencast frame JSON: ${err instanceof Error ? err.message : String(err)}`,
+      httpStatus: 502,
+      retryable: false,
+      cause: err,
+    });
+  }
+
+  if (!isScreencastWireFrame(parsed)) {
+    throw new SahasraApiError({
+      code: 'PROTOCOL_ERROR',
+      message: 'Received WebSocket message does not match the Sahasra ScreencastWireFrame schema',
+      httpStatus: 502,
+      retryable: false,
+      details: parsed,
+    });
+  }
+
+  return parsed;
+}
+
 /** Resolves the `/v1/events` WebSocket URL from `SubscribeEventsOptions`. */
 export function resolveEventsUrl(options: SubscribeEventsOptions): URL {
   const authTransport = options.authTransport ?? 'header';
@@ -223,7 +324,88 @@ export function resolveEventsUrl(options: SubscribeEventsOptions): URL {
   return parsed;
 }
 
-function createWebSocketConnection(url: URL, options: SubscribeEventsOptions): WebSocket {
+/** Resolves the `/v1/hands/{id}/stream` WebSocket URL from `handId` and `SubscribeScreencastOptions`. */
+export function resolveScreencastUrl(
+  handId: HandId,
+  options: SubscribeScreencastOptions,
+): URL {
+  if (handId.trim().length === 0) {
+    throw new SahasraApiError({
+      code: 'INVALID_CONFIG',
+      message: 'handId must not be empty',
+      httpStatus: 0,
+      retryable: false,
+    });
+  }
+
+  const encodedHandId = encodeURIComponent(handId);
+  const authTransport = options.authTransport ?? 'header';
+  const trimmedUrl = options.url?.trim();
+  const trimmedBaseUrl = options.baseUrl?.trim();
+  const trimmedSocketPath = options.socketPath?.trim();
+  let parsed: URL;
+
+  if (trimmedUrl) {
+    parsed = new URL(trimmedUrl);
+    if (parsed.protocol === 'http:') {
+      parsed.protocol = 'ws:';
+    } else if (parsed.protocol === 'https:') {
+      parsed.protocol = 'wss:';
+    }
+  } else if (trimmedBaseUrl) {
+    parsed = new URL(trimmedBaseUrl);
+    if (parsed.protocol === 'http:') {
+      parsed.protocol = 'ws:';
+    } else if (parsed.protocol === 'https:') {
+      parsed.protocol = 'wss:';
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, '');
+    parsed.pathname = `${basePath}/v1/hands/${encodedHandId}/stream`;
+  } else if (trimmedSocketPath) {
+    parsed = new URL(`ws://localhost/v1/hands/${encodedHandId}/stream`);
+  } else {
+    throw new SahasraApiError({
+      code: 'INVALID_CONFIG',
+      message:
+        'subscribeScreencast requires `url`, `baseUrl`, or `socketPath` (with a custom `webSocketFactory`)',
+      httpStatus: 0,
+      retryable: false,
+      hint: 'Pass `baseUrl` (e.g. `http://127.0.0.1:8787`) or `url` (e.g. `ws://127.0.0.1:8787/v1/hands/h1/stream`) when subscribing to screencast frames.',
+    });
+  }
+
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new SahasraApiError({
+      code: 'INVALID_CONFIG',
+      message: `Unsupported WebSocket protocol "${parsed.protocol}" for screencast subscription`,
+      httpStatus: 0,
+      retryable: false,
+    });
+  }
+
+  if (options.fps !== undefined) {
+    parsed.searchParams.set('fps', String(options.fps));
+  }
+  if (options.quality !== undefined) {
+    parsed.searchParams.set('quality', String(options.quality));
+  }
+  if (options.max_width !== undefined) {
+    parsed.searchParams.set('max_width', String(options.max_width));
+  }
+  if (options.max_height !== undefined) {
+    parsed.searchParams.set('max_height', String(options.max_height));
+  }
+  if (options.bearerToken && (authTransport === 'query' || authTransport === 'both')) {
+    parsed.searchParams.set('token', options.bearerToken);
+  }
+
+  return parsed;
+}
+
+function createWebSocketConnection(
+  url: URL,
+  options: WebSocketConnectionOptions,
+): WebSocket {
   const authTransport = options.authTransport ?? 'header';
   const mergedHeaders: Record<string, string> = {
     ...(options.headers ?? {}),
@@ -244,6 +426,7 @@ function createWebSocketConnection(url: URL, options: SubscribeEventsOptions): W
     return options.webSocketFactory(href, {
       ...(hasHeaders ? { headers: mergedHeaders } : {}),
       ...(options.protocols !== undefined ? { protocols: options.protocols } : {}),
+      ...(options.unix !== undefined ? { unix: options.unix } : {}),
     });
   }
 
@@ -289,46 +472,45 @@ function decodeSyncMessageData(data: unknown): string | Blob | null {
   return null;
 }
 
-/**
- * Opens a WebSocket subscription to `sahasrad`'s `/v1/events` endpoint and yields
- * validated {@link DaemonEvent} frames as an `AsyncIterable`.
- *
- * Cleanly closes the WebSocket and clears queued events/waiters on `break`,
- * iterator `return()`, or `AbortSignal` cancellation without unhandled rejections.
- */
-export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<DaemonEvent> {
-  // Eagerly validate configuration/URL before returning the iterable.
-  const wsUrl = resolveEventsUrl(options);
+interface JsonWebSocketStreamConfig<T> {
+  wsUrl: URL;
+  connectionOptions: WebSocketConnectionOptions;
+  signal?: AbortSignal;
+  parseMessage: (rawText: string) => T;
+  onSocketOpen?: (ws: WebSocket) => void;
+}
+
+function createJsonWebSocketIterable<T>(
+  config: JsonWebSocketStreamConfig<T>,
+): AsyncIterable<T> {
+  const { wsUrl, connectionOptions, signal, parseMessage, onSocketOpen } = config;
 
   return {
-    [Symbol.asyncIterator](): AsyncIterator<DaemonEvent> {
-      if (options.signal?.aborted) {
+    [Symbol.asyncIterator](): AsyncIterator<T> {
+      if (signal?.aborted) {
         return {
-          next(): Promise<IteratorResult<DaemonEvent>> {
+          next(): Promise<IteratorResult<T>> {
             return Promise.resolve({ value: undefined, done: true });
           },
-          return(): Promise<IteratorResult<DaemonEvent>> {
+          return(): Promise<IteratorResult<T>> {
             return Promise.resolve({ value: undefined, done: true });
           },
         };
       }
 
-      const queue: DaemonEvent[] = [];
-      const waiters: IteratorWaiter[] = [];
+      const queue: T[] = [];
+      const waiters: IteratorWaiter<T>[] = [];
       let closed = false;
       let pendingError: unknown = undefined;
 
-      const ws = createWebSocketConnection(wsUrl, options);
-      const handIds = options.handIds ?? options.hand_ids;
-      const shouldSendSubscribe =
-        options.topics !== undefined || handIds !== undefined;
+      const ws = createWebSocketConnection(wsUrl, connectionOptions);
 
       const detachListeners = (): void => {
         ws.removeEventListener('open', onOpen);
         ws.removeEventListener('message', onMessage);
         ws.removeEventListener('error', onError);
         ws.removeEventListener('close', onClose);
-        options.signal?.removeEventListener('abort', onAbort);
+        signal?.removeEventListener('abort', onAbort);
       };
 
       const closeSocketSilently = (reason: string): void => {
@@ -348,15 +530,15 @@ export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<
         }
       };
 
-      const pushEvent = (event: DaemonEvent): void => {
+      const pushItem = (item: T): void => {
         if (closed) {
           return;
         }
         const waiter = waiters.shift();
         if (waiter) {
-          waiter.resolve({ value: event, done: false });
+          waiter.resolve({ value: item, done: false });
         } else {
-          queue.push(event);
+          queue.push(item);
         }
       };
 
@@ -397,34 +579,21 @@ export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<
           return;
         }
         try {
-          const event = parseDaemonEvent(rawText);
-          pushEvent(event);
+          const item = parseMessage(rawText);
+          pushItem(item);
         } catch (err) {
           failStream(err);
         }
       };
 
       const onOpen = (): void => {
-        if (closed || !shouldSendSubscribe) {
+        if (closed || !onSocketOpen) {
           return;
         }
-        const frame: EventSubscribeFrame = {
-          type: 'subscribe',
-          ...(options.topics !== undefined ? { topics: options.topics } : {}),
-          ...(handIds !== undefined ? { hand_ids: handIds } : {}),
-        };
         try {
-          ws.send(JSON.stringify(frame));
+          onSocketOpen(ws);
         } catch (err) {
-          failStream(
-            new SahasraApiError({
-              code: 'PROTOCOL_ERROR',
-              message: `Failed to send WebSocket subscribe frame: ${err instanceof Error ? err.message : String(err)}`,
-              httpStatus: 502,
-              retryable: true,
-              cause: err,
-            }),
-          );
+          failStream(err);
         }
       };
 
@@ -486,7 +655,7 @@ export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<
         if (closed) {
           return;
         }
-        // Server closed the socket: preserve any already-buffered events in `queue`
+        // Server closed the socket: preserve any already-buffered frames in `queue`
         // so the consumer can finish draining them before receiving `done: true`.
         closed = true;
         detachListeners();
@@ -501,12 +670,12 @@ export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<
       ws.addEventListener('message', onMessage);
       ws.addEventListener('error', onError);
       ws.addEventListener('close', onClose);
-      options.signal?.addEventListener('abort', onAbort, { once: true });
+      signal?.addEventListener('abort', onAbort, { once: true });
 
       return {
-        next(): Promise<IteratorResult<DaemonEvent>> {
+        next(): Promise<IteratorResult<T>> {
           if (queue.length > 0) {
-            const item = queue.shift() as DaemonEvent;
+            const item = queue.shift() as T;
             return Promise.resolve({ value: item, done: false });
           }
 
@@ -520,16 +689,114 @@ export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<
             return Promise.resolve({ value: undefined, done: true });
           }
 
-          return new Promise<IteratorResult<DaemonEvent>>((resolve, reject) => {
+          return new Promise<IteratorResult<T>>((resolve, reject) => {
             waiters.push({ resolve, reject });
           });
         },
 
-        return(): Promise<IteratorResult<DaemonEvent>> {
+        return(): Promise<IteratorResult<T>> {
           teardownCleanly('consumer_closed');
           return Promise.resolve({ value: undefined, done: true });
         },
       };
     },
   };
+}
+
+/**
+ * Opens a WebSocket subscription to `sahasrad`'s `/v1/events` endpoint and yields
+ * validated {@link DaemonEvent} frames as an `AsyncIterable`.
+ *
+ * Cleanly closes the WebSocket and clears queued events/waiters on `break`,
+ * iterator `return()`, or `AbortSignal` cancellation without unhandled rejections.
+ */
+export function subscribeEvents(options: SubscribeEventsOptions): AsyncIterable<DaemonEvent> {
+  // Eagerly validate configuration/URL before returning the iterable.
+  const wsUrl = resolveEventsUrl(options);
+  const handIds = options.handIds ?? options.hand_ids;
+  const shouldSendSubscribe = options.topics !== undefined || handIds !== undefined;
+
+  return createJsonWebSocketIterable<DaemonEvent>({
+    wsUrl,
+    connectionOptions: {
+      bearerToken: options.bearerToken,
+      authTransport: options.authTransport,
+      headers: options.headers,
+      protocols: options.protocols,
+      webSocketFactory: options.webSocketFactory,
+    },
+    signal: options.signal,
+    parseMessage: parseDaemonEvent,
+    onSocketOpen: shouldSendSubscribe
+      ? (ws: WebSocket): void => {
+          const frame: EventSubscribeFrame = {
+            type: 'subscribe',
+            ...(options.topics !== undefined ? { topics: options.topics } : {}),
+            ...(handIds !== undefined ? { hand_ids: handIds } : {}),
+          };
+          try {
+            ws.send(JSON.stringify(frame));
+          } catch (err) {
+            throw new SahasraApiError({
+              code: 'PROTOCOL_ERROR',
+              message: `Failed to send WebSocket subscribe frame: ${err instanceof Error ? err.message : String(err)}`,
+              httpStatus: 502,
+              retryable: true,
+              cause: err,
+            });
+          }
+        }
+      : undefined,
+  });
+}
+
+/**
+ * Opens a WebSocket subscription to `sahasrad`'s `/v1/hands/{id}/stream` endpoint
+ * and yields validated {@link ScreencastWireFrame} messages as an `AsyncIterable`.
+ *
+ * Cleanly closes the WebSocket and clears queued frames/waiters on `break`,
+ * iterator `return()`, or `AbortSignal` cancellation without unhandled rejections.
+ *
+ * Note: Standard and Bun native `WebSocket` constructors do not support Unix Domain
+ * Sockets (`{ unix }`). Pass `baseUrl`/`url`, or supply a custom `webSocketFactory`
+ * to handle `{ unix: socketPath }`.
+ */
+export function subscribeScreencast(
+  handId: HandId,
+  options: SubscribeScreencastOptions,
+): AsyncIterable<ScreencastWireFrame> {
+  // Eagerly validate handId and transport/URL configuration before returning the iterable.
+  const wsUrl = resolveScreencastUrl(handId, options);
+  const hasNetworkTarget =
+    Boolean(options.url?.trim()) || Boolean(options.baseUrl?.trim());
+  const trimmedSocketPath = options.socketPath?.trim();
+
+  if (!hasNetworkTarget && trimmedSocketPath && !options.webSocketFactory) {
+    throw new SahasraApiError({
+      code: 'INVALID_CONFIG',
+      message:
+        'Screencast WebSocket streaming over Unix Domain Socket is not supported by standard or Bun native WebSocket clients',
+      httpStatus: 0,
+      retryable: false,
+      hint: 'Pass an HTTP/WS `baseUrl` (e.g. `http://127.0.0.1:8787`), an explicit `url`, or a custom `webSocketFactory` that handles `options.unix`.',
+      details: {
+        socket_path: trimmedSocketPath,
+        resolved_url: wsUrl.toString(),
+      },
+    });
+  }
+
+  return createJsonWebSocketIterable<ScreencastWireFrame>({
+    wsUrl,
+    connectionOptions: {
+      bearerToken: options.bearerToken,
+      authTransport: options.authTransport,
+      headers: options.headers,
+      protocols: options.protocols,
+      unix: !hasNetworkTarget && trimmedSocketPath ? trimmedSocketPath : undefined,
+      webSocketFactory: options.webSocketFactory,
+    },
+    signal: options.signal,
+    parseMessage: parseScreencastWireFrame,
+  });
 }

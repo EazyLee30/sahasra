@@ -805,7 +805,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.gates.find((g) => g.gateId === 'BG-03')?.status).toBe('SKIP');
       expect(report.gates.find((g) => g.gateId === 'BG-06')?.status).toBe('SKIP');
 
-      // BG-01 and BG-02 gracefully SKIP Eco metrics when daemon falls back to full engine
+      // BG-01 and BG-02 gracefully SKIP Eco & missing v0.2.0 Governor metrics on HTTP 404
       const bg01Mvp = report.gates.find((g) => g.gateId === 'BG-01');
       expect(bg01Mvp?.status).toBe('PASS');
       expect(bg01Mvp?.checks.find((c) => c.metric === 'eco_speedup_ratio')?.status).toBe('SKIP');
@@ -814,6 +814,22 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg02Mvp?.checks.find((c) => c.metric === 'eco_to_full_rss_ratio_pct')?.status).toBe(
         'SKIP',
       );
+      expect(bg02Mvp?.metrics['governor_overshoot_pct']).toBeUndefined();
+      expect(bg02Mvp?.metrics['governor_response_ms']).toBeUndefined();
+      expect(bg02Mvp?.checks.find((c) => c.metric === 'governor_overshoot_pct')?.status).toBe(
+        'SKIP',
+      );
+      expect(bg02Mvp?.checks.find((c) => c.metric === 'governor_response_ms')?.status).toBe('SKIP');
+
+      // BG-05 gracefully SKIPs focus_measured_fps on /stream 404 and falls back to /resume RTT on /input 404
+      const bg05Mvp = report.gates.find((g) => g.gateId === 'BG-05');
+      expect(bg05Mvp?.status).toBe('PASS');
+      expect(bg05Mvp?.metrics['focus_measured_fps']).toBeUndefined();
+      expect(bg05Mvp?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
+      expect(bg05Mvp?.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.note).toContain('/resume');
+      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.note).toContain('404');
 
       // BG-07 gracefully skips fail-closed when proxy endpoints return 404 while still measuring /v1/audit
       const bg07Mvp = report.gates.find((g) => g.gateId === 'BG-07');
@@ -1484,6 +1500,738 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         active.server.stop(true);
       }
       activeProxies.clear();
+      mockDaemon.stop(true);
+    }
+  });
+
+  test('end-to-end daemon mode measures v0.2.0-mvp BG-02 RAM Governor multi-hand eviction and BG-05 live Screencast WS FPS + /input RTT', async () => {
+    const daemonToken = 'daemon-v02-token-03';
+    const LIMIT_MB = 2048;
+
+    interface MockV02Hand {
+      handId: string;
+      name: string;
+      enclave: string;
+      state: 'running' | 'paused' | 'hibernated';
+      interactionMode: 'headless' | 'takeover';
+      url: string;
+      rssMb: number;
+      pid: number | null;
+      rev: number;
+    }
+
+    interface StreamWsState {
+      handId: string;
+      fpsTarget: number;
+      seq: number;
+      timer?: ReturnType<typeof setInterval>;
+    }
+
+    const activeHands = new Map<string, MockV02Hand>();
+    const openTimers = new Set<ReturnType<typeof setInterval>>();
+    let handSeq = 0;
+
+    let govStatusCalls = 0;
+    const govEnforceCalls: Array<{
+      dry_run?: boolean;
+      force_target_mb?: number;
+      evicted_hands: string[];
+    }> = [];
+    const observedInputs: Array<{ handId: string; kind: string; event: string }> = [];
+    const observedStreams: Array<{
+      handId: string;
+      fps: string | null;
+      quality: string | null;
+      auth: string | null;
+    }> = [];
+    let streamClosedCount = 0;
+
+    const toHandSummary = (hand: MockV02Hand) => ({
+      hand_id: hand.handId,
+      name: hand.name,
+      enclave: hand.enclave,
+      kind: 'browser' as const,
+      engine_mode: 'full' as const,
+      engine: 'chromium' as const,
+      interaction_mode: hand.interactionMode,
+      state: hand.state,
+      url: hand.url,
+      title: 'Fixture Page',
+      rss_mb: hand.rssMb,
+      pid: hand.pid,
+      snapshot_rev: hand.rev,
+      created_at: '2026-12-02T12:00:00.000Z',
+      updated_at: '2026-12-02T12:00:00.000Z',
+    });
+
+    const computeGovernorSnapshot = () => {
+      let usedMb = 0;
+      let runningCount = 0;
+      let hibernatedCount = 0;
+      const runningIds: string[] = [];
+      for (const h of activeHands.values()) {
+        if (h.state === 'hibernated') {
+          hibernatedCount += 1;
+        } else {
+          runningCount += 1;
+          usedMb += h.rssMb;
+          runningIds.push(h.handId);
+        }
+      }
+      const utilizationPct = Number(((usedMb / LIMIT_MB) * 100).toFixed(2));
+      const overshootPct = runningCount >= 2 ? 3.5 : 0;
+      const watermark: 'normal' | 'warn' | 'critical' =
+        runningCount >= 2 ? 'critical' : runningCount === 1 ? 'warn' : 'normal';
+      return {
+        watermark,
+        used_mb: usedMb,
+        limit_mb: LIMIT_MB,
+        utilization_pct: utilizationPct,
+        overshoot_pct: overshootPct,
+        active_hands: runningCount,
+        hibernated_hands: hibernatedCount,
+        recommended_evictions: runningIds.slice(0, Math.max(0, runningIds.length - 1)),
+      };
+    };
+
+    const handleHttpV02 = async (req: Request, url: URL): Promise<Response> => {
+      const wrap = <T>(data: T, status = 200) =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data,
+            error: null,
+            meta: { request_id: 'req_mock_v02' },
+          }),
+          { status, headers: { 'content-type': 'application/json' } },
+        );
+
+      if (req.method === 'GET' && url.pathname === '/v1/health') {
+        const gov = computeGovernorSnapshot();
+        return wrap({
+          status: 'ok',
+          version: '0.2.0-mvp-mock',
+          pid: 9999,
+          uptime_secs: 60,
+          edition: 'community',
+          active_hands: gov.active_hands,
+          total_rss_mb: 120 + gov.used_mb,
+          max_ram_mb: LIMIT_MB,
+          socket_path: '/tmp/mock-v02.sock',
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/hands') {
+        const body = (await req.json()) as {
+          name: string;
+          enclave?: string;
+          url?: string;
+          engine_mode?: 'full' | 'eco';
+        };
+        handSeq += 1;
+        const handId = `h${handSeq}`;
+        const hand: MockV02Hand = {
+          handId,
+          name: body.name,
+          enclave: body.enclave ?? 'default',
+          state: 'running',
+          interactionMode: 'headless',
+          url: body.url ?? 'about:blank',
+          rssMb: 160,
+          pid: 30000 + handSeq,
+          rev: 1,
+        };
+        activeHands.set(handId, hand);
+        return wrap(toHandSummary(hand), 201);
+      }
+
+      if (
+        req.method === 'GET' &&
+        url.pathname.startsWith('/v1/hands/') &&
+        !url.pathname.slice('/v1/hands/'.length).includes('/')
+      ) {
+        const handId = url.pathname.slice('/v1/hands/'.length);
+        const hand = activeHands.get(handId);
+        if (hand) {
+          return wrap(toHandSummary(hand));
+        }
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/snapshot')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/snapshot'.length);
+        const hand = activeHands.get(handId);
+        const fixture = getFixturePage('high-dom-stress');
+        return wrap({
+          hand_id: handId,
+          rev: hand?.rev ?? 1,
+          url: hand?.url ?? 'http://127.0.0.1/stress',
+          title: fixture.title,
+          changed: true,
+          mode: 'full',
+          nodes: fixture.interactiveNodes.map((n) => ({
+            handle: n.handle,
+            role: n.role,
+            name: n.name,
+            value: n.value ?? null,
+            focusable: n.focusable,
+          })),
+          removed_handles: [],
+          text: fixture.compactSnapshotText,
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/takeover')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/takeover'.length);
+        const hand = activeHands.get(handId);
+        if (hand) {
+          hand.state = 'paused';
+          hand.interactionMode = 'takeover';
+        }
+        return wrap(
+          hand
+            ? toHandSummary(hand)
+            : {
+                hand_id: handId,
+                name: handId,
+                enclave: 'default',
+                kind: 'browser',
+                engine_mode: 'full',
+                engine: 'chromium',
+                interaction_mode: 'takeover',
+                state: 'paused',
+                url: null,
+                title: 'Takeover',
+                rss_mb: 160,
+                pid: 30001,
+                snapshot_rev: 1,
+                created_at: '2026-12-02T12:00:00.000Z',
+                updated_at: '2026-12-02T12:00:00.000Z',
+              },
+        );
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/input')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/input'.length);
+        const body = (await req.json()) as { kind: 'pointer' | 'key'; event: string };
+        observedInputs.push({ handId, kind: body.kind, event: body.event });
+        return wrap({
+          hand_id: handId,
+          accepted: true,
+          kind: body.kind,
+          rtt_ms: body.kind === 'pointer' ? 2.6 : 1.9,
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/resume')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/resume'.length);
+        const hand = activeHands.get(handId);
+        if (hand) {
+          hand.state = 'running';
+          hand.interactionMode = 'headless';
+          hand.rev += 1;
+        }
+        return wrap(
+          hand
+            ? toHandSummary(hand)
+            : {
+                hand_id: handId,
+                name: handId,
+                enclave: 'default',
+                kind: 'browser',
+                engine_mode: 'full',
+                engine: 'chromium',
+                interaction_mode: 'headless',
+                state: 'running',
+                url: null,
+                title: 'Resumed',
+                rss_mb: 160,
+                pid: 30001,
+                snapshot_rev: 2,
+                created_at: '2026-12-02T12:00:00.000Z',
+                updated_at: '2026-12-02T12:00:00.000Z',
+              },
+        );
+      }
+
+      if (req.method === 'DELETE' && url.pathname.startsWith('/v1/hands/')) {
+        const handId = url.pathname.slice('/v1/hands/'.length);
+        const hand = activeHands.get(handId);
+        activeHands.delete(handId);
+        return wrap({
+          hand_id: handId,
+          state: 'closed',
+          closed: true,
+          freed_rss_mb: hand?.rssMb ?? 0,
+        });
+      }
+
+      if (req.method === 'GET' && url.pathname === '/v1/governor/status') {
+        govStatusCalls += 1;
+        return wrap(computeGovernorSnapshot());
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/governor/enforce') {
+        const body = (await req.json().catch(() => ({}))) as {
+          dry_run?: boolean;
+          force_target_mb?: number;
+        };
+        const dryRun = body.dry_run === true;
+        const before = computeGovernorSnapshot();
+        const targetMb = body.force_target_mb ?? LIMIT_MB;
+        const evictedHands: string[] = [];
+
+        if (dryRun) {
+          if (before.used_mb > targetMb) {
+            evictedHands.push(...before.recommended_evictions);
+          }
+        } else {
+          let remainingMb = before.used_mb;
+          for (const h of activeHands.values()) {
+            if (h.state === 'hibernated') {
+              continue;
+            }
+            if (remainingMb <= targetMb) {
+              break;
+            }
+            remainingMb -= h.rssMb;
+            h.state = 'hibernated';
+            h.rssMb = 0;
+            h.pid = null;
+            evictedHands.push(h.handId);
+          }
+        }
+
+        const after = computeGovernorSnapshot();
+        govEnforceCalls.push({
+          dry_run: body.dry_run,
+          force_target_mb: body.force_target_mb,
+          evicted_hands: evictedHands,
+        });
+
+        return wrap({
+          watermark_before: before.watermark,
+          watermark_after: dryRun ? before.watermark : after.watermark,
+          used_mb_before: before.used_mb,
+          used_mb_after: dryRun ? before.used_mb : after.used_mb,
+          limit_mb: LIMIT_MB,
+          overshoot_pct: dryRun ? before.overshoot_pct : after.overshoot_pct,
+          evicted_hands: evictedHands,
+          enforcement_ms: dryRun ? 3.2 : 14.5,
+          dry_run: dryRun,
+        });
+      }
+
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: 'HAND_NOT_FOUND', message: `not found: ${url.pathname}`, retryable: false },
+        }),
+        { status: 404, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const mockDaemon = Bun.serve<StreamWsState>({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/stream')
+        ) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/stream'.length),
+          );
+          const fpsParam = url.searchParams.get('fps');
+          const qualityParam = url.searchParams.get('quality');
+          observedStreams.push({
+            handId,
+            fps: fpsParam,
+            quality: qualityParam,
+            auth: req.headers.get('authorization'),
+          });
+          const fpsNum = Number(fpsParam ?? '24');
+          const upgraded = srv.upgrade<StreamWsState>(req, {
+            data: {
+              handId,
+              fpsTarget: Number.isFinite(fpsNum) ? fpsNum : 24,
+              seq: 0,
+            },
+          });
+          if (upgraded) {
+            return undefined;
+          }
+          return new Response('upgrade failed', { status: 400 });
+        }
+
+        return handleHttpV02(req, url);
+      },
+      websocket: {
+        open(ws) {
+          const emitFrame = () => {
+            ws.data.seq += 1;
+            ws.send(
+              JSON.stringify({
+                hand_id: ws.data.handId,
+                seq: ws.data.seq,
+                format: 'jpeg',
+                data_base64: btoa(`live-frame-${ws.data.seq}`),
+                width: 1280,
+                height: 720,
+                timestamp_ms: Date.now(),
+                fps_target: ws.data.fpsTarget,
+              }),
+            );
+          };
+          emitFrame();
+          const timer = setInterval(emitFrame, 28);
+          ws.data.timer = timer;
+          openTimers.add(timer);
+        },
+        close(ws) {
+          streamClosedCount += 1;
+          if (ws.data.timer !== undefined) {
+            clearInterval(ws.data.timer);
+            openTimers.delete(ws.data.timer);
+            ws.data.timer = undefined;
+          }
+        },
+      },
+    });
+
+    try {
+      const report = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-02', 'BG-05'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        bearerToken: daemonToken,
+        warmupRounds: 1,
+        sampleRounds: 2,
+      });
+
+      expect(report.mode).toBe('live-daemon');
+      expect(report.gates).toHaveLength(2);
+      expect(report.summary.failed).toBe(0);
+      expect(report.summary.passed).toBe(2);
+      expect(report.summary.overallStatus).toBe('PASS');
+
+      // BG-02: RAM Governor status + dry-run + real multi-hand LRU eviction
+      const bg02 = report.gates.find((g) => g.gateId === 'BG-02');
+      expect(bg02?.status).toBe('PASS');
+      expect(bg02?.metrics['governor_overshoot_pct']?.value).toBe(3.5);
+      expect(bg02?.metrics['governor_overshoot_pct']?.unit).toBe('%');
+      expect(bg02?.metrics['governor_overshoot_pct']?.note).toContain('evicted_hands=[');
+      expect(bg02?.checks.find((c) => c.metric === 'governor_overshoot_pct')?.status).toBe('PASS');
+
+      expect(bg02?.metrics['governor_response_ms']?.value).toBeGreaterThanOrEqual(13.9);
+      expect(bg02?.metrics['governor_response_ms']?.value).toBeLessThan(5000);
+      expect(bg02?.metrics['governor_response_ms']?.note).toContain('3.2 ms reported');
+      expect(bg02?.metrics['governor_response_ms']?.note).toContain('14.5 ms reported');
+      expect(bg02?.metrics['governor_response_ms']?.samples).toBe(2);
+      expect(bg02?.checks.find((c) => c.metric === 'governor_response_ms')?.status).toBe('PASS');
+
+      expect(govStatusCalls).toBeGreaterThanOrEqual(2);
+      expect(govEnforceCalls).toHaveLength(2);
+      expect(govEnforceCalls[0]?.dry_run).toBe(true);
+      expect(govEnforceCalls[1]?.dry_run).toBe(false);
+      expect(govEnforceCalls[1]?.force_target_mb).toBe(160);
+      expect(govEnforceCalls[1]?.evicted_hands.length).toBeGreaterThanOrEqual(1);
+
+      // BG-05: Live WS /v1/hands/{id}/stream FPS + POST /v1/hands/{id}/input RTT
+      const bg05 = report.gates.find((g) => g.gateId === 'BG-05');
+      expect(bg05?.status).toBe('PASS');
+      expect(bg05?.metrics['takeover_ttff_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05?.metrics['focus_measured_fps']?.value).toBeGreaterThanOrEqual(20);
+      expect(bg05?.metrics['focus_measured_fps']?.samples).toBeGreaterThanOrEqual(8);
+      expect(bg05?.metrics['focus_measured_fps']?.note).toContain('/stream');
+      expect(bg05?.metrics['focus_measured_fps']?.note).toContain('1280x720');
+      expect(bg05?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('PASS');
+
+      expect(bg05?.metrics['input_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('POST /v1/hands/{id}/input');
+      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('server-reported rtt_ms');
+      expect(bg05?.metrics['input_rtt_p95_ms']?.note).not.toContain('/resume');
+      expect(bg05?.checks.find((c) => c.metric === 'input_rtt_p95_ms')?.status).toBe('PASS');
+
+      // grid6_desk_cpu_pct remains honestly SKIP per §4.1 Iron Rule
+      expect(bg05?.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05?.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+
+      // Verify WS query params, Bearer auth, input payload variety, and cleanup
+      expect(observedStreams).toHaveLength(1);
+      expect(observedStreams[0]?.fps).toBe('24');
+      expect(observedStreams[0]?.quality).toBe('70');
+      expect(observedStreams[0]?.auth).toBe(`Bearer ${daemonToken}`);
+      expect(observedInputs.length).toBe(3);
+      expect(observedInputs.some((i) => i.kind === 'pointer')).toBe(true);
+      expect(observedInputs.some((i) => i.kind === 'key')).toBe(true);
+      expect(activeHands.size).toBe(0);
+
+      await Bun.sleep(30);
+      expect(streamClosedCount).toBeGreaterThanOrEqual(1);
+    } finally {
+      for (const timer of openTimers) {
+        clearInterval(timer);
+      }
+      openTimers.clear();
+      mockDaemon.stop(true);
+    }
+  });
+
+  test('end-to-end daemon mode degrades BG-02 governor & BG-05 stream/input to SKIP and /resume fallback on HTTP 404 and 0-frame WS', async () => {
+    let streamMode: '404' | 'zero_frames' = '404';
+    let inputAttempts = 0;
+    let govStatusAttempts = 0;
+    let handSeq = 0;
+    const activeHands = new Set<string>();
+
+    const handleHttpDegrade = async (req: Request, url: URL): Promise<Response> => {
+      const wrap = <T>(data: T, status = 200) =>
+        new Response(
+          JSON.stringify({
+            ok: true,
+            data,
+            error: null,
+            meta: { request_id: 'req_mock_degrade' },
+          }),
+          { status, headers: { 'content-type': 'application/json' } },
+        );
+
+      if (req.method === 'GET' && url.pathname === '/v1/health') {
+        return wrap({
+          status: 'ok',
+          version: '0.1.0-legacy',
+          pid: 9999,
+          uptime_secs: 15,
+          edition: 'community',
+          active_hands: activeHands.size,
+          total_rss_mb: 120 + activeHands.size * 150,
+          max_ram_mb: 2048,
+          socket_path: '/tmp/mock-legacy.sock',
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/v1/hands') {
+        const body = (await req.json()) as { name: string; url?: string };
+        handSeq += 1;
+        const handId = `hl${handSeq}`;
+        activeHands.add(handId);
+        return wrap(
+          {
+            hand_id: handId,
+            name: body.name,
+            enclave: 'default',
+            kind: 'browser',
+            engine_mode: 'full',
+            engine: 'chromium',
+            interaction_mode: 'headless',
+            state: 'running',
+            url: body.url ?? 'about:blank',
+            title: 'Legacy Page',
+            rss_mb: 150,
+            pid: 40000 + handSeq,
+            snapshot_rev: 1,
+            created_at: '2026-12-02T12:00:00.000Z',
+            updated_at: '2026-12-02T12:00:00.000Z',
+          },
+          201,
+        );
+      }
+
+      if (
+        req.method === 'GET' &&
+        url.pathname.startsWith('/v1/hands/') &&
+        !url.pathname.slice('/v1/hands/'.length).includes('/')
+      ) {
+        const handId = url.pathname.slice('/v1/hands/'.length);
+        return wrap({
+          hand_id: handId,
+          name: handId,
+          enclave: 'default',
+          kind: 'browser',
+          engine_mode: 'full',
+          engine: 'chromium',
+          interaction_mode: 'headless',
+          state: 'running',
+          url: 'http://127.0.0.1/stress',
+          title: 'Legacy Page',
+          rss_mb: 150,
+          pid: 40001,
+          snapshot_rev: 1,
+          created_at: '2026-12-02T12:00:00.000Z',
+          updated_at: '2026-12-02T12:00:00.000Z',
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/snapshot')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/snapshot'.length);
+        const fixture = getFixturePage('high-dom-stress');
+        return wrap({
+          hand_id: handId,
+          rev: 1,
+          url: 'http://127.0.0.1/stress',
+          title: fixture.title,
+          changed: true,
+          mode: 'full',
+          nodes: [],
+          removed_handles: [],
+          text: fixture.compactSnapshotText,
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/takeover')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/takeover'.length);
+        return wrap({
+          hand_id: handId,
+          name: handId,
+          enclave: 'default',
+          kind: 'browser',
+          engine_mode: 'full',
+          engine: 'chromium',
+          interaction_mode: 'takeover',
+          state: 'paused',
+          url: 'http://127.0.0.1/spa',
+          title: 'Takeover',
+          rss_mb: 150,
+          pid: 40001,
+          snapshot_rev: 1,
+          created_at: '2026-12-02T12:00:00.000Z',
+          updated_at: '2026-12-02T12:00:00.000Z',
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/resume')) {
+        const handId = url.pathname.slice('/v1/hands/'.length, -'/resume'.length);
+        return wrap({
+          hand_id: handId,
+          name: handId,
+          enclave: 'default',
+          kind: 'browser',
+          engine_mode: 'full',
+          engine: 'chromium',
+          interaction_mode: 'headless',
+          state: 'running',
+          url: 'http://127.0.0.1/spa',
+          title: 'Resumed',
+          rss_mb: 150,
+          pid: 40001,
+          snapshot_rev: 2,
+          created_at: '2026-12-02T12:00:00.000Z',
+          updated_at: '2026-12-02T12:00:00.000Z',
+        });
+      }
+
+      if (req.method === 'DELETE' && url.pathname.startsWith('/v1/hands/')) {
+        const handId = url.pathname.slice('/v1/hands/'.length);
+        activeHands.delete(handId);
+        return wrap({ hand_id: handId, state: 'closed', closed: true, freed_rss_mb: 150 });
+      }
+
+      if (req.method === 'POST' && url.pathname.endsWith('/input')) {
+        inputAttempts += 1;
+      }
+      if (url.pathname.startsWith('/v1/governor/')) {
+        govStatusAttempts += 1;
+      }
+
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: 'HAND_NOT_FOUND', message: `not implemented: ${url.pathname}`, retryable: false },
+        }),
+        { status: 404, headers: { 'content-type': 'application/json' } },
+      );
+    };
+
+    const mockDaemon = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req, srv) {
+        const url = new URL(req.url);
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/stream')
+        ) {
+          if (streamMode === 'zero_frames') {
+            if (srv.upgrade(req)) {
+              return undefined;
+            }
+          }
+          return new Response(
+            JSON.stringify({
+              ok: false,
+              data: null,
+              error: { code: 'HAND_NOT_FOUND', message: 'stream not supported', retryable: false },
+            }),
+            { status: 404, headers: { 'content-type': 'application/json' } },
+          );
+        }
+
+        return handleHttpDegrade(req, url);
+      },
+      websocket: {
+        open() {
+          // Intentionally emit 0 frames in zero_frames mode to test §4.1 Iron Rule SKIP behavior.
+        },
+      },
+    });
+
+    try {
+      // Sub-case 1: /v1/governor/*, /input, and /stream all return HTTP 404
+      streamMode = '404';
+      const report404 = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-02', 'BG-05'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 1,
+        sampleRounds: 2,
+      });
+
+      const bg02 = report404.gates.find((g) => g.gateId === 'BG-02');
+      expect(bg02?.status).toBe('PASS');
+      expect(bg02?.metrics['single_hand_delta_rss_mb']?.value).toBe(150);
+      expect(bg02?.metrics['governor_overshoot_pct']).toBeUndefined();
+      expect(bg02?.metrics['governor_response_ms']).toBeUndefined();
+      expect(bg02?.checks.find((c) => c.metric === 'governor_overshoot_pct')?.status).toBe('SKIP');
+      expect(bg02?.checks.find((c) => c.metric === 'governor_response_ms')?.status).toBe('SKIP');
+      expect(bg02?.notes.some((n) => n.includes('/v1/governor/*') && n.includes('404'))).toBe(true);
+      expect(govStatusAttempts).toBe(1);
+
+      const bg05 = report404.gates.find((g) => g.gateId === 'BG-05');
+      expect(bg05?.status).toBe('PASS');
+      expect(bg05?.metrics['focus_measured_fps']).toBeUndefined();
+      expect(bg05?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
+      expect(bg05?.notes.some((n) => n.includes('focus_measured_fps left SKIP'))).toBe(true);
+      expect(bg05?.metrics['input_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('POST /v1/hands/{id}/resume');
+      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('HTTP 404');
+      // After the first 404 on /input, probing is disabled for remaining rounds.
+      expect(inputAttempts).toBe(1);
+      expect(activeHands.size).toBe(0);
+
+      // Sub-case 2: /stream upgrades cleanly to WS but emits 0 frames during the 500ms window
+      streamMode = 'zero_frames';
+      const reportZeroFrames = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-05'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+      });
+
+      const bg05Zero = reportZeroFrames.gates.find((g) => g.gateId === 'BG-05');
+      expect(bg05Zero?.status).toBe('PASS');
+      expect(bg05Zero?.metrics['focus_measured_fps']).toBeUndefined();
+      expect(bg05Zero?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
+      expect(bg05Zero?.notes.some((n) => n.includes('yielded 0 frames'))).toBe(true);
+      expect(activeHands.size).toBe(0);
+    } finally {
       mockDaemon.stop(true);
     }
   });
