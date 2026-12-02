@@ -1,0 +1,46 @@
+{
+    "##": [
+        "PLACEHOLDER CHECKSUMS: The 64-zero SHA-256 digests below are valid-format placeholders.",
+        "Release automation or Scoop checkver replaces them from checksums-sha256.txt prior to bucket release:",
+        "https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/checksums-sha256.txt"
+    ],
+    "version": "0.1.0",
+    "description": "Local-first multi-engine AI browser runtime and control plane (sahasra CLI and sahasrad daemon).",
+    "homepage": "https://github.com/EazyLee30/sahasra",
+    "license": "Apache-2.0",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-v0.1.0-windows-x86_64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        },
+        "arm64": {
+            "url": "https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-v0.1.0-windows-aarch64.zip",
+            "hash": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+    },
+    "bin": [
+        "sahasra.exe",
+        "sahasrad.exe"
+    ],
+    "checkver": {
+        "github": "https://github.com/EazyLee30/sahasra"
+    },
+    "autoupdate": {
+        "architecture": {
+            "64bit": {
+                "url": "https://github.com/EazyLee30/sahasra/releases/download/v$version/sahasra-v$version-windows-x86_64.zip"
+            },
+            "arm64": {
+                "url": "https://github.com/EazyLee30/sahasra/releases/download/v$version/sahasra-v$version-windows-aarch64.zip"
+            }
+        },
+        "hash": {
+            "url": "$baseurl/checksums-sha256.txt"
+        }
+    },
+    "notes": [
+        "Sahasra stores local runtime state, SQLite WAL state.db, config.toml, and isolated Enclaves under %USERPROFILE%\\.sahasra (override with SAHASRA_HOME).",
+        "sahasrad is local-first and never opens a public TCP port by default; keep %USERPROFILE%\\.sahasra ACLs restricted to your Windows user account.",
+        "Run 'sahasra start' to launch the local runtime supervisor, 'sahasra status' to verify health, or 'sahasra mcp' to bridge external MCP clients."
+    ]
+}

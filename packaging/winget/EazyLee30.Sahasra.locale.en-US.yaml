@@ -1,0 +1,41 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
+# Winget default locale (en-US) manifest for Sahasra
+
+PackageIdentifier: EazyLee30.Sahasra
+PackageVersion: 0.1.0
+PackageLocale: en-US
+Publisher: Eazy Lee
+PublisherUrl: https://github.com/EazyLee30
+PublisherSupportUrl: https://github.com/EazyLee30/sahasra/issues
+Author: Eazy Lee
+PackageName: Sahasra
+PackageUrl: https://github.com/EazyLee30/sahasra
+License: Apache-2.0
+LicenseUrl: https://github.com/EazyLee30/sahasra/blob/main/LICENSE
+Copyright: Copyright (c) Eazy Lee
+ShortDescription: Local-first multi-engine AI browser runtime, control plane daemon, and Swarm Control Deck.
+Description: |-
+  Sahasra is a local-first agent browser runtime and control plane written in Rust.
+  It provides external coding and automation agents (such as Claude Code, Codex,
+  OpenClaw, and custom MCP clients) with a shared local execution layer for isolated
+  Browser Hands, CLI Hands, parallel swarms, and zero-restart human takeover.
+
+  This package distributes the sahasra CLI/TUI/MCP bridge, the sahasrad local
+  runtime supervisor daemon, and the Sahasra Desk (Tauri v2) Swarm Control Deck.
+  Local runtime state, SQLite WAL storage, and Enclave profiles are stored under
+  %USERPROFILE%\.sahasra with zero default public TCP exposure.
+Moniker: sahasra
+Tags:
+  - ai
+  - agent
+  - automation
+  - browser
+  - cli
+  - daemon
+  - mcp
+  - rust
+  - swarm
+  - tauri
+ReleaseNotesUrl: https://github.com/EazyLee30/sahasra/releases/tag/v0.1.0
+ManifestType: defaultLocale
+ManifestVersion: 1.6.0

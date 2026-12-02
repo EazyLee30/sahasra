@@ -56,6 +56,111 @@ assert_contains() {
   esac
 }
 
+WORKSPACE_VERSION=""
+YAML_PARSER_ENGINE=""
+
+read_workspace_version() {
+  if [ -n "${WORKSPACE_VERSION}" ]; then
+    printf '%s' "${WORKSPACE_VERSION}"
+    return 0
+  fi
+
+  WORKSPACE_VERSION="$(python3 -c '
+import re
+import sys
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:
+    tomllib = None
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    text = fh.read()
+
+ver = None
+if tomllib is not None:
+    data = tomllib.loads(text)
+    ws = data.get("workspace")
+    if isinstance(ws, dict):
+        pkg = ws.get("package")
+        if isinstance(pkg, dict):
+            ver = pkg.get("version")
+else:
+    in_ws_pkg = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_ws_pkg = (line == "[workspace.package]")
+            continue
+        if in_ws_pkg:
+            m = re.match(r"^version\s*=\s*\"([^\"]+)\"", line)
+            if m:
+                ver = m.group(1).strip()
+                break
+
+if not isinstance(ver, str) or not ver.strip():
+    raise SystemExit("could not determine [workspace.package].version from Cargo.toml")
+print(ver.strip())
+' "${REPO_ROOT}/Cargo.toml")"
+  printf '%s' "${WORKSPACE_VERSION}"
+}
+
+# Portable YAML -> JSON loader: prefers Ruby Psych, falls back to Python PyYAML.
+# Exit codes: 0 = parsed ok, 1 = parse error, 2 = no YAML parser available.
+parse_yaml_to_json() {
+  local yaml_path="$1"
+  local json_out="$2"
+  YAML_PARSER_ENGINE=""
+
+  if command -v ruby >/dev/null 2>&1; then
+    YAML_PARSER_ENGINE="Ruby Psych"
+    if ruby -ryaml -rjson -e '
+data = YAML.load_file(ARGV[0])
+File.write(ARGV[1], JSON.generate(data))
+' "${yaml_path}" "${json_out}"; then
+      return 0
+    else
+      return 1
+    fi
+  fi
+
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import yaml' >/dev/null 2>&1; then
+    YAML_PARSER_ENGINE="Python PyYAML"
+    if python3 -c '
+import json
+import sys
+import yaml
+
+def normalize(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if isinstance(k, bool):
+                key = "true" if k else "false"
+            else:
+                key = str(k)
+            out[key] = normalize(v)
+        return out
+    if isinstance(obj, list):
+        return [normalize(x) for x in obj]
+    return obj
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = yaml.safe_load(fh)
+with open(sys.argv[2], "w", encoding="utf-8") as out_fh:
+    json.dump(normalize(data), out_fh, default=str)
+' "${yaml_path}" "${json_out}"; then
+      return 0
+    else
+      return 1
+    fi
+  fi
+
+  return 2
+}
+
 # ------------------------------------------------------------------------------
 # 1. Shell script syntax (bash -n) & executable bits (-x)
 # ------------------------------------------------------------------------------
@@ -87,6 +192,7 @@ test_shell_scripts() {
 
   for rel_path in \
     "scripts/install.sh" \
+    "scripts/notarize-macos.sh" \
     "scripts/verify-workspace.sh" \
     "scripts/release-check.sh" \
     "scripts/tests/test_packaging.sh"
@@ -570,6 +676,32 @@ for kw in ("docker", "launchd", "systemd", "homebrew", "scripts/"):
   else
     fail "packaging/README.md content check failed"
   fi
+
+  if python3 -c '
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    raw = fh.read()
+text = raw.lower()
+
+required_refs = [
+    ("winget", "winget"),
+    ("packaging/winget/", "packaging/winget/"),
+    ("scoop", "scoop"),
+    ("packaging/scoop/sahasra.json", "packaging/scoop/sahasra.json"),
+    ("install.ps1", "install.ps1"),
+    ("packaging/macos/", "packaging/macos/"),
+    ("entitlements.plist", "entitlements.plist"),
+    ("notarize-macos.sh", "notarize-macos.sh"),
+    (".github/workflows/release.yml", ".github/workflows/release.yml"),
+]
+for label, needle in required_refs:
+    assert needle in text, "packaging/README.md missing Phase 7 reference to %s" % (label,)
+' "${readme}"; then
+    pass "packaging/README.md indexes Winget, Scoop, install.ps1, macOS notarization, and release.yml"
+  else
+    fail "packaging/README.md Phase 7 index check failed"
+  fi
 }
 
 # ------------------------------------------------------------------------------
@@ -865,6 +997,718 @@ assert ident == "dev.sahasra.desk", "expected CFBundleIdentifier=dev.sahasra.des
   fi
 }
 
+# ------------------------------------------------------------------------------
+# 10. packaging/winget/** (Winget 1.6.0 multi-file manifests)
+# ------------------------------------------------------------------------------
+test_winget_manifests() {
+  local ver_yaml="${REPO_ROOT}/packaging/winget/EazyLee30.Sahasra.yaml"
+  local inst_yaml="${REPO_ROOT}/packaging/winget/EazyLee30.Sahasra.installer.yaml"
+  local loc_yaml="${REPO_ROOT}/packaging/winget/EazyLee30.Sahasra.locale.en-US.yaml"
+
+  assert_file_nonempty "Winget version manifest" "packaging/winget/EazyLee30.Sahasra.yaml"
+  assert_file_nonempty "Winget installer manifest" "packaging/winget/EazyLee30.Sahasra.installer.yaml"
+  assert_file_nonempty "Winget locale manifest" "packaging/winget/EazyLee30.Sahasra.locale.en-US.yaml"
+
+  if [ ! -f "${ver_yaml}" ] || [ ! -f "${inst_yaml}" ] || [ ! -f "${loc_yaml}" ]; then
+    return 0
+  fi
+
+  local ver_json="${TEST_TMP}/winget-version.json"
+  local inst_json="${TEST_TMP}/winget-installer.json"
+  local loc_json="${TEST_TMP}/winget-locale.json"
+  local all_parsed=1
+  local pair yaml_file json_file label rc
+
+  for pair in \
+    "Winget version manifest|${ver_yaml}|${ver_json}" \
+    "Winget installer manifest|${inst_yaml}|${inst_json}" \
+    "Winget locale manifest|${loc_yaml}|${loc_json}"
+  do
+    label="${pair%%|*}"
+    pair="${pair#*|}"
+    yaml_file="${pair%%|*}"
+    json_file="${pair#*|}"
+
+    rc=0
+    parse_yaml_to_json "${yaml_file}" "${json_file}" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+      pass "${label} passes ${YAML_PARSER_ENGINE} YAML parse"
+    elif [ "${rc}" -eq 2 ]; then
+      skip "${label} YAML parse" "neither ruby nor python3 PyYAML is available"
+      all_parsed=0
+    else
+      fail "${label} failed ${YAML_PARSER_ENGINE} YAML parse"
+      all_parsed=0
+    fi
+  done
+
+  if [ "${all_parsed}" -ne 1 ]; then
+    return 0
+  fi
+
+  local cargo_ver=""
+  if ! cargo_ver="$(read_workspace_version)"; then
+    fail "Winget version alignment: could not read workspace version from Cargo.toml"
+    return 0
+  fi
+
+  if python3 -c '
+import json
+import re
+import sys
+
+ver_path, inst_path, loc_path, cargo_ver = sys.argv[1:5]
+with open(ver_path, "r", encoding="utf-8") as fh:
+    ver_doc = json.load(fh)
+with open(inst_path, "r", encoding="utf-8") as fh:
+    inst_doc = json.load(fh)
+with open(loc_path, "r", encoding="utf-8") as fh:
+    loc_doc = json.load(fh)
+
+assert cargo_ver == "0.1.0", "expected Cargo.toml workspace version 0.1.0, got %r" % (cargo_ver,)
+
+for name, doc in (("version", ver_doc), ("installer", inst_doc), ("locale", loc_doc)):
+    assert isinstance(doc, dict), "%s manifest must be a YAML mapping" % (name,)
+    assert str(doc.get("ManifestVersion")) == "1.6.0", "%s ManifestVersion != 1.6.0: %r" % (name, doc.get("ManifestVersion"))
+    assert doc.get("PackageIdentifier") == "EazyLee30.Sahasra", "%s PackageIdentifier mismatch: %r" % (name, doc.get("PackageIdentifier"))
+    assert str(doc.get("PackageVersion")) == cargo_ver, "%s PackageVersion (%r) != Cargo.toml (%r)" % (name, doc.get("PackageVersion"), cargo_ver)
+
+assert ver_doc.get("ManifestType") == "version", "unexpected version ManifestType: %r" % (ver_doc.get("ManifestType"),)
+assert ver_doc.get("DefaultLocale") == "en-US", "unexpected DefaultLocale: %r" % (ver_doc.get("DefaultLocale"),)
+
+assert inst_doc.get("ManifestType") == "installer", "unexpected installer ManifestType: %r" % (inst_doc.get("ManifestType"),)
+assert inst_doc.get("MinimumOSVersion"), "installer manifest missing MinimumOSVersion"
+installers = inst_doc.get("Installers")
+assert isinstance(installers, list) and len(installers) >= 4, "Installers must be a non-empty list with x64 & arm64 entries"
+
+sha_re = re.compile(r"^[0-9A-Fa-f]{64}$")
+tag_prefix = "https://github.com/EazyLee30/sahasra/releases/download/v%s/" % (cargo_ver,)
+
+zip_arches = set()
+msi_arches = set()
+nullsoft_arches = set()
+
+for idx, entry in enumerate(installers):
+    assert isinstance(entry, dict), "Installers[%d] must be a mapping" % (idx,)
+    arch = entry.get("Architecture")
+    itype = entry.get("InstallerType")
+    url = entry.get("InstallerUrl", "")
+    sha = entry.get("InstallerSha256")
+
+    assert isinstance(url, str) and url.startswith(tag_prefix), (
+        "Installers[%d] InstallerUrl must target %s, got %r" % (idx, tag_prefix, url)
+    )
+    assert isinstance(sha, str) and sha_re.match(sha), (
+        "Installers[%d] InstallerSha256 must be a 64-hex string, got %r" % (idx, sha)
+    )
+
+    if itype == "zip":
+        zip_arches.add(arch)
+        assert entry.get("NestedInstallerType") == "portable", (
+            "zip installer (%s) must set NestedInstallerType=portable" % (arch,)
+        )
+        nested = entry.get("NestedInstallerFiles")
+        assert isinstance(nested, list), "zip installer (%s) missing NestedInstallerFiles" % (arch,)
+        rel_files = {item.get("RelativeFilePath") for item in nested if isinstance(item, dict)}
+        assert "sahasra.exe" in rel_files and "sahasrad.exe" in rel_files, (
+            "zip installer (%s) NestedInstallerFiles must include sahasra.exe & sahasrad.exe, got %r" % (arch, rel_files)
+        )
+    elif itype == "msi":
+        msi_arches.add(arch)
+    elif itype == "nullsoft":
+        nullsoft_arches.add(arch)
+
+for required_arch in ("x64", "arm64"):
+    assert required_arch in zip_arches, "Winget missing zip installer for %s" % (required_arch,)
+    assert required_arch in msi_arches or required_arch in nullsoft_arches, (
+        "Winget missing desktop msi/nullsoft installer for %s" % (required_arch,)
+    )
+assert {"x64", "arm64"}.issubset(msi_arches), "Winget missing msi installer for x64/arm64: %r" % (msi_arches,)
+assert {"x64", "arm64"}.issubset(nullsoft_arches), "Winget missing nullsoft installer for x64/arm64: %r" % (nullsoft_arches,)
+
+assert loc_doc.get("ManifestType") == "defaultLocale", "unexpected locale ManifestType: %r" % (loc_doc.get("ManifestType"),)
+assert loc_doc.get("PackageLocale") == "en-US", "unexpected PackageLocale: %r" % (loc_doc.get("PackageLocale"),)
+assert loc_doc.get("Publisher") == "Eazy Lee", "unexpected Publisher: %r" % (loc_doc.get("Publisher"),)
+assert loc_doc.get("PackageName") == "Sahasra", "unexpected PackageName: %r" % (loc_doc.get("PackageName"),)
+assert loc_doc.get("License") == "Apache-2.0", "unexpected License: %r" % (loc_doc.get("License"),)
+for field in ("LicenseUrl", "PackageUrl", "ShortDescription", "Description", "ReleaseNotesUrl"):
+    val = loc_doc.get(field)
+    assert isinstance(val, str) and val.strip(), "locale manifest missing %s" % (field,)
+tags = loc_doc.get("Tags")
+assert isinstance(tags, list) and len(tags) >= 3, "locale manifest Tags must be a non-empty list"
+' "${ver_json}" "${inst_json}" "${loc_json}" "${cargo_ver}"; then
+    pass "Winget 1.6.0 manifests schema & alignment checks (EazyLee30.Sahasra, version=${cargo_ver}, x64+arm64 zip/msi/nullsoft, 64-hex SHA-256)"
+  else
+    fail "Winget 1.6.0 manifests schema & alignment assertions failed"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 11. packaging/scoop/sahasra.json
+# ------------------------------------------------------------------------------
+test_scoop_manifest() {
+  local scoop="${REPO_ROOT}/packaging/scoop/sahasra.json"
+  assert_file_nonempty "Scoop manifest" "packaging/scoop/sahasra.json"
+  [ -f "${scoop}" ] || return 0
+
+  if python3 -m json.tool "${scoop}" >/dev/null; then
+    pass "Scoop manifest passes python3 -m json.tool"
+  else
+    fail "Scoop manifest failed python3 -m json.tool"
+    return 0
+  fi
+
+  local cargo_ver=""
+  if ! cargo_ver="$(read_workspace_version)"; then
+    fail "Scoop version alignment: could not read workspace version from Cargo.toml"
+    return 0
+  fi
+
+  if python3 -c '
+import json
+import re
+import sys
+
+scoop_path, cargo_ver = sys.argv[1], sys.argv[2]
+with open(scoop_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+assert isinstance(data, dict), "Scoop manifest root must be a JSON object"
+assert cargo_ver == "0.1.0", "expected Cargo.toml workspace version 0.1.0, got %r" % (cargo_ver,)
+assert data.get("version") == cargo_ver, "Scoop version (%r) != Cargo.toml (%r)" % (data.get("version"), cargo_ver)
+assert data.get("license") == "Apache-2.0", "unexpected Scoop license: %r" % (data.get("license"),)
+assert data.get("homepage") == "https://github.com/EazyLee30/sahasra", "unexpected Scoop homepage: %r" % (data.get("homepage"),)
+assert isinstance(data.get("description"), str) and data["description"].strip(), "Scoop description must be non-empty"
+
+arch = data.get("architecture")
+assert isinstance(arch, dict), "Scoop architecture must be a JSON object"
+sha_re = re.compile(r"^[0-9a-fA-F]{64}$")
+for key, suffix in (("64bit", "windows-x86_64.zip"), ("arm64", "windows-aarch64.zip")):
+    cfg = arch.get(key)
+    assert isinstance(cfg, dict), "Scoop architecture missing %s" % (key,)
+    url = cfg.get("url", "")
+    expected_tail = "/releases/download/v%s/sahasra-v%s-%s" % (cargo_ver, cargo_ver, suffix)
+    assert isinstance(url, str) and url.endswith(expected_tail), "Scoop %s url mismatch: %r" % (key, url)
+    digest = cfg.get("hash", "")
+    assert isinstance(digest, str) and sha_re.match(digest), "Scoop %s hash must be 64-hex: %r" % (key, digest)
+
+bins = data.get("bin")
+assert isinstance(bins, list), "Scoop bin must be a JSON array"
+bin_names = []
+for item in bins:
+    if isinstance(item, str):
+        bin_names.append(item)
+    elif isinstance(item, list) and item:
+        bin_names.append(str(item[0]))
+assert "sahasra.exe" in bin_names and "sahasrad.exe" in bin_names, (
+    "Scoop bin must include sahasra.exe and sahasrad.exe, got %r" % (bins,)
+)
+
+checkver = data.get("checkver")
+assert isinstance(checkver, dict) and checkver.get("github"), "Scoop checkver.github must be configured"
+
+autoupdate = data.get("autoupdate")
+assert isinstance(autoupdate, dict), "Scoop autoupdate must be configured"
+au_arch = autoupdate.get("architecture")
+assert isinstance(au_arch, dict), "Scoop autoupdate.architecture must be a JSON object"
+for key in ("64bit", "arm64"):
+    au_url = (au_arch.get(key) or {}).get("url", "")
+    assert "$version" in au_url, "Scoop autoupdate.architecture.%s.url must use $version" % (key,)
+au_hash = autoupdate.get("hash")
+assert isinstance(au_hash, dict) and "checksums-sha256.txt" in str(au_hash.get("url", "")), (
+    "Scoop autoupdate.hash.url must reference checksums-sha256.txt"
+)
+' "${scoop}" "${cargo_ver}"; then
+    pass "Scoop manifest checks (version=${cargo_ver}, 64bit+arm64, sahasra.exe+sahasrad.exe, checkver, autoupdate)"
+  else
+    fail "Scoop manifest semantic assertions failed"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 12. scripts/install.ps1
+# ------------------------------------------------------------------------------
+test_powershell_installer() {
+  local ps1="${REPO_ROOT}/scripts/install.ps1"
+  assert_file_nonempty "PowerShell installer" "scripts/install.ps1"
+  [ -f "${ps1}" ] || return 0
+
+  if python3 -c '
+import sys
+
+with open(sys.argv[1], "rb") as fh:
+    raw = fh.read()
+
+assert not raw.startswith(b"\xef\xbb\xbf"), "scripts/install.ps1 must be UTF-8 without BOM"
+text = raw.decode("utf-8")
+
+# PowerShell-aware delimiter balance check for (), [], {}, block comments <# #>, and strings.
+pairs = {"(": ")", "[": "]", "{": "}"}
+closers = set(pairs.values())
+stack = []
+i = 0
+n = len(text)
+
+def scan_dq_string(pos):
+    # Starts right after opening double quote.
+    while pos < n:
+        ch = text[pos]
+        if ch == "`":
+            pos += 2
+            continue
+        if ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+            pos += 2
+            sub_depth = 1
+            while pos < n and sub_depth > 0:
+                c = text[pos]
+                if c == "`":
+                    pos += 2
+                    continue
+                if c == "\x27":
+                    pos += 1
+                    while pos < n:
+                        if text[pos] == "\x27":
+                            if pos + 1 < n and text[pos + 1] == "\x27":
+                                pos += 2
+                                continue
+                            pos += 1
+                            break
+                        pos += 1
+                    continue
+                if c == "\"":
+                    pos = scan_dq_string(pos + 1)
+                    continue
+                if c == "(":
+                    sub_depth += 1
+                elif c == ")":
+                    sub_depth -= 1
+                pos += 1
+            assert sub_depth == 0, "unterminated $(...) subexpression inside double-quoted string"
+            continue
+        if ch == "\"":
+            if pos + 1 < n and text[pos + 1] == "\"":
+                pos += 2
+                continue
+            return pos + 1
+        pos += 1
+    raise AssertionError("unterminated double-quoted string in scripts/install.ps1")
+
+while i < n:
+    ch = text[i]
+    if ch == "<" and i + 1 < n and text[i + 1] == "#":
+        end_idx = text.find("#>", i + 2)
+        assert end_idx != -1, "unterminated <# ... #> block comment"
+        i = end_idx + 2
+        continue
+    if ch == "#":
+        nl = text.find("\n", i)
+        i = n if nl == -1 else nl + 1
+        continue
+    if ch == "\x27":
+        i += 1
+        closed = False
+        while i < n:
+            if text[i] == "\x27":
+                if i + 1 < n and text[i + 1] == "\x27":
+                    i += 2
+                    continue
+                i += 1
+                closed = True
+                break
+            i += 1
+        assert closed, "unterminated single-quoted string"
+        continue
+    if ch == "\"":
+        i = scan_dq_string(i + 1)
+        continue
+    if ch in pairs:
+        stack.append((ch, i))
+    elif ch in closers:
+        assert stack, "unexpected closing delimiter %r at offset %d" % (ch, i)
+        opener, open_pos = stack.pop()
+        assert pairs[opener] == ch, "mismatched delimiters %r (offset %d) vs %r (offset %d)" % (opener, open_pos, ch, i)
+    i += 1
+
+assert not stack, "unclosed delimiters remaining at EOF: %r" % (stack,)
+
+required_tokens = [
+    "-Version",
+    "$Version",
+    "-Prefix",
+    "$Prefix",
+    "-DryRun",
+    "$DryRun",
+    "-VerifyChecksum",
+    "$VerifyChecksum",
+    "x86_64",
+    "aarch64",
+    "Get-FileHash",
+    "SHA256",
+    "checksums-sha256.txt",
+    "Expand-Archive",
+    "sahasra.exe",
+    "sahasrad.exe",
+]
+for tok in required_tokens:
+    assert tok in text, "scripts/install.ps1 missing required symbol/flag: %r" % (tok,)
+
+has_arch_detect = (
+    "RuntimeInformation" in text
+    or "PROCESSOR_ARCHITECTURE" in text
+    or "PROCESSOR_ARCHITEW6432" in text
+)
+assert has_arch_detect, "scripts/install.ps1 missing Windows architecture detection"
+
+has_path_hint = (
+    "User PATH" in text
+    and "GetEnvironmentVariable" in text
+    and "SetEnvironmentVariable" in text
+)
+assert has_path_hint, "scripts/install.ps1 missing User PATH check and command hint"
+' "${ps1}"; then
+    pass "PowerShell installer checks (UTF-8 no BOM, balanced delimiters, flags, arch detection, Get-FileHash, User PATH hint)"
+  else
+    fail "PowerShell installer validation failed"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 13. packaging/macos/** & scripts/notarize-macos.sh
+# ------------------------------------------------------------------------------
+test_macos_notarization() {
+  local ent_plist="${REPO_ROOT}/packaging/macos/entitlements.plist"
+  local macos_readme="${REPO_ROOT}/packaging/macos/README.md"
+  local notarize_sh="${REPO_ROOT}/scripts/notarize-macos.sh"
+
+  assert_file_nonempty "macOS entitlements plist" "packaging/macos/entitlements.plist"
+  assert_file_nonempty "macOS notarization README" "packaging/macos/README.md"
+  assert_file_nonempty "macOS notarization script" "scripts/notarize-macos.sh"
+
+  if [ -f "${ent_plist}" ] && [ -s "${ent_plist}" ]; then
+    if command -v plutil >/dev/null 2>&1; then
+      if plutil -lint "${ent_plist}" >/dev/null; then
+        pass "macOS entitlements.plist passes plutil -lint"
+      else
+        fail "macOS entitlements.plist failed plutil -lint"
+      fi
+    else
+      skip "macOS entitlements.plist plutil -lint" "plutil not available on this OS"
+    fi
+
+    if python3 -c '
+import plistlib
+import sys
+import xml.etree.ElementTree as ET
+
+path = sys.argv[1]
+tree = ET.parse(path)
+root = tree.getroot()
+assert root.tag == "plist", "expected root <plist>, got <%s>" % (root.tag,)
+assert root.find("dict") is not None, "entitlements.plist must contain top-level <dict>"
+
+with open(path, "rb") as fh:
+    data = plistlib.load(fh)
+
+assert isinstance(data, dict), "entitlements.plist must load as a dict"
+
+required_true = [
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.network.client",
+]
+for key in required_true:
+    assert data.get(key) is True, "expected entitlement %s=True, got %r" % (key, data.get(key))
+
+forbidden = [
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.allow-dyld-environment-variables",
+    "com.apple.security.get-task-allow",
+    "com.apple.security.files.all",
+    "com.apple.security.automation.apple-events",
+]
+for key in forbidden:
+    assert key not in data, "over-privileged entitlement must be excluded: %s" % (key,)
+' "${ent_plist}"; then
+      pass "macOS entitlements.plist XML/plistlib checks (minimal required entitlements, over-privileged excluded)"
+    else
+      fail "macOS entitlements.plist XML/plistlib policy assertions failed"
+    fi
+  fi
+
+  if [ -f "${macos_readme}" ] && [ -s "${macos_readme}" ]; then
+    if python3 -c '
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    text = fh.read()
+
+for kw in (
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.network.client",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.get-task-allow",
+    "notarytool",
+    "APPLE_CERTIFICATE",
+    "APPLE_ID",
+    "--dry-run",
+    "--ad-hoc-verify",
+):
+    assert kw in text, "packaging/macos/README.md missing documentation for %r" % (kw,)
+' "${macos_readme}"; then
+      pass "packaging/macos/README.md documents entitlements, excluded flags, notarytool, CI secrets, and CLI modes"
+    else
+      fail "packaging/macos/README.md content assertions failed"
+    fi
+  fi
+
+  [ -f "${notarize_sh}" ] || return 0
+
+  local help_out=""
+  if help_out="$("${notarize_sh}" --help 2>&1)" \
+    && assert_contains "${help_out}" "--app" \
+    && assert_contains "${help_out}" "--dmg" \
+    && assert_contains "${help_out}" "--entitlements" \
+    && assert_contains "${help_out}" "--identity" \
+    && assert_contains "${help_out}" "--keychain-profile" \
+    && assert_contains "${help_out}" "--dry-run" \
+    && assert_contains "${help_out}" "--ad-hoc-verify"; then
+    pass "notarize-macos.sh --help exits 0 and documents key options"
+  else
+    fail "notarize-macos.sh --help failed or missing option documentation"
+  fi
+
+  # --dry-run with isolated temp dir & TMPDIR: verify commands & zero filesystem mutations.
+  local dry_root="${TEST_TMP}/notarize-dry"
+  local dry_tmp="${dry_root}/tmp"
+  local preview_app="${dry_root}/Sahasra Desk.app"
+  local preview_dmg="${dry_root}/Sahasra Desk.dmg"
+  local dry_out=""
+  local dry_err=""
+
+  mkdir -p "${dry_tmp}"
+  if dry_out="$(TMPDIR="${dry_tmp}" "${notarize_sh}" \
+      --dry-run \
+      --app "${preview_app}" \
+      --dmg "${preview_dmg}" \
+      --entitlements "${ent_plist}" \
+      --identity "Developer ID Application: Example (TEAMID)" \
+      --keychain-profile "sahasra-notary" 2>&1)"; then
+    assert_contains "${dry_out}" "codesign" || dry_err="${dry_err} missing codesign;"
+    assert_contains "${dry_out}" "--options runtime" || dry_err="${dry_err} missing --options runtime;"
+    assert_contains "${dry_out}" "notarytool" || dry_err="${dry_err} missing notarytool;"
+    assert_contains "${dry_out}" "stapler" || dry_err="${dry_err} missing stapler;"
+    assert_contains "${dry_out}" "spctl" || dry_err="${dry_err} missing spctl;"
+
+    if [ -e "${preview_app}" ]; then
+      dry_err="${dry_err} preview .app path was created during --dry-run;"
+    fi
+    if [ -e "${preview_dmg}" ]; then
+      dry_err="${dry_err} preview .dmg path was created during --dry-run;"
+    fi
+    if [ -n "$(ls -A "${dry_tmp}")" ]; then
+      dry_err="${dry_err} TMPDIR was mutated during --dry-run;"
+    fi
+
+    if [ -z "${dry_err}" ]; then
+      pass "notarize-macos.sh --dry-run prints codesign/notarytool/stapler/spctl with zero filesystem mutations"
+    else
+      fail "notarize-macos.sh --dry-run:${dry_err}"
+    fi
+  else
+    fail "notarize-macos.sh --dry-run exited non-zero: ${dry_out}"
+  fi
+
+  # --dry-run with CI env vars must redact APPLE_PASSWORD and make zero mutations.
+  local ci_dry_tmp="${TEST_TMP}/notarize-ci-dry-tmp"
+  local ci_out=""
+  local secret_sentinel="sahasra-test-secret-do-not-print"
+  mkdir -p "${ci_dry_tmp}"
+  if ci_out="$(TMPDIR="${ci_dry_tmp}" \
+      APPLE_SIGNING_IDENTITY="Developer ID Application: CI (TEAM123456)" \
+      APPLE_ID="ci@example.com" \
+      APPLE_TEAM_ID="TEAM123456" \
+      APPLE_PASSWORD="${secret_sentinel}" \
+      APPLE_NOTARY_PROFILE="" \
+      "${notarize_sh}" --dry-run --app "${preview_app}" 2>&1)" \
+    && assert_contains "${ci_out}" "notarytool" \
+    && ! assert_contains "${ci_out}" "${secret_sentinel}" \
+    && [ ! -e "${preview_app}" ] \
+    && [ -z "$(ls -A "${ci_dry_tmp}")" ]; then
+    pass "notarize-macos.sh --dry-run CI env auth redacts APPLE_PASSWORD with zero mutations"
+  else
+    fail "notarize-macos.sh --dry-run CI env auth check failed"
+  fi
+
+  # --ad-hoc-verify on a synthetic valid temp .app + .dmg (matches release.yml fallback invocation).
+  local synth_root="${TEST_TMP}/synthetic-macos"
+  local synth_app="${synth_root}/Sahasra Desk.app"
+  local synth_dmg="${synth_root}/sahasra-desk-v0.1.0-darwin-arm64.dmg"
+  local synth_out=""
+
+  mkdir -p "${synth_app}/Contents/MacOS" "${synth_app}/Contents/Resources"
+  python3 -c '
+import plistlib
+import sys
+
+payload = {
+    "CFBundleIdentifier": "dev.sahasra.desk",
+    "CFBundleName": "Sahasra Desk",
+    "CFBundleShortVersionString": "0.1.0",
+    "CFBundleVersion": "0.1.0",
+    "CFBundleExecutable": "sahasra-desk",
+    "CFBundlePackageType": "APPL",
+}
+with open(sys.argv[1], "wb") as fh:
+    plistlib.dump(payload, fh)
+' "${synth_app}/Contents/Info.plist"
+  printf '#!/bin/sh\nexit 0\n' > "${synth_app}/Contents/MacOS/sahasra-desk"
+  chmod +x "${synth_app}/Contents/MacOS/sahasra-desk"
+  if [ -f "${REPO_ROOT}/apps/sahasra-desk/src-tauri/icons/icon.icns" ]; then
+    cp "${REPO_ROOT}/apps/sahasra-desk/src-tauri/icons/icon.icns" "${synth_app}/Contents/Resources/icon.icns"
+  else
+    printf 'icns-placeholder\n' > "${synth_app}/Contents/Resources/icon.icns"
+  fi
+  printf 'synthetic-dmg-placeholder\n' > "${synth_dmg}"
+
+  if synth_out="$("${notarize_sh}" --ad-hoc-verify \
+      --app "${synth_app}" \
+      --dmg "${synth_dmg}" \
+      --entitlements "${ent_plist}" 2>&1)"; then
+    pass "notarize-macos.sh --ad-hoc-verify succeeds on synthetic temp .app + .dmg"
+  else
+    fail "notarize-macos.sh --ad-hoc-verify failed on synthetic temp .app: ${synth_out}"
+  fi
+
+  # --ad-hoc-verify must fail cleanly on a missing .app bundle.
+  local missing_out=""
+  if missing_out="$("${notarize_sh}" --ad-hoc-verify --app "${TEST_TMP}/does-not-exist/Sahasra Desk.app" 2>&1)"; then
+    fail "notarize-macos.sh --ad-hoc-verify unexpectedly succeeded on missing .app"
+  else
+    pass "notarize-macos.sh --ad-hoc-verify fails cleanly on missing .app"
+  fi
+
+  # --ad-hoc-verify must fail cleanly on a malformed .app (missing executable & icon).
+  local bad_app="${TEST_TMP}/malformed-macos/Bad.app"
+  mkdir -p "${bad_app}/Contents"
+  cp "${synth_app}/Contents/Info.plist" "${bad_app}/Contents/Info.plist"
+  if missing_out="$("${notarize_sh}" --ad-hoc-verify --app "${bad_app}" 2>&1)"; then
+    fail "notarize-macos.sh --ad-hoc-verify unexpectedly succeeded on malformed .app"
+  else
+    pass "notarize-macos.sh --ad-hoc-verify rejects malformed .app (missing executable/icon)"
+  fi
+}
+
+# ------------------------------------------------------------------------------
+# 14. .github/workflows/release.yml
+# ------------------------------------------------------------------------------
+test_release_workflow() {
+  local wf="${REPO_ROOT}/.github/workflows/release.yml"
+  assert_file_nonempty "Release workflow" ".github/workflows/release.yml"
+  [ -f "${wf}" ] || return 0
+
+  local wf_json="${TEST_TMP}/release-workflow.json"
+  local rc=0
+  parse_yaml_to_json "${wf}" "${wf_json}" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    pass "release.yml passes ${YAML_PARSER_ENGINE} YAML parse"
+  elif [ "${rc}" -eq 2 ]; then
+    skip "release.yml YAML parse" "neither ruby nor python3 PyYAML is available"
+    return 0
+  else
+    fail "release.yml failed ${YAML_PARSER_ENGINE} YAML parse"
+    return 0
+  fi
+
+  if python3 -c '
+import json
+import sys
+
+wf_json_path, wf_raw_path = sys.argv[1], sys.argv[2]
+with open(wf_json_path, "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+with open(wf_raw_path, "r", encoding="utf-8") as fh:
+    raw = fh.read()
+
+assert isinstance(data, dict), "release.yml root must be a YAML mapping"
+
+# Ruby Psych / YAML 1.1 parses unquoted `on:` as boolean true -> JSON key "true".
+if "on" in data:
+    on_cfg = data["on"]
+elif "true" in data:
+    on_cfg = data["true"]
+else:
+    raise AssertionError("release.yml missing top-level `on:` trigger mapping")
+
+assert isinstance(on_cfg, dict), "release.yml `on:` must be a mapping, got %r" % (type(on_cfg).__name__,)
+push_cfg = on_cfg.get("push")
+assert isinstance(push_cfg, dict), "release.yml must trigger on push tags"
+push_tags = push_cfg.get("tags")
+assert isinstance(push_tags, list) and any("v*" in str(t) for t in push_tags), (
+    "release.yml push.tags must include v*, got %r" % (push_tags,)
+)
+assert "workflow_dispatch" in on_cfg, "release.yml must support workflow_dispatch"
+
+jobs = data.get("jobs")
+assert isinstance(jobs, dict) and jobs, "release.yml missing jobs mapping"
+for required_job in ("preflight", "build-cli", "build-desktop", "sbom", "publish-release"):
+    assert required_job in jobs, "release.yml missing required job %r" % (required_job,)
+
+for read_job in ("preflight", "build-cli", "build-desktop", "sbom"):
+    perms = jobs[read_job].get("permissions")
+    assert isinstance(perms, dict) and perms.get("contents") == "read", (
+        "job %s must use minimal permissions (contents: read), got %r" % (read_job, perms)
+    )
+pub_perms = jobs["publish-release"].get("permissions")
+assert isinstance(pub_perms, dict) and pub_perms.get("contents") == "write", (
+    "job publish-release must set permissions.contents=write, got %r" % (pub_perms,)
+)
+
+# Verify all 3 GitHub-hosted OS runners appear in workflow jobs/matrices.
+for runner in ("windows-latest", "macos-latest", "ubuntu-latest"):
+    assert runner in raw, "release.yml missing runner %r" % (runner,)
+
+# Verify all 5 CLI Rust target triples in build-cli matrix.
+cli_matrix = (jobs["build-cli"].get("strategy") or {}).get("matrix") or {}
+cli_includes = cli_matrix.get("include") or []
+cli_targets = {item.get("target") for item in cli_includes if isinstance(item, dict)}
+expected_triples = {
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+}
+missing_triples = sorted(expected_triples - cli_targets)
+assert not missing_triples, "build-cli matrix missing Rust triples: %r" % (missing_triples,)
+
+# Verify Tauri v2 desktop builds across macos/windows/ubuntu.
+desk_matrix = (jobs["build-desktop"].get("strategy") or {}).get("matrix") or {}
+desk_includes = desk_matrix.get("include") or []
+desk_runners = {item.get("os") for item in desk_includes if isinstance(item, dict)}
+assert {"macos-latest", "windows-latest", "ubuntu-latest"}.issubset(desk_runners), (
+    "build-desktop matrix must cover macos-latest, windows-latest, ubuntu-latest, got %r" % (desk_runners,)
+)
+assert "tauri build" in raw, "release.yml missing Tauri v2 desktop build step"
+for desktop_ext in (".dmg", ".msi", "-setup.exe", ".deb", ".AppImage"):
+    assert desktop_ext in raw, "release.yml missing desktop artifact format %r" % (desktop_ext,)
+
+# Verify conditional macOS notarization and graceful ad-hoc fallback.
+for notary_tok in ("notarytool", "APPLE_CERTIFICATE", "APPLE_ID", "scripts/notarize-macos.sh", "--ad-hoc-verify"):
+    assert notary_tok in raw, "release.yml missing macOS notarization/fallback token %r" % (notary_tok,)
+
+# Verify checksums-sha256.txt (plus SHA256SUMS compatibility) and CycloneDX SBOM generation.
+assert "checksums-sha256.txt" in raw, "release.yml missing checksums-sha256.txt generation"
+assert "SHA256SUMS" in raw, "release.yml missing SHA256SUMS compatibility manifest"
+assert "CycloneDX" in raw and "sbom.cdx.json" in raw and "cargo metadata" in raw, (
+    "release.yml missing CycloneDX SBOM generation from cargo metadata"
+)
+' "${wf_json}" "${wf}"; then
+    pass "release.yml contract checks (triggers, permissions, 3 runners, 5 CLI triples, Tauri v2 desktop, conditional notarization, checksums-sha256.txt, CycloneDX SBOM)"
+  else
+    fail "release.yml contract assertions failed"
+  fi
+}
+
 main() {
   printf 'Sahasra Packaging & Release Verification Suite\n'
   printf '  Repo root: %s\n\n' "${REPO_ROOT}"
@@ -878,6 +1722,11 @@ main() {
   test_systemd_unit
   test_packaging_readme
   test_tauri_desk_packaging
+  test_winget_manifests
+  test_scoop_manifest
+  test_powershell_installer
+  test_macos_notarization
+  test_release_workflow
 
   printf '\n============================================================\n'
   printf 'Packaging Test Summary\n'

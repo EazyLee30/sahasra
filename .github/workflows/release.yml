@@ -1,0 +1,721 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag override (e.g. v0.1.0; defaults to v<Cargo.toml version>)"
+        required: false
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as a prerelease"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Publish GitHub Release and upload assets (false runs a full dry-run artifact build)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  preflight:
+    name: Release Preflight & Tag Resolution
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      version: ${{ steps.resolve.outputs.version }}
+      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      publish_release: ${{ steps.resolve.outputs.publish_release }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate release readiness (version alignment, governance, git cleanliness)
+        run: bash scripts/release-check.sh
+
+      - name: Run packaging & distribution test suite
+        run: bash scripts/tests/test_packaging.sh
+
+      - name: Resolve release tag, version & publish flags
+        id: resolve
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+        run: |
+          set -euo pipefail
+
+          CARGO_VERSION="$(python3 -c '
+          import re
+          with open("Cargo.toml", "r", encoding="utf-8") as fh:
+              text = fh.read()
+          in_ws_pkg = False
+          for raw in text.splitlines():
+              line = raw.strip()
+              if line.startswith("[") and line.endswith("]"):
+                  in_ws_pkg = (line == "[workspace.package]")
+                  continue
+              if in_ws_pkg:
+                  m = re.match(r"^version\s*=\s*\"([^\"]+)\"", line)
+                  if m:
+                      print(m.group(1).strip())
+                      raise SystemExit(0)
+          raise SystemExit("workspace.package version not found in Cargo.toml")
+          ')"
+
+          if [ "${EVENT_NAME}" = "push" ] && [ "${REF_TYPE}" = "tag" ]; then
+            TAG="${REF_NAME}"
+            EXPECTED_TAG="v${CARGO_VERSION}"
+            if [ "${TAG}" != "${EXPECTED_TAG}" ]; then
+              printf 'error: pushed tag %s does not match Cargo.toml version %s (expected %s)\n' \
+                "${TAG}" "${CARGO_VERSION}" "${EXPECTED_TAG}" >&2
+              exit 1
+            fi
+            PUBLISH_RELEASE="true"
+            if [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            if [ -n "${INPUT_TAG}" ]; then
+              STRIPPED="${INPUT_TAG#v}"
+              STRIPPED="${STRIPPED#V}"
+              TAG="v${STRIPPED}"
+            else
+              TAG="v${CARGO_VERSION}"
+            fi
+
+            if [ "${INPUT_PRERELEASE}" = "true" ] || [[ "${TAG}" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+
+            if [ "${INPUT_PUBLISH_RELEASE}" = "false" ]; then
+              PUBLISH_RELEASE="false"
+            else
+              PUBLISH_RELEASE="true"
+            fi
+          fi
+
+          VERSION="${TAG#v}"
+          printf 'Resolved release metadata: tag=%s version=%s prerelease=%s publish_release=%s\n' \
+            "${TAG}" "${VERSION}" "${PRERELEASE}" "${PUBLISH_RELEASE}"
+
+          {
+            printf 'tag=%s\n' "${TAG}"
+            printf 'version=%s\n' "${VERSION}"
+            printf 'prerelease=%s\n' "${PRERELEASE}"
+            printf 'publish_release=%s\n' "${PUBLISH_RELEASE}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-cli:
+    name: Build CLI & Daemon (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform_label: linux-x86_64
+            archive_ext: tar.gz
+            cross_linux_arm64: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            platform_label: linux-aarch64
+            archive_ext: tar.gz
+            cross_linux_arm64: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            platform_label: darwin-x86_64
+            archive_ext: tar.gz
+            cross_linux_arm64: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            platform_label: darwin-arm64
+            archive_ext: tar.gz
+            cross_linux_arm64: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            platform_label: windows-x86_64
+            archive_ext: zip
+            cross_linux_arm64: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux aarch64 cross-compilation toolchain
+        if: matrix.cross_linux_arm64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+
+      - name: Install Rust toolchain (1.94.1)
+        uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cli-${{ matrix.target }}
+
+      - name: Build release binaries (sahasra & sahasrad)
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+          AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
+        run: cargo build --release --locked --target ${{ matrix.target }} --bin sahasra --bin sahasrad
+
+      - name: Package CLI & Daemon archive (Unix tar.gz)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          set -euo pipefail
+          STAGE_DIR="dist/stage/sahasra-${TAG}-${PLATFORM_LABEL}"
+          ARCHIVE_PATH="dist/sahasra-${TAG}-${PLATFORM_LABEL}.tar.gz"
+          mkdir -p "${STAGE_DIR}" dist
+          install -m 0755 "target/${TARGET}/release/sahasra" "${STAGE_DIR}/sahasra"
+          install -m 0755 "target/${TARGET}/release/sahasrad" "${STAGE_DIR}/sahasrad"
+          cp LICENSE "${STAGE_DIR}/LICENSE"
+          tar -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" sahasra sahasrad LICENSE
+          ls -lh "${ARCHIVE_PATH}"
+
+      - name: Package CLI & Daemon archive (Windows zip)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $stageDir = Join-Path "dist" (Join-Path "stage" "sahasra-$($env:TAG)-$($env:PLATFORM_LABEL)")
+          $archivePath = Join-Path "dist" "sahasra-$($env:TAG)-$($env:PLATFORM_LABEL).zip"
+          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          Copy-Item -Path "target\$($env:TARGET)\release\sahasra.exe" -Destination (Join-Path $stageDir "sahasra.exe") -Force
+          Copy-Item -Path "target\$($env:TARGET)\release\sahasrad.exe" -Destination (Join-Path $stageDir "sahasrad.exe") -Force
+          Copy-Item -Path "LICENSE" -Destination (Join-Path $stageDir "LICENSE") -Force
+          Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $archivePath -Force
+          Get-Item $archivePath | Format-List Name, Length
+
+      - name: Upload CLI & Daemon archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.platform_label }}
+          path: dist/sahasra-${{ needs.preflight.outputs.tag }}-${{ matrix.platform_label }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  build-desktop:
+    name: Build Sahasra Desk (${{ matrix.platform_label }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            platform_label: darwin-arm64
+            platform_kind: macos
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            platform_label: darwin-x86_64
+            platform_kind: macos
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            platform_label: windows-x86_64
+            platform_kind: windows
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            platform_label: linux-x86_64
+            platform_kind: linux
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install Linux Tauri v2 system dependencies
+        if: matrix.platform_kind == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libgtk-3-dev \
+            libxdo-dev \
+            libssl-dev \
+            patchelf
+
+      - name: Install Rust toolchain (1.94.1)
+        uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Control Deck Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: desk-${{ matrix.target }}
+          workspaces: "apps/sahasra-desk/src-tauri -> target"
+
+      - name: Install Control Deck frontend dependencies
+        working-directory: apps/sahasra-desk
+        run: bun install --frozen-lockfile || bun install
+
+      - name: Detect macOS signing & notarization mode
+        id: macos_signing
+        if: matrix.platform_kind == 'macos'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          if [ -n "${APPLE_CERTIFICATE:-}" ] && [ -n "${APPLE_ID:-}" ]; then
+            missing=""
+            for var_name in \
+              APPLE_CERTIFICATE_PASSWORD \
+              APPLE_SIGNING_IDENTITY \
+              APPLE_PASSWORD \
+              APPLE_TEAM_ID
+            do
+              eval "val=\${${var_name}:-}"
+              if [ -z "${val}" ]; then
+                missing="${missing} ${var_name}"
+              fi
+            done
+            if [ -n "${missing}" ]; then
+              printf 'error: APPLE_CERTIFICATE and APPLE_ID are set, but required signing/notarization secrets are missing:%s\n' "${missing}" >&2
+              exit 1
+            fi
+            printf 'mode=developer-id\n' >> "${GITHUB_OUTPUT}"
+            printf 'macOS signing mode: developer-id (Hardened Runtime + xcrun notarytool notarization)\n'
+          else
+            printf 'mode=ad-hoc\n' >> "${GITHUB_OUTPUT}"
+            printf '::notice::APPLE_CERTIFICATE and/or APPLE_ID secrets are unset; falling back to ad-hoc macOS build and scripts/notarize-macos.sh --ad-hoc-verify.\n'
+          fi
+
+      - name: Import Apple Developer ID certificate into temporary keychain
+        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/sahasra-signing.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/sahasra-developer-id.p12"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+
+          printf '%s' "${APPLE_CERTIFICATE}" | base64 --decode > "${CERT_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" \
+            -P "${APPLE_CERTIFICATE_PASSWORD}" \
+            -A -t cert -f pkcs12 \
+            -k "${KEYCHAIN_PATH}"
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" login.keychain-db
+
+          rm -f "${CERT_PATH}"
+          printf 'SAHASRA_SIGNING_KEYCHAIN=%s\n' "${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
+
+      - name: Build Sahasra Desk Tauri v2 bundle (macOS)
+        if: matrix.platform_kind == 'macos'
+        working-directory: apps/sahasra-desk
+        shell: bash
+        run: bun run tauri build --target ${{ matrix.target }} --bundles app,dmg
+
+      - name: Sign, notarize & staple macOS app/DMG (Developer ID + xcrun notarytool)
+        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/sahasra-desk/src-tauri/target/${TARGET}/release/bundle/macos/Sahasra Desk.app"
+          DMG_OUT="dist/sahasra-desk-${TAG}-${PLATFORM_LABEL}.dmg"
+          DMG_STAGE="${RUNNER_TEMP}/dmg-stage-${PLATFORM_LABEL}"
+
+          [ -d "${APP_PATH}" ] || { printf 'error: expected macOS bundle at %s\n' "${APP_PATH}" >&2; exit 1; }
+          mkdir -p dist
+
+          # 1. Sign, notarize, staple, and Gatekeeper-verify Sahasra Desk.app via scripts/notarize-macos.sh.
+          bash scripts/notarize-macos.sh \
+            --app "${APP_PATH}" \
+            --entitlements packaging/macos/entitlements.plist \
+            --identity "${APPLE_SIGNING_IDENTITY}"
+
+          # 2. Rebuild DMG from the signed and stapled .app bundle so the embedded app carries the ticket.
+          rm -rf "${DMG_STAGE}"
+          mkdir -p "${DMG_STAGE}"
+          ditto "${APP_PATH}" "${DMG_STAGE}/Sahasra Desk.app"
+          ln -s /Applications "${DMG_STAGE}/Applications"
+          hdiutil create -volname "Sahasra Desk" -srcfolder "${DMG_STAGE}" -ov -format UDZO "${DMG_OUT}"
+          rm -rf "${DMG_STAGE}"
+
+          # 3. Sign, notarize via xcrun notarytool, staple, and Gatekeeper-verify the final DMG via scripts/notarize-macos.sh.
+          bash scripts/notarize-macos.sh \
+            --dmg "${DMG_OUT}" \
+            --entitlements packaging/macos/entitlements.plist \
+            --identity "${APPLE_SIGNING_IDENTITY}"
+          ls -lh "${DMG_OUT}"
+
+      - name: Ad-hoc verify & collect macOS DMG (fallback when signing secrets are unset)
+        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'ad-hoc'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          set -euo pipefail
+          APP_PATH="apps/sahasra-desk/src-tauri/target/${TARGET}/release/bundle/macos/Sahasra Desk.app"
+          DMG_DIR="apps/sahasra-desk/src-tauri/target/${TARGET}/release/bundle/dmg"
+          DMG_OUT="dist/sahasra-desk-${TAG}-${PLATFORM_LABEL}.dmg"
+
+          [ -d "${APP_PATH}" ] || { printf 'error: expected macOS bundle at %s\n' "${APP_PATH}" >&2; exit 1; }
+          SRC_DMG="$(find "${DMG_DIR}" -maxdepth 1 -type f -name '*.dmg' | head -n 1 || true)"
+          [ -n "${SRC_DMG}" ] && [ -f "${SRC_DMG}" ] || { printf 'error: no .dmg found in %s\n' "${DMG_DIR}" >&2; exit 1; }
+          mkdir -p dist
+          cp "${SRC_DMG}" "${DMG_OUT}"
+
+          bash scripts/notarize-macos.sh \
+            --ad-hoc-verify \
+            --app "${APP_PATH}" \
+            --dmg "${DMG_OUT}" \
+            --entitlements packaging/macos/entitlements.plist
+          ls -lh "${DMG_OUT}"
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && matrix.platform_kind == 'macos' && env.SAHASRA_SIGNING_KEYCHAIN != ''
+        shell: bash
+        run: |
+          rm -f "${RUNNER_TEMP}/sahasra-developer-id.p12"
+          security delete-keychain "${SAHASRA_SIGNING_KEYCHAIN}" || true
+
+      - name: Build Sahasra Desk Tauri v2 bundles (Windows MSI & NSIS)
+        if: matrix.platform_kind == 'windows'
+        working-directory: apps/sahasra-desk
+        shell: pwsh
+        run: bun run tauri build --target ${{ matrix.target }} --bundles msi,nsis
+
+      - name: Collect Windows desktop installers (MSI & NSIS)
+        if: matrix.platform_kind == 'windows'
+        shell: pwsh
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+
+          $msiDir = "apps\sahasra-desk\src-tauri\target\$($env:TARGET)\release\bundle\msi"
+          $nsisDir = "apps\sahasra-desk\src-tauri\target\$($env:TARGET)\release\bundle\nsis"
+
+          $msi = Get-ChildItem -Path $msiDir -Filter "*.msi" -File | Select-Object -First 1
+          if (-not $msi) { throw "No MSI installer found in $msiDir" }
+          $msiOut = Join-Path "dist" "sahasra-desk-$($env:TAG)-$($env:PLATFORM_LABEL).msi"
+          Copy-Item -Path $msi.FullName -Destination $msiOut -Force
+
+          $nsis = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" -File | Select-Object -First 1
+          if (-not $nsis) {
+            $nsis = Get-ChildItem -Path $nsisDir -Filter "*.exe" -File | Select-Object -First 1
+          }
+          if (-not $nsis) { throw "No NSIS setup installer found in $nsisDir" }
+          $nsisOut = Join-Path "dist" "sahasra-desk-$($env:TAG)-$($env:PLATFORM_LABEL)-setup.exe"
+          Copy-Item -Path $nsis.FullName -Destination $nsisOut -Force
+
+          Get-Item $msiOut, $nsisOut | Format-List Name, Length
+
+      - name: Build Sahasra Desk Tauri v2 bundles (Linux deb & AppImage)
+        if: matrix.platform_kind == 'linux'
+        working-directory: apps/sahasra-desk
+        shell: bash
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: bun run tauri build --target ${{ matrix.target }} --bundles deb,appimage
+
+      - name: Collect Linux desktop installers (deb & AppImage)
+        if: matrix.platform_kind == 'linux'
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM_LABEL: ${{ matrix.platform_label }}
+        run: |
+          set -euo pipefail
+          DEB_DIR="apps/sahasra-desk/src-tauri/target/${TARGET}/release/bundle/deb"
+          APPIMAGE_DIR="apps/sahasra-desk/src-tauri/target/${TARGET}/release/bundle/appimage"
+          mkdir -p dist
+
+          SRC_DEB="$(find "${DEB_DIR}" -maxdepth 1 -type f -name '*.deb' | head -n 1 || true)"
+          [ -n "${SRC_DEB}" ] && [ -f "${SRC_DEB}" ] || { printf 'error: no .deb found in %s\n' "${DEB_DIR}" >&2; exit 1; }
+          DEB_OUT="dist/sahasra-desk-${TAG}-${PLATFORM_LABEL}.deb"
+          cp "${SRC_DEB}" "${DEB_OUT}"
+
+          SRC_APPIMAGE="$(find "${APPIMAGE_DIR}" -maxdepth 1 -type f -name '*.AppImage' | head -n 1 || true)"
+          [ -n "${SRC_APPIMAGE}" ] && [ -f "${SRC_APPIMAGE}" ] || { printf 'error: no .AppImage found in %s\n' "${APPIMAGE_DIR}" >&2; exit 1; }
+          APPIMAGE_OUT="dist/sahasra-desk-${TAG}-${PLATFORM_LABEL}.AppImage"
+          cp "${SRC_APPIMAGE}" "${APPIMAGE_OUT}"
+          chmod +x "${APPIMAGE_OUT}"
+
+          ls -lh "${DEB_OUT}" "${APPIMAGE_OUT}"
+
+      - name: Upload desktop installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform_label }}
+          path: dist/sahasra-desk-${{ needs.preflight.outputs.tag }}-${{ matrix.platform_label }}*
+          if-no-files-found: error
+
+  sbom:
+    name: Generate CycloneDX 1.5 SBOM & Cargo Metadata
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain (1.94.1)
+        uses: dtolnay/rust-toolchain@1.94.1
+
+      - name: Generate cargo metadata and CycloneDX 1.5 JSON SBOM
+        shell: bash
+        env:
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          META_OUT="dist/sahasra-${TAG}-cargo-metadata.json"
+          SBOM_OUT="dist/sahasra-${TAG}-sbom.cdx.json"
+
+          cargo metadata --format-version 1 --locked > "${META_OUT}"
+
+          python3 -c '
+          import datetime
+          import json
+          import sys
+          import uuid
+
+          meta_path, sbom_path, version = sys.argv[1], sys.argv[2], sys.argv[3]
+          with open(meta_path, "r", encoding="utf-8") as fh:
+              meta = json.load(fh)
+
+          packages = meta.get("packages", [])
+          pkg_by_id = {pkg["id"]: pkg for pkg in packages}
+          workspace_members = set(meta.get("workspace_members", []))
+
+          components = []
+          for pkg in sorted(packages, key=lambda p: (p["name"], p["version"], p["id"])):
+              name = pkg["name"]
+              pkg_ver = pkg["version"]
+              purl = f"pkg:cargo/{name}@{pkg_ver}"
+              has_bin = any("bin" in t.get("kind", []) for t in pkg.get("targets", []))
+              comp = {
+                  "type": "application" if (pkg["id"] in workspace_members and has_bin) else "library",
+                  "bom-ref": pkg["id"],
+                  "name": name,
+                  "version": pkg_ver,
+                  "purl": purl,
+              }
+              if pkg.get("description"):
+                  comp["description"] = pkg["description"]
+              lic = pkg.get("license")
+              if isinstance(lic, str) and lic.strip():
+                  comp["licenses"] = [{"expression": lic.strip()}]
+              ext_refs = []
+              if pkg.get("repository"):
+                  ext_refs.append({"type": "vcs", "url": pkg["repository"]})
+              if pkg.get("homepage"):
+                  ext_refs.append({"type": "website", "url": pkg["homepage"]})
+              if ext_refs:
+                  comp["externalReferences"] = ext_refs
+              components.append(comp)
+
+          dependencies = []
+          resolve = meta.get("resolve") or {}
+          for node in sorted(resolve.get("nodes", []), key=lambda n: n["id"]):
+              dep_ids = sorted(set(node.get("dependencies", [])))
+              dependencies.append({
+                  "ref": node["id"],
+                  "dependsOn": dep_ids,
+              })
+
+          bom = {
+              "bomFormat": "CycloneDX",
+              "specVersion": "1.5",
+              "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+              "version": 1,
+              "metadata": {
+                  "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                  "tools": {
+                      "components": [
+                          {
+                              "type": "application",
+                              "name": "cargo-metadata-cyclonedx-generator",
+                              "version": version,
+                          }
+                      ]
+                  },
+                  "component": {
+                      "type": "application",
+                      "bom-ref": f"pkg:github/EazyLee30/sahasra@{version}",
+                      "name": "sahasra",
+                      "version": version,
+                      "purl": f"pkg:github/EazyLee30/sahasra@{version}",
+                      "licenses": [{"license": {"id": "Apache-2.0"}}],
+                      "externalReferences": [
+                          {"type": "vcs", "url": "https://github.com/EazyLee30/sahasra"}
+                      ],
+                  },
+              },
+              "components": components,
+              "dependencies": dependencies,
+          }
+
+          with open(sbom_path, "w", encoding="utf-8") as fh:
+              json.dump(bom, fh, indent=2)
+              fh.write("\n")
+
+          assert bom["bomFormat"] == "CycloneDX"
+          assert bom["specVersion"] == "1.5"
+          assert len(components) > 0, "SBOM must include resolved Cargo components"
+          print(f"Generated CycloneDX 1.5 SBOM with {len(components)} components and {len(dependencies)} dependency nodes")
+          ' "${META_OUT}" "${SBOM_OUT}" "${VERSION}"
+
+          python3 -m json.tool "${META_OUT}" > /dev/null
+          python3 -m json.tool "${SBOM_OUT}" > /dev/null
+          ls -lh "${META_OUT}" "${SBOM_OUT}"
+
+      - name: Upload SBOM & Cargo metadata artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: |
+            dist/sahasra-${{ needs.preflight.outputs.tag }}-sbom.cdx.json
+            dist/sahasra-${{ needs.preflight.outputs.tag }}-cargo-metadata.json
+          if-no-files-found: error
+
+  publish-release:
+    name: Checksums & GitHub Release
+    needs:
+      - preflight
+      - build-cli
+      - build-desktop
+      - sbom
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 manifests (checksums-sha256.txt & SHA256SUMS)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-artifacts
+          rm -f checksums-sha256.txt SHA256SUMS
+
+          LC_ALL=C find . -maxdepth 1 -type f ! -name 'checksums-sha256.txt' ! -name 'SHA256SUMS' \
+            | sed 's|^\./||' \
+            | LC_ALL=C sort \
+            | while IFS= read -r asset; do
+                sha256sum "${asset}" >> checksums-sha256.txt
+              done
+
+          test -s checksums-sha256.txt
+          cp checksums-sha256.txt SHA256SUMS
+
+          sha256sum -c checksums-sha256.txt
+          sha256sum -c SHA256SUMS
+          printf '\nRelease checksums (checksums-sha256.txt == SHA256SUMS):\n'
+          cat checksums-sha256.txt
+
+      - name: Upload combined checksum manifests
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: |
+            release-artifacts/checksums-sha256.txt
+            release-artifacts/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Publish GitHub Release & upload assets
+        if: needs.preflight.outputs.publish_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: Sahasra ${{ needs.preflight.outputs.tag }}
+          prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            release-artifacts/sahasra-*.tar.gz
+            release-artifacts/sahasra-*.zip
+            release-artifacts/sahasra-desk-*.dmg
+            release-artifacts/sahasra-desk-*.msi
+            release-artifacts/sahasra-desk-*.exe
+            release-artifacts/sahasra-desk-*.deb
+            release-artifacts/sahasra-desk-*.AppImage
+            release-artifacts/sahasra-*-sbom.cdx.json
+            release-artifacts/sahasra-*-cargo-metadata.json
+            release-artifacts/checksums-sha256.txt
+            release-artifacts/SHA256SUMS
