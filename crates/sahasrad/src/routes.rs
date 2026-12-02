@@ -38,6 +38,9 @@ use crate::phase456::{
     MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
     MultiCursorGroupInfo, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
+use crate::scheduler::{
+    CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest, ScheduleTaskSummary,
+};
 use crate::state::AppState;
 use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
@@ -94,6 +97,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/dags/runs/{id}", get(get_dag_run))
         .route("/v1/dags/runs/{id}/approve", post(approve_dag_node))
         .route("/v1/dags/runs/{id}/resume", post(resume_dag_run))
+        .route("/v1/schedules", get(list_schedules).post(create_schedule))
+        .route(
+            "/v1/schedules/{id}",
+            get(get_schedule).delete(cancel_schedule),
+        )
+        .route("/v1/schedules/{id}/trigger", post(trigger_schedule))
+        .route("/v1/schedules/{id}/complete", post(complete_schedule))
         .route(
             "/v1/multicursor/groups",
             get(list_multicursor_groups).post(create_multicursor_group),
@@ -538,12 +548,63 @@ async fn list_audit_records(
     ok_json(records)
 }
 
+async fn list_schedules(State(state): State<AppState>) -> ApiResult<Vec<ScheduleTaskSummary>> {
+    let tasks = state.scheduler().list_schedules().await;
+    ok_json(tasks)
+}
+
+async fn create_schedule(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScheduleTaskSummary> {
+    let bytes = extract_body(body)?;
+    let req: CreateScheduleRequest = parse_json_body(&bytes)?;
+    let created = state.scheduler().create_schedule(req).await?;
+    created_json(created)
+}
+
+async fn get_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<ScheduleTaskSummary> {
+    let summary = state.scheduler().get_schedule(&id).await?;
+    ok_json(summary)
+}
+
+async fn trigger_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<ScheduleTaskSummary> {
+    let summary = state.scheduler().trigger_schedule(&id).await?;
+    ok_json(summary)
+}
+
+async fn complete_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScheduleTaskSummary> {
+    let bytes = extract_body(body)?;
+    let req: CompleteScheduleRequest = parse_optional_json_body(&bytes)?;
+    let summary = state.scheduler().complete_schedule(&id, req).await?;
+    ok_json(summary)
+}
+
+async fn cancel_schedule(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<CancelScheduleResponse> {
+    let resp = state.scheduler().cancel_schedule(&id).await?;
+    ok_json(resp)
+}
+
 async fn shutdown_daemon(
     State(state): State<AppState>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<ShutdownResponse> {
     let bytes = extract_body(body)?;
     let req: ShutdownRequest = parse_optional_json_body(&bytes)?;
+    state.scheduler().cancel_all().await;
     let response = state.backend().request_shutdown(req).await?;
     state.trigger_shutdown();
     ok_json(response)

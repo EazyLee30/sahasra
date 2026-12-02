@@ -122,6 +122,12 @@ pub enum Command {
 
     /// Inspect RBAC enforcement status and mint scoped Bearer API tokens.
     Rbac(RbacArgs),
+
+    /// Start a scheduled countdown or restock watch-and-order task pausing for human payment.
+    Watch(WatchArgs),
+
+    /// Manage scheduled watch-and-order tasks (`run`, `list`, `get`, `trigger`, `complete`, `cancel`).
+    Schedule(ScheduleArgs),
 }
 
 /// Arguments for `sahasra start`.
@@ -1266,6 +1272,122 @@ pub fn parse_ram_budget_mb(raw: &str) -> Result<u64, String> {
     Ok(mb)
 }
 
+/// Arguments for `sahasra watch <URL>`.
+#[derive(Args, Debug, Clone)]
+pub struct WatchArgs {
+    /// Target product or order page URL (`http://` or `https://`).
+    #[arg(value_name = "URL")]
+    pub url: String,
+
+    /// Human-readable task name (defaults to `order-watch`).
+    #[arg(long, value_name = "NAME", default_value = "order-watch")]
+    pub name: String,
+
+    /// Target Enclave holding pre-logged-in session cookies and proxy policy.
+    #[arg(long, value_name = "ENCLAVE", default_value = "default")]
+    pub enclave: String,
+
+    /// Reuse an already-open or hibernated Hand ID instead of creating a fresh Hand.
+    #[arg(long, value_name = "HAND_ID")]
+    pub hand_id: Option<String>,
+
+    /// Fire at an exact RFC 3339 launch timestamp (e.g. `2026-12-03T10:00:00+08:00`).
+    #[arg(long, value_name = "RFC3339")]
+    pub at: Option<String>,
+
+    /// Seconds before `--at` to pre-warm a Full Chromium Hand (default `15`).
+    #[arg(long, value_name = "SECS", default_value_t = 15)]
+    pub prewarm_secs: u64,
+
+    /// Polling interval in milliseconds when watching for availability (minimum `500`).
+    #[arg(long, value_name = "MS", default_value_t = 2_000)]
+    pub interval_ms: u64,
+
+    /// Maximum poll attempts before timing out (omit for unlimited).
+    #[arg(long, value_name = "N")]
+    pub max_attempts: Option<u32>,
+
+    /// Engine mode used during restock polling (`eco` ~2 MiB default, or `full`).
+    #[arg(long, value_enum, default_value_t = CliEngineMode::Eco)]
+    pub engine: CliEngineMode,
+
+    /// Match when the page contains this text (e.g. `"立即购买"` or `"In Stock"`).
+    #[arg(long, value_name = "TEXT")]
+    pub until_text: Option<String>,
+
+    /// Match when this text disappears from the page (e.g. `"已售罄"` or `"Out of Stock"`).
+    #[arg(long, value_name = "TEXT")]
+    pub until_absent: Option<String>,
+
+    /// Match when a visible button/link matching this text appears.
+    #[arg(long, value_name = "TEXT")]
+    pub until_button: Option<String>,
+
+    /// Repeatable pre-payment button/link text to click in order after trigger matches.
+    #[arg(long = "click", value_name = "TEXT")]
+    pub clicks: Vec<String>,
+
+    /// Send a local OS desktop notification when waiting for human verification or payment.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub notify: bool,
+}
+
+/// Arguments for `sahasra schedule <COMMAND>`.
+#[derive(Args, Debug, Clone)]
+pub struct ScheduleArgs {
+    #[command(subcommand)]
+    pub command: ScheduleCommand,
+}
+
+/// Subcommands under `sahasra schedule`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ScheduleCommand {
+    /// Start a scheduled watch-and-order task from a `.toml` or `.json` manifest file.
+    Run(ScheduleRunArgs),
+    /// List all scheduled watch-and-order tasks and their live status.
+    List,
+    /// Inspect detailed status, countdown, and Hand/Takeover token of a scheduled task.
+    Get(ScheduleIdArgs),
+    /// Manually trigger a waiting `Scheduled` or `Watching` task immediately.
+    Trigger(ScheduleIdArgs),
+    /// Mark a human-paused task completed, or resume after solving human verification.
+    Complete(ScheduleCompleteArgs),
+    /// Cancel and remove a scheduled task.
+    Cancel(ScheduleIdArgs),
+}
+
+/// Arguments for `sahasra schedule run <MANIFEST>`.
+#[derive(Args, Debug, Clone)]
+pub struct ScheduleRunArgs {
+    /// Path to a watch-and-order manifest file (`.toml` or `.json`).
+    #[arg(value_name = "MANIFEST")]
+    pub manifest: PathBuf,
+}
+
+/// Arguments identifying a scheduled task by ID.
+#[derive(Args, Debug, Clone)]
+pub struct ScheduleIdArgs {
+    /// Schedule identifier (e.g. `sch-1`).
+    #[arg(value_name = "SCHEDULE_ID")]
+    pub schedule_id: String,
+}
+
+/// Arguments for `sahasra schedule complete <SCHEDULE_ID>`.
+#[derive(Args, Debug, Clone)]
+pub struct ScheduleCompleteArgs {
+    /// Schedule identifier (e.g. `sch-1`).
+    #[arg(value_name = "SCHEDULE_ID")]
+    pub schedule_id: String,
+
+    /// Optional operator completion note.
+    #[arg(long, value_name = "NOTE")]
+    pub note: Option<String>,
+
+    /// Resume remaining pre-payment steps after manually completing CAPTCHA/verification.
+    #[arg(long)]
+    pub resume_after_verification: bool,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2236,5 +2358,69 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_watch_and_schedule_subcommands_and_example_manifest() {
+        let watch = Cli::try_parse_from([
+            "sahasra",
+            "watch",
+            "https://shop.example/item/1",
+            "--name",
+            "gpu-drop",
+            "--enclave",
+            "shop",
+            "--until-text",
+            "立即购买",
+            "--click",
+            "立即购买",
+            "--click",
+            "去结算",
+            "--interval-ms",
+            "1500",
+            "--notify",
+            "true",
+        ])
+        .unwrap();
+        match watch.command {
+            Command::Watch(args) => {
+                assert_eq!(args.url, "https://shop.example/item/1");
+                assert_eq!(args.name, "gpu-drop");
+                assert_eq!(args.enclave, "shop");
+                assert_eq!(args.until_text.as_deref(), Some("立即购买"));
+                assert_eq!(args.clicks, vec!["立即购买", "去结算"]);
+                assert_eq!(args.interval_ms, 1500);
+                assert!(args.notify);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let complete = Cli::try_parse_from([
+            "sahasra",
+            "schedule",
+            "complete",
+            "sch-1",
+            "--resume-after-verification",
+            "--note",
+            "solved",
+        ])
+        .unwrap();
+        match complete.command {
+            Command::Schedule(ScheduleArgs {
+                command: ScheduleCommand::Complete(args),
+            }) => {
+                assert_eq!(args.schedule_id, "sch-1");
+                assert!(args.resume_after_verification);
+                assert_eq!(args.note.as_deref(), Some("solved"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../examples/workflows/scheduled-order-watch.toml");
+        let raw = std::fs::read_to_string(&manifest_path).unwrap();
+        let parsed: crate::client::CreateScheduleRequestDto = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.name, "limited-edition-restock-watch");
+        assert_eq!(parsed.pre_payment_actions.len(), 3);
     }
 }

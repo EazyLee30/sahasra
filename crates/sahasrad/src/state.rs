@@ -8,19 +8,23 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{ControlPlaneBackend, LocalDaemonBackend};
+use crate::scheduler::ScheduleManager;
 
 /// Shared control-plane state injected into Axum HTTP and WebSocket handlers.
 #[derive(Clone, Debug)]
 pub struct AppState {
     backend: Arc<dyn ControlPlaneBackend>,
+    scheduler: Arc<ScheduleManager>,
     shutdown_token: Option<CancellationToken>,
 }
 
 impl AppState {
     /// Creates an [`AppState`] backed by any [`ControlPlaneBackend`] implementation.
     pub fn new(backend: Arc<dyn ControlPlaneBackend>) -> Self {
+        let scheduler = Arc::new(ScheduleManager::new(Arc::clone(&backend)));
         Self {
             backend,
+            scheduler,
             shutdown_token: None,
         }
     }
@@ -77,6 +81,11 @@ impl AppState {
     /// Returns a trait-object reference to the underlying [`ControlPlaneBackend`].
     pub fn backend(&self) -> &dyn ControlPlaneBackend {
         self.backend.as_ref()
+    }
+
+    /// Returns the daemon's [`ScheduleManager`] supervising scheduled watch-and-order tasks.
+    pub fn scheduler(&self) -> &ScheduleManager {
+        self.scheduler.as_ref()
     }
 
     /// Subscribes to the live [`DaemonEvent`] broadcast channel.

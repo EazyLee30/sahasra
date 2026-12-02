@@ -20,6 +20,7 @@ use std::fmt;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
@@ -38,9 +39,10 @@ use sahasra_core::{
     SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{
-    BrowserDriver, CdpEvent, ChromiumCdpDriver, CookieRecord, DEFAULT_LITE_BLOCKED_URL_PATTERNS,
-    KeyInputEvent, LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver,
-    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
+    DEFAULT_LITE_BLOCKED_URL_PATTERNS, KeyInputEvent, LITE_CHROMIUM_ARGS,
+    LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver, PointerInputEvent, ScreencastConfig,
+    ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
     ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, EngineMatrixReport,
@@ -182,11 +184,59 @@ impl LiveHandDriver {
     }
 }
 
+type ChromiumHostPool = Arc<TokioMutex<HashMap<(String, EngineMode), Arc<SharedChromiumHost>>>>;
+
+struct SharedChromiumHost {
+    host_key: (String, EngineMode),
+    pid: u32,
+    debug_port: u16,
+    profile_dir: PathBuf,
+    browser_cdp: Arc<CdpClient>,
+    process: Arc<dyn ManagedBrowserProcess>,
+    active_hands: AtomicUsize,
+}
+
+impl SharedChromiumHost {
+    async fn shutdown_host(&self, probe_os_processes: bool) {
+        let _ = self
+            .browser_cdp
+            .call_with_timeout("Browser.close", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
+            .await;
+        let _ = self.browser_cdp.close().await;
+        if let Err(err) = self.process.terminate(GRACE_SHUTDOWN_TIMEOUT).await {
+            tracing::warn!(
+                pid = self.pid,
+                error = %err,
+                "failed to terminate shared Chromium host cleanly"
+            );
+        }
+        if probe_os_processes {
+            sweep_profile_helper_processes(&self.profile_dir).await;
+        }
+        if let Err(err) = tokio::fs::remove_dir_all(&self.profile_dir).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                path = %self.profile_dir.display(),
+                error = %err,
+                "failed to remove ephemeral shared Chromium profile directory"
+            );
+        }
+    }
+}
+
 enum LiveBrowserRuntime {
     Chromium {
         profile_dir: PathBuf,
         driver: Arc<ChromiumCdpDriver>,
         process: Arc<dyn ManagedBrowserProcess>,
+    },
+    PooledChromium {
+        pool: ChromiumHostPool,
+        host: Arc<SharedChromiumHost>,
+        browser_context_id: String,
+        target_id: String,
+        driver: Arc<ChromiumCdpDriver>,
     },
     NativeEco {
         driver: Arc<NativeHttpEcoDriver>,
@@ -196,7 +246,9 @@ enum LiveBrowserRuntime {
 impl LiveBrowserRuntime {
     fn driver(&self) -> LiveHandDriver {
         match self {
-            Self::Chromium { driver, .. } => LiveHandDriver::Chromium(Arc::clone(driver)),
+            Self::Chromium { driver, .. } | Self::PooledChromium { driver, .. } => {
+                LiveHandDriver::Chromium(Arc::clone(driver))
+            }
             Self::NativeEco { driver } => LiveHandDriver::NativeEco(Arc::clone(driver)),
         }
     }
@@ -204,13 +256,21 @@ impl LiveBrowserRuntime {
     fn pid(&self) -> Option<u32> {
         match self {
             Self::Chromium { process, .. } => Some(process.pid()),
+            Self::PooledChromium { host, .. } => Some(host.pid),
             Self::NativeEco { .. } => None,
+        }
+    }
+
+    fn shared_host_active_hands(&self) -> usize {
+        match self {
+            Self::PooledChromium { host, .. } => host.active_hands.load(Ordering::SeqCst).max(1),
+            Self::Chromium { .. } | Self::NativeEco { .. } => 1,
         }
     }
 
     const fn engine(&self) -> BrowserEngine {
         match self {
-            Self::Chromium { .. } => BrowserEngine::Chromium,
+            Self::Chromium { .. } | Self::PooledChromium { .. } => BrowserEngine::Chromium,
             Self::NativeEco { .. } => BrowserEngine::Obscura,
         }
     }
@@ -225,6 +285,10 @@ impl LiveBrowserRuntime {
                 pid: process.pid(),
                 profile_dir: profile_dir.clone(),
             }),
+            Self::PooledChromium { host, .. } => Some(CleanupEntry {
+                pid: host.pid,
+                profile_dir: host.profile_dir.clone(),
+            }),
             Self::NativeEco { .. } => None,
         }
     }
@@ -238,6 +302,25 @@ impl LiveBrowserRuntime {
             } => {
                 cleanup_unregistered_hand(&driver, &process, &profile_dir, probe_os_processes)
                     .await;
+            }
+            Self::PooledChromium {
+                pool,
+                host,
+                browser_context_id,
+                target_id,
+                driver,
+            } => {
+                if let Err(err) = driver.close().await {
+                    tracing::debug!(error = %err, "ignoring CDP page close error during pooled hand teardown");
+                }
+                release_pooled_browser_context(
+                    &pool,
+                    &host,
+                    &browser_context_id,
+                    &target_id,
+                    probe_os_processes,
+                )
+                .await;
             }
             Self::NativeEco { driver } => {
                 let _ = driver.close().await;
@@ -257,6 +340,17 @@ impl fmt::Debug for LiveBrowserRuntime {
                 .debug_struct("LiveBrowserRuntime::Chromium")
                 .field("pid", &process.pid())
                 .field("profile_dir", profile_dir)
+                .finish_non_exhaustive(),
+            Self::PooledChromium {
+                host,
+                browser_context_id,
+                target_id,
+                ..
+            } => f
+                .debug_struct("LiveBrowserRuntime::PooledChromium")
+                .field("pid", &host.pid)
+                .field("browser_context_id", browser_context_id)
+                .field("target_id", target_id)
                 .finish_non_exhaustive(),
             Self::NativeEco { .. } => f
                 .debug_struct("LiveBrowserRuntime::NativeEco")
@@ -521,6 +615,7 @@ pub struct LiveChromiumBackend {
     next_takeover_seq: AtomicU64,
     shutting_down: AtomicBool,
     store: Arc<RwLock<LiveStore>>,
+    chromium_pool: ChromiumHostPool,
     cleanup_registry: Arc<StdMutex<BTreeMap<HandId, CleanupEntry>>>,
     vault: Option<VaultPersistence>,
     vault_owns_audit_sink: bool,
@@ -560,11 +655,15 @@ impl Drop for LiveChromiumBackend {
                 .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *reg)
         };
+        let mut killed_pids = HashSet::new();
+        let mut removed_dirs = HashSet::new();
         for (_, entry) in entries {
-            if self.probe_os_processes {
+            if self.probe_os_processes && killed_pids.insert(entry.pid) {
                 terminate_pid_best_effort(entry.pid);
             }
-            let _ = fs::remove_dir_all(&entry.profile_dir);
+            if removed_dirs.insert(entry.profile_dir.clone()) {
+                let _ = fs::remove_dir_all(&entry.profile_dir);
+            }
         }
     }
 }
@@ -617,6 +716,7 @@ impl LiveChromiumBackend {
             next_takeover_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             store: Arc::new(RwLock::new(LiveStore::default())),
+            chromium_pool: Arc::new(TokioMutex::new(HashMap::new())),
             cleanup_registry: Arc::new(StdMutex::new(BTreeMap::new())),
             vault: None,
             vault_owns_audit_sink: false,
@@ -919,6 +1019,14 @@ impl LiveChromiumBackend {
         }))
         .await;
 
+        let remaining_hosts: Vec<Arc<SharedChromiumHost>> = {
+            let mut pool = self.chromium_pool.lock().await;
+            pool.drain().map(|(_, host)| host).collect()
+        };
+        for host in remaining_hosts {
+            host.shutdown_host(probe_os_processes).await;
+        }
+
         let leftovers = {
             let mut reg = self
                 .cleanup_registry
@@ -926,11 +1034,15 @@ impl LiveChromiumBackend {
                 .unwrap_or_else(PoisonError::into_inner);
             std::mem::take(&mut *reg)
         };
+        let mut killed_pids = HashSet::new();
+        let mut removed_dirs = HashSet::new();
         for (_, entry) in leftovers {
-            if self.probe_os_processes {
+            if self.probe_os_processes && killed_pids.insert(entry.pid) {
                 terminate_pid_best_effort(entry.pid);
             }
-            let _ = tokio::fs::remove_dir_all(&entry.profile_dir).await;
+            if removed_dirs.insert(entry.profile_dir.clone()) {
+                let _ = tokio::fs::remove_dir_all(&entry.profile_dir).await;
+            }
         }
 
         for (previous_state, summary) in closed_events {
@@ -1140,25 +1252,37 @@ impl LiveChromiumBackend {
             return (0, 0);
         }
 
-        let mut pids = Vec::with_capacity(entries.len());
-        for entry in entries {
-            if let Some(pid) = entry.current_pid().await {
-                pids.push(pid);
-            }
-        }
-        let sampled = self.sample_rss_for_pids(&pids).await;
-
-        let mut active_hands = 0usize;
-        let mut total_rss_mb = 0_u64;
+        let mut pid_counts: HashMap<u32, usize> = HashMap::new();
+        let mut unique_pids = Vec::with_capacity(entries.len());
+        let mut entry_pids: Vec<Option<u32>> = Vec::with_capacity(entries.len());
         for entry in entries {
             let live_pid = entry.current_pid().await;
+            entry_pids.push(live_pid);
+            if let Some(pid) = live_pid {
+                let count = pid_counts.entry(pid).or_insert(0);
+                if *count == 0 {
+                    unique_pids.push(pid);
+                }
+                *count += 1;
+            }
+        }
+        let sampled = self.sample_rss_for_pids(&unique_pids).await;
+
+        let mut seen_per_pid: HashMap<u32, usize> = HashMap::new();
+        let mut active_hands = 0usize;
+        let mut total_rss_mb = 0_u64;
+        for (entry, live_pid) in entries.iter().zip(entry_pids) {
             let mut meta = entry.meta.write().await;
             if meta.summary.state.is_live() {
                 if let Some(pid) = live_pid
-                    && let Some(&rss_mb) = sampled.get(&pid)
-                    && rss_mb > 0
+                    && let Some(&host_rss_mb) = sampled.get(&pid)
+                    && host_rss_mb > 0
                 {
-                    meta.summary.rss_mb = rss_mb;
+                    let total_sharing = pid_counts.get(&pid).copied().unwrap_or(1).max(1);
+                    let slot = seen_per_pid.entry(pid).or_insert(0);
+                    let share = distribute_shared_rss_mb(host_rss_mb, total_sharing, *slot);
+                    *slot += 1;
+                    meta.summary.rss_mb = share;
                 }
                 active_hands += 1;
                 total_rss_mb = total_rss_mb.saturating_add(meta.summary.rss_mb);
@@ -1273,6 +1397,255 @@ impl LiveChromiumBackend {
         })
     }
 
+    async fn launch_shared_chromium_host(
+        &self,
+        enclave: &str,
+        engine_mode: EngineMode,
+    ) -> SahasraResult<Arc<SharedChromiumHost>> {
+        let host_key = (enclave.to_owned(), engine_mode);
+        let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
+        let pool_hand_id = HandId::new(format!(
+            "pool-{}",
+            match engine_mode {
+                EngineMode::Full => "full",
+                EngineMode::Eco => "eco",
+            }
+        ));
+        let profile_dir = self.allocate_profile_dir(enclave, &pool_hand_id);
+        tokio::fs::create_dir_all(&profile_dir)
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to create pooled profile directory `{}`: {err}",
+                    profile_dir.display()
+                ))
+            })?;
+
+        let debug_port = allocate_ephemeral_port()?;
+        let spec = build_chromium_launch_spec(
+            &pool_hand_id,
+            discovered.path,
+            profile_dir.clone(),
+            debug_port,
+            engine_mode,
+        );
+
+        let process: Arc<dyn ManagedBrowserProcess> = match self.launcher.launch(&spec).await {
+            Ok(proc_handle) => Arc::from(proc_handle),
+            Err(err) => {
+                let _ = tokio::fs::remove_dir_all(&profile_dir).await;
+                return Err(err);
+            }
+        };
+        let pid = process.pid();
+
+        let browser_ws_url =
+            match poll_browser_ws_url(debug_port, process.as_ref(), CDP_DISCOVERY_TIMEOUT).await {
+                Ok(ws_url) => ws_url,
+                Err(err) => {
+                    let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
+                    if self.probe_os_processes {
+                        sweep_profile_helper_processes(&profile_dir).await;
+                    }
+                    let _ = tokio::fs::remove_dir_all(&profile_dir).await;
+                    return Err(err);
+                }
+            };
+
+        let browser_cdp = match CdpClient::connect(&browser_ws_url).await {
+            Ok(client) => Arc::new(client),
+            Err(err) => {
+                let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
+                if self.probe_os_processes {
+                    sweep_profile_helper_processes(&profile_dir).await;
+                }
+                let _ = tokio::fs::remove_dir_all(&profile_dir).await;
+                return Err(err);
+            }
+        };
+
+        Ok(Arc::new(SharedChromiumHost {
+            host_key,
+            pid,
+            debug_port,
+            profile_dir,
+            browser_cdp,
+            process,
+            active_hands: AtomicUsize::new(0),
+        }))
+    }
+
+    async fn allocate_pooled_context_and_target(
+        &self,
+        enclave: &str,
+        engine_mode: EngineMode,
+    ) -> SahasraResult<(Arc<SharedChromiumHost>, String, String)> {
+        let host_key = (enclave.to_owned(), engine_mode);
+        let mut pool = self.chromium_pool.lock().await;
+        let existing_alive = if let Some(host) = pool.get(&host_key).cloned() {
+            let alive = !host.browser_cdp.is_closed()
+                && host.process.try_check_exit().await.ok().flatten().is_none();
+            if alive {
+                Some(host)
+            } else {
+                if let Some(stale) = pool.remove(&host_key)
+                    && stale.active_hands.load(Ordering::SeqCst) == 0
+                {
+                    stale.shutdown_host(self.probe_os_processes).await;
+                }
+                None
+            }
+        } else {
+            None
+        };
+
+        let (host, freshly_launched) = if let Some(host) = existing_alive {
+            (host, false)
+        } else {
+            let launched = self
+                .launch_shared_chromium_host(enclave, engine_mode)
+                .await?;
+            pool.insert(host_key.clone(), Arc::clone(&launched));
+            (launched, true)
+        };
+
+        let create_ctx = host
+            .browser_cdp
+            .call(
+                "Target.createBrowserContext",
+                json!({ "disposeOnDetach": false }),
+            )
+            .await;
+        let Some(browser_context_id) = create_ctx
+            .ok()
+            .and_then(|val| val["browserContextId"].as_str().map(ToOwned::to_owned))
+            .filter(|id| !id.is_empty())
+        else {
+            if freshly_launched && host.active_hands.load(Ordering::SeqCst) == 0 {
+                pool.remove(&host_key);
+                host.shutdown_host(self.probe_os_processes).await;
+            }
+            return Err(SahasraError::ProtocolError(
+                "Chromium host did not return browserContextId from Target.createBrowserContext"
+                    .to_owned(),
+            ));
+        };
+
+        let create_target = host
+            .browser_cdp
+            .call(
+                "Target.createTarget",
+                json!({
+                    "url": "about:blank",
+                    "browserContextId": browser_context_id,
+                    "width": DEFAULT_VIEWPORT_WIDTH,
+                    "height": DEFAULT_VIEWPORT_HEIGHT,
+                }),
+            )
+            .await;
+        let Some(target_id) = create_target
+            .ok()
+            .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
+            .filter(|id| !id.is_empty())
+        else {
+            let _ = host
+                .browser_cdp
+                .call_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": browser_context_id }),
+                    BROWSER_CLOSE_RPC_TIMEOUT,
+                )
+                .await;
+            if freshly_launched && host.active_hands.load(Ordering::SeqCst) == 0 {
+                pool.remove(&host_key);
+                host.shutdown_host(self.probe_os_processes).await;
+            }
+            return Err(SahasraError::ProtocolError(
+                "Chromium host did not return targetId from Target.createTarget".to_owned(),
+            ));
+        };
+
+        host.active_hands.fetch_add(1, Ordering::SeqCst);
+        if freshly_launched {
+            close_unused_default_targets(&host.browser_cdp, &target_id).await;
+        }
+        Ok((host, browser_context_id, target_id))
+    }
+
+    async fn acquire_pooled_chromium_runtime(
+        &self,
+        enclave: &str,
+        engine_mode: EngineMode,
+    ) -> SahasraResult<LiveBrowserRuntime> {
+        let (host, browser_context_id, target_id) = self
+            .allocate_pooled_context_and_target(enclave, engine_mode)
+            .await?;
+
+        let page_ws_url = format!(
+            "ws://127.0.0.1:{}/devtools/page/{target_id}",
+            host.debug_port
+        );
+        let driver = match ChromiumCdpDriver::connect(&page_ws_url).await {
+            Ok(connected) => Arc::new(connected),
+            Err(err) => {
+                release_pooled_browser_context(
+                    &self.chromium_pool,
+                    &host,
+                    &browser_context_id,
+                    &target_id,
+                    self.probe_os_processes,
+                )
+                .await;
+                return Err(err);
+            }
+        };
+
+        if engine_mode == EngineMode::Eco {
+            apply_eco_network_blocking(&driver).await;
+        }
+
+        Ok(LiveBrowserRuntime::PooledChromium {
+            pool: Arc::clone(&self.chromium_pool),
+            host,
+            browser_context_id,
+            target_id,
+            driver,
+        })
+    }
+
+    async fn try_launch_pooled_initial_runtime(
+        &self,
+        validated: &ValidatedCreateHand,
+    ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
+        let runtime = self
+            .acquire_pooled_chromium_runtime(&validated.enclave, validated.engine_mode)
+            .await?;
+        let live_driver = runtime.driver();
+        if let Some(url) = validated.url.as_deref()
+            && let LiveHandDriver::Chromium(ref cdp_driver) = live_driver
+        {
+            let mut events = cdp_driver.client().subscribe_events();
+            if let Err(err) = cdp_driver.navigate(url).await {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(err);
+            }
+            if let Err(err) =
+                wait_for_page_ready(cdp_driver, &mut events, Some("about:blank"), Some(url)).await
+            {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(err);
+            }
+        }
+        let (summary_url, summary_title) =
+            resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
+        let pid = runtime.pid().unwrap_or(0);
+        let sampled = self.sample_rss_for_pids(&[pid]).await;
+        let host_rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
+        let active_on_host = runtime.shared_host_active_hands();
+        let rss_mb = distribute_shared_rss_mb(host_rss_mb, active_on_host, 0);
+        Ok((runtime, summary_url, summary_title, rss_mb))
+    }
+
     async fn launch_initial_runtime(
         &self,
         hand_id: &HandId,
@@ -1297,6 +1670,19 @@ impl LiveChromiumBackend {
                 summary_title,
                 rss_mb,
             ));
+        }
+
+        if self.probe_os_processes {
+            match self.try_launch_pooled_initial_runtime(validated).await {
+                Ok(launched) => return Ok(launched),
+                Err(err) => {
+                    tracing::debug!(
+                        enclave = %validated.enclave,
+                        error = %err,
+                        "pooled Chromium BrowserContext unavailable; falling back to dedicated process"
+                    );
+                }
+            }
         }
 
         let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
@@ -2425,6 +2811,40 @@ impl LiveChromiumBackend {
         }))
     }
 
+    async fn try_spawn_pooled_with_storage(
+        &self,
+        enclave: &str,
+        engine_mode: EngineMode,
+        storage: &StorageSnapshot,
+    ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
+        let runtime = self
+            .acquire_pooled_chromium_runtime(enclave, engine_mode)
+            .await?;
+        let restored = match runtime.driver() {
+            LiveHandDriver::Chromium(ref cdp_driver) => {
+                match restore_storage_to_driver(cdp_driver, storage).await {
+                    Ok(counts) => counts,
+                    Err(err) => {
+                        runtime.cleanup(self.probe_os_processes).await;
+                        return Err(err);
+                    }
+                }
+            }
+            LiveHandDriver::NativeEco(_) => {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(SahasraError::Internal(
+                    "pooled Chromium runtime unexpectedly yielded NativeEco driver".to_owned(),
+                ));
+            }
+        };
+        let pid = runtime.pid().unwrap_or(0);
+        let sampled = self.sample_rss_for_pids(&[pid]).await;
+        let host_rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
+        let active_on_host = runtime.shared_host_active_hands();
+        let rss_mb = distribute_shared_rss_mb(host_rss_mb, active_on_host, 0);
+        Ok((runtime, restored, rss_mb))
+    }
+
     async fn spawn_runtime_with_storage<G: SpawnGuardHooks>(
         &self,
         hand_id: &HandId,
@@ -2442,6 +2862,22 @@ impl LiveChromiumBackend {
                 .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
                 .max(1);
             return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
+        }
+
+        if self.probe_os_processes {
+            match self
+                .try_spawn_pooled_with_storage(enclave, engine_mode, storage)
+                .await
+            {
+                Ok(spawned) => return Ok(spawned),
+                Err(err) => {
+                    tracing::debug!(
+                        enclave = %enclave,
+                        error = %err,
+                        "pooled Chromium BrowserContext unavailable on restore; falling back to dedicated process"
+                    );
+                }
+            }
         }
 
         let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
@@ -4600,8 +5036,7 @@ async fn run_live_screencast_forwarder(
     fps_target: u8,
 ) {
     let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(16));
-    let mut ticker = tokio::time::interval(frame_interval);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut next_fallback_at = Instant::now();
 
     let mut seq: u64 = 0;
     let mut last_cdp_frame_at: Option<Instant> = None;
@@ -4618,7 +5053,9 @@ async fn run_live_screencast_forwarder(
                             continue;
                         }
                         seq = seq.saturating_add(1);
-                        last_cdp_frame_at = Some(Instant::now());
+                        let now = Instant::now();
+                        last_cdp_frame_at = Some(now);
+                        next_fallback_at = now + frame_interval;
                         let wire = ScreencastWireFrame {
                             hand_id: hand_id.to_string(),
                             seq,
@@ -4645,10 +5082,11 @@ async fn run_live_screencast_forwarder(
                     }
                 }
             }
-            _ = ticker.tick() => {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(next_fallback_at)) => {
                 if driver.client().is_closed() {
                     break;
                 }
+                let capture_started = Instant::now();
                 if last_cdp_frame_at.is_none_or(|t| t.elapsed() >= frame_interval) {
                     if let Some(wire) = capture_screencast_fallback_frame(
                         &hand_id,
@@ -4667,6 +5105,10 @@ async fn run_live_screencast_forwarder(
                         break;
                     }
                 }
+                next_fallback_at = capture_started
+                    .checked_add(frame_interval)
+                    .unwrap_or_else(Instant::now)
+                    .max(Instant::now());
             }
         }
     }
@@ -5053,6 +5495,142 @@ async fn terminate_live_hand(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     reg.remove(&entry.hand_id);
+}
+
+async fn close_unused_default_targets(browser_cdp: &CdpClient, keep_target_id: &str) {
+    let Ok(val) = browser_cdp
+        .call_with_timeout("Target.getTargets", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
+        .await
+    else {
+        return;
+    };
+    let Some(infos) = val["targetInfos"].as_array() else {
+        return;
+    };
+    for info in infos {
+        let is_page = info["type"].as_str() == Some("page");
+        let target_id = info["targetId"].as_str().unwrap_or_default();
+        let url = info["url"].as_str().unwrap_or_default();
+        if is_page && !target_id.is_empty() && target_id != keep_target_id && url == "about:blank" {
+            let _ = browser_cdp
+                .call_with_timeout(
+                    "Target.closeTarget",
+                    json!({ "targetId": target_id }),
+                    BROWSER_CLOSE_RPC_TIMEOUT,
+                )
+                .await;
+        }
+    }
+}
+
+async fn release_pooled_browser_context(
+    pool: &ChromiumHostPool,
+    host: &Arc<SharedChromiumHost>,
+    browser_context_id: &str,
+    target_id: &str,
+    probe_os_processes: bool,
+) {
+    let _ = host
+        .browser_cdp
+        .call_with_timeout(
+            "Target.closeTarget",
+            json!({ "targetId": target_id }),
+            BROWSER_CLOSE_RPC_TIMEOUT,
+        )
+        .await;
+    let _ = host
+        .browser_cdp
+        .call_with_timeout(
+            "Target.disposeBrowserContext",
+            json!({ "browserContextId": browser_context_id }),
+            BROWSER_CLOSE_RPC_TIMEOUT,
+        )
+        .await;
+
+    let prev = host.active_hands.fetch_sub(1, Ordering::SeqCst);
+    if prev <= 1 {
+        let should_shutdown = {
+            let mut guard = pool.lock().await;
+            if host.active_hands.load(Ordering::SeqCst) == 0
+                && guard
+                    .get(&host.host_key)
+                    .is_some_and(|existing| Arc::ptr_eq(existing, host))
+            {
+                guard.remove(&host.host_key);
+                true
+            } else {
+                false
+            }
+        };
+        if should_shutdown {
+            host.shutdown_host(probe_os_processes).await;
+        }
+    }
+}
+
+async fn poll_browser_ws_url(
+    port: u16,
+    process: &dyn ManagedBrowserProcess,
+    timeout: Duration,
+) -> SahasraResult<String> {
+    let deadline = Instant::now() + timeout;
+    let mut last_error = "no response yet".to_owned();
+
+    loop {
+        if let Some(exit) = process.try_check_exit().await? {
+            return Err(SahasraError::ProtocolError(format!(
+                "Chromium exited before CDP browser endpoint became ready: {}",
+                exit.summary
+            )));
+        }
+
+        let now = Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let attempt_timeout = remaining.min(CDP_HTTP_ATTEMPT_TIMEOUT);
+
+        if !attempt_timeout.is_zero() {
+            match fetch_cdp_json_version(port, attempt_timeout).await {
+                Ok(ws_url) => return Ok(ws_url),
+                Err(err) => {
+                    last_error = err.to_string();
+                }
+            }
+        }
+
+        let remaining_after = deadline.saturating_duration_since(Instant::now());
+        if remaining_after.is_zero() {
+            return Err(SahasraError::ProtocolError(format!(
+                "timed out waiting for Chromium browser CDP WebSocket on 127.0.0.1:{port}/json/version: {last_error}"
+            )));
+        }
+        tokio::time::sleep(remaining_after.min(CDP_POLL_INTERVAL)).await;
+    }
+}
+
+async fn fetch_cdp_json_version(port: u16, timeout: Duration) -> SahasraResult<String> {
+    let raw = tokio::time::timeout(timeout, http_get_local_raw(port, "/json/version"))
+        .await
+        .map_err(|_| {
+            SahasraError::ProtocolError(format!(
+                "timed out fetching http://127.0.0.1:{port}/json/version"
+            ))
+        })??;
+
+    let body = parse_http_json_body(&raw)?;
+    let parsed: Value = serde_json::from_slice(&body).map_err(|err| {
+        SahasraError::ProtocolError(format!("invalid JSON from /json/version: {err}"))
+    })?;
+
+    parsed["webSocketDebuggerUrl"]
+        .as_str()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            SahasraError::ProtocolError(
+                "missing `webSocketDebuggerUrl` in Chromium /json/version payload".to_owned(),
+            )
+        })
 }
 
 async fn cleanup_unregistered_hand(
@@ -5573,12 +6151,26 @@ fn urls_roughly_match(actual: &str, expected: &str) -> bool {
     a == b
 }
 
+fn distribute_shared_rss_mb(host_rss_mb: u64, sharing_hands: usize, slot: usize) -> u64 {
+    let divisor = u64::try_from(sharing_hands.max(1)).unwrap_or(1);
+    let slot_u64 = u64::try_from(slot).unwrap_or(u64::MAX);
+    let base = host_rss_mb / divisor;
+    let remainder = host_rss_mb % divisor;
+    let extra = u64::from(slot_u64 < remainder);
+    base.saturating_add(extra).max(1)
+}
+
 /// Samples resident memory (MiB) for each requested root PID.
 ///
-/// On Unix, executes `ps -axo pid=,ppid=,rss=` and sums the full descendant process tree for
-/// each root PID (browser + renderer + GPU + network + utility helpers), falling back to
-/// [`SysinfoMemorySampler`] for any PID missing from `ps` output. On non-Unix platforms,
-/// delegates directly to [`SysinfoMemorySampler`].
+/// On macOS, discovers each root's full descendant process tree via `ps -axo pid=,ppid=,rss=`
+/// and queries true shared-page-adjusted physical footprint (`phys_footprint`) in a single
+/// batched `footprint --noCategories -f bytes` invocation, falling back per root to `ps` RSS
+/// and [`SysinfoMemorySampler`].
+///
+/// On Linux, sums proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) across each
+/// root's descendant process tree, falling back per PID to `ps` RSS and [`SysinfoMemorySampler`].
+///
+/// On non-Unix platforms, delegates directly to [`SysinfoMemorySampler`].
 async fn sample_process_tree_rss_mb(
     pids: &[u32],
     fallback_sampler: Arc<SysinfoMemorySampler>,
@@ -5623,11 +6215,160 @@ async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u6
         return None;
     }
     let stdout = String::from_utf8_lossy(&output.stdout);
-    Some(parse_ps_process_tree_rss_mib(&stdout, root_pids))
+    let (trees, ps_rss_kib_by_pid) = parse_ps_process_trees(&stdout, root_pids);
+    if trees.is_empty() {
+        return Some(HashMap::new());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut all_tree_pids: Vec<u32> = Vec::new();
+        let mut seen = HashSet::new();
+        for tree in trees.values() {
+            for &pid in tree {
+                if seen.insert(pid) {
+                    all_tree_pids.push(pid);
+                }
+            }
+        }
+        if let Some(footprint_bytes) = sample_macos_footprint_bytes(&all_tree_pids).await {
+            let mut totals = HashMap::with_capacity(trees.len());
+            for (&root, tree) in &trees {
+                let mut total_bytes = 0_u64;
+                let mut matched_any = false;
+                for &pid in tree {
+                    if let Some(&bytes) = footprint_bytes.get(&pid) {
+                        total_bytes = total_bytes.saturating_add(bytes);
+                        matched_any = true;
+                    }
+                }
+                if matched_any {
+                    totals.insert(root, total_bytes.div_ceil(1024 * 1024));
+                } else {
+                    let fallback_kib: u64 = tree
+                        .iter()
+                        .filter_map(|pid| ps_rss_kib_by_pid.get(pid))
+                        .copied()
+                        .sum();
+                    totals.insert(root, fallback_kib.div_ceil(1024));
+                }
+            }
+            return Some(totals);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let mut totals = HashMap::with_capacity(trees.len());
+        for (&root, tree) in &trees {
+            let mut total_kib = 0_u64;
+            for &pid in tree {
+                let pss_kib = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                    .ok()
+                    .and_then(|text| parse_linux_smaps_rollup_pss_kib(&text))
+                    .or_else(|| ps_rss_kib_by_pid.get(&pid).copied())
+                    .unwrap_or(0);
+                total_kib = total_kib.saturating_add(pss_kib);
+            }
+            totals.insert(root, total_kib.div_ceil(1024));
+        }
+        return Some(totals);
+    }
+
+    #[allow(unreachable_code)]
+    {
+        let mut totals = HashMap::with_capacity(trees.len());
+        for (&root, tree) in &trees {
+            let total_kib: u64 = tree
+                .iter()
+                .filter_map(|pid| ps_rss_kib_by_pid.get(pid))
+                .copied()
+                .sum();
+            totals.insert(root, total_kib.div_ceil(1024));
+        }
+        Some(totals)
+    }
+}
+
+#[cfg(target_os = "macos")]
+async fn sample_macos_footprint_bytes(pids: &[u32]) -> Option<HashMap<u32, u64>> {
+    if pids.is_empty() {
+        return Some(HashMap::new());
+    }
+    let mut cmd = tokio::process::Command::new("footprint");
+    cmd.args(["--noCategories", "-f", "bytes"]);
+    for &pid in pids {
+        cmd.arg(pid.to_string());
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(5),
+        cmd.stdin(Stdio::null()).stderr(Stdio::null()).output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed = parse_macos_footprint_bytes(&stdout);
+    (!parsed.is_empty()).then_some(parsed)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_footprint_bytes(output: &str) -> HashMap<u32, u64> {
+    let mut by_pid = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(open_bracket) = line.rfind('[')
+            && let Some(close_rel) = line[open_bracket + 1..].find("]:")
+            && let Ok(pid) = line[open_bracket + 1..open_bracket + 1 + close_rel].parse::<u32>()
+        {
+            current_pid = Some(pid);
+            if let Some((_, after_fp)) = line.split_once("Footprint:")
+                && let Some(bytes) = after_fp
+                    .split_whitespace()
+                    .next()
+                    .and_then(|token| token.parse::<u64>().ok())
+            {
+                by_pid.insert(pid, bytes);
+            }
+            continue;
+        }
+        if let Some(pid) = current_pid
+            && let Some(rest) = line.strip_prefix("phys_footprint:")
+            && let Some(bytes) = rest
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.parse::<u64>().ok())
+        {
+            by_pid.insert(pid, bytes);
+        }
+    }
+
+    by_pid
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_linux_smaps_rollup_pss_kib(contents: &str) -> Option<u64> {
+    for line in contents.lines() {
+        if let Some(rest) = line.strip_prefix("Pss:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|token| token.parse::<u64>().ok());
+        }
+    }
+    None
 }
 
 #[cfg(any(unix, test))]
-fn parse_ps_process_tree_rss_mib(ps_output: &str, root_pids: &[u32]) -> HashMap<u32, u64> {
+fn parse_ps_process_trees(
+    ps_output: &str,
+    root_pids: &[u32],
+) -> (HashMap<u32, Vec<u32>>, HashMap<u32, u64>) {
     let mut rss_kib_by_pid: HashMap<u32, u64> = HashMap::new();
     let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
 
@@ -5652,31 +6393,45 @@ fn parse_ps_process_tree_rss_mib(ps_output: &str, root_pids: &[u32]) -> HashMap<
             .push(proc_pid);
     }
 
-    let mut totals = HashMap::with_capacity(root_pids.len());
+    let mut trees = HashMap::with_capacity(root_pids.len());
     for &root in root_pids {
         if !rss_kib_by_pid.contains_key(&root) {
             continue;
         }
         let mut visited = HashSet::new();
         let mut stack = vec![root];
-        let mut total_kib = 0_u64;
+        let mut members = Vec::new();
 
         while let Some(pid) = stack.pop() {
             if !visited.insert(pid) {
                 continue;
             }
-            if let Some(&kib) = rss_kib_by_pid.get(&pid) {
-                total_kib = total_kib.saturating_add(kib);
-            }
+            members.push(pid);
             if let Some(children) = children_by_ppid.get(&pid) {
                 stack.extend(children.iter().copied());
             }
         }
-
-        totals.insert(root, total_kib.div_ceil(1024));
+        trees.insert(root, members);
     }
 
-    totals
+    (trees, rss_kib_by_pid)
+}
+
+#[cfg(any(unix, test))]
+#[allow(dead_code)]
+fn parse_ps_process_tree_rss_mib(ps_output: &str, root_pids: &[u32]) -> HashMap<u32, u64> {
+    let (trees, rss_kib_by_pid) = parse_ps_process_trees(ps_output, root_pids);
+    trees
+        .into_iter()
+        .map(|(root, members)| {
+            let total_kib: u64 = members
+                .iter()
+                .filter_map(|pid| rss_kib_by_pid.get(pid))
+                .copied()
+                .sum();
+            (root, total_kib.div_ceil(1024))
+        })
+        .collect()
 }
 
 // -----------------------------------------------------------------------------
@@ -7231,5 +7986,42 @@ mod tests {
         assert_eq!(launcher.terminate_count(), 3);
         assert_eq!(backend.health().await?.active_hands, 0);
         Ok(())
+    }
+
+    #[test]
+    fn parses_macos_footprint_bytes_linux_pss_and_shared_host_distribution() {
+        let mac_sample = r"
+======================================================================
+Google Chrome [50701]: 64-bit    Footprint: 62914560 B (16384 bytes per page)
+======================================================================
+
+Auxiliary data:
+    phys_footprint: 62914560 B
+    phys_footprint_peak: 64000000 B
+
+Google Chrome Helper (Renderer) [50713]: 64-bit    Footprint: 28311552 B (16384 bytes per page)
+Auxiliary data:
+    phys_footprint: 28311552 B
+";
+        let parsed = parse_macos_footprint_bytes(mac_sample);
+        assert_eq!(parsed.get(&50_701), Some(&62_914_560));
+        assert_eq!(parsed.get(&50_713), Some(&28_311_552));
+
+        let linux_smaps = "\
+558e12000000-7ffd00000000 ---p 00000000 00:00 0                          [rollup]
+Rss:              198400 kB
+Pss:               45120 kB
+Shared_Clean:     140000 kB
+";
+        assert_eq!(parse_linux_smaps_rollup_pss_kib(linux_smaps), Some(45_120));
+        assert_eq!(parse_linux_smaps_rollup_pss_kib("Rss: 100 kB\n"), None);
+
+        // Sum of distributed shares equals exact host footprint without double counting.
+        let shares: Vec<u64> = (0..3)
+            .map(|slot| distribute_shared_rss_mb(200, 3, slot))
+            .collect();
+        assert_eq!(shares, vec![67, 67, 66]);
+        assert_eq!(shares.iter().sum::<u64>(), 200);
+        assert_eq!(distribute_shared_rss_mb(192, 1, 0), 192);
     }
 }

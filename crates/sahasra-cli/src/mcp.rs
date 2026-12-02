@@ -1,5 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 18 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 4 Phase 7 tools).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 19 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -17,8 +17,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as
 
 use crate::cli::McpClientKind;
 use crate::client::{
-    ApiHttpMethod, ApiRequestSpec, DaemonClient, DagApproveRequest, DagRunRequest,
-    InvokeApiHandRequest, MigrateHandRequest,
+    ApiHttpMethod, ApiRequestSpec, CreateScheduleRequestDto, DaemonClient, DagApproveRequest,
+    DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, WatchActionStepDto, WatchConditionDto,
+    WatchTriggerDto,
 };
 use crate::error::CliError;
 
@@ -43,16 +44,17 @@ pub const MVP_TOOL_NAMES: [&str; 10] = [
 pub const PHASE456_TOOL_NAMES: [&str; 4] =
     ["hand_hibernate", "hand_migrate", "dag_run", "dag_approve"];
 
-/// Canonical names of the 4 Phase 7 MCP tools.
-pub const PHASE7_TOOL_NAMES: [&str; 4] = [
+/// Canonical names of the 5 Phase 7 ecosystem & schedule MCP tools.
+pub const PHASE7_TOOL_NAMES: [&str; 5] = [
     "sahasra_engines_matrix",
     "sahasra_audit_export",
     "sahasra_api_invoke",
     "sahasra_fleet_status",
+    "sahasra_schedule_watch",
 ];
 
-/// Canonical names of all 18 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 4 Phase 7).
-pub const ALL_TOOL_NAMES: [&str; 18] = [
+/// Canonical names of all 19 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 5 Phase 7).
+pub const ALL_TOOL_NAMES: [&str; 19] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -71,6 +73,7 @@ pub const ALL_TOOL_NAMES: [&str; 18] = [
     "sahasra_audit_export",
     "sahasra_api_invoke",
     "sahasra_fleet_status",
+    "sahasra_schedule_watch",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -347,6 +350,7 @@ async fn handle_tools_call(
         "sahasra_audit_export" => call_sahasra_audit_export(&args, config, client).await,
         "sahasra_api_invoke" => call_sahasra_api_invoke(&args, config, client).await,
         "sahasra_fleet_status" => call_sahasra_fleet_status(client).await,
+        "sahasra_schedule_watch" => call_sahasra_schedule_watch(&args, config, client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -1280,6 +1284,139 @@ async fn call_sahasra_fleet_status(client: &DaemonClient) -> Result<Value, McpTo
     serde_json::to_value(snapshot).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
+fn build_schedule_watch_trigger(args: &Value) -> WatchTriggerDto {
+    if let Some(run_at) = args
+        .get("run_at")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return WatchTriggerDto::At {
+            run_at: run_at.to_owned(),
+            prewarm_secs: args
+                .get("prewarm_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(15),
+        };
+    }
+
+    let condition = if let Some(needle) = args
+        .get("until_text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        WatchConditionDto::TextContains {
+            needle: needle.to_owned(),
+            case_sensitive: false,
+        }
+    } else if let Some(needle) = args
+        .get("until_absent")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        WatchConditionDto::TextAbsent {
+            needle: needle.to_owned(),
+            case_sensitive: false,
+        }
+    } else {
+        WatchConditionDto::Always
+    };
+
+    WatchTriggerDto::Poll {
+        interval_ms: args
+            .get("interval_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(2_000),
+        max_attempts: args
+            .get("max_attempts")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        watch_mode: EngineMode::Eco,
+        condition,
+    }
+}
+
+async fn call_sahasra_schedule_watch(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let url = args
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error(
+                "`sahasra_schedule_watch` requires a non-empty `url` string",
+                None,
+            )
+        })?
+        .to_owned();
+    let name = args
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("mcp-order-watch")
+        .to_owned();
+    let enclave = args
+        .get("enclave")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_owned();
+    if !config.is_enclave_allowed(&enclave) {
+        return Err(policy_forbidden_enclave(&enclave, None));
+    }
+
+    let trigger = build_schedule_watch_trigger(args);
+    let pre_payment_actions = args
+        .get("clicks")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| WatchActionStepDto::ClickText {
+                    name_contains: s.to_owned(),
+                    role: None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let req = CreateScheduleRequestDto {
+        name,
+        enclave: Some(enclave),
+        url,
+        existing_hand_id: args
+            .get("hand_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        trigger,
+        pre_payment_actions,
+        handoff_mode: "wait_for_human_payment".to_owned(),
+        notify_desktop: args
+            .get("notify_desktop")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        captcha_guard_keywords: Vec::new(),
+    };
+    let created = client
+        .create_schedule(&req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(created).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
 fn parse_mcp_headers(
     raw: Option<&Value>,
     hand_id: Option<&str>,
@@ -1744,7 +1881,37 @@ fn phase7_tool_definitions() -> Vec<Value> {
                 "properties": {}
             }
         }),
+        schedule_watch_tool_definition(),
     ]
+}
+
+fn schedule_watch_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_schedule_watch",
+        "description": "Start a scheduled countdown or low-RAM Eco restock watch-and-order task that halts at CAPTCHA/verification or checkout and hands off via zero-restart Takeover for human payment.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": { "type": "string", "description": "Human-readable task label" },
+                "url": { "type": "string", "description": "Target product/order page URL" },
+                "enclave": { "type": "string", "description": "Target Enclave name (default `default`)" },
+                "hand_id": { "type": "string", "description": "Optional pre-logged-in Hand ID to reuse" },
+                "run_at": { "type": "string", "description": "Optional RFC 3339 launch timestamp for countdown trigger" },
+                "prewarm_secs": { "type": "integer", "minimum": 0, "description": "Seconds before `run_at` to pre-warm Full Chromium" },
+                "interval_ms": { "type": "integer", "minimum": 500, "description": "Polling interval in milliseconds (>= 500)" },
+                "max_attempts": { "type": "integer", "minimum": 1, "description": "Optional maximum poll attempts" },
+                "until_text": { "type": "string", "description": "Trigger when page contains this text" },
+                "until_absent": { "type": "string", "description": "Trigger when page no longer contains this text" },
+                "clicks": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Ordered pre-payment button/link texts to click before pausing for human payment"
+                },
+                "notify_desktop": { "type": "boolean", "description": "Send OS desktop notification on human handoff (default true)" }
+            },
+            "required": ["url"]
+        }
+    })
 }
 
 fn phase456_tool_definitions() -> Vec<Value> {

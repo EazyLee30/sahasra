@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.0.1] - 2026-12-03
+
+### Fixed
+- **Cross-Platform Release CI (`Windows x86_64` & `Linux ARM64`)**:
+  - Added cross-platform loopback TCP transport (`http://127.0.0.1:<port>`, `tcp://...`, `SAHASRA_LISTEN_TCP`) alongside `#[cfg(unix)]` UDS support in `crates/sahasra-cli/src/client.rs`, resolving `tokio::net::UnixStream` compilation errors on `x86_64-pc-windows-msvc` and eliminating Windows-only unused-import warnings across `sahasra-vault`, `sahasra-runtime`, and `sahasrad`.
+  - Installed `libc6-dev-arm64-cross` and `linux-libc-dev-arm64-cross` in `.github/workflows/release.yml` so `aarch64-unknown-linux-gnu` builds `libsqlite3-sys` cleanly.
+
+### Performance
+- **Shared-Browser Multi-`BrowserContext` Pooling & Shared-Page-Adjusted Physical Memory Accounting**:
+  - Pooled live Chromium hosts per `(enclave, engine_mode)` via CDP `Target.createBrowserContext` / `Target.createTarget` / `Target.disposeBrowserContext` with reference-counted zero-residual host shutdown and idle startup tab cleanup.
+  - Upgraded Unix process-tree memory measurement to batched macOS `footprint --noCategories -f bytes` (`phys_footprint`) and Linux `/proc/<pid>/smaps_rollup` (`Pss:`) with exact proportional attribution across shared-host Hands.
+  - Improved screencast fallback frame pacing (`sleep_until`), raising live Chrome 158 `BG-05` stream throughput to **23.63 fps**.
+  - Live `BG-01..BG-07` results (`benchmarks/results/v1.0.1/bg01-07.md`, Apple Silicon arm64 + Chrome 158): **0 FAIL across all 7 gates** (`BG-02` single Full Hand **674 MiB → 278 MiB**, dual concurrent Full Hands **1,352 MiB → 365 MiB** = **-73.0%**).
+
+### Added
+- **Scheduled Watch-and-Order & Human-in-the-Loop Payment Handoff (`/v1/schedules*`)**:
+  - Added daemon-supervised `ScheduleManager` (`crates/sahasrad/src/scheduler.rs`) supporting exact countdown triggers (`at` + `prewarm_secs`), low-RAM Eco/Full availability watchers (`poll` with `>= 500 ms` floor, `text_contains`, `text_absent`, `element_present`), automatic `Eco -> Full` upgrade, automatic CAPTCHA/anti-bot safety halt (`waiting_human_verification`), mandatory checkout pause (`waiting_human_payment` via zero-restart `Takeover`), and local OS desktop notifications.
+  - Added CLI commands `sahasra watch <URL>` and `sahasra schedule <run|list|get|trigger|complete|cancel>`, expanded MCP stdio bridge to **19 tools** (`sahasra_schedule_watch`), added typed schedule methods to `@sahasra/sdk` and `sdk/python`, and added [`examples/workflows/scheduled-order-watch.toml`](examples/workflows/scheduled-order-watch.toml).
+
+---
+
 ## [1.0.0] - 2026-12-02
 
 ### Phase 7 — Ecosystem & General Availability (GA)

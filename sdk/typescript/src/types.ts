@@ -1488,3 +1488,85 @@ export interface FleetPlacementDecision {
   selected_endpoint: string | null;
   reason: string;
 }
+
+// ---------------------------------------------------------------------------
+// Scheduled Watch-and-Order & Human-in-the-Loop Payment Handoff (`/v1/schedules*`)
+// ---------------------------------------------------------------------------
+
+export type WatchCondition =
+  | { kind: 'always' }
+  | { kind: 'text_contains'; needle: string; case_sensitive?: boolean }
+  | { kind: 'text_absent'; needle: string; case_sensitive?: boolean }
+  | { kind: 'element_present'; role?: string | null; name_contains: string };
+
+export type WatchTrigger =
+  | { kind: 'at'; run_at: string; prewarm_secs?: number }
+  | {
+      kind: 'poll';
+      interval_ms?: number;
+      max_attempts?: number | null;
+      watch_mode?: EngineMode;
+      condition?: WatchCondition;
+    };
+
+export type WatchActionStep =
+  | { kind: 'navigate'; url: string }
+  | { kind: 'click_text'; name_contains: string; role?: string | null }
+  | { kind: 'type_into'; name_contains: string; text: string; submit?: boolean }
+  | { kind: 'press_key'; key: string }
+  | { kind: 'wait_ms'; ms: number };
+
+export type HumanHandoffMode = 'wait_for_human_payment' | 'wait_for_human_review';
+
+export type WatchTaskState =
+  | 'scheduled'
+  | 'prewarming'
+  | 'watching'
+  | 'executing'
+  | 'waiting_human_verification'
+  | 'waiting_human_payment'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export interface CreateScheduleRequest {
+  name: string;
+  enclave?: string;
+  url: string;
+  existing_hand_id?: HandId | null;
+  trigger: WatchTrigger;
+  pre_payment_actions?: WatchActionStep[];
+  handoff_mode?: HumanHandoffMode;
+  notify_desktop?: boolean;
+  captcha_guard_keywords?: string[];
+}
+
+export interface CompleteScheduleRequest {
+  note?: string | null;
+  resume_after_verification?: boolean;
+}
+
+export interface ScheduleTaskSummary {
+  schedule_id: string;
+  name: string;
+  enclave: string;
+  url: string;
+  state: WatchTaskState;
+  trigger: WatchTrigger;
+  handoff_mode: HumanHandoffMode;
+  hand_id?: HandId | null;
+  takeover_token?: string | null;
+  attempts: number;
+  countdown_secs?: number | null;
+  last_title?: string | null;
+  last_message?: string | null;
+  error?: string | null;
+  notify_desktop: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CancelScheduleResponse {
+  cancelled: boolean;
+  schedule_id: string;
+}

@@ -174,7 +174,10 @@ jobs:
         if: matrix.cross_linux_arm64
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            linux-libc-dev-arm64-cross
 
       - name: Install Rust toolchain (1.94.1)
         uses: dtolnay/rust-toolchain@1.94.1

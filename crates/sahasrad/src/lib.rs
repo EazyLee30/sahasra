@@ -12,6 +12,7 @@ pub mod live_backend;
 pub mod phase456;
 pub mod phase7_control;
 pub mod routes;
+pub mod scheduler;
 pub mod state;
 pub mod uds;
 pub mod v02_controls;
@@ -42,6 +43,11 @@ pub use phase456::{
     ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
 pub use routes::build_router;
+pub use scheduler::{
+    CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest,
+    DEFAULT_CAPTCHA_GUARD_KEYWORDS, HumanHandoffMode, MIN_POLL_INTERVAL_MS, ScheduleManager,
+    ScheduleTaskSummary, WatchActionStep, WatchCondition, WatchTaskState, WatchTrigger,
+};
 pub use state::AppState;
 pub use uds::ListenTarget;
 pub use v02_controls::{

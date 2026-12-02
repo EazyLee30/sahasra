@@ -10,10 +10,10 @@ use sahasra_core::{
 use serde::Serialize;
 
 use crate::client::{
-    ApiResponseResult, AuditExportResponse, DagRunSummary, DesktopActionResult, EnclaveInfo,
-    EnclaveIsolationReport, EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse,
-    MintTokenResponse, RbacStatusResponse, RemoveFleetNodeResponse, SyncBroadcastResponse,
-    SyncGroupSummary,
+    ApiResponseResult, AuditExportResponse, CancelScheduleResponseDto, DagRunSummary,
+    DesktopActionResult, EnclaveInfo, EnclaveIsolationReport, EngineMatrixReport,
+    LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse, RbacStatusResponse,
+    RemoveFleetNodeResponse, ScheduleTaskSummaryDto, SyncBroadcastResponse, SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
@@ -884,6 +884,56 @@ pub fn format_fleet_placement(decision: &FleetPlacementDecision) -> String {
     }
     let _ = write!(out, "\n  reason   : {}", decision.reason);
     out
+}
+
+/// Formats a scheduled watch-and-order task summary for human inspection.
+pub fn format_schedule_task(task: &ScheduleTaskSummaryDto) -> String {
+    let mut out = format!(
+        "Schedule {} ({})\n  state     : {}\n  enclave   : {}\n  url       : {}\n  attempts  : {}",
+        task.schedule_id, task.name, task.state, task.enclave, task.url, task.attempts
+    );
+    if let Some(secs) = task.countdown_secs {
+        let _ = write!(out, "\n  countdown : {secs}s");
+    }
+    if let Some(hand_id) = &task.hand_id {
+        let _ = write!(out, "\n  hand_id   : {hand_id}");
+    }
+    if let Some(token) = &task.takeover_token {
+        let _ = write!(out, "\n  takeover  : {token}");
+    }
+    if let Some(msg) = &task.last_message {
+        let _ = write!(out, "\n  message   : {msg}");
+    }
+    if let Some(err) = &task.error {
+        let _ = write!(out, "\n  error     : {err}");
+    }
+    out
+}
+
+/// Formats a list of scheduled watch-and-order tasks as a compact table.
+pub fn format_schedule_list(tasks: &[ScheduleTaskSummaryDto]) -> String {
+    if tasks.is_empty() {
+        return "No active schedules.".to_owned();
+    }
+    let mut out = format!("Schedules ({}):", tasks.len());
+    for task in tasks {
+        let hand = task.hand_id.as_deref().unwrap_or("-");
+        let _ = write!(
+            out,
+            "\n  {}  [{}]  {}  hand={}  attempts={}  {}",
+            task.schedule_id, task.state, task.name, hand, task.attempts, task.url
+        );
+    }
+    out
+}
+
+/// Formats a `DELETE /v1/schedules/{id}` cancellation response.
+pub fn format_schedule_cancel(resp: &CancelScheduleResponseDto) -> String {
+    if resp.cancelled {
+        format!("cancelled schedule {}", resp.schedule_id)
+    } else {
+        format!("schedule {} was not active", resp.schedule_id)
+    }
 }
 
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.

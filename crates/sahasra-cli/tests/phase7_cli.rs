@@ -3,6 +3,7 @@
 //! `DaemonClient` Phase 7 endpoints (including `call_mcp_hand`), offline Ed25519 dev license
 //! issuance, and the 18-tool JSON-RPC 2.0 `stdio` MCP bridge over a real local UDS mock server.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::{BTreeMap, HashMap};
@@ -2201,7 +2202,7 @@ async fn mcp_phase7_all_18_tools_list_and_live_calls_over_uds() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ALL_TOOL_NAMES);
     for mvp in MVP_TOOL_NAMES {

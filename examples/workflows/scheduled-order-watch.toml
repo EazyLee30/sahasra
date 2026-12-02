@@ -1,0 +1,66 @@
+# Sahasra Scheduled Watch-and-Order Workflow Example
+#
+# Run with:
+#   sahasra schedule run examples/workflows/scheduled-order-watch.toml
+#
+# Or invoke directly from CLI without a manifest file:
+#   # Mode A — Restock watch (2 MiB Eco monitor -> auto-upgrade Full Chrome -> wait for human payment):
+#   sahasra watch https://shop.example/item/limited-edition \
+#     --name "limited-restock" \
+#     --enclave shop \
+#     --until-text "立即购买" \
+#     --click "立即购买" \
+#     --click "提交订单" \
+#     --interval-ms 2000 \
+#     --notify
+#
+#   # Mode B — Exact countdown launch (pre-warms Full Chrome 30s early -> clicks at launch -> waits for human payment):
+#   sahasra watch https://shop.example/drop/10am \
+#     --name "10am-launch" \
+#     --enclave shop \
+#     --at 2026-12-03T10:00:00+08:00 \
+#     --prewarm-secs 30 \
+#     --click "立即抢购" \
+#     --notify
+#
+# Safety & Compliance Guarantees:
+#   1. Minimum poll interval is enforced (>= 500 ms).
+#   2. Never bypasses CAPTCHAs, sliders, or anti-bot challenges; detecting any guard
+#      keyword immediately pauses in `waiting_human_verification` (Takeover) + alerts you.
+#   3. Always halts at `waiting_human_payment` (zero-restart Focus Takeover) so you
+#      review the cart/order and complete payment directly in your local Enclave session.
+
+name = "limited-edition-restock-watch"
+enclave = "default"
+url = "https://shop.example/item/limited-edition"
+handoff_mode = "wait_for_human_payment"
+notify_desktop = true
+
+# Optional: reuse an already logged-in Hand ID (or omit to spawn/wake inside `enclave`)
+# existing_hand_id = "h1"
+
+# Trigger mode: `poll` (low-RAM Eco stock watcher) or `at` (exact timestamp + prewarm_secs)
+[trigger]
+kind = "poll"
+interval_ms = 2000
+max_attempts = 1800
+watch_mode = "eco"
+
+[trigger.condition]
+kind = "text_contains"
+needle = "立即购买"
+case_sensitive = false
+
+# Ordered pre-payment steps executed automatically after trigger matches
+# (if watching in `eco`, Sahasra automatically migrates Eco -> Full Chromium first).
+[[pre_payment_actions]]
+kind = "click_text"
+name_contains = "立即购买"
+
+[[pre_payment_actions]]
+kind = "wait_ms"
+ms = 500
+
+[[pre_payment_actions]]
+kind = "click_text"
+name_contains = "去结算"

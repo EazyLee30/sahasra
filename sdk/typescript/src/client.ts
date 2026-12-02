@@ -50,6 +50,9 @@ import type {
   MintTokenResponse,
   MultiCursorGroupSummary,
   NavigateRequest,
+  CancelScheduleResponse,
+  CompleteScheduleRequest,
+  CreateScheduleRequest,
   PlanFleetPlacementRequest,
   RamGovernorEnforceRequest,
   RamGovernorEnforceResponse,
@@ -61,6 +64,7 @@ import type {
   ResumeHandResponse,
   ResumeRequest,
   RunDesktopActionRequest,
+  ScheduleTaskSummary,
   ScreencastWireFrame,
   ShutdownDaemonRequest,
   ShutdownDaemonResponse,
@@ -968,6 +972,71 @@ export class SahasraClient {
     options?: CallSignalOrOptions,
   ): Promise<FleetPlacementDecision> {
     return this.request<FleetPlacementDecision>('POST', '/v1/fleet/plan', { body: req }, options);
+  }
+
+  /** `POST /v1/schedules` — Creates a scheduled countdown or restock watch-and-order task. */
+  async createSchedule(
+    req: CreateScheduleRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ScheduleTaskSummary> {
+    return this.request<ScheduleTaskSummary>('POST', '/v1/schedules', { body: req }, options);
+  }
+
+  /** `GET /v1/schedules` — Lists all scheduled watch-and-order tasks. */
+  async listSchedules(options?: CallSignalOrOptions): Promise<ScheduleTaskSummary[]> {
+    return this.request<ScheduleTaskSummary[]>('GET', '/v1/schedules', undefined, options);
+  }
+
+  /** `GET /v1/schedules/{id}` — Inspects live status of a scheduled task. */
+  async getSchedule(
+    scheduleId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<ScheduleTaskSummary> {
+    const id = encodePathSegment(scheduleId, 'scheduleId');
+    return this.request<ScheduleTaskSummary>('GET', `/v1/schedules/${id}`, undefined, options);
+  }
+
+  /** `POST /v1/schedules/{id}/trigger` — Manually triggers a waiting scheduled task. */
+  async triggerSchedule(
+    scheduleId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<ScheduleTaskSummary> {
+    const id = encodePathSegment(scheduleId, 'scheduleId');
+    return this.request<ScheduleTaskSummary>(
+      'POST',
+      `/v1/schedules/${id}/trigger`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `POST /v1/schedules/{id}/complete` — Completes or resumes a human-paused scheduled task. */
+  async completeSchedule(
+    scheduleId: string,
+    req: CompleteScheduleRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<ScheduleTaskSummary> {
+    const id = encodePathSegment(scheduleId, 'scheduleId');
+    return this.request<ScheduleTaskSummary>(
+      'POST',
+      `/v1/schedules/${id}/complete`,
+      { body: req },
+      options,
+    );
+  }
+
+  /** `DELETE /v1/schedules/{id}` — Cancels and removes a scheduled task. */
+  async cancelSchedule(
+    scheduleId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<CancelScheduleResponse> {
+    const id = encodePathSegment(scheduleId, 'scheduleId');
+    return this.request<CancelScheduleResponse>(
+      'DELETE',
+      `/v1/schedules/${id}`,
+      undefined,
+      options,
+    );
   }
 
   private async request<T>(

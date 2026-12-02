@@ -1,7 +1,9 @@
 //! SQLite WAL-backed [`VaultStore`], Session Resume checkpoints, and [`SqliteAuditSink`].
 
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::time::Duration;
 
 use async_trait::async_trait;

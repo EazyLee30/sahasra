@@ -13,7 +13,9 @@ use sahasra_proto::LITE_CHROMIUM_PROFILE_FLAGS;
 use serde::{Deserialize, Serialize};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as TokioMutex, Notify};
-use tracing::{debug, warn};
+use tracing::debug;
+#[cfg(unix)]
+use tracing::warn;
 
 const DEFAULT_GRACE_SHUTDOWN_SECS: u64 = 3;
 const FAKE_INITIAL_PID: u32 = 40_000;

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use http_body_util::{BodyExt as _, Full};
@@ -18,6 +19,8 @@ use sahasra_core::{
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 use crate::error::CliError;
@@ -677,6 +680,142 @@ pub struct RemoveFleetNodeResponse {
     pub node_id: String,
 }
 
+/// Trigger configuration for `POST /v1/schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WatchTriggerDto {
+    At {
+        run_at: String,
+        #[serde(default)]
+        prewarm_secs: u64,
+    },
+    Poll {
+        #[serde(default)]
+        interval_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_attempts: Option<u32>,
+        #[serde(default)]
+        watch_mode: EngineMode,
+        #[serde(default)]
+        condition: WatchConditionDto,
+    },
+}
+
+/// Condition evaluated against live snapshots during `poll` watching.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WatchConditionDto {
+    #[default]
+    Always,
+    TextContains {
+        needle: String,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    TextAbsent {
+        needle: String,
+        #[serde(default)]
+        case_sensitive: bool,
+    },
+    ElementPresent {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        name_contains: String,
+    },
+}
+
+/// Pre-payment automation step executed after trigger fires.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WatchActionStepDto {
+    Navigate {
+        url: String,
+    },
+    ClickText {
+        name_contains: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+    },
+    TypeInto {
+        name_contains: String,
+        text: String,
+        #[serde(default)]
+        submit: bool,
+    },
+    PressKey {
+        key: String,
+    },
+    WaitMs {
+        ms: u64,
+    },
+}
+
+/// Request payload for `POST /v1/schedules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateScheduleRequestDto {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_hand_id: Option<String>,
+    pub trigger: WatchTriggerDto,
+    #[serde(default)]
+    pub pre_payment_actions: Vec<WatchActionStepDto>,
+    #[serde(default = "default_handoff_mode")]
+    pub handoff_mode: String,
+    #[serde(default = "default_true")]
+    pub notify_desktop: bool,
+    #[serde(default)]
+    pub captcha_guard_keywords: Vec<String>,
+}
+
+fn default_handoff_mode() -> String {
+    "wait_for_human_payment".to_owned()
+}
+
+/// Request payload for `POST /v1/schedules/{id}/complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CompleteScheduleRequestDto {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub resume_after_verification: bool,
+}
+
+/// Status summary returned by `/v1/schedules*` endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleTaskSummaryDto {
+    pub schedule_id: String,
+    pub name: String,
+    pub enclave: String,
+    pub url: String,
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_token: Option<String>,
+    #[serde(default)]
+    pub attempts: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countdown_secs: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub notify_desktop: bool,
+}
+
+/// Response payload for `DELETE /v1/schedules/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelScheduleResponseDto {
+    pub cancelled: bool,
+    pub schedule_id: String,
+}
+
 /// Request payload for `POST /v1/fleet/plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetPlanRequest {
@@ -1051,6 +1190,49 @@ impl DaemonClient {
         self.post("/v1/fleet/plan", req).await
     }
 
+    /// `POST /v1/schedules`
+    pub async fn create_schedule(
+        &self,
+        req: &CreateScheduleRequestDto,
+    ) -> Result<ScheduleTaskSummaryDto, CliError> {
+        self.post("/v1/schedules", req).await
+    }
+
+    /// `GET /v1/schedules`
+    pub async fn list_schedules(&self) -> Result<Vec<ScheduleTaskSummaryDto>, CliError> {
+        self.get("/v1/schedules").await
+    }
+
+    /// `GET /v1/schedules/{id}`
+    pub async fn get_schedule(&self, id: &str) -> Result<ScheduleTaskSummaryDto, CliError> {
+        let path = format!("/v1/schedules/{}", encode_uri_component(id));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/schedules/{id}/trigger`
+    pub async fn trigger_schedule(&self, id: &str) -> Result<ScheduleTaskSummaryDto, CliError> {
+        let path = format!("/v1/schedules/{}/trigger", encode_uri_component(id));
+        self.request::<(), ScheduleTaskSummaryDto>(Method::POST, &path, None)
+            .await
+    }
+
+    /// `POST /v1/schedules/{id}/complete`
+    pub async fn complete_schedule(
+        &self,
+        id: &str,
+        req: &CompleteScheduleRequestDto,
+    ) -> Result<ScheduleTaskSummaryDto, CliError> {
+        let path = format!("/v1/schedules/{}/complete", encode_uri_component(id));
+        self.post(&path, req).await
+    }
+
+    /// `DELETE /v1/schedules/{id}`
+    pub async fn cancel_schedule(&self, id: &str) -> Result<CancelScheduleResponseDto, CliError> {
+        let path = format!("/v1/schedules/{}", encode_uri_component(id));
+        self.request::<(), CancelScheduleResponseDto>(Method::DELETE, &path, None)
+            .await
+    }
+
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
         self.request::<(), Resp>(Method::GET, path, None).await
     }
@@ -1100,44 +1282,131 @@ impl DaemonClient {
             .body(Full::new(Bytes::from(payload_bytes)))
             .map_err(|err| CliError::Runtime(format!("failed to construct HTTP request: {err}")))?;
 
-        let stream = UnixStream::connect(&self.socket_path)
-            .await
-            .map_err(|err| CliError::DaemonUnreachable {
-                socket: self.socket_path.clone(),
-                message: err.to_string(),
-            })?;
+        if let Some(tcp_addr) = resolve_tcp_endpoint(&self.socket_path) {
+            let stream =
+                TcpStream::connect(&tcp_addr)
+                    .await
+                    .map_err(|err| CliError::DaemonUnreachable {
+                        socket: self.socket_path.clone(),
+                        message: format!("failed to connect TCP `{tcp_addr}`: {err}"),
+                    })?;
+            return send_request_over_io(
+                TokioIo::new(stream),
+                &method,
+                path,
+                request,
+                &self.socket_path,
+            )
+            .await;
+        }
 
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) =
-            hyper::client::conn::http1::handshake(io)
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(&self.socket_path)
                 .await
                 .map_err(|err| CliError::DaemonUnreachable {
                     socket: self.socket_path.clone(),
-                    message: format!("HTTP/1.1 handshake failed: {err}"),
+                    message: err.to_string(),
                 })?;
-
-        let conn_task = tokio::spawn(async move {
-            if let Err(err) = conn.await {
-                tracing::debug!("UDS HTTP/1.1 connection driver ended: {err}");
-            }
-        });
-
-        let response = sender.send_request(request).await.map_err(|err| {
-            CliError::Runtime(format!("HTTP request `{method} {path}` failed: {err}"))
-        })?;
-        let status = response.status();
-        let body_bytes = response
-            .into_body()
-            .collect()
+            send_request_over_io(
+                TokioIo::new(stream),
+                &method,
+                path,
+                request,
+                &self.socket_path,
+            )
             .await
-            .map_err(|err| CliError::Runtime(format!("failed to read HTTP response body: {err}")))?
-            .to_bytes();
+        }
 
-        drop(sender);
-        let _ = conn_task.await;
-
-        decode_envelope_response(status, &body_bytes)
+        #[cfg(not(unix))]
+        {
+            let _ = (&method, path, request);
+            Err(CliError::DaemonUnreachable {
+                socket: self.socket_path.clone(),
+                message: "Unix domain sockets are not available on this platform; start `sahasrad --listen-tcp 127.0.0.1:<port>` and pass `--socket http://127.0.0.1:<port>` (or set `SAHASRA_SOCKET`)".to_owned(),
+            })
+        }
     }
+}
+
+/// Parses an explicit loopback TCP endpoint (`http://127.0.0.1:8787`, `tcp://127.0.0.1:8787`,
+/// `127.0.0.1:8787`, `[::1]:8787`, or `localhost:8787`) from the configured socket target.
+///
+/// On non-Unix platforms (e.g. Windows), falls back to the `SAHASRA_LISTEN_TCP` environment
+/// variable when the socket path itself is not already a TCP endpoint.
+pub(crate) fn resolve_tcp_endpoint(socket_path: &Path) -> Option<String> {
+    if let Some(parsed) = socket_path.to_str().and_then(parse_tcp_endpoint_str) {
+        return Some(parsed);
+    }
+    #[cfg(not(unix))]
+    if let Ok(env_tcp) = std::env::var("SAHASRA_LISTEN_TCP")
+        && let Some(parsed) = parse_tcp_endpoint_str(&env_tcp)
+    {
+        return Some(parsed);
+    }
+    None
+}
+
+fn parse_tcp_endpoint_str(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("tcp://"))
+        .map(|rest| rest.trim_end_matches('/'));
+    let candidate = without_scheme.unwrap_or(trimmed);
+    if let Ok(addr) = candidate.parse::<SocketAddr>() {
+        return Some(addr.to_string());
+    }
+    if let Some(port_str) = candidate.strip_prefix("localhost:")
+        && port_str.parse::<u16>().is_ok()
+    {
+        return Some(format!("127.0.0.1:{port_str}"));
+    }
+    None
+}
+
+async fn send_request_over_io<IO, Resp>(
+    io: TokioIo<IO>,
+    method: &Method,
+    path: &str,
+    request: Request<Full<Bytes>>,
+    socket_path: &Path,
+) -> Result<Resp, CliError>
+where
+    IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    Resp: DeserializeOwned,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .map_err(|err| CliError::DaemonUnreachable {
+            socket: socket_path.to_path_buf(),
+            message: format!("HTTP/1.1 handshake failed: {err}"),
+        })?;
+
+    let conn_task = tokio::spawn(async move {
+        if let Err(err) = conn.await {
+            tracing::debug!("daemon HTTP/1.1 connection driver ended: {err}");
+        }
+    });
+
+    let response = sender.send_request(request).await.map_err(|err| {
+        CliError::Runtime(format!("HTTP request `{method} {path}` failed: {err}"))
+    })?;
+    let status = response.status();
+    let body_bytes = response
+        .into_body()
+        .collect()
+        .await
+        .map_err(|err| CliError::Runtime(format!("failed to read HTTP response body: {err}")))?
+        .to_bytes();
+
+    drop(sender);
+    let _ = conn_task.await;
+
+    decode_envelope_response(status, &body_bytes)
 }
 
 fn decode_envelope_response<Resp: DeserializeOwned>(
@@ -1851,5 +2120,62 @@ mod tests {
                 .unwrap(),
             plan_req
         );
+    }
+
+    #[tokio::test]
+    async fn tcp_endpoint_parsing_and_loopback_http_roundtrip() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        assert_eq!(
+            resolve_tcp_endpoint(Path::new("http://127.0.0.1:9444")),
+            Some("127.0.0.1:9444".to_owned())
+        );
+        assert_eq!(
+            resolve_tcp_endpoint(Path::new("tcp://127.0.0.1:9444/")),
+            Some("127.0.0.1:9444".to_owned())
+        );
+        assert_eq!(
+            resolve_tcp_endpoint(Path::new("127.0.0.1:9444")),
+            Some("127.0.0.1:9444".to_owned())
+        );
+        assert_eq!(
+            resolve_tcp_endpoint(Path::new("localhost:9444")),
+            Some("127.0.0.1:9444".to_owned())
+        );
+        assert_eq!(resolve_tcp_endpoint(Path::new("/tmp/sahasrad.sock")), None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0_u8; 2048];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let envelope = ApiEnvelope::ok(HealthResponse {
+                status: "ok".to_owned(),
+                version: "1.0.1".to_owned(),
+                uptime_secs: 7,
+                active_hands: 0,
+                total_rss_mb: 0,
+                max_ram_mb: 2048,
+                edition: Edition::Community,
+                socket_path: "tcp".to_owned(),
+                pid: 1234,
+            });
+            let body = serde_json::to_string(&envelope).unwrap();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+        });
+
+        let client = DaemonClient::new(PathBuf::from(format!("http://{addr}")));
+        let health = client.health().await.unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.version, "1.0.1");
+        server.await.unwrap();
     }
 }

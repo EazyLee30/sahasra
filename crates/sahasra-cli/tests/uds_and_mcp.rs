@@ -1,6 +1,7 @@
 //! End-to-end async integration tests for `DaemonClient`, CLI command execution,
 //! and the JSON-RPC 2.0 `stdio` MCP bridge against a real local HTTP/1.1-over-UDS mock daemon.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -926,7 +927,7 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tool_names, ALL_TOOL_NAMES);
     for name in MVP_TOOL_NAMES {

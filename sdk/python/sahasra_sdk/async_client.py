@@ -990,6 +990,58 @@ class AsyncSahasraClient:
             timeout=self.config.timeout if timeout is None else timeout,
         )
 
+    # ------------------------------------------------------------------
+    # Scheduled watch-and-order & human payment handoff
+    # ------------------------------------------------------------------
+
+    async def create_schedule(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """``POST /v1/schedules`` — Starts a scheduled countdown or restock watch-and-order task."""
+        data = await self._transport.request("POST", "/v1/schedules", body=dict(request))
+        return dict(_expect_mapping(data, "POST /v1/schedules"))
+
+    async def list_schedules(self) -> list[dict[str, Any]]:
+        """``GET /v1/schedules`` — Lists all scheduled watch-and-order tasks."""
+        data = await self._transport.request("GET", "/v1/schedules")
+        items = _expect_list(data, "GET /v1/schedules")
+        return [dict(_expect_mapping(item, "GET /v1/schedules")) for item in items]
+
+    async def get_schedule(self, schedule_id: str) -> dict[str, Any]:
+        """``GET /v1/schedules/{id}`` — Inspects live status of a scheduled task."""
+        encoded = encode_path_segment(schedule_id, "schedule_id")
+        path = f"/v1/schedules/{encoded}"
+        data = await self._transport.request("GET", path)
+        return dict(_expect_mapping(data, f"GET {path}"))
+
+    async def trigger_schedule(self, schedule_id: str) -> dict[str, Any]:
+        """``POST /v1/schedules/{id}/trigger`` — Manually triggers a waiting scheduled task."""
+        encoded = encode_path_segment(schedule_id, "schedule_id")
+        path = f"/v1/schedules/{encoded}/trigger"
+        data = await self._transport.request("POST", path)
+        return dict(_expect_mapping(data, f"POST {path}"))
+
+    async def complete_schedule(
+        self,
+        schedule_id: str,
+        *,
+        note: Optional[str] = None,
+        resume_after_verification: bool = False,
+    ) -> dict[str, Any]:
+        """``POST /v1/schedules/{id}/complete`` — Completes or resumes a human-paused task."""
+        encoded = encode_path_segment(schedule_id, "schedule_id")
+        path = f"/v1/schedules/{encoded}/complete"
+        body: dict[str, Any] = {"resume_after_verification": resume_after_verification}
+        if note is not None:
+            body["note"] = note
+        data = await self._transport.request("POST", path, body=body)
+        return dict(_expect_mapping(data, f"POST {path}"))
+
+    async def cancel_schedule(self, schedule_id: str) -> dict[str, Any]:
+        """``DELETE /v1/schedules/{id}`` — Cancels and removes a scheduled task."""
+        encoded = encode_path_segment(schedule_id, "schedule_id")
+        path = f"/v1/schedules/{encoded}"
+        data = await self._transport.request("DELETE", path)
+        return dict(_expect_mapping(data, f"DELETE {path}"))
+
     subscribe_screencast = stream_hand_screencast
 
 

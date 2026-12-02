@@ -27,13 +27,14 @@ use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
     DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
     FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
-    RbacCommand, RbacMintArgs, StartArgs, SwarmArgs, SyncCommand,
+    RbacCommand, RbacMintArgs, ScheduleCommand, StartArgs, SwarmArgs, SyncCommand, WatchArgs,
 };
 use crate::client::{
-    ApiRequestSpec, CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest,
-    DesktopAction, DesktopActionRequest, FleetPlanRequest, InvokeApiHandRequest,
-    LicenseVerifyResponse, MigrateHandRequest, MintTokenRequest, RegisterFleetNodeRequest,
-    ResumeRequest, SyncBroadcastRequest,
+    ApiRequestSpec, CompleteScheduleRequestDto, CreateScheduleRequestDto, CreateSyncGroupRequest,
+    DaemonClient, DagApproveRequest, DagRunRequest, DesktopAction, DesktopActionRequest,
+    FleetPlanRequest, InvokeApiHandRequest, LicenseVerifyResponse, MigrateHandRequest,
+    MintTokenRequest, RegisterFleetNodeRequest, ResumeRequest, SyncBroadcastRequest,
+    WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
 };
 use crate::enclave_exec::ShellKind;
 use crate::error::{
@@ -471,6 +472,8 @@ async fn execute_daemon_command(
         Command::Desktop(args) => execute_desktop_command(args, client, out_cfg).await,
         Command::Fleet(args) => execute_fleet_command(args.command, client, out_cfg).await,
         Command::Rbac(args) => execute_rbac_command(args.command, client, out_cfg).await,
+        Command::Watch(args) => execute_watch_command(args, client, out_cfg).await,
+        Command::Schedule(args) => execute_schedule_command(args.command, client, out_cfg).await,
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
@@ -1250,6 +1253,175 @@ async fn execute_rbac_mint(
         &minted,
         output::format_minted_token,
     )))
+}
+
+async fn execute_watch_command(
+    args: WatchArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let trigger = if let Some(run_at) = normalize_optional_nonempty(args.at, "--at")? {
+        WatchTriggerDto::At {
+            run_at,
+            prewarm_secs: args.prewarm_secs,
+        }
+    } else {
+        let condition =
+            if let Some(needle) = normalize_optional_nonempty(args.until_text, "--until-text")? {
+                WatchConditionDto::TextContains {
+                    needle,
+                    case_sensitive: false,
+                }
+            } else if let Some(needle) =
+                normalize_optional_nonempty(args.until_absent, "--until-absent")?
+            {
+                WatchConditionDto::TextAbsent {
+                    needle,
+                    case_sensitive: false,
+                }
+            } else if let Some(name_contains) =
+                normalize_optional_nonempty(args.until_button, "--until-button")?
+            {
+                WatchConditionDto::ElementPresent {
+                    role: None,
+                    name_contains,
+                }
+            } else {
+                WatchConditionDto::Always
+            };
+        WatchTriggerDto::Poll {
+            interval_ms: args.interval_ms,
+            max_attempts: args.max_attempts,
+            watch_mode: args.engine.into(),
+            condition,
+        }
+    };
+
+    let pre_payment_actions = args
+        .clicks
+        .into_iter()
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .map(|name_contains| WatchActionStepDto::ClickText {
+            name_contains,
+            role: None,
+        })
+        .collect();
+
+    let req = CreateScheduleRequestDto {
+        name: args.name,
+        enclave: Some(args.enclave),
+        url: args.url,
+        existing_hand_id: normalize_optional_nonempty(args.hand_id, "--hand-id")?,
+        trigger,
+        pre_payment_actions,
+        handoff_mode: "wait_for_human_payment".to_owned(),
+        notify_desktop: args.notify,
+        captcha_guard_keywords: Vec::new(),
+    };
+    let created = client.create_schedule(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &created,
+        output::format_schedule_task,
+    )))
+}
+
+async fn execute_schedule_command(
+    command: ScheduleCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match command {
+        ScheduleCommand::Run(args) => {
+            let raw = std::fs::read_to_string(&args.manifest).map_err(|err| {
+                CliError::usage(
+                    "INVALID_CONFIG",
+                    format!(
+                        "failed to read schedule manifest `{}`: {err}",
+                        args.manifest.display()
+                    ),
+                    None,
+                )
+            })?;
+            let is_json = args
+                .manifest
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+            let req: CreateScheduleRequestDto = if is_json {
+                serde_json::from_str(&raw).map_err(|err| {
+                    CliError::usage(
+                        "INVALID_CONFIG",
+                        format!("invalid JSON manifest: {err}"),
+                        None,
+                    )
+                })?
+            } else {
+                toml::from_str(&raw).map_err(|err| {
+                    CliError::usage(
+                        "INVALID_CONFIG",
+                        format!("invalid TOML manifest: {err}"),
+                        None,
+                    )
+                })?
+            };
+            let created = client.create_schedule(&req).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &created,
+                output::format_schedule_task,
+            )))
+        }
+        ScheduleCommand::List => {
+            let tasks = client.list_schedules().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &tasks,
+                |items| output::format_schedule_list(items),
+            )))
+        }
+        ScheduleCommand::Get(args) => {
+            let task = client.get_schedule(&args.schedule_id).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &task,
+                output::format_schedule_task,
+            )))
+        }
+        ScheduleCommand::Trigger(args) => {
+            let task = client.trigger_schedule(&args.schedule_id).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &task,
+                output::format_schedule_task,
+            )))
+        }
+        ScheduleCommand::Complete(args) => {
+            let task = client
+                .complete_schedule(
+                    &args.schedule_id,
+                    &CompleteScheduleRequestDto {
+                        note: normalize_optional_nonempty(args.note, "--note")?,
+                        resume_after_verification: args.resume_after_verification,
+                    },
+                )
+                .await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &task,
+                output::format_schedule_task,
+            )))
+        }
+        ScheduleCommand::Cancel(args) => {
+            let resp = client.cancel_schedule(&args.schedule_id).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_schedule_cancel,
+            )))
+        }
+    }
 }
 
 fn normalize_optional_nonempty(

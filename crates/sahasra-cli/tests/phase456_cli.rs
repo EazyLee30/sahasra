@@ -2,6 +2,7 @@
 //! `hand migrate`, `dag`/`orchestrate`, `sync`, `exec`, `env`), non-envelope HTTP 404/501 handling,
 //! live proxy discovery + offline fallback, and the 4 new Phase 4–6 MCP tools.
 
+#![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::HashMap;
@@ -1484,7 +1485,7 @@ async fn mcp_phase456_tools_list_and_live_calls_over_uds() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 19);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ALL_TOOL_NAMES);
     for mvp in MVP_TOOL_NAMES {
