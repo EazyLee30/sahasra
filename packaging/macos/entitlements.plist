@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  Minimal macOS Hardened Runtime entitlements for Sahasra Desk (dev.sahasra.desk),
+  sahasrad, and sahasra. See packaging/macos/README.md for rationale and signing steps.
+-->
+<dict>
+    <!-- Required by Tauri v2 WKWebView / JavaScriptCore JIT compilation under Hardened Runtime. -->
+    <key>com.apple.security.cs.allow-jit</key>
+    <true/>
+
+    <!-- Required by WebKit / JavaScriptCore JIT executable pages under Hardened Runtime. -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+
+    <!-- Required for local loopback control-plane and browser CDP client connections. -->
+    <key>com.apple.security.network.client</key>
+    <true/>
+</dict>
+</plist>

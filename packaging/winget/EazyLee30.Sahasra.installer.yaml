@@ -1,0 +1,95 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.6.0.schema.json
+# Winget installer manifest for Sahasra (CLI + Daemon portable archives and Sahasra Desk MSI/NSIS installers).
+#
+# PLACEHOLDER CHECKSUMS:
+# Every InstallerSha256 entry below uses a valid 64-hex uppercase placeholder
+# (64 zeros). Release automation replaces each placeholder with the exact
+# uppercase SHA-256 digest from checksums-sha256.txt:
+#   https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/checksums-sha256.txt
+# prior to submitting this manifest set to microsoft/winget-pkgs.
+# Validate locally on Windows with: winget validate --manifest packaging/winget
+
+PackageIdentifier: EazyLee30.Sahasra
+PackageVersion: 0.1.0
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.17763.0
+Scope: user
+UpgradeBehavior: install
+Commands:
+  - sahasra
+  - sahasrad
+Installers:
+  # CLI + Daemon portable zip archives (crates/sahasra-cli + crates/sahasrad)
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: sahasra.exe
+        PortableCommandAlias: sahasra
+      - RelativeFilePath: sahasrad.exe
+        PortableCommandAlias: sahasrad
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-v0.1.0-windows-x86_64.zip
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+
+  - Architecture: arm64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: sahasra.exe
+        PortableCommandAlias: sahasra
+      - RelativeFilePath: sahasrad.exe
+        PortableCommandAlias: sahasrad
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-v0.1.0-windows-aarch64.zip
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+
+  # Sahasra Desk (dev.sahasra.desk) Tauri v2 MSI installers
+  - Architecture: x64
+    InstallerType: msi
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-desk-v0.1.0-windows-x86_64.msi
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    AppsAndFeaturesEntries:
+      - DisplayName: Sahasra Desk
+        Publisher: Eazy Lee
+        DisplayVersion: 0.1.0
+        InstallerType: msi
+
+  - Architecture: arm64
+    InstallerType: msi
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-desk-v0.1.0-windows-aarch64.msi
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    AppsAndFeaturesEntries:
+      - DisplayName: Sahasra Desk
+        Publisher: Eazy Lee
+        DisplayVersion: 0.1.0
+        InstallerType: msi
+
+  # Sahasra Desk (dev.sahasra.desk) Tauri v2 NSIS installers
+  - Architecture: x64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-desk-v0.1.0-windows-x86_64-setup.exe
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    AppsAndFeaturesEntries:
+      - DisplayName: Sahasra Desk
+        Publisher: Eazy Lee
+        DisplayVersion: 0.1.0
+        InstallerType: nullsoft
+
+  - Architecture: arm64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v0.1.0/sahasra-desk-v0.1.0-windows-aarch64-setup.exe
+    # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
+    InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
+    AppsAndFeaturesEntries:
+      - DisplayName: Sahasra Desk
+        Publisher: Eazy Lee
+        DisplayVersion: 0.1.0
+        InstallerType: nullsoft
+
+ManifestType: installer
+ManifestVersion: 1.6.0
