@@ -20,6 +20,8 @@ from .client import (
     _build_run_script_payload,
     _build_save_script_payload,
     _build_start_proxy_payload,
+    _build_start_script_recording_payload,
+    _build_stop_script_recording_payload,
     _build_update_policy_payload,
     _expect_mapping,
     _merge_ws_headers,
@@ -94,10 +96,14 @@ from .types import (
     ResumeResponse,
     RunDesktopActionRequest,
     ScreencastWireFrame,
+    ScriptRecordingStatus,
     ShutdownRequest,
     ShutdownResponse,
     SnapshotRequest,
     SnapshotResponse,
+    StartScriptRecordingRequest,
+    StopScriptRecordingRequest,
+    StopScriptRecordingResponse,
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskSpec,
@@ -1289,6 +1295,69 @@ class AsyncSahasraClient:
             "POST", "/v1/hands/script/run", body=body
         )
         return dict(_expect_mapping(data, "POST /v1/hands/script/run"))
+
+    # ------------------------------------------------------------------
+    # Wave G: Zero-Browser Script Recorder (`/v1/hands/{id}/record/*`)
+    # ------------------------------------------------------------------
+
+    async def start_script_recording(
+        self,
+        hand_id: str,
+        request: Optional[Union[StartScriptRecordingRequest, Mapping[str, Any]]] = None,
+        *,
+        include_hosts: Optional[Sequence[str]] = None,
+        ignore_static_assets: Optional[bool] = None,
+        max_entries: Optional[int] = None,
+    ) -> ScriptRecordingStatus:
+        """``POST /v1/hands/{id}/record/start`` — Starts capturing HTTP exchanges on a Hand."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/start"
+        body = _build_start_script_recording_payload(
+            request,
+            include_hosts=include_hosts,
+            ignore_static_assets=ignore_static_assets,
+            max_entries=max_entries,
+        )
+        data = await self._transport.request("POST", path, body=body)
+        return ScriptRecordingStatus.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    async def get_script_recording_status(self, hand_id: str) -> ScriptRecordingStatus:
+        """``GET /v1/hands/{id}/record/status`` — Retrieves live recording status and captured exchanges."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/status"
+        data = await self._transport.request("GET", path)
+        return ScriptRecordingStatus.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def stop_script_recording(
+        self,
+        hand_id: str,
+        request: Optional[Union[StopScriptRecordingRequest, Mapping[str, Any]]] = None,
+        *,
+        script_name: Optional[str] = None,
+        description: Optional[str] = None,
+        save_script: Optional[bool] = None,
+        save_cookies_to_vault: Optional[bool] = None,
+        vault_session_key: Optional[str] = None,
+        min_status: Optional[int] = None,
+        max_status: Optional[int] = None,
+    ) -> StopScriptRecordingResponse:
+        """``POST /v1/hands/{id}/record/stop`` — Stops recording and synthesizes a zero-browser pipeline."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/stop"
+        body = _build_stop_script_recording_payload(
+            request,
+            script_name=script_name,
+            description=description,
+            save_script=save_script,
+            save_cookies_to_vault=save_cookies_to_vault,
+            vault_session_key=vault_session_key,
+            min_status=min_status,
+            max_status=max_status,
+        )
+        data = await self._transport.request("POST", path, body=body)
+        return StopScriptRecordingResponse.from_dict(
+            _expect_mapping(data, f"POST {path}")
+        )
 
     subscribe_screencast = stream_hand_screencast
 

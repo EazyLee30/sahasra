@@ -1,7 +1,7 @@
 # 11 — Zero-Browser Script Engine (`ProtocolPipeline` & `ScriptHand`), Vault Cookie Bridge & Zero-Downtime Hot-Upgrade Recovery
 
-> **Applies to**: Sahasra `v1.2.0+` (Wave F)  
-> **Scope**: The Zero-Browser First paradigm, declarative multi-step `ProtocolPipelineSpec` & `ScriptHand` execution (`/v1/scripts*`, `/v1/hands/script/run`), template interpolation & HMAC-SHA256 signing with automatic secret redaction, `BG-08` multi-step script telemetry, true zero-downtime hot-upgrade recovery (`hot_upgrade_checkpoint.json`), background Auto-OTA policy (`pending_idle_swap`), and zero-restart script & config hot-reload.
+> **Applies to**: Sahasra `v1.2.0+` (Wave F) & `v1.3.0+` (Wave G)  
+> **Scope**: The Zero-Browser First paradigm, declarative multi-step `ProtocolPipelineSpec` & `ScriptHand` execution (`/v1/scripts*`, `/v1/hands/script/run`), Zero-Browser Script Recorder (`/v1/hands/{id}/record/{start,status,stop}`), template interpolation & HMAC-SHA256 signing with automatic secret redaction, `BG-08` multi-step script telemetry, true zero-downtime hot-upgrade recovery (`hot_upgrade_checkpoint.json`), production Ed25519 OTA signing & background Auto-OTA policy (`pending_idle_swap`), zero-restart script & config hot-reload, macOS CoreGraphics native `DesktopHand` driver, and $0 GitHub Actions CI/CD (Docker Linux release builder, multi-platform `local-release.sh`, and self-hosted macOS ARM64 runner).
 
 ---
 
@@ -99,6 +99,9 @@ Declarative `ProtocolPipelineStep` URLs, headers, and bodies support determinist
 | `POST /v1/hands/script/run` | `ScriptRunRequest` | `ScriptRunResult` | `client.runScript(req)` | `client.run_script(...)` / `run_script_tool(...)` |
 | `GET /v1/system/update/policy` | — | `OtaAutoPolicy` | `client.getUpdatePolicy()` | `client.get_update_policy()` |
 | `POST /v1/system/update/policy` | `OtaAutoPolicy` | `OtaAutoPolicy` | `client.setUpdatePolicy(policy)` | `client.set_update_policy(...)` |
+| `POST /v1/hands/{id}/record/start` | `StartScriptRecordingRequest` | `ScriptRecordingStatus` | `client.startScriptRecording(id, req?)` | `client.start_script_recording(id, ...)` / `record_script_tool(..., action="start")` |
+| `GET /v1/hands/{id}/record/status` | — | `ScriptRecordingStatus` | `client.getScriptRecordingStatus(id)` | `client.get_script_recording_status(id)` / `record_script_tool(..., action="status")` |
+| `POST /v1/hands/{id}/record/stop` | `StopScriptRecordingRequest` | `StopScriptRecordingResponse` | `client.stopScriptRecording(id, req?)` | `client.stop_script_recording(id, ...)` / `record_script_tool(..., action="stop")` |
 
 ### 4.2 Extended Wave E/F DTO Fields
 
@@ -242,3 +245,204 @@ Calling `POST /v1/system/reload` refreshes three live subsystems in-place with *
 1. **Daemon Configuration**: Updates RAM governor budgets, concurrency limits, and runtime settings from `config_path`.
 2. **Enclave Policies (`enclaves_loaded`)**: Re-parses Enclave `.toml` network allow/deny lists and policy boundaries from `enclaves_dir`.
 3. **Script Registry (`scripts_loaded`)**: Re-scans disk scripts and `ProtocolPipeline` `.toml` definitions from the scripts directory, immediately making edited or newly added zero-browser scripts available to `POST /v1/hands/script/run` and `script_pipeline` schedules.
+
+---
+
+## 7. Zero-Browser Script Recorder (Wave G)
+
+Writing multi-step `ProtocolPipeline` TOML files by hand works well for clean APIs, but real-world flows often involve multi-request CSRF handshakes, dynamic reservation tokens, and authenticated browser cookies. Wave G introduces the **Zero-Browser Script Recorder** (`/v1/hands/{id}/record/{start,status,stop}`): perform the task **once** inside a real Browser Hand, and `sahasrad` automatically synthesizes a reusable **0-browser `ProtocolPipelineSpec`** with auto-wired variables and bridged Vault session cookies.
+
+```mermaid
+flowchart LR
+    A["Running Browser Hand (h1)"] --> B["POST /v1/hands/h1/record/start\n(host filter + static asset filter)"]
+    B --> C["Human or Agent Performs Flow Once\n(CDP Network Capture -> CapturedHttpExchangeSummary[])"]
+    C --> D["POST /v1/hands/h1/record/stop"]
+    D --> E["Auto Variable Extraction & Wiring\n(csrf_token, reservation_id, order_id, checkout_url)"]
+    D --> F["Vault Cookie Bridge\n(save_cookies_to_vault -> vault_session_key)"]
+    D --> G["Synthesized ProtocolPipelineSpec + TOML\n(optional save_script -> /v1/scripts)"]
+    E --> H["Zero-Browser Replay (0 Chromium RAM)\nCLI / MCP / Desk / TS & Python SDK"]
+    F --> H
+    G --> H
+```
+
+### 7.1 Recorder Wire Contract
+
+| Endpoint | Request DTO | Response DTO | Notes |
+| :--- | :--- | :--- | :--- |
+| `POST /v1/hands/{id}/record/start` | `StartScriptRecordingRequest`: `{ include_hosts?: string[], ignore_static_assets?: boolean (default true), max_entries?: number (default 200) }` | `ScriptRecordingStatus` | Attaches HTTP/CDP capture to Hand `{id}` while filtering images/CSS/JS/fonts by default |
+| `GET /v1/hands/{id}/record/status` | — | `ScriptRecordingStatus` | Returns `recording`, `started_at`, `captured_count`, `ignored_static_count`, and `captured_requests: CapturedHttpExchangeSummary[]` |
+| `POST /v1/hands/{id}/record/stop` | `StopScriptRecordingRequest`: `{ script_name?: string, description?: string, save_script?: boolean (default false), save_cookies_to_vault?: boolean (default true), vault_session_key?: string, min_status?: number (default 200), max_status?: number (default 399) }` | `StopScriptRecordingResponse` | Returns synthesized `pipeline`, `pipeline_toml`, `extracted_variables`, `cookies_captured`, `cookies_saved_to_vault`, `vault_session_key`, `saved_script_name`, and `warnings` |
+
+### 7.2 Recording & Replaying Across CLI, MCP, Desk, and SDKs
+
+#### CLI Workflow
+
+```bash
+# 1. Start recording API calls on an active Browser Hand (filtering static assets by default)
+sahasra script record start h1 --host shop.example --max-entries 200
+
+# 2. Check live captured exchange count while performing the workflow in the browser
+sahasra script record status h1
+
+# 3. Stop recording, bridge cookies into the Enclave Vault, save to registry, and export TOML
+sahasra script record stop h1 \
+  --name checkout-flow \
+  --description "Recorded zero-browser checkout pipeline" \
+  --save-script \
+  --vault-session-key shop_session_cookies \
+  --min-status 200 --max-status 399 \
+  --out ./checkout-flow.toml
+
+# 4. Replay with zero Chromium processes (browser materializes only on payment/verification handoff)
+sahasra script run --name checkout-flow --enclave shop
+```
+
+Pass `--include-static` on `start` to retain static assets, or `--no-save-cookies` on `stop` to skip Vault cookie persistence.
+
+#### MCP Tool #24 (`sahasra_script_record`) & Sahasra Desk
+
+- **MCP (`sahasra_script_record`)**: Exposes the full recorder lifecycle (`hand_id`, `action: "start" | "status" | "stop"`, plus optional start/stop filter and synthesis options) to Claude Code, Cursor, OpenAI, and Anthropic agent runtimes.
+- **Sahasra Desk (Script Studio)**: Start/stop recording directly on any active Hand tile, inspect live captured API exchanges, preview auto-wired `{{var}}` bindings and generated `pipeline_toml`, save to the daemon registry, and trigger 0-browser replay in one click.
+
+#### TypeScript & Python SDK Usage
+
+```ts
+import { createSahasraClient } from '@sahasra/sdk';
+
+const client = createSahasraClient({ socketPath: `${process.env.HOME}/.sahasra/sahasrad.sock` });
+
+await client.startScriptRecording('h1', {
+  include_hosts: ['shop.example'],
+  ignore_static_assets: true,
+  max_entries: 200,
+});
+
+// ... perform the target action once in Hand h1 ...
+const live = await client.getScriptRecordingStatus('h1');
+console.log(`Captured ${live.captured_count} API calls (${live.ignored_static_count} static filtered)`);
+
+const synthesized = await client.stopScriptRecording('h1', {
+  script_name: 'checkout-flow',
+  save_script: true,
+  save_cookies_to_vault: true,
+  vault_session_key: 'shop_session_cookies',
+});
+
+// Replay with 0 Chromium RAM
+const replay = await client.runScript({
+  script_name: synthesized.saved_script_name ?? undefined,
+  enclave: synthesized.enclave,
+  materialize_browser_on_handoff: true,
+});
+```
+
+```python
+from sahasra_sdk import SahasraClient, record_script_tool
+
+with SahasraClient() as client:
+    client.start_script_recording("h1", include_hosts=["shop.example"], max_entries=200)
+    status = client.get_script_recording_status("h1")
+    result = client.stop_script_recording(
+        "h1",
+        script_name="checkout-flow",
+        save_script=True,
+        save_cookies_to_vault=True,
+        vault_session_key="shop_session_cookies",
+    )
+
+    # Or invoke via the AI agent tool wrapper (`sahasra_script_record`)
+    tool_out = record_script_tool(
+        client,
+        hand_id="h1",
+        action="status",
+    )
+```
+
+---
+
+## 8. Production Ed25519 OTA Signing Workflow
+
+`sahasrad` enforces fail-closed Ed25519 verification (`ed25519_dalek::VerifyingKey::verify_strict`) over a strict canonical signing payload so binary artifacts cannot be substituted or downgraded across versions:
+
+1. **Canonical Signed Message**: Exact UTF-8 bytes with **no trailing newline**:
+   ```text
+   sahasra-ota-v1:{version}:{sha256_hex}
+   ```
+   where `{version}` is normalized without a leading `v` (e.g. `1.3.0`) and `{sha256_hex}` is the lowercase 64-character hex SHA-256 digest of the release archive.
+2. **Embedded Official Verifying Key (`crates/sahasrad/src/ota.rs`)**:
+   - Production builds embed `OFFICIAL_OTA_PUBLIC_KEY_B64 = "H7Kpi/8GrvYVfDuJe3LDdeO6HgvxIvW5EIZX2erDlwM="` directly inside `sahasrad`, enabling out-of-the-box signature verification without requiring manual environment configuration.
+   - Operators running private enterprise forks can override the trusted key via `SAHASRA_OTA_PUBLIC_KEY_B64=<32-byte-raw-base64-pubkey>`, or explicitly set `SAHASRA_OTA_PUBLIC_KEY_B64=none` / `disabled` for unsigned local development testing.
+3. **Signing Release Artifacts with `scripts/local-release.sh`**:
+   - Pass `--sign-key-file <PATH_TO_ED25519_PEM>` when building releases.
+   - For the primary build and every `--extra-artifact`, `scripts/local-release.sh` hashes the archive, writes `printf 'sahasra-ota-v1:%s:%s' "${version}" "${sha256}"` (no newline), signs via `openssl pkeyutl -sign -inkey <PEM> -rawin`, base64-encodes the raw 64-byte signature, and populates `artifacts[triple].signature_b64` in `ota-manifest.json`.
+
+```bash
+# Verify a signed ota-manifest.json entry independently with OpenSSL
+printf 'sahasra-ota-v1:1.3.0:%s' "<sha256_hex>" > /tmp/ota.msg
+printf '%s' "<signature_b64>" | base64 -d > /tmp/ota.sig
+openssl pkeyutl -verify -pubin -inkey ~/.sahasra/ota-ed25519.pub.pem \
+  -rawin -in /tmp/ota.msg -sigfile /tmp/ota.sig
+```
+
+---
+
+## 9. macOS CoreGraphics Native `DesktopHand` Driver & TCC Accessibility
+
+`DesktopHand` (`crates/sahasra-runtime/src/desktop_hand.rs`) provides supervised native OS GUI automation (`POST /v1/hands/desktop/action`) guarded by Enclave policy (`Supervised` / `HumanOnly`) and a strict fail-closed backend gate:
+
+- **Fail-Closed by Default**: `OsDesktopBackend` initializes with `allow_live_os_mutations = false`. Read-only inspection (`list_windows`, `read_accessibility_tree`) works safely when trusted, while live OS input mutations (`click`, `type_text`, `press_key`) require explicit operator opt-in and Enclave approval.
+- **macOS TCC Accessibility Preflight**: Before executing native UI actions, `OsDesktopBackend` checks process accessibility trust via macOS `ApplicationServices` `AXIsProcessTrusted()`. If trust is missing, `sahasrad` fails closed with an actionable permission diagnostic instead of silently dropping events.
+- **Safe Window Activation & Native CoreGraphics Input**:
+  - `focus_window` activates the target application safely via `argv`-parameterized JXA (no shell or AppleScript string interpolation).
+  - `click`, `type_text`, and `press_key` dispatch native CoreGraphics `CGEvent` calls directly: `CGEventCreateMouseEvent`, `CGEventCreateKeyboardEvent`, `CGEventKeyboardSetUnicodeString`, `CGEventSetFlags`, and `CGEventPost`.
+
+### Granting macOS TCC Accessibility Permission
+
+1. Open **System Settings -> Privacy & Security -> Accessibility**.
+2. Enable the host process launching `sahasrad` (for example your terminal emulator, `Sahasra Desk.app`, or the `sahasrad` LaunchAgent binary).
+3. Restart `sahasrad` after toggling Accessibility so `AXIsProcessTrusted()` reflects the updated TCC grant.
+
+---
+
+## 10. Zero-Actions-Cost Multi-Platform CD & Self-Hosted macOS ARM64 CI
+
+Private repositories on GitHub Actions incur per-minute quotas (10x multiplier on `macos-latest`). Sahasra's Wave G release and CI pipeline runs at **$0 GitHub Actions cost** while keeping cloud runners 1-click accessible.
+
+### 10.1 Local Docker Linux Release Builder (`scripts/build-linux-docker.sh`)
+
+Compile Linux `x86_64` and `aarch64` release tarballs locally on Apple Silicon (or any Docker host) using official `rust:1.94-bookworm` containers and persistent Cargo cache volumes (`sahasra-cargo-registry`, `sahasra-cargo-target-amd64`, `sahasra-cargo-target-arm64`):
+
+```bash
+# Preview exact Docker commands with zero filesystem mutations
+./scripts/build-linux-docker.sh --dry-run --version 1.3.0 --arch both
+
+# Build linux/amd64 and linux/arm64 tarballs into dist/local-release/v1.3.0/
+./scripts/build-linux-docker.sh --version 1.3.0 --arch both --out-dir dist/local-release/v1.3.0
+```
+
+Produces `sahasra-v1.3.0-linux-x86_64.tar.gz` and `sahasra-v1.3.0-linux-aarch64.tar.gz` (each containing `sahasra`, `sahasrad`, and `LICENSE`). If Docker Desktop / OrbStack is stopped, the script exits early with an actionable diagnostic.
+
+### 10.2 Multi-Platform Merging, Canonical Signing & Upload (`scripts/local-release.sh`)
+
+Combine the native macOS build with the Docker-built Linux tarballs into a unified, cryptographically signed `SHA256SUMS.txt` and `ota-manifest.json`, then publish directly to GitHub Releases:
+
+```bash
+./scripts/local-release.sh \
+  --version 1.3.0 \
+  --out-dir dist/local-release/v1.3.0 \
+  --extra-artifact "x86_64-unknown-linux-gnu:dist/local-release/v1.3.0/sahasra-v1.3.0-linux-x86_64.tar.gz" \
+  --extra-artifact "aarch64-unknown-linux-gnu:dist/local-release/v1.3.0/sahasra-v1.3.0-linux-aarch64.tar.gz" \
+  --sign-key-file ~/.sahasra/ota-ed25519.pem \
+  --upload v1.3.0
+```
+
+Each `--extra-artifact <triple>:<path>` archive is copied into `--out-dir` (if not already present), hashed into `SHA256SUMS.txt`, signed over `sahasra-ota-v1:{version}:{sha256_hex}`, merged under `artifacts[triple]` in `ota-manifest.json`, and uploaded via `gh release upload v1.3.0 ... --clobber`.
+
+### 10.3 Self-Hosted macOS ARM64 Runner CI (`.github/workflows/ci.yml`)
+
+- **Default $0 Path (`self-hosted-ci`)**: Runs on `runs-on: [self-hosted, macOS, ARM64]` on every `push` and `pull_request` (and default `workflow_dispatch`), executing the full verification suite: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, W2 benchmark gate, `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps`, `apps/sahasra-desk` (`bun run build`, `bun test`, Tauri `cargo fmt/clippy/test`), TypeScript SDK (`tsc --noEmit` + `bun test`), Python SDK (`compileall` + `unittest`), `BG-01..BG-08` benchmarks, and `scripts/tests/test_packaging.sh`.
+- **1-Click Cloud Fallback**: Existing `ubuntu-latest` jobs (`rust-check`, `license-audit`, `desk-frontend`, `desk-tauri-rust`, `sdk-benchmarks-packaging`) run only on `workflow_dispatch` with `use_cloud_runners=true` (default `false`), and `macos-check` (`macos-latest`) additionally requires `include_macos=true` (default `false`), preventing accidental private-repo Actions billing while staying ready for Public release.
+- **Runner Registration Quickstart**:
+  1. On an Apple Silicon Mac with Rust `1.94.1`, `bun`, and `python3` installed, open **GitHub Repo -> Settings -> Actions -> Runners -> New self-hosted runner (macOS ARM64)**.
+  2. Configure with default labels `self-hosted, macOS, ARM64` and install the launchd service (`./svc.sh install && ./svc.sh start`).
+  3. Confirm runner status shows **Idle** in GitHub; subsequent pushes automatically run `self-hosted-ci` at **$0 Actions cost**.

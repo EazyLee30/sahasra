@@ -12,7 +12,7 @@ for:
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import copy
 import dataclasses
 import json
@@ -63,6 +63,7 @@ EXTENDED_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_schedule_list",
     "sahasra_schedule_create",
     "sahasra_script_run",
+    "sahasra_script_record",
 )
 
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -1063,6 +1064,82 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
             },
         },
     },
+    {
+        "name": "sahasra_script_record",
+        "description": (
+            "Control the Zero-Browser Script Recorder on a running Browser Hand "
+            "(`start`, `status`, or `stop`) to capture HTTP API exchanges, auto-wire "
+            "extracted variables, bridge session cookies to the Enclave Vault, and "
+            "synthesize a reusable zero-browser ProtocolPipeline."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Browser Hand ID to record from",
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "stop"],
+                    "description": "Recorder action (`start`, `status`, or `stop`)",
+                },
+                "include_hosts": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional host allowlist filter when action=start",
+                },
+                "ignore_static_assets": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Filter static assets (CSS/JS/images/fonts) when action=start",
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "default": 200,
+                    "description": "Maximum HTTP exchanges buffered when action=start",
+                },
+                "script_name": {
+                    "type": "string",
+                    "description": "Optional synthesized script name when action=stop",
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional synthesized script description when action=stop",
+                },
+                "save_script": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Persist the synthesized script into `/v1/scripts` when action=stop",
+                },
+                "save_cookies_to_vault": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Bridge captured browser cookies into the Enclave Vault when action=stop",
+                },
+                "vault_session_key": {
+                    "type": "string",
+                    "description": "Optional Vault key name for bridged session cookies when action=stop",
+                },
+                "min_status": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "default": 200,
+                    "description": "Minimum HTTP status code included in synthesis when action=stop",
+                },
+                "max_status": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "default": 399,
+                    "description": "Maximum HTTP status code included in synthesis when action=stop",
+                },
+            },
+            "required": ["hand_id", "action"],
+        },
+    },
 )
 
 _ALL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
@@ -1843,6 +1920,50 @@ def _extract_schedule_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _extract_script_record_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    raw_action = _require_str(args, "action").strip().lower()
+    if raw_action not in ("start", "status", "stop"):
+        raise _invalid_config(
+            f"Invalid recorder action `{raw_action}`; expected `start`, `status`, or `stop`"
+        )
+
+    out: dict[str, Any] = {"hand_id": hand_id, "action": raw_action}
+    if raw_action == "start":
+        raw_hosts = args.get("include_hosts")
+        include_hosts: Optional[list[str]] = None
+        if raw_hosts is not None:
+            if not isinstance(raw_hosts, list) or not all(
+                isinstance(h, str) and h.strip() for h in raw_hosts
+            ):
+                raise _invalid_config(
+                    "Argument `include_hosts` must be a list of non-empty strings"
+                )
+            include_hosts = list(raw_hosts)
+        out["include_hosts"] = include_hosts
+        out["ignore_static_assets"] = _opt_bool(args, "ignore_static_assets")
+        out["max_entries"] = _opt_int(args, "max_entries", minimum=1)
+        return out
+
+    if raw_action == "stop":
+        min_status = _opt_int(args, "min_status", minimum=100, maximum=599)
+        max_status = _opt_int(args, "max_status", minimum=100, maximum=599)
+        if min_status is not None and max_status is not None and min_status > max_status:
+            raise _invalid_config(
+                f"Argument `min_status` ({min_status}) must be <= `max_status` ({max_status})"
+            )
+        out["script_name"] = _opt_str(args, "script_name")
+        out["description"] = _opt_str(args, "description")
+        out["save_script"] = _opt_bool(args, "save_script")
+        out["save_cookies_to_vault"] = _opt_bool(args, "save_cookies_to_vault")
+        out["vault_session_key"] = _opt_str(args, "vault_session_key")
+        out["min_status"] = min_status
+        out["max_status"] = max_status
+        return out
+
+    return out
+
+
 def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
     script_name = _opt_str(args, "script_name")
     kind = _opt_str(args, "kind")
@@ -1907,6 +2028,50 @@ def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
     if notify_desktop is not None:
         payload["notify_desktop"] = notify_desktop
     return payload
+
+
+def _extract_script_record_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    hand_id = _require_str(args, "hand_id")
+    raw_action = _require_str(args, "action").strip().lower()
+    if raw_action not in ("start", "status", "stop"):
+        raise _invalid_config(
+            f"Invalid recorder action `{raw_action}`; expected `start`, `status`, or `stop`"
+        )
+
+    out: dict[str, Any] = {"hand_id": hand_id, "action": raw_action}
+    if raw_action == "start":
+        raw_hosts = args.get("include_hosts")
+        include_hosts: Optional[list[str]] = None
+        if raw_hosts is not None:
+            if not isinstance(raw_hosts, list) or not all(
+                isinstance(h, str) and h.strip() for h in raw_hosts
+            ):
+                raise _invalid_config(
+                    "Argument `include_hosts` must be a list of non-empty strings"
+                )
+            include_hosts = list(raw_hosts)
+        out["include_hosts"] = include_hosts
+        out["ignore_static_assets"] = _opt_bool(args, "ignore_static_assets")
+        out["max_entries"] = _opt_int(args, "max_entries", minimum=1)
+        return out
+
+    if raw_action == "stop":
+        min_status = _opt_int(args, "min_status", minimum=100, maximum=599)
+        max_status = _opt_int(args, "max_status", minimum=100, maximum=599)
+        if min_status is not None and max_status is not None and min_status > max_status:
+            raise _invalid_config(
+                f"Argument `min_status` ({min_status}) must be <= `max_status` ({max_status})"
+            )
+        out["script_name"] = _opt_str(args, "script_name")
+        out["description"] = _opt_str(args, "description")
+        out["save_script"] = _opt_bool(args, "save_script")
+        out["save_cookies_to_vault"] = _opt_bool(args, "save_cookies_to_vault")
+        out["vault_session_key"] = _opt_str(args, "vault_session_key")
+        out["min_status"] = min_status
+        out["max_status"] = max_status
+        return out
+
+    return out
 
 
 def _wrap_result(name: str, result: Any) -> dict[str, Any]:
@@ -2167,6 +2332,38 @@ def dispatch_tool_call(
         payload = _extract_script_run_params(args)
         return _wrap_result(name, client.run_script(payload))
 
+    if name == "sahasra_script_record":
+        params = _extract_script_record_params(args)
+        action = params["action"]
+        if action == "start":
+            return _wrap_result(
+                name,
+                client.start_script_recording(
+                    params["hand_id"],
+                    include_hosts=params["include_hosts"],
+                    ignore_static_assets=params["ignore_static_assets"],
+                    max_entries=params["max_entries"],
+                ),
+            )
+        if action == "status":
+            return _wrap_result(
+                name,
+                client.get_script_recording_status(params["hand_id"]),
+            )
+        return _wrap_result(
+            name,
+            client.stop_script_recording(
+                params["hand_id"],
+                script_name=params["script_name"],
+                description=params["description"],
+                save_script=params["save_script"],
+                save_cookies_to_vault=params["save_cookies_to_vault"],
+                vault_session_key=params["vault_session_key"],
+                min_status=params["min_status"],
+                max_status=params["max_status"],
+            ),
+        )
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -2421,6 +2618,38 @@ async def async_dispatch_tool_call(
         payload = _extract_script_run_params(args)
         return _wrap_result(name, await client.run_script(payload))
 
+    if name == "sahasra_script_record":
+        params = _extract_script_record_params(args)
+        action = params["action"]
+        if action == "start":
+            return _wrap_result(
+                name,
+                await client.start_script_recording(
+                    params["hand_id"],
+                    include_hosts=params["include_hosts"],
+                    ignore_static_assets=params["ignore_static_assets"],
+                    max_entries=params["max_entries"],
+                ),
+            )
+        if action == "status":
+            return _wrap_result(
+                name,
+                await client.get_script_recording_status(params["hand_id"]),
+            )
+        return _wrap_result(
+            name,
+            await client.stop_script_recording(
+                params["hand_id"],
+                script_name=params["script_name"],
+                description=params["description"],
+                save_script=params["save_script"],
+                save_cookies_to_vault=params["save_cookies_to_vault"],
+                vault_session_key=params["vault_session_key"],
+                min_status=params["min_status"],
+                max_status=params["max_status"],
+            ),
+        )
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -2536,6 +2765,132 @@ async def async_run_script_tool(
     )
 
 
+def _merge_record_script_tool_args(
+    arguments: Union[Mapping[str, Any], str, None],
+    *,
+    hand_id: Optional[str],
+    action: Optional[str],
+    include_hosts: Optional[Sequence[str]],
+    ignore_static_assets: Optional[bool],
+    max_entries: Optional[int],
+    script_name: Optional[str],
+    description: Optional[str],
+    save_script: Optional[bool],
+    save_cookies_to_vault: Optional[bool],
+    vault_session_key: Optional[str],
+    min_status: Optional[int],
+    max_status: Optional[int],
+) -> dict[str, Any]:
+    merged = _parse_arguments("sahasra_script_record", arguments)
+    if hand_id is not None:
+        merged["hand_id"] = hand_id
+    if action is not None:
+        merged["action"] = action
+    if include_hosts is not None:
+        merged["include_hosts"] = list(include_hosts)
+    if ignore_static_assets is not None:
+        merged["ignore_static_assets"] = ignore_static_assets
+    if max_entries is not None:
+        merged["max_entries"] = max_entries
+    if script_name is not None:
+        merged["script_name"] = script_name
+    if description is not None:
+        merged["description"] = description
+    if save_script is not None:
+        merged["save_script"] = save_script
+    if save_cookies_to_vault is not None:
+        merged["save_cookies_to_vault"] = save_cookies_to_vault
+    if vault_session_key is not None:
+        merged["vault_session_key"] = vault_session_key
+    if min_status is not None:
+        merged["min_status"] = min_status
+    if max_status is not None:
+        merged["max_status"] = max_status
+    return merged
+
+
+def record_script_tool(
+    client: SahasraClient,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    hand_id: Optional[str] = None,
+    action: Optional[str] = None,
+    include_hosts: Optional[Sequence[str]] = None,
+    ignore_static_assets: Optional[bool] = None,
+    max_entries: Optional[int] = None,
+    script_name: Optional[str] = None,
+    description: Optional[str] = None,
+    save_script: Optional[bool] = None,
+    save_cookies_to_vault: Optional[bool] = None,
+    vault_session_key: Optional[str] = None,
+    min_status: Optional[int] = None,
+    max_status: Optional[int] = None,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Agent tool wrapper controlling the Zero-Browser Script Recorder synchronously.
+
+    Accepts either an agent tool JSON string / dict ``arguments`` or explicit keyword arguments
+    and returns the canonical JSON-serializable envelope ``{"tool": "sahasra_script_record", "result": ...}``.
+    """
+    merged = _merge_record_script_tool_args(
+        arguments,
+        hand_id=hand_id,
+        action=action,
+        include_hosts=include_hosts,
+        ignore_static_assets=ignore_static_assets,
+        max_entries=max_entries,
+        script_name=script_name,
+        description=description,
+        save_script=save_script,
+        save_cookies_to_vault=save_cookies_to_vault,
+        vault_session_key=vault_session_key,
+        min_status=min_status,
+        max_status=max_status,
+    )
+    return dispatch_tool_call(
+        client, "sahasra_script_record", merged, read_only=read_only
+    )
+
+
+async def async_record_script_tool(
+    client: AsyncSahasraClient,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    hand_id: Optional[str] = None,
+    action: Optional[str] = None,
+    include_hosts: Optional[Sequence[str]] = None,
+    ignore_static_assets: Optional[bool] = None,
+    max_entries: Optional[int] = None,
+    script_name: Optional[str] = None,
+    description: Optional[str] = None,
+    save_script: Optional[bool] = None,
+    save_cookies_to_vault: Optional[bool] = None,
+    vault_session_key: Optional[str] = None,
+    min_status: Optional[int] = None,
+    max_status: Optional[int] = None,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Async agent tool wrapper controlling the Zero-Browser Script Recorder."""
+    merged = _merge_record_script_tool_args(
+        arguments,
+        hand_id=hand_id,
+        action=action,
+        include_hosts=include_hosts,
+        ignore_static_assets=ignore_static_assets,
+        max_entries=max_entries,
+        script_name=script_name,
+        description=description,
+        save_script=save_script,
+        save_cookies_to_vault=save_cookies_to_vault,
+        vault_session_key=vault_session_key,
+        min_status=min_status,
+        max_status=max_status,
+    )
+    return await async_dispatch_tool_call(
+        client, "sahasra_script_record", merged, read_only=read_only
+    )
+
+
 __all__ = [
     "ALL_READ_ONLY_TOOL_NAMES",
     "CANONICAL_TOOL_NAMES",
@@ -2545,11 +2900,13 @@ __all__ = [
     "PHASE456_TOOL_NAMES",
     "READ_ONLY_TOOL_NAMES",
     "async_dispatch_tool_call",
+    "async_record_script_tool",
     "async_run_script_tool",
     "dispatch_tool_call",
     "get_anthropic_tool_schemas",
     "get_mcp_tool_descriptors",
     "get_openai_tool_schemas",
     "normalize_action_step",
+    "record_script_tool",
     "run_script_tool",
 ]

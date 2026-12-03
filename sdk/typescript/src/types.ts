@@ -1968,3 +1968,66 @@ export interface ScriptRunResult {
   total_latency_ms: number;
   error?: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Wave G: Zero-Browser Script Recorder (`/v1/hands/{id}/record/{start,status,stop}`)
+// ---------------------------------------------------------------------------
+
+/** Request DTO for `POST /v1/hands/{id}/record/start`. */
+export interface StartScriptRecordingRequest {
+  include_hosts?: string[];
+  ignore_static_assets?: boolean;
+  max_entries?: number;
+}
+
+/** Summary of a single captured HTTP exchange during browser script recording. */
+export interface CapturedHttpExchangeSummary {
+  seq: number;
+  method: string;
+  url: string;
+  status: number;
+  content_type: string | null;
+  resource_type: string | null;
+  duration_ms: number;
+  captured_at: string;
+}
+
+/** Live recording status returned by `POST /v1/hands/{id}/record/start` and `GET /v1/hands/{id}/record/status`. */
+export interface ScriptRecordingStatus {
+  hand_id: HandId;
+  recording: boolean;
+  started_at: string | null;
+  captured_count: number;
+  ignored_static_count: number;
+  include_hosts: string[];
+  ignore_static_assets: boolean;
+  max_entries: number;
+  captured_requests: CapturedHttpExchangeSummary[];
+}
+
+/** Request DTO for `POST /v1/hands/{id}/record/stop`. */
+export interface StopScriptRecordingRequest {
+  script_name?: string | null;
+  description?: string | null;
+  save_script?: boolean;
+  save_cookies_to_vault?: boolean;
+  vault_session_key?: string | null;
+  min_status?: number;
+  max_status?: number;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/record/stop` containing the synthesized zero-browser pipeline. */
+export interface StopScriptRecordingResponse {
+  hand_id: HandId;
+  enclave: string;
+  captured_count: number;
+  synthesized_steps: number;
+  extracted_variables: string[];
+  cookies_captured: number;
+  cookies_saved_to_vault: boolean;
+  vault_session_key: string;
+  saved_script_name: string | null;
+  pipeline: ProtocolPipelineSpec;
+  pipeline_toml: string;
+  warnings: string[];
+}
