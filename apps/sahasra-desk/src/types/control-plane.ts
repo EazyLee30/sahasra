@@ -1315,3 +1315,61 @@ export interface ScriptRunResultDto {
   total_latency_ms: number;
   error: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// Wave G Zero-Browser Script Recorder & Pipeline Synthesis DTOs (`/v1/hands/{id}/record/*`)
+// ---------------------------------------------------------------------------
+
+export interface StartScriptRecordingRequest {
+  include_hosts?: string[];
+  ignore_static_assets?: boolean;
+  max_entries?: number;
+}
+
+export interface CapturedHttpExchangeSummary {
+  seq: number;
+  method: string;
+  url: string;
+  status: number | null;
+  content_type: string | null;
+  resource_type: string | null;
+  duration_ms: number | null;
+  captured_at: string;
+}
+
+export interface ScriptRecordingStatus {
+  hand_id: string;
+  recording: boolean;
+  started_at: string | null;
+  captured_count: number;
+  ignored_static_count: number;
+  include_hosts: string[];
+  ignore_static_assets: boolean;
+  max_entries: number;
+  captured_requests: CapturedHttpExchangeSummary[];
+}
+
+export interface StopScriptRecordingRequest {
+  script_name?: string;
+  description?: string;
+  save_script?: boolean;
+  save_cookies_to_vault?: boolean;
+  vault_session_key?: string;
+  min_status?: number;
+  max_status?: number;
+}
+
+export interface StopScriptRecordingResponse {
+  hand_id: string;
+  enclave: string;
+  captured_count: number;
+  synthesized_steps: number;
+  extracted_variables: string[];
+  cookies_captured: number;
+  cookies_saved_to_vault: boolean;
+  vault_session_key: string | null;
+  saved_script_name: string | null;
+  pipeline: Record<string, unknown>;
+  pipeline_toml: string;
+  warnings: string[];
+}

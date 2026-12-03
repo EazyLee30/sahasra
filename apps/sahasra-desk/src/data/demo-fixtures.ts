@@ -2,6 +2,7 @@ import type {
   AuditExportFormat,
   AuditExportResponseDto,
   AuditRecordDto,
+  CapturedHttpExchangeSummary,
   CloudNodeSpecDto,
   ConfigReloadResponseDto,
   DaemonEvent,
@@ -32,7 +33,9 @@ import type {
   RbacTokenSummaryDto,
   ScheduleTaskSummaryDto,
   ScriptRecordDto,
+  ScriptRecordingStatus,
   ScriptSummaryDto,
+  StopScriptRecordingResponse,
   SwarmRunDto,
   SwarmSummary,
 } from '../types/control-plane';
@@ -2728,5 +2731,381 @@ export function scriptRecordToSummary(
     hot_reloaded: hotReloaded,
     updated_at: record.updated_at,
     tags: [...record.tags],
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave G Zero-Browser Script Recorder Demo Fixtures & TOML Serializer
+// ---------------------------------------------------------------------------
+
+function formatTomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : JSON.stringify(key);
+}
+
+function formatTomlString(value: string): string {
+  return JSON.stringify(value);
+}
+
+function formatTomlMapSection(header: string, entries: Record<string, unknown>): string[] {
+  const keys = Object.keys(entries);
+  if (keys.length === 0) {
+    return [];
+  }
+  const lines = [`[${header}]`];
+  for (const key of keys) {
+    const val = entries[key];
+    if (val === undefined || val === null) {
+      continue;
+    }
+    lines.push(`${formatTomlKey(key)} = ${formatTomlString(String(val))}`);
+  }
+  return lines.length > 1 ? lines : [];
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Serializes a `ProtocolPipelineSpec` JSON object into clean, deterministic TOML
+ * matching `sahasrad`'s `ProtocolPipelineSpec` schema.
+ */
+export function serializeProtocolPipelineToToml(pipeline: Record<string, unknown>): string {
+  const blocks: string[] = [];
+  const topLines: string[] = [];
+
+  if (typeof pipeline.handoff_checkout_var === 'string' && pipeline.handoff_checkout_var.trim()) {
+    topLines.push(`handoff_checkout_var = ${formatTomlString(pipeline.handoff_checkout_var)}`);
+  }
+  if (typeof pipeline.handoff_order_id_var === 'string' && pipeline.handoff_order_id_var.trim()) {
+    topLines.push(`handoff_order_id_var = ${formatTomlString(pipeline.handoff_order_id_var)}`);
+  }
+  if (typeof pipeline.materialize_browser_on_handoff === 'boolean') {
+    topLines.push(
+      `materialize_browser_on_handoff = ${pipeline.materialize_browser_on_handoff ? 'true' : 'false'}`
+    );
+  }
+  if (topLines.length > 0) {
+    blocks.push(topLines.join('\n'));
+  }
+
+  if (isPlainRecord(pipeline.vars)) {
+    const varsLines = formatTomlMapSection('vars', pipeline.vars);
+    if (varsLines.length > 0) {
+      blocks.push(varsLines.join('\n'));
+    }
+  }
+
+  const rawSteps = Array.isArray(pipeline.steps) ? pipeline.steps : [];
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const step = rawSteps[i];
+    if (!isPlainRecord(step)) {
+      continue;
+    }
+    const stepLines: string[] = ['[[steps]]'];
+    const name =
+      typeof step.name === 'string' && step.name.trim() ? step.name.trim() : `step_${i + 1}`;
+    const method =
+      typeof step.method === 'string' && step.method.trim()
+        ? step.method.trim().toUpperCase()
+        : 'GET';
+    const url = typeof step.url === 'string' ? step.url : '';
+    stepLines.push(`name = ${formatTomlString(name)}`);
+    stepLines.push(`method = ${formatTomlString(method)}`);
+    stepLines.push(`url = ${formatTomlString(url)}`);
+    if (typeof step.body === 'string' && step.body.length > 0) {
+      stepLines.push(`body = ${formatTomlString(step.body)}`);
+    }
+    if (typeof step.expect_status_min === 'number' && Number.isFinite(step.expect_status_min)) {
+      stepLines.push(`expect_status_min = ${Math.round(step.expect_status_min)}`);
+    }
+    if (typeof step.expect_status_max === 'number' && Number.isFinite(step.expect_status_max)) {
+      stepLines.push(`expect_status_max = ${Math.round(step.expect_status_max)}`);
+    }
+    if (typeof step.timeout_ms === 'number' && Number.isFinite(step.timeout_ms)) {
+      stepLines.push(`timeout_ms = ${Math.round(step.timeout_ms)}`);
+    }
+    blocks.push(stepLines.join('\n'));
+
+    if (isPlainRecord(step.headers)) {
+      const headerLines = formatTomlMapSection('steps.headers', step.headers);
+      if (headerLines.length > 0) {
+        blocks.push(headerLines.join('\n'));
+      }
+    }
+    if (isPlainRecord(step.extract_json)) {
+      const extractLines = formatTomlMapSection('steps.extract_json', step.extract_json);
+      if (extractLines.length > 0) {
+        blocks.push(extractLines.join('\n'));
+      }
+    }
+    if (isPlainRecord(step.extract_header)) {
+      const headerExtractLines = formatTomlMapSection('steps.extract_header', step.extract_header);
+      if (headerExtractLines.length > 0) {
+        blocks.push(headerExtractLines.join('\n'));
+      }
+    }
+    if (isPlainRecord(step.extract_cookie)) {
+      const cookieExtractLines = formatTomlMapSection('steps.extract_cookie', step.extract_cookie);
+      if (cookieExtractLines.length > 0) {
+        blocks.push(cookieExtractLines.join('\n'));
+      }
+    }
+  }
+
+  return blocks.length > 0 ? `${blocks.join('\n\n')}\n` : '';
+}
+
+function resolveDemoRecordingOrigin(handUrl: string | undefined, includeHosts: string[]): string {
+  const firstHost = includeHosts.map((h) => h.trim()).find((h) => h.length > 0);
+  if (firstHost) {
+    const cleanHost = firstHost.replace(/^https?:\/\//i, '').replace(/\/.*$/, '');
+    if (cleanHost) {
+      return `https://${cleanHost}`;
+    }
+  }
+  if (handUrl) {
+    try {
+      const parsed = new URL(handUrl);
+      if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+        return `https://api.${parsed.hostname.replace(/^www\./, '')}`;
+      }
+    } catch {
+      // Fallback below.
+    }
+  }
+  return 'https://api.shop.example.com';
+}
+
+export function buildDemoRecordingExchangeSequence(options: {
+  handUrl?: string;
+  includeHosts?: string[];
+  startedAtIso?: string;
+}): CapturedHttpExchangeSummary[] {
+  const origin = resolveDemoRecordingOrigin(options.handUrl, options.includeHosts ?? []);
+  const startMs = options.startedAtIso ? Date.parse(options.startedAtIso) : Date.now();
+  const baseTime = Number.isFinite(startMs) ? startMs : Date.now();
+
+  return [
+    {
+      seq: 1,
+      method: 'GET',
+      url: `${origin}/v1/session/bootstrap`,
+      status: 200,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 14,
+      captured_at: new Date(baseTime + 400).toISOString(),
+    },
+    {
+      seq: 2,
+      method: 'GET',
+      url: `${origin}/v1/inventory?sku=KEYCAP-A1`,
+      status: 200,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 19,
+      captured_at: new Date(baseTime + 1800).toISOString(),
+    },
+    {
+      seq: 3,
+      method: 'POST',
+      url: `${origin}/v1/cart/items`,
+      status: 201,
+      content_type: 'application/json',
+      resource_type: 'xhr',
+      duration_ms: 31,
+      captured_at: new Date(baseTime + 3200).toISOString(),
+    },
+    {
+      seq: 4,
+      method: 'POST',
+      url: `${origin}/v1/orders/reserve`,
+      status: 200,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 42,
+      captured_at: new Date(baseTime + 4600).toISOString(),
+    },
+  ];
+}
+
+export function buildIdleDemoRecordingStatus(handId: string): ScriptRecordingStatus {
+  return {
+    hand_id: handId,
+    recording: false,
+    started_at: null,
+    captured_count: 0,
+    ignored_static_count: 0,
+    include_hosts: [],
+    ignore_static_assets: true,
+    max_entries: 200,
+    captured_requests: [],
+  };
+}
+
+export function buildDemoStopRecordingSynthesis(options: {
+  handId: string;
+  enclave: string;
+  capturedRequests: CapturedHttpExchangeSummary[];
+  scriptName?: string | null;
+  saveScript?: boolean;
+  saveCookiesToVault?: boolean;
+  vaultSessionKey?: string | null;
+  minStatus?: number;
+  maxStatus?: number;
+}): StopScriptRecordingResponse {
+  const minStatus = options.minStatus ?? 200;
+  const maxStatus = options.maxStatus ?? 299;
+  const saveCookies = options.saveCookiesToVault !== false;
+  const warnings: string[] = [];
+
+  const filtered = options.capturedRequests.filter((ex) => {
+    if (ex.status === null) {
+      return true;
+    }
+    return ex.status >= minStatus && ex.status <= maxStatus;
+  });
+
+  if (filtered.length < options.capturedRequests.length) {
+    warnings.push(
+      `Skipped ${options.capturedRequests.length - filtered.length} exchange(s) outside status range ${minStatus}..${maxStatus}.`
+    );
+  }
+
+  const effectiveExchanges =
+    filtered.length > 0
+      ? filtered
+      : buildDemoRecordingExchangeSequence({ startedAtIso: new Date().toISOString() }).slice(0, 2);
+
+  if (options.capturedRequests.length === 0) {
+    warnings.push(
+      'Demo mode synthesized a starter 2-step zero-browser template because no browser traffic was polled yet.'
+    );
+  }
+
+  const extractedVars: string[] = [];
+  const pushVar = (name: string) => {
+    if (!extractedVars.includes(name)) {
+      extractedVars.push(name);
+    }
+  };
+
+  let hasOrderStep = false;
+  const steps = effectiveExchanges.map((ex, idx) => {
+    const urlLower = ex.url.toLowerCase();
+    const isSession = urlLower.includes('session') || idx === 0;
+    const isInventory = urlLower.includes('inventory') || urlLower.includes('stock');
+    const isCart = urlLower.includes('cart');
+    const isReserve = urlLower.includes('reserve') || urlLower.includes('order');
+
+    const headers: Record<string, string> = {
+      accept: 'application/json',
+    };
+    const extractJson: Record<string, string> = {};
+    let body: string | undefined;
+    let stepName = `step_${idx + 1}_${ex.method.toLowerCase()}`;
+
+    if (isSession) {
+      stepName = 'bootstrap_session';
+      extractJson.csrf_token = 'data.csrf_token';
+      pushVar('csrf_token');
+    } else if (isInventory) {
+      stepName = 'probe_inventory';
+      extractJson.in_stock = 'data.in_stock';
+      extractJson.stock_token = 'data.stock_token';
+      pushVar('in_stock');
+      pushVar('stock_token');
+    } else if (isCart) {
+      stepName = 'add_to_cart';
+      headers['content-type'] = 'application/json';
+      if (extractedVars.includes('csrf_token')) {
+        headers['x-csrf-token'] = '{{csrf_token}}';
+      }
+      body = '{"sku":"{{sku}}","qty":"{{qty}}","stock_token":"{{stock_token}}"}';
+      extractJson.cart_id = 'data.cart_id';
+      pushVar('cart_id');
+    } else if (isReserve) {
+      stepName = 'reserve_order';
+      hasOrderStep = true;
+      headers['content-type'] = 'application/json';
+      if (extractedVars.includes('csrf_token')) {
+        headers['x-csrf-token'] = '{{csrf_token}}';
+      }
+      body = '{"cart_id":"{{cart_id}}","sku":"{{sku}}","qty":"{{qty}}"}';
+      extractJson.order_id = 'data.order_id';
+      extractJson.checkout_url = 'data.checkout_url';
+      pushVar('order_id');
+      pushVar('checkout_url');
+    } else if (ex.method === 'POST' || ex.method === 'PUT' || ex.method === 'PATCH') {
+      headers['content-type'] = 'application/json';
+      if (extractedVars.includes('csrf_token')) {
+        headers['x-csrf-token'] = '{{csrf_token}}';
+      }
+      body = '{"sku":"{{sku}}"}';
+      extractJson[`step_${idx + 1}_id`] = 'data.id';
+      pushVar(`step_${idx + 1}_id`);
+    }
+
+    const parameterizedUrl = ex.url.replace(/sku=KEYCAP-A1/i, 'sku={{sku}}');
+
+    return {
+      name: stepName,
+      method: ex.method,
+      url: parameterizedUrl,
+      headers,
+      ...(body ? { body } : {}),
+      extract_json: extractJson,
+      expect_status_min: minStatus,
+      expect_status_max: maxStatus,
+    };
+  });
+
+  const pipeline: Record<string, unknown> = {
+    steps,
+    vars: {
+      sku: 'KEYCAP-A1',
+      qty: '1',
+    },
+    ...(hasOrderStep
+      ? {
+          handoff_checkout_var: 'checkout_url',
+          handoff_order_id_var: 'order_id',
+        }
+      : {}),
+    materialize_browser_on_handoff: false,
+  };
+
+  const pipelineToml = serializeProtocolPipelineToToml(pipeline);
+  const cookiesCaptured = 4;
+  const vaultSessionKey = saveCookies
+    ? options.vaultSessionKey?.trim() || `vault://enclaves/${options.enclave}/sessions/${options.handId}`
+    : null;
+
+  if (!saveCookies) {
+    warnings.push(
+      'Cookies were captured in memory only (save_cookies_to_vault=false); authenticated endpoints may need a Vault session bridge.'
+    );
+  }
+
+  const cleanScriptName = options.scriptName?.trim() || null;
+  const shouldSave = Boolean(options.saveScript || cleanScriptName);
+  const savedScriptName = shouldSave
+    ? (cleanScriptName ?? `recorded-${options.handId}-pipeline`)
+    : null;
+
+  return {
+    hand_id: options.handId,
+    enclave: options.enclave,
+    captured_count: options.capturedRequests.length,
+    synthesized_steps: steps.length,
+    extracted_variables: extractedVars,
+    cookies_captured: cookiesCaptured,
+    cookies_saved_to_vault: saveCookies,
+    vault_session_key: vaultSessionKey,
+    saved_script_name: savedScriptName,
+    pipeline,
+    pipeline_toml: pipelineToml,
+    warnings,
   };
 }

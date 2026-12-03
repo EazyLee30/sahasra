@@ -7455,3 +7455,140 @@ button {
   min-width: 210px;
   flex: 0 1 260px;
 }
+
+/* ============================================================================
+   Wave G: Zero-Browser Script Recorder Panel inside ScriptStudioDrawer
+   ============================================================================ */
+
+.recorder-card {
+  border-color: var(--gold-border);
+  background: linear-gradient(155deg, rgba(28, 22, 13, 0.56), rgba(19, 23, 32, 0.94));
+  transition: border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.recorder-card--recording {
+  border-color: rgba(228, 104, 118, 0.68);
+  box-shadow: 0 0 0 1px rgba(228, 104, 118, 0.2), inset 0 1px 0 rgba(228, 104, 118, 0.16);
+}
+
+.recorder-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.recorder-rec-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(228, 104, 118, 0.68);
+  background: rgba(228, 104, 118, 0.18);
+  color: #ffb3bc;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.recorder-rec-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #ff4d63;
+  box-shadow: 0 0 0 0 rgba(255, 77, 99, 0.72);
+  animation: recorderRecPulse 1.35s ease-in-out infinite;
+}
+
+@keyframes recorderRecPulse {
+  0% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(255, 77, 99, 0.75);
+  }
+  65% {
+    opacity: 0.55;
+    box-shadow: 0 0 0 6px rgba(255, 77, 99, 0);
+  }
+  100% {
+    opacity: 1;
+    box-shadow: 0 0 0 0 rgba(255, 77, 99, 0);
+  }
+}
+
+.recorder-start-cta,
+.recorder-stop-cta,
+.recorder-run-zero-cta {
+  font-weight: 600;
+}
+
+.recorder-live-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.recorder-metric-cell--rec {
+  border-color: rgba(228, 104, 118, 0.52);
+  background: rgba(64, 21, 28, 0.36);
+}
+
+.recorder-exchange-table-wrap {
+  max-height: 210px;
+  overflow-y: auto;
+}
+
+.recorder-synthesis-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--jade-border);
+  background: linear-gradient(135deg, rgba(19, 38, 41, 0.52), rgba(15, 19, 27, 0.92));
+}
+
+.recorder-synthesis-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.recorder-var-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 4px;
+  border: 1px solid var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.recorder-warnings-box {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid rgba(232, 182, 90, 0.42);
+  background: rgba(58, 45, 19, 0.28);
+}
+
+.recorder-warnings-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--gold-bright);
+}
