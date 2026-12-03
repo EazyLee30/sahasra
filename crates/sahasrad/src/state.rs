@@ -1,8 +1,9 @@
 //! Shared Axum application state wrapping a dyn [`ControlPlaneBackend`],
-//! [`ScheduleManager`], and [`OtaManager`].
+//! [`ScheduleManager`], [`ScriptManager`], and [`OtaManager`].
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use sahasra_core::{DaemonEvent, GlobalConfig, SahasraResult};
 use tokio::sync::broadcast;
@@ -11,12 +12,16 @@ use tokio_util::sync::CancellationToken;
 use crate::backend::{ControlPlaneBackend, LocalDaemonBackend};
 use crate::ota::OtaManager;
 use crate::scheduler::ScheduleManager;
+use crate::scripts::ScriptManager;
+
+static EPHEMERAL_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Shared control-plane state injected into Axum HTTP and WebSocket handlers.
 #[derive(Clone, Debug)]
 pub struct AppState {
     backend: Arc<dyn ControlPlaneBackend>,
     scheduler: Arc<ScheduleManager>,
+    scripts: Arc<ScriptManager>,
     ota: Arc<OtaManager>,
     shutdown_token: Option<CancellationToken>,
 }
@@ -24,44 +29,59 @@ pub struct AppState {
 impl AppState {
     /// Creates an [`AppState`] backed by any [`ControlPlaneBackend`] implementation.
     pub fn new(backend: Arc<dyn ControlPlaneBackend>) -> Self {
-        let scheduler = Arc::new(ScheduleManager::new(Arc::clone(&backend)));
-        let ota_dir = std::env::temp_dir().join(format!("sahasra-ota-{}", std::process::id()));
-        let ota = Arc::new(OtaManager::new(
-            Arc::clone(&backend),
-            Arc::clone(&scheduler),
-            ota_dir,
-        ));
+        let seq = EPHEMERAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let pid = std::process::id();
+        let scripts_dir = std::env::temp_dir().join(format!("sahasra-scripts-{pid}-{seq}"));
+        let ota_dir = std::env::temp_dir().join(format!("sahasra-ota-{pid}-{seq}"));
+        let scripts = Arc::new(ScriptManager::new(Arc::clone(&backend), scripts_dir));
+        let scheduler =
+            Arc::new(ScheduleManager::new(Arc::clone(&backend)).with_scripts(Arc::clone(&scripts)));
+        let ota = Arc::new(
+            OtaManager::new(Arc::clone(&backend), Arc::clone(&scheduler), ota_dir)
+                .with_scripts(Arc::clone(&scripts)),
+        );
         Self {
             backend,
             scheduler,
+            scripts,
             ota,
             shutdown_token: None,
         }
     }
 
-    /// Creates an [`AppState`] with persistent schedule storage (`<base_dir>/schedules_state.json`)
-    /// and OTA state/staging (`<base_dir>/ota`) wired to `config_path` and `enclaves_dir`.
+    /// Creates an [`AppState`] with persistent schedule storage (`<base_dir>/schedules_state.json`),
+    /// hot-reloadable scripts (`<base_dir>/scripts`), and OTA state/staging (`<base_dir>/ota`)
+    /// wired to `config_path` and `enclaves_dir`.
     pub fn with_runtime_dirs(
         backend: Arc<dyn ControlPlaneBackend>,
         base_dir: &Path,
         config_path: Option<PathBuf>,
         enclaves_dir: Option<PathBuf>,
     ) -> Self {
-        let scheduler = Arc::new(ScheduleManager::with_state_path(
+        let scripts = Arc::new(ScriptManager::new(
             Arc::clone(&backend),
-            base_dir.join("schedules_state.json"),
+            base_dir.join("scripts"),
         ));
+        let scheduler = Arc::new(
+            ScheduleManager::with_state_path(
+                Arc::clone(&backend),
+                base_dir.join("schedules_state.json"),
+            )
+            .with_scripts(Arc::clone(&scripts)),
+        );
         let ota = Arc::new(
             OtaManager::new(
                 Arc::clone(&backend),
                 Arc::clone(&scheduler),
                 base_dir.join("ota"),
             )
-            .with_reload_paths(config_path, enclaves_dir),
+            .with_reload_paths(config_path, enclaves_dir)
+            .with_scripts(Arc::clone(&scripts)),
         );
         Self {
             backend,
             scheduler,
+            scripts,
             ota,
             shutdown_token: None,
         }
@@ -100,13 +120,20 @@ impl AppState {
 
     /// Replaces the attached [`ScheduleManager`] (also rebinding a default [`OtaManager`] to it).
     pub fn with_scheduler(mut self, scheduler: Arc<ScheduleManager>) -> Self {
-        let ota_dir = std::env::temp_dir().join(format!("sahasra-ota-{}", std::process::id()));
-        self.ota = Arc::new(OtaManager::new(
-            Arc::clone(&self.backend),
-            Arc::clone(&scheduler),
-            ota_dir,
-        ));
+        let seq = EPHEMERAL_DIR_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let ota_dir =
+            std::env::temp_dir().join(format!("sahasra-ota-{}-{seq}", std::process::id()));
+        self.ota = Arc::new(
+            OtaManager::new(Arc::clone(&self.backend), Arc::clone(&scheduler), ota_dir)
+                .with_scripts(Arc::clone(&self.scripts)),
+        );
         self.scheduler = scheduler;
+        self
+    }
+
+    /// Replaces the attached [`ScriptManager`].
+    pub fn with_scripts(mut self, scripts: Arc<ScriptManager>) -> Self {
+        self.scripts = scripts;
         self
     }
 
@@ -152,6 +179,16 @@ impl AppState {
     /// Returns a cloned [`Arc`] handle to the daemon's [`ScheduleManager`].
     pub fn scheduler_arc(&self) -> Arc<ScheduleManager> {
         Arc::clone(&self.scheduler)
+    }
+
+    /// Returns the daemon's [`ScriptManager`] supervising zero-browser pipelines & scripts.
+    pub fn scripts(&self) -> &ScriptManager {
+        self.scripts.as_ref()
+    }
+
+    /// Returns a cloned [`Arc`] handle to the daemon's [`ScriptManager`].
+    pub fn scripts_arc(&self) -> Arc<ScriptManager> {
+        Arc::clone(&self.scripts)
     }
 
     /// Returns the daemon's [`OtaManager`] coordinating verified updates and live hot-reload.

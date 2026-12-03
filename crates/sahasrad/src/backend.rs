@@ -390,6 +390,16 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         cookies: Vec<CookieRecord>,
     ) -> BoxFuture<'_, SahasraResult<usize>>;
 
+    fn export_hand_cookies(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>>;
+
+    fn export_enclave_cookies(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>>;
+
     fn reload_config(
         &self,
         config: GlobalConfig,
@@ -3712,6 +3722,60 @@ impl ControlPlaneBackend for LocalDaemonBackend {
             }
             hand.summary.updated_at = Utc::now();
             Ok(count)
+        })
+    }
+
+    fn export_hand_cookies(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let store = self.store.read().await;
+            let hand = store
+                .hands
+                .get(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            if !hand.cookies.is_empty() {
+                return Ok(hand.cookies.clone());
+            }
+            if let Some(cp) = &hand.hibernated_checkpoint {
+                return Ok(cp.cookies.clone());
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    fn export_enclave_cookies(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let store = self.store.read().await;
+            let mut merged: Vec<CookieRecord> = Vec::new();
+            for hand in store.hands.values() {
+                if hand.summary.enclave != enclave || hand.summary.state.is_terminal() {
+                    continue;
+                }
+                let source = if !hand.cookies.is_empty() {
+                    hand.cookies.as_slice()
+                } else if let Some(cp) = &hand.hibernated_checkpoint {
+                    cp.cookies.as_slice()
+                } else {
+                    &[]
+                };
+                for cookie in source {
+                    if let Some(existing) = merged.iter_mut().find(|c| {
+                        c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+                    }) {
+                        existing.clone_from(cookie);
+                    } else {
+                        merged.push(cookie.clone());
+                    }
+                }
+            }
+            Ok(merged)
         })
     }
 

@@ -15,6 +15,7 @@ pub mod phase456;
 pub mod phase7_control;
 pub mod routes;
 pub mod scheduler;
+pub mod scripts;
 pub mod state;
 pub mod uds;
 pub mod v02_controls;
@@ -30,11 +31,11 @@ pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, 
 pub use live_backend::LiveChromiumBackend;
 pub use ota::{
     CheckpointedHandMeta, ConfigReloadRequest, ConfigReloadResponse, DEFAULT_GITHUB_RELEASE_URL,
-    HotUpgradeCheckpoint, OTA_MANIFEST_URL_ENV, OTA_PUBLIC_KEY_B64_ENV, OTA_TARGET_BINARY_ENV,
-    OtaApplyRequest, OtaApplyResponse, OtaChannel, OtaCheckRequest, OtaCheckResponse, OtaManager,
-    OtaManifest, OtaPlatformArtifact, OtaRollbackResponse, OtaStageRequest, OtaStageResponse,
-    OtaState, OtaStatusResponse, canonical_ota_signing_message, load_enclaves_from_dir,
-    verify_ota_ed25519_signature,
+    HotUpgradeCheckpoint, HotUpgradeRecoveryReport, OTA_MANIFEST_URL_ENV, OTA_PUBLIC_KEY_B64_ENV,
+    OTA_TARGET_BINARY_ENV, OtaApplyRequest, OtaApplyResponse, OtaAutoPolicy, OtaChannel,
+    OtaCheckRequest, OtaCheckResponse, OtaManager, OtaManifest, OtaPlatformArtifact,
+    OtaRollbackResponse, OtaStageRequest, OtaStageResponse, OtaState, OtaStatusResponse,
+    canonical_ota_signing_message, load_enclaves_from_dir, verify_ota_ed25519_signature,
 };
 pub use phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
@@ -60,12 +61,19 @@ pub use scheduler::{
     ServerClockCalibration, WatchActionStep, WatchCondition, WatchTaskState, WatchTrigger,
     calibrate_server_clock, extract_json_path,
 };
+pub use scripts::{
+    DeleteScriptResponse, PipelineStepTelemetry, ProtocolPipelineSpec, ProtocolPipelineStep,
+    ScriptHandoffAction, ScriptKind, ScriptManager, ScriptRecord, ScriptRunRequest,
+    ScriptRunResult, ScriptSource, ScriptSummary, UpsertScriptRequest, hmac_sha256_hex,
+    interpolate_template, redact_secrets, validate_pipeline_spec, validate_script_name,
+};
 pub use state::AppState;
 pub use uds::ListenTarget;
 pub use v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus, ScreencastQuery, ScreencastWireFrame, ValidatedHumanInput,
 };
+pub use ws::WS_HEARTBEAT_INTERVAL;
 
 use std::sync::Arc;
 
@@ -117,15 +125,7 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
                 Some(paths.enclaves_dir.clone()),
             )
             .with_shutdown_token(shutdown.clone());
-            let rehydrated = state.scheduler().rehydrate_from_disk().await?;
-            if rehydrated > 0 {
-                tracing::info!(rehydrated, "rehydrated persisted schedules from disk");
-            }
-            let scheduler = state.scheduler_arc();
-            let router = build_router(state);
-
-            let serve_result = uds::serve(target, router, shutdown).await;
-            scheduler.cancel_all().await;
+            let serve_result = boot_and_serve_state(state, target, shutdown).await;
             let _ = local.shutdown().await;
             serve_result?;
         }
@@ -149,15 +149,7 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
                 Some(paths.enclaves_dir.clone()),
             )
             .with_shutdown_token(shutdown.clone());
-            let rehydrated = state.scheduler().rehydrate_from_disk().await?;
-            if rehydrated > 0 {
-                tracing::info!(rehydrated, "rehydrated persisted schedules from disk");
-            }
-            let scheduler = state.scheduler_arc();
-            let router = build_router(state);
-
-            let serve_result = uds::serve(target, router, shutdown).await;
-            scheduler.cancel_all().await;
+            let serve_result = boot_and_serve_state(state, target, shutdown).await;
             live.shutdown().await;
             serve_result?;
         }
@@ -165,6 +157,35 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
 
     tracing::info!("sahasrad control plane stopped cleanly");
     Ok(())
+}
+
+async fn boot_and_serve_state(
+    state: AppState,
+    target: ListenTarget,
+    shutdown: CancellationToken,
+) -> SahasraResult<()> {
+    if let Some(report) = state.ota().recover_from_hot_upgrade_checkpoint().await? {
+        tracing::info!(
+            from_version = %report.from_version,
+            to_version = %report.to_version,
+            hands_restored = report.hands_restored,
+            hands_failed = report.hands_failed,
+            schedules_restored = report.schedules_restored,
+            "recovered state from hot-upgrade checkpoint"
+        );
+    }
+    let rehydrated = state.scheduler().rehydrate_from_disk().await?;
+    if rehydrated > 0 {
+        tracing::info!(rehydrated, "rehydrated persisted schedules from disk");
+    }
+    let ota_loop = state.ota().start_auto_update_loop(shutdown.clone());
+    let scheduler = state.scheduler_arc();
+    let router = build_router(state);
+
+    let serve_result = uds::serve(target, router, shutdown).await;
+    let _ = ota_loop.await;
+    scheduler.cancel_all().await;
+    serve_result
 }
 
 fn resolve_paths(args: &CliArgs) -> SahasraResult<SahasraPaths> {

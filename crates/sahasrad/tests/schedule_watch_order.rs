@@ -3,6 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -99,6 +100,9 @@ async fn simulated_at_countdown_manual_trigger_payment_handoff_and_cancel() {
         calibrate_server_clock: false,
         protocol_probe: None,
         protocol_action: None,
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(
@@ -270,6 +274,9 @@ async fn live_chromium_eco_restock_watch_upgrades_to_full_clicks_buy_and_waits_f
         calibrate_server_clock: false,
         protocol_probe: None,
         protocol_action: None,
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(
@@ -389,6 +396,9 @@ async fn live_chromium_captcha_guard_halts_and_resumes_after_human_verification(
         calibrate_server_clock: false,
         protocol_probe: None,
         protocol_action: None,
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(

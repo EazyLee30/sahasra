@@ -2,7 +2,7 @@
 //! Payment Handoff engine for `sahasrad`.
 //!
 //! Provides daemon-managed countdown (`at` + pre-warming) and condition-watching (`poll`)
-//! workflows across three [`ExecutionProfile`] tiers built strictly around
+//! workflows across four [`ExecutionProfile`] tiers built strictly around
 //! **human-in-the-loop safety**:
 //!
 //! - **`standard_browser`**: low-memory `EngineMode::Eco` watching (~2 MiB) or `At` pre-warming,
@@ -53,6 +53,10 @@ use tokio::sync::{Notify, RwLock, watch};
 use crate::backend::{ControlPlaneBackend, NavigateAction, NavigateRequest, ResumeRequest};
 use crate::integrations::NetPolicyGuard;
 use crate::phase456::MigrateRequest;
+use crate::scripts::{
+    ProtocolPipelineSpec, ScriptHandoffAction, ScriptKind, ScriptManager, ScriptRunRequest,
+    validate_pipeline_spec, validate_script_name,
+};
 
 /// Minimum allowed polling interval (500 ms) to prevent abusive rapid-fire request loops.
 pub const MIN_POLL_INTERVAL_MS: u64 = 500;
@@ -126,6 +130,11 @@ pub enum ExecutionProfile {
     /// in single-digit milliseconds, transfers cookies and `checkout_url` into the pre-warmed Full
     /// Chromium Hand, and hands off via `Takeover`.
     HybridProtocol,
+    /// Zero-browser script or multi-step protocol pipeline profile: consumes 0 Chromium processes
+    /// during `Scheduled` / `Watching` phases, supports server-clock calibration and
+    /// `protocol_probe`, executes via [`ScriptManager`] at trigger time, and materializes a browser
+    /// Hand only when `HandoffPayment` or `HaltVerification` requires human takeover.
+    ScriptPipeline,
 }
 
 /// Declarative HTTP probe configuration used by [`ExecutionProfile::HybridProtocol`] during `Poll`.
@@ -328,6 +337,12 @@ pub struct CreateScheduleRequest {
     pub protocol_probe: Option<ProtocolProbeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_action: Option<ProtocolActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_pipeline: Option<ProtocolPipelineSpec>,
+    #[serde(default)]
+    pub script_vars: BTreeMap<String, String>,
 }
 
 /// Request payload for `POST /v1/schedules/{id}/complete`.
@@ -419,6 +434,12 @@ struct ValidatedScheduleSpec {
     protocol_probe: Option<ProtocolProbeSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol_action: Option<ProtocolActionSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    script_pipeline: Option<ProtocolPipelineSpec>,
+    #[serde(default)]
+    script_vars: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -439,6 +460,7 @@ struct PersistedSchedulesFile {
 
 struct ScheduleRuntimeCtx {
     backend: Arc<dyn ControlPlaneBackend>,
+    scripts: Arc<ScriptManager>,
     http_client: ScheduleHttpClient,
     tasks: Arc<RwLock<BTreeMap<String, Arc<ManagedScheduleEntry>>>>,
     next_seq: Arc<AtomicU64>,
@@ -458,6 +480,7 @@ impl ScheduleRuntimeCtx {
 /// Daemon-wide supervisor managing active scheduled watch-and-order background tasks.
 pub struct ScheduleManager {
     backend: Arc<dyn ControlPlaneBackend>,
+    scripts: Arc<ScriptManager>,
     http_client: ScheduleHttpClient,
     next_seq: Arc<AtomicU64>,
     tasks: Arc<RwLock<BTreeMap<String, Arc<ManagedScheduleEntry>>>>,
@@ -487,13 +510,25 @@ impl ScheduleManager {
 
     fn build(backend: Arc<dyn ControlPlaneBackend>, state_path: Option<PathBuf>) -> Self {
         let http_client = build_keepalive_http_client();
+        let scripts_dir = state_path.as_deref().and_then(Path::parent).map_or_else(
+            || std::env::temp_dir().join(format!("sahasra-scripts-{}", std::process::id())),
+            |parent| parent.join("scripts"),
+        );
+        let scripts = Arc::new(ScriptManager::new(Arc::clone(&backend), scripts_dir));
         Self {
             backend,
+            scripts,
             http_client,
             next_seq: Arc::new(AtomicU64::new(0)),
             tasks: Arc::new(RwLock::new(BTreeMap::new())),
             state_path,
         }
+    }
+
+    /// Attaches a shared [`ScriptManager`] used by [`ExecutionProfile::ScriptPipeline`] schedules.
+    pub fn with_scripts(mut self, scripts: Arc<ScriptManager>) -> Self {
+        self.scripts = scripts;
+        self
     }
 
     /// Returns the configured schedule persistence file path, if enabled.
@@ -504,6 +539,7 @@ impl ScheduleManager {
     fn runtime_ctx(&self) -> Arc<ScheduleRuntimeCtx> {
         Arc::new(ScheduleRuntimeCtx {
             backend: Arc::clone(&self.backend),
+            scripts: Arc::clone(&self.scripts),
             http_client: self.http_client.clone(),
             tasks: Arc::clone(&self.tasks),
             next_seq: Arc::clone(&self.next_seq),
@@ -1005,6 +1041,12 @@ fn validate_schedule_request(req: CreateScheduleRequest) -> SahasraResult<Valida
         }
     }
 
+    let script_name = validate_schedule_script_fields(
+        req.execution_profile,
+        req.script_name.as_deref(),
+        req.script_pipeline.as_ref(),
+    )?;
+
     let captcha_guard_keywords = if req.captcha_guard_keywords.is_empty() {
         DEFAULT_CAPTCHA_GUARD_KEYWORDS
             .iter()
@@ -1019,8 +1061,10 @@ fn validate_schedule_request(req: CreateScheduleRequest) -> SahasraResult<Valida
     };
 
     let calibrate_server_clock = req.calibrate_server_clock
-        || (matches!(req.execution_profile, ExecutionProfile::HybridProtocol)
-            && matches!(req.trigger, WatchTrigger::At { .. }));
+        || (matches!(
+            req.execution_profile,
+            ExecutionProfile::HybridProtocol | ExecutionProfile::ScriptPipeline
+        ) && matches!(req.trigger, WatchTrigger::At { .. }));
 
     Ok(ValidatedScheduleSpec {
         name: name.to_owned(),
@@ -1036,7 +1080,34 @@ fn validate_schedule_request(req: CreateScheduleRequest) -> SahasraResult<Valida
         calibrate_server_clock,
         protocol_probe: req.protocol_probe,
         protocol_action: req.protocol_action,
+        script_name,
+        script_pipeline: req.script_pipeline,
+        script_vars: req.script_vars,
     })
+}
+
+fn validate_schedule_script_fields(
+    profile: ExecutionProfile,
+    raw_name: Option<&str>,
+    pipeline: Option<&ProtocolPipelineSpec>,
+) -> SahasraResult<Option<String>> {
+    let script_name = raw_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    if let Some(ref sname) = script_name {
+        validate_script_name(sname)?;
+    }
+    if let Some(spec) = pipeline {
+        validate_pipeline_spec(spec)?;
+    }
+    if profile == ExecutionProfile::ScriptPipeline && script_name.is_none() && pipeline.is_none() {
+        return Err(SahasraError::InvalidConfig(
+            "execution_profile `script_pipeline` requires `script_name` or `script_pipeline`"
+                .to_owned(),
+        ));
+    }
+    Ok(script_name)
 }
 
 fn validate_http_url(label: &str, url: &str) -> SahasraResult<()> {
@@ -1244,6 +1315,12 @@ async fn run_schedule_lifecycle(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     match entry.spec.execution_profile {
+        ExecutionProfile::ScriptPipeline => {
+            if let Err(err) = run_script_pipeline_lifecycle(&ctx, &entry, &mut cancel_rx).await {
+                mark_failed(&ctx, &entry, &err.to_string()).await;
+            }
+            return;
+        }
         ExecutionProfile::HybridProtocol => {
             if let Err(err) = run_hybrid_protocol_lifecycle(&ctx, &entry, &mut cancel_rx).await {
                 mark_failed(&ctx, &entry, &err.to_string()).await;
@@ -1497,7 +1574,7 @@ async fn execute_protocol_http_request(
     })
 }
 
-fn detect_protocol_challenge(
+pub(crate) fn detect_protocol_challenge(
     status: u16,
     headers: &[(String, String)],
     body_text: &str,
@@ -1510,7 +1587,7 @@ fn detect_protocol_challenge(
         }
         if matches!(
             name.as_str(),
-            "x-captcha-required" | "x-bot-challenge" | "x-waf-challenge"
+            "x-captcha" | "x-captcha-required" | "x-bot-challenge" | "x-waf-challenge"
         ) && !lower_val.is_empty()
             && lower_val != "false"
             && lower_val != "0"
@@ -1622,7 +1699,10 @@ fn evaluate_protocol_probe_match(resp: &ProtocolHttpResponse, spec: &ProtocolPro
     true
 }
 
-fn parse_set_cookie_headers(request_url: &str, set_cookies: &[String]) -> Vec<CookieRecord> {
+pub(crate) fn parse_set_cookie_headers(
+    request_url: &str,
+    set_cookies: &[String],
+) -> Vec<CookieRecord> {
     let default_domain = NetPolicyGuard::parse_url_host_port(request_url)
         .map(|(host, _)| host)
         .unwrap_or_default();
@@ -1700,7 +1780,7 @@ fn parse_set_cookie_headers(request_url: &str, set_cookies: &[String]) -> Vec<Co
     out
 }
 
-fn resolve_relative_url(base_url: &str, candidate: &str) -> String {
+pub(crate) fn resolve_relative_url(base_url: &str, candidate: &str) -> String {
     let trimmed = candidate.trim();
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         return trimmed.to_owned();
@@ -1719,6 +1799,234 @@ fn resolve_relative_url(base_url: &str, candidate: &str) -> String {
         return format!("{scheme}://{authority}{trimmed}");
     }
     format!("{scheme}://{authority}/{trimmed}")
+}
+
+enum ScriptDispatchOutcome {
+    Settled,
+    Retry(u32),
+}
+
+async fn run_script_pipeline_lifecycle(
+    ctx: &Arc<ScheduleRuntimeCtx>,
+    entry: &Arc<ManagedScheduleEntry>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> SahasraResult<()> {
+    let calibration_url = entry
+        .spec
+        .protocol_probe
+        .as_ref()
+        .map_or(entry.spec.url.as_str(), |p| p.url.as_str())
+        .to_owned();
+
+    let calibration = if entry.spec.calibrate_server_clock {
+        try_record_clock_calibration(ctx, entry, &calibration_url, None, true).await?
+    } else {
+        None
+    };
+
+    match entry.spec.trigger.clone() {
+        WatchTrigger::At { run_at, .. } => {
+            let calibrated_run_at = apply_clock_calibration_to_target(
+                run_at,
+                calibration.and_then(|c| c.clock_offset_ms),
+            );
+            // Zero-browser countdown: never pre-warms or spawns Chromium while waiting.
+            if wait_until_or_trigger(calibrated_run_at, cancel_rx, &entry.trigger_now).await
+                == WaitOutcome::Cancelled
+            {
+                return Ok(());
+            }
+            match dispatch_script_pipeline_once(ctx, entry, cancel_rx).await? {
+                ScriptDispatchOutcome::Settled => Ok(()),
+                ScriptDispatchOutcome::Retry(_) => Err(SahasraError::ProtocolError(format!(
+                    "script pipeline `{}` requested retry on one-shot At trigger",
+                    entry.spec.name
+                ))),
+            }
+        }
+        WatchTrigger::Poll {
+            interval_ms,
+            max_attempts,
+            ..
+        } => {
+            if let Some(probe_spec) = entry.spec.protocol_probe.clone() {
+                if run_hybrid_protocol_poll_probe(
+                    ctx,
+                    entry,
+                    &probe_spec,
+                    interval_ms,
+                    max_attempts,
+                    cancel_rx,
+                )
+                .await?
+                .is_none()
+                {
+                    return Ok(());
+                }
+                if *cancel_rx.borrow() {
+                    return Ok(());
+                }
+                match dispatch_script_pipeline_once(ctx, entry, cancel_rx).await? {
+                    ScriptDispatchOutcome::Settled => Ok(()),
+                    ScriptDispatchOutcome::Retry(_) => Err(SahasraError::ProtocolError(format!(
+                        "script pipeline `{}` requested retry after protocol_probe match",
+                        entry.spec.name
+                    ))),
+                }
+            } else {
+                let interval = Duration::from_millis(interval_ms.max(MIN_POLL_INTERVAL_MS));
+                loop {
+                    if *cancel_rx.borrow() {
+                        return Ok(());
+                    }
+                    match dispatch_script_pipeline_once(ctx, entry, cancel_rx).await? {
+                        ScriptDispatchOutcome::Settled => return Ok(()),
+                        ScriptDispatchOutcome::Retry(attempt) => {
+                            if let Some(limit) = max_attempts
+                                && attempt >= limit
+                            {
+                                return Err(SahasraError::Internal(format!(
+                                    "script pipeline `{}` did not settle after {attempt} attempt(s)",
+                                    entry.spec.name
+                                )));
+                            }
+                            tokio::select! {
+                                biased;
+                                _ = cancel_rx.changed() => {
+                                    if *cancel_rx.borrow() {
+                                        return Ok(());
+                                    }
+                                }
+                                () = entry.trigger_now.notified() => {}
+                                () = tokio::time::sleep(interval) => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch_script_pipeline_once(
+    ctx: &Arc<ScheduleRuntimeCtx>,
+    entry: &Arc<ManagedScheduleEntry>,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> SahasraResult<ScriptDispatchOutcome> {
+    let dispatch_start = Instant::now();
+    update_state(
+        entry,
+        WatchTaskState::Executing,
+        "executing zero-browser script pipeline",
+    )
+    .await;
+    let attempt = increment_attempt(entry).await;
+
+    let run_req = ScriptRunRequest {
+        script_name: entry.spec.script_name.clone(),
+        kind: entry
+            .spec
+            .script_pipeline
+            .as_ref()
+            .map(|_| ScriptKind::ProtocolPipeline),
+        content: None,
+        pipeline: entry.spec.script_pipeline.clone(),
+        enclave: Some(entry.spec.enclave.clone()),
+        source_hand_id: entry.spec.existing_hand_id.clone(),
+        vars: entry.spec.script_vars.clone(),
+        timeout_ms: None,
+        materialize_browser_on_handoff: None,
+        notify_desktop: Some(entry.spec.notify_desktop),
+    };
+
+    let result = ctx.scripts.run_script(run_req).await?;
+    let dispatch_latency_ms =
+        u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+    apply_script_handoff_outcome(ctx, entry, result, attempt, dispatch_latency_ms, cancel_rx).await
+}
+
+async fn apply_script_handoff_outcome(
+    ctx: &Arc<ScheduleRuntimeCtx>,
+    entry: &Arc<ManagedScheduleEntry>,
+    result: crate::scripts::ScriptRunResult,
+    attempt: u32,
+    dispatch_latency_ms: u64,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> SahasraResult<ScriptDispatchOutcome> {
+    if result.handoff_action == ScriptHandoffAction::Done && !result.ok {
+        return Err(SahasraError::ProtocolError(
+            result
+                .error
+                .unwrap_or_else(|| "script pipeline failed".to_owned()),
+        ));
+    }
+
+    let (next_state, message, wait_verification) = match result.handoff_action {
+        ScriptHandoffAction::HandoffPayment => (
+            WatchTaskState::WaitingHumanPayment,
+            format!(
+                "Script pipeline `{}` reached checkout — waiting for human review & payment",
+                entry.spec.name
+            ),
+            false,
+        ),
+        ScriptHandoffAction::HaltVerification => (
+            WatchTaskState::WaitingHumanVerification,
+            result.error.unwrap_or_else(|| {
+                format!(
+                    "Script pipeline `{}` halted fail-closed for human verification",
+                    entry.spec.name
+                )
+            }),
+            true,
+        ),
+        ScriptHandoffAction::Done => (
+            WatchTaskState::Completed,
+            format!(
+                "Script pipeline `{}` completed on attempt #{attempt}",
+                entry.spec.name
+            ),
+            false,
+        ),
+        ScriptHandoffAction::Retry => (
+            WatchTaskState::Watching,
+            format!("attempt #{attempt}: script pipeline requested retry"),
+            false,
+        ),
+    };
+
+    {
+        let mut summary = entry.summary.write().await;
+        summary.state = next_state;
+        summary.trigger_dispatch_latency_ms = Some(dispatch_latency_ms);
+        summary.order_id = result.order_id;
+        summary.checkout_url = result.checkout_url;
+        if result.hand_id.is_some() {
+            summary.hand_id = result.hand_id;
+        }
+        if result.takeover_token.is_some() {
+            summary.takeover_token = result.takeover_token;
+        }
+        if next_state != WatchTaskState::Watching {
+            summary.countdown_secs = None;
+        }
+        summary.last_message = Some(message);
+        summary.updated_at = Utc::now();
+    }
+
+    if result.handoff_action == ScriptHandoffAction::Retry {
+        return Ok(ScriptDispatchOutcome::Retry(attempt));
+    }
+
+    ctx.persist_best_effort().await;
+    if wait_verification {
+        tokio::select! {
+            biased;
+            _ = cancel_rx.changed() => {}
+            () = entry.resume_notify.notified() => {}
+        }
+    }
+    Ok(ScriptDispatchOutcome::Settled)
 }
 
 async fn run_hybrid_protocol_lifecycle(
@@ -2919,7 +3227,7 @@ fn find_matching_node<'a>(
     })
 }
 
-async fn dispatch_desktop_notification(title: &str, message: &str) {
+pub(crate) async fn dispatch_desktop_notification(title: &str, message: &str) {
     #[cfg(target_os = "macos")]
     {
         let clean_title = sanitize_notification_text(title);
@@ -3048,6 +3356,9 @@ mod tests {
             calibrate_server_clock: false,
             protocol_probe: None,
             protocol_action: None,
+            script_name: None,
+            script_pipeline: None,
+            script_vars: BTreeMap::new(),
         };
         let err = validate_schedule_request(req).expect_err("expected <500ms poll rejection");
         assert!(err.to_string().contains("500"));

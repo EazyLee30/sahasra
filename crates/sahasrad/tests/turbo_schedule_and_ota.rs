@@ -196,6 +196,9 @@ async fn hybrid_protocol_clock_calibrated_countdown_and_instant_checkout_handoff
             expected_status_min: 200,
             expected_status_max: 299,
         }),
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(
@@ -355,6 +358,9 @@ async fn hybrid_protocol_captcha_or_403_halts_fail_closed_into_human_verificatio
             expected_status_min: 200,
             expected_status_max: 299,
         }),
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, env) = call_json::<ScheduleTaskSummary>(
@@ -420,6 +426,9 @@ async fn hybrid_protocol_captcha_or_403_halts_fail_closed_into_human_verificatio
             expected_status_min: 200,
             expected_status_max: 299,
         }),
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status_kw, env_kw) = call_json::<ScheduleTaskSummary>(
@@ -545,6 +554,9 @@ async fn hybrid_protocol_poll_honors_etag_304_retry_after_and_enclave_allowlist(
             expected_status_min: 200,
             expected_status_max: 299,
         }),
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
     let (_, blocked_env) = call_json::<ScheduleTaskSummary>(
         &router,
@@ -610,6 +622,9 @@ async fn hybrid_protocol_poll_honors_etag_304_retry_after_and_enclave_allowlist(
             expected_status_min: 200,
             expected_status_max: 299,
         }),
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let started = Instant::now();
@@ -678,6 +693,9 @@ async fn schedule_persists_to_disk_and_rehydrates_across_manager_restart() {
             calibrate_server_clock: false,
             protocol_probe: None,
             protocol_action: None,
+            script_name: None,
+            script_pipeline: None,
+            script_vars: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -725,6 +743,9 @@ async fn schedule_persists_to_disk_and_rehydrates_across_manager_restart() {
             calibrate_server_clock: false,
             protocol_probe: None,
             protocol_action: None,
+            script_name: None,
+            script_pipeline: None,
+            script_vars: BTreeMap::new(),
         })
         .await
         .unwrap();
@@ -1107,6 +1128,9 @@ async fn turbo_browser_pre_resolves_handle_and_dispatches_on_calibrated_trigger(
         calibrate_server_clock: false,
         protocol_probe: None,
         protocol_action: None,
+        script_name: None,
+        script_pipeline: None,
+        script_vars: BTreeMap::new(),
     };
 
     let (status, env) = call_json::<ScheduleTaskSummary>(

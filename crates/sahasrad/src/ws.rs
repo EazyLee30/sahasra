@@ -1,15 +1,22 @@
 //! Live WebSocket stream handlers for `sahasrad` (`/v1/events` and `/v1/hands/{id}/stream`).
 
+use std::time::Duration;
+
+use axum::body::Bytes;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use sahasra_core::{DaemonEvent, HandId, SahasraError};
 use tokio::sync::{broadcast, mpsc};
+use tokio::time::{Instant, MissedTickBehavior, interval_at};
 
 use crate::error::ApiError;
 use crate::state::AppState;
 use crate::v02_controls::{ScreencastQuery, ScreencastWireFrame};
+
+/// Heartbeat `Ping` interval for WebSocket streams so desktop/SDK clients detect hot-swaps fast.
+pub const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
 /// Upgrades `GET /v1/events` into a live WebSocket stream broadcasting [`DaemonEvent`] JSON frames.
 ///
@@ -63,8 +70,24 @@ async fn handle_screencast_socket(
         "websocket subscriber connected to hand screencast stream"
     );
 
+    let mut heartbeat = interval_at(
+        Instant::now() + WS_HEARTBEAT_INTERVAL,
+        WS_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if let Err(err) = socket.send(Message::Ping(Bytes::new())).await {
+                    tracing::debug!(
+                        %err,
+                        "websocket heartbeat ping failed; closing hand screencast stream"
+                    );
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             maybe_frame = rx.recv() => {
                 if let Some(mut frame) = maybe_frame {
                     frame.fps_target = fps_target;
@@ -129,8 +152,24 @@ async fn handle_screencast_socket(
 async fn handle_event_socket(mut socket: WebSocket, mut rx: broadcast::Receiver<DaemonEvent>) {
     tracing::debug!("websocket subscriber connected to /v1/events");
 
+    let mut heartbeat = interval_at(
+        Instant::now() + WS_HEARTBEAT_INTERVAL,
+        WS_HEARTBEAT_INTERVAL,
+    );
+    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+
     loop {
         tokio::select! {
+            _ = heartbeat.tick() => {
+                if let Err(err) = socket.send(Message::Ping(Bytes::new())).await {
+                    tracing::debug!(
+                        %err,
+                        "websocket heartbeat ping failed; closing /v1/events stream"
+                    );
+                    let _ = socket.send(Message::Close(None)).await;
+                    break;
+                }
+            }
             evt = rx.recv() => {
                 match evt {
                     Ok(event) => {

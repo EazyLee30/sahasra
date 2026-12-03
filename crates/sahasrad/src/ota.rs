@@ -38,14 +38,16 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
-    EnclaveConfig, EngineMode, GlobalConfig, HandId, HandState, InteractionMode, SahasraError,
-    SahasraResult, ct_eq, sha256_hex,
+    CreateHandRequest, EnclaveConfig, EngineMode, GlobalConfig, HandId, HandState, InteractionMode,
+    SahasraError, SahasraResult, ct_eq, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Notify, RwLock};
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{ControlPlaneBackend, HandListFilter};
 use crate::scheduler::{ScheduleManager, ScheduleTaskSummary};
+use crate::scripts::ScriptManager;
 
 /// Default GitHub Releases API URL used when neither `manifest_url` nor
 /// `SAHASRA_OTA_MANIFEST_URL` is configured.
@@ -65,6 +67,15 @@ const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const DEFAULT_CHECK_INTERVAL_SECS: u64 = 3_600;
+const MIN_CHECK_INTERVAL_SECS: u64 = 300;
+const HOT_UPGRADE_CHECKPOINT_FILE: &str = "hot_upgrade_checkpoint.json";
+const LAST_RECOVERY_FILE: &str = "last_recovery.json";
+const OTA_POLICY_FILE: &str = "ota_policy.json";
+
+const fn default_check_interval_secs() -> u64 {
+    DEFAULT_CHECK_INTERVAL_SECS
+}
 
 type OtaHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
@@ -163,6 +174,54 @@ pub struct OtaStatusResponse {
     pub last_checked_at: Option<DateTime<Utc>>,
     pub last_error: Option<String>,
     pub hot_reloads_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recovery: Option<HotUpgradeRecoveryReport>,
+}
+
+/// Summary of state restored on daemon startup from `<ota_dir>/hot_upgrade_checkpoint.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotUpgradeRecoveryReport {
+    pub recovered: bool,
+    pub from_version: String,
+    pub to_version: String,
+    pub hands_restored: usize,
+    pub hands_failed: usize,
+    pub schedules_restored: usize,
+    pub recovered_at: DateTime<Utc>,
+}
+
+/// Persisted background auto-OTA update policy managed via `/v1/system/update/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct OtaAutoPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_check_interval_secs")]
+    pub check_interval_secs: u64,
+    #[serde(default = "default_true")]
+    pub auto_stage: bool,
+    #[serde(default)]
+    pub auto_apply_when_idle: bool,
+    #[serde(default)]
+    pub channel: OtaChannel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_ed25519_signature: bool,
+}
+
+impl Default for OtaAutoPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            check_interval_secs: DEFAULT_CHECK_INTERVAL_SECS,
+            auto_stage: true,
+            auto_apply_when_idle: false,
+            channel: OtaChannel::Stable,
+            manifest_url: None,
+            require_ed25519_signature: true,
+        }
+    }
 }
 
 /// Request payload for `POST /v1/system/update/check`.
@@ -278,6 +337,8 @@ pub struct ConfigReloadResponse {
     pub max_ram_mb: u64,
     pub max_concurrent_hands: usize,
     pub enclaves_loaded: usize,
+    #[serde(default)]
+    pub scripts_loaded: usize,
     pub reload_count: u64,
     pub active_hands_preserved: usize,
     pub reloaded_at: DateTime<Utc>,
@@ -287,6 +348,8 @@ pub struct ConfigReloadResponse {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckpointedHandMeta {
     pub hand_id: HandId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub enclave: String,
     pub url: Option<String>,
     pub engine_mode: EngineMode,
@@ -321,6 +384,7 @@ struct OtaInnerState {
     previous_binary_path: Option<PathBuf>,
     last_checked_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
+    last_recovery: Option<HotUpgradeRecoveryReport>,
 }
 
 impl Default for OtaInnerState {
@@ -341,6 +405,7 @@ impl Default for OtaInnerState {
             previous_binary_path: None,
             last_checked_at: None,
             last_error: None,
+            last_recovery: None,
         }
     }
 }
@@ -350,6 +415,7 @@ impl Default for OtaInnerState {
 pub struct OtaManager {
     backend: Arc<dyn ControlPlaneBackend>,
     scheduler: Arc<ScheduleManager>,
+    scripts: Option<Arc<ScriptManager>>,
     http_client: OtaHttpClient,
     ota_dir: PathBuf,
     default_config_path: Option<PathBuf>,
@@ -357,9 +423,12 @@ pub struct OtaManager {
     target_binary_override: Option<PathBuf>,
     trusted_public_key_b64: Option<String>,
     inner: RwLock<OtaInnerState>,
+    auto_policy: RwLock<OtaAutoPolicy>,
+    policy_notify: Arc<Notify>,
     hot_reloads_count: AtomicU64,
     temp_seq: AtomicU64,
     idle_watcher_running: AtomicBool,
+    auto_loop_running: AtomicBool,
 }
 
 impl std::fmt::Debug for OtaManager {
@@ -398,20 +467,331 @@ impl OtaManager {
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
+        let loaded_policy = load_policy_from_disk(&ota_dir);
+        let loaded_recovery = load_last_recovery_from_disk(&ota_dir);
+        let initial_inner = OtaInnerState {
+            channel: loaded_policy.channel,
+            last_recovery: loaded_recovery,
+            ..OtaInnerState::default()
+        };
         Self {
             backend,
             scheduler,
+            scripts: None,
             http_client,
             ota_dir,
             default_config_path: None,
             default_enclaves_dir: None,
             target_binary_override,
             trusted_public_key_b64,
-            inner: RwLock::new(OtaInnerState::default()),
+            inner: RwLock::new(initial_inner),
+            auto_policy: RwLock::new(loaded_policy),
+            policy_notify: Arc::new(Notify::new()),
             hot_reloads_count: AtomicU64::new(0),
             temp_seq: AtomicU64::new(0),
             idle_watcher_running: AtomicBool::new(false),
+            auto_loop_running: AtomicBool::new(false),
         }
+    }
+
+    /// Attaches a shared [`ScriptManager`] so `POST /v1/system/reload` also hot-reloads user scripts.
+    pub fn with_scripts(mut self, scripts: Arc<ScriptManager>) -> Self {
+        self.scripts = Some(scripts);
+        self
+    }
+
+    /// Returns the persisted background auto-OTA policy.
+    pub async fn policy(&self) -> OtaAutoPolicy {
+        self.auto_policy.read().await.clone()
+    }
+
+    /// Validates, atomically persists to `<ota_dir>/ota_policy.json`, and activates a new
+    /// [`OtaAutoPolicy`].
+    pub async fn update_policy(&self, mut policy: OtaAutoPolicy) -> SahasraResult<OtaAutoPolicy> {
+        policy.check_interval_secs = policy.check_interval_secs.max(MIN_CHECK_INTERVAL_SECS);
+        policy.manifest_url = policy
+            .manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToOwned::to_owned);
+        if let Some(ref url) = policy.manifest_url
+            && !(url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("file://"))
+        {
+            return Err(SahasraError::InvalidConfig(format!(
+                "invalid OTA policy manifest_url `{url}`; expected http://, https://, or file://"
+            )));
+        }
+
+        let encoded = serde_json::to_vec_pretty(&policy).map_err(|err| {
+            SahasraError::Internal(format!("failed to serialize OTA policy: {err}"))
+        })?;
+        let policy_path = self.ota_dir.join(OTA_POLICY_FILE);
+        tokio::task::spawn_blocking(move || atomic_write_file(&policy_path, &encoded))
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!("OTA policy write join error: {err}"))
+            })??;
+
+        {
+            *self.auto_policy.write().await = policy.clone();
+            self.inner.write().await.channel = policy.channel;
+        }
+        self.policy_notify.notify_one();
+
+        let default_enclave = self.backend.current_config().default_enclave;
+        let _ = self
+            .backend
+            .record_system_audit(
+                "system.ota.policy.update".to_owned(),
+                default_enclave,
+                serde_json::json!({
+                    "enabled": policy.enabled,
+                    "check_interval_secs": policy.check_interval_secs,
+                    "auto_stage": policy.auto_stage,
+                    "auto_apply_when_idle": policy.auto_apply_when_idle,
+                    "channel": policy.channel,
+                    "require_ed25519_signature": policy.require_ed25519_signature,
+                }),
+            )
+            .await;
+
+        Ok(policy)
+    }
+
+    /// Spawns a cancellation-safe background loop checking, optionally staging (enforcing
+    /// Ed25519 signature verification fail-closed when `require_ed25519_signature == true`), and
+    /// optionally idle-applying updates according to [`OtaAutoPolicy`].
+    pub fn start_auto_update_loop(
+        self: &Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            if manager
+                .auto_loop_running
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            loop {
+                let policy = manager.policy().await;
+                let interval =
+                    Duration::from_secs(policy.check_interval_secs.max(MIN_CHECK_INTERVAL_SECS));
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {
+                        break;
+                    }
+                    () = manager.policy_notify.notified() => {}
+                    () = tokio::time::sleep(interval) => {
+                        if let Err(err) = manager.run_auto_update_tick().await {
+                            tracing::warn!(error = %err, "background auto-OTA tick failed");
+                        }
+                    }
+                }
+            }
+            manager.auto_loop_running.store(false, Ordering::SeqCst);
+        })
+    }
+
+    /// Executes a single background auto-OTA check/stage/apply cycle honoring [`OtaAutoPolicy`].
+    ///
+    /// Returns `Ok(true)` when a newer update was detected (and processed per policy), or
+    /// `Ok(false)` when auto-OTA is disabled or no newer version is available.
+    pub async fn run_auto_update_tick(self: &Arc<Self>) -> SahasraResult<bool> {
+        let policy = self.policy().await;
+        if !policy.enabled {
+            return Ok(false);
+        }
+
+        let check_resp = self
+            .check(OtaCheckRequest {
+                channel: Some(policy.channel),
+                manifest_url: policy.manifest_url.clone(),
+            })
+            .await?;
+
+        if !check_resp.update_available {
+            return Ok(false);
+        }
+
+        if !policy.auto_stage {
+            return Ok(true);
+        }
+
+        if policy.require_ed25519_signature {
+            if self.trusted_public_key_b64.is_none() {
+                let err = SahasraError::PolicyDenied(
+                    "auto-OTA fail-closed: require_ed25519_signature is enabled but no trusted public key is configured"
+                        .to_owned(),
+                );
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::Error;
+                inner.last_error = Some(err.to_string());
+                return Err(err);
+            }
+            if check_resp
+                .signature_b64
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+            {
+                let err = SahasraError::PolicyDenied(
+                    "auto-OTA fail-closed: update manifest is missing required Ed25519 signature"
+                        .to_owned(),
+                );
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::Error;
+                inner.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        }
+
+        let staged = self
+            .stage(OtaStageRequest {
+                version: Some(check_resp.latest_version),
+                artifact_url: check_resp.artifact_url,
+                sha256: check_resp.sha256,
+                signature_b64: check_resp.signature_b64,
+                manifest_url: policy.manifest_url,
+                public_key_b64: None,
+            })
+            .await?;
+
+        if policy.require_ed25519_signature && !staged.signature_verified {
+            return Err(SahasraError::PolicyDenied(
+                "auto-OTA fail-closed: staged artifact failed Ed25519 signature verification"
+                    .to_owned(),
+            ));
+        }
+
+        if policy.auto_apply_when_idle {
+            let _ = self
+                .apply(OtaApplyRequest {
+                    defer_while_busy: true,
+                    force: false,
+                    dry_run: false,
+                })
+                .await?;
+        }
+
+        Ok(true)
+    }
+
+    /// Recovers active Hands and schedules from `<ota_dir>/hot_upgrade_checkpoint.json` on
+    /// startup, persists `<ota_dir>/last_recovery.json`, removes the consumed checkpoint file for
+    /// strict idempotency, and records a `system.ota.recover` audit event.
+    pub async fn recover_from_hot_upgrade_checkpoint(
+        &self,
+    ) -> SahasraResult<Option<HotUpgradeRecoveryReport>> {
+        let checkpoint_path = self.ota_dir.join(HOT_UPGRADE_CHECKPOINT_FILE);
+        if !checkpoint_path.exists() {
+            return Ok(None);
+        }
+
+        let raw = tokio::fs::read_to_string(&checkpoint_path)
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to read hot-upgrade checkpoint `{}`: {err}",
+                    checkpoint_path.display()
+                ))
+            })?;
+        let checkpoint: HotUpgradeCheckpoint = serde_json::from_str(&raw).map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to parse hot-upgrade checkpoint `{}`: {err}",
+                checkpoint_path.display()
+            ))
+        })?;
+
+        let (hands_restored, hands_failed) =
+            self.restore_checkpointed_hands(&checkpoint.hands).await;
+
+        let rehydrated = self.scheduler.rehydrate_from_disk().await.unwrap_or(0);
+        let schedules_restored = if rehydrated > 0 {
+            rehydrated
+        } else {
+            self.scheduler
+                .list_schedules()
+                .await
+                .iter()
+                .filter(|s| !s.state.is_terminal())
+                .count()
+                .min(checkpoint.schedules.len())
+        };
+
+        let report = HotUpgradeRecoveryReport {
+            recovered: true,
+            from_version: checkpoint.from_version,
+            to_version: checkpoint.to_version,
+            hands_restored,
+            hands_failed,
+            schedules_restored,
+            recovered_at: Utc::now(),
+        };
+
+        persist_recovery_and_remove_checkpoint(&self.ota_dir, &checkpoint_path, &report).await?;
+        self.inner.write().await.last_recovery = Some(report.clone());
+
+        let default_enclave = self.backend.current_config().default_enclave;
+        let _ = self
+            .backend
+            .record_system_audit(
+                "system.ota.recover".to_owned(),
+                default_enclave,
+                serde_json::json!({
+                    "from_version": report.from_version,
+                    "to_version": report.to_version,
+                    "hands_restored": report.hands_restored,
+                    "hands_failed": report.hands_failed,
+                    "schedules_restored": report.schedules_restored,
+                }),
+            )
+            .await;
+
+        Ok(Some(report))
+    }
+
+    async fn restore_checkpointed_hands(&self, hands: &[CheckpointedHandMeta]) -> (usize, usize) {
+        let mut hands_restored = 0usize;
+        let mut hands_failed = 0usize;
+        for hand_meta in hands {
+            if hand_meta.state.is_terminal() {
+                continue;
+            }
+            let name = hand_meta
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|n| !n.is_empty())
+                .map_or_else(
+                    || format!("restored-{}", hand_meta.hand_id),
+                    ToOwned::to_owned,
+                );
+            let create_req = CreateHandRequest {
+                name,
+                enclave: hand_meta.enclave.clone(),
+                url: hand_meta.url.clone(),
+                engine_mode: hand_meta.engine_mode,
+                interaction_mode: hand_meta.interaction_mode,
+            };
+            match self.backend.create_hand(create_req).await {
+                Ok(_) => hands_restored += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        hand_id = %hand_meta.hand_id,
+                        enclave = %hand_meta.enclave,
+                        error = %err,
+                        "failed restoring checkpointed Hand after hot-upgrade"
+                    );
+                    hands_failed += 1;
+                }
+            }
+        }
+        (hands_restored, hands_failed)
     }
 
     /// Configures default `config.toml` and `enclaves_dir` paths for `POST /v1/system/reload`.
@@ -1070,6 +1450,12 @@ impl OtaManager {
             .reload_config(new_config.clone(), enclaves)
             .await?;
 
+        let scripts_loaded = if let Some(ref scripts) = self.scripts {
+            scripts.reload_from_disk().await?
+        } else {
+            0
+        };
+
         let hands = self.backend.list_hands(HandListFilter::default()).await?;
         let active_hands_preserved = hands.iter().filter(|h| !h.state.is_terminal()).count();
         let reload_count = self.hot_reloads_count.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1079,6 +1465,7 @@ impl OtaManager {
             max_ram_mb: new_config.max_ram_mb,
             max_concurrent_hands: new_config.max_concurrent_hands,
             enclaves_loaded,
+            scripts_loaded,
             reload_count,
             active_hands_preserved,
             reloaded_at: Utc::now(),
@@ -1117,6 +1504,7 @@ impl OtaManager {
             .filter(|h| !h.state.is_terminal())
             .map(|h| CheckpointedHandMeta {
                 hand_id: h.hand_id,
+                name: Some(h.name),
                 enclave: h.enclave,
                 url: h.url,
                 engine_mode: h.engine_mode,
@@ -1189,6 +1577,7 @@ impl OtaManager {
             last_checked_at: inner.last_checked_at,
             last_error: inner.last_error.clone(),
             hot_reloads_count: self.hot_reloads_count.load(Ordering::Relaxed),
+            last_recovery: inner.last_recovery.clone(),
         }
     }
 
@@ -1353,6 +1742,62 @@ struct ResolvedStageInput {
     expected_sha256: Option<String>,
     signature_b64: Option<String>,
     trusted_pubkey_b64: Option<String>,
+}
+
+async fn persist_recovery_and_remove_checkpoint(
+    ota_dir: &Path,
+    checkpoint_path: &Path,
+    report: &HotUpgradeRecoveryReport,
+) -> SahasraResult<()> {
+    let report_encoded = serde_json::to_vec_pretty(report).map_err(|err| {
+        SahasraError::Internal(format!("failed to serialize recovery report: {err}"))
+    })?;
+    let report_path = ota_dir.join(LAST_RECOVERY_FILE);
+    let checkpoint_remove = checkpoint_path.to_path_buf();
+    tokio::task::spawn_blocking(move || -> SahasraResult<()> {
+        atomic_write_file(&report_path, &report_encoded)?;
+        if checkpoint_remove.exists() {
+            fs::remove_file(&checkpoint_remove).map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed removing consumed hot-upgrade checkpoint `{}`: {err}",
+                    checkpoint_remove.display()
+                ))
+            })?;
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| SahasraError::Internal(format!("recovery persist join error: {err}")))?
+}
+
+fn load_policy_from_disk(ota_dir: &Path) -> OtaAutoPolicy {
+    let path = ota_dir.join(OTA_POLICY_FILE);
+    if !path.is_file() {
+        return OtaAutoPolicy::default();
+    }
+    if let Some(mut policy) = fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<OtaAutoPolicy>(&raw).ok())
+    {
+        policy.check_interval_secs = policy.check_interval_secs.max(MIN_CHECK_INTERVAL_SECS);
+        policy
+    } else {
+        tracing::warn!(
+            path = %path.display(),
+            "failed parsing persisted OTA policy; falling back to defaults"
+        );
+        OtaAutoPolicy::default()
+    }
+}
+
+fn load_last_recovery_from_disk(ota_dir: &Path) -> Option<HotUpgradeRecoveryReport> {
+    let path = ota_dir.join(LAST_RECOVERY_FILE);
+    if !path.is_file() {
+        return None;
+    }
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HotUpgradeRecoveryReport>(&raw).ok())
 }
 
 async fn recheck_staged_binary_integrity(

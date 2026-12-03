@@ -5141,6 +5141,82 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         })
     }
 
+    fn export_hand_cookies(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let entry = {
+                let store = self.store.read().await;
+                store
+                    .hands
+                    .get(&hand_id)
+                    .cloned()
+                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
+            };
+            let fallback_url = {
+                let meta = entry.meta.read().await;
+                meta.summary
+                    .url
+                    .clone()
+                    .unwrap_or_else(|| "about:blank".to_owned())
+            };
+            let runtime = entry.runtime.read().await;
+            if let Some(rt) = runtime.as_ref() {
+                let driver = rt.driver();
+                let storage =
+                    export_storage_best_effort(&hand_id, Some(&driver), &fallback_url).await;
+                if !storage.cookies.is_empty() {
+                    return Ok(storage.cookies);
+                }
+            }
+            drop(runtime);
+            let meta = entry.meta.read().await;
+            if let Some(cp) = &meta.hibernated_checkpoint {
+                return Ok(cp.cookies.clone());
+            }
+            Ok(Vec::new())
+        })
+    }
+
+    fn export_enclave_cookies(
+        &self,
+        enclave: &str,
+    ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let hand_ids: Vec<HandId> = {
+                let store = self.store.read().await;
+                let mut ids = Vec::new();
+                for (id, entry) in &store.hands {
+                    let meta = entry.meta.read().await;
+                    if meta.summary.enclave == enclave && !meta.summary.state.is_terminal() {
+                        ids.push(id.clone());
+                    }
+                }
+                ids
+            };
+            let mut merged: Vec<CookieRecord> = Vec::new();
+            for hand_id in hand_ids {
+                if let Ok(cookies) = self.export_hand_cookies(&hand_id).await {
+                    for cookie in cookies {
+                        if let Some(existing) = merged.iter_mut().find(|c| {
+                            c.name == cookie.name
+                                && c.domain == cookie.domain
+                                && c.path == cookie.path
+                        }) {
+                            existing.clone_from(&cookie);
+                        } else {
+                            merged.push(cookie);
+                        }
+                    }
+                }
+            }
+            Ok(merged)
+        })
+    }
+
     fn reload_config(
         &self,
         config: GlobalConfig,

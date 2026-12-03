@@ -27,8 +27,9 @@ use crate::error::{
     ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
 };
 use crate::ota::{
-    ConfigReloadRequest, ConfigReloadResponse, OtaApplyRequest, OtaApplyResponse, OtaCheckRequest,
-    OtaCheckResponse, OtaRollbackResponse, OtaStageRequest, OtaStageResponse, OtaStatusResponse,
+    ConfigReloadRequest, ConfigReloadResponse, OtaApplyRequest, OtaApplyResponse, OtaAutoPolicy,
+    OtaCheckRequest, OtaCheckResponse, OtaRollbackResponse, OtaStageRequest, OtaStageResponse,
+    OtaStatusResponse,
 };
 use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
@@ -44,6 +45,10 @@ use crate::phase456::{
 };
 use crate::scheduler::{
     CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest, ScheduleTaskSummary,
+};
+use crate::scripts::{
+    DeleteScriptResponse, ScriptRecord, ScriptRunRequest, ScriptRunResult, ScriptSummary,
+    UpsertScriptRequest,
 };
 use crate::state::AppState;
 use crate::v02_controls::{
@@ -80,6 +85,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/api/invoke", post(invoke_api_hand))
         .route("/v1/hands/mcp/call", post(call_mcp_hand))
         .route("/v1/hands/desktop/action", post(execute_desktop_action))
+        .route("/v1/hands/script/run", post(run_script_hand))
+        .route("/v1/scripts", get(list_scripts).post(upsert_script))
+        .route("/v1/scripts/{name}", get(get_script).delete(delete_script))
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
@@ -120,6 +128,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/audit/export", get(export_audit))
         .route("/v1/events", get(events_ws_handler))
         .route("/v1/system/update/status", get(ota_status))
+        .route(
+            "/v1/system/update/policy",
+            get(ota_get_policy).post(ota_update_policy),
+        )
         .route("/v1/system/update/check", post(ota_check))
         .route("/v1/system/update/stage", post(ota_stage))
         .route("/v1/system/update/apply", post(ota_apply))
@@ -611,6 +623,62 @@ async fn cancel_schedule(
 async fn ota_status(State(state): State<AppState>) -> ApiResult<OtaStatusResponse> {
     let status = state.ota().status().await?;
     ok_json(status)
+}
+
+async fn ota_get_policy(State(state): State<AppState>) -> ApiResult<OtaAutoPolicy> {
+    let policy = state.ota().policy().await;
+    ok_json(policy)
+}
+
+async fn ota_update_policy(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<OtaAutoPolicy> {
+    let bytes = extract_body(body)?;
+    let req: OtaAutoPolicy = parse_json_body(&bytes)?;
+    let updated = state.ota().update_policy(req).await?;
+    ok_json(updated)
+}
+
+async fn list_scripts(State(state): State<AppState>) -> ApiResult<Vec<ScriptSummary>> {
+    let scripts = state.scripts().list_scripts().await;
+    ok_json(scripts)
+}
+
+async fn get_script(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<ScriptRecord> {
+    let record = state.scripts().get_script(&name).await?;
+    ok_json(record)
+}
+
+async fn upsert_script(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScriptRecord> {
+    let bytes = extract_body(body)?;
+    let req: UpsertScriptRequest = parse_json_body(&bytes)?;
+    let saved = state.scripts().upsert_script(req).await?;
+    created_json(saved)
+}
+
+async fn delete_script(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> ApiResult<DeleteScriptResponse> {
+    let deleted = state.scripts().delete_script(&name).await?;
+    ok_json(deleted)
+}
+
+async fn run_script_hand(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScriptRunResult> {
+    let bytes = extract_body(body)?;
+    let req: ScriptRunRequest = parse_json_body(&bytes)?;
+    let result = state.scripts().run_script(req).await?;
+    ok_json(result)
 }
 
 async fn ota_check(
