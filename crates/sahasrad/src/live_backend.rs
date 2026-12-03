@@ -5387,6 +5387,7 @@ fn is_native_eco_compatible_url(url: Option<&str>) -> bool {
     raw.eq_ignore_ascii_case("about:blank")
         || (raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:"))
         || (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://"))
+        || (raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://"))
 }
 
 fn should_use_native_eco(
@@ -8137,14 +8138,14 @@ mod tests {
             .create_hand(CreateHandRequest {
                 name: "eco-live".to_owned(),
                 enclave: "default".to_owned(),
-                url: Some("https://example.com/session".to_owned()),
+                url: Some("data:text/html,<title>Session</title><h1>Session</h1>".to_owned()),
                 engine_mode: EngineMode::Eco,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
         let hand_id = created.hand_id;
         assert_eq!(created.engine_mode, EngineMode::Eco);
-        assert_eq!(launcher.launch_count(), 1);
+        assert_eq!(launcher.launch_count(), 0);
         seed_mock_hand_storage(&backend, &hand_id).await?;
 
         let report = backend
@@ -8165,8 +8166,8 @@ mod tests {
         assert_eq!(report.local_storage_migrated, 1);
         assert!(!report.dom_state_preserved);
         assert_eq!(report.fallback_reason, None);
-        assert_eq!(launcher.launch_count(), 2);
-        assert_eq!(launcher.terminate_count(), 1);
+        assert_eq!(launcher.launch_count(), 1);
+        assert_eq!(launcher.terminate_count(), 0);
         assert_ne!(backend.get_hand(&hand_id).await?.pid, created.pid);
 
         let hib = backend
@@ -8184,7 +8185,7 @@ mod tests {
         assert!(hib.checkpoint_saved);
         assert_eq!(hib.cookies_saved, 1);
         assert_eq!(hib.local_storage_keys, 1);
-        assert_eq!(launcher.terminate_count(), 2);
+        assert_eq!(launcher.terminate_count(), 1);
         assert_eq!(backend.health().await?.active_hands, 0);
 
         let nav_err = backend
@@ -8206,7 +8207,7 @@ mod tests {
         assert!(woken.restored_from_checkpoint);
         assert_eq!(woken.cookies_restored, 1);
         assert_eq!(woken.local_storage_restored, 1);
-        assert_eq!(launcher.launch_count(), 3);
+        assert_eq!(launcher.launch_count(), 2);
         assert_eq!(backend.health().await?.active_hands, 1);
 
         let shutdown = backend
@@ -8217,7 +8218,7 @@ mod tests {
             .await?;
         assert!(shutdown.shutting_down);
         assert_eq!(shutdown.closed_hands, 1);
-        assert_eq!(launcher.terminate_count(), 3);
+        assert_eq!(launcher.terminate_count(), 2);
         assert_eq!(backend.health().await?.active_hands, 0);
         Ok(())
     }

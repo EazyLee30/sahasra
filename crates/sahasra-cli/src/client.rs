@@ -985,6 +985,29 @@ pub struct OtaCheckRequest {
     pub manifest_url: Option<String>,
 }
 
+/// Deserializes `status` on OTA action responses accepting either a canonical
+/// `sahasrad` [`OtaStatusResponse`] object (extracting its `state` label) or a
+/// plain status string.
+fn deserialize_ota_status_label<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let Some(value) = value else {
+        return Ok(String::new());
+    };
+    match value {
+        serde_json::Value::String(label) => Ok(label),
+        serde_json::Value::Object(map) => Ok(map
+            .get("state")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()),
+        serde_json::Value::Null => Ok(String::new()),
+        other => Ok(other.to_string()),
+    }
+}
+
 /// Response payload returned by `POST /v1/system/update/check`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OtaCheckResponse {
@@ -1006,7 +1029,7 @@ pub struct OtaCheckResponse {
     pub signature_b64: Option<String>,
     #[serde(default)]
     pub published_at: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ota_status_label")]
     pub status: String,
 }
 
@@ -1040,7 +1063,7 @@ pub struct OtaStageResponse {
     pub bytes_written: u64,
     #[serde(default)]
     pub signature_verified: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ota_status_label")]
     pub status: String,
 }
 
@@ -1076,7 +1099,7 @@ pub struct OtaApplyResponse {
     pub checkpoint_path: Option<String>,
     #[serde(default)]
     pub backup_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ota_status_label")]
     pub status: String,
 }
 
@@ -1089,7 +1112,7 @@ pub struct OtaRollbackResponse {
     pub restored_version: Option<String>,
     #[serde(default)]
     pub backup_path: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_ota_status_label")]
     pub status: String,
 }
 

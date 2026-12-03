@@ -6,7 +6,7 @@
 # Multi-stage cargo-chef build targeting a minimal, non-root Debian slim runtime.
 #
 # Build from the repository root:
-#   docker build -f packaging/docker/Dockerfile -t sahasra:1.0.1 .
+#   docker build -f packaging/docker/Dockerfile -t sahasra:1.1.0 .
 #
 # Recommended hardened read-only rootfs run:
 #   docker run -d --name sahasrad \
@@ -18,7 +18,7 @@
 #     --user 10001:10001 \
 #     -v sahasra_run:/run/sahasra \
 #     -v sahasra_data:/var/lib/sahasra \
-#     sahasra:1.0.1
+#     sahasra:1.1.0
 # ==============================================================================
 
 # ------------------------------------------------------------------------------
@@ -69,7 +69,7 @@ RUN cargo build --release --locked --bin sahasrad --bin sahasra \
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
-ARG SAHASRA_VERSION=1.0.1
+ARG SAHASRA_VERSION=1.1.0
 
 LABEL org.opencontainers.image.title="Sahasra Control Plane (sahasrad)" \
       org.opencontainers.image.description="Sahasra local-first agent web runtime supervisor / control plane daemon (UDS HTTP/WS) and CLI" \

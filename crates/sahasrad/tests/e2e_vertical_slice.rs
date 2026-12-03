@@ -922,6 +922,24 @@ fn verify_cli_json_commands(
         "expected `strict` enclave in `sahasra enclave list`: {enclaves_json}"
     );
 
+    // 4. sahasra --socket <sock> --json update status (real cross-binary OTA parity)
+    let ota_json = run_sahasra_cli_json(cli_bin, socket_path, home_dir, &["update", "status"])?;
+    assert_eq!(ota_json["ok"], serde_json::json!(true));
+    assert_eq!(ota_json["data"]["state"], serde_json::json!("idle"));
+    assert_eq!(ota_json["data"]["channel"], serde_json::json!("stable"));
+
+    // 5. sahasra --socket <sock> --json reload (zero-downtime config reload preserving active Hand)
+    let reload_json = run_sahasra_cli_json(cli_bin, socket_path, home_dir, &["reload"])?;
+    assert_eq!(reload_json["ok"], serde_json::json!(true));
+    assert_eq!(reload_json["data"]["reloaded"], serde_json::json!(true));
+    assert!(
+        reload_json["data"]["active_hands_preserved"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected active hand to be preserved across hot-reload: {reload_json}"
+    );
+
     Ok(())
 }
 
@@ -992,7 +1010,7 @@ async fn verify_mcp_stdio_roundtrip(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or_else(|| fail("expected `result.tools` array in tools/list response"))?;
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 21);
     for required_tool in [
         "hand_create",
         "hand_list",
@@ -1002,6 +1020,8 @@ async fn verify_mcp_stdio_roundtrip(
         "sahasra_api_invoke",
         "sahasra_fleet_status",
         "sahasra_schedule_watch",
+        "sahasra_system_update",
+        "sahasra_system_reload",
     ] {
         assert!(
             tools

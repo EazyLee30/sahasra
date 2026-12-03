@@ -33,6 +33,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Uri};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -65,7 +66,22 @@ const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
 const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 
-type OtaHttpClient = Client<HttpConnector, Full<Bytes>>;
+type OtaHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+const MAX_OTA_REDIRECTS: usize = 5;
+
+fn build_ota_https_client() -> OtaHttpClient {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(30))
+        .build(connector)
+}
 
 const fn default_true() -> bool {
     true
@@ -372,9 +388,7 @@ impl OtaManager {
         scheduler: Arc<ScheduleManager>,
         ota_dir: PathBuf,
     ) -> Self {
-        let http_client = Client::builder(TokioExecutor::new())
-            .pool_idle_timeout(Duration::from_secs(30))
-            .build_http::<Full<Bytes>>();
+        let http_client = build_ota_https_client();
         let trusted_public_key_b64 = std::env::var(OTA_PUBLIC_KEY_B64_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -1201,96 +1215,130 @@ impl OtaManager {
             return Ok(bytes);
         }
 
-        if trimmed.starts_with("http://") {
-            let uri: Uri = trimmed.parse().map_err(|err| {
-                SahasraError::InvalidConfig(format!("invalid OTA HTTP URL `{trimmed}`: {err}"))
-            })?;
-            let req = Request::builder()
-                .method(Method::GET)
-                .uri(uri)
-                .header(
-                    "user-agent",
-                    concat!("sahasrad/", env!("CARGO_PKG_VERSION")),
-                )
-                .header("accept", "application/json, application/octet-stream, */*")
-                .body(Full::new(Bytes::new()))
-                .map_err(|err| SahasraError::ProtocolError(format!("build OTA request: {err}")))?;
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let mut current_url = trimmed.to_owned();
+            let started_https = current_url.starts_with("https://");
+            let initial_authority = current_url
+                .parse::<Uri>()
+                .ok()
+                .and_then(|u| u.authority().map(|a| a.as_str().to_owned()));
+            let bearer_token = std::env::var("SAHASRA_OTA_AUTH_TOKEN")
+                .ok()
+                .or_else(|| std::env::var("GITHUB_TOKEN").ok())
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty());
 
-            let resp = tokio::time::timeout(HTTP_FETCH_TIMEOUT, self.http_client.request(req))
-                .await
-                .map_err(|_| {
-                    SahasraError::ProtocolError(format!("OTA HTTP fetch timed out for `{trimmed}`"))
-                })?
-                .map_err(|err| {
-                    SahasraError::ProtocolError(format!(
-                        "OTA HTTP fetch failed for `{trimmed}`: {err}"
+            for _hop in 0..=MAX_OTA_REDIRECTS {
+                let uri: Uri = current_url.parse().map_err(|err| {
+                    SahasraError::InvalidConfig(format!(
+                        "invalid OTA HTTP(S) URL `{current_url}`: {err}"
                     ))
                 })?;
+                let same_origin_https = current_url.starts_with("https://")
+                    && initial_authority.as_deref()
+                        == uri.authority().map(hyper::http::uri::Authority::as_str);
+                let mut builder = Request::builder()
+                    .method(Method::GET)
+                    .uri(uri)
+                    .header(
+                        "user-agent",
+                        concat!("sahasrad/", env!("CARGO_PKG_VERSION")),
+                    )
+                    .header(
+                        "accept",
+                        "application/vnd.github+json, application/json, application/octet-stream, */*",
+                    );
+                if same_origin_https && let Some(token) = bearer_token.as_deref() {
+                    builder = builder.header("authorization", format!("Bearer {token}"));
+                }
+                let req = builder.body(Full::new(Bytes::new())).map_err(|err| {
+                    SahasraError::ProtocolError(format!("build OTA request: {err}"))
+                })?;
 
-            let status = resp.status();
-            if !status.is_success() {
-                return Err(SahasraError::ProtocolError(format!(
-                    "OTA HTTP fetch `{trimmed}` returned HTTP {}",
-                    status.as_u16()
-                )));
-            }
-            let collected = resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|err| {
-                    SahasraError::ProtocolError(format!(
-                        "failed reading OTA HTTP body `{trimmed}`: {err}"
-                    ))
-                })?
-                .to_bytes();
-            if collected.len() > max_bytes {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "OTA payload from `{trimmed}` exceeds size limit of {max_bytes} bytes"
-                )));
-            }
-            return Ok(collected.to_vec());
-        }
+                let resp = tokio::time::timeout(HTTP_FETCH_TIMEOUT, self.http_client.request(req))
+                    .await
+                    .map_err(|_| {
+                        SahasraError::ProtocolError(format!(
+                            "OTA HTTP(S) fetch timed out for `{current_url}`"
+                        ))
+                    })?
+                    .map_err(|err| {
+                        SahasraError::ProtocolError(format!(
+                            "OTA HTTP(S) fetch failed for `{current_url}`: {err}"
+                        ))
+                    })?;
 
-        if trimmed.starts_with("https://") {
-            let output = tokio::time::timeout(
-                HTTP_FETCH_TIMEOUT,
-                tokio::process::Command::new("curl")
-                    .args([
-                        "-fsSL",
-                        "--max-time",
-                        "30",
-                        "-H",
-                        concat!("User-Agent: sahasrad/", env!("CARGO_PKG_VERSION")),
-                        "-H",
-                        "Accept: application/vnd.github+json, application/json, application/octet-stream",
-                        trimmed,
-                    ])
-                    .output(),
-            )
-            .await
-            .map_err(|_| {
-                SahasraError::ProtocolError(format!("OTA HTTPS fetch timed out for `{trimmed}`"))
-            })?
-            .map_err(|err| {
-                SahasraError::ProtocolError(format!(
-                    "OTA HTTPS fetch failed to invoke curl for `{trimmed}`: {err}"
-                ))
-            })?;
+                let status = resp.status();
+                if matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+                    let Some(location) = resp
+                        .headers()
+                        .get(hyper::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "OTA redirect from `{current_url}` missing Location header"
+                        )));
+                    };
+                    if started_https && location.starts_with("http://") {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "refusing insecure HTTPS->HTTP redirect during OTA fetch: `{location}`"
+                        )));
+                    }
+                    if location.starts_with("http://") || location.starts_with("https://") {
+                        current_url = location.to_owned();
+                    } else if location.starts_with('/') {
+                        let base: Uri = current_url.parse().map_err(|err| {
+                            SahasraError::ProtocolError(format!(
+                                "invalid redirect base `{current_url}`: {err}"
+                            ))
+                        })?;
+                        let scheme = base.scheme_str().unwrap_or("https");
+                        let authority = base
+                            .authority()
+                            .map(hyper::http::uri::Authority::as_str)
+                            .ok_or_else(|| {
+                            SahasraError::ProtocolError(format!(
+                                "redirect base `{current_url}` missing authority"
+                            ))
+                        })?;
+                        current_url = format!("{scheme}://{authority}{location}");
+                    } else {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "unsupported OTA redirect target `{location}`"
+                        )));
+                    }
+                    continue;
+                }
 
-            if !output.status.success() {
-                let stderr = String::from_utf8_lossy(&output.stderr);
-                return Err(SahasraError::ProtocolError(format!(
-                    "OTA HTTPS fetch `{trimmed}` failed: {}",
-                    stderr.trim()
-                )));
+                if !status.is_success() {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "OTA HTTP(S) fetch `{current_url}` returned HTTP {}",
+                        status.as_u16()
+                    )));
+                }
+                let collected = resp
+                    .into_body()
+                    .collect()
+                    .await
+                    .map_err(|err| {
+                        SahasraError::ProtocolError(format!(
+                            "failed reading OTA HTTP(S) body `{current_url}`: {err}"
+                        ))
+                    })?
+                    .to_bytes();
+                if collected.len() > max_bytes {
+                    return Err(SahasraError::InvalidConfig(format!(
+                        "OTA payload from `{current_url}` exceeds size limit of {max_bytes} bytes"
+                    )));
+                }
+                return Ok(collected.to_vec());
             }
-            if output.stdout.len() > max_bytes {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "OTA HTTPS payload from `{trimmed}` exceeds size limit of {max_bytes} bytes"
-                )));
-            }
-            return Ok(output.stdout);
+
+            return Err(SahasraError::ProtocolError(format!(
+                "OTA fetch exceeded {MAX_OTA_REDIRECTS} redirects for `{trimmed}`"
+            )));
         }
 
         Err(SahasraError::InvalidConfig(format!(
@@ -1455,12 +1503,28 @@ fn parse_manifest_bytes(bytes: &[u8]) -> SahasraResult<OtaManifest> {
     Ok(manifest)
 }
 
+fn is_desktop_installer_asset(lower_name: &str) -> bool {
+    lower_name.contains("sahasra-desk")
+        || Path::new(lower_name).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("dmg")
+                || ext.eq_ignore_ascii_case("msi")
+                || ext.eq_ignore_ascii_case("deb")
+                || ext.eq_ignore_ascii_case("appimage")
+        })
+        || lower_name.ends_with("-setup.exe")
+}
+
 fn select_github_asset_url(value: &serde_json::Value) -> Option<String> {
     let assets = value.get("assets")?.as_array()?;
-    let target_os = std::env::consts::OS;
-    let target_arch = std::env::consts::ARCH;
+    select_github_asset_url_for(assets, std::env::consts::OS, std::env::consts::ARCH)
+}
 
-    let matching = assets.iter().find(|asset| {
+fn select_github_asset_url_for(
+    assets: &[serde_json::Value],
+    target_os: &str,
+    target_arch: &str,
+) -> Option<String> {
+    let matches_platform = |asset: &&serde_json::Value, exclude_desk: bool| -> bool {
         let name = asset["name"]
             .as_str()
             .unwrap_or_default()
@@ -1469,12 +1533,23 @@ fn select_github_asset_url(value: &serde_json::Value) -> Option<String> {
             || (target_os == "macos" && (name.contains("darwin") || name.contains("apple")));
         let arch_match = name.contains(target_arch)
             || (target_arch == "aarch64" && name.contains("arm64"))
-            || (target_arch == "x86_64" && name.contains("amd64"));
+            || (target_arch == "x86_64" && (name.contains("amd64") || name.contains("x64")));
         let is_metadata_sidecar = Path::new(&name).extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("sha256") || ext.eq_ignore_ascii_case("sig")
+            ext.eq_ignore_ascii_case("sha256")
+                || ext.eq_ignore_ascii_case("sig")
+                || ext.eq_ignore_ascii_case("json")
+                || ext.eq_ignore_ascii_case("txt")
         });
-        os_match && arch_match && !is_metadata_sidecar
-    });
+        os_match
+            && arch_match
+            && !is_metadata_sidecar
+            && (!exclude_desk || !is_desktop_installer_asset(&name))
+    };
+
+    let matching = assets
+        .iter()
+        .find(|asset| matches_platform(asset, true))
+        .or_else(|| assets.iter().find(|asset| matches_platform(asset, false)));
 
     matching
         .or_else(|| assets.first())
@@ -1482,19 +1557,71 @@ fn select_github_asset_url(value: &serde_json::Value) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+fn candidate_platform_keys_for(os: &str, arch: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    match (os, arch) {
+        ("macos", "aarch64") => {
+            keys.push("aarch64-apple-darwin".to_owned());
+            keys.push("darwin-arm64".to_owned());
+            keys.push("macos-aarch64".to_owned());
+            keys.push("macos-arm64".to_owned());
+        }
+        ("macos", "x86_64") => {
+            keys.push("x86_64-apple-darwin".to_owned());
+            keys.push("darwin-x86_64".to_owned());
+            keys.push("macos-x86_64".to_owned());
+        }
+        ("linux", "x86_64") => {
+            keys.push("x86_64-unknown-linux-gnu".to_owned());
+            keys.push("linux-x86_64".to_owned());
+            keys.push("linux-amd64".to_owned());
+        }
+        ("linux", "aarch64") => {
+            keys.push("aarch64-unknown-linux-gnu".to_owned());
+            keys.push("linux-aarch64".to_owned());
+            keys.push("linux-arm64".to_owned());
+        }
+        ("windows", "x86_64") => {
+            keys.push("x86_64-pc-windows-msvc".to_owned());
+            keys.push("windows-x86_64".to_owned());
+            keys.push("windows-amd64".to_owned());
+        }
+        ("windows", "aarch64") => {
+            keys.push("aarch64-pc-windows-msvc".to_owned());
+            keys.push("windows-aarch64".to_owned());
+            keys.push("windows-arm64".to_owned());
+        }
+        _ => {}
+    }
+    let generic = format!("{os}-{arch}");
+    if !keys.contains(&generic) {
+        keys.push(generic);
+    }
+    keys
+}
+
 fn resolve_manifest_artifact(
     manifest: &OtaManifest,
 ) -> (Option<String>, Option<String>, Option<String>) {
-    let platform_key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
-    if let Some(entry) = manifest.artifacts.get(&platform_key) {
-        return (
-            Some(entry.url.clone()),
-            entry.sha256.clone().or_else(|| manifest.sha256.clone()),
-            entry
-                .signature_b64
-                .clone()
-                .or_else(|| manifest.signature_b64.clone()),
-        );
+    resolve_manifest_artifact_for(manifest, std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn resolve_manifest_artifact_for(
+    manifest: &OtaManifest,
+    os: &str,
+    arch: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    for key in candidate_platform_keys_for(os, arch) {
+        if let Some(entry) = manifest.artifacts.get(&key) {
+            return (
+                Some(entry.url.clone()),
+                entry.sha256.clone().or_else(|| manifest.sha256.clone()),
+                entry
+                    .signature_b64
+                    .clone()
+                    .or_else(|| manifest.signature_b64.clone()),
+            );
+        }
     }
     (
         manifest.artifact_url.clone(),
@@ -1769,5 +1896,74 @@ mod tests {
             verify_ota_ed25519_signature("1.1.0", &sha256_hex(b"tampered"), &sig_b64, &pubkey_b64)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn github_asset_selector_prefers_daemon_archive_over_desktop_installer_and_matches_triples() {
+        let assets = vec![
+            serde_json::json!({
+                "name": "SHA256SUMS.txt",
+                "browser_download_url": "https://example.invalid/SHA256SUMS.txt"
+            }),
+            serde_json::json!({
+                "name": "sahasra-desk-v1.1.0-darwin-arm64.dmg",
+                "browser_download_url": "https://example.invalid/sahasra-desk-v1.1.0-darwin-arm64.dmg"
+            }),
+            serde_json::json!({
+                "name": "sahasra-desk-v1.1.0-windows-x86_64.msi",
+                "browser_download_url": "https://example.invalid/sahasra-desk-v1.1.0-windows-x86_64.msi"
+            }),
+            serde_json::json!({
+                "name": "sahasra-v1.1.0-darwin-arm64.tar.gz",
+                "browser_download_url": "https://example.invalid/sahasra-v1.1.0-darwin-arm64.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "sahasra-v1.1.0-linux-aarch64.tar.gz",
+                "browser_download_url": "https://example.invalid/sahasra-v1.1.0-linux-aarch64.tar.gz"
+            }),
+            serde_json::json!({
+                "name": "sahasra-v1.1.0-windows-x86_64.zip",
+                "browser_download_url": "https://example.invalid/sahasra-v1.1.0-windows-x86_64.zip"
+            }),
+        ];
+
+        assert_eq!(
+            select_github_asset_url_for(&assets, "macos", "aarch64").as_deref(),
+            Some("https://example.invalid/sahasra-v1.1.0-darwin-arm64.tar.gz")
+        );
+        assert_eq!(
+            select_github_asset_url_for(&assets, "linux", "aarch64").as_deref(),
+            Some("https://example.invalid/sahasra-v1.1.0-linux-aarch64.tar.gz")
+        );
+        assert_eq!(
+            select_github_asset_url_for(&assets, "windows", "x86_64").as_deref(),
+            Some("https://example.invalid/sahasra-v1.1.0-windows-x86_64.zip")
+        );
+
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            "aarch64-apple-darwin".to_owned(),
+            OtaPlatformArtifact {
+                url: "https://example.invalid/local-darwin.tar.gz".to_owned(),
+                sha256: Some("abc123".to_owned()),
+                signature_b64: None,
+            },
+        );
+        let manifest = OtaManifest {
+            version: "1.1.0".to_owned(),
+            channel: Some(OtaChannel::Stable),
+            release_notes: None,
+            artifact_url: None,
+            sha256: None,
+            signature_b64: None,
+            published_at: None,
+            artifacts,
+        };
+        let (url, sha, _) = resolve_manifest_artifact_for(&manifest, "macos", "aarch64");
+        assert_eq!(
+            url.as_deref(),
+            Some("https://example.invalid/local-darwin.tar.gz")
+        );
+        assert_eq!(sha.as_deref(), Some("abc123"));
     }
 }

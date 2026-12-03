@@ -3702,6 +3702,12 @@ export function normalizeOtaUpdateState(
     case 'rolled_back':
     case 'failed':
       return value;
+    case 'update_available':
+      return 'available';
+    case 'pending_idle_swap':
+      return 'deferred_busy';
+    case 'error':
+      return 'failed';
     default:
       return fallback;
   }
@@ -3741,7 +3747,10 @@ export function normalizeOtaCheckResponse(
   }
   const nestedStatus = isRecord(raw.status) ? normalizeOtaStatusResponse(raw.status) : null;
   const availableVersion =
-    nonEmptyStringOrNull(raw.available_version) ?? nestedStatus?.available_version ?? null;
+    nonEmptyStringOrNull(raw.latest_version) ??
+    nonEmptyStringOrNull(raw.available_version) ??
+    nestedStatus?.available_version ??
+    null;
   const currentVersion =
     nonEmptyStringOrNull(raw.current_version) ??
     nestedStatus?.current_version ??
@@ -3798,9 +3807,11 @@ export function normalizeOtaStageResponse(raw: unknown): OtaStageResponseDto | n
     staged_path: stagedPath,
     staged_sha256: stagedSha,
     signature_verified: signatureVerified,
-    ...(typeof raw.bytes_downloaded === 'number' && Number.isFinite(raw.bytes_downloaded)
-      ? { bytes_downloaded: Math.max(0, Math.round(raw.bytes_downloaded)) }
-      : {}),
+    ...(typeof raw.bytes_written === 'number' && Number.isFinite(raw.bytes_written)
+      ? { bytes_downloaded: Math.max(0, Math.round(raw.bytes_written)) }
+      : typeof raw.bytes_downloaded === 'number' && Number.isFinite(raw.bytes_downloaded)
+        ? { bytes_downloaded: Math.max(0, Math.round(raw.bytes_downloaded)) }
+        : {}),
     message:
       nonEmptyStringOrNull(raw.message) ??
       `Staged v${stagedVersion} (${signatureVerified ? 'Ed25519 verified' : 'signature pending'}).`,
@@ -3869,6 +3880,7 @@ export function normalizeOtaRollbackResponse(
   const restoredVersion =
     nonEmptyStringOrNull(raw.restored_version) ?? nestedStatus?.current_version ?? null;
   const restoredPath =
+    nonEmptyStringOrNull(raw.backup_path) ??
     nonEmptyStringOrNull(raw.restored_binary_path) ??
     nonEmptyStringOrNull(raw.previous_binary_path) ??
     nestedStatus?.previous_binary_path ??
@@ -3905,10 +3917,18 @@ export function normalizeConfigReloadResponse(
     zero_downtime: typeof raw.zero_downtime === 'boolean' ? raw.zero_downtime : true,
     hot_reloads_count: Math.max(
       0,
-      Math.round(finiteNumberOr(raw.hot_reloads_count, fallbackHotReloadsCount))
+      Math.round(
+        finiteNumberOr(raw.reload_count ?? raw.hot_reloads_count, fallbackHotReloadsCount)
+      )
     ),
-    preserved_hands: Math.max(0, Math.round(finiteNumberOr(raw.preserved_hands, 0))),
-    enclaves_reloaded: Math.max(0, Math.round(finiteNumberOr(raw.enclaves_reloaded, 0))),
+    preserved_hands: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.active_hands_preserved ?? raw.preserved_hands, 0))
+    ),
+    enclaves_reloaded: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.enclaves_loaded ?? raw.enclaves_reloaded, 0))
+    ),
     changed_keys: changedKeys,
     config_path: nonEmptyStringOrNull(raw.config_path),
     reloaded_at: nonEmptyStringOrNull(raw.reloaded_at) ?? new Date().toISOString(),

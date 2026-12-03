@@ -742,14 +742,14 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     let original_bytes = b"sahasrad-v1.0.1-original-binary-payload".to_vec();
     fs::write(&target_binary, &original_bytes).unwrap();
 
-    let upgraded_bytes = b"sahasrad-v1.0.2-verified-upgraded-binary-payload".to_vec();
-    let tampered_bytes = b"sahasrad-v1.0.2-TAMPERED-evil-payload".to_vec();
+    let upgraded_bytes = b"sahasrad-v99.0.0-verified-upgraded-binary-payload".to_vec();
+    let tampered_bytes = b"sahasrad-v99.0.0-TAMPERED-evil-payload".to_vec();
     let upgraded_sha256 = sha256_hex(&upgraded_bytes);
 
     // Real Ed25519 signing keypair for OTA manifest signing.
     let signing_key = SigningKey::from_bytes(&[0x5A_u8; 32]);
     let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
-    let canonical_msg = canonical_ota_signing_message("1.0.2", &upgraded_sha256);
+    let canonical_msg = canonical_ota_signing_message("99.0.0", &upgraded_sha256);
     let valid_sig_b64 = STANDARD.encode(signing_key.sign(canonical_msg.as_bytes()).to_bytes());
     let bad_sig_b64 = STANDARD.encode(signing_key.sign(b"wrong-message").to_bytes());
 
@@ -757,10 +757,10 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     let ota_addr = listener.local_addr().unwrap();
 
     let manifest_payload = serde_json::json!({
-        "version": "1.0.2",
+        "version": "99.0.0",
         "channel": "stable",
         "release_notes": "Wave E Hybrid Protocol & Zero-Disruption OTA",
-        "artifact_url": format!("http://{ota_addr}/artifact-v1.0.2"),
+        "artifact_url": format!("http://{ota_addr}/artifact-v99.0.0"),
         "sha256": upgraded_sha256,
         "signature_b64": valid_sig_b64,
         "published_at": "2026-12-03T00:00:00Z"
@@ -777,7 +777,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
             }),
         )
         .route(
-            "/artifact-v1.0.2",
+            "/artifact-v99.0.0",
             get(move || {
                 let bytes = upgraded_route_bytes.clone();
                 async move { bytes }
@@ -828,7 +828,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     assert_eq!(initial_status.current_version, env!("CARGO_PKG_VERSION"));
     assert_eq!(initial_status.busy_sessions, 0);
 
-    // 2. Check manifest reports update_available = true for 1.0.2.
+    // 2. Check manifest reports update_available = true for 99.0.0.
     let (chk_st, chk_env) = call_json::<OtaCheckResponse>(
         &router,
         Method::POST,
@@ -845,7 +845,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     assert_eq!(chk_st, StatusCode::OK);
     let chk = chk_env.data.unwrap();
     assert!(chk.update_available);
-    assert_eq!(chk.latest_version, "1.0.2");
+    assert_eq!(chk.latest_version, "99.0.0");
 
     // 3. Fail-closed SHA-256 mismatch rejection (tampered artifact MUST NOT stage).
     let (bad_sha_st, bad_sha_env) = call_json::<OtaStageResponse>(
@@ -854,7 +854,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
         "/v1/system/update/stage",
         Some(
             serde_json::to_value(OtaStageRequest {
-                version: Some("1.0.2".to_owned()),
+                version: Some("99.0.0".to_owned()),
                 artifact_url: Some(format!("http://{ota_addr}/artifact-tampered")),
                 sha256: Some(upgraded_sha256.clone()),
                 signature_b64: Some(valid_sig_b64.clone()),
@@ -867,7 +867,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     .await;
     assert_eq!(bad_sha_st, StatusCode::BAD_REQUEST);
     assert!(!bad_sha_env.ok);
-    assert!(!ota_dir.join("staged/1.0.2/sahasrad").exists());
+    assert!(!ota_dir.join("staged/99.0.0/sahasrad").exists());
 
     // 4. Fail-closed Ed25519 signature rejection (bad signature MUST NOT stage).
     let (bad_sig_st, bad_sig_env) = call_json::<OtaStageResponse>(
@@ -876,8 +876,8 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
         "/v1/system/update/stage",
         Some(
             serde_json::to_value(OtaStageRequest {
-                version: Some("1.0.2".to_owned()),
-                artifact_url: Some(format!("http://{ota_addr}/artifact-v1.0.2")),
+                version: Some("99.0.0".to_owned()),
+                artifact_url: Some(format!("http://{ota_addr}/artifact-v99.0.0")),
                 sha256: Some(upgraded_sha256.clone()),
                 signature_b64: Some(bad_sig_b64),
                 manifest_url: None,
@@ -889,7 +889,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     .await;
     assert_eq!(bad_sig_st, StatusCode::FORBIDDEN);
     assert!(!bad_sig_env.ok);
-    assert!(!ota_dir.join("staged/1.0.2/sahasrad").exists());
+    assert!(!ota_dir.join("staged/99.0.0/sahasrad").exists());
 
     // 5. Valid signed artifact stages cleanly with signature_verified == true.
     let (stage_st, stage_env) = call_json::<OtaStageResponse>(
@@ -901,7 +901,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     .await;
     assert_eq!(stage_st, StatusCode::OK);
     let staged = stage_env.data.unwrap();
-    assert_eq!(staged.staged_version, "1.0.2");
+    assert_eq!(staged.staged_version, "99.0.0");
     assert_eq!(staged.sha256, upgraded_sha256);
     assert!(staged.signature_verified);
     assert_eq!(staged.status.state, OtaState::Staged);
@@ -979,7 +979,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
             call_json::<OtaStatusResponse>(&router, Method::GET, "/v1/system/update/status", None)
                 .await;
         let current = st_env.data.unwrap();
-        if current.current_version == "1.0.2" && !current.deferred_apply {
+        if current.current_version == "99.0.0" && !current.deferred_apply {
             break current;
         }
         assert!(
@@ -1000,7 +1000,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
     let checkpoint: HotUpgradeCheckpoint =
         serde_json::from_slice(&fs::read(&checkpoint_path).unwrap()).unwrap();
     assert_eq!(checkpoint.from_version, env!("CARGO_PKG_VERSION"));
-    assert_eq!(checkpoint.to_version, "1.0.2");
+    assert_eq!(checkpoint.to_version, "99.0.0");
     assert_eq!(checkpoint.hands.len(), 1);
     assert_eq!(checkpoint.hands[0].hand_id, hand_id);
 

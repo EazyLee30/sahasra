@@ -332,8 +332,8 @@ describe('Benchmark Gate Definitions & Evaluator (benchmarks/gates.ts)', () => {
     expect(BENCHMARK_GATES['BG-06'].bindingMilestones).toEqual(['v0.4.0-rc', 'v0.5.0']);
     expect(BENCHMARK_GATES['BG-07'].bindingMilestones).toEqual(['v0.5.0']);
     expect(BENCHMARK_GATES['BG-07'].primaryMilestone).toBe('v0.5.0');
-    expect(BENCHMARK_GATES['BG-08'].bindingMilestones).toEqual(['v1.0.2']);
-    expect(BENCHMARK_GATES['BG-08'].primaryMilestone).toBe('v1.0.2');
+    expect(BENCHMARK_GATES['BG-08'].bindingMilestones).toEqual(['v1.1.0']);
+    expect(BENCHMARK_GATES['BG-08'].primaryMilestone).toBe('v1.1.0');
   });
 
   test('evaluateMetricThreshold enforces PASS, WARN, FAIL, SKIP across lte, gte, eq, lt, gt comparators', () => {

@@ -10,6 +10,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.1.0] - 2026-12-03
+
+### Added
+- **Hybrid Protocol-Accelerated Turbo Scheduler (`StandardBrowser` / `TurboBrowser` / `HybridProtocol`)**:
+  - Added HTTP server-clock calibration (`Date` header + half-RTT offset compensation), persistent TLS 1.3 / HTTP/2 keep-alive connection pooling enforcing Enclave `NetPolicyGuard`, `ETag`/`If-None-Match` structured polling (`protocol_probe`), single-digit millisecond native Rust protocol dispatch (`protocol_action`), instant `Set-Cookie` + `checkout_url` transfer into pre-warmed Full Chromium (`waiting_human_payment` via zero-restart `Takeover`), `TurboBrowser` pre-resolved CDP handle dispatch, and atomic disk persistence/rehydration (`schedules_state.json`).
+  - Strict compliance guardrails enforced fail-closed: HTTP `403`/`429` challenge headers or CAPTCHA keywords immediately halt into `waiting_human_verification`, HTTP `429`/`503` `Retry-After` headers are honored automatically, and checkout always pauses for explicit human payment.
+  - Added benchmark gate **`BG-08`** (`benchmarks/gates/bg08.ts`, live results in `benchmarks/results/v1.1.0/bg01-08.md`): live `sahasrad` `HybridProtocol` P95 dispatch latency **< 1 ms** (`0 ms` rounded, target `<= 25 ms`), **4,980x** faster than `TurboBrowser` (`249 ms`), **100%** `waiting_human_payment` handoff.
+- **Zero-Disruption OTA Auto-Update & Live Config Hot-Reload (`/v1/system/*`)**:
+  - Added `OtaManager` (`crates/sahasrad/src/ota.rs`) serving `GET /v1/system/update/status`, `POST /v1/system/update/{check,stage,apply,rollback}`, and `POST /v1/system/reload`.
+  - Enforces fail-closed SHA-256 + Ed25519 signature verification (`sahasra-ota-v1:{version}:{sha256}`), background artifact staging, active-session busy deferral (`pending_idle_swap` whenever any Hand is in `Takeover` or Schedule is in `waiting_human_payment`/`waiting_human_verification`/`executing`), atomic hot-upgrade checkpointing + `.prev` binary rollback, same-origin HTTPS bearer auth (`SAHASRA_OTA_AUTH_TOKEN`/`GITHUB_TOKEN`, stripped on cross-origin redirects), and zero-downtime `sahasrad.toml`/enclave hot-reloading preserving all active Hands.
+- **Native Pure-Rust HTTPS/TLS 1.3 + HTTP/2 (`hyper-rustls` + `rustls` + `webpki-roots`)**:
+  - Enabled native TLS 1.2/1.3 & HTTP/2 (zero OpenSSL C dependency) across `NativeHttpEcoDriver` (cutting real-world HTTPS Eco Hand memory from **174 MiB → 2 MiB**), `ApiHand`, `HybridProtocol` Scheduler, and `OtaManager` (removing the `curl` subprocess fallback and adding HTTPS-downgrade-proof redirect following).
+- **CLI, 21-Tool MCP Bridge, Control Deck UI & SDK Parity**:
+  - Added `sahasra watch --profile <standard|turbo|hybrid>` protocol options, `sahasra update <status|check|stage|apply|rollback>`, `sahasra reload`, and expanded MCP stdio bridge to **21 tools** (`sahasra_system_update`, `sahasra_system_reload`).
+  - Added `WatchOrderDrawer.tsx`, 5th `Updates & Reload` tab in `EcosystemDrawer.tsx`, 12 new Tauri v2 IPC commands, and seamless Hot-Swap daemon auto-reconnect in `apps/sahasra-desk`.
+  - Updated `@sahasra/sdk` (TypeScript) and `sdk/python` (sync/async + agent tools) with 1:1 parity for Turbo Scheduler and `/v1/system/*`.
+- **GitHub Actions Quota Rescue & Zero-Cost Local Release Pipeline**:
+  - Updated `.github/workflows/ci.yml` to default push/PR checks to 1x-cost `ubuntu-latest` with `paths-ignore` and opt-in `workflow_dispatch` `include_macos`, cutting CI billing usage by ~90%.
+  - Added `scripts/local-release.sh` to build local native binaries, `Sahasra Desk` DMG, `SHA256SUMS.txt`, and signed `ota-manifest.json` at `$0` Actions cost.
+
+### Fixed
+- **Windows `Sahasra Desk` Loopback TCP Connectivity**: Upgraded `apps/sahasra-desk/src-tauri/src/uds_client.rs` to support strictly loopback TCP (`127.0.0.1`, `::1`, `SAHASRA_LISTEN_TCP`) alongside `#[cfg(unix)]` UDS so Windows desktop builds connect cleanly to `sahasrad --listen-tcp` instead of returning `UnsupportedPlatform`.
+- **Daemon & Cross-Layer Reliability**: Fixed macOS `bind_unix_listener` stale-socket probe race, added `SIGINT`/`SIGTERM` schedule drain in `sahasrad`, added pooled Chromium host crash self-healing, fixed GitHub Release OTA asset matching to prefer `sahasra-v*` archives over desktop `.dmg`/`.msi` installers and match Rust target triples, fixed CLI/Desk OTA wire normalization, and fixed Python SDK `list_schedules` response unwrapping.
+
+---
+
 ## [1.0.1] - 2026-12-03
 
 ### Fixed

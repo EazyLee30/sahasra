@@ -40,8 +40,8 @@ export const BG08_GATE_DEFINITION: BenchmarkGateDefinition = {
   description:
     'Measures HybridProtocol direct keep-alive HTTP stock-probe + order-action trigger latency against standard/turbo browser DOM roundtrip latency while verifying 100% WaitingHumanPayment handoff compliance.',
   docRef: BG08_DOC_REF,
-  bindingMilestones: ['v1.0.2'],
-  primaryMilestone: 'v1.0.2',
+  bindingMilestones: ['v1.1.0'],
+  primaryMilestone: 'v1.1.0',
   thresholds: [
     {
       metric: 'hybrid_trigger_p95_ms',

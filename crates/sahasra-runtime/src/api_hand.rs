@@ -14,6 +14,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body as _, Bytes};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
+use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::{EnclaveConfig, HandId, NetworkSection, SahasraError, SahasraResult};
@@ -320,10 +321,10 @@ impl ApiHand {
     ///
     /// Security and execution order:
     /// 1. Validates the URL scheme (`http://` or `https://`) and non-empty host.
-    /// 2. Evaluates [`DomainFilter::check_host`] before opening any socket or checking TLS.
-    /// 3. Rejects direct `https://` requests cleanly with [`SahasraError::ProtocolError`].
-    /// 4. Serializes GraphQL or JSON payloads and validates request headers.
-    /// 5. Executes HTTP/1.1 with a single total deadline and bounded response frame streaming.
+    /// 2. Evaluates [`DomainFilter::check_host`] before opening any socket or TLS handshake.
+    /// 3. Serializes GraphQL or JSON payloads and validates request headers.
+    /// 4. Executes HTTP/1.1 or HTTP/2 (with native Rustls TLS 1.2/1.3 for `https://`)
+    ///    under a single total deadline and bounded response frame streaming.
     pub async fn execute(&self, spec: &ApiRequestSpec) -> SahasraResult<ApiResponseResult> {
         let started = Instant::now();
         let parsed = parse_and_validate_url(&spec.url)?;
@@ -331,12 +332,7 @@ impl ApiHand {
         self.domain_filter
             .check_host(&self.enclave.enclave.name, &parsed.host, parsed.port)?;
 
-        if parsed.is_https {
-            return Err(SahasraError::ProtocolError(format!(
-                "direct HTTPS/TLS transport for `{}` is not compiled into this minimal HTTP/1.1 ApiHand client; route HTTPS requests through an enclave TLS proxy",
-                parsed.url
-            )));
-        }
+        let _is_https = parsed.is_https;
 
         let (body_bytes, default_json_content_type) = build_request_body(spec)?;
         let request = build_hyper_request(
@@ -403,7 +399,14 @@ async fn execute_http_request(
     timeout_ms: u64,
     response_limit: usize,
 ) -> SahasraResult<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
-    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
 
     tokio::time::timeout_at(deadline, async {
         let response = client.request(request).await.map_err(|err| {
@@ -939,13 +942,20 @@ mod tests {
         assert_eq!(https_denied_err.code(), ErrorCode::NetworkBlocked);
         assert!(https_denied_err.to_string().contains("deny_domains"));
 
-        // Allowed HTTPS host -> clean ProtocolError explaining TLS proxy requirement
+        // Allowed HTTPS host passes domain policy and reaches native Rustls transport
+        // (unreachable RFC 2606 `.example` host fails cleanly at transport/DNS as ProtocolError)
         let https_allowed_err = hand
-            .execute(&ApiRequestSpec::get("https://api.allowed.example/v1/ok"))
+            .execute(
+                &ApiRequestSpec::get("https://api.allowed.example/v1/ok").with_timeout_ms(2_000),
+            )
             .await
             .unwrap_err();
         assert_eq!(https_allowed_err.code(), ErrorCode::ProtocolError);
-        assert!(https_allowed_err.to_string().contains("TLS"));
+        assert!(
+            https_allowed_err
+                .to_string()
+                .contains("https://api.allowed.example/v1/ok")
+        );
 
         // Fail-closed proxy mode without upstream proxy ref -> NetworkBlocked
         let mut proxy_enclave = EnclaveConfig::default_for("proxy-only");

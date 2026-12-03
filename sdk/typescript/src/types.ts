@@ -1647,6 +1647,7 @@ export interface OtaStatusResponse {
   current_version: string;
   channel: string;
   state: OtaState | (string & {});
+  available_version?: string | null;
   target_triple?: string;
   latest_version?: string | null;
   update_available?: boolean;
@@ -1654,13 +1655,18 @@ export interface OtaStatusResponse {
   staged_path?: string | null;
   staged_sha256?: string | null;
   signature_verified?: boolean;
+  busy_sessions?: number;
+  busy_reason?: string | null;
+  deferred_apply?: boolean;
   rollback_version?: string | null;
   rollback_available?: boolean;
+  previous_binary_path?: string | null;
   active_hands?: number;
   active_schedules?: number;
   deferred_reason?: string | null;
   last_checked_at?: string | null;
   last_error?: string | null;
+  hot_reloads_count?: number;
 }
 
 /** Request DTO for `POST /v1/system/update/check`. */
@@ -1682,6 +1688,7 @@ export interface OtaCheckResponse {
   release_notes?: string | null;
   published_at?: string | null;
   checked_at?: string;
+  status?: OtaStatusResponse;
 }
 
 /** Request DTO for `POST /v1/system/update/stage`. */
@@ -1696,14 +1703,17 @@ export interface OtaStageRequest {
 
 /** Response DTO for `POST /v1/system/update/stage`. */
 export interface OtaStageResponse {
-  staged: boolean;
-  version: string;
+  staged?: boolean;
+  staged_version?: string;
+  staged_path?: string;
+  version?: string;
   artifact_path?: string | null;
   sha256?: string | null;
   sha256_verified?: boolean;
   signature_verified?: boolean;
   bytes_written?: number;
   staged_at?: string;
+  status?: OtaStatusResponse;
 }
 
 /** Request DTO for `POST /v1/system/update/apply`. */
@@ -1718,14 +1728,19 @@ export interface OtaApplyResponse {
   applied: boolean;
   deferred?: boolean;
   dry_run?: boolean;
+  active_version?: string;
   previous_version?: string;
   target_version?: string;
+  busy_sessions?: number;
+  busy_reason?: string | null;
+  checkpoint_path?: string | null;
   active_hands?: number;
   active_schedules?: number;
   checkpoint_saved?: boolean;
   backup_path?: string | null;
   reason?: string | null;
   message?: string | null;
+  status?: OtaStatusResponse;
 }
 
 /** Response DTO for `POST /v1/system/update/rollback`. */
@@ -1735,6 +1750,7 @@ export interface OtaRollbackResponse {
   restored_version?: string | null;
   backup_path?: string | null;
   message?: string | null;
+  status?: OtaStatusResponse;
 }
 
 /** Request DTO for `POST /v1/system/reload`. */
@@ -1746,9 +1762,13 @@ export interface ConfigReloadRequest {
 /** Response DTO for `POST /v1/system/reload`. */
 export interface ConfigReloadResponse {
   reloaded: boolean;
+  max_ram_mb?: number;
+  max_concurrent_hands?: number;
+  enclaves_loaded?: number;
+  reload_count?: number;
+  active_hands_preserved?: number;
   config_path?: string | null;
   enclaves_dir?: string | null;
-  enclaves_loaded?: number;
   changed_keys?: string[];
   warnings?: string[];
   reloaded_at?: string;

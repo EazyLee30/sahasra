@@ -4497,6 +4497,7 @@ class OtaStatusResponse(TypedDict, total=False):
     current_version: str
     channel: str
     state: str
+    available_version: Optional[str]
     target_triple: str
     latest_version: Optional[str]
     update_available: bool
@@ -4504,13 +4505,18 @@ class OtaStatusResponse(TypedDict, total=False):
     staged_path: Optional[str]
     staged_sha256: Optional[str]
     signature_verified: bool
+    busy_sessions: int
+    busy_reason: Optional[str]
+    deferred_apply: bool
     rollback_version: Optional[str]
     rollback_available: bool
+    previous_binary_path: Optional[str]
     active_hands: int
     active_schedules: int
     deferred_reason: Optional[str]
     last_checked_at: Optional[str]
     last_error: Optional[str]
+    hot_reloads_count: int
 
 
 class OtaCheckRequest(TypedDict, total=False):
@@ -4534,6 +4540,7 @@ class OtaCheckResponse(TypedDict, total=False):
     release_notes: Optional[str]
     published_at: Optional[str]
     checked_at: str
+    status: OtaStatusResponse
 
 
 class OtaStageRequest(TypedDict, total=False):
@@ -4551,6 +4558,8 @@ class OtaStageResponse(TypedDict, total=False):
     """Response DTO for ``POST /v1/system/update/stage``."""
 
     staged: bool
+    staged_version: str
+    staged_path: str
     version: str
     artifact_path: Optional[str]
     sha256: Optional[str]
@@ -4558,6 +4567,7 @@ class OtaStageResponse(TypedDict, total=False):
     signature_verified: bool
     bytes_written: int
     staged_at: str
+    status: OtaStatusResponse
 
 
 class OtaApplyRequest(TypedDict, total=False):
@@ -4574,14 +4584,19 @@ class OtaApplyResponse(TypedDict, total=False):
     applied: bool
     deferred: bool
     dry_run: bool
+    active_version: str
     previous_version: str
     target_version: str
+    busy_sessions: int
+    busy_reason: Optional[str]
+    checkpoint_path: Optional[str]
     active_hands: int
     active_schedules: int
     checkpoint_saved: bool
     backup_path: Optional[str]
     reason: Optional[str]
     message: Optional[str]
+    status: OtaStatusResponse
 
 
 class OtaRollbackResponse(TypedDict, total=False):
@@ -4592,6 +4607,7 @@ class OtaRollbackResponse(TypedDict, total=False):
     restored_version: Optional[str]
     backup_path: Optional[str]
     message: Optional[str]
+    status: OtaStatusResponse
 
 
 class ConfigReloadRequest(TypedDict, total=False):
@@ -4605,9 +4621,13 @@ class ConfigReloadResponse(TypedDict, total=False):
     """Response DTO for ``POST /v1/system/reload``."""
 
     reloaded: bool
+    max_ram_mb: int
+    max_concurrent_hands: int
+    enclaves_loaded: int
+    reload_count: int
+    active_hands_preserved: int
     config_path: Optional[str]
     enclaves_dir: Optional[str]
-    enclaves_loaded: int
     changed_keys: list[str]
     warnings: list[str]
     reloaded_at: str

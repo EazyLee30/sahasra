@@ -37,6 +37,7 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -78,7 +79,7 @@ pub const DEFAULT_CAPTCHA_GUARD_KEYWORDS: [&str; 10] = [
     "安全验证",
 ];
 
-type ScheduleHttpClient = Client<HttpConnector, Full<Bytes>>;
+type ScheduleHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
 
 const fn default_prewarm_secs() -> u64 {
     DEFAULT_PREWARM_SECS
@@ -840,10 +841,17 @@ impl ScheduleManager {
 }
 
 fn build_keepalive_http_client() -> ScheduleHttpClient {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
     Client::builder(TokioExecutor::new())
         .pool_idle_timeout(Duration::from_secs(60))
         .pool_max_idle_per_host(8)
-        .build_http::<Full<Bytes>>()
+        .build(connector)
 }
 
 async fn persist_schedules_to_disk(

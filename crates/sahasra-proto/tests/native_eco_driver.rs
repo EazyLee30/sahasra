@@ -2089,9 +2089,13 @@ async fn native_eco_special_urls_close_and_eco_routing_helpers() -> TestResult {
     let b64_snap = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
     let _ = find_handle(&b64_snap.nodes, "button", "Launch")?;
 
-    // 4. Unsupported https:// scheme returns a clear ProtocolError.
+    // 4. Unsupported non-HTTP(S) schemes and unreachable HTTPS loopback ports return a clear ProtocolError.
     assert!(matches!(
-        driver.navigate("https://example.com").await,
+        driver.navigate("ftp://example.com").await,
+        Err(SahasraError::ProtocolError(_))
+    ));
+    assert!(matches!(
+        driver.navigate("https://127.0.0.1:1/").await,
         Err(SahasraError::ProtocolError(_))
     ));
 

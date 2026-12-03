@@ -13,6 +13,7 @@ use async_trait::async_trait;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, header};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::TokioExecutor;
@@ -33,10 +34,23 @@ use crate::driver::{
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
-const DEFAULT_USER_AGENT: &str = "Sahasra-NativeHttpEco/0.1";
+const DEFAULT_USER_AGENT: &str = concat!("Sahasra-NativeHttpEco/", env!("CARGO_PKG_VERSION"));
 const NATIVE_ECO_ESTIMATED_RSS_MB: u64 = 2;
 
-type HttpClient = Client<HttpConnector, Full<Bytes>>;
+type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+fn build_eco_https_client() -> HttpClient {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let connector = HttpsConnectorBuilder::new()
+        .with_webpki_roots()
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .build();
+    Client::builder(TokioExecutor::new())
+        .pool_idle_timeout(Duration::from_secs(60))
+        .build(connector)
+}
 
 /// Configuration for [`NativeHttpEcoDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,7 +112,7 @@ impl NativeHttpEcoDriver {
 
     /// Creates a new [`NativeHttpEcoDriver`] with explicit `config`.
     pub fn with_config(config: NativeHttpEcoConfig) -> Self {
-        let http_client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        let http_client = build_eco_https_client();
         Self {
             config,
             http_client,
@@ -1473,9 +1487,9 @@ fn validate_http_url(url: &str) -> SahasraResult<ParsedUrl> {
     let parsed = parse_url(url).ok_or_else(|| {
         SahasraError::ProtocolError(format!("invalid or unsupported URL `{url}`"))
     })?;
-    if parsed.scheme != "http" {
+    if parsed.scheme != "http" && parsed.scheme != "https" {
         return Err(SahasraError::ProtocolError(format!(
-            "unsupported URL scheme `{}` in `{url}` (NativeHttpEcoDriver supports `http://`, `data:text/html`, and `about:blank`)",
+            "unsupported URL scheme `{}` in `{url}` (NativeHttpEcoDriver supports `http://`, `https://`, `data:text/html`, and `about:blank`)",
             parsed.scheme
         )));
     }
@@ -3657,7 +3671,7 @@ mod tests {
         assert_eq!(cfg.request_timeout, Duration::from_secs(10));
         assert_eq!(cfg.max_redirects, 5);
         assert_eq!(cfg.max_body_bytes, 4 * 1024 * 1024);
-        assert_eq!(cfg.user_agent, "Sahasra-NativeHttpEco/0.1");
+        assert_eq!(cfg.user_agent, DEFAULT_USER_AGENT);
 
         let from_empty: NativeHttpEcoConfig = serde_json::from_str("{}").unwrap();
         assert_eq!(from_empty, cfg);
@@ -3879,7 +3893,8 @@ mod tests {
         let blank = driver.navigate("about:blank").await.unwrap();
         assert_eq!(blank.url, "about:blank");
         assert_eq!(blank.http_status, Some(200));
-        assert!(driver.navigate("https://example.com").await.is_err());
+        // Unreachable loopback HTTPS port exercises native TLS connector cleanly offline
+        assert!(driver.navigate("https://127.0.0.1:1/").await.is_err());
 
         driver.close().await.unwrap();
         assert!(driver.is_closed().await);
