@@ -483,9 +483,12 @@ pub fn clamp_quality(quality: u8) -> u8 {
 }
 
 /// Maps a target FPS (`1..=30`) to a CDP `every_nth_frame` stride (`>= 1`) relative to [`MAX_SCREENCAST_FPS`].
+///
+/// Uses floor division (clamped to `>= 1`) so high-rate Focus Takeover streams such as `24` FPS
+/// receive `every_nth_frame = 1` rather than being rounded up to stride `2` (15 FPS).
 pub fn fps_to_every_nth_frame(fps: u8) -> u32 {
     let clamped = u32::from(clamp_fps(fps));
-    u32::from(MAX_SCREENCAST_FPS).div_ceil(clamped)
+    (u32::from(MAX_SCREENCAST_FPS) / clamped).max(1)
 }
 
 /// Maps a CDP `every_nth_frame` stride back to a clamped target FPS (`1..=30`).
@@ -693,6 +696,7 @@ mod tests {
         assert_eq!(mid.effective_quality(), 70);
         assert_eq!(mid.effective_max_width(), 1920);
         assert_eq!(mid.effective_max_height(), 1080);
+        assert_eq!(mid.to_screencast_config().every_nth_frame, 1);
 
         let high = ScreencastQuery {
             fps: Some(99),
@@ -721,6 +725,7 @@ mod tests {
         assert_eq!(fps_to_every_nth_frame(1), 30);
         assert_eq!(fps_to_every_nth_frame(10), 3);
         assert_eq!(fps_to_every_nth_frame(15), 2);
+        assert_eq!(fps_to_every_nth_frame(24), 1);
         assert_eq!(fps_to_every_nth_frame(30), 1);
         assert_eq!(fps_to_every_nth_frame(60), 1);
 

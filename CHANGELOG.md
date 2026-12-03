@@ -10,6 +10,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.2.0] - 2026-12-03
+
+### Added
+- **Zero-Browser First Scriptable Engine (`ScriptHand` + Multi-Step `ProtocolPipeline`, `/v1/scripts*` & `/v1/hands/script/run`)**:
+  - Added `ScriptManager` (`crates/sahasrad/src/scripts.rs`) supporting **pure-Rust zero-browser multi-step `ProtocolPipeline`** execution (0 Chromium processes, automatic cross-step `Set-Cookie` chaining, JSONPath / Header / Cookie extraction, pure-Rust RFC 2104 `{{hmac_sha256:ENV:payload}}`, `{{sha256:...}}`, `{{base64:...}}`, `{{unix_ms}}`, `{{unix_s}}`, `{{uuid}}`, `{{env:...}}` with automatic secret redaction, Enclave `NetPolicyGuard`, and fail-closed CAPTCHA/403/429 halt into `halt_verification`).
+  - Added **Enclave-Governed External `ScriptHand`** (`python` / `bun` / `node` / `shell`) with `0o600` ephemeral Vault Session Cookie Bridge (`SAHASRA_SESSION_COOKIES_FILE`), Enclave proxy environment injection, bounded stdout/stderr, structured JSON handoff (`handoff_payment` / `halt_verification` / `done` / `retry`), and **on-demand Full Chromium materialization ONLY when human payment or verification handoff is required**.
+  - Shipped 3 built-in hot-reloadable templates (`builtin-order-pipeline`, `builtin-restock-probe`, `builtin-webhook-monitor`) plus 3 runnable zero-browser example scripts in `examples/scripts/` (`multi-step-order-pipeline.toml` measured **1 ms** 3-step live latency, `restock-watcher.py`, `price-drop-alert.ts`).
+  - Added 4th scheduler profile `ExecutionProfile::ScriptPipeline` (`script_pipeline`) in `ScheduleManager`.
+- **True Startup Hot-Upgrade Checkpoint Recovery, Background Auto-OTA Policy & WS Heartbeats**:
+  - Added idempotent startup recovery (`OtaManager::recover_from_hot_upgrade_checkpoint`) restoring active Hands from `hot_upgrade_checkpoint.json` on daemon boot and surfacing `last_recovery` on `GET /v1/system/update/status` (verified live across 2-process daemon restart).
+  - Added persisted background Auto-OTA policy (`GET/POST /v1/system/update/policy`) with background silent staging, `require_ed25519_signature` enforcement, and `auto_apply_when_idle` deferral while human takeover/payment sessions are active.
+  - Extended `POST /v1/system/reload` to hot-reload both `sahasrad.toml`/enclaves AND `<scripts_dir>` user scripts with zero downtime (`scripts_loaded`), and added 20-second WebSocket `Ping` heartbeats in `crates/sahasrad/src/ws.rs`.
+- **CLI, Upgraded `sahasra top`, 23-Tool MCP Bridge, Control Deck Script Studio & SDK Parity**:
+  - Added `sahasra script <list|get|save|delete|run>`, `sahasra watch --profile script`, `sahasra update policy`, upgraded `sahasra top` bottom status bar (active schedules, loaded scripts, OTA state), and expanded MCP stdio bridge to **23 tools** (`sahasra_script_run`, `sahasra_script_manage`).
+  - Added `ScriptStudioDrawer.tsx` (zero-browser script runner, hot-reload editor, per-step ms telemetry, 1-click Takeover & Pay), `script_pipeline` schedule profile, Auto-OTA Policy toggles, `last_recovery` banner, and 7 new Tauri v2 IPC commands in `apps/sahasra-desk`.
+  - Added full TS (`@sahasra/sdk`) & Python (`sahasra_sdk` + `run_script_tool`) parity, live `BG-08` multi-step zero-browser `ProtocolPipeline` benchmark telemetry (`benchmarks/results/v1.2.0/bg01-08.md`), and architecture guide [`docs/11-script-engine-and-hot-upgrade.md`](docs/11-script-engine-and-hot-upgrade.md).
+
+### Fixed
+- **Focus Takeover Screencast FPS & CDP Input Contention (`crates/sahasrad/src/v02_controls.rs` & `live_backend.rs`)**: Fixed `fps_to_every_nth_frame(24)` rounding up via `div_ceil` to stride `2` (silently throttling 24 FPS Focus Takeover to 15 FPS) and eliminated synchronous back-to-back 50 ms `Page.captureScreenshot` polling on idle pages in `run_live_screencast_forwarder` (retaining live `Page.screencastFrame` push + 250 ms idle real-frame refreshes). Improved live `BG-05` from `19.69 fps` / `11.59 ms` input RTT to **`41.57 fps` (PASS)** and **`0.80 ms` input RTT (`-93.1%`)**.
+- **Benchmark Resource Leak (`benchmarks/gates/bg08.ts`)**: Fixed `BG-08` live cleanup to delete Hands spawned by temporary benchmark schedules (eliminating 7 leaked Takeover Hands after benchmark completion).
+- **Pipeline TOML Compatibility (`crates/sahasrad/src/scripts.rs` & `examples/scripts/multi-step-order-pipeline.toml`)**: Aligned example TOML fields with canonical `ProtocolPipelineSpec` and added backward-compatible `serde(alias)` entries (`extract`, `checkout_url_var`, `order_id_var`, `expected_status_min/max`).
+
+---
+
 ## [1.1.0] - 2026-12-03
 
 ### Added

@@ -5336,6 +5336,67 @@ async fn capture_screencast_fallback_frame(
     })
 }
 
+const IDLE_SCREENSHOT_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
+struct ScreencastCadenceState {
+    seq: u64,
+    last_cdp_frame_at: Option<Instant>,
+    last_real_capture_at: Option<Instant>,
+    last_real_frame: Option<ScreencastWireFrame>,
+}
+
+async fn emit_idle_or_fallback_frame(
+    hand_id: &HandId,
+    driver: &ChromiumCdpDriver,
+    tx: &mpsc::Sender<ScreencastWireFrame>,
+    sanitized: &ScreencastConfig,
+    fps_target: u8,
+    frame_interval: Duration,
+    state: &mut ScreencastCadenceState,
+) -> bool {
+    if state
+        .last_cdp_frame_at
+        .is_some_and(|t| t.elapsed() < frame_interval)
+    {
+        return true;
+    }
+
+    let needs_fresh_screenshot = state.last_real_frame.is_none()
+        || state
+            .last_real_capture_at
+            .is_none_or(|t| t.elapsed() >= IDLE_SCREENSHOT_REFRESH_INTERVAL);
+
+    if needs_fresh_screenshot {
+        if let Some(wire) = capture_screencast_fallback_frame(
+            hand_id,
+            driver,
+            tx,
+            sanitized,
+            fps_target,
+            &mut state.seq,
+        )
+        .await
+        {
+            state.last_real_capture_at = Some(Instant::now());
+            state.last_real_frame = Some(wire.clone());
+            return tx.send(wire).await.is_ok();
+        }
+        return !(tx.is_closed() || driver.client().is_closed());
+    }
+
+    if let Some(cached) = state.last_real_frame.as_ref() {
+        // Reuse the latest real Chromium framebuffer between idle refresh probes so static pages
+        // maintain steady Focus Takeover cadence without flooding CDP with redundant screenshots.
+        state.seq = state.seq.saturating_add(1);
+        let mut paced = cached.clone();
+        paced.seq = state.seq;
+        paced.timestamp_ms = now_timestamp_ms();
+        return tx.send(paced).await.is_ok();
+    }
+
+    true
+}
+
 async fn run_live_screencast_forwarder(
     hand_id: HandId,
     driver: Arc<ChromiumCdpDriver>,
@@ -5346,9 +5407,12 @@ async fn run_live_screencast_forwarder(
 ) {
     let frame_interval = Duration::from_millis((1_000 / u64::from(fps_target.max(1))).max(16));
     let mut next_fallback_at = Instant::now();
-
-    let mut seq: u64 = 0;
-    let mut last_cdp_frame_at: Option<Instant> = None;
+    let mut state = ScreencastCadenceState {
+        seq: 0,
+        last_cdp_frame_at: None,
+        last_real_capture_at: None,
+        last_real_frame: None,
+    };
     let mut cdp_open = true;
 
     loop {
@@ -5361,13 +5425,14 @@ async fn run_live_screencast_forwarder(
                         if frame.data_b64.is_empty() {
                             continue;
                         }
-                        seq = seq.saturating_add(1);
+                        state.seq = state.seq.saturating_add(1);
                         let now = Instant::now();
-                        last_cdp_frame_at = Some(now);
+                        state.last_cdp_frame_at = Some(now);
+                        state.last_real_capture_at = Some(now);
                         next_fallback_at = now + frame_interval;
                         let wire = ScreencastWireFrame {
                             hand_id: hand_id.to_string(),
-                            seq,
+                            seq: state.seq,
                             format: frame.format,
                             data_base64: frame.data_b64,
                             width: frame.width.max(1),
@@ -5378,6 +5443,7 @@ async fn run_live_screencast_forwarder(
                                 .unwrap_or_else(now_timestamp_ms),
                             fps_target,
                         };
+                        state.last_real_frame = Some(wire.clone());
                         if tx.send(wire).await.is_err() {
                             break;
                         }
@@ -5395,29 +5461,29 @@ async fn run_live_screencast_forwarder(
                 if driver.client().is_closed() {
                     break;
                 }
-                let capture_started = Instant::now();
-                if last_cdp_frame_at.is_none_or(|t| t.elapsed() >= frame_interval) {
-                    if let Some(wire) = capture_screencast_fallback_frame(
-                        &hand_id,
-                        &driver,
-                        &tx,
-                        &sanitized,
-                        fps_target,
-                        &mut seq,
-                    )
-                    .await
-                    {
-                        if tx.send(wire).await.is_err() {
-                            break;
-                        }
-                    } else if tx.is_closed() || driver.client().is_closed() {
-                        break;
-                    }
+                let tick_now = Instant::now();
+                if !emit_idle_or_fallback_frame(
+                    &hand_id,
+                    &driver,
+                    &tx,
+                    &sanitized,
+                    fps_target,
+                    frame_interval,
+                    &mut state,
+                )
+                .await
+                {
+                    break;
                 }
-                next_fallback_at = capture_started
+                let now = Instant::now();
+                let scheduled_next = next_fallback_at
                     .checked_add(frame_interval)
-                    .unwrap_or_else(Instant::now)
-                    .max(Instant::now());
+                    .unwrap_or(now);
+                next_fallback_at = if now.saturating_duration_since(tick_now) > frame_interval {
+                    now + frame_interval
+                } else {
+                    scheduled_next.max(now)
+                };
             }
         }
     }

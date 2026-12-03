@@ -2,7 +2,7 @@
 
 [package]
 name = "sahasra-desk"
-version = "1.1.0"
+version = "1.2.0"
 description = "Sahasra Control Deck — Tauri v2 desktop shell for Swarm Grid observation and zero-restart human takeover"
 authors = ["Eazy Lee"]
 license = "Apache-2.0"

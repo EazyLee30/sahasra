@@ -928,7 +928,7 @@ fn verify_cli_json_commands(
     assert_eq!(ota_json["data"]["state"], serde_json::json!("idle"));
     assert_eq!(ota_json["data"]["channel"], serde_json::json!("stable"));
 
-    // 5. sahasra --socket <sock> --json reload (zero-downtime config reload preserving active Hand)
+    // 5. sahasra --socket <sock> --json reload (zero-downtime config & scripts reload preserving active Hand)
     let reload_json = run_sahasra_cli_json(cli_bin, socket_path, home_dir, &["reload"])?;
     assert_eq!(reload_json["ok"], serde_json::json!(true));
     assert_eq!(reload_json["data"]["reloaded"], serde_json::json!(true));
@@ -938,6 +938,32 @@ fn verify_cli_json_commands(
             .unwrap_or(0)
             >= 1,
         "expected active hand to be preserved across hot-reload: {reload_json}"
+    );
+    assert!(
+        reload_json["data"]["scripts_loaded"].as_u64().unwrap_or(0) >= 3,
+        "expected >= 3 built-in scripts loaded on hot-reload: {reload_json}"
+    );
+
+    // 6. sahasra --socket <sock> --json script list (real cross-binary Script Engine parity)
+    let scripts_json = run_sahasra_cli_json(cli_bin, socket_path, home_dir, &["script", "list"])?;
+    assert_eq!(scripts_json["ok"], serde_json::json!(true));
+    let scripts_arr = scripts_json["data"]
+        .as_array()
+        .ok_or_else(|| fail("expected `data` array from `sahasra script list`"))?;
+    assert!(
+        scripts_arr.len() >= 3
+            && scripts_arr
+                .iter()
+                .any(|item| item["name"].as_str() == Some("builtin-order-pipeline")),
+        "expected built-in scripts in `sahasra script list`: {scripts_json}"
+    );
+
+    // 7. sahasra --socket <sock> --json update policy (real cross-binary Auto-OTA Policy parity)
+    let policy_json = run_sahasra_cli_json(cli_bin, socket_path, home_dir, &["update", "policy"])?;
+    assert_eq!(policy_json["ok"], serde_json::json!(true));
+    assert_eq!(
+        policy_json["data"]["require_ed25519_signature"],
+        serde_json::json!(true)
     );
 
     Ok(())
@@ -1010,7 +1036,7 @@ async fn verify_mcp_stdio_roundtrip(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or_else(|| fail("expected `result.tools` array in tools/list response"))?;
-    assert_eq!(tools.len(), 21);
+    assert_eq!(tools.len(), 23);
     for required_tool in [
         "hand_create",
         "hand_list",
@@ -1022,6 +1048,8 @@ async fn verify_mcp_stdio_roundtrip(
         "sahasra_schedule_watch",
         "sahasra_system_update",
         "sahasra_system_reload",
+        "sahasra_script_run",
+        "sahasra_script_manage",
     ] {
         assert!(
             tools

@@ -1,8 +1,8 @@
 class Sahasra < Formula
   desc "Local-first multi-engine AI browser runtime and control plane"
   homepage "https://github.com/EazyLee30/sahasra"
-  url "https://github.com/EazyLee30/sahasra/archive/refs/tags/v1.1.0.tar.gz"
-  # PLACEHOLDER: replace with `shasum -a 256` of the published v1.1.0 release tarball before tap release.
+  url "https://github.com/EazyLee30/sahasra/archive/refs/tags/v1.2.0.tar.gz"
+  # PLACEHOLDER: replace with `shasum -a 256` of the published v1.2.0 release tarball before tap release.
   sha256 "0000000000000000000000000000000000000000000000000000000000000000"
   license "Apache-2.0"
   head "https://github.com/EazyLee30/sahasra.git", branch: "main"

@@ -29,8 +29,9 @@ enclave = "shop"
 handoff_action = "handoff_payment"
 checkout_url_template = "{{checkout_url}}"
 order_id_template = "{{order_id}}"
-checkout_url_var = "checkout_url"
-order_id_var = "order_id"
+handoff_checkout_var = "checkout_url"
+handoff_order_id_var = "order_id"
+materialize_browser_on_handoff = true
 respect_retry_after = true
 timeout_ms = 10000
 captcha_guard_keywords = [
@@ -63,12 +64,12 @@ id = "fetch_session"
 name = "Fetch session context and CSRF nonce"
 method = "GET"
 url = "{{base_url}}/api/v1/session"
-expected_status_min = 200
-expected_status_max = 299
+expect_status_min = 200
+expect_status_max = 299
 respect_etag = true
 timeout_ms = 3000
 
-[steps.extract]
+[steps.extract_json]
 csrf_token = "data.csrf_token"
 session_id = "data.session_id"
 
@@ -80,8 +81,8 @@ id = "reserve_item"
 name = "Reserve inventory slot with HMAC-SHA256 signature"
 method = "POST"
 url = "{{base_url}}/api/v1/inventory/reserve"
-expected_status_min = 200
-expected_status_max = 299
+expect_status_min = 200
+expect_status_max = 299
 absent_contains = "sold_out"
 timeout_ms = 3000
 body = '{"sku":"{{sku}}","qty":{{qty}},"session_id":"{{session_id}}","nonce":"{{uuid}}","timestamp_ms":{{unix_ms}}}'
@@ -94,7 +95,7 @@ X-Idempotency-Key = "{{uuid}}"
 # SHOP_SIGN_KEY is pulled from the governing Enclave Vault and auto-redacted.
 X-Signature = "{{hmac_sha256:SHOP_SIGN_KEY:POST:/api/v1/inventory/reserve}}"
 
-[steps.extract]
+[steps.extract_json]
 reservation_id = "data.reservation_id"
 reservation_token = "data.reservation_token"
 
@@ -106,8 +107,8 @@ id = "create_order"
 name = "Create pending order and hand off checkout_url to human payment review"
 method = "POST"
 url = "{{base_url}}/api/v1/orders"
-expected_status_min = 200
-expected_status_max = 299
+expect_status_min = 200
+expect_status_max = 299
 timeout_ms = 4000
 body = '{"reservation_id":"{{reservation_id}}","reservation_token":"{{reservation_token}}","sku":"{{sku}}","qty":{{qty}},"idempotency_key":"{{uuid}}"}'
 
@@ -118,6 +119,6 @@ X-Request-Timestamp = "{{unix_ms}}"
 X-Idempotency-Key = "{{uuid}}"
 X-Signature = "{{hmac_sha256:SHOP_SIGN_KEY:POST:/api/v1/orders}}"
 
-[steps.extract]
+[steps.extract_json]
 order_id = "data.order_id"
 checkout_url = "data.checkout_url"

@@ -154,7 +154,7 @@ pub struct ProtocolPipelineStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     /// Extracts JSON dot-paths from the response body: `var_name -> dot.path`.
-    #[serde(default)]
+    #[serde(default, alias = "extract")]
     pub extract_json: BTreeMap<String, String>,
     /// Extracts lowercased response headers: `var_name -> header-name`.
     #[serde(default)]
@@ -162,9 +162,9 @@ pub struct ProtocolPipelineStep {
     /// Extracts cookie values from `Set-Cookie` / jar: `var_name -> cookie-name`.
     #[serde(default)]
     pub extract_cookie: BTreeMap<String, String>,
-    #[serde(default = "default_status_min")]
+    #[serde(default = "default_status_min", alias = "expected_status_min")]
     pub expect_status_min: u16,
-    #[serde(default = "default_status_max")]
+    #[serde(default = "default_status_max", alias = "expected_status_max")]
     pub expect_status_max: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
@@ -176,9 +176,17 @@ pub struct ProtocolPipelineSpec {
     pub steps: Vec<ProtocolPipelineStep>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "checkout_url_var",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub handoff_checkout_var: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "order_id_var",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub handoff_order_id_var: Option<String>,
     #[serde(default = "default_true")]
     pub materialize_browser_on_handoff: bool,

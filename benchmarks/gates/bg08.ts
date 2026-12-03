@@ -740,10 +740,16 @@ export async function runLiveBg08(
   const effectiveWarmup = Math.max(0, warmupRounds);
   const effectiveRounds = Math.max(1, sampleRounds);
   const createdScheduleIds = new Set<string>();
+  const createdHandIds = new Set<string>();
 
-  const cleanupSchedule = async (scheduleId: string): Promise<void> => {
+  const cleanupSchedule = async (scheduleId: string, handId?: string | null): Promise<void> => {
     createdScheduleIds.delete(scheduleId);
     await client.cancelSchedule(scheduleId).catch(() => undefined);
+    const targetHand = handId?.trim();
+    if (targetHand) {
+      createdHandIds.delete(targetHand);
+      await client.deleteHand(targetHand).catch(() => undefined);
+    }
   };
 
   const notes: string[] = [];
@@ -805,8 +811,13 @@ export async function runLiveBg08(
       }
 
       createdScheduleIds.add(created.schedule_id);
+      let spawnedHandId: string | null | undefined = created.hand_id;
       try {
         const finalSummary = await waitForScheduleHandoff(client, created);
+        spawnedHandId = finalSummary.hand_id ?? spawnedHandId;
+        if (spawnedHandId) {
+          createdHandIds.add(spawnedHandId);
+        }
         const wallElapsedMs = performance.now() - wallStart;
 
         if (i >= 0) {
@@ -839,7 +850,7 @@ export async function runLiveBg08(
           }
         }
       } finally {
-        await cleanupSchedule(created.schedule_id);
+        await cleanupSchedule(created.schedule_id, spawnedHandId);
       }
     }
 
@@ -865,8 +876,13 @@ export async function runLiveBg08(
         calibrate_server_clock: true,
       });
       createdScheduleIds.add(created.schedule_id);
+      let turboHandId: string | null | undefined = created.hand_id;
       try {
         const finalSummary = await waitForScheduleHandoff(client, created);
+        turboHandId = finalSummary.hand_id ?? turboHandId;
+        if (turboHandId) {
+          createdHandIds.add(turboHandId);
+        }
         const wallElapsedMs = performance.now() - wallStart;
         const dispatchLatency =
           typeof finalSummary.trigger_dispatch_latency_ms === 'number' &&
@@ -875,7 +891,7 @@ export async function runLiveBg08(
             : wallElapsedMs;
         turboBrowserLatencies.push(dispatchLatency);
       } finally {
-        await cleanupSchedule(created.schedule_id);
+        await cleanupSchedule(created.schedule_id, turboHandId);
       }
     }
 
@@ -1010,6 +1026,10 @@ export async function runLiveBg08(
   } finally {
     for (const id of [...createdScheduleIds]) {
       await cleanupSchedule(id);
+    }
+    for (const handId of [...createdHandIds]) {
+      createdHandIds.delete(handId);
+      await client.deleteHand(handId).catch(() => undefined);
     }
     shop.stop();
   }
