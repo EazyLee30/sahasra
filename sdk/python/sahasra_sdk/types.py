@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
-from typing import Any, Generic, Literal, Optional, TypeVar, Union
+from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union
 
 from .errors import ERROR_CODES, ErrorCode, SahasraApiError
 
@@ -4427,6 +4427,192 @@ class FleetPlacementDecision:
         }
 
 
+# ---------------------------------------------------------------------------
+# Wave E: Turbo Scheduler Hybrid Extensions & Zero-Disruption OTA / Hot-Reload
+# ---------------------------------------------------------------------------
+
+ExecutionProfile = Literal["standard_browser", "turbo_browser", "hybrid_protocol"]
+OtaChannel = Literal["stable", "beta", "nightly"]
+OtaState = Literal[
+    "idle",
+    "checking",
+    "available",
+    "staging",
+    "staged",
+    "deferred_busy",
+    "applying",
+    "applied",
+    "rolling_back",
+    "rolled_back",
+    "failed",
+]
+
+
+class ProtocolProbeSpec(TypedDict, total=False):
+    """Protocol-level stock/readiness probe spec for ``hybrid_protocol`` schedules."""
+
+    url: str
+    method: str
+    headers: dict[str, str]
+    match_json_path: Optional[str]
+    match_contains: Optional[str]
+    absent_contains: Optional[str]
+    respect_etag: bool
+
+
+class ProtocolActionSpec(TypedDict, total=False):
+    """Protocol-level pre-payment order submission spec for ``hybrid_protocol`` schedules."""
+
+    url: str
+    method: str
+    headers: dict[str, str]
+    body: Optional[str]
+    extract_checkout_url_json_path: Optional[str]
+    extract_order_id_json_path: Optional[str]
+    expected_status_min: int
+    expected_status_max: int
+
+
+class OtaManifestArtifact(TypedDict, total=False):
+    """Per-target binary artifact descriptor inside ``OtaManifest``."""
+
+    url: str
+    sha256: str
+    signature_b64: Optional[str]
+
+
+class OtaManifest(TypedDict, total=False):
+    """Signed OTA release manifest (``ota-manifest.json``)."""
+
+    version: str
+    channel: str
+    published_at: str
+    release_notes: Optional[str]
+    artifacts: dict[str, OtaManifestArtifact]
+
+
+class OtaStatusResponse(TypedDict, total=False):
+    """Response DTO for ``GET /v1/system/update/status``."""
+
+    current_version: str
+    channel: str
+    state: str
+    target_triple: str
+    latest_version: Optional[str]
+    update_available: bool
+    staged_version: Optional[str]
+    staged_path: Optional[str]
+    staged_sha256: Optional[str]
+    signature_verified: bool
+    rollback_version: Optional[str]
+    rollback_available: bool
+    active_hands: int
+    active_schedules: int
+    deferred_reason: Optional[str]
+    last_checked_at: Optional[str]
+    last_error: Optional[str]
+
+
+class OtaCheckRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/system/update/check``."""
+
+    channel: str
+    manifest_url: Optional[str]
+
+
+class OtaCheckResponse(TypedDict, total=False):
+    """Response DTO for ``POST /v1/system/update/check``."""
+
+    current_version: str
+    latest_version: str
+    channel: str
+    update_available: bool
+    target_triple: str
+    artifact_url: Optional[str]
+    sha256: Optional[str]
+    signature_b64: Optional[str]
+    release_notes: Optional[str]
+    published_at: Optional[str]
+    checked_at: str
+
+
+class OtaStageRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/system/update/stage``."""
+
+    version: str
+    artifact_url: Optional[str]
+    sha256: Optional[str]
+    signature_b64: Optional[str]
+    manifest_url: Optional[str]
+    public_key_b64: Optional[str]
+
+
+class OtaStageResponse(TypedDict, total=False):
+    """Response DTO for ``POST /v1/system/update/stage``."""
+
+    staged: bool
+    version: str
+    artifact_path: Optional[str]
+    sha256: Optional[str]
+    sha256_verified: bool
+    signature_verified: bool
+    bytes_written: int
+    staged_at: str
+
+
+class OtaApplyRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/system/update/apply``."""
+
+    defer_while_busy: bool
+    force: bool
+    dry_run: bool
+
+
+class OtaApplyResponse(TypedDict, total=False):
+    """Response DTO for ``POST /v1/system/update/apply``."""
+
+    applied: bool
+    deferred: bool
+    dry_run: bool
+    previous_version: str
+    target_version: str
+    active_hands: int
+    active_schedules: int
+    checkpoint_saved: bool
+    backup_path: Optional[str]
+    reason: Optional[str]
+    message: Optional[str]
+
+
+class OtaRollbackResponse(TypedDict, total=False):
+    """Response DTO for ``POST /v1/system/update/rollback``."""
+
+    rolled_back: bool
+    previous_version: str
+    restored_version: Optional[str]
+    backup_path: Optional[str]
+    message: Optional[str]
+
+
+class ConfigReloadRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/system/reload``."""
+
+    config_path: Optional[str]
+    enclaves_dir: Optional[str]
+
+
+class ConfigReloadResponse(TypedDict, total=False):
+    """Response DTO for ``POST /v1/system/reload``."""
+
+    reloaded: bool
+    config_path: Optional[str]
+    enclaves_dir: Optional[str]
+    enclaves_loaded: int
+    changed_keys: list[str]
+    warnings: list[str]
+    reloaded_at: str
+
+
 __all__ = [
     "ActKind",
     "ActRequest",
@@ -4565,6 +4751,23 @@ __all__ = [
     "TakeoverRequestedEvent",
     "TakeoverResponse",
     "VerifyLicenseRequest",
+    "ExecutionProfile",
+    "ProtocolProbeSpec",
+    "ProtocolActionSpec",
+    "OtaChannel",
+    "OtaState",
+    "OtaManifestArtifact",
+    "OtaManifest",
+    "OtaStatusResponse",
+    "OtaCheckRequest",
+    "OtaCheckResponse",
+    "OtaStageRequest",
+    "OtaStageResponse",
+    "OtaApplyRequest",
+    "OtaApplyResponse",
+    "OtaRollbackResponse",
+    "ConfigReloadRequest",
+    "ConfigReloadResponse",
     "act_click",
     "act_eval",
     "act_key",

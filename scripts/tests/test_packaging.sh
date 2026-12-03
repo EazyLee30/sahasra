@@ -192,6 +192,7 @@ test_shell_scripts() {
 
   for rel_path in \
     "scripts/install.sh" \
+    "scripts/local-release.sh" \
     "scripts/notarize-macos.sh" \
     "scripts/verify-workspace.sh" \
     "scripts/release-check.sh" \
@@ -1718,6 +1719,205 @@ assert "CycloneDX" in raw and "sbom.cdx.json" in raw and "cargo metadata" in raw
   fi
 }
 
+# ------------------------------------------------------------------------------
+# 15. scripts/local-release.sh & CI/Release Quota Rescue (.github/workflows/*)
+# ------------------------------------------------------------------------------
+test_local_release_and_ci_quota() {
+  local local_rel="${REPO_ROOT}/scripts/local-release.sh"
+  local ci_wf="${REPO_ROOT}/.github/workflows/ci.yml"
+  local rel_wf="${REPO_ROOT}/.github/workflows/release.yml"
+
+  assert_file_nonempty "Local release script" "scripts/local-release.sh"
+  assert_file_nonempty "CI workflow" ".github/workflows/ci.yml"
+
+  if [ -f "${local_rel}" ]; then
+    local help_out=""
+    if help_out="$("${local_rel}" --help 2>&1)" \
+      && assert_contains "${help_out}" "--version" \
+      && assert_contains "${help_out}" "--out-dir" \
+      && assert_contains "${help_out}" "--skip-desk" \
+      && assert_contains "${help_out}" "--dry-run" \
+      && assert_contains "${help_out}" "--upload" \
+      && assert_contains "${help_out}" "--sign-key-file"; then
+      pass "local-release.sh --help exits 0 and documents all required options"
+    else
+      fail "local-release.sh --help failed or missing option documentation"
+    fi
+
+    local dry_out_dir="${TEST_TMP}/local-release-dry-out"
+    local dry_tmp="${TEST_TMP}/local-release-dry-tmp"
+    local dry_out=""
+    local dry_err=""
+    mkdir -p "${dry_tmp}"
+
+    if dry_out="$(TMPDIR="${dry_tmp}" "${local_rel}" \
+        --dry-run \
+        --version 1.2.3 \
+        --target aarch64-apple-darwin \
+        --out-dir "${dry_out_dir}" \
+        --skip-desk 2>&1)"; then
+      assert_contains "${dry_out}" "sahasra-v1.2.3-darwin-arm64.tar.gz" || dry_err="${dry_err} missing archive;"
+      assert_contains "${dry_out}" "SHA256SUMS.txt" || dry_err="${dry_err} missing SHA256SUMS.txt;"
+      assert_contains "${dry_out}" "ota-manifest.json" || dry_err="${dry_err} missing ota-manifest.json;"
+      assert_contains "${dry_out}" '"version": "1.2.3"' || dry_err="${dry_err} missing manifest version;"
+      assert_contains "${dry_out}" '"channel": "stable"' || dry_err="${dry_err} missing manifest channel;"
+      assert_contains "${dry_out}" '"published_at":' || dry_err="${dry_err} missing manifest published_at;"
+      assert_contains "${dry_out}" '"release_notes":' || dry_err="${dry_err} missing manifest release_notes;"
+      assert_contains "${dry_out}" '"aarch64-apple-darwin":' || dry_err="${dry_err} missing manifest target triple;"
+      assert_contains "${dry_out}" '"signature_b64": null' || dry_err="${dry_err} missing signature_b64;"
+
+      if [ -e "${dry_out_dir}" ]; then
+        dry_err="${dry_err} --out-dir was created during --dry-run;"
+      fi
+      if [ -n "$(ls -A "${dry_tmp}")" ]; then
+        dry_err="${dry_err} TMPDIR was mutated during --dry-run;"
+      fi
+
+      if [ -z "${dry_err}" ]; then
+        pass "local-release.sh --dry-run (--skip-desk) prints archive, SHA256SUMS.txt & OtaManifest preview with zero mutations"
+      else
+        fail "local-release.sh --dry-run (--skip-desk):${dry_err}"
+      fi
+    else
+      fail "local-release.sh --dry-run (--skip-desk) exited non-zero: ${dry_out}"
+    fi
+
+    local upload_out_dir="${TEST_TMP}/local-release-upload-out"
+    local upload_out=""
+    if upload_out="$("${local_rel}" \
+        --dry-run \
+        --version v1.2.3-rc.1 \
+        --target x86_64-apple-darwin \
+        --out-dir "${upload_out_dir}" \
+        --sign-key-file "${TEST_TMP}/fake-ed25519.pem" \
+        --upload v1.2.3-rc.1 2>&1)" \
+      && assert_contains "${upload_out}" "sahasra-v1.2.3-rc.1-darwin-x86_64.tar.gz" \
+      && assert_contains "${upload_out}" "sahasra-desk-v1.2.3-rc.1-darwin-x86_64.dmg" \
+      && assert_contains "${upload_out}" '"channel": "beta"' \
+      && assert_contains "${upload_out}" "openssl pkeyutl -sign" \
+      && assert_contains "${upload_out}" "gh release upload v1.2.3-rc.1" \
+      && assert_contains "${upload_out}" "--clobber" \
+      && [ ! -e "${upload_out_dir}" ]; then
+      pass "local-release.sh --dry-run (--sign-key-file + --upload + Desk DMG) verified with zero mutations"
+    else
+      fail "local-release.sh --dry-run (--sign-key-file + --upload) check failed"
+    fi
+
+    local bad_rel_out=""
+    if bad_rel_out="$("${local_rel}" --dry-run --no-such-flag 2>&1)"; then
+      fail "local-release.sh unexpectedly accepted unknown flag --no-such-flag"
+    else
+      pass "local-release.sh rejects unknown flags with non-zero exit"
+    fi
+  fi
+
+  if [ -f "${ci_wf}" ]; then
+    local ci_json="${TEST_TMP}/ci-workflow.json"
+    local rc=0
+    parse_yaml_to_json "${ci_wf}" "${ci_json}" || rc=$?
+    if [ "${rc}" -eq 0 ]; then
+      pass "ci.yml passes ${YAML_PARSER_ENGINE} YAML parse"
+
+      if python3 -c '
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+
+on_cfg = data.get("on") or data.get("true")
+assert isinstance(on_cfg, dict), "ci.yml missing top-level on: mapping"
+
+expected_ignores = {"docs/**", "benchmarks/results/**", "**/*.md", "LICENSE"}
+for event_name in ("push", "pull_request"):
+    ev = on_cfg.get(event_name)
+    assert isinstance(ev, dict), "ci.yml missing on.%s" % (event_name,)
+    pi = set(ev.get("paths-ignore") or [])
+    missing = sorted(expected_ignores - pi)
+    assert not missing, "ci.yml on.%s.paths-ignore missing: %r" % (event_name, missing)
+
+wd = on_cfg.get("workflow_dispatch")
+assert isinstance(wd, dict), "ci.yml must support workflow_dispatch"
+wd_inputs = wd.get("inputs") or {}
+inc_mac = wd_inputs.get("include_macos")
+assert isinstance(inc_mac, dict), "ci.yml workflow_dispatch missing include_macos input"
+assert inc_mac.get("type") == "boolean", "include_macos must be boolean, got %r" % (inc_mac,)
+assert inc_mac.get("default") is False, "include_macos must default to false, got %r" % (inc_mac,)
+
+jobs = data.get("jobs") or {}
+for linux_job in ("rust-check", "desk-tauri-rust", "license-audit", "desk-frontend", "sdk-benchmarks-packaging"):
+    assert linux_job in jobs, "ci.yml missing job %r" % (linux_job,)
+    assert jobs[linux_job].get("runs-on") == "ubuntu-latest", (
+        "job %s must run on ubuntu-latest by default (1x billing), got %r"
+        % (linux_job, jobs[linux_job].get("runs-on"))
+    )
+    strat = jobs[linux_job].get("strategy") or {}
+    mat = strat.get("matrix") or {}
+    assert "macos-latest" not in str(mat), (
+        "job %s must not include macos-latest in default push/PR matrix" % (linux_job,)
+    )
+
+mac_job = jobs.get("macos-check")
+assert isinstance(mac_job, dict), "ci.yml missing opt-in macos-check job"
+assert mac_job.get("runs-on") == "macos-latest", "macos-check must run on macos-latest"
+mac_if = str(mac_job.get("if") or "")
+assert "workflow_dispatch" in mac_if and "include_macos" in mac_if, (
+    "macos-check must be gated on workflow_dispatch + include_macos, got %r" % (mac_if,)
+)
+' "${ci_json}"; then
+        pass "ci.yml quota rescue checks (paths-ignore, ubuntu-latest defaults, opt-in macos-check via include_macos=false)"
+      else
+        fail "ci.yml quota rescue assertions failed"
+      fi
+    elif [ "${rc}" -eq 2 ]; then
+      skip "ci.yml YAML parse" "neither ruby nor python3 PyYAML is available"
+    else
+      fail "ci.yml failed ${YAML_PARSER_ENGINE} YAML parse"
+    fi
+  fi
+
+  if [ -f "${rel_wf}" ]; then
+    local rel_json="${TEST_TMP}/release-quota-workflow.json"
+    local rel_rc=0
+    parse_yaml_to_json "${rel_wf}" "${rel_json}" || rel_rc=$?
+    if [ "${rel_rc}" -eq 0 ]; then
+      if python3 -c '
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as fh:
+    data = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    raw = fh.read()
+
+on_cfg = data.get("on") or data.get("true")
+wd = on_cfg.get("workflow_dispatch") or {}
+inputs = wd.get("inputs") or {}
+
+assert "tag" in inputs, "release.yml workflow_dispatch missing tag input"
+for name, expected_default in (("build_linux", True), ("build_windows", True), ("build_macos", False)):
+    spec = inputs.get(name)
+    assert isinstance(spec, dict), "release.yml workflow_dispatch missing %s input" % (name,)
+    assert spec.get("type") == "boolean", "%s must be boolean, got %r" % (name, spec)
+    assert spec.get("default") is expected_default, (
+        "%s default mismatch: expected %r, got %r" % (name, expected_default, spec.get("default"))
+    )
+
+assert "libc6-dev-arm64-cross" in raw, "release.yml missing libc6-dev-arm64-cross fix"
+assert "linux-libc-dev-arm64-cross" in raw, "release.yml missing linux-libc-dev-arm64-cross fix"
+' "${rel_json}" "${rel_wf}"; then
+        pass "release.yml quota rescue checks (build_linux/build_windows/build_macos=false dispatch inputs & arm64 cross-dev fix)"
+      else
+        fail "release.yml quota rescue assertions failed"
+      fi
+    elif [ "${rel_rc}" -eq 2 ]; then
+      skip "release.yml quota rescue YAML parse" "neither ruby nor python3 PyYAML is available"
+    else
+      fail "release.yml quota rescue YAML parse failed"
+    fi
+  fi
+}
+
 main() {
   printf 'Sahasra Packaging & Release Verification Suite\n'
   printf '  Repo root: %s\n\n' "${REPO_ROOT}"
@@ -1736,6 +1936,7 @@ main() {
   test_powershell_installer
   test_macos_notarization
   test_release_workflow
+  test_local_release_and_ci_quota
 
   printf '\n============================================================\n'
   printf 'Packaging Test Summary\n'

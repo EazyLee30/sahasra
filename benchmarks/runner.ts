@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { FIXTURE_PAGES, type FixturePage } from './fixtures/pages.ts';
 import { startFixtureServer, type FixtureServerHandle } from './fixtures/server.ts';
+import { runHarnessBg08, runLiveBg08 } from './gates/bg08.ts';
 import {
   ALL_GATE_IDS,
   BENCHMARK_GATES,
@@ -59,14 +60,14 @@ const DEFAULT_SAMPLE_ROUNDS = 5;
 
 export function formatCliHelp(): string {
   return [
-    'Sahasra Benchmark Runner (BG-01..BG-07)',
+    'Sahasra Benchmark Runner (BG-01..BG-08)',
     '',
     'Usage:',
     '  bun run benchmarks/runner.ts [options]',
     '',
     'Options:',
     '  --mode <harness|daemon>         Execution mode (default: harness)',
-    '  --gate <all|BG-01|BG-01,BG-04>  Gate(s) to evaluate (default: all)',
+    '  --gate <all|BG-01|bg08|...>     Gate(s) to evaluate (default: all)',
     '  --socket <path>                 Unix domain socket path for sahasrad (daemon mode)',
     '  --base-url <url>                HTTP base URL for sahasrad (daemon mode)',
     '  --token <str>                   Optional bearer token for sahasrad',
@@ -96,7 +97,7 @@ function parseGateSelection(raw: string): GateId[] | 'all' {
   }
   const parts = trimmed
     .split(',')
-    .map((part) => part.trim().toUpperCase())
+    .map((part) => part.trim().toUpperCase().replace(/^BG(\d{2})$/, 'BG-$1'))
     .filter((part) => part.length > 0);
   if (parts.length === 0) {
     throw new Error(`--gate requires "all" or one or more gate IDs (${ALL_GATE_IDS.join(', ')})`);
@@ -1202,6 +1203,13 @@ async function runHarnessGates(
         break;
       case 'BG-07':
         results.push(await runHarnessBg07(server, warmupRounds, sampleRounds));
+        break;
+      case 'BG-08':
+        results.push(
+          await runHarnessBg08(warmupRounds, sampleRounds, (metrics, opts) =>
+            evaluateGate('BG-08', metrics, opts),
+          ),
+        );
         break;
     }
   }
@@ -2635,6 +2643,15 @@ async function runDaemonGates(
             durationMs: round2(performance.now() - startedAt),
             notes,
           }),
+        );
+        continue;
+      }
+
+      if (gateId === 'BG-08') {
+        results.push(
+          await runLiveBg08(client, warmupRounds, sampleRounds, (metrics, opts) =>
+            evaluateGate('BG-08', metrics, opts),
+          ),
         );
       }
     }

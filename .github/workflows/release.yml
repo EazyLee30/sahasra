@@ -20,6 +20,21 @@ on:
         required: false
         default: true
         type: boolean
+      build_linux:
+        description: "Build Linux CLI (x86_64 + aarch64) and Sahasra Desk (deb + AppImage) artifacts (1x Actions billing)"
+        required: false
+        default: true
+        type: boolean
+      build_windows:
+        description: "Build Windows CLI (x86_64) and Sahasra Desk (MSI + NSIS) artifacts (2x Actions billing)"
+        required: false
+        default: true
+        type: boolean
+      build_macos:
+        description: "Build macOS CLI & Desk artifacts on GitHub Actions (10x billing; leave false to build locally for $0 via scripts/local-release.sh)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -43,6 +58,9 @@ jobs:
       version: ${{ steps.resolve.outputs.version }}
       prerelease: ${{ steps.resolve.outputs.prerelease }}
       publish_release: ${{ steps.resolve.outputs.publish_release }}
+      build_linux: ${{ steps.resolve.outputs.build_linux }}
+      build_windows: ${{ steps.resolve.outputs.build_windows }}
+      build_macos: ${{ steps.resolve.outputs.build_macos }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -63,6 +81,9 @@ jobs:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
           INPUT_PUBLISH_RELEASE: ${{ inputs.publish_release }}
+          INPUT_BUILD_LINUX: ${{ inputs.build_linux }}
+          INPUT_BUILD_WINDOWS: ${{ inputs.build_windows }}
+          INPUT_BUILD_MACOS: ${{ inputs.build_macos }}
         run: |
           set -euo pipefail
 
@@ -93,6 +114,9 @@ jobs:
               exit 1
             fi
             PUBLISH_RELEASE="true"
+            BUILD_LINUX="true"
+            BUILD_WINDOWS="true"
+            BUILD_MACOS="true"
             if [[ "${TAG}" == *-* ]]; then
               PRERELEASE="true"
             else
@@ -118,23 +142,45 @@ jobs:
             else
               PUBLISH_RELEASE="true"
             fi
+
+            if [ "${INPUT_BUILD_LINUX}" = "false" ]; then
+              BUILD_LINUX="false"
+            else
+              BUILD_LINUX="true"
+            fi
+
+            if [ "${INPUT_BUILD_WINDOWS}" = "false" ]; then
+              BUILD_WINDOWS="false"
+            else
+              BUILD_WINDOWS="true"
+            fi
+
+            if [ "${INPUT_BUILD_MACOS}" = "true" ]; then
+              BUILD_MACOS="true"
+            else
+              BUILD_MACOS="false"
+            fi
           fi
 
           VERSION="${TAG#v}"
-          printf 'Resolved release metadata: tag=%s version=%s prerelease=%s publish_release=%s\n' \
-            "${TAG}" "${VERSION}" "${PRERELEASE}" "${PUBLISH_RELEASE}"
+          printf 'Resolved release metadata: tag=%s version=%s prerelease=%s publish_release=%s build_linux=%s build_windows=%s build_macos=%s\n' \
+            "${TAG}" "${VERSION}" "${PRERELEASE}" "${PUBLISH_RELEASE}" "${BUILD_LINUX}" "${BUILD_WINDOWS}" "${BUILD_MACOS}"
 
           {
             printf 'tag=%s\n' "${TAG}"
             printf 'version=%s\n' "${VERSION}"
             printf 'prerelease=%s\n' "${PRERELEASE}"
             printf 'publish_release=%s\n' "${PUBLISH_RELEASE}"
+            printf 'build_linux=%s\n' "${BUILD_LINUX}"
+            printf 'build_windows=%s\n' "${BUILD_WINDOWS}"
+            printf 'build_macos=%s\n' "${BUILD_MACOS}"
           } >> "${GITHUB_OUTPUT}"
 
   build-cli:
     name: Build CLI & Daemon (${{ matrix.target }})
     needs: preflight
-    runs-on: ${{ matrix.os }}
+    if: needs.preflight.outputs.build_linux == 'true' || needs.preflight.outputs.build_windows == 'true' || needs.preflight.outputs.build_macos == 'true'
+    runs-on: ${{ ((matrix.platform_kind == 'linux' && needs.preflight.outputs.build_linux == 'true') || (matrix.platform_kind == 'windows' && needs.preflight.outputs.build_windows == 'true') || (matrix.platform_kind == 'macos' && needs.preflight.outputs.build_macos == 'true')) && matrix.os || 'ubuntu-latest' }}
     permissions:
       contents: read
     strategy:
@@ -143,35 +189,61 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            platform_kind: linux
             platform_label: linux-x86_64
             archive_ext: tar.gz
             cross_linux_arm64: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
+            platform_kind: linux
             platform_label: linux-aarch64
             archive_ext: tar.gz
             cross_linux_arm64: true
           - target: x86_64-apple-darwin
             os: macos-latest
+            platform_kind: macos
             platform_label: darwin-x86_64
             archive_ext: tar.gz
             cross_linux_arm64: false
           - target: aarch64-apple-darwin
             os: macos-latest
+            platform_kind: macos
             platform_label: darwin-arm64
             archive_ext: tar.gz
             cross_linux_arm64: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            platform_kind: windows
             platform_label: windows-x86_64
             archive_ext: zip
             cross_linux_arm64: false
     steps:
+      - name: Evaluate platform dispatch gate
+        id: platform_gate
+        shell: bash
+        env:
+          PLATFORM_KIND: ${{ matrix.platform_kind }}
+          BUILD_LINUX: ${{ needs.preflight.outputs.build_linux }}
+          BUILD_WINDOWS: ${{ needs.preflight.outputs.build_windows }}
+          BUILD_MACOS: ${{ needs.preflight.outputs.build_macos }}
+        run: |
+          enabled="false"
+          case "${PLATFORM_KIND}" in
+            linux)   [ "${BUILD_LINUX}" = "true" ] && enabled="true" ;;
+            windows) [ "${BUILD_WINDOWS}" = "true" ] && enabled="true" ;;
+            macos)   [ "${BUILD_MACOS}" = "true" ] && enabled="true" ;;
+          esac
+          printf 'enabled=%s\n' "${enabled}" >> "${GITHUB_OUTPUT}"
+          if [ "${enabled}" != "true" ]; then
+            printf 'Skipping %s CLI build (disabled via workflow_dispatch input; build locally for $0 via scripts/local-release.sh).\n' "${PLATFORM_KIND}"
+          fi
+
       - name: Checkout repository
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: actions/checkout@v4
 
       - name: Install Linux aarch64 cross-compilation toolchain
-        if: matrix.cross_linux_arm64
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.cross_linux_arm64
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -180,16 +252,19 @@ jobs:
             linux-libc-dev-arm64-cross
 
       - name: Install Rust toolchain (1.94.1)
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: dtolnay/rust-toolchain@1.94.1
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Cargo dependencies
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: cli-${{ matrix.target }}
 
       - name: Build release binaries (sahasra & sahasrad)
+        if: steps.platform_gate.outputs.enabled == 'true'
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
@@ -197,7 +272,7 @@ jobs:
         run: cargo build --release --locked --target ${{ matrix.target }} --bin sahasra --bin sahasrad
 
       - name: Package CLI & Daemon archive (Unix tar.gz)
-        if: matrix.archive_ext == 'tar.gz'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.archive_ext == 'tar.gz'
         shell: bash
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -215,7 +290,7 @@ jobs:
           ls -lh "${ARCHIVE_PATH}"
 
       - name: Package CLI & Daemon archive (Windows zip)
-        if: matrix.archive_ext == 'zip'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.archive_ext == 'zip'
         shell: pwsh
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -233,6 +308,7 @@ jobs:
           Get-Item $archivePath | Format-List Name, Length
 
       - name: Upload CLI & Daemon archive artifact
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: cli-${{ matrix.platform_label }}
@@ -242,7 +318,8 @@ jobs:
   build-desktop:
     name: Build Sahasra Desk (${{ matrix.platform_label }})
     needs: preflight
-    runs-on: ${{ matrix.os }}
+    if: needs.preflight.outputs.build_linux == 'true' || needs.preflight.outputs.build_windows == 'true' || needs.preflight.outputs.build_macos == 'true'
+    runs-on: ${{ ((matrix.platform_kind == 'linux' && needs.preflight.outputs.build_linux == 'true') || (matrix.platform_kind == 'windows' && needs.preflight.outputs.build_windows == 'true') || (matrix.platform_kind == 'macos' && needs.preflight.outputs.build_macos == 'true')) && matrix.os || 'ubuntu-latest' }}
     permissions:
       contents: read
     strategy:
@@ -266,14 +343,36 @@ jobs:
             platform_label: linux-x86_64
             platform_kind: linux
     steps:
+      - name: Evaluate platform dispatch gate
+        id: platform_gate
+        shell: bash
+        env:
+          PLATFORM_KIND: ${{ matrix.platform_kind }}
+          BUILD_LINUX: ${{ needs.preflight.outputs.build_linux }}
+          BUILD_WINDOWS: ${{ needs.preflight.outputs.build_windows }}
+          BUILD_MACOS: ${{ needs.preflight.outputs.build_macos }}
+        run: |
+          enabled="false"
+          case "${PLATFORM_KIND}" in
+            linux)   [ "${BUILD_LINUX}" = "true" ] && enabled="true" ;;
+            windows) [ "${BUILD_WINDOWS}" = "true" ] && enabled="true" ;;
+            macos)   [ "${BUILD_MACOS}" = "true" ] && enabled="true" ;;
+          esac
+          printf 'enabled=%s\n' "${enabled}" >> "${GITHUB_OUTPUT}"
+          if [ "${enabled}" != "true" ]; then
+            printf 'Skipping %s desktop build (disabled via workflow_dispatch input; build locally for $0 via scripts/local-release.sh).\n' "${PLATFORM_KIND}"
+          fi
+
       - name: Checkout repository
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Bun
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: oven-sh/setup-bun@v2
 
       - name: Install Linux Tauri v2 system dependencies
-        if: matrix.platform_kind == 'linux'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -286,23 +385,26 @@ jobs:
             patchelf
 
       - name: Install Rust toolchain (1.94.1)
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: dtolnay/rust-toolchain@1.94.1
         with:
           targets: ${{ matrix.target }}
 
       - name: Cache Control Deck Rust dependencies
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           key: desk-${{ matrix.target }}
           workspaces: "apps/sahasra-desk/src-tauri -> target"
 
       - name: Install Control Deck frontend dependencies
+        if: steps.platform_gate.outputs.enabled == 'true'
         working-directory: apps/sahasra-desk
         run: bun install --frozen-lockfile || bun install
 
       - name: Detect macOS signing & notarization mode
         id: macos_signing
-        if: matrix.platform_kind == 'macos'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -338,7 +440,7 @@ jobs:
           fi
 
       - name: Import Apple Developer ID certificate into temporary keychain
-        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -367,13 +469,13 @@ jobs:
           printf 'SAHASRA_SIGNING_KEYCHAIN=%s\n' "${KEYCHAIN_PATH}" >> "${GITHUB_ENV}"
 
       - name: Build Sahasra Desk Tauri v2 bundle (macOS)
-        if: matrix.platform_kind == 'macos'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos'
         working-directory: apps/sahasra-desk
         shell: bash
         run: bun run tauri build --target ${{ matrix.target }} --bundles app,dmg
 
       - name: Sign, notarize & staple macOS app/DMG (Developer ID + xcrun notarytool)
-        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'developer-id'
         shell: bash
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -414,7 +516,7 @@ jobs:
           ls -lh "${DMG_OUT}"
 
       - name: Ad-hoc verify & collect macOS DMG (fallback when signing secrets are unset)
-        if: matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'ad-hoc'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos' && steps.macos_signing.outputs.mode == 'ad-hoc'
         shell: bash
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -440,20 +542,20 @@ jobs:
           ls -lh "${DMG_OUT}"
 
       - name: Clean up temporary macOS signing keychain
-        if: always() && matrix.platform_kind == 'macos' && env.SAHASRA_SIGNING_KEYCHAIN != ''
+        if: always() && steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'macos' && env.SAHASRA_SIGNING_KEYCHAIN != ''
         shell: bash
         run: |
           rm -f "${RUNNER_TEMP}/sahasra-developer-id.p12"
           security delete-keychain "${SAHASRA_SIGNING_KEYCHAIN}" || true
 
       - name: Build Sahasra Desk Tauri v2 bundles (Windows MSI & NSIS)
-        if: matrix.platform_kind == 'windows'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'windows'
         working-directory: apps/sahasra-desk
         shell: pwsh
         run: bun run tauri build --target ${{ matrix.target }} --bundles msi,nsis
 
       - name: Collect Windows desktop installers (MSI & NSIS)
-        if: matrix.platform_kind == 'windows'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'windows'
         shell: pwsh
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -482,7 +584,7 @@ jobs:
           Get-Item $msiOut, $nsisOut | Format-List Name, Length
 
       - name: Build Sahasra Desk Tauri v2 bundles (Linux deb & AppImage)
-        if: matrix.platform_kind == 'linux'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'linux'
         working-directory: apps/sahasra-desk
         shell: bash
         env:
@@ -490,7 +592,7 @@ jobs:
         run: bun run tauri build --target ${{ matrix.target }} --bundles deb,appimage
 
       - name: Collect Linux desktop installers (deb & AppImage)
-        if: matrix.platform_kind == 'linux'
+        if: steps.platform_gate.outputs.enabled == 'true' && matrix.platform_kind == 'linux'
         shell: bash
         env:
           TAG: ${{ needs.preflight.outputs.tag }}
@@ -516,6 +618,7 @@ jobs:
           ls -lh "${DEB_OUT}" "${APPIMAGE_OUT}"
 
       - name: Upload desktop installer artifacts
+        if: steps.platform_gate.outputs.enabled == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform_label }}
@@ -660,6 +763,7 @@ jobs:
       - build-cli
       - build-desktop
       - sbom
+    if: always() && needs.preflight.result == 'success' && needs.sbom.result == 'success' && (needs.build-cli.result == 'success' || needs.build-cli.result == 'skipped') && (needs.build-desktop.result == 'success' || needs.build-desktop.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -709,7 +813,7 @@ jobs:
           name: Sahasra ${{ needs.preflight.outputs.tag }}
           prerelease: ${{ needs.preflight.outputs.prerelease == 'true' }}
           generate_release_notes: true
-          fail_on_unmatched_files: true
+          fail_on_unmatched_files: ${{ needs.preflight.outputs.build_linux == 'true' && needs.preflight.outputs.build_windows == 'true' && needs.preflight.outputs.build_macos == 'true' }}
           files: |
             release-artifacts/sahasra-*.tar.gz
             release-artifacts/sahasra-*.zip

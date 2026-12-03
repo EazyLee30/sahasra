@@ -52,7 +52,17 @@ import type {
   NavigateRequest,
   CancelScheduleResponse,
   CompleteScheduleRequest,
+  ConfigReloadRequest,
+  ConfigReloadResponse,
   CreateScheduleRequest,
+  OtaApplyRequest,
+  OtaApplyResponse,
+  OtaCheckRequest,
+  OtaCheckResponse,
+  OtaRollbackResponse,
+  OtaStageRequest,
+  OtaStageResponse,
+  OtaStatusResponse,
   PlanFleetPlacementRequest,
   RamGovernorEnforceRequest,
   RamGovernorEnforceResponse,
@@ -1035,6 +1045,73 @@ export class SahasraClient {
       'DELETE',
       `/v1/schedules/${id}`,
       undefined,
+      options,
+    );
+  }
+
+  /** `GET /v1/system/update/status` — Retrieves live zero-disruption OTA updater state and rollback availability. */
+  async getUpdateStatus(options?: CallSignalOrOptions): Promise<OtaStatusResponse> {
+    return this.request<OtaStatusResponse>('GET', '/v1/system/update/status', undefined, options);
+  }
+
+  /** `POST /v1/system/update/check` — Checks the configured or overridden OTA manifest for a newer release. */
+  async checkUpdate(
+    req: OtaCheckRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<OtaCheckResponse> {
+    return this.request<OtaCheckResponse>(
+      'POST',
+      '/v1/system/update/check',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/system/update/stage` — Downloads and cryptographically verifies (SHA-256 + Ed25519) a release artifact in the background. */
+  async stageUpdate(
+    req: OtaStageRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<OtaStageResponse> {
+    return this.request<OtaStageResponse>(
+      'POST',
+      '/v1/system/update/stage',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/system/update/apply` — Applies a staged OTA update with optional busy-session deferral or dry-run validation. */
+  async applyUpdate(
+    req: OtaApplyRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<OtaApplyResponse> {
+    return this.request<OtaApplyResponse>(
+      'POST',
+      '/v1/system/update/apply',
+      { body: req },
+      options,
+    );
+  }
+
+  /** `POST /v1/system/update/rollback` — Restores the previously backed-up Sahasra binary set. */
+  async rollbackUpdate(options?: CallSignalOrOptions): Promise<OtaRollbackResponse> {
+    return this.request<OtaRollbackResponse>(
+      'POST',
+      '/v1/system/update/rollback',
+      { body: {} },
+      options,
+    );
+  }
+
+  /** `POST /v1/system/reload` — Hot-reloads daemon configuration and Enclave policies without restarting running Hands. */
+  async reloadConfig(
+    req: ConfigReloadRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<ConfigReloadResponse> {
+    return this.request<ConfigReloadResponse>(
+      'POST',
+      '/v1/system/reload',
+      { body: req },
       options,
     );
   }

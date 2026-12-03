@@ -1,19 +1,36 @@
 /**
- * Sahasra Benchmark Verification Gates (BG-01 through BG-07).
+ * Sahasra Benchmark Verification Gates (BG-01 through BG-08).
  *
- * Encodes all seven acceptance gates, metric thresholds, units, doc anchors,
+ * Encodes all eight acceptance gates, metric thresholds, units, doc anchors,
  * and release milestone bindings from `docs/04-project-plan-and-roadmap.md`
- * Section 4.2 and Section 4.3.
+ * (BG-01..BG-07) and `docs/10-turbo-scheduler-and-ota.md` (BG-08).
  */
 
-export type GateId =
-  | 'BG-01'
-  | 'BG-02'
-  | 'BG-03'
-  | 'BG-04'
-  | 'BG-05'
-  | 'BG-06'
-  | 'BG-07';
+import { BG08_GATE_DEFINITION } from './gates/bg08.ts';
+import type {
+  BenchmarkGateDefinition,
+  EvaluateGateOptions,
+  GateEvaluationResult,
+  GateId,
+  GateStatus,
+  MeasuredMetric,
+  MetricComparator,
+  MetricEvaluation,
+  MetricThreshold,
+} from './types.ts';
+
+export type {
+  BenchmarkGateDefinition,
+  EvaluateGateOptions,
+  GateEvaluationResult,
+  GateId,
+  GateStatus,
+  MeasuredMetric,
+  MetricComparator,
+  MetricEvaluation,
+  MetricThreshold,
+  ReleaseMilestone,
+} from './types.ts';
 
 export const ALL_GATE_IDS: readonly GateId[] = [
   'BG-01',
@@ -23,78 +40,8 @@ export const ALL_GATE_IDS: readonly GateId[] = [
   'BG-05',
   'BG-06',
   'BG-07',
+  'BG-08',
 ] as const;
-
-export type ReleaseMilestone =
-  | 'v0.1.0-alpha'
-  | 'v0.2.0-mvp'
-  | 'v0.3.0-beta'
-  | 'v0.4.0-rc'
-  | 'v0.5.0';
-
-export type GateStatus = 'PASS' | 'WARN' | 'FAIL' | 'SKIP';
-
-export type MetricComparator = 'lte' | 'gte' | 'eq' | 'lt' | 'gt';
-
-export interface MetricThreshold {
-  metric: string;
-  label: string;
-  unit: string;
-  comparator: MetricComparator;
-  target: number;
-  warnTarget?: number;
-  description: string;
-}
-
-export interface BenchmarkGateDefinition {
-  id: GateId;
-  name: string;
-  subtitle: string;
-  description: string;
-  docRef: string;
-  bindingMilestones: readonly ReleaseMilestone[];
-  primaryMilestone: ReleaseMilestone;
-  thresholds: readonly MetricThreshold[];
-}
-
-export interface MeasuredMetric {
-  metric: string;
-  value: number;
-  unit: string;
-  samples?: number;
-  p50?: number;
-  p95?: number;
-  p99?: number;
-  note?: string;
-}
-
-export interface MetricEvaluation {
-  metric: string;
-  label: string;
-  unit: string;
-  comparator: MetricComparator;
-  target: number;
-  warnTarget?: number;
-  measured: number | null;
-  status: GateStatus;
-  message: string;
-}
-
-export interface GateEvaluationResult {
-  gateId: GateId;
-  name: string;
-  primaryMilestone: ReleaseMilestone;
-  status: GateStatus;
-  checks: MetricEvaluation[];
-  metrics: Record<string, MeasuredMetric>;
-  notes: string[];
-  durationMs: number;
-}
-
-export interface EvaluateGateOptions {
-  notes?: readonly string[];
-  durationMs?: number;
-}
 
 const GATES_DOC_REF =
   'docs/04-project-plan-and-roadmap.md#42-七大基准测试计划与验收门禁';
@@ -512,6 +459,7 @@ export const BENCHMARK_GATES: Readonly<Record<GateId, BenchmarkGateDefinition>> 
         },
       ],
     },
+    'BG-08': BG08_GATE_DEFINITION,
   };
 
 export const GATE_LIST: readonly BenchmarkGateDefinition[] = ALL_GATE_IDS.map(
