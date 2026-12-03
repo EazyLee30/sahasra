@@ -27,8 +27,9 @@ use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
     DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
     FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
-    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRunArgs,
-    ScriptSaveArgs, StartArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
+    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand,
+    ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs,
+    SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -36,8 +37,9 @@ use crate::client::{
     DesktopActionRequest, FleetPlanRequest, InvokeApiHandRequest, LicenseVerifyResponse,
     MigrateHandRequest, MintTokenRequest, OtaApplyRequest, OtaCheckRequest, OtaStageRequest,
     ProtocolActionDto, ProtocolProbeDto, RegisterFleetNodeRequest, ResumeRequest, ScriptKindDto,
-    ScriptRunRequest, SyncBroadcastRequest, UpsertScriptRequest, WatchActionStepDto,
-    WatchConditionDto, WatchTriggerDto,
+    ScriptRunRequest, StartScriptRecordingRequest, StopScriptRecordingRequest,
+    SyncBroadcastRequest, UpsertScriptRequest, WatchActionStepDto, WatchConditionDto,
+    WatchTriggerDto, validate_hand_path_segment,
 };
 use crate::enclave_exec::ShellKind;
 use crate::error::{
@@ -1723,7 +1725,149 @@ async fn execute_script_command(
             )))
         }
         ScriptCommand::Run(args) => execute_script_run(args, client, out_cfg).await,
+        ScriptCommand::Record(args) => {
+            execute_script_record_command(args.command, client, out_cfg).await
+        }
     }
+}
+
+async fn execute_script_record_command(
+    cmd: ScriptRecordCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        ScriptRecordCommand::Start(args) => {
+            execute_script_record_start(args, client, out_cfg).await
+        }
+        ScriptRecordCommand::Status { hand_id } => {
+            let valid_hand = validate_hand_path_segment(&hand_id)?;
+            let status = client.get_script_recording_status(valid_hand).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &status,
+                output::format_script_recording_status,
+            )))
+        }
+        ScriptRecordCommand::Stop(args) => execute_script_record_stop(args, client, out_cfg).await,
+    }
+}
+
+async fn execute_script_record_start(
+    args: ScriptRecordStartArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand_id)?.to_owned();
+    if args.max_entries == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--max-entries` must be at least 1",
+            None,
+        ));
+    }
+
+    let include_hosts: Vec<String> = args
+        .hosts
+        .into_iter()
+        .map(|host| host.trim().to_owned())
+        .filter(|host| !host.is_empty())
+        .collect();
+
+    let req = StartScriptRecordingRequest {
+        include_hosts,
+        ignore_static_assets: !args.include_static,
+        max_entries: args.max_entries,
+    };
+    let status = client.start_script_recording(&valid_hand, &req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &status,
+        output::format_script_recording_status,
+    )))
+}
+
+async fn execute_script_record_stop(
+    args: ScriptRecordStopArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand_id)?.to_owned();
+    let script_name = normalize_optional_nonempty(args.name, "`--name`")?;
+    let description = normalize_optional_nonempty(args.description, "`--description`")?;
+    let vault_session_key =
+        normalize_optional_nonempty(args.vault_session_key, "`--vault-session-key`")?;
+
+    validate_optional_http_status(args.min_status, "`--min-status`")?;
+    validate_optional_http_status(args.max_status, "`--max-status`")?;
+    if let (Some(min), Some(max)) = (args.min_status, args.max_status)
+        && min > max
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--min-status` must not exceed `--max-status`",
+            None,
+        ));
+    }
+    if let Some(ref out_path) = args.out
+        && (out_path.as_os_str().is_empty() || out_path.to_string_lossy().trim().is_empty())
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--out` path must not be empty",
+            None,
+        ));
+    }
+
+    let req = StopScriptRecordingRequest {
+        script_name,
+        description,
+        save_script: args.save_script,
+        save_cookies_to_vault: !args.no_save_cookies,
+        vault_session_key,
+        min_status: args.min_status,
+        max_status: args.max_status,
+    };
+    let resp = client.stop_script_recording(&valid_hand, &req).await?;
+
+    if let Some(ref out_path) = args.out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to create pipeline output directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(out_path, &resp.pipeline_toml).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed writing recorded pipeline TOML to `{}`: {err}",
+                out_path.display()
+            ))
+        })?;
+    }
+
+    let out_ref = args.out.as_deref();
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |r| output::format_script_recording_stop(r, out_ref),
+    )))
+}
+
+fn validate_optional_http_status(code: Option<u16>, flag_label: &str) -> Result<(), CliError> {
+    if let Some(val) = code
+        && !(100..=599).contains(&val)
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            format!("{flag_label} must be an HTTP status code between 100 and 599"),
+            None,
+        ));
+    }
+    Ok(())
 }
 
 async fn execute_script_save(

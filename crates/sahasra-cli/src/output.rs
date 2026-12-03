@@ -1,6 +1,7 @@
 //! Consistent human-readable rendering and `--json` `ApiEnvelope` output formatting.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use sahasra_core::{
     ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, FleetPlacementDecision, FleetSnapshot,
@@ -15,7 +16,8 @@ use crate::client::{
     EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse,
     OtaApplyResponse, OtaAutoPolicy, OtaCheckResponse, OtaRollbackResponse, OtaStageResponse,
     OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse, ScheduleTaskSummaryDto,
-    ScriptRecord, ScriptRunResult, ScriptSummary, SyncBroadcastResponse, SyncGroupSummary,
+    ScriptRecord, ScriptRecordingStatus, ScriptRunResult, ScriptSummary,
+    StopScriptRecordingResponse, SyncBroadcastResponse, SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
@@ -1283,6 +1285,130 @@ pub fn format_script_run(result: &ScriptRunResult) -> String {
     out
 }
 
+/// Formats a [`ScriptRecordingStatus`] for `sahasra script record start` and `status`.
+pub fn format_script_recording_status(status: &ScriptRecordingStatus) -> String {
+    let state = if status.recording {
+        "recording"
+    } else {
+        "idle"
+    };
+    let hosts = if status.include_hosts.is_empty() {
+        "(all hosts)".to_owned()
+    } else {
+        status.include_hosts.join(", ")
+    };
+    let mut out = format!(
+        "Script recorder for hand {} [{state}]\n  recording            : {}",
+        status.hand_id, status.recording,
+    );
+    if let Some(started_at) = status
+        .started_at
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = write!(out, "\n  started_at           : {started_at}");
+    }
+    let _ = write!(
+        out,
+        "\n  captured_count       : {}\n  ignored_static_count : {}\n  ignore_static_assets : {}\n  max_entries          : {}\n  include_hosts        : {hosts}",
+        status.captured_count,
+        status.ignored_static_count,
+        status.ignore_static_assets,
+        status.max_entries,
+    );
+    if status.captured_requests.is_empty() {
+        out.push_str("\n  captured_requests    : (none)");
+        return out;
+    }
+
+    out.push_str("\n\nSEQ   METHOD  STATUS  TYPE        DURATION  CONTENT_TYPE             URL");
+    for item in &status.captured_requests {
+        let status_str = item
+            .status
+            .map_or_else(|| "-".to_owned(), |code| code.to_string());
+        let res_type = item.resource_type.as_deref().unwrap_or("-");
+        let duration_str = item
+            .duration_ms
+            .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+        let content_type = item.content_type.as_deref().unwrap_or("-");
+        let _ = write!(
+            out,
+            "\n{:<5} {:<7} {:<7} {:<11} {:<9} {:<24} {}",
+            item.seq, item.method, status_str, res_type, duration_str, content_type, item.url,
+        );
+    }
+    out
+}
+
+/// Formats a [`StopScriptRecordingResponse`] for `sahasra script record stop`.
+///
+/// When `written_path` is provided (from `--out <PATH>`), reports the written TOML file path;
+/// otherwise renders a concise preview of `pipeline_toml`.
+pub fn format_script_recording_stop(
+    resp: &StopScriptRecordingResponse,
+    written_path: Option<&Path>,
+) -> String {
+    const PREVIEW_MAX_LINES: usize = 24;
+
+    let enclave = if resp.enclave.trim().is_empty() {
+        "default"
+    } else {
+        resp.enclave.as_str()
+    };
+    let extracted = if resp.extracted_variables.is_empty() {
+        "(none)".to_owned()
+    } else {
+        resp.extracted_variables.join(", ")
+    };
+    let mut out = format!(
+        "Stopped script recording for hand {} (enclave={enclave})\n  captured_count         : {}\n  synthesized_steps      : {}\n  extracted_variables    : {extracted}\n  cookies_captured       : {}\n  cookies_saved_to_vault : {}",
+        resp.hand_id,
+        resp.captured_count,
+        resp.synthesized_steps,
+        resp.cookies_captured,
+        resp.cookies_saved_to_vault,
+    );
+    if let Some(vault_key) = resp
+        .vault_session_key
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = write!(out, "\n  vault_session_key      : {vault_key}");
+    }
+    if let Some(saved_name) = resp
+        .saved_script_name
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = write!(out, "\n  saved_script_name      : {saved_name}");
+    }
+    if let Some(path) = written_path {
+        let _ = write!(out, "\n  written_toml           : {}", path.display());
+    } else {
+        let trimmed_toml = resp.pipeline_toml.trim_end_matches('\n');
+        if !trimmed_toml.is_empty() {
+            let lines: Vec<&str> = trimmed_toml.lines().collect();
+            out.push_str("\n  pipeline_toml          :\n");
+            let shown = lines.len().min(PREVIEW_MAX_LINES);
+            out.push_str(&lines[..shown].join("\n"));
+            if lines.len() > PREVIEW_MAX_LINES {
+                let remaining = lines.len() - PREVIEW_MAX_LINES;
+                let _ = write!(
+                    out,
+                    "\n  ... ({remaining} more line(s); pass --out <PATH.toml> to save full TOML)"
+                );
+            }
+        }
+    }
+    if !resp.warnings.is_empty() {
+        out.push_str("\n  warnings               :");
+        for warning in &resp.warnings {
+            let _ = write!(out, "\n    - {warning}");
+        }
+    }
+    out
+}
+
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.
 pub fn format_uptime(secs: u64) -> String {
     let days = secs / 86_400;
@@ -2030,5 +2156,92 @@ mod tests {
         assert!(policy_out.contains("check_interval_secs       : 900"));
         assert!(policy_out.contains("channel                   : beta"));
         assert!(policy_out.contains("https://releases.sahasra.dev/beta.json"));
+    }
+
+    #[test]
+    fn formats_script_recorder_status_and_stop_outputs() {
+        use crate::client::CapturedHttpExchangeSummary;
+
+        let idle_status = ScriptRecordingStatus {
+            hand_id: "h1".to_owned(),
+            recording: false,
+            started_at: None,
+            captured_count: 0,
+            ignored_static_count: 0,
+            include_hosts: Vec::new(),
+            ignore_static_assets: true,
+            max_entries: 200,
+            captured_requests: Vec::new(),
+        };
+        let idle_out = format_script_recording_status(&idle_status);
+        assert!(idle_out.contains("Script recorder for hand h1 [idle]"));
+        assert!(idle_out.contains("include_hosts        : (all hosts)"));
+        assert!(idle_out.contains("captured_requests    : (none)"));
+
+        let active_status = ScriptRecordingStatus {
+            hand_id: "h1".to_owned(),
+            recording: true,
+            started_at: Some("2026-12-03T03:20:00Z".to_owned()),
+            captured_count: 1,
+            ignored_static_count: 5,
+            include_hosts: vec!["shop.example.com".to_owned()],
+            ignore_static_assets: true,
+            max_entries: 200,
+            captured_requests: vec![CapturedHttpExchangeSummary {
+                seq: 1,
+                method: "POST".to_owned(),
+                url: "https://shop.example.com/api/order".to_owned(),
+                status: Some(200),
+                content_type: Some("application/json".to_owned()),
+                resource_type: Some("Fetch".to_owned()),
+                duration_ms: Some(18),
+                captured_at: Some("2026-12-03T03:20:01Z".to_owned()),
+            }],
+        };
+        let active_out = format_script_recording_status(&active_status);
+        assert!(active_out.contains("Script recorder for hand h1 [recording]"));
+        assert!(active_out.contains("started_at           : 2026-12-03T03:20:00Z"));
+        assert!(active_out.contains("ignored_static_count : 5"));
+        assert!(active_out.contains("SEQ   METHOD  STATUS"));
+        assert!(active_out.contains("POST"));
+        assert!(active_out.contains("18ms"));
+        assert!(active_out.contains("https://shop.example.com/api/order"));
+
+        let stop_resp = StopScriptRecordingResponse {
+            hand_id: "h1".to_owned(),
+            enclave: "shop".to_owned(),
+            captured_count: 3,
+            synthesized_steps: 3,
+            extracted_variables: vec![
+                "step1_token".to_owned(),
+                "order_id".to_owned(),
+                "checkout_url".to_owned(),
+            ],
+            cookies_captured: 2,
+            cookies_saved_to_vault: true,
+            vault_session_key: Some("default".to_owned()),
+            saved_script_name: Some("my-checkout-flow".to_owned()),
+            pipeline: serde_json::json!({}),
+            pipeline_toml:
+                "# Generated by Sahasra Zero-Browser Recorder\nname = \"my-checkout-flow\"\n"
+                    .to_owned(),
+            warnings: vec!["Ignored 1 analytics beacon".to_owned()],
+        };
+
+        let preview_out = format_script_recording_stop(&stop_resp, None);
+        assert!(preview_out.contains("Stopped script recording for hand h1 (enclave=shop)"));
+        assert!(preview_out.contains("synthesized_steps      : 3"));
+        assert!(
+            preview_out.contains("extracted_variables    : step1_token, order_id, checkout_url")
+        );
+        assert!(preview_out.contains("cookies_captured       : 2"));
+        assert!(preview_out.contains("saved_script_name      : my-checkout-flow"));
+        assert!(preview_out.contains("# Generated by Sahasra Zero-Browser Recorder"));
+        assert!(preview_out.contains("Ignored 1 analytics beacon"));
+
+        let out_file = Path::new("/tmp/my-checkout-flow.toml");
+        let saved_out = format_script_recording_stop(&stop_resp, Some(out_file));
+        assert!(saved_out.contains("written_toml           : /tmp/my-checkout-flow.toml"));
+        assert!(!saved_out.contains("pipeline_toml          :"));
     }
 }
