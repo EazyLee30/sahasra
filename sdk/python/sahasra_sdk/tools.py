@@ -57,6 +57,11 @@ EXTENDED_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_audit_export",
     "sahasra_api_invoke",
     "sahasra_fleet_status",
+    "sahasra_update_status",
+    "sahasra_update_check",
+    "sahasra_config_reload",
+    "sahasra_schedule_list",
+    "sahasra_schedule_create",
 )
 
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -71,6 +76,8 @@ EXTENDED_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_engines_matrix",
     "sahasra_audit_export",
     "sahasra_fleet_status",
+    "sahasra_update_status",
+    "sahasra_schedule_list",
 )
 
 ALL_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -864,6 +871,114 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
             "properties": {},
         },
     },
+    {
+        "name": "sahasra_update_status",
+        "description": (
+            "Inspect live zero-disruption OTA updater state, staged version, "
+            "cryptographic verification flags, and rollback availability."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "sahasra_update_check",
+        "description": (
+            "Check the configured or overridden OTA release manifest for a newer "
+            "Sahasra version without disrupting active Hands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "channel": {
+                    "type": "string",
+                    "enum": ["stable", "beta", "nightly"],
+                    "description": "Optional OTA release channel override",
+                },
+                "manifest_url": {
+                    "type": "string",
+                    "description": "Optional override URL for ota-manifest.json",
+                },
+            },
+        },
+    },
+    {
+        "name": "sahasra_config_reload",
+        "description": (
+            "Hot-reload sahasrad configuration and Enclave policies with zero "
+            "downtime and without restarting running Browser Hands."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional override path to sahasrad config TOML",
+                },
+                "enclaves_dir": {
+                    "type": "string",
+                    "description": "Optional override directory containing Enclave TOML policies",
+                },
+            },
+        },
+    },
+    {
+        "name": "sahasra_schedule_list",
+        "description": (
+            "List all scheduled countdown and restock watch-and-order tasks "
+            "including execution profile and telemetry."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "sahasra_schedule_create",
+        "description": (
+            "Create a scheduled countdown or restock watch-and-order task "
+            "(supports standard_browser, turbo_browser, and hybrid_protocol profiles "
+            "with mandatory human payment handoff)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Human-readable schedule name"},
+                "enclave": {"type": "string", "default": "default", "description": "Target Enclave"},
+                "url": {"type": "string", "description": "Target product or drop URL"},
+                "trigger": {"type": "object", "description": "Trigger spec (`at` or `poll`)"},
+                "handoff_mode": {
+                    "type": "string",
+                    "enum": ["wait_for_human_payment", "wait_for_human_review"],
+                    "default": "wait_for_human_payment",
+                },
+                "execution_profile": {
+                    "type": "string",
+                    "enum": ["standard_browser", "turbo_browser", "hybrid_protocol"],
+                    "description": "Execution profile for trigger latency optimization",
+                },
+                "calibrate_server_clock": {
+                    "type": "boolean",
+                    "description": "Calibrate local countdown against server HTTP Date header",
+                },
+                "protocol_probe": {
+                    "type": "object",
+                    "description": "Optional HTTP protocol probe spec for hybrid_protocol",
+                },
+                "protocol_action": {
+                    "type": "object",
+                    "description": "Optional HTTP protocol order action spec for hybrid_protocol",
+                },
+                "pre_payment_actions": {
+                    "type": "array",
+                    "description": "Optional browser pre-payment steps",
+                },
+                "notify_desktop": {"type": "boolean"},
+            },
+            "required": ["name", "url", "trigger"],
+        },
+    },
 )
 
 _ALL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
@@ -1577,6 +1692,52 @@ def _extract_api_invoke_params(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _extract_schedule_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    name = _require_str(args, "name")
+    url = _require_str(args, "url")
+    trigger = args.get("trigger")
+    if not isinstance(trigger, Mapping):
+        raise _invalid_config("`sahasra_schedule_create` requires a `trigger` object")
+    payload: dict[str, Any] = {
+        "name": name,
+        "url": url,
+        "trigger": dict(trigger),
+    }
+    enclave = _opt_str(args, "enclave")
+    if enclave is not None:
+        payload["enclave"] = enclave
+    handoff_mode = _opt_str(args, "handoff_mode")
+    if handoff_mode is not None:
+        payload["handoff_mode"] = handoff_mode
+    execution_profile = _opt_str(args, "execution_profile")
+    if execution_profile is not None:
+        if execution_profile not in ("standard_browser", "turbo_browser", "hybrid_protocol"):
+            raise _invalid_config(
+                f"Invalid execution_profile `{execution_profile}`; expected "
+                "standard_browser, turbo_browser, or hybrid_protocol"
+            )
+        payload["execution_profile"] = execution_profile
+    calibrate_server_clock = _opt_bool(args, "calibrate_server_clock")
+    if calibrate_server_clock is not None:
+        payload["calibrate_server_clock"] = calibrate_server_clock
+    if "protocol_probe" in args and args["protocol_probe"] is not None:
+        if not isinstance(args["protocol_probe"], Mapping):
+            raise _invalid_config("Argument `protocol_probe` must be a JSON object")
+        payload["protocol_probe"] = dict(args["protocol_probe"])
+    if "protocol_action" in args and args["protocol_action"] is not None:
+        if not isinstance(args["protocol_action"], Mapping):
+            raise _invalid_config("Argument `protocol_action` must be a JSON object")
+        payload["protocol_action"] = dict(args["protocol_action"])
+    if "pre_payment_actions" in args and args["pre_payment_actions"] is not None:
+        if not isinstance(args["pre_payment_actions"], list):
+            raise _invalid_config("Argument `pre_payment_actions` must be a JSON array")
+        payload["pre_payment_actions"] = list(args["pre_payment_actions"])
+    notify_desktop = _opt_bool(args, "notify_desktop")
+    if notify_desktop is not None:
+        payload["notify_desktop"] = notify_desktop
+    return payload
+
+
 def _wrap_result(name: str, result: Any) -> dict[str, Any]:
     return {
         "tool": name,
@@ -1803,6 +1964,34 @@ def dispatch_tool_call(
     if name == "sahasra_fleet_status":
         return _wrap_result(name, client.get_fleet_snapshot())
 
+    if name == "sahasra_update_status":
+        return _wrap_result(name, client.get_update_status())
+
+    if name == "sahasra_update_check":
+        return _wrap_result(
+            name,
+            client.check_update(
+                channel=_opt_str(args, "channel"),
+                manifest_url=_opt_str(args, "manifest_url"),
+            ),
+        )
+
+    if name == "sahasra_config_reload":
+        return _wrap_result(
+            name,
+            client.reload_config(
+                config_path=_opt_str(args, "config_path"),
+                enclaves_dir=_opt_str(args, "enclaves_dir"),
+            ),
+        )
+
+    if name == "sahasra_schedule_list":
+        return _wrap_result(name, client.list_schedules())
+
+    if name == "sahasra_schedule_create":
+        payload = _extract_schedule_create_params(args)
+        return _wrap_result(name, client.create_schedule(payload))
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -2024,6 +2213,34 @@ async def async_dispatch_tool_call(
 
     if name == "sahasra_fleet_status":
         return _wrap_result(name, await client.get_fleet_snapshot())
+
+    if name == "sahasra_update_status":
+        return _wrap_result(name, await client.get_update_status())
+
+    if name == "sahasra_update_check":
+        return _wrap_result(
+            name,
+            await client.check_update(
+                channel=_opt_str(args, "channel"),
+                manifest_url=_opt_str(args, "manifest_url"),
+            ),
+        )
+
+    if name == "sahasra_config_reload":
+        return _wrap_result(
+            name,
+            await client.reload_config(
+                config_path=_opt_str(args, "config_path"),
+                enclaves_dir=_opt_str(args, "enclaves_dir"),
+            ),
+        )
+
+    if name == "sahasra_schedule_list":
+        return _wrap_result(name, await client.list_schedules())
+
+    if name == "sahasra_schedule_create":
+        payload = _extract_schedule_create_params(args)
+        return _wrap_result(name, await client.create_schedule(payload))
 
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 

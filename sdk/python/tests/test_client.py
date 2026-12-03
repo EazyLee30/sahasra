@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 import socket
 import socketserver
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,10 @@ import unittest
 from typing import Any, Optional
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlsplit
+
+_SDK_ROOT = str(Path(__file__).resolve().parent.parent)
+if _SDK_ROOT not in sys.path:
+    sys.path.insert(0, _SDK_ROOT)
 
 from sahasra_sdk import (
     COMMERCIAL_FEATURES,
@@ -1438,6 +1443,238 @@ def _make_handler_class(
 
             if method == "POST" and path == "/v1/shutdown":
                 self._send_ok({"shutting_down": True, "closed_hands": 3})
+                return
+
+            # 11. Wave E Scheduled Watch-and-Order (/v1/schedules*)
+            if path == "/v1/schedules":
+                if method == "POST":
+                    req = body or {}
+                    self._send_ok(
+                        {
+                            "schedule_id": "sched-wave-e-1",
+                            "name": req.get("name", "drop-watch"),
+                            "enclave": req.get("enclave", "default"),
+                            "url": req.get("url", "https://shop.example/item"),
+                            "state": "waiting_human_payment",
+                            "trigger": req.get("trigger", {"kind": "poll"}),
+                            "handoff_mode": req.get("handoff_mode", "wait_for_human_payment"),
+                            "hand_id": "h-pay-1",
+                            "takeover_token": "tok-pay-1",
+                            "attempts": 2,
+                            "countdown_secs": 0,
+                            "last_title": "Checkout Ready",
+                            "last_message": "Awaiting human payment review",
+                            "error": None,
+                            "notify_desktop": bool(req.get("notify_desktop", True)),
+                            "execution_profile": req.get("execution_profile", "standard_browser"),
+                            "clock_offset_ms": -12.5 if req.get("calibrate_server_clock") else None,
+                            "probe_rtt_ms": 1.8,
+                            "trigger_dispatch_latency_ms": 5.9,
+                            "checkout_url": "https://shop.example/checkout/pay?order_id=ORD-42",
+                            "order_id": "ORD-42",
+                            "persisted": True,
+                            "created_at": NOW_ISO,
+                            "updated_at": NOW_ISO,
+                        },
+                        status=201,
+                    )
+                    return
+                if method == "GET":
+                    self._send_ok(
+                        [
+                            {
+                                "schedule_id": "sched-wave-e-1",
+                                "name": "drop-watch",
+                                "enclave": "shop",
+                                "url": "https://shop.example/item",
+                                "state": "watching",
+                                "trigger": {"kind": "poll", "interval_ms": 1000},
+                                "handoff_mode": "wait_for_human_payment",
+                                "attempts": 1,
+                                "notify_desktop": True,
+                                "execution_profile": "hybrid_protocol",
+                                "clock_offset_ms": -12.5,
+                                "probe_rtt_ms": 1.8,
+                                "trigger_dispatch_latency_ms": 5.9,
+                                "checkout_url": None,
+                                "order_id": None,
+                                "persisted": True,
+                                "created_at": NOW_ISO,
+                                "updated_at": NOW_ISO,
+                            }
+                        ]
+                    )
+                    return
+
+            if path.startswith("/v1/schedules/"):
+                rest = path[len("/v1/schedules/") :]
+                if method == "GET" and "/" not in rest:
+                    sched_id = unquote(rest)
+                    self._send_ok(
+                        {
+                            "schedule_id": sched_id,
+                            "name": "drop-watch",
+                            "enclave": "shop",
+                            "url": "https://shop.example/item",
+                            "state": "waiting_human_payment",
+                            "trigger": {"kind": "poll"},
+                            "handoff_mode": "wait_for_human_payment",
+                            "attempts": 2,
+                            "notify_desktop": True,
+                            "execution_profile": "hybrid_protocol",
+                            "clock_offset_ms": -12.5,
+                            "probe_rtt_ms": 1.8,
+                            "trigger_dispatch_latency_ms": 5.9,
+                            "checkout_url": "https://shop.example/checkout/pay?order_id=ORD-42",
+                            "order_id": "ORD-42",
+                            "persisted": True,
+                            "created_at": NOW_ISO,
+                            "updated_at": NOW_ISO,
+                        }
+                    )
+                    return
+                if method == "POST" and rest.endswith("/trigger"):
+                    sched_id = unquote(rest[: -len("/trigger")])
+                    self._send_ok(
+                        {
+                            "schedule_id": sched_id,
+                            "state": "waiting_human_payment",
+                            "execution_profile": "hybrid_protocol",
+                            "trigger_dispatch_latency_ms": 4.7,
+                        }
+                    )
+                    return
+                if method == "POST" and rest.endswith("/complete"):
+                    sched_id = unquote(rest[: -len("/complete")])
+                    self._send_ok(
+                        {
+                            "schedule_id": sched_id,
+                            "state": "completed",
+                            "note": (body or {}).get("note"),
+                        }
+                    )
+                    return
+                if method == "DELETE" and "/" not in rest:
+                    sched_id = unquote(rest)
+                    self._send_ok({"cancelled": True, "schedule_id": sched_id})
+                    return
+
+            # 12. Wave E Zero-Disruption OTA Auto-Update & Config Hot-Reload (/v1/system/*)
+            if method == "GET" and path == "/v1/system/update/status":
+                self._send_ok(
+                    {
+                        "current_version": "1.0.1",
+                        "channel": "stable",
+                        "state": "staged",
+                        "target_triple": "aarch64-apple-darwin",
+                        "latest_version": "1.0.2",
+                        "update_available": True,
+                        "staged_version": "1.0.2",
+                        "staged_path": "/tmp/sahasra/ota/v1.0.2",
+                        "staged_sha256": "a" * 64,
+                        "signature_verified": True,
+                        "rollback_version": "1.0.0",
+                        "rollback_available": True,
+                        "active_hands": 1,
+                        "active_schedules": 1,
+                        "deferred_reason": None,
+                        "last_checked_at": NOW_ISO,
+                        "last_error": None,
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/system/update/check":
+                req = body or {}
+                self._send_ok(
+                    {
+                        "current_version": "1.0.1",
+                        "latest_version": "1.0.2",
+                        "channel": req.get("channel") or "stable",
+                        "update_available": True,
+                        "target_triple": "aarch64-apple-darwin",
+                        "artifact_url": "https://github.com/EazyLee30/sahasra/releases/download/v1.0.2/sahasra-v1.0.2-darwin-arm64.tar.gz",
+                        "sha256": "b" * 64,
+                        "signature_b64": "ZWQyNTUxOS1zaWc=",
+                        "release_notes": "Wave E Turbo Scheduler & OTA",
+                        "published_at": NOW_ISO,
+                        "checked_at": NOW_ISO,
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/system/update/stage":
+                req = body or {}
+                if req.get("sha256") == "bad-sha":
+                    self._send_api_error(
+                        422,
+                        "PROTOCOL_ERROR",
+                        "OTA artifact SHA-256 verification failed",
+                        header_request_id="req-ota-bad-sha",
+                    )
+                    return
+                self._send_ok(
+                    {
+                        "staged": True,
+                        "version": req.get("version") or "1.0.2",
+                        "artifact_path": "/tmp/sahasra/ota/sahasra-v1.0.2-darwin-arm64.tar.gz",
+                        "sha256": req.get("sha256") or ("b" * 64),
+                        "sha256_verified": True,
+                        "signature_verified": bool(
+                            req.get("signature_b64") and req.get("public_key_b64")
+                        ),
+                        "bytes_written": 18000000,
+                        "staged_at": NOW_ISO,
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/system/update/apply":
+                req = body or {}
+                deferred = bool(req.get("defer_while_busy")) and not bool(req.get("force"))
+                dry_run = bool(req.get("dry_run"))
+                self._send_ok(
+                    {
+                        "applied": (not deferred) and (not dry_run),
+                        "deferred": deferred,
+                        "dry_run": dry_run,
+                        "previous_version": "1.0.1",
+                        "target_version": "1.0.2",
+                        "active_hands": 1 if deferred else 0,
+                        "active_schedules": 1 if deferred else 0,
+                        "checkpoint_saved": not dry_run,
+                        "backup_path": "/tmp/sahasra/ota/backup/v1.0.1",
+                        "reason": "busy_session" if deferred else None,
+                        "message": "deferred" if deferred else ("dry_run" if dry_run else "applied"),
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/system/update/rollback":
+                self._send_ok(
+                    {
+                        "rolled_back": True,
+                        "previous_version": "1.0.2",
+                        "restored_version": "1.0.1",
+                        "backup_path": "/tmp/sahasra/ota/backup/v1.0.1",
+                        "message": "Rolled back cleanly",
+                    }
+                )
+                return
+
+            if method == "POST" and path == "/v1/system/reload":
+                req = body or {}
+                self._send_ok(
+                    {
+                        "reloaded": True,
+                        "config_path": req.get("config_path") or "/etc/sahasra/config.toml",
+                        "enclaves_dir": req.get("enclaves_dir") or "/etc/sahasra/enclaves",
+                        "enclaves_loaded": 3,
+                        "changed_keys": ["governor.max_ram_mb"],
+                        "warnings": [],
+                        "reloaded_at": NOW_ISO,
+                    }
+                )
                 return
 
             self._send_api_error(
@@ -3233,6 +3470,220 @@ class TestTransportResolutionErrorsAndDTOs(unittest.IsolatedAsyncioTestCase):
             reason="ok",
         )
         self.assertEqual(FleetPlacementDecision.from_dict(dec.to_dict()), dec)
+
+
+class TestWaveEScheduleAndOtaSyncAsync(unittest.IsolatedAsyncioTestCase):
+    """Tests Wave E hybrid schedule extensions and all 6 /v1/system/* OTA/reload endpoints (sync & async)."""
+
+    fixture: _LocalHTTPServerFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _LocalHTTPServerFixture().start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.close()
+
+    def setUp(self) -> None:
+        self.fixture.state.requests.clear()
+
+    def test_sync_hybrid_schedule_and_all_6_system_endpoints(self) -> None:
+        with SahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-e-py-sync",
+            timeout=5.0,
+        ) as client:
+            probe = {
+                "url": "https://shop.example/api/stock",
+                "method": "GET",
+                "headers": {"Accept": "application/json"},
+                "match_json_path": "status",
+                "match_contains": "available",
+                "absent_contains": "sold_out",
+                "respect_etag": True,
+            }
+            action = {
+                "url": "https://shop.example/api/order",
+                "method": "POST",
+                "headers": {"Content-Type": "application/json"},
+                "body": '{"sku":"DROP-01","qty":1}',
+                "extract_checkout_url_json_path": "checkout_url",
+                "extract_order_id_json_path": "order_id",
+                "expected_status_min": 200,
+                "expected_status_max": 299,
+            }
+            sched = client.create_schedule(
+                {
+                    "name": "py-hybrid-drop",
+                    "enclave": "shop",
+                    "url": "https://shop.example/item/drop-01",
+                    "trigger": {"kind": "at", "run_at": "2026-12-03T10:00:00+08:00"},
+                },
+                execution_profile="hybrid_protocol",
+                calibrate_server_clock=True,
+                protocol_probe=probe,
+                protocol_action=action,
+            )
+            self.assertEqual(sched["execution_profile"], "hybrid_protocol")
+            self.assertEqual(sched["clock_offset_ms"], -12.5)
+            self.assertEqual(sched["probe_rtt_ms"], 1.8)
+            self.assertEqual(sched["trigger_dispatch_latency_ms"], 5.9)
+            self.assertEqual(
+                sched["checkout_url"],
+                "https://shop.example/checkout/pay?order_id=ORD-42",
+            )
+            self.assertEqual(sched["order_id"], "ORD-42")
+            self.assertTrue(sched["persisted"])
+            last_sched_req = self.fixture.state.last_request()
+            self.assertEqual(last_sched_req["body"]["execution_profile"], "hybrid_protocol")
+            self.assertTrue(last_sched_req["body"]["calibrate_server_clock"])
+            self.assertEqual(last_sched_req["body"]["protocol_probe"], probe)
+            self.assertEqual(last_sched_req["body"]["protocol_action"], action)
+
+            # 1. get_update_status
+            status = client.get_update_status()
+            self.assertEqual(status["current_version"], "1.0.1")
+            self.assertEqual(status["state"], "staged")
+            self.assertTrue(status["rollback_available"])
+
+            # 2. check_update
+            chk = client.check_update(
+                channel="beta",
+                manifest_url="https://releases.sahasra.dev/ota-manifest.json",
+            )
+            self.assertTrue(chk["update_available"])
+            self.assertEqual(chk["channel"], "beta")
+            self.assertEqual(chk["latest_version"], "1.0.2")
+
+            # 3. stage_update
+            stg = client.stage_update(
+                version="1.0.2",
+                artifact_url=chk["artifact_url"],
+                sha256=chk["sha256"],
+                signature_b64="ZWQyNTUxOS1zaWc=",
+                manifest_url="https://releases.sahasra.dev/ota-manifest.json",
+                public_key_b64="cHViLWtleQ==",
+            )
+            self.assertTrue(stg["staged"])
+            self.assertTrue(stg["sha256_verified"])
+            self.assertTrue(stg["signature_verified"])
+
+            # 4. apply_update (defer, dry_run, force)
+            app_def = client.apply_update(defer_while_busy=True)
+            self.assertFalse(app_def["applied"])
+            self.assertTrue(app_def["deferred"])
+
+            app_dry = client.apply_update(dry_run=True)
+            self.assertFalse(app_dry["applied"])
+            self.assertTrue(app_dry["dry_run"])
+
+            app_force = client.apply_update(defer_while_busy=True, force=True)
+            self.assertTrue(app_force["applied"])
+            self.assertFalse(app_force["deferred"])
+
+            # 5. rollback_update
+            rb = client.rollback_update()
+            self.assertTrue(rb["rolled_back"])
+            self.assertEqual(rb["restored_version"], "1.0.1")
+
+            # 6. reload_config
+            rel = client.reload_config(
+                config_path="/tmp/config.toml",
+                enclaves_dir="/tmp/enclaves",
+            )
+            self.assertTrue(rel["reloaded"])
+            self.assertEqual(rel["config_path"], "/tmp/config.toml")
+            self.assertEqual(rel["enclaves_dir"], "/tmp/enclaves")
+            self.assertEqual(rel["enclaves_loaded"], 3)
+
+            # Error propagation on bad digest
+            with self.assertRaises(SahasraApiError) as err_ctx:
+                client.stage_update(version="1.0.2", sha256="bad-sha")
+            self.assertEqual(err_ctx.exception.http_status, 422)
+            self.assertEqual(err_ctx.exception.code, "PROTOCOL_ERROR")
+            self.assertEqual(err_ctx.exception.request_id, "req-ota-bad-sha")
+
+            paths = [(r["method"], r["path"]) for r in self.fixture.state.requests]
+            self.assertEqual(
+                paths,
+                [
+                    ("POST", "/v1/schedules"),
+                    ("GET", "/v1/system/update/status"),
+                    ("POST", "/v1/system/update/check"),
+                    ("POST", "/v1/system/update/stage"),
+                    ("POST", "/v1/system/update/apply"),
+                    ("POST", "/v1/system/update/apply"),
+                    ("POST", "/v1/system/update/apply"),
+                    ("POST", "/v1/system/update/rollback"),
+                    ("POST", "/v1/system/reload"),
+                    ("POST", "/v1/system/update/stage"),
+                ],
+            )
+
+    async def test_async_hybrid_schedule_and_all_6_system_endpoints(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-e-py-async",
+            timeout=5.0,
+        ) as client:
+            sched = await client.create_schedule(
+                {
+                    "name": "py-async-hybrid",
+                    "url": "https://shop.example/item/drop-02",
+                    "trigger": {"kind": "poll", "interval_ms": 1000},
+                },
+                execution_profile="hybrid_protocol",
+                calibrate_server_clock=True,
+                protocol_probe={"url": "https://shop.example/api/stock", "respect_etag": True},
+                protocol_action={"url": "https://shop.example/api/order", "method": "POST"},
+            )
+            self.assertEqual(sched["execution_profile"], "hybrid_protocol")
+            self.assertEqual(sched["order_id"], "ORD-42")
+            self.assertTrue(sched["persisted"])
+
+            status = await client.get_update_status()
+            self.assertEqual(status["state"], "staged")
+
+            chk = await client.check_update(channel="stable")
+            self.assertTrue(chk["update_available"])
+
+            stg = await client.stage_update(
+                version="1.0.2",
+                sha256="b" * 64,
+                signature_b64="ZWQyNTUxOS1zaWc=",
+                public_key_b64="cHViLWtleQ==",
+            )
+            self.assertTrue(stg["staged"])
+            self.assertTrue(stg["signature_verified"])
+
+            app_def = await client.apply_update(defer_while_busy=True)
+            self.assertTrue(app_def["deferred"])
+
+            app_ok = await client.apply_update(force=True)
+            self.assertTrue(app_ok["applied"])
+
+            rb = await client.rollback_update()
+            self.assertTrue(rb["rolled_back"])
+
+            rel = await client.reload_config(config_path="/etc/sahasra/sahasra.toml")
+            self.assertTrue(rel["reloaded"])
+            self.assertEqual(rel["config_path"], "/etc/sahasra/sahasra.toml")
+
+            paths = [(r["method"], r["path"]) for r in self.fixture.state.requests]
+            self.assertEqual(
+                paths,
+                [
+                    ("POST", "/v1/schedules"),
+                    ("GET", "/v1/system/update/status"),
+                    ("POST", "/v1/system/update/check"),
+                    ("POST", "/v1/system/update/stage"),
+                    ("POST", "/v1/system/update/apply"),
+                    ("POST", "/v1/system/update/apply"),
+                    ("POST", "/v1/system/update/rollback"),
+                    ("POST", "/v1/system/reload"),
+                ],
+            )
 
 
 if __name__ == "__main__":

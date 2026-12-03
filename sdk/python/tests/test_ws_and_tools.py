@@ -12,11 +12,16 @@ import json
 from pathlib import Path
 import socket
 import struct
+import sys
 import tempfile
 import threading
 import unittest
 from typing import Any, Callable, Optional
 from urllib.parse import parse_qs, urlsplit
+
+_SDK_ROOT = str(Path(__file__).resolve().parent.parent)
+if _SDK_ROOT not in sys.path:
+    sys.path.insert(0, _SDK_ROOT)
 
 from sahasra_sdk import (
     AsyncSahasraClient,
@@ -821,7 +826,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
         self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
-        self.assertEqual(len(EXTENDED_TOOL_NAMES), 9)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 14)
         self.assertEqual(
             EXTENDED_TOOL_NAMES,
             (
@@ -834,6 +839,11 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_audit_export",
                 "sahasra_api_invoke",
                 "sahasra_fleet_status",
+                "sahasra_update_status",
+                "sahasra_update_check",
+                "sahasra_config_reload",
+                "sahasra_schedule_list",
+                "sahasra_schedule_create",
             ),
         )
         self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
@@ -845,6 +855,8 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_engines_matrix",
                 "sahasra_audit_export",
                 "sahasra_fleet_status",
+                "sahasra_update_status",
+                "sahasra_schedule_list",
             ),
         )
         self.assertEqual(
@@ -858,6 +870,8 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_engines_matrix",
                 "sahasra_audit_export",
                 "sahasra_fleet_status",
+                "sahasra_update_status",
+                "sahasra_schedule_list",
             ),
         )
 
@@ -891,13 +905,18 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             list(READ_ONLY_TOOL_NAMES),
         )
         openai_extended = get_openai_tool_schemas(include_extended=True)
-        self.assertEqual(len(openai_extended), 23)
+        self.assertEqual(len(openai_extended), 28)
         extended_names = [t["function"]["name"] for t in openai_extended]
         for new_tool in (
             "sahasra_engines_matrix",
             "sahasra_audit_export",
             "sahasra_api_invoke",
             "sahasra_fleet_status",
+            "sahasra_update_status",
+            "sahasra_update_check",
+            "sahasra_config_reload",
+            "sahasra_schedule_list",
+            "sahasra_schedule_create",
         ):
             self.assertIn(new_tool, extended_names)
 
@@ -1065,6 +1084,20 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                     },
                 ),
                 ("sahasra_fleet_status", "{}"),
+                ("sahasra_update_status", None),
+                ("sahasra_update_check", {"channel": "stable"}),
+                ("sahasra_config_reload", {"config_path": "/etc/sahasra/config.toml"}),
+                ("sahasra_schedule_list", "{}"),
+                (
+                    "sahasra_schedule_create",
+                    {
+                        "name": "tool-hybrid-drop",
+                        "url": "https://shop.example/item",
+                        "trigger": {"kind": "poll", "interval_ms": 1000},
+                        "execution_profile": "hybrid_protocol",
+                        "calibrate_server_clock": True,
+                    },
+                ),
             ]
 
             for tool_name, arguments in calls:
@@ -1114,6 +1147,23 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 client, "sahasra_fleet_status", {}, read_only=True
             )
             self.assertEqual(ro_fleet["result"]["total_nodes"], 2)
+
+            ro_update = dispatch_tool_call(
+                client, "sahasra_update_status", {}, read_only=True
+            )
+            self.assertEqual(ro_update["result"]["current_version"], "1.0.1")
+
+            ro_scheds = dispatch_tool_call(
+                client, "sahasra_schedule_list", {}, read_only=True
+            )
+            self.assertIsInstance(ro_scheds["result"], list)
+
+            with self.assertRaises(SahasraApiError) as denied_reload:
+                dispatch_tool_call(
+                    client, "sahasra_config_reload", {}, read_only=True
+                )
+            self.assertEqual(denied_reload.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied_reload.exception.http_status, 403)
 
             with self.assertRaises(SahasraApiError) as denied_api:
                 dispatch_tool_call(
@@ -1217,6 +1267,20 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                     },
                 ),
                 ("sahasra_fleet_status", None),
+                ("sahasra_update_status", None),
+                ("sahasra_update_check", {"channel": "beta"}),
+                ("sahasra_config_reload", {}),
+                ("sahasra_schedule_list", None),
+                (
+                    "sahasra_schedule_create",
+                    {
+                        "name": "async-tool-hybrid",
+                        "url": "https://shop.example/item",
+                        "trigger": {"kind": "poll", "interval_ms": 1000},
+                        "execution_profile": "hybrid_protocol",
+                        "calibrate_server_clock": True,
+                    },
+                ),
             ]
 
             for tool_name, arguments in calls:
@@ -1234,6 +1298,8 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_engines_matrix",
                 "sahasra_audit_export",
                 "sahasra_fleet_status",
+                "sahasra_update_status",
+                "sahasra_schedule_list",
             ):
                 ro_res = await async_dispatch_tool_call(
                     client, ro_tool, {}, read_only=True

@@ -1529,6 +1529,29 @@ export type WatchTaskState =
   | 'cancelled'
   | 'failed';
 
+export type ExecutionProfile = 'standard_browser' | 'turbo_browser' | 'hybrid_protocol';
+
+export interface ProtocolProbeSpec {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  match_json_path?: string | null;
+  match_contains?: string | null;
+  absent_contains?: string | null;
+  respect_etag?: boolean;
+}
+
+export interface ProtocolActionSpec {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  extract_checkout_url_json_path?: string | null;
+  extract_order_id_json_path?: string | null;
+  expected_status_min?: number;
+  expected_status_max?: number;
+}
+
 export interface CreateScheduleRequest {
   name: string;
   enclave?: string;
@@ -1539,6 +1562,10 @@ export interface CreateScheduleRequest {
   handoff_mode?: HumanHandoffMode;
   notify_desktop?: boolean;
   captcha_guard_keywords?: string[];
+  execution_profile?: ExecutionProfile;
+  calibrate_server_clock?: boolean;
+  protocol_probe?: ProtocolProbeSpec | null;
+  protocol_action?: ProtocolActionSpec | null;
 }
 
 export interface CompleteScheduleRequest {
@@ -1562,6 +1589,13 @@ export interface ScheduleTaskSummary {
   last_message?: string | null;
   error?: string | null;
   notify_desktop: boolean;
+  execution_profile?: ExecutionProfile;
+  clock_offset_ms?: number | null;
+  probe_rtt_ms?: number | null;
+  trigger_dispatch_latency_ms?: number | null;
+  checkout_url?: string | null;
+  order_id?: string | null;
+  persisted?: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -1569,4 +1603,153 @@ export interface ScheduleTaskSummary {
 export interface CancelScheduleResponse {
   cancelled: boolean;
   schedule_id: string;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Disruption OTA Auto-Update & Config Hot-Reload (`/v1/system/*`)
+// ---------------------------------------------------------------------------
+
+/** Release update channel tracked by `sahasrad`'s OTA engine. */
+export type OtaChannel = 'stable' | 'beta' | 'nightly';
+
+/** Lifecycle state of `sahasrad`'s zero-disruption OTA updater. */
+export type OtaState =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'staging'
+  | 'staged'
+  | 'deferred_busy'
+  | 'applying'
+  | 'applied'
+  | 'rolling_back'
+  | 'rolled_back'
+  | 'failed';
+
+/** Per-target binary artifact descriptor inside an {@link OtaManifest}. */
+export interface OtaManifestArtifact {
+  url: string;
+  sha256: string;
+  signature_b64?: string | null;
+}
+
+/** Signed OTA release manifest served to `sahasrad` (`ota-manifest.json`). */
+export interface OtaManifest {
+  version: string;
+  channel: string;
+  published_at: string;
+  release_notes?: string | null;
+  artifacts: Record<string, OtaManifestArtifact>;
+}
+
+/** Response DTO for `GET /v1/system/update/status`. */
+export interface OtaStatusResponse {
+  current_version: string;
+  channel: string;
+  state: OtaState | (string & {});
+  target_triple?: string;
+  latest_version?: string | null;
+  update_available?: boolean;
+  staged_version?: string | null;
+  staged_path?: string | null;
+  staged_sha256?: string | null;
+  signature_verified?: boolean;
+  rollback_version?: string | null;
+  rollback_available?: boolean;
+  active_hands?: number;
+  active_schedules?: number;
+  deferred_reason?: string | null;
+  last_checked_at?: string | null;
+  last_error?: string | null;
+}
+
+/** Request DTO for `POST /v1/system/update/check`. */
+export interface OtaCheckRequest {
+  channel?: string;
+  manifest_url?: string | null;
+}
+
+/** Response DTO for `POST /v1/system/update/check`. */
+export interface OtaCheckResponse {
+  current_version: string;
+  latest_version: string;
+  channel: string;
+  update_available: boolean;
+  target_triple?: string;
+  artifact_url?: string | null;
+  sha256?: string | null;
+  signature_b64?: string | null;
+  release_notes?: string | null;
+  published_at?: string | null;
+  checked_at?: string;
+}
+
+/** Request DTO for `POST /v1/system/update/stage`. */
+export interface OtaStageRequest {
+  version?: string;
+  artifact_url?: string | null;
+  sha256?: string | null;
+  signature_b64?: string | null;
+  manifest_url?: string | null;
+  public_key_b64?: string | null;
+}
+
+/** Response DTO for `POST /v1/system/update/stage`. */
+export interface OtaStageResponse {
+  staged: boolean;
+  version: string;
+  artifact_path?: string | null;
+  sha256?: string | null;
+  sha256_verified?: boolean;
+  signature_verified?: boolean;
+  bytes_written?: number;
+  staged_at?: string;
+}
+
+/** Request DTO for `POST /v1/system/update/apply`. */
+export interface OtaApplyRequest {
+  defer_while_busy?: boolean;
+  force?: boolean;
+  dry_run?: boolean;
+}
+
+/** Response DTO for `POST /v1/system/update/apply`. */
+export interface OtaApplyResponse {
+  applied: boolean;
+  deferred?: boolean;
+  dry_run?: boolean;
+  previous_version?: string;
+  target_version?: string;
+  active_hands?: number;
+  active_schedules?: number;
+  checkpoint_saved?: boolean;
+  backup_path?: string | null;
+  reason?: string | null;
+  message?: string | null;
+}
+
+/** Response DTO for `POST /v1/system/update/rollback`. */
+export interface OtaRollbackResponse {
+  rolled_back: boolean;
+  previous_version?: string;
+  restored_version?: string | null;
+  backup_path?: string | null;
+  message?: string | null;
+}
+
+/** Request DTO for `POST /v1/system/reload`. */
+export interface ConfigReloadRequest {
+  config_path?: string | null;
+  enclaves_dir?: string | null;
+}
+
+/** Response DTO for `POST /v1/system/reload`. */
+export interface ConfigReloadResponse {
+  reloaded: boolean;
+  config_path?: string | null;
+  enclaves_dir?: string | null;
+  enclaves_loaded?: number;
+  changed_keys?: string[];
+  warnings?: string[];
+  reloaded_at?: string;
 }

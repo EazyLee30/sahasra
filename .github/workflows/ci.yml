@@ -3,8 +3,25 @@ name: CI
 on:
   push:
     branches: [main, "feat/**"]
+    paths-ignore:
+      - "docs/**"
+      - "benchmarks/results/**"
+      - "**/*.md"
+      - "LICENSE"
   pull_request:
     branches: [main, "feat/**"]
+    paths-ignore:
+      - "docs/**"
+      - "benchmarks/results/**"
+      - "**/*.md"
+      - "LICENSE"
+  workflow_dispatch:
+    inputs:
+      include_macos:
+        description: "Run opt-in macOS verification job (10x GitHub Actions billing multiplier)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -18,12 +35,8 @@ env:
 
 jobs:
   rust-check:
-    name: Rust Check, Clippy & Tests
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Rust Check, Clippy & Tests (Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.1
@@ -70,16 +83,11 @@ jobs:
         run: bun test
 
   desk-tauri-rust:
-    name: Control Deck Tauri Rust Check, Clippy & Tests
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    name: Control Deck Tauri Rust Check, Clippy & Tests (Linux)
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux Tauri v2 system dependencies
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -95,7 +103,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         with:
-          key: desk-tauri-rust
+          key: desk-tauri-rust-linux
           workspaces: "apps/sahasra-desk/src-tauri -> target"
       - name: Check formatting
         run: cargo fmt --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml -- --check
@@ -105,14 +113,45 @@ jobs:
         run: cargo test --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --lib
 
   sdk-benchmarks-packaging:
-    name: TypeScript SDK, Benchmarks & Packaging Tests
+    name: SDKs, Benchmarks & Packaging Tests
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
-      - name: SDK & Benchmark Gate unit tests
+      - name: TypeScript SDK & Benchmark Gate unit tests
         run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests/benchmarks.test.ts
-      - name: Benchmark Gate harness smoke run
+      - name: Python SDK unit tests
+        run: |
+          python3 -m compileall sdk/python/sahasra_sdk sdk/python/tests
+          python3 -m unittest discover -s sdk/python/tests -v
+      - name: Benchmark Gate harness smoke run (BG-01..BG-08)
         run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
       - name: Packaging & release scripts verification
         run: bash scripts/tests/test_packaging.sh
+
+  macos-check:
+    name: Opt-In macOS Workspace & Tauri Rust Verification
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.1
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-check-workspace
+      - name: Check workspace
+        run: cargo check --workspace --all-targets
+      - name: Clippy workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit & integration tests
+        run: cargo test --workspace
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desk-tauri-rust-macos
+          workspaces: "apps/sahasra-desk/src-tauri -> target"
+      - name: Control Deck Tauri Rust Clippy
+        run: cargo clippy --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --all-targets -- -D warnings
+      - name: Control Deck Tauri Rust unit tests
+        run: cargo test --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --lib

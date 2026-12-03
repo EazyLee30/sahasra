@@ -29,7 +29,10 @@ import {
   type BroadcastReceipt,
   type CallMcpHandRequest,
   type CloudNodeSpec,
+  type ConfigReloadRequest,
+  type ConfigReloadResponse,
   type CreateMultiCursorGroupRequest,
+  type CreateScheduleRequest,
   type DaemonEvent,
   type DagCheckpoint,
   type DagRunOutcome,
@@ -41,6 +44,7 @@ import {
   type EnclaveProxyStatus,
   type EngineMatrixReport,
   type EventSubscribeFrame,
+  type ExecutionProfile,
   type FleetPlacementDecision,
   type FleetSnapshot,
   type HandCheckpoint,
@@ -58,6 +62,17 @@ import {
   type McpToolCallResult,
   type MigrateHandRequest,
   type MigrateHandResponse,
+  type OtaApplyRequest,
+  type OtaApplyResponse,
+  type OtaCheckRequest,
+  type OtaCheckResponse,
+  type OtaRollbackResponse,
+  type OtaStageRequest,
+  type OtaStageResponse,
+  type OtaStatusResponse,
+  type ProtocolActionSpec,
+  type ProtocolProbeSpec,
+  type ScheduleTaskSummary,
   type MigrationReport,
   type MintRbacTokenRequest,
   type MintTokenResponse,
@@ -5194,6 +5209,390 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
       format: 'csv',
       enclave: enclaveName,
       limit: '10',
+    });
+  });
+});
+
+describe('Wave E Schedule Hybrid Extensions & Zero-Disruption OTA / Hot-Reload (/v1/schedules*, /v1/system/*)', () => {
+  interface ObservedSystemReq {
+    method: string;
+    pathname: string;
+    auth: string | null;
+    body: unknown;
+  }
+
+  let waveEServer: Bun.Server<unknown>;
+  let waveEBaseUrl = '';
+  let observed: ObservedSystemReq[] = [];
+
+  beforeAll(() => {
+    waveEServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        let parsedBody: unknown = undefined;
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const text = await req.text();
+          if (text.trim().length > 0) {
+            parsedBody = JSON.parse(text) as unknown;
+          }
+        }
+        observed.push({
+          method: req.method,
+          pathname: url.pathname,
+          auth: req.headers.get('authorization'),
+          body: parsedBody,
+        });
+
+        const wrap = <T>(data: T, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_wave_e', daemon_version: '1.0.2' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (req.method === 'POST' && url.pathname === '/v1/schedules') {
+          const body = (parsedBody ?? {}) as CreateScheduleRequest;
+          const summary: ScheduleTaskSummary = {
+            schedule_id: 'sched_hybrid_01',
+            name: body.name,
+            enclave: body.enclave ?? 'default',
+            url: body.url,
+            state: 'waiting_human_payment',
+            trigger: body.trigger,
+            handoff_mode: body.handoff_mode ?? 'wait_for_human_payment',
+            hand_id: 'h-pay-01',
+            takeover_token: 'tok_pay_01',
+            attempts: 3,
+            countdown_secs: 0,
+            last_title: 'Checkout Ready',
+            last_message: 'Hybrid protocol order placed; awaiting human payment',
+            error: null,
+            notify_desktop: body.notify_desktop ?? true,
+            execution_profile: body.execution_profile ?? 'standard_browser',
+            clock_offset_ms: body.calibrate_server_clock ? -14.5 : null,
+            probe_rtt_ms: 2.1,
+            trigger_dispatch_latency_ms: 6.4,
+            checkout_url: 'https://shop.example/checkout/pay?order_id=ORD-9001',
+            order_id: 'ORD-9001',
+            persisted: true,
+            created_at: '2026-12-03T08:00:00Z',
+            updated_at: '2026-12-03T08:00:01Z',
+          };
+          return wrap(summary, 201);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/system/update/status') {
+          const status: OtaStatusResponse = {
+            current_version: '1.0.1',
+            channel: 'stable',
+            state: 'staged',
+            target_triple: 'aarch64-apple-darwin',
+            latest_version: '1.0.2',
+            update_available: true,
+            staged_version: '1.0.2',
+            staged_path: '/Users/test/.sahasra/ota/staging/v1.0.2',
+            staged_sha256: 'a'.repeat(64),
+            signature_verified: true,
+            rollback_version: '1.0.0',
+            rollback_available: true,
+            active_hands: 2,
+            active_schedules: 1,
+            deferred_reason: null,
+            last_checked_at: '2026-12-03T08:00:00Z',
+            last_error: null,
+          };
+          return wrap(status);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/update/check') {
+          const body = (parsedBody ?? {}) as OtaCheckRequest;
+          const resp: OtaCheckResponse = {
+            current_version: '1.0.1',
+            latest_version: '1.0.2',
+            channel: body.channel ?? 'stable',
+            update_available: true,
+            target_triple: 'aarch64-apple-darwin',
+            artifact_url:
+              'https://github.com/EazyLee30/sahasra/releases/download/v1.0.2/sahasra-v1.0.2-darwin-arm64.tar.gz',
+            sha256: 'b'.repeat(64),
+            signature_b64: 'ZWQyNTUxOS1zaWc=',
+            release_notes: 'Turbo scheduler & zero-disruption OTA',
+            published_at: '2026-12-03T07:00:00Z',
+            checked_at: '2026-12-03T08:00:02Z',
+          };
+          return wrap(resp);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/update/stage') {
+          const body = (parsedBody ?? {}) as OtaStageRequest;
+          if (body.sha256 === 'bad-checksum') {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'PROTOCOL_ERROR',
+                  message: 'SHA-256 verification failed for staged OTA artifact',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_ota_bad_sha' },
+              }),
+              { status: 422, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          const resp: OtaStageResponse = {
+            staged: true,
+            version: body.version ?? '1.0.2',
+            artifact_path: '/Users/test/.sahasra/ota/staging/sahasra-v1.0.2-darwin-arm64.tar.gz',
+            sha256: body.sha256 ?? 'b'.repeat(64),
+            sha256_verified: true,
+            signature_verified: Boolean(body.signature_b64 && body.public_key_b64),
+            bytes_written: 18432000,
+            staged_at: '2026-12-03T08:00:05Z',
+          };
+          return wrap(resp);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/update/apply') {
+          const body = (parsedBody ?? {}) as OtaApplyRequest;
+          const deferred = body.defer_while_busy === true && body.force !== true;
+          const resp: OtaApplyResponse = {
+            applied: !deferred && body.dry_run !== true,
+            deferred,
+            dry_run: body.dry_run === true,
+            previous_version: '1.0.1',
+            target_version: '1.0.2',
+            active_hands: deferred ? 2 : 0,
+            active_schedules: deferred ? 1 : 0,
+            checkpoint_saved: !body.dry_run,
+            backup_path: '/Users/test/.sahasra/ota/backup/v1.0.1',
+            reason: deferred ? 'active_hands_and_schedules' : null,
+            message: deferred
+              ? 'Update deferred while 2 hands and 1 schedule are active'
+              : body.dry_run
+                ? 'Dry-run preflight passed'
+                : 'Applied v1.0.2 atomically',
+          };
+          return wrap(resp);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/update/rollback') {
+          const resp: OtaRollbackResponse = {
+            rolled_back: true,
+            previous_version: '1.0.2',
+            restored_version: '1.0.1',
+            backup_path: '/Users/test/.sahasra/ota/backup/v1.0.1',
+            message: 'Restored v1.0.1 cleanly',
+          };
+          return wrap(resp);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/reload') {
+          const body = (parsedBody ?? {}) as ConfigReloadRequest;
+          const resp: ConfigReloadResponse = {
+            reloaded: true,
+            config_path: body.config_path ?? '/Users/test/.sahasra/config.toml',
+            enclaves_dir: body.enclaves_dir ?? '/Users/test/.sahasra/enclaves',
+            enclaves_loaded: 4,
+            changed_keys: ['governor.max_ram_mb', 'enclaves.shop.allow_domains'],
+            warnings: [],
+            reloaded_at: '2026-12-03T08:00:10Z',
+          };
+          return wrap(resp);
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: 'PROTOCOL_ERROR', message: `Unhandled ${req.method} ${url.pathname}`, retryable: false },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    waveEBaseUrl = `http://127.0.0.1:${waveEServer.port}`;
+  });
+
+  afterAll(() => {
+    waveEServer.stop(true);
+  });
+
+  beforeEach(() => {
+    observed = [];
+  });
+
+  test('createSchedule transmits hybrid_protocol payload, server clock calibration, probe/action specs, and parses Wave E telemetry', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveEBaseUrl,
+      bearerToken: 'wave-e-token',
+    });
+
+    const profile: ExecutionProfile = 'hybrid_protocol';
+    const probe: ProtocolProbeSpec = {
+      url: 'https://shop.example/api/stock?sku=DROP-01',
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      match_json_path: 'data.status',
+      match_contains: 'available',
+      absent_contains: 'sold_out',
+      respect_etag: true,
+    };
+    const action: ProtocolActionSpec = {
+      url: 'https://shop.example/api/order',
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{"sku":"DROP-01","qty":1}',
+      extract_checkout_url_json_path: 'data.checkout_url',
+      extract_order_id_json_path: 'data.order_id',
+      expected_status_min: 200,
+      expected_status_max: 299,
+    };
+
+    const created = await client.createSchedule({
+      name: 'hybrid-drop-watch',
+      enclave: 'shop',
+      url: 'https://shop.example/item/drop-01',
+      trigger: { kind: 'at', run_at: '2026-12-03T10:00:00+08:00', prewarm_secs: 30 },
+      handoff_mode: 'wait_for_human_payment',
+      notify_desktop: true,
+      execution_profile: profile,
+      calibrate_server_clock: true,
+      protocol_probe: probe,
+      protocol_action: action,
+    });
+
+    expect(created.schedule_id).toBe('sched_hybrid_01');
+    expect(created.execution_profile).toBe('hybrid_protocol');
+    expect(created.clock_offset_ms).toBe(-14.5);
+    expect(created.probe_rtt_ms).toBe(2.1);
+    expect(created.trigger_dispatch_latency_ms).toBe(6.4);
+    expect(created.checkout_url).toBe('https://shop.example/checkout/pay?order_id=ORD-9001');
+    expect(created.order_id).toBe('ORD-9001');
+    expect(created.persisted).toBe(true);
+    expect(created.state).toBe('waiting_human_payment');
+
+    expect(observed).toHaveLength(1);
+    expect(observed[0]?.method).toBe('POST');
+    expect(observed[0]?.pathname).toBe('/v1/schedules');
+    expect(observed[0]?.auth).toBe('Bearer wave-e-token');
+    expect(observed[0]?.body).toEqual({
+      name: 'hybrid-drop-watch',
+      enclave: 'shop',
+      url: 'https://shop.example/item/drop-01',
+      trigger: { kind: 'at', run_at: '2026-12-03T10:00:00+08:00', prewarm_secs: 30 },
+      handoff_mode: 'wait_for_human_payment',
+      notify_desktop: true,
+      execution_profile: 'hybrid_protocol',
+      calibrate_server_clock: true,
+      protocol_probe: probe,
+      protocol_action: action,
+    });
+  });
+
+  test('all 6 /v1/system/* OTA & hot-reload methods round-trip payloads, defaults, and errors cleanly', async () => {
+    const client = new SahasraClient({
+      baseUrl: waveEBaseUrl,
+      bearerToken: 'wave-e-ota-token',
+    });
+
+    // 1. GET /v1/system/update/status
+    const status = await client.getUpdateStatus();
+    expect(status.current_version).toBe('1.0.1');
+    expect(status.state).toBe('staged');
+    expect(status.staged_version).toBe('1.0.2');
+    expect(status.signature_verified).toBe(true);
+    expect(status.rollback_available).toBe(true);
+
+    // 2. POST /v1/system/update/check
+    const check = await client.checkUpdate({
+      channel: 'beta',
+      manifest_url: 'https://releases.sahasra.dev/beta/ota-manifest.json',
+    });
+    expect(check.update_available).toBe(true);
+    expect(check.latest_version).toBe('1.0.2');
+    expect(check.channel).toBe('beta');
+
+    // 3. POST /v1/system/update/stage
+    const staged = await client.stageUpdate({
+      version: '1.0.2',
+      artifact_url: check.artifact_url,
+      sha256: check.sha256,
+      signature_b64: 'ZWQyNTUxOS1zaWc=',
+      manifest_url: 'https://releases.sahasra.dev/beta/ota-manifest.json',
+      public_key_b64: 'cHViLWtleS1iNjQ=',
+    });
+    expect(staged.staged).toBe(true);
+    expect(staged.version).toBe('1.0.2');
+    expect(staged.sha256_verified).toBe(true);
+    expect(staged.signature_verified).toBe(true);
+
+    // 4. POST /v1/system/update/apply (defer_while_busy + dry_run + force)
+    const deferredApply = await client.applyUpdate({ defer_while_busy: true });
+    expect(deferredApply.applied).toBe(false);
+    expect(deferredApply.deferred).toBe(true);
+    expect(deferredApply.active_hands).toBe(2);
+
+    const dryApply = await client.applyUpdate({ dry_run: true });
+    expect(dryApply.applied).toBe(false);
+    expect(dryApply.dry_run).toBe(true);
+
+    const forcedApply = await client.applyUpdate({ defer_while_busy: true, force: true });
+    expect(forcedApply.applied).toBe(true);
+    expect(forcedApply.deferred).toBe(false);
+    expect(forcedApply.target_version).toBe('1.0.2');
+
+    // 5. POST /v1/system/update/rollback
+    const rolledBack = await client.rollbackUpdate();
+    expect(rolledBack.rolled_back).toBe(true);
+    expect(rolledBack.restored_version).toBe('1.0.1');
+
+    // 6. POST /v1/system/reload
+    const reloaded = await client.reloadConfig({
+      config_path: '/etc/sahasra/config.toml',
+      enclaves_dir: '/etc/sahasra/enclaves',
+    });
+    expect(reloaded.reloaded).toBe(true);
+    expect(reloaded.config_path).toBe('/etc/sahasra/config.toml');
+    expect(reloaded.enclaves_dir).toBe('/etc/sahasra/enclaves');
+    expect(reloaded.enclaves_loaded).toBe(4);
+    expect(reloaded.changed_keys).toContain('governor.max_ram_mb');
+
+    // Error propagation on invalid OTA digest
+    try {
+      await client.stageUpdate({ version: '1.0.2', sha256: 'bad-checksum' });
+      throw new Error('Expected HTTP 422 on bad OTA checksum');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('PROTOCOL_ERROR');
+        expect(err.httpStatus).toBe(422);
+        expect(err.requestId).toBe('req_ota_bad_sha');
+      }
+    }
+
+    expect(observed.map((r) => `${r.method} ${r.pathname}`)).toEqual([
+      'GET /v1/system/update/status',
+      'POST /v1/system/update/check',
+      'POST /v1/system/update/stage',
+      'POST /v1/system/update/apply',
+      'POST /v1/system/update/apply',
+      'POST /v1/system/update/apply',
+      'POST /v1/system/update/rollback',
+      'POST /v1/system/reload',
+      'POST /v1/system/update/stage',
+    ]);
+    expect(observed.every((r) => r.auth === 'Bearer wave-e-ota-token')).toBe(true);
+    expect(observed[6]?.body).toEqual({});
+    expect(observed[7]?.body).toEqual({
+      config_path: '/etc/sahasra/config.toml',
+      enclaves_dir: '/etc/sahasra/enclaves',
     });
   });
 });

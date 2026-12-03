@@ -64,3 +64,43 @@ ms = 500
 [[pre_payment_actions]]
 kind = "click_text"
 name_contains = "去结算"
+
+# ==============================================================================
+# Optional Turbo / Hybrid Protocol Mode (sub-25ms P95 trigger dispatch)
+# ==============================================================================
+# To break past the ~100ms+ browser DOM reload+snapshot+click latency ceiling
+# while preserving 100% compliance (zero CAPTCHA bypass + mandatory human payment
+# handoff), uncomment and adapt the `[hybrid_protocol]` configuration below:
+#
+# execution_profile = "hybrid_protocol"   # "standard_browser" | "turbo_browser" | "hybrid_protocol"
+# calibrate_server_clock = true           # Sync local countdown to server HTTP Date header + RTT/2
+#
+# # [hybrid_protocol]
+# # Step 1: Pre-warmed keep-alive HTTP stock readiness probe (supports ETag/304)
+# [protocol_probe]
+# url = "https://shop.example/api/stock?sku=LIMITED-01"
+# method = "GET"
+# match_json_path = "data.status"
+# match_contains = "available"
+# absent_contains = "sold_out"
+# respect_etag = true
+#
+# [protocol_probe.headers]
+# Accept = "application/json"
+#
+# # Step 2: Direct protocol-level pre-payment order submission on trigger match.
+# # Extracts `checkout_url` and `order_id` and immediately hands off the live
+# # Enclave session into Full Chromium paused at `waiting_human_payment` so a
+# # human reviews the order and completes payment manually.
+# [protocol_action]
+# url = "https://shop.example/api/order"
+# method = "POST"
+# body = '{"sku":"LIMITED-01","qty":1}'
+# extract_checkout_url_json_path = "data.checkout_url"
+# extract_order_id_json_path = "data.order_id"
+# expected_status_min = 200
+# expected_status_max = 299
+#
+# [protocol_action.headers]
+# Content-Type = "application/json"
+# Accept = "application/json"

@@ -994,15 +994,44 @@ class AsyncSahasraClient:
     # Scheduled watch-and-order & human payment handoff
     # ------------------------------------------------------------------
 
-    async def create_schedule(self, request: Mapping[str, Any]) -> dict[str, Any]:
-        """``POST /v1/schedules`` — Starts a scheduled countdown or restock watch-and-order task."""
-        data = await self._transport.request("POST", "/v1/schedules", body=dict(request))
+    async def create_schedule(
+        self,
+        request: Mapping[str, Any],
+        *,
+        execution_profile: Optional[str] = None,
+        calibrate_server_clock: Optional[bool] = None,
+        protocol_probe: Optional[Mapping[str, Any]] = None,
+        protocol_action: Optional[Mapping[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/schedules`` — Starts a scheduled countdown or restock watch-and-order task.
+
+        Accepts standard watch fields inside ``request`` and optional Wave E turbo/hybrid
+        extensions either inside ``request`` or via keyword arguments:
+
+        - ``execution_profile``: ``"standard_browser"``, ``"turbo_browser"``, or ``"hybrid_protocol"``
+        - ``calibrate_server_clock``: enable HTTP ``Date`` header clock-offset calibration
+        - ``protocol_probe``: declarative HTTP probe spec (``url``, ``method``, ``headers``,
+          ``match_json_path``, ``match_contains``, ``absent_contains``, ``respect_etag``)
+        - ``protocol_action``: declarative pre-payment HTTP action spec (``url``, ``method``,
+          ``headers``, ``body``, ``extract_checkout_url_json_path``,
+          ``extract_order_id_json_path``, ``expected_status_min``, ``expected_status_max``)
+        """
+        body = dict(request)
+        if execution_profile is not None:
+            body["execution_profile"] = execution_profile
+        if calibrate_server_clock is not None:
+            body["calibrate_server_clock"] = calibrate_server_clock
+        if protocol_probe is not None:
+            body["protocol_probe"] = dict(protocol_probe)
+        if protocol_action is not None:
+            body["protocol_action"] = dict(protocol_action)
+        data = await self._transport.request("POST", "/v1/schedules", body=body)
         return dict(_expect_mapping(data, "POST /v1/schedules"))
 
     async def list_schedules(self) -> list[dict[str, Any]]:
         """``GET /v1/schedules`` — Lists all scheduled watch-and-order tasks."""
         data = await self._transport.request("GET", "/v1/schedules")
-        items = _expect_list(data, "GET /v1/schedules")
+        items = _unwrap_collection(data, "schedules", "GET /v1/schedules")
         return [dict(_expect_mapping(item, "GET /v1/schedules")) for item in items]
 
     async def get_schedule(self, schedule_id: str) -> dict[str, Any]:
@@ -1041,6 +1070,95 @@ class AsyncSahasraClient:
         path = f"/v1/schedules/{encoded}"
         data = await self._transport.request("DELETE", path)
         return dict(_expect_mapping(data, f"DELETE {path}"))
+
+    # ------------------------------------------------------------------
+    # Zero-Disruption OTA Auto-Update & Config Hot-Reload (`/v1/system/*`)
+    # ------------------------------------------------------------------
+
+    async def get_update_status(self) -> dict[str, Any]:
+        """``GET /v1/system/update/status`` — Retrieves live OTA updater state and rollback readiness."""
+        data = await self._transport.request("GET", "/v1/system/update/status")
+        return dict(_expect_mapping(data, "GET /v1/system/update/status"))
+
+    async def check_update(
+        self,
+        *,
+        channel: Optional[str] = None,
+        manifest_url: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/system/update/check`` — Checks the OTA manifest for a newer release."""
+        body: dict[str, Any] = {}
+        if channel is not None:
+            body["channel"] = channel
+        if manifest_url is not None:
+            body["manifest_url"] = manifest_url
+        data = await self._transport.request("POST", "/v1/system/update/check", body=body)
+        return dict(_expect_mapping(data, "POST /v1/system/update/check"))
+
+    async def stage_update(
+        self,
+        *,
+        version: Optional[str] = None,
+        artifact_url: Optional[str] = None,
+        sha256: Optional[str] = None,
+        signature_b64: Optional[str] = None,
+        manifest_url: Optional[str] = None,
+        public_key_b64: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/system/update/stage`` — Downloads and verifies (SHA-256 + Ed25519) an OTA release."""
+        body: dict[str, Any] = {}
+        if version is not None:
+            body["version"] = version
+        if artifact_url is not None:
+            body["artifact_url"] = artifact_url
+        if sha256 is not None:
+            body["sha256"] = sha256
+        if signature_b64 is not None:
+            body["signature_b64"] = signature_b64
+        if manifest_url is not None:
+            body["manifest_url"] = manifest_url
+        if public_key_b64 is not None:
+            body["public_key_b64"] = public_key_b64
+        data = await self._transport.request("POST", "/v1/system/update/stage", body=body)
+        return dict(_expect_mapping(data, "POST /v1/system/update/stage"))
+
+    async def apply_update(
+        self,
+        *,
+        defer_while_busy: Optional[bool] = None,
+        force: Optional[bool] = None,
+        dry_run: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/system/update/apply`` — Applies a staged OTA update with busy-session deferral."""
+        body: dict[str, Any] = {}
+        if defer_while_busy is not None:
+            body["defer_while_busy"] = defer_while_busy
+        if force is not None:
+            body["force"] = force
+        if dry_run is not None:
+            body["dry_run"] = dry_run
+        data = await self._transport.request("POST", "/v1/system/update/apply", body=body)
+        return dict(_expect_mapping(data, "POST /v1/system/update/apply"))
+
+    async def rollback_update(self) -> dict[str, Any]:
+        """``POST /v1/system/update/rollback`` — Rolls back to the previous backed-up binary set."""
+        data = await self._transport.request("POST", "/v1/system/update/rollback", body={})
+        return dict(_expect_mapping(data, "POST /v1/system/update/rollback"))
+
+    async def reload_config(
+        self,
+        *,
+        config_path: Optional[str] = None,
+        enclaves_dir: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/system/reload`` — Hot-reloads daemon configuration and Enclave policies."""
+        body: dict[str, Any] = {}
+        if config_path is not None:
+            body["config_path"] = config_path
+        if enclaves_dir is not None:
+            body["enclaves_dir"] = enclaves_dir
+        data = await self._transport.request("POST", "/v1/system/reload", body=body)
+        return dict(_expect_mapping(data, "POST /v1/system/reload"))
 
     subscribe_screencast = stream_hand_screencast
 

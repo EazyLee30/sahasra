@@ -10,6 +10,7 @@ import {
   renderSpaStateHtml,
 } from '../fixtures/pages.ts';
 import { startFixtureServer, type FixtureServerHandle } from '../fixtures/server.ts';
+import { calibrateServerClock, startBg08ShopServer } from '../gates/bg08.ts';
 import {
   ALL_GATE_IDS,
   BENCHMARK_GATES,
@@ -291,21 +292,35 @@ describe('Statistical & Token Utilities (benchmarks/stats.ts)', () => {
 });
 
 describe('Benchmark Gate Definitions & Evaluator (benchmarks/gates.ts)', () => {
-  test('defines all 7 gates BG-01..BG-07 with exact milestones and thresholds from §4.2/§4.3', () => {
-    expect(ALL_GATE_IDS).toEqual(['BG-01', 'BG-02', 'BG-03', 'BG-04', 'BG-05', 'BG-06', 'BG-07']);
-    expect(GATE_LIST).toHaveLength(7);
+  test('defines all 8 gates BG-01..BG-08 with exact milestones and thresholds', () => {
+    expect(ALL_GATE_IDS).toEqual([
+      'BG-01',
+      'BG-02',
+      'BG-03',
+      'BG-04',
+      'BG-05',
+      'BG-06',
+      'BG-07',
+      'BG-08',
+    ]);
+    expect(GATE_LIST).toHaveLength(8);
 
     for (const id of ALL_GATE_IDS) {
       expect(isGateId(id)).toBe(true);
       const gate = BENCHMARK_GATES[id];
       expect(gate.id).toBe(id);
-      expect(gate.docRef).toContain('docs/04-project-plan-and-roadmap.md');
+      if (id === 'BG-08') {
+        expect(gate.docRef).toContain('docs/10-turbo-scheduler-and-ota.md');
+      } else {
+        expect(gate.docRef).toContain('docs/04-project-plan-and-roadmap.md');
+      }
       expect(gate.thresholds.length).toBeGreaterThan(0);
       expect(gate.bindingMilestones).toContain(gate.primaryMilestone);
     }
 
     expect(isGateId('BG-00')).toBe(false);
-    expect(isGateId('BG-08')).toBe(false);
+    expect(isGateId('BG-08')).toBe(true);
+    expect(isGateId('BG-09')).toBe(false);
     expect(isGateId('bg-01')).toBe(false);
 
     expect(BENCHMARK_GATES['BG-01'].primaryMilestone).toBe('v0.4.0-rc');
@@ -317,6 +332,8 @@ describe('Benchmark Gate Definitions & Evaluator (benchmarks/gates.ts)', () => {
     expect(BENCHMARK_GATES['BG-06'].bindingMilestones).toEqual(['v0.4.0-rc', 'v0.5.0']);
     expect(BENCHMARK_GATES['BG-07'].bindingMilestones).toEqual(['v0.5.0']);
     expect(BENCHMARK_GATES['BG-07'].primaryMilestone).toBe('v0.5.0');
+    expect(BENCHMARK_GATES['BG-08'].bindingMilestones).toEqual(['v1.0.2']);
+    expect(BENCHMARK_GATES['BG-08'].primaryMilestone).toBe('v1.0.2');
   });
 
   test('evaluateMetricThreshold enforces PASS, WARN, FAIL, SKIP across lte, gte, eq, lt, gt comparators', () => {
@@ -527,6 +544,8 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       format: 'both',
     });
 
+    expect(parseCliArgs(['--gate', 'bg08']).gates).toEqual(['BG-08']);
+    expect(parseCliArgs(['--gate', 'bg01,bg08,BG-08']).gates).toEqual(['BG-01', 'BG-08']);
     expect(parseCliArgs(['--help']).help).toBe(true);
     expect(formatCliHelp()).toContain('Iron Rule Notice');
 
@@ -538,7 +557,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     expect(() => parseCliArgs(['--token'])).toThrow();
   });
 
-  test('end-to-end harness mode runs all 7 gates BG-01..BG-07 and writes JSON + Markdown reports', async () => {
+  test('end-to-end harness mode runs all 8 gates BG-01..BG-08 and writes JSON + Markdown reports', async () => {
     const outDir = mkdtempSync(join(tmpdir(), 'sahasra-bench-out-'));
     const outPrefix = join(outDir, 'harness-report');
 
@@ -555,10 +574,10 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.schemaVersion).toBe(1);
       expect(report.mode).toBe('synthetic-harness');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['synthetic-harness']);
-      expect(report.gates).toHaveLength(7);
+      expect(report.gates).toHaveLength(8);
       expect(report.gates.map((g) => g.gateId)).toEqual([...ALL_GATE_IDS]);
       expect(report.summary.failed).toBe(0);
-      expect(report.summary.passed).toBe(7);
+      expect(report.summary.passed).toBe(8);
       expect(report.summary.overallStatus).toBe('PASS');
 
       // Check real measured BG-04 fixture compression ratios
@@ -569,6 +588,14 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg04?.metrics['delta_diff_reduction_pct']?.value).toBeGreaterThanOrEqual(70);
       expect(bg04?.metrics['interactive_recall_pct']?.value).toBe(100);
 
+      // Check BG-08 HybridProtocol trigger latency & speedup
+      const bg08 = report.gates.find((g) => g.gateId === 'BG-08');
+      expect(bg08).toBeDefined();
+      expect(bg08?.status).toBe('PASS');
+      expect(bg08?.metrics['hybrid_trigger_p95_ms']?.value).toBeLessThanOrEqual(25);
+      expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(10);
+      expect(bg08?.metrics['human_payment_handoff_pct']?.value).toBe(100);
+
       // Verify both JSON and Markdown files were written cleanly
       const jsonFile = `${outPrefix}.json`;
       const mdFile = `${outPrefix}.md`;
@@ -577,11 +604,12 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
 
       const parsedJson = JSON.parse(readFileSync(jsonFile, 'utf8')) as typeof report;
       expect(parsedJson.mode).toBe('synthetic-harness');
-      expect(parsedJson.gates).toHaveLength(7);
+      expect(parsedJson.gates).toHaveLength(8);
 
       const mdContent = readFileSync(mdFile, 'utf8');
       expect(mdContent).toContain('> [!CAUTION]');
       expect(mdContent).toContain('BG-07');
+      expect(mdContent).toContain('BG-08');
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
@@ -795,15 +823,16 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
 
       expect(report.mode).toBe('live-daemon');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
-      expect(report.gates).toHaveLength(7);
+      expect(report.gates).toHaveLength(8);
       expect(report.summary.failed).toBe(0);
       expect(report.summary.passed).toBe(5);
-      expect(report.summary.skipped).toBe(2);
+      expect(report.summary.skipped).toBe(3);
       expect(report.summary.overallStatus).toBe('PASS');
 
-      // BG-03 and BG-06 gracefully SKIP in MVP daemon mode
+      // BG-03, BG-06, and BG-08 gracefully SKIP in legacy MVP daemon mode
       expect(report.gates.find((g) => g.gateId === 'BG-03')?.status).toBe('SKIP');
       expect(report.gates.find((g) => g.gateId === 'BG-06')?.status).toBe('SKIP');
+      expect(report.gates.find((g) => g.gateId === 'BG-08')?.status).toBe('SKIP');
 
       // BG-01 and BG-02 gracefully SKIP Eco & missing v0.2.0 Governor metrics on HTTP 404
       const bg01Mvp = report.gates.find((g) => g.gateId === 'BG-01');
@@ -1414,7 +1443,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     try {
       const report = await runBenchmarks({
         mode: 'daemon',
-        gates: 'all',
+        gates: ['BG-01', 'BG-02', 'BG-03', 'BG-04', 'BG-05', 'BG-06', 'BG-07'],
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         bearerToken: daemonToken,
         warmupRounds: 1,
@@ -2231,6 +2260,221 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg05Zero?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
       expect(bg05Zero?.notes.some((n) => n.includes('yielded 0 frames'))).toBe(true);
       expect(activeHands.size).toBe(0);
+    } finally {
+      mockDaemon.stop(true);
+    }
+  });
+});
+
+describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/bg08.ts)', () => {
+  test('mock shop server exposes RFC Date header, ETag 304, /api/stock, /api/order checkout_url, and clock calibration', async () => {
+    const shop = startBg08ShopServer({ simulatedSkewMs: 120 });
+    try {
+      const cal = await calibrateServerClock(shop.url, 3);
+      expect(cal.samples).toBe(3);
+      expect(cal.probeRttMs).toBeGreaterThan(0);
+      expect(cal.serverDateHeader.length).toBeGreaterThan(0);
+      // Simulated +120ms skew should reflect as positive clock offset
+      expect(cal.clockOffsetMs).toBeGreaterThan(60);
+      expect(cal.clockOffsetMs).toBeLessThan(220);
+
+      // ETag conditional request returns 304
+      const s1 = await fetch(`${shop.url}/api/stock`);
+      expect(s1.status).toBe(200);
+      const etag = s1.headers.get('etag');
+      expect(etag).toBeTruthy();
+      const body1 = (await s1.json()) as { in_stock: boolean; status: string };
+      expect(body1.in_stock).toBe(true);
+      expect(body1.status).toBe('available');
+
+      const s2 = await fetch(`${shop.url}/api/stock`, {
+        headers: { 'if-none-match': etag! },
+      });
+      expect(s2.status).toBe(304);
+      expect(shop.stats.etag304Responses).toBe(1);
+
+      // POST /api/order returns checkout_url & pending_human_payment
+      const o1 = await fetch(`${shop.url}/api/order`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sku: 'SAHASRA-BG08', qty: 1 }),
+      });
+      expect(o1.status).toBe(201);
+      const orderJson = (await o1.json()) as {
+        ok: boolean;
+        order_id: string;
+        checkout_url: string;
+        status: string;
+      };
+      expect(orderJson.ok).toBe(true);
+      expect(orderJson.status).toBe('pending_human_payment');
+      expect(orderJson.checkout_url).toContain('/checkout/pay?order_id=');
+
+      // Checkout handoff page renders human payment review notice
+      const payRes = await fetch(orderJson.checkout_url);
+      expect(payRes.status).toBe(200);
+      expect(await payRes.text()).toContain('waiting_human_payment');
+
+      // Out-of-stock state rejects order with HTTP 409
+      shop.setInStock(false);
+      const o2 = await fetch(`${shop.url}/api/order`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ sku: 'SAHASRA-BG08', qty: 1 }),
+      });
+      expect(o2.status).toBe(409);
+    } finally {
+      shop.stop();
+    }
+  });
+
+  test('BG-08 live-daemon mode exercises hybrid_protocol & turbo_browser schedules and verifies WaitingHumanPayment handoff', async () => {
+    const activeSchedules = new Map<string, Record<string, unknown>>();
+    const observedProfiles: string[] = [];
+    let schedSeq = 0;
+
+    const mockDaemon = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const wrap = <T>(data: T, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_bg08_live' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (req.method === 'GET' && url.pathname === '/v1/health') {
+          return wrap({
+            status: 'ok',
+            version: '1.0.2-mock',
+            pid: 9999,
+            uptime_secs: 10,
+            edition: 'community',
+            active_hands: 0,
+            total_rss_mb: 90,
+            max_ram_mb: 2048,
+            socket_path: '/tmp/mock-bg08.sock',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/schedules') {
+          const body = (await req.json()) as {
+            name: string;
+            enclave?: string;
+            url: string;
+            trigger: unknown;
+            execution_profile?: string;
+            calibrate_server_clock?: boolean;
+            protocol_probe?: { url: string };
+            protocol_action?: { url: string; body?: string };
+          };
+          schedSeq += 1;
+          const scheduleId = `sched_bg08_${schedSeq}`;
+          const profile = body.execution_profile ?? 'standard_browser';
+          observedProfiles.push(profile);
+
+          let checkoutUrl = `${body.url}#checkout`;
+          let orderId: string | null = null;
+          let probeRttMs: number | null = null;
+
+          // Actually hit the benchmark shop server in hybrid_protocol mode to verify end-to-end loopback!
+          if (profile === 'hybrid_protocol' && body.protocol_probe && body.protocol_action) {
+            const p0 = performance.now();
+            const probeRes = await fetch(body.protocol_probe.url);
+            await probeRes.text();
+            probeRttMs = Math.max(0.1, Number((performance.now() - p0).toFixed(2)));
+
+            const actRes = await fetch(body.protocol_action.url, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: body.protocol_action.body ?? '{"sku":"SAHASRA-BG08","qty":1}',
+            });
+            const actJson = (await actRes.json()) as { checkout_url: string; order_id: string };
+            checkoutUrl = actJson.checkout_url;
+            orderId = actJson.order_id;
+          }
+
+          const record: Record<string, unknown> = {
+            schedule_id: scheduleId,
+            name: body.name,
+            enclave: body.enclave ?? 'default',
+            url: body.url,
+            state: 'waiting_human_payment',
+            trigger: body.trigger,
+            handoff_mode: 'wait_for_human_payment',
+            hand_id: `h_bg08_${schedSeq}`,
+            attempts: 1,
+            notify_desktop: false,
+            execution_profile: profile,
+            clock_offset_ms: body.calibrate_server_clock ? -2.4 : null,
+            probe_rtt_ms: probeRttMs,
+            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? 4.2 : 68.5,
+            checkout_url: checkoutUrl,
+            order_id: orderId,
+            persisted: true,
+            created_at: '2026-12-03T08:00:00Z',
+            updated_at: '2026-12-03T08:00:01Z',
+          };
+          activeSchedules.set(scheduleId, record);
+          return wrap(record, 201);
+        }
+
+        if (req.method === 'GET' && url.pathname.startsWith('/v1/schedules/')) {
+          const id = decodeURIComponent(url.pathname.slice('/v1/schedules/'.length));
+          const record = activeSchedules.get(id);
+          if (record) {
+            return wrap(record);
+          }
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/schedules/')) {
+          const id = decodeURIComponent(url.pathname.slice('/v1/schedules/'.length));
+          activeSchedules.delete(id);
+          return wrap({ cancelled: true, schedule_id: id });
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: 'HAND_NOT_FOUND', message: `not found: ${url.pathname}`, retryable: false },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+
+    try {
+      const report = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-08'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 1,
+        sampleRounds: 2,
+      });
+
+      expect(report.mode).toBe('live-daemon');
+      expect(report.gates).toHaveLength(1);
+      const bg08 = report.gates[0]!;
+      expect(bg08.gateId).toBe('BG-08');
+      expect(bg08.status).toBe('PASS');
+      expect(bg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(4.2);
+      expect(bg08.metrics['trigger_dispatch_latency_ms']?.value).toBe(4.2);
+      expect(bg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.5);
+      expect(bg08.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(15);
+      expect(bg08.metrics['human_payment_handoff_pct']?.value).toBe(100);
+      expect(bg08.metrics['clock_offset_ms']?.value).toBe(-2.4);
+      expect(bg08.metrics['probe_rtt_ms']?.value).toBeGreaterThan(0);
+
+      expect(observedProfiles).toContain('hybrid_protocol');
+      expect(observedProfiles).toContain('turbo_browser');
+      expect(activeSchedules.size).toBe(0);
     } finally {
       mockDaemon.stop(true);
     }
