@@ -22,6 +22,7 @@ import type {
   LeakCheckAssertionDto,
   LicenseStatusResponse,
   MultiCursorGroupDto,
+  OtaAutoPolicyDto,
   OtaStatusResponseDto,
   OverflowModeDto,
   PreflightCheckItemDto,
@@ -30,6 +31,8 @@ import type {
   RbacStatusDto,
   RbacTokenSummaryDto,
   ScheduleTaskSummaryDto,
+  ScriptRecordDto,
+  ScriptSummaryDto,
   SwarmRunDto,
   SwarmSummary,
 } from '../types/control-plane';
@@ -2568,6 +2571,25 @@ export const INITIAL_DEMO_OTA_STATUS: OtaStatusResponseDto = {
   last_checked_at: '2026-12-03T07:35:00Z',
   last_error: null,
   hot_reloads_count: 2,
+  last_recovery: {
+    recovered: true,
+    from_version: '1.0.0',
+    to_version: '1.0.1',
+    hands_restored: 7,
+    hands_failed: 0,
+    schedules_restored: 3,
+    recovered_at: '2026-12-03T07:05:12Z',
+  },
+};
+
+export const INITIAL_DEMO_OTA_POLICY: OtaAutoPolicyDto = {
+  enabled: true,
+  check_interval_secs: 3600,
+  auto_stage: true,
+  auto_apply_when_idle: true,
+  channel: 'stable',
+  manifest_url: null,
+  require_ed25519_signature: true,
 };
 
 export const INITIAL_DEMO_CONFIG_RELOAD: ConfigReloadResponseDto = {
@@ -2576,8 +2598,135 @@ export const INITIAL_DEMO_CONFIG_RELOAD: ConfigReloadResponseDto = {
   hot_reloads_count: 2,
   preserved_hands: 8,
   enclaves_reloaded: 4,
-  changed_keys: ['ram_governor.warn_pct', 'enclaves.shop.fail_closed'],
+  scripts_loaded: 3,
+  changed_keys: ['ram_governor.warn_pct', 'enclaves.shop.fail_closed', 'scripts.hot_reload'],
   config_path: '~/.sahasra/config.toml',
   reloaded_at: '2026-12-03T07:25:00Z',
-  message: 'Zero-downtime config hot-reload succeeded; all active Hands preserved.',
+  message: 'Zero-downtime config & scripts hot-reload succeeded; all active Hands preserved.',
 };
+
+export const INITIAL_DEMO_SCRIPTS: readonly ScriptRecordDto[] = [
+  {
+    name: 'builtin-order-pipeline',
+    kind: 'protocol_pipeline',
+    description:
+      'Zero-browser Rustls HTTP/2 stock check & order reservation pipeline (~2 MiB RAM). Only materializes Chromium for human payment handoff — never auto-pays or bypasses CAPTCHAs.',
+    source: 'builtin',
+    path: 'builtin://scripts/builtin-order-pipeline.json',
+    content: null,
+    pipeline: {
+      name: 'builtin-order-pipeline',
+      description: 'Probe inventory via ETag, reserve SKU, and pause for human payment takeover',
+      steps: [
+        {
+          name: 'probe_inventory',
+          method: 'GET',
+          url: 'https://shop.example.com/api/v1/stock?sku={{sku}}',
+          respect_etag: true,
+          extract_json: {
+            in_stock: 'data.in_stock',
+            stock_token: 'data.stock_token',
+          },
+          assert_contains: 'true',
+        },
+        {
+          name: 'reserve_order',
+          method: 'POST',
+          url: 'https://shop.example.com/api/v1/orders/reserve',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Stock-Token': '{{stock_token}}',
+          },
+          body: '{"sku":"{{sku}}","qty":"{{qty}}"}',
+          extract_json: {
+            order_id: 'data.order_id',
+            checkout_url: 'data.checkout_url',
+          },
+          handoff_on_success: 'handoff_payment',
+        },
+      ],
+    },
+    tags: ['zero-browser', 'commerce', 'payment-handoff', 'rustls'],
+    updated_at: '2026-12-03T07:00:00Z',
+  },
+  {
+    name: 'builtin-restock-probe',
+    kind: 'protocol_pipeline',
+    description:
+      'Sub-10ms ETag / If-None-Match availability probe running purely over native HTTP/2 at ~2 MiB RAM without starting Chromium.',
+    source: 'builtin',
+    path: 'builtin://scripts/builtin-restock-probe.json',
+    content: null,
+    pipeline: {
+      name: 'builtin-restock-probe',
+      description: 'Lightweight ETag availability probe with zero browser allocation',
+      steps: [
+        {
+          name: 'head_etag',
+          method: 'HEAD',
+          url: 'https://store.example.com/api/sku/{{sku}}/status',
+          respect_etag: true,
+        },
+        {
+          name: 'fetch_availability',
+          method: 'GET',
+          url: 'https://store.example.com/api/sku/{{sku}}/status',
+          extract_json: {
+            in_stock: 'available',
+            stock_count: 'remaining',
+            price_usd: 'price_usd',
+          },
+        },
+      ],
+    },
+    tags: ['zero-browser', 'restock', 'etag', 'low-ram'],
+    updated_at: '2026-12-03T07:00:00Z',
+  },
+  {
+    name: 'builtin-webhook-monitor',
+    kind: 'python',
+    description:
+      'Zero-browser Python health & webhook notifier running inside Enclave NetPolicyGuard with Vault cookie/header injection.',
+    source: 'builtin',
+    path: 'builtin://scripts/builtin-webhook-monitor.py',
+    content: [
+      '#!/usr/bin/env python3',
+      '"""Zero-browser webhook & endpoint monitor (runs at ~6 MiB RAM, no Chromium)."""',
+      'import json',
+      'import os',
+      'import time',
+      '',
+      'target = os.environ.get("SAHASRA_VAR_TARGET_URL", "https://status.example.com/health")',
+      'enclave = os.environ.get("SAHASRA_ENCLAVE", "research")',
+      'started = time.perf_counter()',
+      'payload = {',
+      '    "ok": True,',
+      '    "enclave": enclave,',
+      '    "target": target,',
+      '    "browser_launched": False,',
+      '    "handoff_action": "done",',
+      '    "latency_ms": round((time.perf_counter() - started) * 1000, 2),',
+      '}',
+      'print(json.dumps(payload))',
+    ].join('\n'),
+    pipeline: null,
+    tags: ['zero-browser', 'python', 'webhook', 'monitor'],
+    updated_at: '2026-12-03T07:00:00Z',
+  },
+];
+
+export function scriptRecordToSummary(
+  record: ScriptRecordDto,
+  hotReloaded = false
+): ScriptSummaryDto {
+  return {
+    name: record.name,
+    kind: record.kind,
+    description: record.description,
+    source: record.source,
+    path: record.path,
+    hot_reloaded: hotReloaded,
+    updated_at: record.updated_at,
+    tags: [...record.tags],
+  };
+}

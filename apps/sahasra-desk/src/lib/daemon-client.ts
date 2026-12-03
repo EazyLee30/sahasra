@@ -25,6 +25,7 @@ import type {
   DagNodeStatusValue,
   DagRunOverallStatus,
   DagRunSummaryDto,
+  DeleteScriptResponseDto,
   DesktopActionInvokeRequestDto,
   DesktopActionResultDto,
   DesktopWindowInfoDto,
@@ -65,9 +66,11 @@ import type {
   MultiCursorTargetPreview,
   OtaApplyRequestDto,
   OtaApplyResponseDto,
+  OtaAutoPolicyDto,
   OtaChannel,
   OtaCheckRequestDto,
   OtaCheckResponseDto,
+  OtaRecoverySummaryDto,
   OtaRollbackResponseDto,
   OtaStageRequestDto,
   OtaStageResponseDto,
@@ -86,6 +89,7 @@ import type {
   RbacTokenSummaryDto,
   RegisterFleetNodeRequestDto,
   ResumeResult,
+  SaveScriptRequestDto,
   ScheduleExecutionProfile,
   ScheduleHandoffMode,
   ScheduleTaskState,
@@ -94,6 +98,14 @@ import type {
   ScreencastFormat,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
+  ScriptHandoffAction,
+  ScriptKind,
+  ScriptRecordDto,
+  ScriptRunRequestDto,
+  ScriptRunResultDto,
+  ScriptSource,
+  ScriptStepResultDto,
+  ScriptSummaryDto,
   StartDagRunRequestDto,
   SwarmRunDto,
   SwarmRunRequestDto,
@@ -127,9 +139,12 @@ import {
   INITIAL_DEMO_ENCLAVE_PROXIES,
   INITIAL_DEMO_FLEET_SNAPSHOT,
   INITIAL_DEMO_HANDS,
+  INITIAL_DEMO_OTA_POLICY,
   INITIAL_DEMO_OTA_STATUS,
   INITIAL_DEMO_SCHEDULES,
+  INITIAL_DEMO_SCRIPTS,
   renderDemoScreencastSvgBase64,
+  scriptRecordToSummary,
   validateOfflineLicensePreview,
 } from '../data/demo-fixtures';
 
@@ -3528,7 +3543,11 @@ export function normalizeScheduleExecutionProfile(raw: unknown): ScheduleExecuti
   const value = String(raw ?? 'standard_browser')
     .trim()
     .toLowerCase();
-  if (value === 'turbo_browser' || value === 'hybrid_protocol') {
+  if (
+    value === 'turbo_browser' ||
+    value === 'hybrid_protocol' ||
+    value === 'script_pipeline'
+  ) {
     return value;
   }
   return 'standard_browser';
@@ -3614,6 +3633,9 @@ export function normalizeScheduleTaskSummary(
       ? { handoff_mode: normalizeScheduleHandoffMode(raw.handoff_mode) }
       : {}),
     ...(typeof raw.notify_desktop === 'boolean' ? { notify_desktop: raw.notify_desktop } : {}),
+    ...(raw.script_name !== undefined
+      ? { script_name: nonEmptyStringOrNull(raw.script_name) }
+      : {}),
   };
 }
 
@@ -3713,10 +3735,61 @@ export function normalizeOtaUpdateState(
   }
 }
 
+export function normalizeOtaRecoverySummary(raw: unknown): OtaRecoverySummaryDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    recovered: typeof raw.recovered === 'boolean' ? raw.recovered : true,
+    from_version: nonEmptyStringOrNull(raw.from_version) ?? '0.0.0',
+    to_version: nonEmptyStringOrNull(raw.to_version) ?? '1.1.0',
+    hands_restored: Math.max(0, Math.round(finiteNumberOr(raw.hands_restored, 0))),
+    hands_failed: Math.max(0, Math.round(finiteNumberOr(raw.hands_failed, 0))),
+    schedules_restored: Math.max(0, Math.round(finiteNumberOr(raw.schedules_restored, 0))),
+    recovered_at: nonEmptyStringOrNull(raw.recovered_at),
+  };
+}
+
+export function normalizeOtaAutoPolicy(
+  raw: unknown,
+  fallback: OtaAutoPolicyDto = INITIAL_DEMO_OTA_POLICY
+): OtaAutoPolicyDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const intervalRaw = finiteNumberOr(raw.check_interval_secs, fallback.check_interval_secs);
+  return {
+    enabled: typeof raw.enabled === 'boolean' ? raw.enabled : fallback.enabled,
+    check_interval_secs: Math.max(60, Math.round(intervalRaw)),
+    auto_stage: typeof raw.auto_stage === 'boolean' ? raw.auto_stage : fallback.auto_stage,
+    auto_apply_when_idle:
+      typeof raw.auto_apply_when_idle === 'boolean'
+        ? raw.auto_apply_when_idle
+        : fallback.auto_apply_when_idle,
+    channel: normalizeOtaChannel(raw.channel, fallback.channel),
+    manifest_url:
+      raw.manifest_url === null
+        ? null
+        : (nonEmptyStringOrNull(raw.manifest_url) ?? fallback.manifest_url),
+    require_ed25519_signature:
+      typeof raw.require_ed25519_signature === 'boolean'
+        ? raw.require_ed25519_signature
+        : fallback.require_ed25519_signature,
+  };
+}
+
 export function normalizeOtaStatusResponse(raw: unknown): OtaStatusResponseDto | null {
   if (!isRecord(raw)) {
     return null;
   }
+  const hasLastRecovery = Object.prototype.hasOwnProperty.call(raw, 'last_recovery');
+  const lastRecovery =
+    raw.last_recovery === null
+      ? null
+      : isRecord(raw.last_recovery)
+        ? normalizeOtaRecoverySummary(raw.last_recovery)
+        : undefined;
+
   return {
     current_version: nonEmptyStringOrNull(raw.current_version) ?? '1.0.1',
     channel: normalizeOtaChannel(raw.channel, 'stable'),
@@ -3734,6 +3807,7 @@ export function normalizeOtaStatusResponse(raw: unknown): OtaStatusResponseDto |
     last_checked_at: nonEmptyStringOrNull(raw.last_checked_at),
     last_error: nonEmptyStringOrNull(raw.last_error),
     hot_reloads_count: Math.max(0, Math.round(finiteNumberOr(raw.hot_reloads_count, 0))),
+    ...(hasLastRecovery ? { last_recovery: lastRecovery ?? null } : {}),
   };
 }
 
@@ -3912,6 +3986,12 @@ export function normalizeConfigReloadResponse(
     ? raw.changed_keys.map((item) => String(item).trim()).filter(Boolean)
     : [];
 
+  const scriptsLoadedRaw = raw.scripts_loaded ?? raw.scripts_reloaded;
+  const scriptsLoaded =
+    typeof scriptsLoadedRaw === 'number' && Number.isFinite(scriptsLoadedRaw)
+      ? Math.max(0, Math.round(scriptsLoadedRaw))
+      : undefined;
+
   return {
     reloaded: typeof raw.reloaded === 'boolean' ? raw.reloaded : true,
     zero_downtime: typeof raw.zero_downtime === 'boolean' ? raw.zero_downtime : true,
@@ -3929,12 +4009,266 @@ export function normalizeConfigReloadResponse(
       0,
       Math.round(finiteNumberOr(raw.enclaves_loaded ?? raw.enclaves_reloaded, 0))
     ),
+    ...(scriptsLoaded !== undefined ? { scripts_loaded: scriptsLoaded } : {}),
     changed_keys: changedKeys,
     config_path: nonEmptyStringOrNull(raw.config_path),
     reloaded_at: nonEmptyStringOrNull(raw.reloaded_at) ?? new Date().toISOString(),
     message:
       nonEmptyStringOrNull(raw.message) ??
       'Configuration hot-reloaded with zero downtime; active Hands preserved.',
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Wave F Zero-Browser Script Engine Normalizers (`/v1/scripts*`, `/v1/hands/script/run`)
+// ---------------------------------------------------------------------------
+
+export function normalizeScriptKind(
+  raw: unknown,
+  fallback: ScriptKind = 'protocol_pipeline'
+): ScriptKind {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  switch (value) {
+    case 'protocol_pipeline':
+    case 'python':
+    case 'bun':
+    case 'node':
+    case 'shell':
+      return value;
+    case 'pipeline':
+    case 'json':
+      return 'protocol_pipeline';
+    case 'py':
+      return 'python';
+    case 'js':
+    case 'ts':
+    case 'nodejs':
+      return 'node';
+    case 'sh':
+    case 'bash':
+    case 'zsh':
+      return 'shell';
+    default:
+      return fallback;
+  }
+}
+
+export function normalizeScriptSource(raw: unknown, fallback: ScriptSource = 'user'): ScriptSource {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  return value === 'builtin' || value === 'built_in' ? 'builtin' : 'user';
+}
+
+export function normalizeScriptHandoffAction(
+  raw: unknown,
+  fallback: ScriptHandoffAction = 'done'
+): ScriptHandoffAction {
+  const value = String(raw ?? fallback)
+    .trim()
+    .toLowerCase();
+  switch (value) {
+    case 'done':
+    case 'handoff_payment':
+    case 'halt_verification':
+    case 'retry':
+      return value;
+    default:
+      return fallback;
+  }
+}
+
+function normalizeStringArray(raw: unknown): string[] {
+  if (!Array.isArray(raw)) {
+    return [];
+  }
+  return raw.map((item) => String(item).trim()).filter((item) => item.length > 0);
+}
+
+export function normalizeScriptSummary(raw: unknown, fallbackIndex = 0): ScriptSummaryDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const name = nonEmptyStringOrNull(raw.name) ?? `script_${fallbackIndex + 1}`;
+  return {
+    name,
+    kind: normalizeScriptKind(raw.kind),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    source: normalizeScriptSource(raw.source, name.startsWith('builtin-') ? 'builtin' : 'user'),
+    path: raw.path === null ? null : nonEmptyStringOrNull(raw.path),
+    hot_reloaded: raw.hot_reloaded === true,
+    updated_at: nonEmptyStringOrNull(raw.updated_at) ?? new Date().toISOString(),
+    tags: normalizeStringArray(raw.tags),
+  };
+}
+
+function extractScriptsArray(raw: unknown): ScriptSummaryDto[] | null {
+  let list: unknown[] | null = null;
+  if (Array.isArray(raw)) {
+    list = raw;
+  } else if (isRecord(raw)) {
+    if (Array.isArray(raw.scripts)) {
+      list = raw.scripts;
+    } else if (Array.isArray(raw.items)) {
+      list = raw.items;
+    }
+  }
+  if (!list) {
+    return null;
+  }
+  const normalized: ScriptSummaryDto[] = [];
+  for (let i = 0; i < list.length; i += 1) {
+    const item = normalizeScriptSummary(list[i], i);
+    if (item) {
+      normalized.push(item);
+    }
+  }
+  return normalized;
+}
+
+export function normalizeScriptRecord(raw: unknown): ScriptRecordDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const name = nonEmptyStringOrNull(raw.name);
+  if (!name) {
+    return null;
+  }
+  return {
+    name,
+    kind: normalizeScriptKind(raw.kind),
+    description: typeof raw.description === 'string' ? raw.description : '',
+    source: normalizeScriptSource(raw.source, name.startsWith('builtin-') ? 'builtin' : 'user'),
+    path: raw.path === null ? null : nonEmptyStringOrNull(raw.path),
+    content: typeof raw.content === 'string' ? raw.content : null,
+    pipeline: isRecord(raw.pipeline) ? raw.pipeline : null,
+    tags: normalizeStringArray(raw.tags),
+    updated_at: nonEmptyStringOrNull(raw.updated_at) ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeDeleteScriptResponse(
+  raw: unknown,
+  fallbackName: string
+): DeleteScriptResponseDto {
+  if (!isRecord(raw)) {
+    return { name: fallbackName, deleted: true };
+  }
+  return {
+    name: nonEmptyStringOrNull(raw.name) ?? fallbackName,
+    deleted: typeof raw.deleted === 'boolean' ? raw.deleted : true,
+  };
+}
+
+export function normalizeScriptStepResult(
+  raw: unknown,
+  fallbackIndex = 0
+): ScriptStepResultDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  return {
+    name: nonEmptyStringOrNull(raw.name) ?? `step_${fallbackIndex + 1}`,
+    method: nonEmptyStringOrNull(raw.method)?.toUpperCase() ?? 'GET',
+    url: typeof raw.url === 'string' ? raw.url : '',
+    status_code: optionalFiniteNumber(raw.status_code),
+    latency_ms: Math.max(0, Math.round(finiteNumberOr(raw.latency_ms, 0))),
+    extracted_keys: normalizeStringArray(raw.extracted_keys),
+    error: nonEmptyStringOrNull(raw.error),
+  };
+}
+
+export function normalizeScriptRunResult(
+  raw: unknown,
+  fallbackReq?: ScriptRunRequestDto,
+  measuredLatencyMs = 0
+): ScriptRunResultDto | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const steps = Array.isArray(raw.steps)
+    ? raw.steps
+        .map((step, idx) => normalizeScriptStepResult(step, idx))
+        .filter((step): step is ScriptStepResultDto => step !== null)
+    : [];
+
+  return {
+    run_id: nonEmptyStringOrNull(raw.run_id) ?? `srun_${Date.now().toString(36)}`,
+    script_name:
+      raw.script_name === null
+        ? null
+        : (nonEmptyStringOrNull(raw.script_name) ?? fallbackReq?.script_name ?? null),
+    kind: normalizeScriptKind(raw.kind, fallbackReq?.kind ?? 'protocol_pipeline'),
+    enclave: nonEmptyStringOrNull(raw.enclave) ?? (fallbackReq?.enclave?.trim() || 'default'),
+    ok: typeof raw.ok === 'boolean' ? raw.ok : !nonEmptyStringOrNull(raw.error),
+    browser_launched: raw.browser_launched === true,
+    hand_id: nonEmptyStringOrNull(raw.hand_id),
+    takeover_token: nonEmptyStringOrNull(raw.takeover_token),
+    handoff_action: normalizeScriptHandoffAction(raw.handoff_action, 'done'),
+    checkout_url: nonEmptyStringOrNull(raw.checkout_url),
+    order_id: nonEmptyStringOrNull(raw.order_id),
+    extracted_vars: normalizeStringMap(raw.extracted_vars),
+    steps,
+    stdout: typeof raw.stdout === 'string' ? raw.stdout : '',
+    stderr: typeof raw.stderr === 'string' ? raw.stderr : '',
+    exit_code: optionalFiniteNumber(raw.exit_code),
+    total_latency_ms: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.total_latency_ms, Math.max(1, measuredLatencyMs)))
+    ),
+    error: nonEmptyStringOrNull(raw.error),
+  };
+}
+
+function cloneScriptRecord(record: ScriptRecordDto): ScriptRecordDto {
+  return {
+    ...record,
+    pipeline: record.pipeline
+      ? (JSON.parse(JSON.stringify(record.pipeline)) as Record<string, unknown>)
+      : null,
+    tags: [...record.tags],
+  };
+}
+
+function validateScriptNameInput(rawName: string): string {
+  const trimmed = rawName.trim();
+  if (!trimmed) {
+    throw new Error('Script name must not be empty.');
+  }
+  if (
+    trimmed === '.' ||
+    trimmed.includes('..') ||
+    /[\/\\?#%\s]/.test(trimmed) ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new Error(
+      `Invalid script name "${rawName}": use letters, digits, hyphens, dots, or underscores without path separators.`
+    );
+  }
+  return trimmed;
+}
+
+function interpolateDemoVars(template: string, vars: Record<string, string>): string {
+  return template.replace(TEMPLATE_VAR_REGEX, (_match, rawKey: string) => {
+    const key = rawKey.trim();
+    if (Object.prototype.hasOwnProperty.call(vars, key) && vars[key] !== undefined) {
+      return vars[key]!;
+    }
+    if (key === 'sku') return 'KEYCAP-A1';
+    if (key === 'qty') return '1';
+    if (key === 'stock_token') return 'st_live_9821';
+    return `demo_${key}`;
+  });
+}
+
+function cloneOtaStatus(status: OtaStatusResponseDto): OtaStatusResponseDto {
+  return {
+    ...status,
+    ...(status.last_recovery !== undefined
+      ? { last_recovery: status.last_recovery ? { ...status.last_recovery } : null }
+      : {}),
   };
 }
 
@@ -3967,6 +4301,7 @@ export class DaemonControlClient {
   private demoMcpHandCounter = 1;
   private demoDesktopHandCounter = 1;
   private demoScheduleCounter = 4;
+  private demoScriptRunCounter = 1;
   private demoLastEvictionHandId: string | null = null;
   private demoDagRuns: DagRunSummaryDto[];
   private demoEnclaveProxies: Map<string, EnclaveProxyStatusDto>;
@@ -3978,7 +4313,10 @@ export class DaemonControlClient {
   private demoDesktopWindows: DesktopWindowInfoDto[];
   private demoSchedules: ScheduleTaskSummaryDto[];
   private demoOtaStatus: OtaStatusResponseDto;
+  private demoOtaPolicy: OtaAutoPolicyDto;
   private demoLastConfigReload: ConfigReloadResponseDto;
+  private demoScripts: Map<string, ScriptRecordDto>;
+  private demoHotReloadedScripts: Set<string> = new Set();
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -4023,11 +4361,15 @@ export class DaemonControlClient {
       bounds: { ...win.bounds },
     }));
     this.demoSchedules = INITIAL_DEMO_SCHEDULES.map(cloneScheduleTask);
-    this.demoOtaStatus = { ...INITIAL_DEMO_OTA_STATUS };
+    this.demoOtaStatus = cloneOtaStatus(INITIAL_DEMO_OTA_STATUS);
+    this.demoOtaPolicy = { ...INITIAL_DEMO_OTA_POLICY };
     this.demoLastConfigReload = {
       ...INITIAL_DEMO_CONFIG_RELOAD,
       changed_keys: [...INITIAL_DEMO_CONFIG_RELOAD.changed_keys],
     };
+    this.demoScripts = new Map<string, ScriptRecordDto>(
+      INITIAL_DEMO_SCRIPTS.map((script) => [script.name, cloneScriptRecord(script)])
+    );
   }
 
   public get connectionMode(): ConnectionMode {
@@ -7635,6 +7977,9 @@ export class DaemonControlClient {
     const handoffMode = normalizeScheduleHandoffMode(req.handoff_mode);
     const notifyDesktop = req.notify_desktop !== false;
 
+    const scriptName = req.script_name?.trim() || undefined;
+    const scriptVars = req.script_vars ? normalizeStringMap(req.script_vars) : undefined;
+
     const wirePayload: CreateScheduleRequestDto = {
       name,
       enclave,
@@ -7647,6 +7992,9 @@ export class DaemonControlClient {
       ...(req.pre_payment_actions && req.pre_payment_actions.length > 0
         ? { pre_payment_actions: req.pre_payment_actions }
         : {}),
+      ...(scriptName ? { script_name: scriptName } : {}),
+      ...(req.script_pipeline ? { script_pipeline: req.script_pipeline } : {}),
+      ...(scriptVars && Object.keys(scriptVars).length > 0 ? { script_vars: scriptVars } : {}),
       handoff_mode: handoffMode,
       notify_desktop: notifyDesktop,
     };
@@ -7695,12 +8043,19 @@ export class DaemonControlClient {
         attempts: 0,
         last_condition_matched: false,
         last_note:
-          trigger.kind === 'poll'
-            ? `Watching (${trigger.watch_mode ?? 'eco'} mode, ${trigger.interval_ms}ms) — always pauses for human verification & payment.`
-            : `Countdown armed (prewarm ${trigger.prewarm_secs ?? 15}s) — always pauses for human verification & payment.`,
+          executionProfile === 'script_pipeline'
+            ? `Zero-browser Script Pipeline (${scriptName ?? 'inline'}) armed (~2–8 MiB RAM) — only materializes Chromium on verification/payment handoff.`
+            : trigger.kind === 'poll'
+              ? `Watching (${trigger.watch_mode ?? 'eco'} mode, ${trigger.interval_ms}ms) — always pauses for human verification & payment.`
+              : `Countdown armed (prewarm ${trigger.prewarm_secs ?? 15}s) — always pauses for human verification & payment.`,
         last_error: null,
         clock_offset_ms: calibrateServerClock ? 11 : null,
-        probe_rtt_ms: executionProfile === 'hybrid_protocol' ? 9 : 18,
+        probe_rtt_ms:
+          executionProfile === 'script_pipeline'
+            ? 5
+            : executionProfile === 'hybrid_protocol'
+              ? 9
+              : 18,
         trigger_dispatch_latency_ms: null,
         checkout_url: null,
         order_id: null,
@@ -7713,6 +8068,7 @@ export class DaemonControlClient {
         trigger: req.trigger,
         handoff_mode: handoffMode,
         notify_desktop: notifyDesktop,
+        ...(scriptName ? { script_name: scriptName } : {}),
       };
       this.demoSchedules = [created, ...this.demoSchedules];
     }
@@ -7833,9 +8189,10 @@ export class DaemonControlClient {
               completed_at: null,
             } satisfies ScheduleTaskSummaryDto);
 
+      const isScriptPipeline = baseTask.execution_profile === 'script_pipeline';
       const isHybrid = baseTask.execution_profile === 'hybrid_protocol';
       const isTurbo = baseTask.execution_profile === 'turbo_browser';
-      const dispatchMs = isHybrid ? 9 : isTurbo ? 14 : 26;
+      const dispatchMs = isScriptPipeline ? 6 : isHybrid ? 9 : isTurbo ? 14 : 26;
       const orderNum = `ORD-2026-${String(9100 + baseTask.attempts + 1)}`;
       const handId = baseTask.hand_id ?? 'h3';
 
@@ -7847,13 +8204,16 @@ export class DaemonControlClient {
         attempts: baseTask.attempts + 1,
         last_condition_matched: true,
         trigger_dispatch_latency_ms: dispatchMs,
-        probe_rtt_ms: baseTask.probe_rtt_ms ?? (isHybrid ? 8 : 16),
-        order_id: isHybrid ? (baseTask.order_id ?? orderNum) : baseTask.order_id,
+        probe_rtt_ms: baseTask.probe_rtt_ms ?? (isScriptPipeline ? 5 : isHybrid ? 8 : 16),
+        order_id: isHybrid || isScriptPipeline ? (baseTask.order_id ?? orderNum) : baseTask.order_id,
         checkout_url:
           baseTask.checkout_url ??
-          (isHybrid ? `https://shop.example.com/checkout/${orderNum}` : `${baseTask.url}/checkout`),
-        last_note:
-          'Triggered and halted cleanly in waiting_human_payment — Takeover & Pay required (never auto-paying).',
+          (isHybrid || isScriptPipeline
+            ? `https://shop.example.com/checkout/${orderNum}`
+            : `${baseTask.url}/checkout`),
+        last_note: isScriptPipeline
+          ? 'Zero-browser script pipeline completed and materialized Chromium for waiting_human_payment — Takeover & Pay required (never auto-paying).'
+          : 'Triggered and halted cleanly in waiting_human_payment — Takeover & Pay required (never auto-paying).',
         triggered_at: now,
         handoff_at: now,
         updated_at: now,
@@ -8108,7 +8468,7 @@ export class DaemonControlClient {
       }
     }
 
-    return { ...this.demoOtaStatus };
+    return cloneOtaStatus(this.demoOtaStatus);
   }
 
   public async checkOtaUpdate(req?: OtaCheckRequestDto): Promise<OtaCheckResponseDto> {
@@ -8553,20 +8913,23 @@ export class DaemonControlClient {
       const activeHandsCount = Array.from(this.demoHandState.values()).filter(
         (h) => h.state !== 'Closed'
       ).length;
+      const scriptsLoaded = this.demoScripts.size;
       result = {
         reloaded: true,
         zero_downtime: true,
         hot_reloads_count: nextCount,
         preserved_hands: Math.max(activeHandsCount, this.demoLastConfigReload.preserved_hands),
         enclaves_reloaded: Math.max(4, this.demoEnclaveProxies.size),
+        scripts_loaded: scriptsLoaded,
         changed_keys: [
           'ram_governor.warn_pct',
           'enclaves.shop.fail_closed',
           'scheduler.clock_calibration',
+          'scripts.hot_reload',
         ],
         config_path: configPath ?? this.demoLastConfigReload.config_path ?? '~/.sahasra/config.toml',
         reloaded_at: now,
-        message: `Config hot-reloaded (#${nextCount}) with zero downtime — ${Math.max(
+        message: `Config & ${scriptsLoaded} script(s) hot-reloaded (#${nextCount}) with zero downtime — ${Math.max(
           activeHandsCount,
           this.demoLastConfigReload.preserved_hands
         )} active Hand(s) preserved.`,
@@ -8582,12 +8945,576 @@ export class DaemonControlClient {
       category: 'system',
       level: 'info',
       hand_id: null,
-      summary: `Zero-downtime config reload #${result.hot_reloads_count} · ${result.preserved_hands} Hand(s) preserved`,
+      summary: `Zero-downtime config reload #${result.hot_reloads_count} · ${result.preserved_hands} Hand(s) preserved${
+        result.scripts_loaded !== undefined ? ` · ${result.scripts_loaded} script(s) loaded` : ''
+      }`,
       payload: {
         hot_reloads_count: result.hot_reloads_count,
         preserved_hands: result.preserved_hands,
         enclaves_reloaded: result.enclaves_reloaded,
+        scripts_loaded: result.scripts_loaded ?? null,
         changed_keys: result.changed_keys,
+      },
+    });
+
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave F Auto-OTA Policy (`/v1/system/update/policy`)
+  // ---------------------------------------------------------------------------
+
+  public async getOtaPolicy(): Promise<OtaAutoPolicyDto> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_get_policy');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeOtaAutoPolicy(unwrapped.data, this.demoOtaPolicy);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo policy below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/policy`, this.config);
+          const normalized = normalizeOtaAutoPolicy(resp, this.demoOtaPolicy);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo policy below.
+        }
+      }
+    }
+
+    return { ...this.demoOtaPolicy };
+  }
+
+  public async setOtaPolicy(policy: OtaAutoPolicyDto): Promise<OtaAutoPolicyDto> {
+    const wirePayload: OtaAutoPolicyDto = {
+      enabled: Boolean(policy.enabled),
+      check_interval_secs: Math.max(
+        60,
+        Math.round(finiteNumberOr(policy.check_interval_secs, this.demoOtaPolicy.check_interval_secs))
+      ),
+      auto_stage: Boolean(policy.auto_stage),
+      auto_apply_when_idle: Boolean(policy.auto_apply_when_idle),
+      channel: normalizeOtaChannel(policy.channel, this.demoOtaPolicy.channel),
+      manifest_url: nonEmptyStringOrNull(policy.manifest_url),
+      require_ed25519_signature: Boolean(policy.require_ed25519_signature),
+    };
+
+    let updated: OtaAutoPolicyDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('ota_set_policy', { payload: wirePayload });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            updated = normalizeOtaAutoPolicy(unwrapped.data, wirePayload);
+          }
+        } catch {
+          updated = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/system/update/policy`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          updated = normalizeOtaAutoPolicy(resp, wirePayload);
+        } catch {
+          updated = null;
+        }
+      }
+    }
+
+    if (!updated) {
+      this.demoOtaPolicy = { ...wirePayload };
+      this.demoOtaStatus = {
+        ...this.demoOtaStatus,
+        channel: wirePayload.channel,
+      };
+      updated = { ...this.demoOtaPolicy };
+    }
+
+    this.emitEvent({
+      type: 'system.ota_policy_updated',
+      category: 'system',
+      level: 'info',
+      hand_id: null,
+      summary: `Auto-OTA policy saved (${updated.enabled ? `every ${updated.check_interval_secs}s` : 'disabled'}, channel=${updated.channel}, Ed25519=${updated.require_ed25519_signature ? 'required' : 'optional'})`,
+      payload: { ...updated },
+    });
+
+    return updated;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave F Zero-Browser Script Engine (`/v1/scripts*`, `/v1/hands/script/run`)
+  // ---------------------------------------------------------------------------
+
+  public async listScripts(): Promise<ScriptSummaryDto[]> {
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('list_scripts');
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const parsed = extractScriptsArray(unwrapped.data);
+            if (parsed !== null) {
+              return parsed;
+            }
+          }
+        } catch {
+          // Fall back to demo scripts below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/scripts`, this.config);
+          const parsed = extractScriptsArray(resp);
+          if (parsed !== null) {
+            return parsed;
+          }
+        } catch {
+          // Fall back to demo scripts below.
+        }
+      }
+    }
+
+    return Array.from(this.demoScripts.values()).map((record) =>
+      scriptRecordToSummary(record, this.demoHotReloadedScripts.has(record.name))
+    );
+  }
+
+  public async getScript(name: string): Promise<ScriptRecordDto | null> {
+    const cleanName = validateScriptNameInput(name);
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_script', { name: cleanName });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            return normalizeScriptRecord(unwrapped.data);
+          }
+        } catch {
+          // Fall back to demo lookup below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/scripts/${encodeURIComponent(cleanName)}`,
+            this.config
+          );
+          return normalizeScriptRecord(resp);
+        } catch {
+          // Fall back to demo lookup below.
+        }
+      }
+    }
+
+    const found = this.demoScripts.get(cleanName);
+    return found ? cloneScriptRecord(found) : null;
+  }
+
+  public async saveScript(req: SaveScriptRequestDto): Promise<ScriptRecordDto> {
+    const cleanName = validateScriptNameInput(req.name);
+    const kind = normalizeScriptKind(req.kind, 'protocol_pipeline');
+    const description = req.description?.trim() ?? '';
+    const tags = req.tags ? normalizeStringArray(req.tags) : [];
+
+    const wirePayload: SaveScriptRequestDto = {
+      name: cleanName,
+      kind,
+      ...(description ? { description } : {}),
+      ...(req.content !== undefined ? { content: req.content } : {}),
+      ...(req.pipeline !== undefined ? { pipeline: req.pipeline } : {}),
+      ...(tags.length > 0 ? { tags } : {}),
+    };
+
+    let saved: ScriptRecordDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('save_script', { payload: wirePayload });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            saved = normalizeScriptRecord(unwrapped.data);
+          }
+        } catch {
+          saved = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/scripts`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          saved = normalizeScriptRecord(resp);
+        } catch {
+          saved = null;
+        }
+      }
+    }
+
+    if (!saved) {
+      const now = new Date().toISOString();
+      const extMap: Record<ScriptKind, string> = {
+        protocol_pipeline: 'json',
+        python: 'py',
+        bun: 'ts',
+        node: 'mjs',
+        shell: 'sh',
+      };
+      const record: ScriptRecordDto = {
+        name: cleanName,
+        kind,
+        description:
+          description ||
+          `Hot-reloaded ${kind} script (runs at ~2–8 MiB RAM without Chromium).`,
+        source: 'user',
+        path: `~/.sahasra/scripts/${cleanName}.${extMap[kind]}`,
+        content: kind === 'protocol_pipeline' ? null : (req.content ?? ''),
+        pipeline: kind === 'protocol_pipeline' ? (req.pipeline ?? { steps: [] }) : null,
+        tags: tags.length > 0 ? tags : ['zero-browser', 'hot-reload'],
+        updated_at: now,
+      };
+      this.demoScripts.set(cleanName, cloneScriptRecord(record));
+      this.demoHotReloadedScripts.add(cleanName);
+      saved = cloneScriptRecord(record);
+    }
+
+    this.emitEvent({
+      type: 'script.saved',
+      category: 'script',
+      level: 'info',
+      hand_id: null,
+      summary: `Script "${saved.name}" (${saved.kind}) hot-reloaded live — zero daemon restart`,
+      payload: {
+        name: saved.name,
+        kind: saved.kind,
+        source: saved.source,
+        path: saved.path,
+      },
+    });
+
+    return saved;
+  }
+
+  public async deleteScript(name: string): Promise<DeleteScriptResponseDto> {
+    const cleanName = validateScriptNameInput(name);
+    let result: DeleteScriptResponseDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('delete_script', { name: cleanName });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeDeleteScriptResponse(unwrapped.data, cleanName);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/scripts/${encodeURIComponent(cleanName)}`,
+            this.config,
+            { method: 'DELETE' }
+          );
+          result = normalizeDeleteScriptResponse(resp, cleanName);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const existing = this.demoScripts.get(cleanName);
+      if (existing && existing.source === 'user') {
+        this.demoScripts.delete(cleanName);
+        this.demoHotReloadedScripts.delete(cleanName);
+        result = { name: cleanName, deleted: true };
+      } else {
+        result = { name: cleanName, deleted: false };
+      }
+    }
+
+    this.emitEvent({
+      type: 'script.deleted',
+      category: 'script',
+      level: result.deleted ? 'warn' : 'info',
+      hand_id: null,
+      summary: result.deleted
+        ? `User script "${result.name}" removed from live registry`
+        : `Script "${result.name}" not deleted (built-in or not found)`,
+      payload: { ...result },
+    });
+
+    return result;
+  }
+
+  public async runScriptHand(req: ScriptRunRequestDto): Promise<ScriptRunResultDto> {
+    const scriptName = req.script_name?.trim()
+      ? validateScriptNameInput(req.script_name)
+      : undefined;
+    const enclave = req.enclave?.trim() || 'default';
+    const sourceHandId = req.source_hand_id?.trim() || undefined;
+    const vars = req.vars ? normalizeStringMap(req.vars) : {};
+    const materializeBrowserOnHandoff = req.materialize_browser_on_handoff !== false;
+
+    const wirePayload: Record<string, unknown> = {
+      enclave,
+      materialize_browser_on_handoff: materializeBrowserOnHandoff,
+    };
+    if (scriptName) wirePayload.script_name = scriptName;
+    if (req.kind) wirePayload.kind = normalizeScriptKind(req.kind);
+    if (req.content !== undefined) wirePayload.content = req.content;
+    if (req.pipeline !== undefined) wirePayload.pipeline = req.pipeline;
+    if (sourceHandId) wirePayload.source_hand_id = sourceHandId;
+    if (Object.keys(vars).length > 0) wirePayload.vars = vars;
+    if (typeof req.timeout_ms === 'number' && Number.isFinite(req.timeout_ms) && req.timeout_ms > 0) {
+      wirePayload.timeout_ms = Math.round(req.timeout_ms);
+    }
+    if (typeof req.notify_desktop === 'boolean') {
+      wirePayload.notify_desktop = req.notify_desktop;
+    }
+
+    const startedMs = nowMs();
+    let result: ScriptRunResultDto | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('run_script_hand', { payload: wirePayload });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeScriptRunResult(unwrapped.data, req, nowMs() - startedMs);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(`${base}/v1/hands/script/run`, this.config, {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          });
+          result = normalizeScriptRunResult(resp, req, nowMs() - startedMs);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const savedScript = scriptName ? this.demoScripts.get(scriptName) : undefined;
+      const effectiveKind: ScriptKind =
+        req.kind ?? savedScript?.kind ?? (req.pipeline ? 'protocol_pipeline' : 'python');
+      const runSeq = this.demoScriptRunCounter++;
+      const runId = `srun_demo_${String(runSeq).padStart(3, '0')}`;
+      const effectivePipeline = req.pipeline ?? savedScript?.pipeline ?? null;
+      const simulateVerify = vars.simulate_verification?.toLowerCase() === 'true';
+
+      if (effectiveKind === 'protocol_pipeline') {
+        const rawSteps = Array.isArray(effectivePipeline?.steps) ? effectivePipeline.steps : [];
+        const steps: ScriptStepResultDto[] = [];
+        const extractedVars: Record<string, string> = {};
+        let handoffAction: ScriptHandoffAction = 'done';
+        let orderId: string | null = null;
+        let checkoutUrl: string | null = null;
+
+        const stepList =
+          rawSteps.length > 0
+            ? rawSteps
+            : [
+                {
+                  name: 'probe_endpoint',
+                  method: 'GET',
+                  url: 'https://api.sahasra.local/v1/status',
+                  extract_json: { status: 'status' },
+                },
+              ];
+
+        let totalLatency = 0;
+        for (let i = 0; i < stepList.length; i += 1) {
+          const rawStep = stepList[i];
+          if (!isRecord(rawStep)) {
+            continue;
+          }
+          const stepName = nonEmptyStringOrNull(rawStep.name) ?? `step_${i + 1}`;
+          const method = nonEmptyStringOrNull(rawStep.method)?.toUpperCase() ?? 'GET';
+          const url = interpolateDemoVars(
+            typeof rawStep.url === 'string' ? rawStep.url : 'https://shop.example.com/api/step',
+            vars
+          );
+          const latencyMs = 4 + ((i * 3 + runSeq) % 7);
+          totalLatency += latencyMs;
+
+          const extractedKeys: string[] = [];
+          if (isRecord(rawStep.extract_json)) {
+            for (const key of Object.keys(rawStep.extract_json)) {
+              extractedKeys.push(key);
+              if (key === 'order_id') {
+                orderId = `ORD-2026-${String(8400 + runSeq)}`;
+                extractedVars[key] = orderId;
+              } else if (key === 'checkout_url') {
+                const oid = orderId ?? `ORD-2026-${String(8400 + runSeq)}`;
+                checkoutUrl = `https://shop.example.com/checkout/${oid}`;
+                extractedVars[key] = checkoutUrl;
+              } else if (key === 'in_stock') {
+                extractedVars[key] = 'true';
+              } else if (key === 'stock_count') {
+                extractedVars[key] = '4';
+              } else if (key === 'stock_token') {
+                extractedVars[key] = `st_${runId}`;
+              } else if (key === 'price_usd') {
+                extractedVars[key] = '129.00';
+              } else {
+                extractedVars[key] = vars[key] ?? `ok_${stepName}`;
+              }
+            }
+          }
+
+          if (rawStep.handoff_on_success === 'handoff_payment' || checkoutUrl || orderId) {
+            handoffAction = 'handoff_payment';
+          }
+
+          steps.push({
+            name: stepName,
+            method,
+            url,
+            status_code: simulateVerify && i === stepList.length - 1 ? 403 : 200,
+            latency_ms: latencyMs,
+            extracted_keys: extractedKeys,
+            error:
+              simulateVerify && i === stepList.length - 1
+                ? 'Verification challenge detected — halted safely for human takeover (never bypasses CAPTCHAs).'
+                : null,
+          });
+        }
+
+        if (simulateVerify) {
+          handoffAction = 'halt_verification';
+        } else if (scriptName === 'builtin-order-pipeline' && handoffAction === 'done') {
+          handoffAction = 'handoff_payment';
+          orderId = orderId ?? `ORD-2026-${String(8400 + runSeq)}`;
+          checkoutUrl = checkoutUrl ?? `https://shop.example.com/checkout/${orderId}`;
+          extractedVars.order_id = orderId;
+          extractedVars.checkout_url = checkoutUrl;
+        }
+
+        const needsHandoff =
+          handoffAction === 'handoff_payment' || handoffAction === 'halt_verification';
+        const browserLaunched = needsHandoff && materializeBrowserOnHandoff;
+        const handId = browserLaunched
+          ? (sourceHandId ?? (handoffAction === 'halt_verification' ? 'h5' : 'h3'))
+          : null;
+
+        result = {
+          run_id: runId,
+          script_name: scriptName ?? null,
+          kind: 'protocol_pipeline',
+          enclave,
+          ok: !simulateVerify,
+          browser_launched: browserLaunched,
+          hand_id: handId,
+          takeover_token: browserLaunched ? `tk_script_${runId}` : null,
+          handoff_action: handoffAction,
+          checkout_url: checkoutUrl,
+          order_id: orderId,
+          extracted_vars: extractedVars,
+          steps,
+          stdout: '',
+          stderr: '',
+          exit_code: 0,
+          total_latency_ms: Math.max(4, totalLatency),
+          error: simulateVerify
+            ? 'Human verification challenge encountered; halted cleanly without CAPTCHA bypass.'
+            : null,
+        };
+      } else {
+        const latencyMs = 18 + (runSeq % 11);
+        const extractedVars: Record<string, string> = {
+          enclave,
+          runtime: effectiveKind,
+          ...vars,
+        };
+        const stdoutPayload = {
+          ok: true,
+          run_id: runId,
+          script: scriptName ?? 'inline',
+          kind: effectiveKind,
+          enclave,
+          source_hand_id: sourceHandId ?? null,
+          browser_launched: false,
+          handoff_action: 'done',
+          vars,
+          latency_ms: latencyMs,
+        };
+        result = {
+          run_id: runId,
+          script_name: scriptName ?? null,
+          kind: effectiveKind,
+          enclave,
+          ok: true,
+          browser_launched: false,
+          hand_id: null,
+          takeover_token: null,
+          handoff_action: 'done',
+          checkout_url: null,
+          order_id: null,
+          extracted_vars: extractedVars,
+          steps: [],
+          stdout: `${JSON.stringify(stdoutPayload, null, 2)}\n`,
+          stderr: '',
+          exit_code: 0,
+          total_latency_ms: latencyMs,
+          error: null,
+        };
+      }
+    }
+
+    this.emitEvent({
+      type: 'script.executed',
+      category: 'script',
+      level: !result.ok ? 'error' : result.handoff_action === 'done' ? 'info' : 'warn',
+      hand_id: result.hand_id,
+      summary: `Script "${result.script_name ?? 'inline'}" (${result.kind}) · ${
+        result.browser_launched ? 'Browser Materialized' : '0 Chromium'
+      } · ${result.total_latency_ms}ms · ${result.handoff_action}`,
+      payload: {
+        run_id: result.run_id,
+        script_name: result.script_name,
+        kind: result.kind,
+        enclave: result.enclave,
+        browser_launched: result.browser_launched,
+        handoff_action: result.handoff_action,
+        total_latency_ms: result.total_latency_ms,
+        order_id: result.order_id,
       },
     });
 

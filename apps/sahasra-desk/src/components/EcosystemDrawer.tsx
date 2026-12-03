@@ -32,6 +32,7 @@ import type {
   McpToolCallResultDto,
   McpToolInvokeRequestDto,
   OtaApplyResponseDto,
+  OtaAutoPolicyDto,
   OtaChannel,
   OtaCheckResponseDto,
   OtaRollbackResponseDto,
@@ -85,6 +86,15 @@ const ECOSYSTEM_TABS: readonly TabDescriptor[] = [
 ] as const;
 
 const OTA_CHANNELS: readonly OtaChannel[] = ['stable', 'beta', 'nightly'] as const;
+
+const OTA_CHECK_INTERVAL_OPTIONS: readonly { secs: number; label: string }[] = [
+  { secs: 300, label: 'Every 5 min (300s)' },
+  { secs: 900, label: 'Every 15 min (900s)' },
+  { secs: 1800, label: 'Every 30 min (1800s)' },
+  { secs: 3600, label: 'Every 1 hour (3600s)' },
+  { secs: 21600, label: 'Every 6 hours (21600s)' },
+  { secs: 86400, label: 'Every 24 hours (86400s)' },
+] as const;
 
 function otaStatePillClass(state: OtaUpdateState): string {
   switch (state) {
@@ -451,9 +461,27 @@ export function EcosystemDrawer({
   const [otaManifestUrl, setOtaManifestUrl] = useState('');
   const [otaLoading, setOtaLoading] = useState(false);
   const [otaActionBusy, setOtaActionBusy] = useState<
-    'check' | 'stage' | 'apply_idle' | 'apply_dry' | 'apply_force' | 'rollback' | 'reload' | null
+    | 'check'
+    | 'stage'
+    | 'apply_idle'
+    | 'apply_dry'
+    | 'apply_force'
+    | 'rollback'
+    | 'reload'
+    | 'policy_save'
+    | null
   >(null);
   const [otaError, setOtaError] = useState<string | null>(null);
+  const [otaPolicyNotice, setOtaPolicyNotice] = useState<string | null>(null);
+  const [otaPolicy, setOtaPolicy] = useState<OtaAutoPolicyDto>({
+    enabled: true,
+    check_interval_secs: 3600,
+    auto_stage: true,
+    auto_apply_when_idle: true,
+    channel: externalOtaStatus?.channel ?? 'stable',
+    manifest_url: null,
+    require_ed25519_signature: true,
+  });
   const [otaCheckResult, setOtaCheckResult] = useState<OtaCheckResponseDto | null>(null);
   const [otaStageResult, setOtaStageResult] = useState<OtaStageResponseDto | null>(null);
   const [otaApplyResult, setOtaApplyResult] = useState<OtaApplyResponseDto | null>(null);
@@ -642,9 +670,13 @@ export function EcosystemDrawer({
     setOtaLoading(true);
     setOtaError(null);
     try {
-      const status = await daemonClient.getOtaStatus();
+      const [status, policy] = await Promise.all([
+        daemonClient.getOtaStatus(),
+        daemonClient.getOtaPolicy(),
+      ]);
       setOtaStatus(status);
       setOtaChannel(status.channel);
+      setOtaPolicy(policy);
       onOtaStatusChange?.(status);
     } catch (err) {
       setOtaError(err instanceof Error ? err.message : 'Failed to load OTA updater status.');
@@ -802,6 +834,31 @@ export function EcosystemDrawer({
       }
     } catch (err) {
       setOtaError(err instanceof Error ? err.message : 'OTA rollback failed.');
+    } finally {
+      setOtaActionBusy(null);
+    }
+  };
+
+  const handleSaveOtaPolicy = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy('policy_save');
+    setOtaError(null);
+    setOtaPolicyNotice(null);
+    try {
+      const saved = await daemonClient.setOtaPolicy({
+        ...otaPolicy,
+        channel: otaChannel,
+        manifest_url: otaManifestUrl.trim() || otaPolicy.manifest_url || null,
+      });
+      setOtaPolicy(saved);
+      setOtaPolicyNotice(
+        `Auto-OTA policy saved (${saved.enabled ? `checks every ${saved.check_interval_secs}s` : 'background auto-check disabled'}, Ed25519 ${saved.require_ed25519_signature ? 'required' : 'optional'}).`
+      );
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'Failed to save Auto-OTA policy.');
     } finally {
       setOtaActionBusy(null);
     }
@@ -3618,15 +3675,185 @@ export function EcosystemDrawer({
                     </div>
                   )}
                 </div>
+
+                {/* Last Hot-Upgrade Recovery Banner / Card */}
+                {otaStatus?.last_recovery && (
+                  <div className="eco-subpanel ota-recovery-card" role="status">
+                    <div className="eco-result-header">
+                      <div className="eco-inline-group">
+                        <span className="eco-sub-heading">Last Hot-Upgrade Recovery</span>
+                        <span
+                          className={`eco-pill ${
+                            otaStatus.last_recovery.recovered &&
+                            otaStatus.last_recovery.hands_failed === 0
+                              ? 'eco-pill--emerald'
+                              : 'eco-pill--gold'
+                          }`}
+                        >
+                          {otaStatus.last_recovery.recovered ? 'RECOVERED' : 'PARTIAL RECOVERY'}
+                        </span>
+                        <span className="eco-pill eco-pill--azure">
+                          v{otaStatus.last_recovery.from_version} → v
+                          {otaStatus.last_recovery.to_version}
+                        </span>
+                      </div>
+                      {otaStatus.last_recovery.recovered_at && (
+                        <span className="eco-meta-label">
+                          Recovered {formatShortTimestamp(otaStatus.last_recovery.recovered_at)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="eco-chip-wrap">
+                      <span className="eco-pill eco-pill--jade">
+                        {otaStatus.last_recovery.hands_restored} Hands Restored
+                      </span>
+                      <span className="eco-pill eco-pill--jade">
+                        {otaStatus.last_recovery.schedules_restored} Schedules Restored
+                      </span>
+                      {otaStatus.last_recovery.hands_failed > 0 && (
+                        <span className="eco-pill eco-pill--crimson">
+                          {otaStatus.last_recovery.hands_failed} Hands Failed
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {/* Auto-OTA Background Policy Controls */}
+                <form
+                  className="eco-subpanel eco-form ota-policy-card"
+                  onSubmit={(event) => void handleSaveOtaPolicy(event)}
+                  aria-label="Auto-OTA background policy"
+                >
+                  <div className="eco-result-header">
+                    <div>
+                      <span className="eco-sub-heading">Auto-OTA Background Policy</span>
+                      <p className="eco-card-subtitle">
+                        Configure unattended background update checks, silent staging, idle-only
+                        apply deferral, and fail-closed Ed25519 signature enforcement.
+                      </p>
+                    </div>
+                    <span
+                      className={`eco-pill ${
+                        otaPolicy.enabled ? 'eco-pill--emerald' : 'eco-pill--muted'
+                      }`}
+                    >
+                      {otaPolicy.enabled ? 'AUTO-CHECK ON' : 'AUTO-CHECK OFF'}
+                    </span>
+                  </div>
+
+                  <div className="ota-policy-toggles">
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={otaPolicy.enabled}
+                        onChange={(e) =>
+                          setOtaPolicy((prev) => ({ ...prev, enabled: e.target.checked }))
+                        }
+                        disabled={otaActionBusy !== null}
+                      />
+                      <span>Background Auto-Check</span>
+                    </label>
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={otaPolicy.auto_stage}
+                        onChange={(e) =>
+                          setOtaPolicy((prev) => ({ ...prev, auto_stage: e.target.checked }))
+                        }
+                        disabled={otaActionBusy !== null}
+                      />
+                      <span>Silent Background Stage</span>
+                    </label>
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={otaPolicy.auto_apply_when_idle}
+                        onChange={(e) =>
+                          setOtaPolicy((prev) => ({
+                            ...prev,
+                            auto_apply_when_idle: e.target.checked,
+                          }))
+                        }
+                        disabled={otaActionBusy !== null}
+                      />
+                      <span>Auto-Apply Only When Idle</span>
+                    </label>
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={otaPolicy.require_ed25519_signature}
+                        onChange={(e) =>
+                          setOtaPolicy((prev) => ({
+                            ...prev,
+                            require_ed25519_signature: e.target.checked,
+                          }))
+                        }
+                        disabled={otaActionBusy !== null}
+                      />
+                      <span>Require Ed25519 Signature</span>
+                    </label>
+                  </div>
+
+                  <div className="ota-policy-footer">
+                    <div className="eco-field-group ota-interval-field">
+                      <label htmlFor="ota-check-interval" className="eco-field-label">
+                        Check Interval
+                      </label>
+                      <select
+                        id="ota-check-interval"
+                        className="eco-select"
+                        value={String(otaPolicy.check_interval_secs)}
+                        onChange={(e) =>
+                          setOtaPolicy((prev) => ({
+                            ...prev,
+                            check_interval_secs: Number(e.target.value) || 3600,
+                          }))
+                        }
+                        disabled={otaActionBusy !== null}
+                      >
+                        {!OTA_CHECK_INTERVAL_OPTIONS.some(
+                          (opt) => opt.secs === otaPolicy.check_interval_secs
+                        ) && (
+                          <option value={String(otaPolicy.check_interval_secs)}>
+                            Custom ({otaPolicy.check_interval_secs}s)
+                          </option>
+                        )}
+                        {OTA_CHECK_INTERVAL_OPTIONS.map((opt) => (
+                          <option key={opt.secs} value={String(opt.secs)}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="btn btn--xs btn--jade"
+                      disabled={otaActionBusy !== null}
+                    >
+                      {otaActionBusy === 'policy_save' ? 'Saving Policy…' : 'Save Auto-OTA Policy'}
+                    </button>
+                  </div>
+
+                  {otaPolicyNotice && (
+                    <div className="validation-banner validation-banner--ok" role="status">
+                      {otaPolicyNotice}
+                    </div>
+                  )}
+                </form>
               </section>
 
-              {/* Section 2: Zero-Downtime Hot-Reload Config */}
-              <section className="eco-card" aria-label="Zero-downtime config hot-reload">
+              {/* Section 2: Zero-Downtime Hot-Reload Config & Scripts */}
+              <section className="eco-card" aria-label="Zero-downtime config and scripts hot-reload">
                 <div className="eco-card-header">
                   <div>
-                    <h3 className="eco-card-title">Hot-Reload Config (Zero Downtime)</h3>
+                    <h3 className="eco-card-title">
+                      Hot-Reload Config &amp; Scripts (Zero Downtime)
+                    </h3>
                     <p className="eco-card-subtitle">
-                      Reload <code>config.toml</code> and Enclave policies live without restarting{' '}
+                      Reload <code>config.toml</code>, Enclave policies, and hot-reloadable{' '}
+                      <code>~/.sahasra/scripts/</code> live without restarting{' '}
                       <code>sahasrad</code> or dropping any active Browser / CLI Hands.
                     </p>
                   </div>
@@ -3637,6 +3864,11 @@ export function EcosystemDrawer({
                     <span className="eco-pill eco-pill--emerald">
                       PRESERVED HANDS: {lastConfigReload?.preserved_hands ?? activeHandsCount}
                     </span>
+                    {lastConfigReload?.scripts_loaded !== undefined && (
+                      <span className="eco-pill eco-pill--azure">
+                        SCRIPTS LOADED: {lastConfigReload.scripts_loaded}
+                      </span>
+                    )}
                   </div>
                 </div>
 
@@ -3682,8 +3914,8 @@ export function EcosystemDrawer({
                       disabled={otaActionBusy !== null}
                     >
                       {otaActionBusy === 'reload'
-                        ? 'Hot-Reloading Config…'
-                        : 'Hot-Reload Config (Zero Downtime)'}
+                        ? 'Hot-Reloading Config & Scripts…'
+                        : 'Hot-Reload Config & Scripts (Zero Downtime)'}
                     </button>
                   </div>
                 </form>
@@ -3702,6 +3934,11 @@ export function EcosystemDrawer({
                         <span className="eco-pill eco-pill--muted">
                           {lastConfigReload.enclaves_reloaded} Enclaves reloaded
                         </span>
+                        {lastConfigReload.scripts_loaded !== undefined && (
+                          <span className="eco-pill eco-pill--emerald">
+                            {lastConfigReload.scripts_loaded} Scripts loaded
+                          </span>
+                        )}
                       </div>
                       <span className="eco-meta-label">
                         {formatShortTimestamp(lastConfigReload.reloaded_at)}

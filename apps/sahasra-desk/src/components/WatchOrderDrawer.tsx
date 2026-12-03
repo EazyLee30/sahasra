@@ -1,4 +1,5 @@
 import { type FormEvent, useMemo, useState } from 'react';
+import { parseKeyValueLines } from './ScriptStudioDrawer';
 import type {
   CompleteScheduleRequestDto,
   ConnectionMode,
@@ -9,11 +10,13 @@ import type {
   ScheduleTaskSummaryDto,
   ScheduleTrigger,
   ScheduleWatchCondition,
+  ScriptSummaryDto,
 } from '../types/control-plane';
 
 export interface WatchOrderDrawerProps {
   open: boolean;
   schedules: ScheduleTaskSummaryDto[];
+  scripts?: ScriptSummaryDto[];
   enclaves: string[];
   connectionMode: ConnectionMode;
   busy?: boolean;
@@ -51,6 +54,8 @@ function profileLabel(profile: ScheduleExecutionProfile): string {
       return 'Turbo Browser';
     case 'hybrid_protocol':
       return 'Hybrid Protocol';
+    case 'script_pipeline':
+      return 'Script Pipeline (0-Browser)';
   }
 }
 
@@ -58,6 +63,8 @@ function profilePillClass(profile: ScheduleExecutionProfile): string {
   switch (profile) {
     case 'hybrid_protocol':
       return 'eco-pill--jade';
+    case 'script_pipeline':
+      return 'eco-pill--emerald';
     case 'turbo_browser':
       return 'eco-pill--gold';
     case 'standard_browser':
@@ -147,6 +154,7 @@ function defaultRunAtLocalInput(offsetSeconds = 120): string {
 export function WatchOrderDrawer({
   open,
   schedules,
+  scripts = [],
   enclaves,
   connectionMode,
   busy = false,
@@ -197,6 +205,10 @@ export function WatchOrderDrawer({
   const [actionBody, setActionBody] = useState('{"sku":"A1"}');
   const [extractCheckoutPath, setExtractCheckoutPath] = useState('data.checkout_url');
   const [extractOrderIdPath, setExtractOrderIdPath] = useState('data.order_id');
+
+  // Script Pipeline (0-Browser) profile fields
+  const [selectedScriptName, setSelectedScriptName] = useState('builtin-order-pipeline');
+  const [scriptVarsInput, setScriptVarsInput] = useState('sku=KEYCAP-A1\nqty=1');
 
   // Pre-payment & handoff fields
   const [prePaymentClickText, setPrePaymentClickText] = useState('立即购买');
@@ -400,6 +412,20 @@ export function WatchOrderDrawer({
       }
     }
 
+    if (executionProfile === 'script_pipeline') {
+      const effectiveScript =
+        selectedScriptName.trim() || scripts[0]?.name || '';
+      if (!effectiveScript) {
+        setFormError('Select a saved script for the Script Pipeline (0-Browser) execution profile.');
+        return;
+      }
+      req.script_name = effectiveScript;
+      const parsedScriptVars = parseKeyValueLines(scriptVarsInput);
+      if (Object.keys(parsedScriptVars).length > 0) {
+        req.script_vars = parsedScriptVars;
+      }
+    }
+
     setFormBusy(true);
     setFormError(null);
     setFormNotice(null);
@@ -534,8 +560,8 @@ export function WatchOrderDrawer({
               <div>
                 <h3 className="eco-card-title">Arm New Watch / Countdown Task</h3>
                 <p className="eco-card-subtitle">
-                  Configure Standard Browser, Turbo Browser, or sub-20ms Hybrid Protocol execution
-                  with server clock calibration.
+                  Configure Standard Browser, Turbo Browser, sub-20ms Hybrid Protocol, or
+                  Zero-Browser Script Pipeline execution with server clock calibration.
                 </p>
               </div>
               <span className="eco-pill eco-pill--gold">NEVER AUTO-PAYS</span>
@@ -612,6 +638,11 @@ export function WatchOrderDrawer({
                       id: 'hybrid_protocol',
                       title: 'Hybrid Protocol',
                       desc: 'HTTP probe + API order → Chromium handoff',
+                    },
+                    {
+                      id: 'script_pipeline',
+                      title: 'Script Pipeline (0-Browser)',
+                      desc: 'Hot-reloaded script (~2–8 MiB, 0 Chromium unless handoff)',
                     },
                   ] as const
                 ).map((option) => (
@@ -984,6 +1015,63 @@ export function WatchOrderDrawer({
               </div>
             )}
 
+            {/* Script Pipeline (0-Browser) Subpanel */}
+            {executionProfile === 'script_pipeline' && (
+              <div className="eco-subpanel watch-script-panel">
+                <div className="eco-inline-group">
+                  <span className="eco-sub-heading">Zero-Browser Script Pipeline</span>
+                  <span className="eco-pill eco-pill--emerald">~2–8 MiB RAM · 0 CHROMIUM</span>
+                </div>
+                <p className="eco-card-subtitle">
+                  Runs at ~2–8 MiB RAM without Chromium; only opens a browser window if human
+                  verification or payment handoff is needed — never bypasses CAPTCHAs or auto-pays.
+                </p>
+                <div className="watch-form-grid">
+                  <div className="eco-field-group watch-form-span-2">
+                    <label htmlFor="watch-script-select" className="eco-field-label">
+                      Script (from Live Registry)
+                    </label>
+                    <select
+                      id="watch-script-select"
+                      className="eco-select"
+                      value={
+                        scripts.some((s) => s.name === selectedScriptName)
+                          ? selectedScriptName
+                          : (scripts[0]?.name ?? selectedScriptName)
+                      }
+                      onChange={(e) => setSelectedScriptName(e.target.value)}
+                      disabled={formBusy}
+                    >
+                      {scripts.length === 0 ? (
+                        <option value={selectedScriptName}>{selectedScriptName}</option>
+                      ) : (
+                        scripts.map((script) => (
+                          <option key={script.name} value={script.name}>
+                            {script.name} · {script.kind} ({script.source})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div className="eco-field-group watch-form-span-2">
+                    <label htmlFor="watch-script-vars" className="eco-field-label">
+                      Script Variables (one <code>key=value</code> per line)
+                    </label>
+                    <textarea
+                      id="watch-script-vars"
+                      className="eco-textarea script-vars-textarea"
+                      rows={3}
+                      spellCheck={false}
+                      value={scriptVarsInput}
+                      onChange={(e) => setScriptVarsInput(e.target.value)}
+                      placeholder={'sku=KEYCAP-A1\nqty=1'}
+                      disabled={formBusy}
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
+
             {/* Pre-Payment Actions & Handoff Options */}
             <div className="watch-form-grid">
               <div className="eco-field-group">
@@ -1146,8 +1234,13 @@ export function WatchOrderDrawer({
                       </div>
 
                       {/* Order / Checkout / Hand Binding Metadata */}
-                      {(task.order_id || task.checkout_url || task.hand_id) && (
+                      {(task.order_id || task.checkout_url || task.hand_id || task.script_name) && (
                         <div className="watch-handoff-meta">
+                          {task.script_name && (
+                            <span className="eco-pill eco-pill--emerald">
+                              Script: {task.script_name}
+                            </span>
+                          )}
                           {task.hand_id && (
                             <span className="eco-pill eco-pill--azure">
                               Hand: {task.hand_id}
