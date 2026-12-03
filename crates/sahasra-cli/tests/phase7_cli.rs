@@ -32,7 +32,7 @@ use sahasra_cli::error::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use sahasra_cli::license::IssuedDevLicense;
 use sahasra_cli::mcp::{
     ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
-    PHASE456_TOOL_NAMES, serve_io,
+    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, serve_io,
 };
 use sahasra_cli::output::OutputConfig;
 use sahasra_core::{
@@ -2202,7 +2202,7 @@ async fn mcp_phase7_all_18_tools_list_and_live_calls_over_uds() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 21);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ALL_TOOL_NAMES);
     for mvp in MVP_TOOL_NAMES {
@@ -2213,6 +2213,9 @@ async fn mcp_phase7_all_18_tools_list_and_live_calls_over_uds() {
     }
     for p7 in PHASE7_TOOL_NAMES {
         assert!(names.contains(&p7), "missing Phase 7 tool `{p7}`");
+    }
+    for we in WAVE_E_TOOL_NAMES {
+        assert!(names.contains(&we), "missing Wave E tool `{we}`");
     }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
