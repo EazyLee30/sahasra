@@ -1,6 +1,6 @@
 {
   "name": "@sahasra/benchmarks",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Offline synthetic fixture harness and live sahasrad benchmark runner for Sahasra BG-01..BG-07 verification gates",
   "license": "Apache-2.0",
   "private": true,

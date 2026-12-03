@@ -966,6 +966,37 @@ fn verify_cli_json_commands(
         serde_json::json!(true)
     );
 
+    // 8. sahasra --socket <sock> --json script record start/status/stop (real cross-binary Recorder parity)
+    let rec_start = run_sahasra_cli_json(
+        cli_bin,
+        socket_path,
+        home_dir,
+        &["script", "record", "start", expected_hand_id],
+    )?;
+    assert_eq!(rec_start["ok"], serde_json::json!(true));
+    assert_eq!(rec_start["data"]["recording"], serde_json::json!(true));
+
+    let rec_status = run_sahasra_cli_json(
+        cli_bin,
+        socket_path,
+        home_dir,
+        &["script", "record", "status", expected_hand_id],
+    )?;
+    assert_eq!(rec_status["ok"], serde_json::json!(true));
+    assert_eq!(rec_status["data"]["recording"], serde_json::json!(true));
+
+    let rec_stop = run_sahasra_cli_json(
+        cli_bin,
+        socket_path,
+        home_dir,
+        &["script", "record", "stop", expected_hand_id],
+    )?;
+    assert_eq!(rec_stop["ok"], serde_json::json!(true));
+    assert_eq!(
+        rec_stop["data"]["hand_id"],
+        serde_json::json!(expected_hand_id)
+    );
+
     Ok(())
 }
 
@@ -1036,7 +1067,7 @@ async fn verify_mcp_stdio_roundtrip(
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or_else(|| fail("expected `result.tools` array in tools/list response"))?;
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     for required_tool in [
         "hand_create",
         "hand_list",
@@ -1050,6 +1081,7 @@ async fn verify_mcp_stdio_roundtrip(
         "sahasra_system_reload",
         "sahasra_script_run",
         "sahasra_script_manage",
+        "sahasra_script_record",
     ] {
         assert!(
             tools

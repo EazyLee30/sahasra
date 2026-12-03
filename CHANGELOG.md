@@ -10,6 +10,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.0] - 2026-12-03
+
+### Added
+- **Zero-Browser Script Recorder (`/v1/hands/{id}/record/{start,status,stop}`)**:
+  - Added real CDP `Network` capture and intelligent `ProtocolPipeline` synthesizer (`crates/sahasrad/src/recorder.rs`) turning live browser workflows into reusable zero-browser TOML pipelines in seconds: strips static assets & hop-by-hop headers, auto-wires cross-step dynamic JSON variables (`{{step1_token}}`), auto-detects payment/order handoff fields (`handoff_checkout_var`, `handoff_order_id_var`), exports live CDP session cookies into the Enclave Vault Cookie Bridge (`save_enclave_cookies`), and optionally saves directly into `ScriptManager`.
+  - Added CLI commands `sahasra script record <start|status|stop>` (with `--out <file.toml>`, `--save-script`, `--no-save-cookies`), **24th MCP tool** (`sahasra_script_record`), Control Deck **"Record from Browser Hand"** UI in `ScriptStudioDrawer.tsx` + 3 path-validated Tauri v2 IPC commands, and full TypeScript (`@sahasra/sdk`) & Python (`sahasra_sdk` + `record_script_tool`) parity.
+- **Native macOS CoreGraphics & Accessibility `DesktopHand` Driver (`crates/sahasra-runtime/src/desktop_hand.rs`)**:
+  - Replaced the macOS live-mutation guard stub with native CoreGraphics (`CGEventCreateMouseEvent`, `CGEventCreateKeyboardEvent`, `CGEventKeyboardSetUnicodeString`, `CGEventSetFlags`, `CGEventPost`) + `ApplicationServices::AXIsProcessTrusted()` TCC preflight + safe argv JXA window activation for `focus_window`, `click`, `type_text`, and `press_key` (strictly fail-closed by default unless `allow_live_os_mutations == true`).
+- **Official Embedded Ed25519 OTA Verification Key & Multi-Platform Zero-Cost CD**:
+  - Embedded `OFFICIAL_OTA_PUBLIC_KEY_B64` in `crates/sahasrad/src/ota.rs` so signed official GitHub Releases verify cryptographically out of the box (overridable via `SAHASRA_OTA_PUBLIC_KEY_B64`).
+  - Added repeatable `--extra-artifact <triple>:<tarball>` multi-platform manifest merging in `scripts/local-release.sh` and zero-cost local Docker Linux release builder `scripts/build-linux-docker.sh` (`linux-x86_64` & `linux-aarch64`).
+  - Upgraded `.github/workflows/ci.yml` to run full verification on `[self-hosted, macOS, ARM64]` at `$0` GitHub Actions billing cost while preserving opt-in `workflow_dispatch` cloud runners.
+
+### Fixed
+- **Canonical Ed25519 OTA Signing Alignment (`scripts/local-release.sh`)**: Fixed `local-release.sh --sign-key-file` to sign the exact canonical UTF-8 payload `sahasra-ota-v1:{version}:{sha256_hex}` verified by `crates/sahasrad/src/ota.rs` (replacing raw tarball byte signing).
+
+---
+
 ## [1.2.0] - 2026-12-03
 
 ### Added
