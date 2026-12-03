@@ -57,7 +57,12 @@ pub const DEFAULT_GITHUB_RELEASE_URL: &str =
 /// Environment variable overriding the default OTA manifest URL.
 pub const OTA_MANIFEST_URL_ENV: &str = "SAHASRA_OTA_MANIFEST_URL";
 
+/// Official embedded Ed25519 verifying key (base64-encoded 32-byte public key) used to verify
+/// signed Sahasra GitHub Releases out-of-the-box without extra configuration.
+pub const OFFICIAL_OTA_PUBLIC_KEY_B64: &str = "H7Kpi/8GrvYVfDuJe3LDdeO6HgvxIvW5EIZX2erDlwM=";
+
 /// Environment variable supplying a base64-encoded 32-byte Ed25519 public verifying key for OTA.
+/// Set to `"none"` or `"disabled"` to disable the embedded official key for local dev workflows.
 pub const OTA_PUBLIC_KEY_B64_ENV: &str = "SAHASRA_OTA_PUBLIC_KEY_B64";
 
 /// Environment variable overriding the target binary path swapped during `POST /v1/system/update/apply`.
@@ -422,6 +427,7 @@ pub struct OtaManager {
     default_enclaves_dir: Option<PathBuf>,
     target_binary_override: Option<PathBuf>,
     trusted_public_key_b64: Option<String>,
+    disable_embedded_official_key: bool,
     inner: RwLock<OtaInnerState>,
     auto_policy: RwLock<OtaAutoPolicy>,
     policy_notify: Arc<Notify>,
@@ -443,6 +449,10 @@ impl std::fmt::Debug for OtaManager {
                 &self.trusted_public_key_b64.is_some(),
             )
             .field(
+                "has_effective_public_key",
+                &self.effective_public_key_b64().is_some(),
+            )
+            .field(
                 "hot_reloads_count",
                 &self.hot_reloads_count.load(Ordering::Relaxed),
             )
@@ -458,10 +468,9 @@ impl OtaManager {
         ota_dir: PathBuf,
     ) -> Self {
         let http_client = build_ota_https_client();
-        let trusted_public_key_b64 = std::env::var(OTA_PUBLIC_KEY_B64_ENV)
-            .ok()
-            .map(|v| v.trim().to_owned())
-            .filter(|v| !v.is_empty());
+        let env_pubkey = std::env::var(OTA_PUBLIC_KEY_B64_ENV).ok();
+        let (trusted_public_key_b64, disable_embedded_official_key) =
+            parse_trusted_public_key_env(env_pubkey.as_deref());
         let target_binary_override = std::env::var(OTA_TARGET_BINARY_ENV)
             .ok()
             .map(|v| v.trim().to_owned())
@@ -484,6 +493,7 @@ impl OtaManager {
             default_enclaves_dir: None,
             target_binary_override,
             trusted_public_key_b64,
+            disable_embedded_official_key,
             inner: RwLock::new(initial_inner),
             auto_policy: RwLock::new(loaded_policy),
             policy_notify: Arc::new(Notify::new()),
@@ -623,8 +633,8 @@ impl OtaManager {
             return Ok(true);
         }
 
-        if policy.require_ed25519_signature {
-            if self.trusted_public_key_b64.is_none() {
+        let auto_public_key = if policy.require_ed25519_signature {
+            let Some(effective_key) = self.effective_public_key_b64().map(ToOwned::to_owned) else {
                 let err = SahasraError::PolicyDenied(
                     "auto-OTA fail-closed: require_ed25519_signature is enabled but no trusted public key is configured"
                         .to_owned(),
@@ -633,7 +643,7 @@ impl OtaManager {
                 inner.state = OtaState::Error;
                 inner.last_error = Some(err.to_string());
                 return Err(err);
-            }
+            };
             if check_resp
                 .signature_b64
                 .as_deref()
@@ -648,7 +658,10 @@ impl OtaManager {
                 inner.last_error = Some(err.to_string());
                 return Err(err);
             }
-        }
+            Some(effective_key)
+        } else {
+            None
+        };
 
         let staged = self
             .stage(OtaStageRequest {
@@ -657,7 +670,7 @@ impl OtaManager {
                 sha256: check_resp.sha256,
                 signature_b64: check_resp.signature_b64,
                 manifest_url: policy.manifest_url,
-                public_key_b64: None,
+                public_key_b64: auto_public_key,
             })
             .await?;
 
@@ -813,12 +826,39 @@ impl OtaManager {
     }
 
     /// Configures a trusted base64-encoded 32-byte Ed25519 verifying key for OTA staging.
+    ///
+    /// Passing `"none"` or `"disabled"` switches this manager into unsigned dev mode.
     pub fn with_trusted_public_key_b64(mut self, public_key_b64: impl Into<String>) -> Self {
-        let trimmed = public_key_b64.into().trim().to_owned();
-        if !trimmed.is_empty() {
-            self.trusted_public_key_b64 = Some(trimmed);
+        let raw = public_key_b64.into();
+        let (explicit, disabled) = parse_trusted_public_key_env(Some(&raw));
+        if disabled {
+            self.trusted_public_key_b64 = None;
+            self.disable_embedded_official_key = true;
+        } else if let Some(key) = explicit {
+            self.trusted_public_key_b64 = Some(key);
+            self.disable_embedded_official_key = false;
         }
         self
+    }
+
+    /// Explicitly disables the embedded official Ed25519 verifying key for unsigned local
+    /// development and testing workflows.
+    pub fn with_unsigned_dev_mode(mut self) -> Self {
+        self.trusted_public_key_b64 = None;
+        self.disable_embedded_official_key = true;
+        self
+    }
+
+    /// Returns the active Ed25519 verifying key: explicit override if configured, otherwise
+    /// [`OFFICIAL_OTA_PUBLIC_KEY_B64`], or `None` when unsigned dev mode is explicitly enabled.
+    pub fn effective_public_key_b64(&self) -> Option<&str> {
+        if let Some(explicit) = self.trusted_public_key_b64.as_deref() {
+            return Some(explicit);
+        }
+        if self.disable_embedded_official_key {
+            return None;
+        }
+        Some(OFFICIAL_OTA_PUBLIC_KEY_B64)
     }
 
     /// Returns the live [`OtaStatusResponse`] including current active-work busy counts.
@@ -954,7 +994,7 @@ impl OtaManager {
             .map(ToOwned::to_owned)
             .or_else(|| manifest_sig.filter(|s| !s.trim().is_empty()));
 
-        let trusted_pubkey_b64 = req
+        let explicit_pubkey_b64 = req
             .public_key_b64
             .as_deref()
             .map(str::trim)
@@ -962,12 +1002,17 @@ impl OtaManager {
             .map(ToOwned::to_owned)
             .or_else(|| self.trusted_public_key_b64.clone());
 
+        let verify_pubkey_b64 = explicit_pubkey_b64
+            .clone()
+            .or_else(|| self.effective_public_key_b64().map(ToOwned::to_owned));
+
         Ok(ResolvedStageInput {
             version,
             artifact_url,
             expected_sha256,
             signature_b64,
-            trusted_pubkey_b64,
+            explicit_pubkey_b64,
+            verify_pubkey_b64,
         })
     }
 
@@ -987,16 +1032,7 @@ impl OtaManager {
         let tmp_path = staged_dir.join(format!("sahasrad.tmp.{seq}"));
 
         let stage_res = self
-            .download_verify_and_stage(
-                &input.version,
-                &input.artifact_url,
-                input.expected_sha256.as_deref(),
-                input.signature_b64.as_deref(),
-                input.trusted_pubkey_b64.as_deref(),
-                &staged_dir,
-                &tmp_path,
-                &final_path,
-            )
+            .download_verify_and_stage(&input, &staged_dir, &tmp_path, &final_path)
             .await;
 
         let (computed_sha256, bytes_written, signature_verified) = match stage_res {
@@ -1032,19 +1068,16 @@ impl OtaManager {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn download_verify_and_stage(
         &self,
-        version: &str,
-        artifact_url: &str,
-        expected_sha256: Option<&str>,
-        signature_b64: Option<&str>,
-        trusted_pubkey_b64: Option<&str>,
+        input: &ResolvedStageInput,
         staged_dir: &Path,
         tmp_path: &Path,
         final_path: &Path,
     ) -> SahasraResult<(String, u64, bool)> {
-        let bytes = self.fetch_bytes(artifact_url, MAX_ARTIFACT_BYTES).await?;
+        let bytes = self
+            .fetch_bytes(&input.artifact_url, MAX_ARTIFACT_BYTES)
+            .await?;
         if bytes.is_empty() {
             return Err(SahasraError::InvalidConfig(
                 "downloaded OTA artifact is empty".to_owned(),
@@ -1085,7 +1118,7 @@ impl OtaManager {
         .map_err(|err| SahasraError::Internal(format!("OTA write join error: {err}")))??;
 
         let computed_sha256 = sha256_hex(&bytes);
-        if let Some(expected) = expected_sha256
+        if let Some(expected) = input.expected_sha256.as_deref()
             && !ct_eq(computed_sha256.as_bytes(), expected.as_bytes())
         {
             return Err(SahasraError::InvalidConfig(format!(
@@ -1093,24 +1126,28 @@ impl OtaManager {
             )));
         }
 
-        let signature_verified = match (trusted_pubkey_b64, signature_b64) {
-            (Some(pubkey), Some(sig)) => {
-                verify_ota_ed25519_signature(version, &computed_sha256, sig, pubkey)?;
+        let signature_verified = match (
+            input.explicit_pubkey_b64.as_deref(),
+            input.verify_pubkey_b64.as_deref(),
+            input.signature_b64.as_deref(),
+        ) {
+            (_, Some(pubkey), Some(sig)) => {
+                verify_ota_ed25519_signature(&input.version, &computed_sha256, sig, pubkey)?;
                 true
             }
-            (Some(_), None) => {
-                return Err(SahasraError::PolicyDenied(
-                    "OTA signature_b64 is required when a trusted Ed25519 public key is configured"
-                        .to_owned(),
-                ));
-            }
-            (None, Some(_)) => {
+            (_, None, Some(_)) => {
                 return Err(SahasraError::PolicyDenied(
                     "OTA signature_b64 was supplied without a trusted Ed25519 public key; refusing unverified signature"
                         .to_owned(),
                 ));
             }
-            (None, None) => false,
+            (Some(_), _, None) => {
+                return Err(SahasraError::PolicyDenied(
+                    "OTA signature_b64 is required when a trusted Ed25519 public key is configured"
+                        .to_owned(),
+                ));
+            }
+            (None, _, None) => false,
         };
 
         let tmp_move = tmp_path.to_path_buf();
@@ -1741,7 +1778,18 @@ struct ResolvedStageInput {
     artifact_url: String,
     expected_sha256: Option<String>,
     signature_b64: Option<String>,
-    trusted_pubkey_b64: Option<String>,
+    explicit_pubkey_b64: Option<String>,
+    verify_pubkey_b64: Option<String>,
+}
+
+fn parse_trusted_public_key_env(raw: Option<&str>) -> (Option<String>, bool) {
+    let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return (None, false);
+    };
+    if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("disabled") {
+        return (None, true);
+    }
+    (Some(trimmed.to_owned()), false)
 }
 
 async fn persist_recovery_and_remove_checkpoint(
@@ -2410,5 +2458,59 @@ mod tests {
             Some("https://example.invalid/local-darwin.tar.gz")
         );
         assert_eq!(sha.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn official_embedded_ota_public_key_decodes_cleanly_and_enforces_strict_verification() {
+        // 1. Official embedded verifying key must decode to a valid 32-byte Ed25519 point.
+        let raw = decode_flexible_base64(OFFICIAL_OTA_PUBLIC_KEY_B64).expect("valid base64");
+        let key_bytes: [u8; 32] = raw.try_into().expect("32-byte Ed25519 public key");
+        assert!(VerifyingKey::from_bytes(&key_bytes).is_ok());
+
+        // 2. Canonical v1.3.0 signing message & strict Ed25519 verification + tamper fail-closed.
+        let signing_key = SigningKey::from_bytes(&[0x73_u8; 32]);
+        let custom_pubkey_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let sha = sha256_hex(b"sahasrad-v1.3.0-official-release-artifact");
+        let msg = canonical_ota_signing_message("1.3.0", &sha);
+        assert_eq!(msg, format!("sahasra-ota-v1:1.3.0:{sha}"));
+
+        let sig_bytes = signing_key.sign(msg.as_bytes()).to_bytes();
+        let sig_b64 = STANDARD.encode(sig_bytes);
+
+        // Passes cleanly against its matching verifying key.
+        assert!(verify_ota_ed25519_signature("1.3.0", &sha, &sig_b64, &custom_pubkey_b64).is_ok());
+
+        // Tampered version, sha256, signature bytes, or wrong key (OFFICIAL_OTA_PUBLIC_KEY_B64)
+        // must all fail closed.
+        assert!(verify_ota_ed25519_signature("1.3.1", &sha, &sig_b64, &custom_pubkey_b64).is_err());
+        assert!(
+            verify_ota_ed25519_signature(
+                "1.3.0",
+                &sha256_hex(b"tampered-v1.3.0"),
+                &sig_b64,
+                &custom_pubkey_b64,
+            )
+            .is_err()
+        );
+        let mut flipped = sig_bytes;
+        flipped[0] ^= 0xFF;
+        let bad_sig_b64 = STANDARD.encode(flipped);
+        assert!(
+            verify_ota_ed25519_signature("1.3.0", &sha, &bad_sig_b64, &custom_pubkey_b64).is_err()
+        );
+        assert!(
+            verify_ota_ed25519_signature("1.3.0", &sha, &sig_b64, OFFICIAL_OTA_PUBLIC_KEY_B64)
+                .is_err()
+        );
+
+        // 3. Env parsing & unsigned dev mode sentinel handling.
+        assert_eq!(parse_trusted_public_key_env(None), (None, false));
+        assert_eq!(parse_trusted_public_key_env(Some("  ")), (None, false));
+        assert_eq!(parse_trusted_public_key_env(Some("none")), (None, true));
+        assert_eq!(parse_trusted_public_key_env(Some("DISABLED")), (None, true));
+        assert_eq!(
+            parse_trusted_public_key_env(Some(OFFICIAL_OTA_PUBLIC_KEY_B64)),
+            (Some(OFFICIAL_OTA_PUBLIC_KEY_B64.to_owned()), false)
+        );
     }
 }

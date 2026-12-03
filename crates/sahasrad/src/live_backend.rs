@@ -73,6 +73,10 @@ use crate::phase456::{
     MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
     MultiCursorGroupInfo, Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
+use crate::recorder::{
+    LiveCdpRecorderSession, ScriptRecordingStatus, StartScriptRecordingRequest,
+    StoppedRecordingCapture, load_vault_enclave_cookies, merge_cookies, save_vault_enclave_cookies,
+};
 use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus, ScreencastWireFrame, ValidatedHumanInput, compute_overshoot_pct,
@@ -430,6 +434,7 @@ struct LiveStore {
     hands: BTreeMap<HandId, Arc<LiveHandEntry>>,
     swarms: BTreeMap<String, SwarmRunStatus>,
     audit_log: VecDeque<AuditRecord>,
+    enclave_cookies: BTreeMap<String, Vec<CookieRecord>>,
 }
 
 struct ValidatedCreateHand {
@@ -640,6 +645,7 @@ pub struct LiveChromiumBackend {
     next_takeover_seq: AtomicU64,
     shutting_down: AtomicBool,
     store: Arc<RwLock<LiveStore>>,
+    recordings: TokioMutex<HashMap<HandId, LiveCdpRecorderSession>>,
     chromium_pool: ChromiumHostPool,
     cleanup_registry: Arc<StdMutex<BTreeMap<HandId, CleanupEntry>>>,
     vault: Option<VaultPersistence>,
@@ -741,6 +747,7 @@ impl LiveChromiumBackend {
             next_takeover_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             store: Arc::new(RwLock::new(LiveStore::default())),
+            recordings: TokioMutex::new(HashMap::new()),
             chromium_pool: Arc::new(TokioMutex::new(HashMap::new())),
             cleanup_registry: Arc::new(StdMutex::new(BTreeMap::new())),
             vault: None,
@@ -1008,6 +1015,13 @@ impl LiveChromiumBackend {
 
     async fn shutdown_and_count(&self) -> usize {
         self.shutting_down.store(true, Ordering::SeqCst);
+
+        {
+            let mut recordings = self.recordings.lock().await;
+            for (_, session) in recordings.drain() {
+                session.abort();
+            }
+        }
 
         let entries: Vec<Arc<LiveHandEntry>> = {
             let mut store = self.store.write().await;
@@ -3744,6 +3758,10 @@ impl LiveChromiumBackend {
             (entry, from)
         };
 
+        if let Some(session) = self.recordings.lock().await.remove(&hand_id) {
+            session.abort();
+        }
+
         let closed_summary = {
             let _op_guard = entry.op_lock.lock().await;
             terminate_live_hand(
@@ -5186,8 +5204,16 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
         let enclave = enclave.to_owned();
         Box::pin(async move {
+            let mut merged: Vec<CookieRecord> = if let Some(vault) = &self.vault {
+                load_vault_enclave_cookies(vault, &enclave).await
+            } else {
+                Vec::new()
+            };
             let hand_ids: Vec<HandId> = {
                 let store = self.store.read().await;
+                if let Some(saved) = store.enclave_cookies.get(&enclave) {
+                    merge_cookies(&mut merged, saved.clone());
+                }
                 let mut ids = Vec::new();
                 for (id, entry) in &store.hands {
                     let meta = entry.meta.read().await;
@@ -5197,23 +5223,141 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 }
                 ids
             };
-            let mut merged: Vec<CookieRecord> = Vec::new();
             for hand_id in hand_ids {
                 if let Ok(cookies) = self.export_hand_cookies(&hand_id).await {
-                    for cookie in cookies {
-                        if let Some(existing) = merged.iter_mut().find(|c| {
-                            c.name == cookie.name
-                                && c.domain == cookie.domain
-                                && c.path == cookie.path
-                        }) {
-                            existing.clone_from(&cookie);
-                        } else {
-                            merged.push(cookie);
-                        }
-                    }
+                    merge_cookies(&mut merged, cookies);
                 }
             }
             Ok(merged)
+        })
+    }
+
+    fn save_enclave_cookies(
+        &self,
+        enclave: &str,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let target_enclave = if enclave.trim().is_empty() {
+                self.current_config_snapshot().default_enclave
+            } else {
+                enclave
+            };
+            let saved_count = cookies.len();
+            let merged_snapshot = {
+                let mut store = self.store.write().await;
+                let entry = store
+                    .enclave_cookies
+                    .entry(target_enclave.clone())
+                    .or_default();
+                merge_cookies(entry, cookies);
+                entry.clone()
+            };
+            if let Some(vault) = &self.vault {
+                save_vault_enclave_cookies(vault, &target_enclave, &merged_snapshot).await?;
+            }
+            Ok(saved_count)
+        })
+    }
+
+    fn start_hand_recording(
+        &self,
+        hand_id: &HandId,
+        req: StartScriptRecordingRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            let entry = {
+                let store = self.store.read().await;
+                store
+                    .hands
+                    .get(&hand_id)
+                    .cloned()
+                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
+            };
+            let enclave = entry.meta.read().await.summary.enclave.clone();
+            let driver = match entry.current_driver().await? {
+                LiveHandDriver::Chromium(driver) => driver,
+                LiveHandDriver::NativeEco(_) => {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "hand `{hand_id}` is running in Eco mode; script recording requires a live Full Chromium Hand with CDP Network support"
+                    )));
+                }
+            };
+
+            let session =
+                LiveCdpRecorderSession::start(hand_id.clone(), enclave.clone(), driver, req)
+                    .await?;
+            let status = session.status().await;
+
+            if let Some(prev) = self
+                .recordings
+                .lock()
+                .await
+                .insert(hand_id.clone(), session)
+            {
+                prev.abort();
+            }
+
+            self.record_audit(AuditRecord::new(
+                &enclave,
+                Some(hand_id),
+                &auth.principal,
+                "hand.record.start",
+                "ok",
+                json!({
+                    "ignore_static_assets": status.ignore_static_assets,
+                    "max_entries": status.max_entries,
+                    "include_hosts": status.include_hosts,
+                }),
+            ))
+            .await?;
+
+            Ok(status)
+        })
+    }
+
+    fn hand_recording_status(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            {
+                let store = self.store.read().await;
+                if !store.hands.contains_key(&hand_id) {
+                    return Err(SahasraError::HandNotFound(hand_id.to_string()));
+                }
+            }
+            let recordings = self.recordings.lock().await;
+            if let Some(session) = recordings.get(&hand_id) {
+                Ok(session.status().await)
+            } else {
+                Ok(ScriptRecordingStatus::idle(hand_id))
+            }
+        })
+    }
+
+    fn stop_hand_recording(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<StoppedRecordingCapture>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            {
+                let store = self.store.read().await;
+                if !store.hands.contains_key(&hand_id) {
+                    return Err(SahasraError::HandNotFound(hand_id.to_string()));
+                }
+            }
+            let Some(session) = self.recordings.lock().await.remove(&hand_id) else {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "hand `{hand_id}` is not currently recording"
+                )));
+            };
+            Ok(session.stop().await)
         })
     }
 

@@ -23,7 +23,8 @@ pub use api_hand::{
 };
 pub use desktop_hand::{
     DesktopAction, DesktopActionResult, DesktopBackend, DesktopHand, DesktopRect,
-    DesktopWindowInfo, MockDesktopBackend, OsDesktopBackend,
+    DesktopWindowInfo, MockDesktopBackend, OsDesktopBackend, macos_keycode_for_name,
+    macos_modifier_flags,
 };
 pub use discovery::{
     DiscoveredBrowser, DiscoverySource, SAHASRA_CHROMIUM_BIN_ENV, discover_chromium,

@@ -145,16 +145,394 @@ function run(argv) {
 "#;
 
 #[cfg(target_os = "macos")]
-const CHECK_ACCESSIBILITY_JXA: &str = r#"
-function run() {
-  const se = Application("System Events");
-  const enabled = Boolean(se.uiElementsEnabled());
-  if (!enabled) {
-    throw new Error("System Events is not allowed assistive access (1002)");
+const FOCUS_WINDOW_JXA: &str = r#"
+function run(argv) {
+  const appName = argv[0] || "";
+  if (!appName) {
+    throw new Error("focus_window requires a non-empty app_name");
   }
-  return JSON.stringify({ accessibility_enabled: true });
+  const app = Application(appName);
+  app.activate();
+  return JSON.stringify({ focused_app: appName, activated: true });
 }
 "#;
+
+const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
+const CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
+const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
+const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+const MACOS_UTF16_CHUNK_UNITS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosMouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+impl MacosMouseButton {
+    #[cfg(target_os = "macos")]
+    const fn canonical_name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Middle => "middle",
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    const fn cg_event_types_and_button(self) -> (u32, u32, u32) {
+        match self {
+            // kCGEventLeftMouseDown (1), kCGEventLeftMouseUp (2), kCGMouseButtonLeft (0)
+            Self::Left => (1, 2, 0),
+            // kCGEventRightMouseDown (3), kCGEventRightMouseUp (4), kCGMouseButtonRight (1)
+            Self::Right => (3, 4, 1),
+            // kCGEventOtherMouseDown (25), kCGEventOtherMouseUp (26), kCGMouseButtonCenter (2)
+            Self::Middle => (25, 26, 2),
+        }
+    }
+}
+
+fn parse_macos_mouse_button(button: &str) -> SahasraResult<MacosMouseButton> {
+    let normalized = button.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "left" => Ok(MacosMouseButton::Left),
+        "right" => Ok(MacosMouseButton::Right),
+        "middle" => Ok(MacosMouseButton::Middle),
+        "" => Err(SahasraError::InvalidConfig(
+            "click requires a non-empty button (`left`, `right`, or `middle`)".to_owned(),
+        )),
+        other => Err(SahasraError::InvalidConfig(format!(
+            "unsupported mouse button `{other}`; expected `left`, `right`, or `middle`"
+        ))),
+    }
+}
+
+fn validate_click_coordinates(x: f64, y: f64) -> SahasraResult<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "click coordinates must be finite numbers (got x={x}, y={y})"
+        )));
+    }
+    Ok((x, y))
+}
+
+fn split_utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
+    let limit = max_units.max(2);
+    let mut chunks = Vec::new();
+    let mut current: Vec<u16> = Vec::new();
+    let mut buf = [0_u16; 2];
+
+    for ch in text.chars() {
+        let encoded = ch.encode_utf16(&mut buf);
+        if !current.is_empty() && current.len() + encoded.len() > limit {
+            chunks.push(std::mem::take(&mut current));
+        }
+        current.extend_from_slice(encoded);
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
+/// Maps a logical key name (for example `"Return"`, `"Tab"`, `"ArrowUp"`, `"a"`, `"F5"`) to its
+/// macOS Carbon/CoreGraphics virtual keycode (`CGKeyCode`).
+pub fn macos_keycode_for_name(key: &str) -> Option<u16> {
+    if key == " " {
+        return Some(0x31);
+    }
+    let normalized = key.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        // Control & editing keys (HIToolbox/Events.h)
+        "return" | "enter" | "kp_enter" => Some(0x24),
+        "tab" => Some(0x30),
+        "space" | "spacebar" => Some(0x31),
+        "backspace" | "bs" => Some(0x33),
+        "escape" | "esc" => Some(0x35),
+        "home" => Some(0x73),
+        "pageup" | "page_up" | "pgup" => Some(0x74),
+        "delete" | "del" | "forwarddelete" | "forward_delete" => Some(0x75),
+        "end" => Some(0x77),
+        "pagedown" | "page_down" | "pgdn" => Some(0x79),
+        "arrowleft" | "arrow_left" | "left" => Some(0x7B),
+        "arrowright" | "arrow_right" | "right" => Some(0x7C),
+        "arrowdown" | "arrow_down" | "down" => Some(0x7D),
+        "arrowup" | "arrow_up" | "up" => Some(0x7E),
+        // ANSI letters
+        "a" => Some(0x00),
+        "s" => Some(0x01),
+        "d" => Some(0x02),
+        "f" => Some(0x03),
+        "h" => Some(0x04),
+        "g" => Some(0x05),
+        "z" => Some(0x06),
+        "x" => Some(0x07),
+        "c" => Some(0x08),
+        "v" => Some(0x09),
+        "b" => Some(0x0B),
+        "q" => Some(0x0C),
+        "w" => Some(0x0D),
+        "e" => Some(0x0E),
+        "r" => Some(0x0F),
+        "y" => Some(0x10),
+        "t" => Some(0x11),
+        "o" => Some(0x1F),
+        "u" => Some(0x20),
+        "i" => Some(0x22),
+        "p" => Some(0x23),
+        "l" => Some(0x25),
+        "j" => Some(0x26),
+        "k" => Some(0x28),
+        "n" => Some(0x2D),
+        "m" => Some(0x2E),
+        // ANSI digits
+        "1" => Some(0x12),
+        "2" => Some(0x13),
+        "3" => Some(0x14),
+        "4" => Some(0x15),
+        "6" => Some(0x16),
+        "5" => Some(0x17),
+        "9" => Some(0x19),
+        "7" => Some(0x1A),
+        "8" => Some(0x1C),
+        "0" => Some(0x1D),
+        // Function keys F1-F12
+        "f1" => Some(0x7A),
+        "f2" => Some(0x78),
+        "f3" => Some(0x63),
+        "f4" => Some(0x76),
+        "f5" => Some(0x60),
+        "f6" => Some(0x61),
+        "f7" => Some(0x62),
+        "f8" => Some(0x64),
+        "f9" => Some(0x65),
+        "f10" => Some(0x6D),
+        "f11" => Some(0x67),
+        "f12" => Some(0x6F),
+        // Common ANSI punctuation
+        "=" | "equal" => Some(0x18),
+        "-" | "minus" => Some(0x1B),
+        "]" | "bracketright" => Some(0x1E),
+        "[" | "bracketleft" => Some(0x21),
+        "'" | "quote" => Some(0x27),
+        ";" | "semicolon" => Some(0x29),
+        "\\" | "backslash" => Some(0x2A),
+        "," | "comma" => Some(0x2B),
+        "/" | "slash" => Some(0x2C),
+        "." | "period" => Some(0x2F),
+        "`" | "backquote" => Some(0x32),
+        _ => None,
+    }
+}
+
+fn single_macos_modifier_flag(modifier: &str) -> Option<u64> {
+    match modifier.trim().to_ascii_lowercase().as_str() {
+        "cmd" | "command" | "meta" | "super" => Some(CG_EVENT_FLAG_MASK_COMMAND),
+        "ctrl" | "control" => Some(CG_EVENT_FLAG_MASK_CONTROL),
+        "alt" | "option" | "opt" => Some(CG_EVENT_FLAG_MASK_ALTERNATE),
+        "shift" => Some(CG_EVENT_FLAG_MASK_SHIFT),
+        _ => None,
+    }
+}
+
+/// Converts a slice of logical modifier names (`"cmd"`, `"ctrl"`, `"alt"`, `"shift"`, etc.) into
+/// a macOS CoreGraphics `CGEventFlags` bitmask.
+pub fn macos_modifier_flags(modifiers: &[String]) -> u64 {
+    modifiers.iter().fold(0_u64, |acc, modifier| {
+        acc | single_macos_modifier_flag(modifier).unwrap_or(0)
+    })
+}
+
+fn validate_macos_modifiers(modifiers: &[String]) -> SahasraResult<u64> {
+    let mut flags = 0_u64;
+    for modifier in modifiers {
+        let trimmed = modifier.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(bit) = single_macos_modifier_flag(trimmed) else {
+            return Err(SahasraError::InvalidConfig(format!(
+                "unsupported macOS key modifier `{trimmed}`; expected cmd, ctrl, alt/option, or shift"
+            )));
+        };
+        flags |= bit;
+    }
+    Ok(flags)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod macos_native {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    use sahasra_core::{SahasraError, SahasraResult};
+
+    use super::{MACOS_UTF16_CHUNK_UNITS, MacosMouseButton, split_utf16_chunks};
+
+    const CG_HID_EVENT_TAP: u32 = 0;
+
+    #[repr(C)]
+    #[derive(Debug, Clone, Copy)]
+    struct CGPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "ApplicationServices", kind = "framework")]
+    unsafe extern "C" {
+        fn AXIsProcessTrusted() -> u8;
+    }
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventCreateMouseEvent(
+            source: *const c_void,
+            mouse_type: u32,
+            mouse_cursor_position: CGPoint,
+            mouse_button: u32,
+        ) -> *mut c_void;
+
+        fn CGEventCreateKeyboardEvent(
+            source: *const c_void,
+            virtual_key: u16,
+            key_down: bool,
+        ) -> *mut c_void;
+
+        fn CGEventKeyboardSetUnicodeString(
+            event: *mut c_void,
+            string_length: usize,
+            unicode_string: *const u16,
+        );
+
+        fn CGEventSetFlags(event: *mut c_void, flags: u64);
+
+        fn CGEventPost(tap: u32, event: *mut c_void);
+    }
+
+    struct CfEventGuard(*mut c_void);
+
+    impl CfEventGuard {
+        fn new(ptr: *mut c_void, context: &str) -> SahasraResult<Self> {
+            if ptr.is_null() {
+                return Err(SahasraError::ProtocolError(format!(
+                    "CoreGraphics failed to allocate CGEvent for {context}"
+                )));
+            }
+            Ok(Self(ptr))
+        }
+
+        const fn as_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for CfEventGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` was created by a CoreGraphics `CGEventCreate*` function and
+                // is owned uniquely by this guard until drop.
+                unsafe {
+                    CFRelease(self.0.cast_const());
+                }
+            }
+        }
+    }
+
+    pub(super) fn ensure_accessibility_trusted() -> SahasraResult<()> {
+        // SAFETY: `AXIsProcessTrusted` takes no arguments and returns a C `Boolean` (`0` or `1`).
+        let trusted = unsafe { AXIsProcessTrusted() != 0 };
+        if !trusted {
+            return Err(SahasraError::PolicyDenied(
+                "macOS Accessibility permission is required for live desktop input: grant access in System Settings > Privacy & Security > Accessibility".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_mouse_click(x: f64, y: f64, button: MacosMouseButton) -> SahasraResult<()> {
+        let (down_type, up_type, cg_button) = button.cg_event_types_and_button();
+        let point = CGPoint { x, y };
+
+        // SAFETY: Passing `NULL` event source is explicitly documented by CoreGraphics to use
+        // default state; the returned `CGEventRef` is checked for null and released on drop.
+        let down = CfEventGuard::new(
+            unsafe { CGEventCreateMouseEvent(ptr::null(), down_type, point, cg_button) },
+            "mouse_down",
+        )?;
+        let up = CfEventGuard::new(
+            unsafe { CGEventCreateMouseEvent(ptr::null(), up_type, point, cg_button) },
+            "mouse_up",
+        )?;
+
+        // SAFETY: Both `down` and `up` are valid non-null `CGEventRef` handles.
+        unsafe {
+            CGEventPost(CG_HID_EVENT_TAP, down.as_ptr());
+            CGEventPost(CG_HID_EVENT_TAP, up.as_ptr());
+        }
+        Ok(())
+    }
+
+    pub(super) fn post_unicode_text(text: &str) -> SahasraResult<usize> {
+        let chunks = split_utf16_chunks(text, MACOS_UTF16_CHUNK_UNITS);
+        let mut units_posted = 0usize;
+
+        for chunk in chunks {
+            // SAFETY: Valid `CGEventCreateKeyboardEvent` calls with null source and checked output.
+            let down = CfEventGuard::new(
+                unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0, true) },
+                "unicode_key_down",
+            )?;
+            let up = CfEventGuard::new(
+                unsafe { CGEventCreateKeyboardEvent(ptr::null(), 0, false) },
+                "unicode_key_up",
+            )?;
+
+            // SAFETY: `chunk.as_ptr()` points to `chunk.len()` valid `u16` UTF-16 code units for
+            // the duration of `CGEventKeyboardSetUnicodeString`, which copies the buffer into the
+            // event before returning.
+            unsafe {
+                CGEventKeyboardSetUnicodeString(down.as_ptr(), chunk.len(), chunk.as_ptr());
+                CGEventPost(CG_HID_EVENT_TAP, down.as_ptr());
+                CGEventKeyboardSetUnicodeString(up.as_ptr(), chunk.len(), chunk.as_ptr());
+                CGEventPost(CG_HID_EVENT_TAP, up.as_ptr());
+            }
+            units_posted = units_posted.saturating_add(chunk.len());
+        }
+
+        Ok(units_posted)
+    }
+
+    pub(super) fn post_key_press(keycode: u16, flags: u64) -> SahasraResult<()> {
+        // SAFETY: Valid `CGEventCreateKeyboardEvent` calls with null source and checked output.
+        let down = CfEventGuard::new(
+            unsafe { CGEventCreateKeyboardEvent(ptr::null(), keycode, true) },
+            "key_down",
+        )?;
+        let up = CfEventGuard::new(
+            unsafe { CGEventCreateKeyboardEvent(ptr::null(), keycode, false) },
+            "key_up",
+        )?;
+
+        // SAFETY: Both `down` and `up` are valid non-null `CGEventRef` handles.
+        unsafe {
+            if flags != 0 {
+                CGEventSetFlags(down.as_ptr(), flags);
+                CGEventSetFlags(up.as_ptr(), flags);
+            }
+            CGEventPost(CG_HID_EVENT_TAP, down.as_ptr());
+            CGEventPost(CG_HID_EVENT_TAP, up.as_ptr());
+        }
+        Ok(())
+    }
+}
 
 /// Screen-space bounding rectangle of a desktop window or UI element.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -725,15 +1103,163 @@ impl OsDesktopBackend {
     }
 
     #[cfg(target_os = "macos")]
-    async fn guard_live_mutation_macos(
+    async fn focus_window_macos(
         hand_id: &HandId,
         action: &DesktopAction,
+        app_name: &str,
     ) -> SahasraResult<DesktopActionResult> {
-        let _ = run_osascript_jxa(CHECK_ACCESSIBILITY_JXA, &[]).await?;
-        Err(SahasraError::ProtocolError(format!(
-            "live macOS desktop action `{}` for hand `{hand_id}` requires a dedicated native CoreGraphics/Accessibility input driver and is guarded against uncontrolled osascript execution",
-            action.kind_str()
-        )))
+        let target = app_name.trim();
+        if target.is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "focus_window requires a non-empty app_name".to_owned(),
+            ));
+        }
+
+        macos_native::ensure_accessibility_trusted()?;
+        let started = Instant::now();
+        let stdout = run_osascript_jxa(FOCUS_WINDOW_JXA, &[target]).await?;
+        let data: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|_| {
+            serde_json::json!({
+                "focused_app": target,
+                "activated": true,
+            })
+        });
+
+        Ok(DesktopActionResult {
+            hand_id: hand_id.clone(),
+            action_kind: action.kind_str().to_owned(),
+            ok: true,
+            summary: format!("focused live macOS application `{target}`"),
+            windows: Vec::new(),
+            data,
+            latency_ms: elapsed_ms(started),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn click_macos(
+        hand_id: &HandId,
+        action: &DesktopAction,
+        x: i32,
+        y: i32,
+        button: &str,
+    ) -> SahasraResult<DesktopActionResult> {
+        let parsed_button = parse_macos_mouse_button(button)?;
+        let (fx, fy) = validate_click_coordinates(f64::from(x), f64::from(y))?;
+        macos_native::ensure_accessibility_trusted()?;
+
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || macos_native::post_mouse_click(fx, fy, parsed_button))
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!("macOS CoreGraphics click task join error: {err}"))
+            })??;
+
+        let canonical_button = parsed_button.canonical_name();
+        Ok(DesktopActionResult {
+            hand_id: hand_id.clone(),
+            action_kind: action.kind_str().to_owned(),
+            ok: true,
+            summary: format!("clicked live macOS `{canonical_button}` at ({x}, {y})"),
+            windows: Vec::new(),
+            data: serde_json::json!({
+                "x": x,
+                "y": y,
+                "button": canonical_button,
+                "driver": "coregraphics",
+                "platform": std::env::consts::OS,
+            }),
+            latency_ms: elapsed_ms(started),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn type_text_macos(
+        hand_id: &HandId,
+        action: &DesktopAction,
+        text: &str,
+    ) -> SahasraResult<DesktopActionResult> {
+        macos_native::ensure_accessibility_trusted()?;
+
+        let started = Instant::now();
+        let char_count = text.chars().count();
+        let owned = text.to_owned();
+        let utf16_units = tokio::task::spawn_blocking(move || {
+            if owned.is_empty() {
+                Ok(0usize)
+            } else {
+                macos_native::post_unicode_text(&owned)
+            }
+        })
+        .await
+        .map_err(|err| {
+            SahasraError::Internal(format!(
+                "macOS CoreGraphics type_text task join error: {err}"
+            ))
+        })??;
+
+        Ok(DesktopActionResult {
+            hand_id: hand_id.clone(),
+            action_kind: action.kind_str().to_owned(),
+            ok: true,
+            summary: format!("typed {char_count} character(s) via macOS CoreGraphics"),
+            windows: Vec::new(),
+            data: serde_json::json!({
+                "text_len": char_count,
+                "utf16_units": utf16_units,
+                "driver": "coregraphics",
+                "platform": std::env::consts::OS,
+            }),
+            latency_ms: elapsed_ms(started),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn press_key_macos(
+        hand_id: &HandId,
+        action: &DesktopAction,
+        key: &str,
+        modifiers: &[String],
+    ) -> SahasraResult<DesktopActionResult> {
+        let Some(keycode) = macos_keycode_for_name(key) else {
+            return Err(SahasraError::InvalidConfig(format!(
+                "unsupported macOS key name `{key}`"
+            )));
+        };
+        let flags = validate_macos_modifiers(modifiers)?;
+        macos_native::ensure_accessibility_trusted()?;
+
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || macos_native::post_key_press(keycode, flags))
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!(
+                    "macOS CoreGraphics press_key task join error: {err}"
+                ))
+            })??;
+
+        let summary = if modifiers.is_empty() {
+            format!("pressed live macOS key `{key}`")
+        } else {
+            format!("pressed live macOS key `{}+{key}`", modifiers.join("+"))
+        };
+
+        Ok(DesktopActionResult {
+            hand_id: hand_id.clone(),
+            action_kind: action.kind_str().to_owned(),
+            ok: true,
+            summary,
+            windows: Vec::new(),
+            data: serde_json::json!({
+                "key": key,
+                "keycode": keycode,
+                "modifiers": modifiers,
+                "modifier_flags": flags,
+                "driver": "coregraphics",
+                "platform": std::env::consts::OS,
+            }),
+            latency_ms: elapsed_ms(started),
+        })
     }
 }
 
@@ -752,11 +1278,7 @@ impl DesktopBackend for OsDesktopBackend {
                         action.kind_str()
                     )));
                 }
-                if button.trim().is_empty() {
-                    return Err(SahasraError::InvalidConfig(
-                        "click requires a non-empty button".to_owned(),
-                    ));
-                }
+                let _ = parse_macos_mouse_button(button)?;
             }
             DesktopAction::TypeText { .. } => {
                 if !self.allow_live_os_mutations {
@@ -766,18 +1288,24 @@ impl DesktopBackend for OsDesktopBackend {
                     )));
                 }
             }
-            DesktopAction::PressKey { key, .. } => {
+            DesktopAction::PressKey { key, modifiers } => {
                 if !self.allow_live_os_mutations {
                     return Err(SahasraError::PolicyDenied(format!(
                         "live OS desktop mutation `{}` for hand `{hand_id}` is disabled (allow_live_os_mutations = false)",
                         action.kind_str()
                     )));
                 }
-                if key.trim().is_empty() {
+                if key.is_empty() || (key != " " && key.trim().is_empty()) {
                     return Err(SahasraError::InvalidConfig(
                         "press_key requires a non-empty key".to_owned(),
                     ));
                 }
+                if macos_keycode_for_name(key).is_none() {
+                    return Err(SahasraError::InvalidConfig(format!(
+                        "unsupported macOS key name `{key}`"
+                    )));
+                }
+                let _ = validate_macos_modifiers(modifiers)?;
             }
             DesktopAction::FocusWindow { app_name } => {
                 if !self.allow_live_os_mutations {
@@ -804,11 +1332,17 @@ impl DesktopBackend for OsDesktopBackend {
                 } => {
                     Self::read_accessibility_tree_macos(hand_id, action, app_name, *max_depth).await
                 }
-                DesktopAction::FocusWindow { .. }
-                | DesktopAction::Click { .. }
-                | DesktopAction::TypeText { .. }
-                | DesktopAction::PressKey { .. } => {
-                    Self::guard_live_mutation_macos(hand_id, action).await
+                DesktopAction::FocusWindow { app_name } => {
+                    Self::focus_window_macos(hand_id, action, app_name).await
+                }
+                DesktopAction::Click { x, y, button } => {
+                    Self::click_macos(hand_id, action, *x, *y, button).await
+                }
+                DesktopAction::TypeText { text } => {
+                    Self::type_text_macos(hand_id, action, text).await
+                }
+                DesktopAction::PressKey { key, modifiers } => {
+                    Self::press_key_macos(hand_id, action, key, modifiers).await
                 }
             }
         }
@@ -1087,8 +1621,12 @@ mod tests {
     use sahasra_core::{CallerSource, EnclaveConfig, EnclavePolicyMode, ErrorCode, HandId};
 
     use super::{
-        DesktopAction, DesktopActionResult, DesktopBackend, DesktopHand, DesktopRect,
-        DesktopWindowInfo, MockDesktopBackend, OsDesktopBackend, classify_osascript_error,
+        CG_EVENT_FLAG_MASK_ALTERNATE, CG_EVENT_FLAG_MASK_COMMAND, CG_EVENT_FLAG_MASK_CONTROL,
+        CG_EVENT_FLAG_MASK_SHIFT, DesktopAction, DesktopActionResult, DesktopBackend, DesktopHand,
+        DesktopRect, DesktopWindowInfo, MacosMouseButton, MockDesktopBackend, OsDesktopBackend,
+        classify_osascript_error, macos_keycode_for_name, macos_modifier_flags,
+        parse_macos_mouse_button, split_utf16_chunks, validate_click_coordinates,
+        validate_macos_modifiers,
     };
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1609,6 +2147,210 @@ mod tests {
             backend.recorded_clicks(),
             vec![(12, 34, "right".to_owned())]
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn macos_keycode_and_modifier_tables_cover_standard_keys_and_aliases() {
+        // Control & navigation keys
+        assert_eq!(macos_keycode_for_name("Return"), Some(0x24));
+        assert_eq!(macos_keycode_for_name("enter"), Some(0x24));
+        assert_eq!(macos_keycode_for_name("Tab"), Some(0x30));
+        assert_eq!(macos_keycode_for_name("Escape"), Some(0x35));
+        assert_eq!(macos_keycode_for_name("esc"), Some(0x35));
+        assert_eq!(macos_keycode_for_name("Space"), Some(0x31));
+        assert_eq!(macos_keycode_for_name(" "), Some(0x31));
+        assert_eq!(macos_keycode_for_name("Backspace"), Some(0x33));
+        assert_eq!(macos_keycode_for_name("Delete"), Some(0x75));
+        assert_eq!(macos_keycode_for_name("ArrowUp"), Some(0x7E));
+        assert_eq!(macos_keycode_for_name("ArrowDown"), Some(0x7D));
+        assert_eq!(macos_keycode_for_name("ArrowLeft"), Some(0x7B));
+        assert_eq!(macos_keycode_for_name("ArrowRight"), Some(0x7C));
+        assert_eq!(macos_keycode_for_name("Home"), Some(0x73));
+        assert_eq!(macos_keycode_for_name("End"), Some(0x77));
+        assert_eq!(macos_keycode_for_name("PageUp"), Some(0x74));
+        assert_eq!(macos_keycode_for_name("PageDown"), Some(0x79));
+
+        // All ASCII letters a-z (case-insensitive) and digits 0-9 map cleanly.
+        for ch in 'a'..='z' {
+            let lower = ch.to_string();
+            let upper = ch.to_ascii_uppercase().to_string();
+            assert!(
+                macos_keycode_for_name(&lower).is_some(),
+                "missing keycode for `{lower}`"
+            );
+            assert_eq!(
+                macos_keycode_for_name(&lower),
+                macos_keycode_for_name(&upper)
+            );
+        }
+        for digit in '0'..='9' {
+            assert!(
+                macos_keycode_for_name(&digit.to_string()).is_some(),
+                "missing keycode for `{digit}`"
+            );
+        }
+        for f_num in 1..=12 {
+            assert!(
+                macos_keycode_for_name(&format!("F{f_num}")).is_some(),
+                "missing keycode for `F{f_num}`"
+            );
+        }
+        assert_eq!(macos_keycode_for_name(""), None);
+        assert_eq!(macos_keycode_for_name("UnsupportedKey99"), None);
+
+        // Modifiers & aliases
+        assert_eq!(macos_modifier_flags(&[]), 0);
+        for cmd in ["cmd", "Command", "META", "super"] {
+            assert_eq!(
+                macos_modifier_flags(&[cmd.to_owned()]),
+                CG_EVENT_FLAG_MASK_COMMAND
+            );
+        }
+        for ctrl in ["ctrl", "Control"] {
+            assert_eq!(
+                macos_modifier_flags(&[ctrl.to_owned()]),
+                CG_EVENT_FLAG_MASK_CONTROL
+            );
+        }
+        for alt in ["alt", "Option", "opt"] {
+            assert_eq!(
+                macos_modifier_flags(&[alt.to_owned()]),
+                CG_EVENT_FLAG_MASK_ALTERNATE
+            );
+        }
+        assert_eq!(
+            macos_modifier_flags(&["shift".to_owned()]),
+            CG_EVENT_FLAG_MASK_SHIFT
+        );
+        assert_eq!(
+            macos_modifier_flags(&[
+                "cmd".to_owned(),
+                "shift".to_owned(),
+                "alt".to_owned(),
+                "ctrl".to_owned(),
+            ]),
+            CG_EVENT_FLAG_MASK_COMMAND
+                | CG_EVENT_FLAG_MASK_SHIFT
+                | CG_EVENT_FLAG_MASK_ALTERNATE
+                | CG_EVENT_FLAG_MASK_CONTROL
+        );
+        assert!(validate_macos_modifiers(&["cmd".to_owned(), "shift".to_owned()]).is_ok());
+        assert_eq!(
+            validate_macos_modifiers(&["hyper_unknown".to_owned()])
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    #[test]
+    fn macos_mouse_button_coordinates_and_utf16_chunking_validate_strictly() -> TestResult {
+        assert_eq!(parse_macos_mouse_button("left")?, MacosMouseButton::Left);
+        assert_eq!(
+            parse_macos_mouse_button(" RIGHT ")?,
+            MacosMouseButton::Right
+        );
+        assert_eq!(
+            parse_macos_mouse_button("Middle")?,
+            MacosMouseButton::Middle
+        );
+        assert_eq!(
+            parse_macos_mouse_button("").unwrap_err().code(),
+            ErrorCode::InvalidConfig
+        );
+        assert_eq!(
+            parse_macos_mouse_button("side4").unwrap_err().code(),
+            ErrorCode::InvalidConfig
+        );
+
+        assert_eq!(validate_click_coordinates(120.0, 340.5)?, (120.0, 340.5));
+        assert_eq!(
+            validate_click_coordinates(f64::NAN, 10.0)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidConfig
+        );
+        assert_eq!(
+            validate_click_coordinates(10.0, f64::INFINITY)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidConfig
+        );
+
+        // UTF-16 chunking handles ASCII, CJK, and surrogate-pair emoji without splitting pairs.
+        let sample = "Hello 世界 🚀🎉 Sahasra 2026!";
+        let chunks = split_utf16_chunks(sample, 5);
+        assert!(chunks.len() > 1);
+        let mut rebuilt = String::new();
+        for chunk in chunks {
+            assert!(chunk.len() <= 5);
+            rebuilt.push_str(&String::from_utf16(&chunk)?);
+        }
+        assert_eq!(rebuilt, sample);
+        assert!(split_utf16_chunks("", 16).is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn os_desktop_backend_rejects_invalid_inputs_before_dispatching_live_events() -> TestResult
+    {
+        let live_opt_in = OsDesktopBackend::with_live_os_mutations(true);
+        let hand_id = HandId::new("h-os-validate");
+
+        // Invalid mouse button fails with InvalidConfig without calling CoreGraphics.
+        let bad_btn = live_opt_in
+            .execute_action(
+                &hand_id,
+                &DesktopAction::Click {
+                    x: 100,
+                    y: 200,
+                    button: "back_button".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_btn.code(), ErrorCode::InvalidConfig);
+
+        // Unsupported key name fails with InvalidConfig without calling CoreGraphics.
+        let bad_key = live_opt_in
+            .execute_action(
+                &hand_id,
+                &DesktopAction::PressKey {
+                    key: "NotARealKey".to_owned(),
+                    modifiers: vec!["cmd".to_owned()],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_key.code(), ErrorCode::InvalidConfig);
+
+        // Unsupported modifier name fails with InvalidConfig without calling CoreGraphics.
+        let bad_mod = live_opt_in
+            .execute_action(
+                &hand_id,
+                &DesktopAction::PressKey {
+                    key: "a".to_owned(),
+                    modifiers: vec!["bogus_mod".to_owned()],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_mod.code(), ErrorCode::InvalidConfig);
+
+        // Empty app_name fails with InvalidConfig without calling osascript.
+        let bad_app = live_opt_in
+            .execute_action(
+                &hand_id,
+                &DesktopAction::FocusWindow {
+                    app_name: "   ".to_owned(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(bad_app.code(), ErrorCode::InvalidConfig);
 
         Ok(())
     }

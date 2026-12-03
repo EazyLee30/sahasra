@@ -43,6 +43,10 @@ use crate::phase456::{
     MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
     MultiCursorGroupInfo, Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
+use crate::recorder::{
+    RecordedHttpExchange, RecordingBuffer, ScriptRecordingStatus, StartScriptRecordingRequest,
+    StoppedRecordingCapture, load_vault_enclave_cookies, merge_cookies, save_vault_enclave_cookies,
+};
 use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus, ScreencastWireFrame, ValidatedHumanInput, compute_overshoot_pct,
@@ -400,6 +404,28 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         enclave: &str,
     ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>>;
 
+    fn save_enclave_cookies(
+        &self,
+        enclave: &str,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>>;
+
+    fn start_hand_recording(
+        &self,
+        hand_id: &HandId,
+        req: StartScriptRecordingRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>>;
+
+    fn hand_recording_status(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>>;
+
+    fn stop_hand_recording(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<StoppedRecordingCapture>>;
+
     fn reload_config(
         &self,
         config: GlobalConfig,
@@ -735,6 +761,8 @@ struct DaemonStore {
     hands: BTreeMap<HandId, HandRecord>,
     swarms: BTreeMap<String, SwarmRunStatus>,
     audit_log: VecDeque<AuditRecord>,
+    enclave_cookies: BTreeMap<String, Vec<CookieRecord>>,
+    recordings: BTreeMap<HandId, RecordingBuffer>,
 }
 
 impl DaemonStore {
@@ -1464,6 +1492,25 @@ impl LocalDaemonBackend {
         Ok((summary, warning))
     }
 
+    /// Appends a deterministic [`RecordedHttpExchange`] to an active simulated recording session
+    /// on `hand_id`, applying the session's host, static-asset, and `max_entries` filters.
+    pub async fn push_recorded_exchange(
+        &self,
+        hand_id: &HandId,
+        exchange: RecordedHttpExchange,
+    ) -> SahasraResult<bool> {
+        let mut store = self.store.write().await;
+        if !store.hands.contains_key(hand_id) {
+            return Err(SahasraError::HandNotFound(hand_id.to_string()));
+        }
+        let Some(recording) = store.recordings.get_mut(hand_id) else {
+            return Err(SahasraError::InvalidConfig(format!(
+                "hand `{hand_id}` is not currently recording"
+            )));
+        };
+        Ok(recording.push_exchange(exchange))
+    }
+
     async fn navigate_inner(
         &self,
         hand_id: HandId,
@@ -1495,7 +1542,24 @@ impl LocalDaemonBackend {
             hand.summary.snapshot_rev = hand.summary.snapshot_rev.saturating_add(1);
             hand.summary.updated_at = Utc::now();
             hand.push_snapshot_revision(url.clone(), title.clone());
-            (hand.summary.clone(), url, title)
+            let summary = hand.summary.clone();
+            if let Some(recording) = store.recordings.get_mut(&hand_id) {
+                let _ = recording.push_exchange(RecordedHttpExchange {
+                    seq: 0,
+                    method: "GET".to_owned(),
+                    url: url.clone(),
+                    request_headers: BTreeMap::new(),
+                    request_body: None,
+                    status: Some(200),
+                    response_headers: BTreeMap::new(),
+                    response_body: None,
+                    content_type: Some("text/html".to_owned()),
+                    resource_type: Some("Document".to_owned()),
+                    duration_ms: Some(1),
+                    captured_at: Utc::now(),
+                });
+            }
+            (summary, url, title)
         };
         let snapshot_rev = summary.snapshot_rev;
 
@@ -3245,6 +3309,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 let Some(mut removed) = store.hands.remove(&hand_id) else {
                     return Err(SahasraError::HandNotFound(hand_id.to_string()));
                 };
+                store.recordings.remove(&hand_id);
                 removed.summary.state = HandState::Closed;
                 removed.summary.rss_mb = 0;
                 removed.summary.pid = None;
@@ -3752,8 +3817,15 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
         let enclave = enclave.to_owned();
         Box::pin(async move {
+            let mut merged: Vec<CookieRecord> = if let Some(vault) = &self.vault {
+                load_vault_enclave_cookies(vault, &enclave).await
+            } else {
+                Vec::new()
+            };
             let store = self.store.read().await;
-            let mut merged: Vec<CookieRecord> = Vec::new();
+            if let Some(saved) = store.enclave_cookies.get(&enclave) {
+                merge_cookies(&mut merged, saved.clone());
+            }
             for hand in store.hands.values() {
                 if hand.summary.enclave != enclave || hand.summary.state.is_terminal() {
                     continue;
@@ -3765,17 +3837,112 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 } else {
                     &[]
                 };
-                for cookie in source {
-                    if let Some(existing) = merged.iter_mut().find(|c| {
-                        c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
-                    }) {
-                        existing.clone_from(cookie);
-                    } else {
-                        merged.push(cookie.clone());
-                    }
-                }
+                merge_cookies(&mut merged, source.to_vec());
             }
             Ok(merged)
+        })
+    }
+
+    fn save_enclave_cookies(
+        &self,
+        enclave: &str,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let target_enclave = if enclave.trim().is_empty() {
+                self.current_config_snapshot().default_enclave
+            } else {
+                enclave
+            };
+            let saved_count = cookies.len();
+            let merged_snapshot = {
+                let mut store = self.store.write().await;
+                let entry = store
+                    .enclave_cookies
+                    .entry(target_enclave.clone())
+                    .or_default();
+                merge_cookies(entry, cookies);
+                entry.clone()
+            };
+            if let Some(vault) = &self.vault {
+                save_vault_enclave_cookies(vault, &target_enclave, &merged_snapshot).await?;
+            }
+            Ok(saved_count)
+        })
+    }
+
+    fn start_hand_recording(
+        &self,
+        hand_id: &HandId,
+        req: StartScriptRecordingRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            let (enclave, status) = {
+                let mut store = self.store.write().await;
+                let hand = store
+                    .hands
+                    .get(&hand_id)
+                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+                let enclave = hand.summary.enclave.clone();
+                let buffer = RecordingBuffer::new(hand_id.clone(), enclave.clone(), req);
+                let status = buffer.status();
+                store.recordings.insert(hand_id.clone(), buffer);
+                (enclave, status)
+            };
+            self.record_audit(AuditRecord::new(
+                &enclave,
+                Some(hand_id),
+                &auth.principal,
+                "hand.record.start",
+                "ok",
+                serde_json::json!({
+                    "ignore_static_assets": status.ignore_static_assets,
+                    "max_entries": status.max_entries,
+                    "include_hosts": status.include_hosts,
+                }),
+            ))
+            .await?;
+            Ok(status)
+        })
+    }
+
+    fn hand_recording_status(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let store = self.store.read().await;
+            if !store.hands.contains_key(&hand_id) {
+                return Err(SahasraError::HandNotFound(hand_id.to_string()));
+            }
+            let status = store.recordings.get(&hand_id).map_or_else(
+                || ScriptRecordingStatus::idle(hand_id.clone()),
+                RecordingBuffer::status,
+            );
+            Ok(status)
+        })
+    }
+
+    fn stop_hand_recording(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<StoppedRecordingCapture>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let mut store = self.store.write().await;
+            if !store.hands.contains_key(&hand_id) {
+                return Err(SahasraError::HandNotFound(hand_id.to_string()));
+            }
+            let Some(buffer) = store.recordings.remove(&hand_id) else {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "hand `{hand_id}` is not currently recording"
+                )));
+            };
+            Ok(buffer.into_stopped_capture())
         })
     }
 

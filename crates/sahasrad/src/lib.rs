@@ -13,6 +13,7 @@ pub mod live_backend;
 pub mod ota;
 pub mod phase456;
 pub mod phase7_control;
+pub mod recorder;
 pub mod routes;
 pub mod scheduler;
 pub mod scripts;
@@ -31,11 +32,12 @@ pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, 
 pub use live_backend::LiveChromiumBackend;
 pub use ota::{
     CheckpointedHandMeta, ConfigReloadRequest, ConfigReloadResponse, DEFAULT_GITHUB_RELEASE_URL,
-    HotUpgradeCheckpoint, HotUpgradeRecoveryReport, OTA_MANIFEST_URL_ENV, OTA_PUBLIC_KEY_B64_ENV,
-    OTA_TARGET_BINARY_ENV, OtaApplyRequest, OtaApplyResponse, OtaAutoPolicy, OtaChannel,
-    OtaCheckRequest, OtaCheckResponse, OtaManager, OtaManifest, OtaPlatformArtifact,
-    OtaRollbackResponse, OtaStageRequest, OtaStageResponse, OtaState, OtaStatusResponse,
-    canonical_ota_signing_message, load_enclaves_from_dir, verify_ota_ed25519_signature,
+    HotUpgradeCheckpoint, HotUpgradeRecoveryReport, OFFICIAL_OTA_PUBLIC_KEY_B64,
+    OTA_MANIFEST_URL_ENV, OTA_PUBLIC_KEY_B64_ENV, OTA_TARGET_BINARY_ENV, OtaApplyRequest,
+    OtaApplyResponse, OtaAutoPolicy, OtaChannel, OtaCheckRequest, OtaCheckResponse, OtaManager,
+    OtaManifest, OtaPlatformArtifact, OtaRollbackResponse, OtaStageRequest, OtaStageResponse,
+    OtaState, OtaStatusResponse, canonical_ota_signing_message, load_enclaves_from_dir,
+    verify_ota_ed25519_signature,
 };
 pub use phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
@@ -52,6 +54,14 @@ pub use phase456::{
     MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorDeliveryDto,
     MultiCursorFollowerSpec, MultiCursorGroupInfo, MultiCursorService, Phase456Manager,
     ShutdownRequest, ShutdownResponse, StartProxyRequest,
+};
+pub use recorder::{
+    DEFAULT_MAX_RECORDED_ENTRIES, MAX_RECORDED_ENTRIES_CAP, MAX_RECORDED_RESPONSE_BODY_BYTES,
+    RecordedHttpExchange, RecordedRequestPreview, ScriptRecordingStatus,
+    StartScriptRecordingRequest, StopScriptRecordingRequest, StopScriptRecordingResponse,
+    StoppedRecordingCapture, SynthesisOptions, SynthesizedPipelineOutput,
+    host_matches_include_list, is_static_asset_request, stop_recording_and_synthesize,
+    synthesize_pipeline_from_exchanges, synthesize_pipeline_from_exchanges_with_options,
 };
 pub use routes::build_router;
 pub use scheduler::{

@@ -149,10 +149,16 @@ pub struct ProtocolPipelineStep {
     #[serde(default = "default_get_method")]
     pub method: String,
     pub url: String,
-    #[serde(default)]
-    pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default = "default_status_min", alias = "expected_status_min")]
+    pub expect_status_min: u16,
+    #[serde(default = "default_status_max", alias = "expected_status_max")]
+    pub expect_status_max: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
     /// Extracts JSON dot-paths from the response body: `var_name -> dot.path`.
     #[serde(default, alias = "extract")]
     pub extract_json: BTreeMap<String, String>,
@@ -162,20 +168,11 @@ pub struct ProtocolPipelineStep {
     /// Extracts cookie values from `Set-Cookie` / jar: `var_name -> cookie-name`.
     #[serde(default)]
     pub extract_cookie: BTreeMap<String, String>,
-    #[serde(default = "default_status_min", alias = "expected_status_min")]
-    pub expect_status_min: u16,
-    #[serde(default = "default_status_max", alias = "expected_status_max")]
-    pub expect_status_max: u16,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u64>,
 }
 
 /// Multi-step zero-browser HTTP pipeline specification with variable & cookie chaining.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolPipelineSpec {
-    pub steps: Vec<ProtocolPipelineStep>,
-    #[serde(default)]
-    pub vars: BTreeMap<String, String>,
     #[serde(
         default,
         alias = "checkout_url_var",
@@ -190,6 +187,9 @@ pub struct ProtocolPipelineSpec {
     pub handoff_order_id_var: Option<String>,
     #[serde(default = "default_true")]
     pub materialize_browser_on_handoff: bool,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    pub steps: Vec<ProtocolPipelineStep>,
 }
 
 /// Summary DTO returned by `GET /v1/scripts`.

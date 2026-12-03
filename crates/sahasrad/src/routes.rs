@@ -43,6 +43,10 @@ use crate::phase456::{
     MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
     MultiCursorGroupInfo, ShutdownRequest, ShutdownResponse, StartProxyRequest,
 };
+use crate::recorder::{
+    ScriptRecordingStatus, StartScriptRecordingRequest, StopScriptRecordingRequest,
+    StopScriptRecordingResponse, stop_recording_and_synthesize,
+};
 use crate::scheduler::{
     CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest, ScheduleTaskSummary,
 };
@@ -99,6 +103,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}/migrate", post(migrate_hand))
         .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
         .route("/v1/hands/{id}/input", post(send_human_input_hand))
+        .route("/v1/hands/{id}/record/start", post(start_hand_recording))
+        .route("/v1/hands/{id}/record/status", get(hand_recording_status))
+        .route("/v1/hands/{id}/record/stop", post(stop_hand_recording))
         .route("/v1/governor/status", get(governor_status))
         .route("/v1/governor/enforce", post(enforce_governor))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
@@ -286,6 +293,40 @@ async fn send_human_input_hand(
         .backend()
         .send_human_input(HandId::new(id), req)
         .await?;
+    ok_json(response)
+}
+
+async fn start_hand_recording(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScriptRecordingStatus> {
+    let bytes = extract_body(body)?;
+    let req: StartScriptRecordingRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let status = state.backend().start_hand_recording(&hand_id, req).await?;
+    ok_json(status)
+}
+
+async fn hand_recording_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<ScriptRecordingStatus> {
+    let hand_id = HandId::new(id);
+    let status = state.backend().hand_recording_status(&hand_id).await?;
+    ok_json(status)
+}
+
+async fn stop_hand_recording(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<StopScriptRecordingResponse> {
+    let bytes = extract_body(body)?;
+    let req: StopScriptRecordingRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response =
+        stop_recording_and_synthesize(state.backend(), state.scripts(), &hand_id, req).await?;
     ok_json(response)
 }
 
