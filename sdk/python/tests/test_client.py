@@ -1472,6 +1472,7 @@ def _make_handler_class(
                             "trigger_dispatch_latency_ms": 5.9,
                             "checkout_url": "https://shop.example/checkout/pay?order_id=ORD-42",
                             "order_id": "ORD-42",
+                            "script_name": req.get("script_name"),
                             "persisted": True,
                             "created_at": NOW_ISO,
                             "updated_at": NOW_ISO,
@@ -1527,6 +1528,7 @@ def _make_handler_class(
                             "trigger_dispatch_latency_ms": 5.9,
                             "checkout_url": "https://shop.example/checkout/pay?order_id=ORD-42",
                             "order_id": "ORD-42",
+                            "script_name": req.get("script_name"),
                             "persisted": True,
                             "created_at": NOW_ISO,
                             "updated_at": NOW_ISO,
@@ -1580,9 +1582,49 @@ def _make_handler_class(
                         "deferred_reason": None,
                         "last_checked_at": NOW_ISO,
                         "last_error": None,
+                        "last_recovery": {
+                            "recovered": True,
+                            "from_version": "1.1.0",
+                            "to_version": "1.2.0",
+                            "hands_restored": 2,
+                            "hands_failed": 0,
+                            "schedules_restored": 1,
+                            "recovered_at": NOW_ISO,
+                        },
                     }
                 )
                 return
+
+            if path == "/v1/system/update/policy":
+                if method == "GET":
+                    self._send_ok(
+                        {
+                            "enabled": True,
+                            "check_interval_secs": 3600,
+                            "auto_stage": True,
+                            "auto_apply_when_idle": True,
+                            "channel": "stable",
+                            "manifest_url": None,
+                            "require_ed25519_signature": True,
+                        }
+                    )
+                    return
+                if method == "POST":
+                    req = body or {}
+                    self._send_ok(
+                        {
+                            "enabled": bool(req.get("enabled", True)),
+                            "check_interval_secs": int(req.get("check_interval_secs", 3600)),
+                            "auto_stage": bool(req.get("auto_stage", True)),
+                            "auto_apply_when_idle": bool(req.get("auto_apply_when_idle", False)),
+                            "channel": req.get("channel") or "stable",
+                            "manifest_url": req.get("manifest_url"),
+                            "require_ed25519_signature": bool(
+                                req.get("require_ed25519_signature", True)
+                            ),
+                        }
+                    )
+                    return
 
             if method == "POST" and path == "/v1/system/update/check":
                 req = body or {}
@@ -1670,9 +1712,152 @@ def _make_handler_class(
                         "config_path": req.get("config_path") or "/etc/sahasra/config.toml",
                         "enclaves_dir": req.get("enclaves_dir") or "/etc/sahasra/enclaves",
                         "enclaves_loaded": 3,
+                        "scripts_loaded": 5,
                         "changed_keys": ["governor.max_ram_mb"],
                         "warnings": [],
                         "reloaded_at": NOW_ISO,
+                    }
+                )
+                return
+
+            # 13. Wave F Zero-Browser Script Engine (/v1/scripts*, /v1/hands/script/run)
+            if path == "/v1/scripts":
+                if method == "GET":
+                    self._send_ok(
+                        [
+                            {
+                                "name": "multi-step-order-pipeline",
+                                "kind": "protocol_pipeline",
+                                "description": "3-step signed order pipeline",
+                                "source": "disk",
+                                "tags": ["shop", "zero-browser"],
+                                "step_count": 3,
+                                "updated_at": NOW_ISO,
+                            },
+                            {
+                                "name": "restock-watcher",
+                                "kind": "python",
+                                "description": "Stdlib Python restock watcher",
+                                "source": "api",
+                                "tags": ["watcher"],
+                                "updated_at": NOW_ISO,
+                            },
+                        ]
+                    )
+                    return
+                if method == "POST":
+                    req = body or {}
+                    self._send_ok(
+                        {
+                            "name": req.get("name", "unnamed"),
+                            "kind": req.get("kind", "protocol_pipeline"),
+                            "description": req.get("description"),
+                            "source": "api",
+                            "content": req.get("content"),
+                            "pipeline": req.get("pipeline"),
+                            "tags": req.get("tags") or [],
+                            "sha256": "d" * 64,
+                            "created_at": NOW_ISO,
+                            "updated_at": NOW_ISO,
+                        },
+                        status=201,
+                    )
+                    return
+
+            if path.startswith("/v1/scripts/"):
+                script_name = unquote(path[len("/v1/scripts/") :])
+                if script_name == "missing-script":
+                    self._send_api_error(
+                        404,
+                        "HAND_NOT_FOUND",
+                        f"script not found: {script_name}",
+                        header_request_id="req-script-404",
+                    )
+                    return
+                if method == "GET":
+                    self._send_ok(
+                        {
+                            "name": script_name,
+                            "kind": "protocol_pipeline",
+                            "description": "Loaded from registry",
+                            "source": "disk",
+                            "content": None,
+                            "pipeline": {
+                                "name": script_name,
+                                "steps": [
+                                    {
+                                        "id": "fetch_session",
+                                        "method": "GET",
+                                        "url": "https://shop.example/api/session",
+                                    }
+                                ],
+                                "handoff_action": "handoff_payment",
+                            },
+                            "tags": ["shop"],
+                            "created_at": NOW_ISO,
+                            "updated_at": NOW_ISO,
+                        }
+                    )
+                    return
+                if method == "DELETE":
+                    self._send_ok({"name": script_name, "deleted": True})
+                    return
+
+            if method == "POST" and path == "/v1/hands/script/run":
+                req = body or {}
+                if req.get("script_name") == "blocked-script":
+                    self._send_api_error(
+                        403,
+                        "POLICY_DENIED",
+                        "script blocked by enclave policy",
+                        header_request_id="req-script-403",
+                    )
+                    return
+                materialize = bool(req.get("materialize_browser_on_handoff", False))
+                vars_map = dict(req.get("vars") or {})
+                vars_map.setdefault("order_id", "ORD-PY-100")
+                vars_map.setdefault(
+                    "checkout_url", "https://shop.example/checkout/pay?order_id=ORD-PY-100"
+                )
+                self._send_ok(
+                    {
+                        "run_id": "srun-py-01",
+                        "script_name": req.get("script_name"),
+                        "kind": req.get("kind") or "protocol_pipeline",
+                        "enclave": req.get("enclave") or "default",
+                        "ok": True,
+                        "browser_launched": materialize,
+                        "hand_id": "h-script-pay-1" if materialize else None,
+                        "takeover_token": "tok-script-pay-1" if materialize else None,
+                        "handoff_action": "handoff_payment" if materialize else "done",
+                        "checkout_url": "https://shop.example/checkout/pay?order_id=ORD-PY-100",
+                        "order_id": "ORD-PY-100",
+                        "extracted_vars": vars_map,
+                        "steps": [
+                            {
+                                "step_id": "check_stock",
+                                "method": "GET",
+                                "url": "https://shop.example/api/stock",
+                                "status_code": 200,
+                                "ok": True,
+                                "latency_ms": 1.2,
+                                "extracted_keys": ["sku"],
+                            },
+                            {
+                                "step_id": "create_order",
+                                "method": "POST",
+                                "url": "https://shop.example/api/order",
+                                "status_code": 201,
+                                "ok": True,
+                                "latency_ms": 2.1,
+                                "extracted_keys": ["order_id", "checkout_url"],
+                            },
+                        ],
+                        "stdout": '{"action":"handoff_payment","order_id":"ORD-PY-100"}',
+                        "stderr": "",
+                        "exit_code": 0,
+                        "total_latency_ms": 3.3,
+                        "error": None,
                     }
                 )
                 return
@@ -3684,6 +3869,248 @@ class TestWaveEScheduleAndOtaSyncAsync(unittest.IsolatedAsyncioTestCase):
                     ("POST", "/v1/system/reload"),
                 ],
             )
+
+
+class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase):
+    """Tests Wave F script registry CRUD, zero-browser script execution, Auto-OTA policy,
+    hot-upgrade recovery report, scripts_loaded hot-reload, and script_pipeline schedules."""
+
+    fixture: _LocalHTTPServerFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _LocalHTTPServerFixture().start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.close()
+
+    def setUp(self) -> None:
+        self.fixture.state.requests.clear()
+
+    def test_sync_scripts_auto_ota_policy_and_script_schedule(self) -> None:
+        pipeline = {
+            "name": "order-pipeline",
+            "steps": [
+                {
+                    "id": "fetch_session",
+                    "method": "GET",
+                    "url": "https://shop.example/api/session",
+                    "extract": {"csrf_token": "data.csrf_token"},
+                },
+                {
+                    "id": "create_order",
+                    "method": "POST",
+                    "url": "https://shop.example/api/orders",
+                    "body": '{"sku":"{{sku}}"}',
+                    "extract": {"order_id": "data.order_id", "checkout_url": "data.checkout_url"},
+                },
+            ],
+            "handoff_action": "handoff_payment",
+        }
+        with SahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-f-py-sync",
+            timeout=5.0,
+        ) as client:
+            # 1. list_scripts
+            scripts = client.list_scripts()
+            self.assertEqual(len(scripts), 2)
+            self.assertEqual(scripts[0]["kind"], "protocol_pipeline")
+            self.assertEqual(scripts[1]["kind"], "python")
+
+            # 2. save_script (kwargs + mapping)
+            saved = client.save_script(
+                "shop/drop v1",
+                kind="protocol_pipeline",
+                description="Signed multi-step pipeline",
+                pipeline=pipeline,
+                tags=["shop", "zero-browser"],
+            )
+            self.assertEqual(saved["name"], "shop/drop v1")
+            self.assertEqual(saved["kind"], "protocol_pipeline")
+            self.assertEqual(saved["tags"], ["shop", "zero-browser"])
+
+            saved_map = client.save_script(
+                {"name": "watcher", "kind": "python", "content": "print('{}')"}
+            )
+            self.assertEqual(saved_map["name"], "watcher")
+
+            with self.assertRaises(SahasraApiError) as bad_save:
+                client.save_script("", kind="python")
+            self.assertEqual(bad_save.exception.code, "INVALID_CONFIG")
+
+            # 3. get_script (URL-encoded + 404 error)
+            fetched = client.get_script("shop/drop v1")
+            self.assertEqual(fetched["name"], "shop/drop v1")
+            self.assertEqual(
+                self.fixture.state.last_request()["raw_path"],
+                "/v1/scripts/shop%2Fdrop%20v1",
+            )
+
+            with self.assertRaises(SahasraApiError) as missing_err:
+                client.get_script("missing-script")
+            self.assertEqual(missing_err.exception.http_status, 404)
+            self.assertEqual(missing_err.exception.request_id, "req-script-404")
+
+            # 4. delete_script (URL-encoded)
+            deleted = client.delete_script("shop/drop v1")
+            self.assertEqual(deleted, {"name": "shop/drop v1", "deleted": True})
+            self.assertEqual(
+                self.fixture.state.last_request()["raw_path"],
+                "/v1/scripts/shop%2Fdrop%20v1",
+            )
+
+            # 5. run_script (zero-browser + browser handoff + 403 policy denied)
+            zero_run = client.run_script(
+                kind="protocol_pipeline",
+                pipeline=pipeline,
+                enclave="shop",
+                vars={"sku": "DROP-77"},
+                timeout_ms=5000,
+                materialize_browser_on_handoff=False,
+                notify_desktop=False,
+            )
+            self.assertTrue(zero_run["ok"])
+            self.assertFalse(zero_run["browser_launched"])
+            self.assertIsNone(zero_run["hand_id"])
+            self.assertEqual(zero_run["handoff_action"], "done")
+            self.assertEqual(zero_run["extracted_vars"]["sku"], "DROP-77")
+            self.assertEqual(len(zero_run["steps"]), 2)
+
+            handoff_run = client.run_script(
+                {
+                    "script_name": "multi-step-order-pipeline",
+                    "enclave": "shop",
+                    "source_hand_id": "h1",
+                    "materialize_browser_on_handoff": True,
+                    "notify_desktop": True,
+                }
+            )
+            self.assertTrue(handoff_run["browser_launched"])
+            self.assertEqual(handoff_run["handoff_action"], "handoff_payment")
+            self.assertEqual(handoff_run["hand_id"], "h-script-pay-1")
+            self.assertEqual(handoff_run["takeover_token"], "tok-script-pay-1")
+
+            with self.assertRaises(SahasraApiError) as denied_err:
+                client.run_script(script_name="blocked-script", enclave="strict")
+            self.assertEqual(denied_err.exception.http_status, 403)
+            self.assertEqual(denied_err.exception.code, "POLICY_DENIED")
+
+            # 6. get_update_policy & set_update_policy
+            pol = client.get_update_policy()
+            self.assertTrue(pol["enabled"])
+            self.assertTrue(pol["require_ed25519_signature"])
+
+            updated_pol = client.set_update_policy(
+                enabled=True,
+                check_interval_secs=900,
+                auto_stage=True,
+                auto_apply_when_idle=True,
+                channel="beta",
+                manifest_url="https://releases.sahasra.dev/beta/ota-manifest.json",
+                require_ed25519_signature=True,
+            )
+            self.assertEqual(updated_pol["check_interval_secs"], 900)
+            self.assertEqual(updated_pol["channel"], "beta")
+            self.assertEqual(
+                updated_pol["manifest_url"],
+                "https://releases.sahasra.dev/beta/ota-manifest.json",
+            )
+
+            cleared_pol = client.set_update_policy(updated_pol, manifest_url=None)
+            self.assertIsNone(cleared_pol["manifest_url"])
+
+            # 7. last_recovery on get_update_status & scripts_loaded on reload_config
+            status = client.get_update_status()
+            self.assertTrue(status["last_recovery"]["recovered"])
+            self.assertEqual(status["last_recovery"]["hands_restored"], 2)
+            self.assertEqual(status["last_recovery"]["schedules_restored"], 1)
+
+            reloaded = client.reload_config()
+            self.assertEqual(reloaded["scripts_loaded"], 5)
+
+            # 8. create_schedule with script_pipeline profile
+            sched = client.create_schedule(
+                {
+                    "name": "py-script-drop",
+                    "enclave": "shop",
+                    "url": "https://shop.example/drop",
+                    "trigger": {"kind": "poll", "interval_ms": 1000},
+                },
+                execution_profile="script_pipeline",
+                script_name="multi-step-order-pipeline",
+                script_pipeline=pipeline,
+                script_vars={"sku": "DROP-77"},
+            )
+            self.assertEqual(sched["execution_profile"], "script_pipeline")
+            self.assertEqual(sched["script_name"], "multi-step-order-pipeline")
+            last_body = self.fixture.state.last_request()["body"]
+            self.assertEqual(last_body["script_vars"], {"sku": "DROP-77"})
+            self.assertEqual(last_body["script_pipeline"], pipeline)
+
+    async def test_async_scripts_auto_ota_policy_and_script_schedule(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-f-py-async",
+            timeout=5.0,
+        ) as client:
+            scripts = await client.list_scripts()
+            self.assertEqual(len(scripts), 2)
+
+            saved = await client.save_script(
+                "async-watcher",
+                kind="python",
+                content="print('{\"action\":\"done\"}')",
+                tags=["async"],
+            )
+            self.assertEqual(saved["name"], "async-watcher")
+
+            got = await client.get_script("async-watcher")
+            self.assertEqual(got["name"], "async-watcher")
+
+            res = await client.run_script(
+                script_name="async-watcher",
+                enclave="shop",
+                vars={"sku": "ASYNC-1"},
+                materialize_browser_on_handoff=False,
+            )
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["browser_launched"])
+            self.assertEqual(res["extracted_vars"]["sku"], "ASYNC-1")
+
+            deleted = await client.delete_script("async-watcher")
+            self.assertEqual(deleted, {"name": "async-watcher", "deleted": True})
+
+            pol = await client.get_update_policy()
+            self.assertTrue(pol["enabled"])
+
+            pol2 = await client.set_update_policy(
+                {
+                    "enabled": False,
+                    "check_interval_secs": 7200,
+                    "auto_stage": False,
+                    "auto_apply_when_idle": False,
+                    "channel": "stable",
+                    "manifest_url": None,
+                    "require_ed25519_signature": True,
+                }
+            )
+            self.assertFalse(pol2["enabled"])
+            self.assertEqual(pol2["check_interval_secs"], 7200)
+
+            sched = await client.create_schedule(
+                {
+                    "name": "py-async-script-sched",
+                    "url": "https://shop.example/drop",
+                    "trigger": {"kind": "poll", "interval_ms": 1000},
+                },
+                execution_profile="script_pipeline",
+                script_name="multi-step-order-pipeline",
+                script_vars={"sku": "ASYNC-1"},
+            )
+            self.assertEqual(sched["execution_profile"], "script_pipeline")
+            self.assertEqual(sched["script_name"], "multi-step-order-pipeline")
 
 
 if __name__ == "__main__":

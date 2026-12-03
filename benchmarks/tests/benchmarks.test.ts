@@ -10,7 +10,11 @@ import {
   renderSpaStateHtml,
 } from '../fixtures/pages.ts';
 import { startFixtureServer, type FixtureServerHandle } from '../fixtures/server.ts';
-import { calibrateServerClock, startBg08ShopServer } from '../gates/bg08.ts';
+import {
+  buildBg08TwoStepPipeline,
+  calibrateServerClock,
+  startBg08ShopServer,
+} from '../gates/bg08.ts';
 import {
   ALL_GATE_IDS,
   BENCHMARK_GATES,
@@ -588,13 +592,25 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg04?.metrics['delta_diff_reduction_pct']?.value).toBeGreaterThanOrEqual(70);
       expect(bg04?.metrics['interactive_recall_pct']?.value).toBe(100);
 
-      // Check BG-08 HybridProtocol trigger latency & speedup
+      // Check BG-08 HybridProtocol trigger latency, speedup & 2-step zero-browser Script Pipeline telemetry
       const bg08 = report.gates.find((g) => g.gateId === 'BG-08');
       expect(bg08).toBeDefined();
       expect(bg08?.status).toBe('PASS');
       expect(bg08?.metrics['hybrid_trigger_p95_ms']?.value).toBeLessThanOrEqual(25);
       expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(10);
       expect(bg08?.metrics['human_payment_handoff_pct']?.value).toBe(100);
+      expect(bg08?.metrics['script_pipeline_latency_ms']?.value).toBeGreaterThan(0);
+      expect(bg08?.metrics['script_pipeline_latency_ms']?.value).toBeLessThanOrEqual(25);
+      expect(bg08?.metrics['script_pipeline_browser_launched']?.value).toBe(0);
+      expect(bg08?.metrics['script_pipeline_browser_launched']?.note).toContain('false');
+      expect(bg08?.metrics['script_pipeline_browser_launched']?.note).toContain('0 Chromium RAM');
+      expect(
+        bg08?.notes.some(
+          (n) =>
+            n.includes('script_pipeline_latency_ms') &&
+            n.includes('script_pipeline_browser_launched=false'),
+        ),
+      ).toBe(true);
 
       // Verify both JSON and Markdown files were written cleanly
       const jsonFile = `${outPrefix}.json`;
@@ -2328,10 +2344,12 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
     }
   });
 
-  test('BG-08 live-daemon mode exercises hybrid_protocol & turbo_browser schedules and verifies WaitingHumanPayment handoff', async () => {
+  test('BG-08 live-daemon mode exercises hybrid_protocol, turbo_browser, and 2-step zero-browser ProtocolPipeline (/v1/hands/script/run)', async () => {
     const activeSchedules = new Map<string, Record<string, unknown>>();
     const observedProfiles: string[] = [];
     let schedSeq = 0;
+    let scriptRunCount = 0;
+    let supportScriptRunEndpoint = true;
 
     const mockDaemon = Bun.serve({
       hostname: '127.0.0.1',
@@ -2352,7 +2370,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
         if (req.method === 'GET' && url.pathname === '/v1/health') {
           return wrap({
             status: 'ok',
-            version: '1.0.2-mock',
+            version: '1.2.0-mock',
             pid: 9999,
             uptime_secs: 10,
             edition: 'community',
@@ -2360,6 +2378,103 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
             total_rss_mb: 90,
             max_ram_mb: 2048,
             socket_path: '/tmp/mock-bg08.sock',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands/script/run') {
+          if (!supportScriptRunEndpoint) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: 'script engine not implemented on legacy daemon',
+                  retryable: false,
+                },
+              }),
+              { status: 404, headers: { 'content-type': 'application/json' } },
+            );
+          }
+
+          scriptRunCount += 1;
+          const body = (await req.json()) as {
+            kind?: string;
+            enclave?: string;
+            vars?: Record<string, string>;
+            materialize_browser_on_handoff?: boolean;
+            pipeline?: {
+              steps?: Array<{ id: string; method?: string; url: string; body?: string }>;
+            };
+          };
+          const steps = body.pipeline?.steps ?? [];
+          expect(steps).toHaveLength(2);
+          const skuVar = body.vars?.['sku'] ?? 'SAHASRA-BG08';
+          const qtyVar = body.vars?.['qty'] ?? '1';
+
+          const t0 = performance.now();
+          const s1Url = steps[0]!.url.replace('{{sku}}', encodeURIComponent(skuVar));
+          const s1Start = performance.now();
+          const s1Res = await fetch(s1Url);
+          const s1Json = (await s1Res.json()) as { sku: string; status: string };
+          const s1Ms = Math.max(0.1, Number((performance.now() - s1Start).toFixed(2)));
+
+          const s2Body = (steps[1]!.body ?? '{"sku":"{{sku}}","qty":{{qty}}}')
+            .replace('{{sku}}', s1Json.sku)
+            .replace('{{qty}}', qtyVar);
+          const s2Start = performance.now();
+          const s2Res = await fetch(steps[1]!.url, {
+            method: steps[1]!.method ?? 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: s2Body,
+          });
+          const s2Json = (await s2Res.json()) as { order_id: string; checkout_url: string };
+          const s2Ms = Math.max(0.1, Number((performance.now() - s2Start).toFixed(2)));
+          const totalLatencyMs = Math.max(0.2, Number((performance.now() - t0).toFixed(2)));
+
+          return wrap({
+            run_id: `srun_bg08_${scriptRunCount}`,
+            script_name: null,
+            kind: body.kind ?? 'protocol_pipeline',
+            enclave: body.enclave ?? 'default',
+            ok: true,
+            browser_launched: body.materialize_browser_on_handoff === true,
+            hand_id: null,
+            takeover_token: null,
+            handoff_action: 'handoff_payment',
+            checkout_url: s2Json.checkout_url,
+            order_id: s2Json.order_id,
+            extracted_vars: {
+              sku: s1Json.sku,
+              stock_status: s1Json.status,
+              order_id: s2Json.order_id,
+              checkout_url: s2Json.checkout_url,
+            },
+            steps: [
+              {
+                step_id: steps[0]!.id,
+                method: steps[0]!.method ?? 'GET',
+                url: s1Url,
+                status_code: s1Res.status,
+                ok: s1Res.ok,
+                latency_ms: s1Ms,
+                extracted_keys: ['sku', 'stock_status'],
+              },
+              {
+                step_id: steps[1]!.id,
+                method: steps[1]!.method ?? 'POST',
+                url: steps[1]!.url,
+                status_code: s2Res.status,
+                ok: s2Res.ok,
+                latency_ms: s2Ms,
+                extracted_keys: ['order_id', 'checkout_url'],
+              },
+            ],
+            stdout: null,
+            stderr: null,
+            exit_code: 0,
+            total_latency_ms: totalLatencyMs,
+            error: null,
           });
         }
 
@@ -2451,6 +2566,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
     });
 
     try {
+      // 1. Live daemon supporting POST /v1/hands/script/run
       const report = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-08'],
@@ -2472,9 +2588,47 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       expect(bg08.metrics['clock_offset_ms']?.value).toBe(-2.4);
       expect(bg08.metrics['probe_rtt_ms']?.value).toBeGreaterThan(0);
 
+      // Wave F 2-step zero-browser ProtocolPipeline telemetry
+      expect(scriptRunCount).toBe(3); // 1 warmup + 2 measured rounds
+      expect(bg08.metrics['script_pipeline_latency_ms']?.value).toBeGreaterThan(0);
+      expect(bg08.metrics['script_pipeline_latency_ms']?.samples).toBe(2);
+      expect(bg08.metrics['script_pipeline_browser_launched']?.value).toBe(0);
+      expect(bg08.metrics['script_pipeline_browser_launched']?.note).toContain(
+        'script_pipeline_browser_launched=false',
+      );
+      expect(bg08.metrics['script_pipeline_browser_launched']?.note).toContain('0 Chromium RAM');
+      expect(
+        bg08.notes.some(
+          (n) =>
+            n.includes('script_pipeline_latency_ms') &&
+            n.includes('script_pipeline_browser_launched=false'),
+        ),
+      ).toBe(true);
+
       expect(observedProfiles).toContain('hybrid_protocol');
       expect(observedProfiles).toContain('turbo_browser');
       expect(activeSchedules.size).toBe(0);
+
+      // Verify helper builds clean 2-step spec
+      const helperSpec = buildBg08TwoStepPipeline('http://127.0.0.1:9999');
+      expect(helperSpec.steps.map((s) => s.id)).toEqual(['check_stock', 'create_order']);
+
+      // 2. Graceful degradation when legacy daemon returns HTTP 404 on /v1/hands/script/run
+      supportScriptRunEndpoint = false;
+      const legacyReport = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-08'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+      });
+      const legacyBg08 = legacyReport.gates[0]!;
+      expect(legacyBg08.status).toBe('PASS');
+      expect(legacyBg08.metrics['script_pipeline_latency_ms']).toBeUndefined();
+      expect(legacyBg08.metrics['script_pipeline_browser_launched']).toBeUndefined();
+      expect(
+        legacyBg08.notes.some((n) => n.includes('/v1/hands/script/run') && n.includes('HTTP 404')),
+      ).toBe(true);
     } finally {
       mockDaemon.stop(true);
     }

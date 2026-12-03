@@ -37,6 +37,7 @@ from sahasra_sdk import (
     TakeoverRequestedEvent,
     WebSocketClient,
     async_dispatch_tool_call,
+    async_run_script_tool,
     async_subscribe_events,
     async_subscribe_screencast,
     dispatch_tool_call,
@@ -45,6 +46,7 @@ from sahasra_sdk import (
     get_openai_tool_schemas,
     parse_daemon_event,
     parse_screencast_frame,
+    run_script_tool,
     subscribe_events,
     subscribe_screencast,
 )
@@ -826,7 +828,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
         self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
-        self.assertEqual(len(EXTENDED_TOOL_NAMES), 14)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 15)
         self.assertEqual(
             EXTENDED_TOOL_NAMES,
             (
@@ -844,6 +846,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_config_reload",
                 "sahasra_schedule_list",
                 "sahasra_schedule_create",
+                "sahasra_script_run",
             ),
         )
         self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
@@ -905,7 +908,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             list(READ_ONLY_TOOL_NAMES),
         )
         openai_extended = get_openai_tool_schemas(include_extended=True)
-        self.assertEqual(len(openai_extended), 28)
+        self.assertEqual(len(openai_extended), 29)
         extended_names = [t["function"]["name"] for t in openai_extended]
         for new_tool in (
             "sahasra_engines_matrix",
@@ -917,6 +920,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             "sahasra_config_reload",
             "sahasra_schedule_list",
             "sahasra_schedule_create",
+            "sahasra_script_run",
         ):
             self.assertIn(new_tool, extended_names)
 
@@ -1096,6 +1100,26 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                         "trigger": {"kind": "poll", "interval_ms": 1000},
                         "execution_profile": "hybrid_protocol",
                         "calibrate_server_clock": True,
+                    },
+                ),
+                (
+                    "sahasra_schedule_create",
+                    {
+                        "name": "tool-script-drop",
+                        "url": "https://shop.example/item",
+                        "trigger": {"kind": "poll", "interval_ms": 1000},
+                        "execution_profile": "script_pipeline",
+                        "script_name": "multi-step-order-pipeline",
+                        "script_vars": {"sku": "LIMITED-01"},
+                    },
+                ),
+                (
+                    "sahasra_script_run",
+                    {
+                        "script_name": "multi-step-order-pipeline",
+                        "enclave": "shop",
+                        "vars": {"sku": "LIMITED-01"},
+                        "materialize_browser_on_handoff": False,
                     },
                 ),
             ]
@@ -1281,6 +1305,23 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                         "calibrate_server_clock": True,
                     },
                 ),
+                (
+                    "sahasra_script_run",
+                    {
+                        "kind": "protocol_pipeline",
+                        "pipeline": {
+                            "steps": [
+                                {
+                                    "id": "check_stock",
+                                    "method": "GET",
+                                    "url": "https://shop.example/api/stock",
+                                }
+                            ]
+                        },
+                        "enclave": "shop",
+                        "materialize_browser_on_handoff": False,
+                    },
+                ),
             ]
 
             for tool_name, arguments in calls:
@@ -1326,6 +1367,99 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SahasraApiError) as unknown:
                 await async_dispatch_tool_call(client, "does_not_exist", {})
             self.assertEqual(unknown.exception.code, "INVALID_CONFIG")
+
+    def test_run_script_tool_sync_wrapper_and_validation(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
+            # Keyword arguments form (zero-browser)
+            out_kw = run_script_tool(
+                client,
+                script_name="multi-step-order-pipeline",
+                enclave="shop",
+                vars={"sku": "TOOL-01"},
+                timeout_ms=6000,
+                materialize_browser_on_handoff=False,
+                notify_desktop=False,
+            )
+            self.assertEqual(out_kw["tool"], "sahasra_script_run")
+            self.assertTrue(out_kw["result"]["ok"])
+            self.assertFalse(out_kw["result"]["browser_launched"])
+            self.assertEqual(out_kw["result"]["extracted_vars"]["sku"], "TOOL-01")
+            json.dumps(out_kw)
+
+            # JSON string arguments form + keyword override (payment handoff)
+            out_json = run_script_tool(
+                client,
+                json.dumps(
+                    {
+                        "script_name": "restock-watcher",
+                        "kind": "python",
+                        "enclave": "shop",
+                        "materialize_browser_on_handoff": False,
+                    }
+                ),
+                materialize_browser_on_handoff=True,
+            )
+            self.assertEqual(out_json["tool"], "sahasra_script_run")
+            self.assertTrue(out_json["result"]["browser_launched"])
+            self.assertEqual(out_json["result"]["handoff_action"], "handoff_payment")
+            self.assertEqual(out_json["result"]["hand_id"], "h-script-pay-1")
+
+            # Read-only denial
+            with self.assertRaises(SahasraApiError) as denied:
+                run_script_tool(
+                    client,
+                    script_name="multi-step-order-pipeline",
+                    read_only=True,
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied.exception.http_status, 403)
+
+            # Missing script_name / content / pipeline -> INVALID_CONFIG
+            with self.assertRaises(SahasraApiError) as missing:
+                run_script_tool(client, {"enclave": "shop"})
+            self.assertEqual(missing.exception.code, "INVALID_CONFIG")
+
+            # Invalid kind -> INVALID_CONFIG
+            with self.assertRaises(SahasraApiError) as bad_kind:
+                run_script_tool(
+                    client,
+                    script_name="x",
+                    kind="ruby",
+                )
+            self.assertEqual(bad_kind.exception.code, "INVALID_CONFIG")
+
+    async def test_async_run_script_tool_wrapper(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url, timeout=5.0
+        ) as client:
+            out = await async_run_script_tool(
+                client,
+                kind="protocol_pipeline",
+                pipeline={
+                    "steps": [
+                        {
+                            "id": "s1",
+                            "method": "GET",
+                            "url": "https://shop.example/api/stock",
+                        }
+                    ]
+                },
+                enclave="shop",
+                vars={"sku": "ASYNC-TOOL-1"},
+                materialize_browser_on_handoff=False,
+            )
+            self.assertEqual(out["tool"], "sahasra_script_run")
+            self.assertTrue(out["result"]["ok"])
+            self.assertFalse(out["result"]["browser_launched"])
+            self.assertEqual(out["result"]["extracted_vars"]["sku"], "ASYNC-TOOL-1")
+
+            with self.assertRaises(SahasraApiError) as denied:
+                await async_run_script_tool(
+                    client,
+                    script_name="multi-step-order-pipeline",
+                    read_only=True,
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
 
 
 if __name__ == "__main__":

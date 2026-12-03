@@ -38,6 +38,7 @@ import {
   type DagRunOutcome,
   type DagRunSummary,
   type DeleteHandResponse,
+  type DeleteScriptResponse,
   type DesktopAction,
   type DesktopActionResult,
   type EnclaveIsolationReport,
@@ -52,6 +53,7 @@ import {
   type HealthResponse,
   type HibernateHandRequest,
   type HibernateHandResponse,
+  type HotUpgradeRecoveryReport,
   type HumanInputRequest,
   type HumanInputResponse,
   type HumanKeyInputRequest,
@@ -64,14 +66,19 @@ import {
   type MigrateHandResponse,
   type OtaApplyRequest,
   type OtaApplyResponse,
+  type OtaAutoPolicy,
   type OtaCheckRequest,
   type OtaCheckResponse,
   type OtaRollbackResponse,
   type OtaStageRequest,
   type OtaStageResponse,
   type OtaStatusResponse,
+  type PipelineStepTelemetry,
   type ProtocolActionSpec,
+  type ProtocolPipelineSpec,
+  type ProtocolPipelineStep,
   type ProtocolProbeSpec,
+  type ScheduleExecutionProfile,
   type ScheduleTaskSummary,
   type MigrationReport,
   type MintRbacTokenRequest,
@@ -88,6 +95,13 @@ import {
   type ResumeHandResponse,
   type RunDesktopActionRequest,
   type ScreencastWireFrame,
+  type ScriptHandoffAction,
+  type ScriptKind,
+  type ScriptRecord,
+  type ScriptRunRequest,
+  type ScriptRunResult,
+  type ScriptSource,
+  type ScriptSummary,
   type SemanticAction,
   type ShutdownDaemonRequest,
   type ShutdownDaemonResponse,
@@ -95,6 +109,7 @@ import {
   type StartDagRunRequest,
   type StartEnclaveProxyRequest,
   type SwarmRunStatus,
+  type UpsertScriptRequest,
   type VerifyLicenseRequest,
   type WebSocketFactoryOptions,
 } from '../src/index.ts';
@@ -5593,6 +5608,559 @@ describe('Wave E Schedule Hybrid Extensions & Zero-Disruption OTA / Hot-Reload (
     expect(observed[7]?.body).toEqual({
       config_path: '/etc/sahasra/config.toml',
       enclaves_dir: '/etc/sahasra/enclaves',
+    });
+  });
+});
+
+describe('Wave F Zero-Browser Script Engine, Auto-OTA Policy & Hot-Upgrade Recovery (/v1/scripts*, /v1/hands/script/run, /v1/system/update/policy)', () => {
+  interface ObservedWaveFReq {
+    method: string;
+    pathname: string;
+    rawPath: string;
+    auth: string | null;
+    body: unknown;
+  }
+
+  let waveFServer: Bun.Server<unknown>;
+  let waveFBaseUrl = '';
+  let observed: ObservedWaveFReq[] = [];
+  let listWrapped = false;
+  let storedPolicy: OtaAutoPolicy = {
+    enabled: false,
+    check_interval_secs: 3600,
+    auto_stage: true,
+    auto_apply_when_idle: false,
+    channel: 'stable',
+    manifest_url: null,
+    require_ed25519_signature: true,
+  };
+
+  const sampleSteps: ProtocolPipelineStep[] = [
+    {
+      id: 'fetch_session',
+      name: 'Fetch Session',
+      method: 'GET',
+      url: 'https://shop.example/api/session',
+      expected_status_min: 200,
+      expected_status_max: 299,
+      extract: { csrf_token: 'data.csrf_token' },
+      respect_etag: true,
+    },
+    {
+      id: 'create_order',
+      name: 'Create Order',
+      method: 'POST',
+      url: 'https://shop.example/api/orders',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-CSRF-Token': '{{csrf_token}}',
+        'X-Signature': '{{hmac_sha256:SHOP_SIGN_KEY:POST:/api/orders}}',
+        'X-Timestamp': '{{unix_ms}}',
+        'X-Idempotency-Key': '{{uuid}}',
+      },
+      body: '{"sku":"{{sku}}","qty":{{qty}}}',
+      expected_status_min: 200,
+      expected_status_max: 299,
+      extract: { order_id: 'data.order_id', checkout_url: 'data.checkout_url' },
+    },
+  ];
+
+  const samplePipeline: ProtocolPipelineSpec = {
+    name: 'order-drop-pipeline',
+    description: 'Zero-browser 2-step stock + order pipeline',
+    enclave: 'shop',
+    vars: { sku: 'LIMITED-01', qty: '1' },
+    headers: { Accept: 'application/json' },
+    steps: sampleSteps,
+    handoff_action: 'handoff_payment',
+    checkout_url_template: '{{checkout_url}}',
+    order_id_template: '{{order_id}}',
+  };
+
+  beforeAll(() => {
+    waveFServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        let parsedBody: unknown = undefined;
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+          const text = await req.text();
+          if (text.trim().length > 0) {
+            parsedBody = JSON.parse(text) as unknown;
+          }
+        }
+        observed.push({
+          method: req.method,
+          pathname: url.pathname,
+          rawPath: `${url.pathname}${url.search}`,
+          auth: req.headers.get('authorization'),
+          body: parsedBody,
+        });
+
+        const wrap = <T>(data: T, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_wave_f', daemon_version: '1.2.0' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (req.method === 'GET' && url.pathname === '/v1/scripts') {
+          const summaries: ScriptSummary[] = [
+            {
+              name: 'multi-step-order-pipeline',
+              kind: 'protocol_pipeline',
+              description: '3-step signed order pipeline',
+              source: 'disk',
+              tags: ['shop', 'zero-browser'],
+              path: '/Users/test/.sahasra/scripts/multi-step-order-pipeline.toml',
+              sha256: 'c'.repeat(64),
+              step_count: 3,
+              updated_at: '2026-12-03T09:00:00Z',
+            },
+            {
+              name: 'restock-watcher',
+              kind: 'python',
+              description: 'Zero-dependency Python restock monitor',
+              source: 'api',
+              tags: ['watcher'],
+              updated_at: '2026-12-03T09:01:00Z',
+            },
+          ];
+          return wrap(listWrapped ? { scripts: summaries } : summaries);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/scripts') {
+          const body = (parsedBody ?? {}) as UpsertScriptRequest;
+          const record: ScriptRecord = {
+            name: body.name,
+            kind: body.kind,
+            description: body.description ?? null,
+            source: 'api',
+            content: body.content ?? null,
+            pipeline: body.pipeline ?? null,
+            tags: body.tags ?? [],
+            path: `/Users/test/.sahasra/scripts/${body.name}.toml`,
+            sha256: 'd'.repeat(64),
+            created_at: '2026-12-03T09:00:00Z',
+            updated_at: '2026-12-03T09:02:00Z',
+          };
+          return wrap(record, 201);
+        }
+
+        if (url.pathname.startsWith('/v1/scripts/')) {
+          const scriptName = decodeURIComponent(url.pathname.slice('/v1/scripts/'.length));
+          if (scriptName === 'missing-script') {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: `Script "${scriptName}" not found`,
+                  retryable: false,
+                },
+                meta: { request_id: 'req_script_404' },
+              }),
+              { status: 404, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (req.method === 'GET') {
+            const record: ScriptRecord = {
+              name: scriptName,
+              kind: 'protocol_pipeline',
+              description: 'Loaded from registry',
+              source: 'disk',
+              content: null,
+              pipeline: samplePipeline,
+              tags: ['shop'],
+              created_at: '2026-12-03T09:00:00Z',
+              updated_at: '2026-12-03T09:02:00Z',
+            };
+            return wrap(record);
+          }
+          if (req.method === 'DELETE') {
+            const resp: DeleteScriptResponse = {
+              name: scriptName,
+              deleted: true,
+            };
+            return wrap(resp);
+          }
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands/script/run') {
+          const body = (parsedBody ?? {}) as ScriptRunRequest;
+          if (body.script_name === 'blocked-script') {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'POLICY_DENIED',
+                  message: 'Script execution denied by Enclave policy',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_script_403' },
+              }),
+              { status: 403, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          const materialize = body.materialize_browser_on_handoff === true;
+          const stepTelemetry: PipelineStepTelemetry[] = [
+            {
+              step_id: 'fetch_session',
+              name: 'Fetch Session',
+              method: 'GET',
+              url: 'https://shop.example/api/session',
+              status_code: 200,
+              ok: true,
+              latency_ms: 1.4,
+              extracted_keys: ['csrf_token'],
+              etag_hit: false,
+              halted_for_verification: false,
+              error: null,
+            },
+            {
+              step_id: 'create_order',
+              name: 'Create Order',
+              method: 'POST',
+              url: 'https://shop.example/api/orders',
+              status_code: 201,
+              ok: true,
+              latency_ms: 2.3,
+              extracted_keys: ['order_id', 'checkout_url'],
+              etag_hit: false,
+              halted_for_verification: false,
+              error: null,
+            },
+          ];
+          const handoffAction: ScriptHandoffAction = materialize ? 'handoff_payment' : 'done';
+          const result: ScriptRunResult = {
+            run_id: 'srun_01JWF',
+            script_name: body.script_name ?? null,
+            kind: (body.kind ?? 'protocol_pipeline') as ScriptKind,
+            enclave: body.enclave ?? 'default',
+            ok: true,
+            browser_launched: materialize,
+            hand_id: materialize ? 'h-pay-wf-1' : null,
+            takeover_token: materialize ? 'tok-wf-pay-1' : null,
+            handoff_action: handoffAction,
+            checkout_url: 'https://shop.example/checkout/pay?order_id=ORD-WF-100',
+            order_id: 'ORD-WF-100',
+            extracted_vars: {
+              csrf_token: 'csrf_abc',
+              order_id: 'ORD-WF-100',
+              checkout_url: 'https://shop.example/checkout/pay?order_id=ORD-WF-100',
+              ...(body.vars ?? {}),
+            },
+            steps: stepTelemetry,
+            stdout: '{"action":"handoff_payment","order_id":"ORD-WF-100"}',
+            stderr: '',
+            exit_code: 0,
+            total_latency_ms: 3.7,
+            error: null,
+          };
+          return wrap(result);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/system/update/policy') {
+          return wrap(storedPolicy);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/update/policy') {
+          storedPolicy = (parsedBody ?? storedPolicy) as OtaAutoPolicy;
+          return wrap(storedPolicy);
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/system/update/status') {
+          const recovery: HotUpgradeRecoveryReport = {
+            recovered: true,
+            from_version: '1.1.0',
+            to_version: '1.2.0',
+            hands_restored: 3,
+            hands_failed: 0,
+            schedules_restored: 2,
+            recovered_at: '2026-12-03T08:59:58Z',
+          };
+          const status: OtaStatusResponse = {
+            current_version: '1.2.0',
+            channel: 'stable',
+            state: 'idle',
+            last_recovery: recovery,
+          };
+          return wrap(status);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/system/reload') {
+          const resp: ConfigReloadResponse = {
+            reloaded: true,
+            enclaves_loaded: 4,
+            scripts_loaded: 6,
+            changed_keys: ['scripts.dir'],
+            warnings: [],
+            reloaded_at: '2026-12-03T09:05:00Z',
+          };
+          return wrap(resp);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/schedules') {
+          const body = (parsedBody ?? {}) as CreateScheduleRequest;
+          const summary: ScheduleTaskSummary = {
+            schedule_id: 'sched_script_01',
+            name: body.name,
+            enclave: body.enclave ?? 'default',
+            url: body.url,
+            state: 'waiting_human_payment',
+            trigger: body.trigger,
+            handoff_mode: body.handoff_mode ?? 'wait_for_human_payment',
+            attempts: 1,
+            notify_desktop: body.notify_desktop ?? true,
+            execution_profile: body.execution_profile ?? 'script_pipeline',
+            script_name: body.script_name ?? null,
+            order_id: 'ORD-WF-100',
+            checkout_url: 'https://shop.example/checkout/pay?order_id=ORD-WF-100',
+            created_at: '2026-12-03T09:00:00Z',
+            updated_at: '2026-12-03T09:00:01Z',
+          };
+          return wrap(summary, 201);
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: {
+              code: 'PROTOCOL_ERROR',
+              message: `Unhandled ${req.method} ${url.pathname}`,
+              retryable: false,
+            },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    waveFBaseUrl = `http://127.0.0.1:${waveFServer.port}`;
+  });
+
+  afterAll(() => {
+    waveFServer.stop(true);
+  });
+
+  beforeEach(() => {
+    observed = [];
+    listWrapped = false;
+  });
+
+  test('script registry CRUD (listScripts, saveScript, getScript, deleteScript) handles encoding, wrapped collections, and errors', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveFBaseUrl,
+      bearerToken: 'wave-f-token',
+    });
+
+    // 1. listScripts (array response)
+    const scripts = await client.listScripts();
+    expect(scripts).toHaveLength(2);
+    const firstSource: ScriptSource | (string & {}) | undefined = scripts[0]?.source;
+    expect(firstSource).toBe('disk');
+    expect(scripts[0]?.kind).toBe('protocol_pipeline');
+    expect(scripts[1]?.kind).toBe('python');
+
+    // 2. listScripts ({ scripts: [...] } wrapped response)
+    listWrapped = true;
+    const wrappedScripts = await client.listScripts();
+    expect(wrappedScripts).toHaveLength(2);
+
+    // 3. saveScript
+    const saved = await client.saveScript({
+      name: 'order/drop v1',
+      kind: 'protocol_pipeline',
+      description: 'Declarative zero-browser drop pipeline',
+      pipeline: samplePipeline,
+      tags: ['shop', 'hmac'],
+    });
+    expect(saved.name).toBe('order/drop v1');
+    expect(saved.kind).toBe('protocol_pipeline');
+    expect(saved.pipeline?.steps).toHaveLength(2);
+
+    // 4. getScript (URL-encoded script name with slash + space)
+    const fetched = await client.getScript('order/drop v1');
+    expect(fetched.name).toBe('order/drop v1');
+    expect(fetched.pipeline?.handoff_action).toBe('handoff_payment');
+
+    // 5. deleteScript (URL-encoded script name)
+    const deleted = await client.deleteScript('order/drop v1');
+    expect(deleted).toEqual({ name: 'order/drop v1', deleted: true });
+
+    // 6. Error propagation (404 on missing script) & empty name validation
+    try {
+      await client.getScript('missing-script');
+      throw new Error('Expected 404 for missing-script');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+        expect(err.requestId).toBe('req_script_404');
+      }
+    }
+
+    try {
+      await client.deleteScript('');
+      throw new Error('Expected INVALID_CONFIG on empty script name');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_CONFIG');
+      }
+    }
+
+    expect(observed.map((r) => `${r.method} ${r.rawPath}`)).toEqual([
+      'GET /v1/scripts',
+      'GET /v1/scripts',
+      'POST /v1/scripts',
+      'GET /v1/scripts/order%2Fdrop%20v1',
+      'DELETE /v1/scripts/order%2Fdrop%20v1',
+      'GET /v1/scripts/missing-script',
+    ]);
+    expect(observed.every((r) => r.auth === 'Bearer wave-f-token')).toBe(true);
+  });
+
+  test('runScript executes zero-browser pipeline & payment handoff modes and propagates policy errors', async () => {
+    const client = new SahasraClient({
+      baseUrl: waveFBaseUrl,
+      bearerToken: 'wave-f-run-token',
+    });
+
+    // Zero-browser mode (browser_launched === false)
+    const zeroBrowserRun = await client.runScript({
+      kind: 'protocol_pipeline',
+      pipeline: samplePipeline,
+      enclave: 'shop',
+      vars: { sku: 'LIMITED-99' },
+      timeout_ms: 8000,
+      materialize_browser_on_handoff: false,
+      notify_desktop: false,
+    });
+    expect(zeroBrowserRun.ok).toBe(true);
+    expect(zeroBrowserRun.browser_launched).toBe(false);
+    expect(zeroBrowserRun.hand_id).toBeNull();
+    expect(zeroBrowserRun.handoff_action).toBe('done');
+    expect(zeroBrowserRun.order_id).toBe('ORD-WF-100');
+    expect(zeroBrowserRun.extracted_vars['sku']).toBe('LIMITED-99');
+    expect(zeroBrowserRun.steps).toHaveLength(2);
+    expect(zeroBrowserRun.total_latency_ms).toBe(3.7);
+
+    // Materialize browser on payment handoff
+    const handoffRun = await client.runScript({
+      script_name: 'multi-step-order-pipeline',
+      enclave: 'shop',
+      source_hand_id: 'h-session-1',
+      materialize_browser_on_handoff: true,
+      notify_desktop: true,
+    });
+    expect(handoffRun.ok).toBe(true);
+    expect(handoffRun.browser_launched).toBe(true);
+    expect(handoffRun.hand_id).toBe('h-pay-wf-1');
+    expect(handoffRun.takeover_token).toBe('tok-wf-pay-1');
+    expect(handoffRun.handoff_action).toBe('handoff_payment');
+    expect(handoffRun.checkout_url).toBe('https://shop.example/checkout/pay?order_id=ORD-WF-100');
+
+    // Policy error propagation
+    try {
+      await client.runScript({ script_name: 'blocked-script', enclave: 'strict' });
+      throw new Error('Expected 403 POLICY_DENIED');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('POLICY_DENIED');
+        expect(err.httpStatus).toBe(403);
+        expect(err.requestId).toBe('req_script_403');
+      }
+    }
+
+    expect(observed.map((r) => `${r.method} ${r.pathname}`)).toEqual([
+      'POST /v1/hands/script/run',
+      'POST /v1/hands/script/run',
+      'POST /v1/hands/script/run',
+    ]);
+  });
+
+  test('Auto-OTA policy (getUpdatePolicy, setUpdatePolicy), hot-upgrade last_recovery, scripts_loaded reload, and script_pipeline schedule', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveFBaseUrl,
+      bearerToken: 'wave-f-ota-token',
+    });
+
+    // 1. GET /v1/system/update/policy
+    const initialPolicy = await client.getUpdatePolicy();
+    expect(initialPolicy.enabled).toBe(false);
+    expect(initialPolicy.require_ed25519_signature).toBe(true);
+
+    // 2. POST /v1/system/update/policy
+    const nextPolicy: OtaAutoPolicy = {
+      enabled: true,
+      check_interval_secs: 1800,
+      auto_stage: true,
+      auto_apply_when_idle: true,
+      channel: 'beta',
+      manifest_url: 'https://releases.sahasra.dev/beta/ota-manifest.json',
+      require_ed25519_signature: true,
+    };
+    const updatedPolicy = await client.setUpdatePolicy(nextPolicy);
+    expect(updatedPolicy).toEqual(nextPolicy);
+
+    // 3. GET /v1/system/update/status with last_recovery
+    const status = await client.getUpdateStatus();
+    expect(status.current_version).toBe('1.2.0');
+    expect(status.last_recovery?.recovered).toBe(true);
+    expect(status.last_recovery?.from_version).toBe('1.1.0');
+    expect(status.last_recovery?.to_version).toBe('1.2.0');
+    expect(status.last_recovery?.hands_restored).toBe(3);
+    expect(status.last_recovery?.hands_failed).toBe(0);
+    expect(status.last_recovery?.schedules_restored).toBe(2);
+
+    // 4. POST /v1/system/reload with scripts_loaded
+    const reloaded = await client.reloadConfig({});
+    expect(reloaded.reloaded).toBe(true);
+    expect(reloaded.enclaves_loaded).toBe(4);
+    expect(reloaded.scripts_loaded).toBe(6);
+
+    // 5. POST /v1/schedules with script_pipeline profile
+    const profile: ScheduleExecutionProfile = 'script_pipeline';
+    const sched = await client.createSchedule({
+      name: 'script-pipeline-drop',
+      enclave: 'shop',
+      url: 'https://shop.example/drop',
+      trigger: { kind: 'at', run_at: '2026-12-03T10:00:00+08:00', prewarm_secs: 15 },
+      execution_profile: profile,
+      script_name: 'multi-step-order-pipeline',
+      script_pipeline: samplePipeline,
+      script_vars: { sku: 'LIMITED-01', qty: '1' },
+    });
+    expect(sched.execution_profile).toBe('script_pipeline');
+    expect(sched.script_name).toBe('multi-step-order-pipeline');
+    expect(sched.order_id).toBe('ORD-WF-100');
+
+    expect(observed.map((r) => `${r.method} ${r.pathname}`)).toEqual([
+      'GET /v1/system/update/policy',
+      'POST /v1/system/update/policy',
+      'GET /v1/system/update/status',
+      'POST /v1/system/reload',
+      'POST /v1/schedules',
+    ]);
+    expect(observed[4]?.body).toEqual({
+      name: 'script-pipeline-drop',
+      enclave: 'shop',
+      url: 'https://shop.example/drop',
+      trigger: { kind: 'at', run_at: '2026-12-03T10:00:00+08:00', prewarm_secs: 15 },
+      execution_profile: 'script_pipeline',
+      script_name: 'multi-step-order-pipeline',
+      script_pipeline: samplePipeline,
+      script_vars: { sku: 'LIMITED-01', qty: '1' },
     });
   });
 });

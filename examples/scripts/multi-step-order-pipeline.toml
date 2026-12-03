@@ -1,0 +1,123 @@
+# Sahasra Zero-Browser 3-Step ProtocolPipeline Example
+#
+# Demonstrates the Zero-Browser First paradigm:
+#   1. Runs 3 chained authenticated HTTP steps directly inside `sahasrad`
+#      (0 Chromium processes, 0 MiB browser RAM) using Vault Cookie Bridge
+#      cookies and Enclave `NetPolicyGuard`.
+#   2. Signs state-changing requests with `{{hmac_sha256:SHOP_SIGN_KEY:...}}`
+#      resolved exclusively from the Enclave Vault (never hardcoded, auto-redacted
+#      from logs/telemetry), plus `{{unix_ms}}` and `{{uuid}}` idempotency keys.
+#   3. Materializes a Full Chromium Hand ONLY at the final `handoff_payment`
+#      step so the human reviews the reserved order and completes payment locally.
+#
+# Usage:
+#   # Register in `~/.sahasra/scripts/` or via API (`POST /v1/scripts`):
+#   sahasra script save multi-step-order-pipeline --file examples/scripts/multi-step-order-pipeline.toml
+#
+#   # Run on demand (`POST /v1/hands/script/run`):
+#   sahasra script run multi-step-order-pipeline --enclave shop --var sku=SAHASRA-LIMITED-01 --var qty=1
+#
+# Compliance & Safety Guarantees:
+#   - Never bypasses CAPTCHAs, sliders, or anti-bot verification; any HTTP 403,
+#     challenge header, or guard keyword immediately halts with `halt_verification`.
+#   - Respects HTTP 429 / 503 `Retry-After` headers.
+#   - Never stores raw payment credentials or auto-submits payment confirmation.
+
+name = "multi-step-order-pipeline"
+description = "Zero-browser 3-step authenticated order reservation pipeline (fetch_session -> reserve_item with HMAC-SHA256 -> create_order -> browser payment handoff)"
+enclave = "shop"
+handoff_action = "handoff_payment"
+checkout_url_template = "{{checkout_url}}"
+order_id_template = "{{order_id}}"
+checkout_url_var = "checkout_url"
+order_id_var = "order_id"
+respect_retry_after = true
+timeout_ms = 10000
+captcha_guard_keywords = [
+  "captcha",
+  "recaptcha",
+  "hcaptcha",
+  "turnstile",
+  "verify you are human",
+  "robot check",
+  "验证码",
+  "滑块",
+  "人机验证",
+  "安全验证",
+]
+
+[vars]
+base_url = "https://shop.example"
+sku = "SAHASRA-LIMITED-01"
+qty = "1"
+
+[headers]
+Accept = "application/json"
+X-Requested-With = "SahasraScriptPipeline"
+
+# ------------------------------------------------------------------------------
+# Step 1: Fetch authenticated session context and CSRF nonce (supports ETag/304)
+# ------------------------------------------------------------------------------
+[[steps]]
+id = "fetch_session"
+name = "Fetch session context and CSRF nonce"
+method = "GET"
+url = "{{base_url}}/api/v1/session"
+expected_status_min = 200
+expected_status_max = 299
+respect_etag = true
+timeout_ms = 3000
+
+[steps.extract]
+csrf_token = "data.csrf_token"
+session_id = "data.session_id"
+
+# ------------------------------------------------------------------------------
+# Step 2: Reserve SKU using HMAC-SHA256 signature + unix_ms + UUID idempotency
+# ------------------------------------------------------------------------------
+[[steps]]
+id = "reserve_item"
+name = "Reserve inventory slot with HMAC-SHA256 signature"
+method = "POST"
+url = "{{base_url}}/api/v1/inventory/reserve"
+expected_status_min = 200
+expected_status_max = 299
+absent_contains = "sold_out"
+timeout_ms = 3000
+body = '{"sku":"{{sku}}","qty":{{qty}},"session_id":"{{session_id}}","nonce":"{{uuid}}","timestamp_ms":{{unix_ms}}}'
+
+[steps.headers]
+Content-Type = "application/json"
+X-CSRF-Token = "{{csrf_token}}"
+X-Request-Timestamp = "{{unix_ms}}"
+X-Idempotency-Key = "{{uuid}}"
+# SHOP_SIGN_KEY is pulled from the governing Enclave Vault and auto-redacted.
+X-Signature = "{{hmac_sha256:SHOP_SIGN_KEY:POST:/api/v1/inventory/reserve}}"
+
+[steps.extract]
+reservation_id = "data.reservation_id"
+reservation_token = "data.reservation_token"
+
+# ------------------------------------------------------------------------------
+# Step 3: Create pending order and extract order_id & checkout_url for handoff
+# ------------------------------------------------------------------------------
+[[steps]]
+id = "create_order"
+name = "Create pending order and hand off checkout_url to human payment review"
+method = "POST"
+url = "{{base_url}}/api/v1/orders"
+expected_status_min = 200
+expected_status_max = 299
+timeout_ms = 4000
+body = '{"reservation_id":"{{reservation_id}}","reservation_token":"{{reservation_token}}","sku":"{{sku}}","qty":{{qty}},"idempotency_key":"{{uuid}}"}'
+
+[steps.headers]
+Content-Type = "application/json"
+X-CSRF-Token = "{{csrf_token}}"
+X-Request-Timestamp = "{{unix_ms}}"
+X-Idempotency-Key = "{{uuid}}"
+X-Signature = "{{hmac_sha256:SHOP_SIGN_KEY:POST:/api/v1/orders}}"
+
+[steps.extract]
+order_id = "data.order_id"
+checkout_url = "data.checkout_url"
