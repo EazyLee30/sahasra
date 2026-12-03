@@ -764,6 +764,9 @@ pub enum ScheduleExecutionProfileDto {
     /// Protocol-level probe/action paired with zero-restart browser payment handoff.
     #[serde(alias = "hybrid")]
     HybridProtocol,
+    /// Zero-browser script or protocol pipeline execution with optional human payment handoff.
+    #[serde(alias = "script")]
+    ScriptPipeline,
 }
 
 impl ScheduleExecutionProfileDto {
@@ -773,6 +776,7 @@ impl ScheduleExecutionProfileDto {
             Self::StandardBrowser => "standard_browser",
             Self::TurboBrowser => "turbo_browser",
             Self::HybridProtocol => "hybrid_protocol",
+            Self::ScriptPipeline => "script_pipeline",
         }
     }
 }
@@ -822,7 +826,7 @@ pub struct ProtocolActionDto {
 }
 
 /// Request payload for `POST /v1/schedules`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CreateScheduleRequestDto {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -847,6 +851,12 @@ pub struct CreateScheduleRequestDto {
     pub protocol_probe: Option<ProtocolProbeDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol_action: Option<ProtocolActionDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_pipeline: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub script_vars: BTreeMap<String, String>,
 }
 
 fn default_handoff_mode() -> String {
@@ -939,6 +949,63 @@ impl fmt::Display for OtaChannelDto {
     }
 }
 
+/// Post-upgrade session recovery report nested inside [`OtaStatusResponse`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HotUpgradeRecoveryReport {
+    #[serde(default)]
+    pub recovered: bool,
+    #[serde(default)]
+    pub from_version: String,
+    #[serde(default)]
+    pub to_version: String,
+    #[serde(default)]
+    pub hands_restored: usize,
+    #[serde(default)]
+    pub hands_failed: usize,
+    #[serde(default)]
+    pub schedules_restored: usize,
+    #[serde(default)]
+    pub recovered_at: String,
+}
+
+const fn default_ota_check_interval_secs() -> u64 {
+    3_600
+}
+
+/// Auto-OTA background update policy returned by and posted to `/v1/system/update/policy`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct OtaAutoPolicy {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_ota_check_interval_secs")]
+    pub check_interval_secs: u64,
+    #[serde(default)]
+    pub auto_stage: bool,
+    #[serde(default)]
+    pub auto_apply_when_idle: bool,
+    #[serde(default)]
+    pub channel: OtaChannelDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub require_ed25519_signature: bool,
+}
+
+impl Default for OtaAutoPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            check_interval_secs: default_ota_check_interval_secs(),
+            auto_stage: false,
+            auto_apply_when_idle: false,
+            channel: OtaChannelDto::Stable,
+            manifest_url: None,
+            require_ed25519_signature: true,
+        }
+    }
+}
+
 /// Response payload returned by `GET /v1/system/update/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct OtaStatusResponse {
@@ -974,6 +1041,8 @@ pub struct OtaStatusResponse {
     pub last_error: Option<String>,
     #[serde(default)]
     pub hot_reloads_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_recovery: Option<HotUpgradeRecoveryReport>,
 }
 
 /// Request payload for `POST /v1/system/update/check`.
@@ -1142,6 +1211,189 @@ pub struct ConfigReloadResponse {
     pub active_hands_preserved: usize,
     #[serde(default)]
     pub reloaded_at: String,
+    #[serde(default)]
+    pub scripts_loaded: usize,
+}
+
+/// Script engine runtime kind supported by `/v1/scripts` and `POST /v1/hands/script/run`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptKindDto {
+    /// Zero-browser declarative HTTP/TLS protocol pipeline (`protocol_pipeline`).
+    #[default]
+    #[serde(alias = "pipeline")]
+    ProtocolPipeline,
+    /// Local Python 3 script (`python`).
+    Python,
+    /// Local Bun runtime script (`bun`).
+    Bun,
+    /// Local Node.js runtime script (`node`).
+    Node,
+    /// Local POSIX shell script (`shell`).
+    Shell,
+}
+
+impl ScriptKindDto {
+    /// Returns the canonical snake_case wire script kind identifier.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ProtocolPipeline => "protocol_pipeline",
+            Self::Python => "python",
+            Self::Bun => "bun",
+            Self::Node => "node",
+            Self::Shell => "shell",
+        }
+    }
+}
+
+impl fmt::Display for ScriptKindDto {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Compact script catalog entry returned by `GET /v1/scripts`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptSummary {
+    pub name: String,
+    pub kind: ScriptKindDto,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub hot_reloaded: bool,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+}
+
+/// Full script record returned by `GET /v1/scripts/{name}` and `POST /v1/scripts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScriptRecord {
+    pub name: String,
+    pub kind: ScriptKindDto,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<serde_json::Value>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+/// Request payload for `POST /v1/scripts`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UpsertScriptRequest {
+    pub name: String,
+    pub kind: ScriptKindDto,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+}
+
+/// Response payload returned by `DELETE /v1/scripts/{name}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteScriptResponse {
+    pub name: String,
+    pub deleted: bool,
+}
+
+/// Request payload for `POST /v1/hands/script/run`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ScriptRunRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ScriptKindDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pipeline: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclave: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_hand_id: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub materialize_browser_on_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_desktop: Option<bool>,
+}
+
+/// Per-step execution telemetry nested inside [`ScriptRunResult`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptStepResult {
+    pub name: String,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default)]
+    pub latency_ms: u64,
+    #[serde(default)]
+    pub extracted_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Execution result payload returned by `POST /v1/hands/script/run`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRunResult {
+    pub run_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
+    pub kind: ScriptKindDto,
+    #[serde(default)]
+    pub enclave: String,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub browser_launched: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeover_token: Option<String>,
+    #[serde(default)]
+    pub handoff_action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default)]
+    pub extracted_vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub steps: Vec<ScriptStepResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub total_latency_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Request payload for `POST /v1/fleet/plan`.
@@ -1596,6 +1848,44 @@ impl DaemonClient {
         req: &ConfigReloadRequest,
     ) -> Result<ConfigReloadResponse, CliError> {
         self.post("/v1/system/reload", req).await
+    }
+
+    /// `GET /v1/system/update/policy`
+    pub async fn ota_get_policy(&self) -> Result<OtaAutoPolicy, CliError> {
+        self.get("/v1/system/update/policy").await
+    }
+
+    /// `POST /v1/system/update/policy`
+    pub async fn ota_set_policy(&self, policy: &OtaAutoPolicy) -> Result<OtaAutoPolicy, CliError> {
+        self.post("/v1/system/update/policy", policy).await
+    }
+
+    /// `GET /v1/scripts`
+    pub async fn list_scripts(&self) -> Result<Vec<ScriptSummary>, CliError> {
+        self.get("/v1/scripts").await
+    }
+
+    /// `GET /v1/scripts/{name}`
+    pub async fn get_script(&self, name: &str) -> Result<ScriptRecord, CliError> {
+        let path = format!("/v1/scripts/{}", encode_uri_component(name));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/scripts`
+    pub async fn save_script(&self, req: &UpsertScriptRequest) -> Result<ScriptRecord, CliError> {
+        self.post("/v1/scripts", req).await
+    }
+
+    /// `DELETE /v1/scripts/{name}`
+    pub async fn delete_script(&self, name: &str) -> Result<DeleteScriptResponse, CliError> {
+        let path = format!("/v1/scripts/{}", encode_uri_component(name));
+        self.request::<(), DeleteScriptResponse>(Method::DELETE, &path, None)
+            .await
+    }
+
+    /// `POST /v1/hands/script/run`
+    pub async fn run_script(&self, req: &ScriptRunRequest) -> Result<ScriptRunResult, CliError> {
+        self.post("/v1/hands/script/run", req).await
     }
 
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
@@ -2587,6 +2877,9 @@ mod tests {
                 expected_status_min: Some(200),
                 expected_status_max: Some(299),
             }),
+            script_name: None,
+            script_pipeline: None,
+            script_vars: BTreeMap::new(),
         };
         let schedule_json = serde_json::to_string(&schedule_req).unwrap();
         assert_eq!(
@@ -2658,6 +2951,7 @@ mod tests {
             last_checked_at: Some("2026-12-03T07:00:00Z".to_owned()),
             last_error: None,
             hot_reloads_count: 2,
+            last_recovery: None,
         };
         assert_eq!(
             serde_json::from_str::<OtaStatusResponse>(&serde_json::to_string(&ota_status).unwrap())
@@ -2799,6 +3093,7 @@ mod tests {
             reload_count: 3,
             active_hands_preserved: 5,
             reloaded_at: "2026-12-03T07:30:00Z".to_owned(),
+            scripts_loaded: 6,
         };
         assert_eq!(
             serde_json::from_str::<ConfigReloadResponse>(
@@ -2807,5 +3102,227 @@ mod tests {
             .unwrap(),
             reload_resp
         );
+    }
+
+    #[test]
+    fn script_engine_dtos_roundtrip() {
+        for (kind, expected) in [
+            (ScriptKindDto::ProtocolPipeline, "protocol_pipeline"),
+            (ScriptKindDto::Python, "python"),
+            (ScriptKindDto::Bun, "bun"),
+            (ScriptKindDto::Node, "node"),
+            (ScriptKindDto::Shell, "shell"),
+        ] {
+            assert_eq!(kind.as_str(), expected);
+            assert_eq!(kind.to_string(), expected);
+            let encoded = serde_json::to_string(&kind).unwrap();
+            assert_eq!(encoded, format!("\"{expected}\""));
+            assert_eq!(
+                serde_json::from_str::<ScriptKindDto>(&encoded).unwrap(),
+                kind
+            );
+        }
+
+        let summary = ScriptSummary {
+            name: "flash-checkout".to_owned(),
+            kind: ScriptKindDto::ProtocolPipeline,
+            description: "Zero-browser flash checkout".to_owned(),
+            source: "user".to_owned(),
+            path: Some("/home/u/.sahasra/scripts/flash-checkout.toml".to_owned()),
+            hot_reloaded: true,
+            updated_at: "2026-12-03T08:00:00Z".to_owned(),
+            tags: vec!["checkout".to_owned(), "turbo".to_owned()],
+        };
+        assert_eq!(
+            serde_json::from_str::<ScriptSummary>(&serde_json::to_string(&summary).unwrap())
+                .unwrap(),
+            summary
+        );
+
+        let record = ScriptRecord {
+            name: "flash-checkout".to_owned(),
+            kind: ScriptKindDto::ProtocolPipeline,
+            description: "Zero-browser flash checkout".to_owned(),
+            source: "user".to_owned(),
+            path: Some("/home/u/.sahasra/scripts/flash-checkout.toml".to_owned()),
+            content: None,
+            pipeline: Some(serde_json::json!({
+                "steps": [{ "name": "reserve", "method": "POST", "url": "https://api.shop.example/reserve" }]
+            })),
+            tags: vec!["checkout".to_owned()],
+            updated_at: "2026-12-03T08:00:00Z".to_owned(),
+        };
+        assert_eq!(
+            serde_json::from_str::<ScriptRecord>(&serde_json::to_string(&record).unwrap()).unwrap(),
+            record
+        );
+
+        let upsert = UpsertScriptRequest {
+            name: "py-probe".to_owned(),
+            kind: ScriptKindDto::Python,
+            description: Some("Python stock probe".to_owned()),
+            content: Some("print('ok')".to_owned()),
+            pipeline: None,
+            tags: vec!["probe".to_owned()],
+        };
+        assert_eq!(
+            serde_json::from_str::<UpsertScriptRequest>(&serde_json::to_string(&upsert).unwrap())
+                .unwrap(),
+            upsert
+        );
+
+        let deleted = DeleteScriptResponse {
+            name: "py-probe".to_owned(),
+            deleted: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<DeleteScriptResponse>(&serde_json::to_string(&deleted).unwrap())
+                .unwrap(),
+            deleted
+        );
+    }
+
+    #[test]
+    fn script_run_request_and_result_dtos_roundtrip() {
+        let mut vars = BTreeMap::new();
+        vars.insert("sku".to_owned(), "gpu-5090".to_owned());
+        let run_req = ScriptRunRequest {
+            script_name: Some("flash-checkout".to_owned()),
+            kind: Some(ScriptKindDto::ProtocolPipeline),
+            content: None,
+            pipeline: None,
+            enclave: Some("shop".to_owned()),
+            source_hand_id: Some("h1".to_owned()),
+            vars,
+            timeout_ms: Some(5_000),
+            materialize_browser_on_handoff: Some(true),
+            notify_desktop: Some(false),
+        };
+        assert_eq!(
+            serde_json::from_str::<ScriptRunRequest>(&serde_json::to_string(&run_req).unwrap())
+                .unwrap(),
+            run_req
+        );
+
+        let mut extracted_vars = BTreeMap::new();
+        extracted_vars.insert("order_id".to_owned(), "ord-900".to_owned());
+        let run_output = ScriptRunResult {
+            run_id: "srun-1".to_owned(),
+            script_name: Some("flash-checkout".to_owned()),
+            kind: ScriptKindDto::ProtocolPipeline,
+            enclave: "shop".to_owned(),
+            ok: true,
+            browser_launched: false,
+            hand_id: None,
+            takeover_token: None,
+            handoff_action: "none".to_owned(),
+            checkout_url: Some("https://shop.example/pay/ord-900".to_owned()),
+            order_id: Some("ord-900".to_owned()),
+            extracted_vars,
+            steps: vec![ScriptStepResult {
+                name: "reserve".to_owned(),
+                method: "POST".to_owned(),
+                url: "https://api.shop.example/reserve".to_owned(),
+                status_code: Some(201),
+                latency_ms: 9,
+                extracted_keys: vec!["order_id".to_owned(), "checkout_url".to_owned()],
+                error: None,
+            }],
+            stdout: None,
+            stderr: None,
+            exit_code: None,
+            total_latency_ms: 11,
+            error: None,
+        };
+        assert_eq!(
+            serde_json::from_str::<ScriptRunResult>(&serde_json::to_string(&run_output).unwrap())
+                .unwrap(),
+            run_output
+        );
+    }
+
+    #[test]
+    fn script_schedule_and_ota_policy_recovery_dtos_roundtrip() {
+        assert_eq!(
+            ScheduleExecutionProfileDto::ScriptPipeline.as_str(),
+            "script_pipeline"
+        );
+        assert_eq!(
+            serde_json::from_str::<ScheduleExecutionProfileDto>("\"script\"").unwrap(),
+            ScheduleExecutionProfileDto::ScriptPipeline
+        );
+
+        let mut script_vars = BTreeMap::new();
+        script_vars.insert("sku".to_owned(), "limited-1".to_owned());
+        let sched_req = CreateScheduleRequestDto {
+            name: "script-drop".to_owned(),
+            enclave: Some("shop".to_owned()),
+            url: "https://shop.example/item/1".to_owned(),
+            existing_hand_id: None,
+            trigger: WatchTriggerDto::Poll {
+                interval_ms: 500,
+                max_attempts: Some(10),
+                watch_mode: EngineMode::Eco,
+                condition: WatchConditionDto::Always,
+            },
+            pre_payment_actions: Vec::new(),
+            handoff_mode: "wait_for_human_payment".to_owned(),
+            notify_desktop: true,
+            captcha_guard_keywords: Vec::new(),
+            execution_profile: Some(ScheduleExecutionProfileDto::ScriptPipeline),
+            calibrate_server_clock: Some(true),
+            protocol_probe: None,
+            protocol_action: None,
+            script_name: Some("flash-checkout".to_owned()),
+            script_pipeline: Some(serde_json::json!({ "steps": [] })),
+            script_vars,
+        };
+        assert_eq!(
+            serde_json::from_str::<CreateScheduleRequestDto>(
+                &serde_json::to_string(&sched_req).unwrap()
+            )
+            .unwrap(),
+            sched_req
+        );
+
+        let policy = OtaAutoPolicy {
+            enabled: true,
+            check_interval_secs: 1_800,
+            auto_stage: true,
+            auto_apply_when_idle: true,
+            channel: OtaChannelDto::Beta,
+            manifest_url: Some("https://releases.sahasra.dev/beta.json".to_owned()),
+            require_ed25519_signature: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<OtaAutoPolicy>(&serde_json::to_string(&policy).unwrap())
+                .unwrap(),
+            policy
+        );
+
+        let recovery = HotUpgradeRecoveryReport {
+            recovered: true,
+            from_version: "1.1.0".to_owned(),
+            to_version: "1.2.0".to_owned(),
+            hands_restored: 3,
+            hands_failed: 0,
+            schedules_restored: 2,
+            recovered_at: "2026-12-03T08:30:00Z".to_owned(),
+        };
+        let status = OtaStatusResponse {
+            current_version: "1.2.0".to_owned(),
+            channel: "stable".to_owned(),
+            state: "idle".to_owned(),
+            last_recovery: Some(recovery.clone()),
+            ..OtaStatusResponse::default()
+        };
+        let decoded: OtaStatusResponse =
+            serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+        assert_eq!(decoded.last_recovery, Some(recovery));
+
+        // Legacy reload JSON without `scripts_loaded` defaults cleanly to 0.
+        let legacy_reload: ConfigReloadResponse =
+            serde_json::from_str(r#"{"reloaded":true,"reload_count":1}"#).unwrap();
+        assert_eq!(legacy_reload.scripts_loaded, 0);
     }
 }
