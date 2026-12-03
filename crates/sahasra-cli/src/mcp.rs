@@ -1,5 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 21 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 23 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools + 2 Wave F script engine tools).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -20,7 +20,8 @@ use crate::client::{
     ApiHttpMethod, ApiRequestSpec, ConfigReloadRequest, CreateScheduleRequestDto, DaemonClient,
     DagApproveRequest, DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, OtaApplyRequest,
     OtaChannelDto, OtaCheckRequest, OtaStageRequest, ProtocolActionDto, ProtocolProbeDto,
-    ScheduleExecutionProfileDto, WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
+    ScheduleExecutionProfileDto, ScriptKindDto, ScriptRunRequest, UpsertScriptRequest,
+    WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
 };
 use crate::error::CliError;
 
@@ -57,8 +58,12 @@ pub const PHASE7_TOOL_NAMES: [&str; 5] = [
 /// Canonical names of the 2 Wave E OTA update & hot-reload system MCP tools.
 pub const WAVE_E_TOOL_NAMES: [&str; 2] = ["sahasra_system_update", "sahasra_system_reload"];
 
-/// Canonical names of all 21 Sahasra MCP tools (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E).
-pub const ALL_TOOL_NAMES: [&str; 21] = [
+/// Canonical names of the 2 Wave F script engine MCP tools.
+pub const WAVE_F_TOOL_NAMES: [&str; 2] = ["sahasra_script_run", "sahasra_script_manage"];
+
+/// Canonical names of all 23 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F).
+pub const ALL_TOOL_NAMES: [&str; 23] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -80,6 +85,8 @@ pub const ALL_TOOL_NAMES: [&str; 21] = [
     "sahasra_schedule_watch",
     "sahasra_system_update",
     "sahasra_system_reload",
+    "sahasra_script_run",
+    "sahasra_script_manage",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -359,6 +366,8 @@ async fn handle_tools_call(
         "sahasra_schedule_watch" => call_sahasra_schedule_watch(&args, config, client).await,
         "sahasra_system_update" => call_sahasra_system_update(&args, client).await,
         "sahasra_system_reload" => call_sahasra_system_reload(&args, client).await,
+        "sahasra_script_run" => call_sahasra_script_run(&args, config, client).await,
+        "sahasra_script_manage" => call_sahasra_script_manage(&args, client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -1403,6 +1412,9 @@ async fn call_sahasra_schedule_watch(
     let calibrate_server_clock = parse_optional_bool(args, "calibrate_server_clock")?;
     let protocol_probe = parse_mcp_protocol_probe(args.get("protocol_probe"))?;
     let protocol_action = parse_mcp_protocol_action(args.get("protocol_action"))?;
+    let script_name = parse_optional_trimmed_str(args, "script_name", None)?;
+    let script_pipeline = parse_optional_json_object(args, "script_pipeline", None)?;
+    let script_vars = parse_mcp_string_map(args.get("script_vars"), "script_vars", None)?;
 
     let req = CreateScheduleRequestDto {
         name,
@@ -1426,6 +1438,9 @@ async fn call_sahasra_schedule_watch(
         calibrate_server_clock,
         protocol_probe,
         protocol_action,
+        script_name,
+        script_pipeline,
+        script_vars,
     };
     let created = client
         .create_schedule(&req)
@@ -1442,7 +1457,7 @@ fn parse_mcp_execution_profile(
     };
     let Some(profile_str) = raw.as_str() else {
         return Err(invalid_arg_error(
-            "`execution_profile` must be one of `standard_browser`, `turbo_browser`, or `hybrid_protocol`",
+            "`execution_profile` must be one of `standard_browser`, `turbo_browser`, `hybrid_protocol`, or `script_pipeline`",
             None,
         ));
     };
@@ -1450,9 +1465,10 @@ fn parse_mcp_execution_profile(
         "standard_browser" | "standard" => Ok(Some(ScheduleExecutionProfileDto::StandardBrowser)),
         "turbo_browser" | "turbo" => Ok(Some(ScheduleExecutionProfileDto::TurboBrowser)),
         "hybrid_protocol" | "hybrid" => Ok(Some(ScheduleExecutionProfileDto::HybridProtocol)),
+        "script_pipeline" | "script" => Ok(Some(ScheduleExecutionProfileDto::ScriptPipeline)),
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `execution_profile` `{other}`; expected `standard_browser`, `turbo_browser`, or `hybrid_protocol`"
+                "invalid `execution_profile` `{other}`; expected `standard_browser`, `turbo_browser`, `hybrid_protocol`, or `script_pipeline`"
             ),
             None,
         )),
@@ -1640,13 +1656,83 @@ async fn call_sahasra_system_update(
                 .map_err(|err| cli_error_to_mcp(&err, None))?;
             serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
         }
+        "policy_get" => {
+            let policy = client
+                .ota_get_policy()
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(policy).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "policy_set" => call_sahasra_system_update_policy_set(args, client).await,
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `action` `{other}`; expected `status`, `check`, `stage`, `apply`, or `rollback`"
+                "invalid `action` `{other}`; expected `status`, `check`, `stage`, `apply`, `rollback`, `policy_get`, or `policy_set`"
             ),
             None,
         )),
     }
+}
+
+async fn call_sahasra_system_update_policy_set(
+    args: &Value,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let enabled = parse_optional_bool(args, "enabled")?;
+    let check_interval_secs = parse_optional_positive_u64(args, "check_interval_secs", None)?;
+    let auto_stage = parse_optional_bool(args, "auto_stage")?;
+    let auto_apply_when_idle = parse_optional_bool(args, "auto_apply_when_idle")?;
+    let channel = parse_mcp_ota_channel(args)?;
+    let manifest_url_override = match args.get("manifest_url") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Some(None)
+            } else {
+                Some(Some(trimmed.to_owned()))
+            }
+        }
+        Some(_) => {
+            return Err(invalid_arg_error(
+                "`manifest_url` must be a string or null",
+                None,
+            ));
+        }
+    };
+    let require_ed25519_signature = parse_optional_bool(args, "require_ed25519_signature")?;
+
+    let mut policy = client
+        .ota_get_policy()
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    if let Some(v) = enabled {
+        policy.enabled = v;
+    }
+    if let Some(secs) = check_interval_secs {
+        policy.check_interval_secs = secs;
+    }
+    if let Some(v) = auto_stage {
+        policy.auto_stage = v;
+    }
+    if let Some(v) = auto_apply_when_idle {
+        policy.auto_apply_when_idle = v;
+    }
+    if let Some(ch) = channel {
+        policy.channel = ch;
+    }
+    if let Some(manifest_opt) = manifest_url_override {
+        policy.manifest_url = manifest_opt;
+    }
+    if let Some(v) = require_ed25519_signature {
+        policy.require_ed25519_signature = v;
+    }
+
+    let updated = client
+        .ota_set_policy(&policy)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(updated).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
 fn parse_mcp_ota_channel(args: &Value) -> Result<Option<OtaChannelDto>, McpToolErrorPayload> {
@@ -1684,6 +1770,246 @@ async fn call_sahasra_system_reload(
         .await
         .map_err(|err| cli_error_to_mcp(&err, None))?;
     serde_json::to_value(resp).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+async fn call_sahasra_script_run(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let enclave =
+        parse_optional_trimmed_str(args, "enclave", None)?.unwrap_or_else(|| "default".to_owned());
+    if !config.is_enclave_allowed(&enclave) {
+        return Err(policy_forbidden_enclave(&enclave, None));
+    }
+
+    let script_name = parse_optional_trimmed_str(args, "script_name", None)?;
+    let kind = parse_mcp_script_kind(args)?;
+    let content = parse_optional_raw_str(args, "content", None)?;
+    let pipeline = parse_optional_json_object(args, "pipeline", None)?;
+    if script_name.is_none() && content.is_none() && pipeline.is_none() {
+        return Err(invalid_arg_error(
+            "`sahasra_script_run` requires at least one of `script_name`, `content`, or `pipeline`",
+            None,
+        ));
+    }
+
+    let source_hand_id = parse_optional_trimmed_str(args, "source_hand_id", None)?;
+    if let Some(hand_id) = source_hand_id.as_deref() {
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    }
+
+    let vars = parse_mcp_string_map(args.get("vars"), "vars", None)?;
+    let timeout_ms = parse_optional_positive_u64(args, "timeout_ms", None)?;
+    let materialize_browser_on_handoff =
+        parse_optional_bool(args, "materialize_browser_on_handoff")?;
+    let notify_desktop = parse_optional_bool(args, "notify_desktop")?;
+
+    let req = ScriptRunRequest {
+        script_name,
+        kind,
+        content,
+        pipeline,
+        enclave: Some(enclave),
+        source_hand_id,
+        vars,
+        timeout_ms,
+        materialize_browser_on_handoff,
+        notify_desktop,
+    };
+    let result = client
+        .run_script(&req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, None))?;
+    serde_json::to_value(result).map_err(|err| internal_mcp_error(&err.to_string(), None))
+}
+
+async fn call_sahasra_script_manage(
+    args: &Value,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let action = required_str(args, "action", None)?
+        .trim()
+        .to_ascii_lowercase();
+    match action.as_str() {
+        "list" => {
+            let scripts = client
+                .list_scripts()
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(scripts).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "get" => {
+            let name = required_str(args, "name", None)?.trim();
+            let record = client
+                .get_script(name)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(record).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "save" => {
+            let name = required_str(args, "name", None)?.trim().to_owned();
+            let kind = parse_mcp_script_kind(args)?.ok_or_else(|| {
+                invalid_arg_error(
+                    "`sahasra_script_manage` with `action: \"save\"` requires `kind` (`protocol_pipeline`, `python`, `bun`, `node`, or `shell`)",
+                    None,
+                )
+            })?;
+            let description = parse_optional_trimmed_str(args, "description", None)?;
+            let content = parse_optional_raw_str(args, "content", None)?;
+            let pipeline = parse_optional_json_object(args, "pipeline", None)?;
+            if content.is_none() && pipeline.is_none() {
+                return Err(invalid_arg_error(
+                    "`sahasra_script_manage` with `action: \"save\"` requires `content` or `pipeline`",
+                    None,
+                ));
+            }
+            let tags = parse_optional_string_array(args, "tags")?;
+            let req = UpsertScriptRequest {
+                name,
+                kind,
+                description,
+                content,
+                pipeline,
+                tags,
+            };
+            let saved = client
+                .save_script(&req)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(saved).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        "delete" => {
+            let name = required_str(args, "name", None)?.trim();
+            let deleted = client
+                .delete_script(name)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, None))?;
+            serde_json::to_value(deleted).map_err(|err| internal_mcp_error(&err.to_string(), None))
+        }
+        other => Err(invalid_arg_error(
+            &format!("invalid `action` `{other}`; expected `list`, `get`, `save`, or `delete`"),
+            None,
+        )),
+    }
+}
+
+fn parse_mcp_script_kind(args: &Value) -> Result<Option<ScriptKindDto>, McpToolErrorPayload> {
+    let Some(raw) = args.get("kind").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(kind_str) = raw.as_str() else {
+        return Err(invalid_arg_error(
+            "`kind` must be one of `protocol_pipeline`, `python`, `bun`, `node`, or `shell`",
+            None,
+        ));
+    };
+    match kind_str.trim().to_ascii_lowercase().as_str() {
+        "protocol_pipeline" | "pipeline" => Ok(Some(ScriptKindDto::ProtocolPipeline)),
+        "python" | "py" => Ok(Some(ScriptKindDto::Python)),
+        "bun" => Ok(Some(ScriptKindDto::Bun)),
+        "node" | "nodejs" => Ok(Some(ScriptKindDto::Node)),
+        "shell" | "sh" => Ok(Some(ScriptKindDto::Shell)),
+        other => Err(invalid_arg_error(
+            &format!(
+                "invalid script `kind` `{other}`; expected `protocol_pipeline`, `python`, `bun`, `node`, or `shell`"
+            ),
+            None,
+        )),
+    }
+}
+
+fn parse_optional_raw_str(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<String>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(invalid_arg_error(
+            &format!("`{field}` must be a string"),
+            hand_id,
+        )),
+    }
+}
+
+fn parse_optional_json_object(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<Value>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) if val.is_object() => Ok(Some(val.clone())),
+        Some(_) => Err(invalid_arg_error(
+            &format!("`{field}` must be a JSON object"),
+            hand_id,
+        )),
+    }
+}
+
+fn parse_optional_string_array(
+    args: &Value,
+    field: &str,
+) -> Result<Vec<String>, McpToolErrorPayload> {
+    let Some(raw) = args.get(field).filter(|v| !v.is_null()) else {
+        return Ok(Vec::new());
+    };
+    let Some(arr) = raw.as_array() else {
+        return Err(invalid_arg_error(
+            &format!("`{field}` must be an array of strings"),
+            None,
+        ));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(s) = item.as_str() else {
+            return Err(invalid_arg_error(
+                &format!("all entries in `{field}` must be strings"),
+                None,
+            ));
+        };
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+fn parse_mcp_string_map(
+    raw: Option<&Value>,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<BTreeMap<String, String>, McpToolErrorPayload> {
+    let mut result = BTreeMap::new();
+    let Some(val) = raw.filter(|v| !v.is_null()) else {
+        return Ok(result);
+    };
+    let Some(map) = val.as_object() else {
+        return Err(invalid_arg_error(
+            &format!("`{field}` must be a JSON object mapping keys to string values"),
+            hand_id,
+        ));
+    };
+    for (key, value) in map {
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(invalid_arg_error(
+                &format!("`{field}` contains an empty key"),
+                hand_id,
+            ));
+        }
+        let Some(str_val) = value.as_str() else {
+            return Err(invalid_arg_error(
+                &format!("`{field}.{trimmed_key}` value must be a string"),
+                hand_id,
+            ));
+        };
+        result.insert(trimmed_key.to_owned(), str_val.to_owned());
+    }
+    Ok(result)
 }
 
 fn parse_mcp_headers(
@@ -2045,37 +2371,137 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     defs
 }
 
-/// Returns the JSON Schema definitions for all 21 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E).
+/// Returns the JSON Schema definitions for all 23 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F).
 pub fn all_tool_definitions() -> Vec<Value> {
     let mut defs = mvp_tool_definitions();
     defs.extend(phase456_tool_definitions());
     defs.extend(phase7_tool_definitions());
     defs.extend(wave_e_tool_definitions());
+    defs.extend(wave_f_tool_definitions());
     defs
+}
+
+fn wave_f_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "sahasra_script_run",
+            "description": "Execute a built-in/user script or inline `protocol_pipeline` in zero-browser mode with optional human payment handoff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "script_name": {
+                        "type": "string",
+                        "description": "Registered built-in or user script name to execute"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
+                        "description": "Script runtime kind for inline execution or override"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Inline script source text for python, bun, node, or shell execution"
+                    },
+                    "pipeline": {
+                        "type": "object",
+                        "description": "Inline ProtocolPipelineSpec JSON object for zero-browser HTTP/TLS pipelines"
+                    },
+                    "enclave": {
+                        "type": "string",
+                        "default": "default",
+                        "description": "Target Enclave name for proxy routing, cookies, and policy enforcement"
+                    },
+                    "source_hand_id": {
+                        "type": "string",
+                        "description": "Optional existing browser Hand ID whose live cookies/session seed the script"
+                    },
+                    "vars": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Template and environment variables map (string keys and values)"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Optional execution timeout in milliseconds"
+                    },
+                    "materialize_browser_on_handoff": {
+                        "type": "boolean",
+                        "description": "Whether to launch/materialize a browser Hand when human payment handoff is triggered"
+                    },
+                    "notify_desktop": {
+                        "type": "boolean",
+                        "description": "Whether to emit a local OS desktop notification on human handoff"
+                    }
+                }
+            }
+        }),
+        json!({
+            "name": "sahasra_script_manage",
+            "description": "List, inspect, save/update, or delete zero-browser protocol pipelines and local scripts managed by sahasrad.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["list", "get", "save", "delete"],
+                        "description": "Script catalog operation to perform"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "Script identifier name (required for `get`, `save`, and `delete`)"
+                    },
+                    "kind": {
+                        "type": "string",
+                        "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
+                        "description": "Script runtime kind (required for `save`)"
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "Optional human-readable description for `save`"
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Script source text for `save` (`python`, `bun`, `node`, `shell`)"
+                    },
+                    "pipeline": {
+                        "type": "object",
+                        "description": "ProtocolPipelineSpec JSON object for `save` (`protocol_pipeline`)"
+                    },
+                    "tags": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional categorization tags for `save`"
+                    }
+                },
+                "required": ["action"]
+            }
+        }),
+    ]
 }
 
 fn wave_e_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "sahasra_system_update",
-            "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, or roll back zero-disruption OTA updates for sahasrad.",
+            "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, roll back, or inspect/update Auto-OTA policy for sahasrad.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["status", "check", "stage", "apply", "rollback"],
-                        "description": "OTA lifecycle operation to execute"
+                        "enum": ["status", "check", "stage", "apply", "rollback", "policy_get", "policy_set"],
+                        "description": "OTA lifecycle or policy operation to execute"
                     },
                     "channel": {
                         "type": "string",
                         "enum": ["stable", "beta", "nightly"],
-                        "description": "Release channel for `check` (`stable`, `beta`, or `nightly`)"
+                        "description": "Release channel for `check` or `policy_set` (`stable`, `beta`, or `nightly`)"
                     },
                     "manifest_url": {
                         "type": "string",
-                        "description": "Optional custom release manifest URL for `check` or `stage`"
+                        "description": "Optional custom release manifest URL for `check`, `stage`, or `policy_set`"
                     },
                     "version": {
                         "type": "string",
@@ -2108,6 +2534,27 @@ fn wave_e_tool_definitions() -> Vec<Value> {
                     "dry_run": {
                         "type": "boolean",
                         "description": "Validate staged artifact and checkpoints without swapping (`apply`)"
+                    },
+                    "enabled": {
+                        "type": "boolean",
+                        "description": "Enable or disable automatic background OTA checks (`policy_set`)"
+                    },
+                    "check_interval_secs": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Background Auto-OTA check interval in seconds (`policy_set`)"
+                    },
+                    "auto_stage": {
+                        "type": "boolean",
+                        "description": "Automatically download and stage verified updates (`policy_set`)"
+                    },
+                    "auto_apply_when_idle": {
+                        "type": "boolean",
+                        "description": "Automatically apply staged updates once idle (`policy_set`)"
+                    },
+                    "require_ed25519_signature": {
+                        "type": "boolean",
+                        "description": "Require valid Ed25519 signature verification (`policy_set`)"
                     }
                 },
                 "required": ["action"]
@@ -2115,7 +2562,7 @@ fn wave_e_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "sahasra_system_reload",
-            "description": "Hot-reload sahasrad runtime config and Enclave profiles without disrupting active Hands.",
+            "description": "Hot-reload sahasrad runtime config, Enclave profiles, and scripts without disrupting active Hands.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2258,9 +2705,9 @@ fn schedule_watch_tool_definition() -> Value {
                 "notify_desktop": { "type": "boolean", "description": "Send OS desktop notification on human handoff (default true)" },
                 "execution_profile": {
                     "type": "string",
-                    "enum": ["standard_browser", "turbo_browser", "hybrid_protocol"],
+                    "enum": ["standard_browser", "turbo_browser", "hybrid_protocol", "script_pipeline"],
                     "default": "standard_browser",
-                    "description": "Execution profile (`standard_browser`, `turbo_browser`, or `hybrid_protocol`)"
+                    "description": "Execution profile (`standard_browser`, `turbo_browser`, `hybrid_protocol`, or `script_pipeline`)"
                 },
                 "calibrate_server_clock": {
                     "type": "boolean",
@@ -2302,6 +2749,19 @@ fn schedule_watch_tool_definition() -> Value {
                     },
                     "required": ["url"],
                     "description": "Optional protocol-level pre-payment action for `hybrid_protocol` watches"
+                },
+                "script_name": {
+                    "type": "string",
+                    "description": "Optional registered script name executed for `script_pipeline` watches"
+                },
+                "script_pipeline": {
+                    "type": "object",
+                    "description": "Optional inline ProtocolPipelineSpec JSON object executed for `script_pipeline` watches"
+                },
+                "script_vars": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Optional template variables map passed to the script or pipeline"
                 }
             },
             "required": ["url"]

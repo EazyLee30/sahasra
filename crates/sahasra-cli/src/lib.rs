@@ -27,16 +27,17 @@ use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
     DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
     FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
-    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, StartArgs, SwarmArgs, SyncCommand,
-    UpdateCommand, WatchArgs,
+    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRunArgs,
+    ScriptSaveArgs, StartArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
     CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagRunRequest, DesktopAction,
     DesktopActionRequest, FleetPlanRequest, InvokeApiHandRequest, LicenseVerifyResponse,
     MigrateHandRequest, MintTokenRequest, OtaApplyRequest, OtaCheckRequest, OtaStageRequest,
-    ProtocolActionDto, ProtocolProbeDto, RegisterFleetNodeRequest, ResumeRequest,
-    SyncBroadcastRequest, WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
+    ProtocolActionDto, ProtocolProbeDto, RegisterFleetNodeRequest, ResumeRequest, ScriptKindDto,
+    ScriptRunRequest, SyncBroadcastRequest, UpsertScriptRequest, WatchActionStepDto,
+    WatchConditionDto, WatchTriggerDto,
 };
 use crate::enclave_exec::ShellKind;
 use crate::error::{
@@ -478,6 +479,7 @@ async fn execute_daemon_command(
         Command::Schedule(args) => execute_schedule_command(args.command, client, out_cfg).await,
         Command::Update(args) => execute_update_command(args.command, client, out_cfg).await,
         Command::Reload(args) => execute_reload_command(args, client, out_cfg).await,
+        Command::Script(args) => execute_script_command(args.command, client, out_cfg).await,
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
@@ -1288,6 +1290,12 @@ async fn execute_watch_command(
 fn build_watch_schedule_request(args: WatchArgs) -> Result<CreateScheduleRequestDto, CliError> {
     let trigger = build_watch_trigger(&args)?;
     let (protocol_probe, protocol_action) = build_watch_protocol_specs(&args)?;
+    let script_name = normalize_optional_nonempty(args.script, "`--script`")?;
+    let script_pipeline = match args.pipeline_file {
+        Some(path) => Some(load_pipeline_file_value(&path)?),
+        None => None,
+    };
+    let script_vars = parse_cli_vars(&args.vars)?;
     let pre_payment_actions = args
         .clicks
         .into_iter()
@@ -1313,6 +1321,9 @@ fn build_watch_schedule_request(args: WatchArgs) -> Result<CreateScheduleRequest
         calibrate_server_clock: args.calibrate_clock.then_some(true),
         protocol_probe,
         protocol_action,
+        script_name,
+        script_pipeline,
+        script_vars,
     })
 }
 
@@ -1604,7 +1615,363 @@ async fn execute_update_command(
                 output::format_ota_rollback,
             )))
         }
+        UpdateCommand::Policy(args) => execute_update_policy(args, client, out_cfg).await,
     }
+}
+
+async fn execute_update_policy(
+    args: UpdatePolicyArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    if args.interval_secs == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--interval-secs` must be at least 1",
+            None,
+        ));
+    }
+
+    if !args.has_overrides() {
+        let policy = client.ota_get_policy().await?;
+        return Ok(CommandOutcome::ok(output::format_success(
+            out_cfg,
+            &policy,
+            output::format_ota_policy,
+        )));
+    }
+
+    let mut policy = client.ota_get_policy().await?;
+    if args.enable {
+        policy.enabled = true;
+    } else if args.disable {
+        policy.enabled = false;
+    }
+    if let Some(interval) = args.interval_secs {
+        policy.check_interval_secs = interval;
+    }
+    if let Some(auto_stage) = args.auto_stage {
+        policy.auto_stage = auto_stage;
+    }
+    if let Some(auto_apply) = args.auto_apply_when_idle {
+        policy.auto_apply_when_idle = auto_apply;
+    }
+    if let Some(channel) = args.channel {
+        policy.channel = channel.into();
+    }
+    if let Some(manifest_url) = args.manifest_url {
+        let trimmed = manifest_url.trim();
+        policy.manifest_url = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+    }
+    if let Some(require_sig) = args.require_signature {
+        policy.require_ed25519_signature = require_sig;
+    }
+
+    let updated = client.ota_set_policy(&policy).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &updated,
+        output::format_ota_policy,
+    )))
+}
+
+async fn execute_script_command(
+    command: ScriptCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match command {
+        ScriptCommand::List => {
+            let scripts = client.list_scripts().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &scripts,
+                |items| output::format_scripts_table(items),
+            )))
+        }
+        ScriptCommand::Get { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "script `name` must not be empty",
+                    None,
+                ));
+            }
+            let record = client.get_script(trimmed).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &record,
+                output::format_script_record,
+            )))
+        }
+        ScriptCommand::Save(args) => execute_script_save(args, client, out_cfg).await,
+        ScriptCommand::Delete { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "script `name` must not be empty",
+                    None,
+                ));
+            }
+            let resp = client.delete_script(trimmed).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_script_delete,
+            )))
+        }
+        ScriptCommand::Run(args) => execute_script_run(args, client, out_cfg).await,
+    }
+}
+
+async fn execute_script_save(
+    args: ScriptSaveArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let name = args.name.trim();
+    if name.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "script `name` must not be empty",
+            None,
+        ));
+    }
+
+    let (content, pipeline) = match (args.file, args.pipeline_file) {
+        (Some(file_path), None) => (Some(read_script_file_content(&file_path)?), None),
+        (None, Some(pipeline_path)) => (None, Some(load_pipeline_file_value(&pipeline_path)?)),
+        (None, None) => {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                "`sahasra script save` requires either `--file <PATH>` or `--pipeline-file <TOML_OR_JSON>`",
+                Some("Pass `--pipeline-file pipeline.toml` or `--file script.py`.".to_owned()),
+            ));
+        }
+        (Some(_), Some(_)) => {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                "`--file` and `--pipeline-file` cannot be combined",
+                None,
+            ));
+        }
+    };
+
+    let description = normalize_optional_nonempty(args.description, "`--description`")?;
+    let tags: Vec<String> = args
+        .tags
+        .into_iter()
+        .map(|tag| tag.trim().to_owned())
+        .filter(|tag| !tag.is_empty())
+        .collect();
+
+    let req = UpsertScriptRequest {
+        name: name.to_owned(),
+        kind: args.kind.into(),
+        description,
+        content,
+        pipeline,
+        tags,
+    };
+    let saved = client.save_script(&req).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &saved,
+        output::format_script_record,
+    )))
+}
+
+async fn execute_script_run(
+    args: ScriptRunArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    if args.file.is_some() && args.pipeline_file.is_some() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--file` and `--pipeline-file` cannot be combined on `sahasra script run`",
+            None,
+        ));
+    }
+    if args.timeout_ms == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--timeout-ms` must be at least 1",
+            None,
+        ));
+    }
+
+    let script_name = normalize_optional_nonempty(args.name, "script `name`")?;
+    let enclave = normalize_optional_nonempty(args.enclave, "`--enclave`")?;
+    let source_hand_id = normalize_optional_nonempty(args.source_hand, "`--source-hand`")?;
+    let vars = parse_cli_vars(&args.vars)?;
+
+    let (kind, content, pipeline) = if let Some(pipeline_path) = args.pipeline_file {
+        let parsed = load_pipeline_file_value(&pipeline_path)?;
+        let effective_kind = args
+            .kind
+            .map(Into::into)
+            .or(Some(ScriptKindDto::ProtocolPipeline));
+        (effective_kind, None, Some(parsed))
+    } else if let Some(file_path) = args.file {
+        let raw = read_script_file_content(&file_path)?;
+        let effective_kind = args
+            .kind
+            .map(Into::into)
+            .or_else(|| infer_script_kind_from_path(&file_path));
+        (effective_kind, Some(raw), None)
+    } else if script_name.is_some() {
+        (args.kind.map(Into::into), None, None)
+    } else {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`sahasra script run` requires a script `<NAME>`, `--file <PATH>`, or `--pipeline-file <TOML_OR_JSON>`",
+            Some("Example: `sahasra script run my-drop --enclave shop --var sku=5090`.".to_owned()),
+        ));
+    };
+
+    let req = ScriptRunRequest {
+        script_name,
+        kind,
+        content,
+        pipeline,
+        enclave,
+        source_hand_id,
+        vars,
+        timeout_ms: args.timeout_ms,
+        materialize_browser_on_handoff: Some(!args.no_handoff),
+        notify_desktop: Some(!args.no_notify),
+    };
+    let result = client.run_script(&req).await?;
+    let rendered = output::format_success(out_cfg, &result, output::format_script_run);
+    let exit_code = if result.ok { EXIT_OK } else { EXIT_RUNTIME_ERR };
+    Ok(CommandOutcome {
+        stdout: rendered,
+        exit_code,
+    })
+}
+
+fn read_script_file_content(path: &Path) -> Result<String, CliError> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--file` path must not be empty",
+            None,
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|err| {
+        CliError::usage(
+            "INVALID_CONFIG",
+            format!("failed to read script file `{}`: {err}", path.display()),
+            Some("Verify the file path passed to `--file`.".to_owned()),
+        )
+    })
+}
+
+fn infer_script_kind_from_path(path: &Path) -> Option<ScriptKindDto> {
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    match ext.as_str() {
+        "py" => Some(ScriptKindDto::Python),
+        "ts" | "tsx" => Some(ScriptKindDto::Bun),
+        "js" | "mjs" | "cjs" => Some(ScriptKindDto::Node),
+        "sh" | "bash" | "zsh" => Some(ScriptKindDto::Shell),
+        "toml" | "json" => Some(ScriptKindDto::ProtocolPipeline),
+        _ => None,
+    }
+}
+
+fn load_pipeline_file_value(path: &Path) -> Result<serde_json::Value, CliError> {
+    if path.as_os_str().is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--pipeline-file` path must not be empty",
+            None,
+        ));
+    }
+    let raw = std::fs::read_to_string(path).map_err(|err| {
+        CliError::usage(
+            "INVALID_CONFIG",
+            format!("failed to read pipeline file `{}`: {err}", path.display()),
+            Some("Verify the `.toml` or `.json` path passed to `--pipeline-file`.".to_owned()),
+        )
+    })?;
+    let is_json_ext = path
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+
+    let val = if is_json_ext {
+        serde_json::from_str::<serde_json::Value>(&raw).map_err(|err| {
+            CliError::usage(
+                "INVALID_CONFIG",
+                format!(
+                    "failed to parse JSON pipeline file `{}`: {err}",
+                    path.display()
+                ),
+                Some("Provide a valid JSON protocol pipeline specification.".to_owned()),
+            )
+        })?
+    } else {
+        match toml::from_str::<toml::Value>(&raw) {
+            Ok(toml_val) => serde_json::to_value(toml_val).map_err(|err| {
+                CliError::usage(
+                    "INVALID_CONFIG",
+                    format!(
+                        "failed to convert TOML pipeline file `{}` to JSON: {err}",
+                        path.display()
+                    ),
+                    None,
+                )
+            })?,
+            Err(toml_err) => serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
+                CliError::usage(
+                    "INVALID_CONFIG",
+                    format!(
+                        "failed to parse TOML pipeline file `{}`: {toml_err}",
+                        path.display()
+                    ),
+                    Some("Provide a valid `.toml` or `.json` protocol pipeline file.".to_owned()),
+                )
+            })?,
+        }
+    };
+
+    if !val.is_object() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            format!(
+                "pipeline file `{}` must contain a TOML table or JSON object",
+                path.display()
+            ),
+            None,
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_cli_vars(raw_vars: &[String]) -> Result<BTreeMap<String, String>, CliError> {
+    let mut vars = BTreeMap::new();
+    for raw in raw_vars {
+        let Some((key, value)) = raw.split_once('=') else {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--var` `{raw}`; expected `KEY=VALUE`"),
+                Some("Example: `--var sku=gpu-5090`".to_owned()),
+            ));
+        };
+        let trimmed_key = key.trim();
+        if trimmed_key.is_empty() {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                format!("invalid `--var` `{raw}`; variable key must not be empty"),
+                None,
+            ));
+        }
+        vars.insert(trimmed_key.to_owned(), value.to_owned());
+    }
+    Ok(vars)
 }
 
 async fn execute_reload_command(

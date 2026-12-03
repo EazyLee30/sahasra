@@ -8,7 +8,7 @@ use sahasra_core::{
     RbacRole,
 };
 
-use crate::client::{ApiHttpMethod, OtaChannelDto, ScheduleExecutionProfileDto};
+use crate::client::{ApiHttpMethod, OtaChannelDto, ScheduleExecutionProfileDto, ScriptKindDto};
 
 /// Sahasra — The Agent Runtime for the Web.
 ///
@@ -129,11 +129,14 @@ pub enum Command {
     /// Manage scheduled watch-and-order tasks (`run`, `list`, `get`, `trigger`, `complete`, `cancel`).
     Schedule(ScheduleArgs),
 
-    /// Manage zero-disruption OTA daemon updates (`status`, `check`, `stage`, `apply`, `rollback`).
+    /// Manage zero-disruption OTA daemon updates (`status`, `check`, `stage`, `apply`, `rollback`, `policy`).
     Update(UpdateArgs),
 
-    /// Hot-reload `sahasrad` runtime configuration and Enclave profiles without disrupting active Hands.
+    /// Hot-reload `sahasrad` runtime configuration, Enclave profiles, and scripts without disrupting active Hands.
     Reload(ReloadArgs),
+
+    /// Manage and run zero-browser protocol pipelines and local scripts (`list`, `get`, `save`, `delete`, `run`).
+    Script(ScriptArgs),
 }
 
 /// Arguments for `sahasra start`.
@@ -1291,6 +1294,9 @@ pub enum CliWatchProfile {
     /// Protocol-level probe/action paired with browser payment handoff (`hybrid_protocol`, alias `hybrid`).
     #[value(name = "hybrid_protocol", aliases = ["hybrid", "hybrid-protocol"])]
     HybridProtocol,
+    /// Zero-browser script or protocol pipeline execution (`script_pipeline`, alias `script`).
+    #[value(name = "script_pipeline", aliases = ["script", "script-pipeline"])]
+    ScriptPipeline,
 }
 
 impl From<CliWatchProfile> for ScheduleExecutionProfileDto {
@@ -1299,6 +1305,7 @@ impl From<CliWatchProfile> for ScheduleExecutionProfileDto {
             CliWatchProfile::StandardBrowser => Self::StandardBrowser,
             CliWatchProfile::TurboBrowser => Self::TurboBrowser,
             CliWatchProfile::HybridProtocol => Self::HybridProtocol,
+            CliWatchProfile::ScriptPipeline => Self::ScriptPipeline,
         }
     }
 }
@@ -1342,7 +1349,7 @@ pub struct WatchArgs {
     #[arg(long, value_enum, default_value_t = CliEngineMode::Eco)]
     pub engine: CliEngineMode,
 
-    /// Execution profile (`standard_browser`, `turbo_browser`, `hybrid_protocol`; aliases: `standard`, `turbo`, `hybrid`).
+    /// Execution profile (`standard_browser`, `turbo_browser`, `hybrid_protocol`, `script_pipeline`; aliases: `standard`, `turbo`, `hybrid`, `script`).
     #[arg(long, value_enum, default_value_t = CliWatchProfile::StandardBrowser)]
     pub profile: CliWatchProfile,
 
@@ -1401,6 +1408,18 @@ pub struct WatchArgs {
     /// Repeatable pre-payment button/link text to click in order after trigger matches.
     #[arg(long = "click", value_name = "TEXT")]
     pub clicks: Vec<String>,
+
+    /// Registered script name executed when `--profile script_pipeline` triggers.
+    #[arg(long, value_name = "NAME")]
+    pub script: Option<String>,
+
+    /// Path to a TOML or JSON protocol pipeline spec executed when `--profile script_pipeline` triggers.
+    #[arg(long, value_name = "PATH")]
+    pub pipeline_file: Option<PathBuf>,
+
+    /// Repeatable script template variable in `KEY=VALUE` format (used with `--profile script_pipeline`).
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    pub vars: Vec<String>,
 
     /// Send a local OS desktop notification when waiting for human verification or payment.
     #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -1511,6 +1530,77 @@ pub enum UpdateCommand {
 
     /// Roll back `sahasrad` to the previous verified binary backup.
     Rollback,
+
+    /// Inspect or update the background Auto-OTA update policy.
+    Policy(UpdatePolicyArgs),
+}
+
+/// Arguments for `sahasra update policy`.
+#[derive(Args, Debug, Clone)]
+pub struct UpdatePolicyArgs {
+    /// Enable background automatic OTA checks.
+    #[arg(long, conflicts_with = "disable")]
+    pub enable: bool,
+
+    /// Disable background automatic OTA checks.
+    #[arg(long, conflicts_with = "enable")]
+    pub disable: bool,
+
+    /// Background check interval in seconds.
+    #[arg(long, value_name = "N")]
+    pub interval_secs: Option<u64>,
+
+    /// Automatically download and stage verified releases (`true` or `false`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub auto_stage: Option<bool>,
+
+    /// Automatically apply staged releases once no active Hands or Watchers are busy (`true` or `false`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub auto_apply_when_idle: Option<bool>,
+
+    /// Target release channel (`stable`, `beta`, or `nightly`).
+    #[arg(long, value_enum)]
+    pub channel: Option<CliOtaChannel>,
+
+    /// Optional custom release manifest URL (pass `""` to clear).
+    #[arg(long, value_name = "URL")]
+    pub manifest_url: Option<String>,
+
+    /// Require Ed25519 signature verification before staging or applying (`true` or `false`).
+    #[arg(
+        long,
+        value_name = "BOOL",
+        num_args = 0..=1,
+        default_missing_value = "true",
+        action = ArgAction::Set
+    )]
+    pub require_signature: Option<bool>,
+}
+
+impl UpdatePolicyArgs {
+    /// Returns `true` when at least one policy override flag was provided.
+    pub const fn has_overrides(&self) -> bool {
+        self.enable
+            || self.disable
+            || self.interval_secs.is_some()
+            || self.auto_stage.is_some()
+            || self.auto_apply_when_idle.is_some()
+            || self.channel.is_some()
+            || self.manifest_url.is_some()
+            || self.require_signature.is_some()
+    }
 }
 
 /// Arguments for `sahasra update check`.
@@ -1585,6 +1675,146 @@ pub struct ReloadArgs {
     /// Optional directory of Enclave `.toml` profiles to hot-reload.
     #[arg(long, value_name = "DIR")]
     pub enclaves_dir: Option<PathBuf>,
+}
+
+/// Script engine kind flag accepted by `sahasra script save` and `sahasra script run`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliScriptKind {
+    /// Zero-browser declarative HTTP/TLS protocol pipeline (`protocol_pipeline`).
+    #[default]
+    #[value(name = "protocol_pipeline", aliases = ["pipeline", "protocol-pipeline"])]
+    ProtocolPipeline,
+    /// Local Python 3 script (`python`).
+    #[value(name = "python", alias = "py")]
+    Python,
+    /// Local Bun runtime script (`bun`).
+    #[value(name = "bun")]
+    Bun,
+    /// Local Node.js runtime script (`node`, alias `nodejs`).
+    #[value(name = "node", alias = "nodejs")]
+    Node,
+    /// Local POSIX shell script (`shell`, alias `sh`).
+    #[value(name = "shell", alias = "sh")]
+    Shell,
+}
+
+impl From<CliScriptKind> for ScriptKindDto {
+    fn from(value: CliScriptKind) -> Self {
+        match value {
+            CliScriptKind::ProtocolPipeline => Self::ProtocolPipeline,
+            CliScriptKind::Python => Self::Python,
+            CliScriptKind::Bun => Self::Bun,
+            CliScriptKind::Node => Self::Node,
+            CliScriptKind::Shell => Self::Shell,
+        }
+    }
+}
+
+/// Arguments for `sahasra script <COMMAND>`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptArgs {
+    /// Script engine subcommand to execute.
+    #[command(subcommand)]
+    pub command: ScriptCommand,
+}
+
+/// Subcommands under `sahasra script`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ScriptCommand {
+    /// List registered built-in and user scripts.
+    List,
+
+    /// Inspect full source content or pipeline specification of a script.
+    Get {
+        /// Registered script identifier name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+
+    /// Save or update a user script or declarative protocol pipeline in `sahasrad`.
+    Save(ScriptSaveArgs),
+
+    /// Delete a user script from `sahasrad`.
+    Delete {
+        /// Registered script identifier name.
+        #[arg(value_name = "NAME")]
+        name: String,
+    },
+
+    /// Execute a registered script or inline pipeline/file in zero-browser mode.
+    Run(ScriptRunArgs),
+}
+
+/// Arguments for `sahasra script save`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptSaveArgs {
+    /// Unique script identifier name.
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
+    /// Script runtime kind (`protocol_pipeline`, `python`, `bun`, `node`, or `shell`).
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: CliScriptKind,
+
+    /// Path to a source script file (`python`, `bun`, `node`, `shell`, or raw content).
+    #[arg(long, value_name = "PATH", conflicts_with = "pipeline_file")]
+    pub file: Option<PathBuf>,
+
+    /// Path to a TOML or JSON protocol pipeline specification file.
+    #[arg(long, value_name = "TOML_OR_JSON", conflicts_with = "file")]
+    pub pipeline_file: Option<PathBuf>,
+
+    /// Optional human-readable description of the script.
+    #[arg(long, value_name = "TEXT")]
+    pub description: Option<String>,
+
+    /// Repeatable categorization tag (`--tag checkout --tag turbo`).
+    #[arg(long = "tag", value_name = "TAG")]
+    pub tags: Vec<String>,
+}
+
+/// Arguments for `sahasra script run`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptRunArgs {
+    /// Optional registered script name to execute.
+    #[arg(value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Path to an ad-hoc script file to run inline.
+    #[arg(long, value_name = "PATH")]
+    pub file: Option<PathBuf>,
+
+    /// Optional script runtime kind (`protocol_pipeline`, `python`, `bun`, `node`, or `shell`).
+    #[arg(long, value_enum, value_name = "KIND")]
+    pub kind: Option<CliScriptKind>,
+
+    /// Path to a TOML or JSON protocol pipeline specification file to run inline.
+    #[arg(long, value_name = "TOML_OR_JSON")]
+    pub pipeline_file: Option<PathBuf>,
+
+    /// Target Enclave name for proxy routing, session cookies, and policy enforcement.
+    #[arg(long, value_name = "NAME")]
+    pub enclave: Option<String>,
+
+    /// Optional existing browser Hand ID whose live cookies/session seed the script run.
+    #[arg(long, value_name = "ID")]
+    pub source_hand: Option<String>,
+
+    /// Repeatable template/environment variable in `KEY=VALUE` format.
+    #[arg(long = "var", value_name = "KEY=VALUE")]
+    pub vars: Vec<String>,
+
+    /// Maximum execution timeout in milliseconds.
+    #[arg(long, value_name = "N")]
+    pub timeout_ms: Option<u64>,
+
+    /// Disable automatic browser materialization when the script triggers human payment handoff.
+    #[arg(long)]
+    pub no_handoff: bool,
+
+    /// Disable local OS desktop notification on human handoff.
+    #[arg(long)]
+    pub no_notify: bool,
 }
 
 #[cfg(test)]
@@ -2635,6 +2865,9 @@ mod tests {
             ("turbo", CliWatchProfile::TurboBrowser),
             ("hybrid_protocol", CliWatchProfile::HybridProtocol),
             ("hybrid", CliWatchProfile::HybridProtocol),
+            ("script_pipeline", CliWatchProfile::ScriptPipeline),
+            ("script", CliWatchProfile::ScriptPipeline),
+            ("script-pipeline", CliWatchProfile::ScriptPipeline),
         ] {
             let parsed = Cli::try_parse_from([
                 "sahasra",
@@ -2890,5 +3123,247 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_script_subcommands_and_flags() {
+        let list = Cli::try_parse_from(["sahasra", "script", "list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::List
+            })
+        ));
+
+        let get = Cli::try_parse_from(["sahasra", "script", "get", "flash-drop"]).unwrap();
+        match get.command {
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::Get { name },
+            }) => assert_eq!(name, "flash-drop"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let save = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "script",
+            "save",
+            "flash-drop",
+            "--kind",
+            "protocol_pipeline",
+            "--pipeline-file",
+            "/tmp/drop.toml",
+            "--description",
+            "Zero-browser flash drop",
+            "--tag",
+            "checkout",
+            "--tag",
+            "turbo",
+        ])
+        .unwrap();
+        assert!(save.json);
+        match save.command {
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::Save(args),
+            }) => {
+                assert_eq!(args.name, "flash-drop");
+                assert_eq!(args.kind, CliScriptKind::ProtocolPipeline);
+                assert_eq!(
+                    ScriptKindDto::from(args.kind),
+                    ScriptKindDto::ProtocolPipeline
+                );
+                assert!(args.file.is_none());
+                assert_eq!(args.pipeline_file, Some(PathBuf::from("/tmp/drop.toml")));
+                assert_eq!(args.description.as_deref(), Some("Zero-browser flash drop"));
+                assert_eq!(args.tags, vec!["checkout", "turbo"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--file` and `--pipeline-file` conflict on `script save`.
+        assert!(
+            Cli::try_parse_from([
+                "sahasra",
+                "script",
+                "save",
+                "bad",
+                "--kind",
+                "python",
+                "--file",
+                "a.py",
+                "--pipeline-file",
+                "b.toml",
+            ])
+            .is_err()
+        );
+
+        let delete = Cli::try_parse_from(["sahasra", "script", "delete", "flash-drop"]).unwrap();
+        match delete.command {
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::Delete { name },
+            }) => assert_eq!(name, "flash-drop"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_script_run_named_and_inline_flags() {
+        let run = Cli::try_parse_from([
+            "sahasra",
+            "script",
+            "run",
+            "flash-drop",
+            "--kind",
+            "bun",
+            "--enclave",
+            "shop",
+            "--source-hand",
+            "h3",
+            "--var",
+            "sku=gpu-5090",
+            "--var",
+            "qty=1",
+            "--timeout-ms",
+            "4500",
+            "--no-handoff",
+            "--no-notify",
+        ])
+        .unwrap();
+        match run.command {
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::Run(args),
+            }) => {
+                assert_eq!(args.name.as_deref(), Some("flash-drop"));
+                assert_eq!(args.kind, Some(CliScriptKind::Bun));
+                assert_eq!(args.enclave.as_deref(), Some("shop"));
+                assert_eq!(args.source_hand.as_deref(), Some("h3"));
+                assert_eq!(args.vars, vec!["sku=gpu-5090", "qty=1"]);
+                assert_eq!(args.timeout_ms, Some(4500));
+                assert!(args.no_handoff);
+                assert!(args.no_notify);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Ad-hoc inline run without positional script name.
+        let run_inline = Cli::try_parse_from([
+            "sahasra",
+            "script",
+            "run",
+            "--file",
+            "/tmp/probe.py",
+            "--kind",
+            "python",
+        ])
+        .unwrap();
+        match run_inline.command {
+            Command::Script(ScriptArgs {
+                command: ScriptCommand::Run(args),
+            }) => {
+                assert!(args.name.is_none());
+                assert_eq!(args.file, Some(PathBuf::from("/tmp/probe.py")));
+                assert_eq!(args.kind, Some(CliScriptKind::Python));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_watch_script_pipeline_and_update_policy_flags() {
+        let watch_script = Cli::try_parse_from([
+            "sahasra",
+            "watch",
+            "https://shop.example/item/5090",
+            "--profile",
+            "script",
+            "--script",
+            "flash-drop",
+            "--pipeline-file",
+            "/tmp/drop.toml",
+            "--var",
+            "sku=5090",
+            "--var",
+            "region=us",
+        ])
+        .unwrap();
+        match watch_script.command {
+            Command::Watch(args) => {
+                assert_eq!(args.profile, CliWatchProfile::ScriptPipeline);
+                assert_eq!(
+                    ScheduleExecutionProfileDto::from(args.profile),
+                    ScheduleExecutionProfileDto::ScriptPipeline
+                );
+                assert_eq!(args.script.as_deref(), Some("flash-drop"));
+                assert_eq!(args.pipeline_file, Some(PathBuf::from("/tmp/drop.toml")));
+                assert_eq!(args.vars, vec!["sku=5090", "region=us"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let policy_get = Cli::try_parse_from(["sahasra", "update", "policy"]).unwrap();
+        match policy_get.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Policy(args),
+            }) => {
+                assert!(!args.has_overrides());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let policy_set = Cli::try_parse_from([
+            "sahasra",
+            "update",
+            "policy",
+            "--enable",
+            "--interval-secs",
+            "900",
+            "--auto-stage",
+            "true",
+            "--auto-apply-when-idle=false",
+            "--channel",
+            "beta",
+            "--manifest-url",
+            "https://releases.sahasra.dev/beta.json",
+            "--require-signature",
+            "true",
+        ])
+        .unwrap();
+        match policy_set.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Policy(args),
+            }) => {
+                assert!(args.has_overrides());
+                assert!(args.enable);
+                assert!(!args.disable);
+                assert_eq!(args.interval_secs, Some(900));
+                assert_eq!(args.auto_stage, Some(true));
+                assert_eq!(args.auto_apply_when_idle, Some(false));
+                assert_eq!(args.channel, Some(CliOtaChannel::Beta));
+                assert_eq!(
+                    args.manifest_url.as_deref(),
+                    Some("https://releases.sahasra.dev/beta.json")
+                );
+                assert_eq!(args.require_signature, Some(true));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let policy_disable =
+            Cli::try_parse_from(["sahasra", "update", "policy", "--disable"]).unwrap();
+        match policy_disable.command {
+            Command::Update(UpdateArgs {
+                command: UpdateCommand::Policy(args),
+            }) => {
+                assert!(args.has_overrides());
+                assert!(args.disable);
+                assert!(!args.enable);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--enable` and `--disable` conflict.
+        assert!(
+            Cli::try_parse_from(["sahasra", "update", "policy", "--enable", "--disable"]).is_err()
+        );
     }
 }

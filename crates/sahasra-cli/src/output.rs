@@ -11,10 +11,11 @@ use serde::Serialize;
 
 use crate::client::{
     ApiResponseResult, AuditExportResponse, CancelScheduleResponseDto, ConfigReloadResponse,
-    DagRunSummary, DesktopActionResult, EnclaveInfo, EnclaveIsolationReport, EngineMatrixReport,
-    LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse, OtaApplyResponse,
-    OtaCheckResponse, OtaRollbackResponse, OtaStageResponse, OtaStatusResponse, RbacStatusResponse,
-    RemoveFleetNodeResponse, ScheduleTaskSummaryDto, SyncBroadcastResponse, SyncGroupSummary,
+    DagRunSummary, DeleteScriptResponse, DesktopActionResult, EnclaveInfo, EnclaveIsolationReport,
+    EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse,
+    OtaApplyResponse, OtaAutoPolicy, OtaCheckResponse, OtaRollbackResponse, OtaStageResponse,
+    OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse, ScheduleTaskSummaryDto,
+    ScriptRecord, ScriptRunResult, ScriptSummary, SyncBroadcastResponse, SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
@@ -1002,6 +1003,36 @@ pub fn format_ota_status(status: &OtaStatusResponse) -> String {
     if let Some(err) = &status.last_error {
         let _ = write!(out, "\n  last_error         : {err}");
     }
+    if let Some(recovery) = &status.last_recovery {
+        let _ = write!(
+            out,
+            "\n  last_recovery      : recovered={} ({} -> {}, hands_restored={}, hands_failed={}, schedules_restored={}, at={})",
+            recovery.recovered,
+            recovery.from_version,
+            recovery.to_version,
+            recovery.hands_restored,
+            recovery.hands_failed,
+            recovery.schedules_restored,
+            recovery.recovered_at,
+        );
+    }
+    out
+}
+
+/// Formats an [`OtaAutoPolicy`] for `sahasra update policy`.
+pub fn format_ota_policy(policy: &OtaAutoPolicy) -> String {
+    let mut out = format!(
+        "Sahasra Auto-OTA Policy\n  enabled                   : {}\n  check_interval_secs       : {}\n  auto_stage                : {}\n  auto_apply_when_idle      : {}\n  channel                   : {}\n  require_ed25519_signature : {}",
+        policy.enabled,
+        policy.check_interval_secs,
+        policy.auto_stage,
+        policy.auto_apply_when_idle,
+        policy.channel,
+        policy.require_ed25519_signature,
+    );
+    if let Some(url) = &policy.manifest_url {
+        let _ = write!(out, "\n  manifest_url              : {url}");
+    }
     out
 }
 
@@ -1091,15 +1122,165 @@ pub fn format_ota_rollback(resp: &OtaRollbackResponse) -> String {
 /// Formats a [`ConfigReloadResponse`] for `sahasra reload`.
 pub fn format_config_reload(resp: &ConfigReloadResponse) -> String {
     format!(
-        "Sahasra Hot-Reload (reloaded={})\n  max_ram_mb             : {} MiB\n  max_concurrent_hands   : {}\n  enclaves_loaded        : {}\n  active_hands_preserved : {}\n  reload_count           : {}\n  reloaded_at            : {}",
+        "Sahasra Hot-Reload (reloaded={})\n  max_ram_mb             : {} MiB\n  max_concurrent_hands   : {}\n  enclaves_loaded        : {}\n  scripts_loaded         : {}\n  active_hands_preserved : {}\n  reload_count           : {}\n  reloaded_at            : {}",
         resp.reloaded,
         resp.max_ram_mb,
         resp.max_concurrent_hands,
         resp.enclaves_loaded,
+        resp.scripts_loaded,
         resp.active_hands_preserved,
         resp.reload_count,
         resp.reloaded_at,
     )
+}
+
+/// Formats a tabular list of [`ScriptSummary`] entries for `sahasra script list`.
+pub fn format_scripts_table(scripts: &[ScriptSummary]) -> String {
+    if scripts.is_empty() {
+        return "No scripts registered.".to_owned();
+    }
+    let mut out = String::from(
+        "NAME                 KIND               SOURCE    HOT   TAGS              DESCRIPTION\n",
+    );
+    for script in scripts {
+        let hot = if script.hot_reloaded { "yes" } else { "no" };
+        let tags = if script.tags.is_empty() {
+            "-".to_owned()
+        } else {
+            script.tags.join(",")
+        };
+        let _ = writeln!(
+            out,
+            "{:<20} {:<18} {:<9} {:<5} {:<17} {}",
+            script.name, script.kind, script.source, hot, tags, script.description
+        );
+    }
+    out.trim_end().to_owned()
+}
+
+/// Formats a single [`ScriptRecord`] for `sahasra script get` and `sahasra script save`.
+pub fn format_script_record(record: &ScriptRecord) -> String {
+    let mut out = format!(
+        "Script {} ({})\n  source      : {}\n  updated_at  : {}",
+        record.name, record.kind, record.source, record.updated_at,
+    );
+    if !record.description.trim().is_empty() {
+        let _ = write!(out, "\n  description : {}", record.description.trim());
+    }
+    if let Some(path) = &record.path {
+        let _ = write!(out, "\n  path        : {path}");
+    }
+    if !record.tags.is_empty() {
+        let _ = write!(out, "\n  tags        : {}", record.tags.join(", "));
+    }
+    if let Some(pipeline) = &record.pipeline
+        && let Ok(pretty) = serde_json::to_string_pretty(pipeline)
+    {
+        let _ = write!(out, "\n  pipeline    :\n{pretty}");
+    }
+    if let Some(content) = &record.content {
+        let trimmed = content.trim_end_matches('\n');
+        if !trimmed.is_empty() {
+            let _ = write!(out, "\n  content     :\n{trimmed}");
+        }
+    }
+    out
+}
+
+/// Formats a [`DeleteScriptResponse`] for `sahasra script delete`.
+pub fn format_script_delete(resp: &DeleteScriptResponse) -> String {
+    if resp.deleted {
+        format!("deleted script {}", resp.name)
+    } else {
+        format!("script {} was not found", resp.name)
+    }
+}
+
+/// Formats a [`ScriptRunResult`] for `sahasra script run`.
+pub fn format_script_run(result: &ScriptRunResult) -> String {
+    let status = if result.ok { "ok" } else { "failed" };
+    let script_label = result
+        .script_name
+        .as_deref()
+        .map_or_else(String::new, |name| format!(" script={name}"));
+    let handoff = if result.handoff_action.trim().is_empty() {
+        "none"
+    } else {
+        result.handoff_action.as_str()
+    };
+    let mut out = format!(
+        "Script run {} [{status}] (kind={}, enclave={},{} total={}ms)\n  browser_launched : {}\n  handoff_action   : {handoff}",
+        result.run_id,
+        result.kind,
+        result.enclave,
+        script_label,
+        result.total_latency_ms,
+        result.browser_launched,
+    );
+    if let Some(hand_id) = &result.hand_id {
+        let _ = write!(out, "\n  hand_id          : {hand_id}");
+    }
+    if let Some(token) = &result.takeover_token {
+        let _ = write!(out, "\n  takeover_token   : {token}");
+    }
+    if let Some(order_id) = &result.order_id {
+        let _ = write!(out, "\n  order_id         : {order_id}");
+    }
+    if let Some(checkout_url) = &result.checkout_url {
+        let _ = write!(out, "\n  checkout_url     : {checkout_url}");
+    }
+    if let Some(code) = result.exit_code {
+        let _ = write!(out, "\n  exit_code        : {code}");
+    }
+    if !result.extracted_vars.is_empty() {
+        let pairs = result
+            .extracted_vars
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = write!(out, "\n  extracted_vars   : {pairs}");
+    }
+    if !result.steps.is_empty() {
+        out.push_str("\n  steps            :");
+        for (idx, step) in result.steps.iter().enumerate() {
+            let status_part = step
+                .status_code
+                .map_or_else(String::new, |code| format!(" -> HTTP {code}"));
+            let _ = write!(
+                out,
+                "\n    [{}] {} {} {}{} ({}ms)",
+                idx + 1,
+                step.name,
+                step.method,
+                step.url,
+                status_part,
+                step.latency_ms,
+            );
+            if !step.extracted_keys.is_empty() {
+                let _ = write!(out, " extracted=[{}]", step.extracted_keys.join(", "));
+            }
+            if let Some(err) = &step.error {
+                let _ = write!(out, " error={err}");
+            }
+        }
+    }
+    if let Some(stdout) = &result.stdout {
+        let trimmed = stdout.trim_end_matches('\n');
+        if !trimmed.is_empty() {
+            let _ = write!(out, "\n  stdout           :\n{trimmed}");
+        }
+    }
+    if let Some(stderr) = &result.stderr {
+        let trimmed = stderr.trim_end_matches('\n');
+        if !trimmed.is_empty() {
+            let _ = write!(out, "\n  stderr           :\n{trimmed}");
+        }
+    }
+    if let Some(err) = &result.error {
+        let _ = write!(out, "\n  error            : {err}");
+    }
+    out
 }
 
 /// Formats an uptime duration in seconds as `XdYhZm`, `XhYm`, or `XmYs`.
@@ -1134,7 +1315,8 @@ mod tests {
     use super::*;
     use crate::client::{
         ApiHttpMethod, DagNodeSummary, DesktopRect, DesktopWindowInfo, EngineMatrixEntry,
-        L3CapabilityProbeDto, L3IsolationPlanDto, PreflightCheckItemDto, PreflightCheckReportDto,
+        HotUpgradeRecoveryReport, L3CapabilityProbeDto, L3IsolationPlanDto, OtaChannelDto,
+        PreflightCheckItemDto, PreflightCheckReportDto, ScriptKindDto, ScriptStepResult,
     };
     use crate::enclave_exec::ShellKind;
 
@@ -1664,12 +1846,24 @@ mod tests {
             last_checked_at: Some("2026-12-03T07:00:00Z".to_owned()),
             last_error: None,
             hot_reloads_count: 2,
+            last_recovery: Some(HotUpgradeRecoveryReport {
+                recovered: true,
+                from_version: "1.0.1".to_owned(),
+                to_version: "1.1.0".to_owned(),
+                hands_restored: 3,
+                hands_failed: 0,
+                schedules_restored: 2,
+                recovered_at: "2026-12-03T07:05:00Z".to_owned(),
+            }),
         };
         let status_out = format_ota_status(&ota_status);
         assert!(status_out.contains("current_version    : 1.0.1"));
         assert!(status_out.contains("staged_version     : 1.1.0"));
         assert!(status_out.contains("deferred_apply     : true"));
         assert!(status_out.contains("hot_reloads_count  : 2"));
+        assert!(status_out.contains("last_recovery      : recovered=true (1.0.1 -> 1.1.0"));
+        assert!(status_out.contains("hands_restored=3"));
+        assert!(status_out.contains("schedules_restored=2"));
 
         let check_out = format_ota_check(&OtaCheckResponse {
             current_version: "1.0.1".to_owned(),
@@ -1730,9 +1924,111 @@ mod tests {
             reload_count: 5,
             active_hands_preserved: 2,
             reloaded_at: "2026-12-03T07:45:00Z".to_owned(),
+            scripts_loaded: 4,
         });
         assert!(reload_out.contains("max_ram_mb             : 4096 MiB"));
+        assert!(reload_out.contains("scripts_loaded         : 4"));
         assert!(reload_out.contains("active_hands_preserved : 2"));
         assert!(reload_out.contains("reload_count           : 5"));
+    }
+
+    #[test]
+    fn formats_script_engine_and_ota_policy_outputs() {
+        assert_eq!(format_scripts_table(&[]), "No scripts registered.");
+        let table = format_scripts_table(&[ScriptSummary {
+            name: "flash-drop".to_owned(),
+            kind: ScriptKindDto::ProtocolPipeline,
+            description: "Fast zero-browser order".to_owned(),
+            source: "user".to_owned(),
+            path: Some("/tmp/flash-drop.toml".to_owned()),
+            hot_reloaded: true,
+            updated_at: "2026-12-03T08:00:00Z".to_owned(),
+            tags: vec!["checkout".to_owned(), "turbo".to_owned()],
+        }]);
+        assert!(table.contains("flash-drop"));
+        assert!(table.contains("protocol_pipeline"));
+        assert!(table.contains("checkout,turbo"));
+
+        let rec = format_script_record(&ScriptRecord {
+            name: "flash-drop".to_owned(),
+            kind: ScriptKindDto::ProtocolPipeline,
+            description: "Fast zero-browser order".to_owned(),
+            source: "user".to_owned(),
+            path: Some("/tmp/flash-drop.toml".to_owned()),
+            content: None,
+            pipeline: Some(serde_json::json!({ "steps": [] })),
+            tags: vec!["checkout".to_owned()],
+            updated_at: "2026-12-03T08:00:00Z".to_owned(),
+        });
+        assert!(rec.contains("Script flash-drop (protocol_pipeline)"));
+        assert!(rec.contains("\"steps\""));
+
+        assert_eq!(
+            format_script_delete(&DeleteScriptResponse {
+                name: "flash-drop".to_owned(),
+                deleted: true,
+            }),
+            "deleted script flash-drop"
+        );
+        assert!(
+            format_script_delete(&DeleteScriptResponse {
+                name: "missing".to_owned(),
+                deleted: false,
+            })
+            .contains("was not found")
+        );
+
+        let mut extracted_vars = BTreeMap::new();
+        extracted_vars.insert("order_id".to_owned(), "ord-42".to_owned());
+        let run_out = format_script_run(&ScriptRunResult {
+            run_id: "srun-9".to_owned(),
+            script_name: Some("flash-drop".to_owned()),
+            kind: ScriptKindDto::ProtocolPipeline,
+            enclave: "shop".to_owned(),
+            ok: true,
+            browser_launched: false,
+            hand_id: Some("h7".to_owned()),
+            takeover_token: Some("tk-7".to_owned()),
+            handoff_action: "wait_for_human_payment".to_owned(),
+            checkout_url: Some("https://shop.example/pay/ord-42".to_owned()),
+            order_id: Some("ord-42".to_owned()),
+            extracted_vars,
+            steps: vec![ScriptStepResult {
+                name: "create_order".to_owned(),
+                method: "POST".to_owned(),
+                url: "https://api.shop.example/order".to_owned(),
+                status_code: Some(201),
+                latency_ms: 8,
+                extracted_keys: vec!["order_id".to_owned()],
+                error: None,
+            }],
+            stdout: None,
+            stderr: None,
+            exit_code: None,
+            total_latency_ms: 12,
+            error: None,
+        });
+        assert!(run_out.contains("browser_launched : false"));
+        assert!(run_out.contains("handoff_action   : wait_for_human_payment"));
+        assert!(run_out.contains("order_id         : ord-42"));
+        assert!(run_out.contains("checkout_url     : https://shop.example/pay/ord-42"));
+        assert!(
+            run_out
+                .contains("[1] create_order POST https://api.shop.example/order -> HTTP 201 (8ms)")
+        );
+
+        let policy_out = format_ota_policy(&OtaAutoPolicy {
+            enabled: true,
+            check_interval_secs: 900,
+            auto_stage: true,
+            auto_apply_when_idle: false,
+            channel: OtaChannelDto::Beta,
+            manifest_url: Some("https://releases.sahasra.dev/beta.json".to_owned()),
+            require_ed25519_signature: true,
+        });
+        assert!(policy_out.contains("enabled                   : true"));
+        assert!(policy_out.contains("check_interval_secs       : 900"));
+        assert!(policy_out.contains("channel                   : beta"));
+        assert!(policy_out.contains("https://releases.sahasra.dev/beta.json"));
     }
 }

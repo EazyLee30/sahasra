@@ -18,15 +18,46 @@ use sahasra_core::{HandState, HandSummary, HealthResponse, InteractionMode, Take
 use serde::{Deserialize, Serialize};
 
 use crate::cli::TopArgs;
-use crate::client::{DaemonClient, ResumeRequest};
+use crate::client::{DaemonClient, OtaStatusResponse, ResumeRequest};
 use crate::error::CliError;
 use crate::output::format_uptime;
+
+/// Compact OTA telemetry summary nested inside [`TopSnapshot`] and [`TopState`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopOtaSummary {
+    pub current_version: String,
+    pub state: String,
+    #[serde(default)]
+    pub hot_reloads_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub available_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_version: Option<String>,
+}
+
+impl From<OtaStatusResponse> for TopOtaSummary {
+    fn from(status: OtaStatusResponse) -> Self {
+        Self {
+            current_version: status.current_version,
+            state: status.state,
+            hot_reloads_count: status.hot_reloads_count,
+            available_version: status.available_version,
+            staged_version: status.staged_version,
+        }
+    }
+}
 
 /// Single-shot JSON snapshot DTO emitted by `sahasra top --json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TopSnapshot {
     pub health: HealthResponse,
     pub hands: Vec<HandSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_schedules_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loaded_scripts_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ota: Option<TopOtaSummary>,
 }
 
 /// Pure renderable state for [`render_frame`], decoupled from terminal I/O for `TestBackend` tests.
@@ -37,6 +68,9 @@ pub struct TopState {
     pub selected: usize,
     pub filter: Option<String>,
     pub status_message: Option<String>,
+    pub active_schedules_count: Option<usize>,
+    pub loaded_scripts_count: Option<usize>,
+    pub ota: Option<TopOtaSummary>,
 }
 
 impl TopState {
@@ -48,6 +82,23 @@ impl TopState {
             selected: 0,
             filter,
             status_message: None,
+            active_schedules_count: None,
+            loaded_scripts_count: None,
+            ota: None,
+        }
+    }
+
+    /// Creates a [`TopState`] hydrated from a [`TopSnapshot`] including optional Wave F telemetry.
+    pub fn from_snapshot(snapshot: TopSnapshot, filter: Option<String>) -> Self {
+        Self {
+            health: snapshot.health,
+            hands: snapshot.hands,
+            selected: 0,
+            filter,
+            status_message: None,
+            active_schedules_count: snapshot.active_schedules_count,
+            loaded_scripts_count: snapshot.loaded_scripts_count,
+            ota: snapshot.ota,
         }
     }
 
@@ -120,14 +171,57 @@ pub async fn fetch_snapshot(
         let needle = expr.to_ascii_lowercase();
         hands.retain(|hand| hand_matches_filter(hand, &needle));
     }
-    Ok(TopSnapshot { health, hands })
+    let (active_schedules_count, loaded_scripts_count, ota) = fetch_aux_telemetry(client).await;
+    Ok(TopSnapshot {
+        health,
+        hands,
+        active_schedules_count,
+        loaded_scripts_count,
+        ota,
+    })
+}
+
+async fn fetch_aux_telemetry(
+    client: &DaemonClient,
+) -> (Option<usize>, Option<usize>, Option<TopOtaSummary>) {
+    let (schedules_res, scripts_res, ota_res) = tokio::join!(
+        client.list_schedules(),
+        client.list_scripts(),
+        client.ota_status(),
+    );
+    let active_schedules_count = schedules_res.ok().map(|items| {
+        items
+            .iter()
+            .filter(|task| is_active_schedule_state(&task.state))
+            .count()
+    });
+    let loaded_scripts_count = scripts_res.ok().map(|items| items.len());
+    let ota = ota_res.ok().map(TopOtaSummary::from);
+    (active_schedules_count, loaded_scripts_count, ota)
+}
+
+fn is_active_schedule_state(state: &str) -> bool {
+    !matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "completed" | "cancelled" | "canceled" | "failed"
+    )
 }
 
 /// Runs the interactive Ratatui terminal control deck (`sahasra top`).
 pub async fn run_interactive(client: &DaemonClient, args: &TopArgs) -> Result<(), CliError> {
     let initial_health = client.health().await?;
     let initial_hands = client.list_hands(None, None).await?;
-    let mut state = TopState::new(initial_health, initial_hands, args.filter.clone());
+    let (active_schedules_count, loaded_scripts_count, ota) = fetch_aux_telemetry(client).await;
+    let mut state = TopState::from_snapshot(
+        TopSnapshot {
+            health: initial_health,
+            hands: initial_hands,
+            active_schedules_count,
+            loaded_scripts_count,
+            ota,
+        },
+        args.filter.clone(),
+    );
 
     let mut guard = TerminalGuard::enter(!args.no_alt_screen)?;
     let refresh_interval = Duration::from_millis(args.refresh_ms.max(100));
@@ -200,7 +294,7 @@ pub fn render_frame(frame: &mut Frame<'_>, state: &TopState) {
         .constraints([
             Constraint::Length(5),
             Constraint::Min(6),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
         .split(area);
 
@@ -376,10 +470,75 @@ fn render_hands_table(frame: &mut Frame<'_>, area: Rect, state: &TopState) {
     frame.render_stateful_widget(table, area, &mut table_state);
 }
 
+fn build_footer_status_line(state: &TopState) -> Line<'_> {
+    let schedules_label = state
+        .active_schedules_count
+        .map_or_else(|| "n/a".to_owned(), |n| format!("{n} active"));
+    let scripts_label = state
+        .loaded_scripts_count
+        .map_or_else(|| "n/a".to_owned(), |n| format!("{n} loaded"));
+    let ota_label = if let Some(ota) = &state.ota {
+        let ver = if ota.current_version.trim().is_empty() {
+            state.health.version.as_str()
+        } else {
+            ota.current_version.as_str()
+        };
+        let st = if ota.state.trim().is_empty() {
+            "idle"
+        } else {
+            ota.state.as_str()
+        };
+        if let Some(staged) = ota
+            .staged_version
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            format!("v{ver} ({st}->{staged}, reloads={})", ota.hot_reloads_count)
+        } else {
+            format!("v{ver} ({st}, reloads={})", ota.hot_reloads_count)
+        }
+    } else {
+        format!("v{} (n/a)", state.health.version)
+    };
+
+    Line::from(vec![
+        Span::styled(
+            "Schedules: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(schedules_label),
+        Span::raw("  |  "),
+        Span::styled(
+            "Scripts: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(scripts_label),
+        Span::raw("  |  "),
+        Span::styled(
+            "OTA: ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(ota_label),
+    ])
+}
+
 fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TopState) {
     let footer_block = Block::default().borders(Borders::ALL);
     let inner = footer_block.inner(area);
     frame.render_widget(footer_block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(1)])
+        .split(inner);
+
+    frame.render_widget(Paragraph::new(build_footer_status_line(state)), rows[0]);
 
     let keys_line = if let Some(msg) = &state.status_message {
         Line::from(vec![
@@ -443,7 +602,7 @@ fn render_footer(frame: &mut Frame<'_>, area: Rect, state: &TopState) {
             Span::raw(" select"),
         ])
     };
-    frame.render_widget(Paragraph::new(keys_line), inner);
+    frame.render_widget(Paragraph::new(keys_line), rows[1]);
 }
 
 async fn refresh_state(client: &DaemonClient, state: &mut TopState) {
@@ -463,6 +622,10 @@ async fn refresh_state(client: &DaemonClient, state: &mut TopState) {
             state.status_message = Some(format!("hands refresh failed: {err}"));
         }
     }
+    let (active_schedules_count, loaded_scripts_count, ota) = fetch_aux_telemetry(client).await;
+    state.active_schedules_count = active_schedules_count;
+    state.loaded_scripts_count = loaded_scripts_count;
+    state.ota = ota;
 }
 
 async fn handle_takeover_action(client: &DaemonClient, state: &mut TopState) {
@@ -790,5 +953,46 @@ mod tests {
         let screen = buffer_to_string(&terminal);
         assert!(screen.contains("Hands (0)"));
         assert!(screen.contains("No matching hands"));
+    }
+
+    #[test]
+    fn top_renders_schedules_scripts_ota_status_and_preserves_legacy_snapshot_json() {
+        // Legacy JSON consumers omitting Wave F optional fields deserialize cleanly.
+        let legacy_json = serde_json::json!({
+            "health": sample_health(512, 2048),
+            "hands": []
+        });
+        let legacy: TopSnapshot = serde_json::from_value(legacy_json).unwrap();
+        assert!(legacy.active_schedules_count.is_none());
+        assert!(legacy.loaded_scripts_count.is_none());
+        assert!(legacy.ota.is_none());
+
+        let snapshot = TopSnapshot {
+            health: sample_health(768, 2048),
+            hands: Vec::new(),
+            active_schedules_count: Some(2),
+            loaded_scripts_count: Some(5),
+            ota: Some(TopOtaSummary {
+                current_version: "1.1.0".to_owned(),
+                state: "staged".to_owned(),
+                hot_reloads_count: 3,
+                available_version: Some("1.2.0".to_owned()),
+                staged_version: Some("1.2.0".to_owned()),
+            }),
+        };
+        let encoded = serde_json::to_string(&snapshot).unwrap();
+        assert_eq!(
+            serde_json::from_str::<TopSnapshot>(&encoded).unwrap(),
+            snapshot
+        );
+
+        let backend = TestBackend::new(110, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+        let state = TopState::from_snapshot(snapshot, None);
+        terminal.draw(|frame| render_frame(frame, &state)).unwrap();
+        let screen = buffer_to_string(&terminal);
+        assert!(screen.contains("Schedules: 2 active"));
+        assert!(screen.contains("Scripts: 5 loaded"));
+        assert!(screen.contains("OTA: v1.1.0 (staged->1.2.0, reloads=3)"));
     }
 }
