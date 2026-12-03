@@ -377,6 +377,34 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         req: RamGovernorEnforceRequest,
     ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>>;
 
+    fn check_enclave_url_policy(
+        &self,
+        enclave: &str,
+        url: &str,
+        hand_id: Option<HandId>,
+    ) -> BoxFuture<'_, SahasraResult<()>>;
+
+    fn inject_hand_cookies(
+        &self,
+        hand_id: &HandId,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>>;
+
+    fn reload_config(
+        &self,
+        config: GlobalConfig,
+        enclaves: Vec<EnclaveConfig>,
+    ) -> BoxFuture<'_, SahasraResult<usize>>;
+
+    fn current_config(&self) -> GlobalConfig;
+
+    fn record_system_audit(
+        &self,
+        action: String,
+        enclave: String,
+        metadata: serde_json::Value,
+    ) -> BoxFuture<'_, SahasraResult<()>>;
+
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent>;
 }
 
@@ -738,7 +766,7 @@ struct LocalMigrationState {
 /// takeover/resume, enclave network policy enforcement, SQLite WAL persistence,
 /// bounded Swarm execution, audit logging, and live event streaming.
 pub struct LocalDaemonBackend {
-    config: GlobalConfig,
+    config: StdRwLock<GlobalConfig>,
     socket_path: String,
     started_at: Instant,
     entitlement_gate: EntitlementGate,
@@ -762,7 +790,7 @@ pub struct LocalDaemonBackend {
 impl fmt::Debug for LocalDaemonBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LocalDaemonBackend")
-            .field("config", &self.config)
+            .field("config", &self.current_config_snapshot())
             .field("socket_path", &self.socket_path)
             .field("edition", &self.phase7.license().edition())
             .field("license_path", &self.license_path)
@@ -802,7 +830,7 @@ impl LocalDaemonBackend {
         let phase7 = Phase7EcosystemManager::new(entitlement_gate.clone(), None);
 
         Self {
-            config,
+            config: StdRwLock::new(config),
             socket_path: socket_path.into(),
             started_at: Instant::now(),
             entitlement_gate,
@@ -1175,6 +1203,13 @@ impl LocalDaemonBackend {
         Ok(())
     }
 
+    fn current_config_snapshot(&self) -> GlobalConfig {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn check_capacity_limits(
         &self,
         active_hands: usize,
@@ -1182,10 +1217,11 @@ impl LocalDaemonBackend {
         requested_mb: u64,
         enforce_ram: bool,
     ) -> SahasraResult<()> {
+        let cfg = self.current_config_snapshot();
         let gate = self.phase7.license().current_gate();
-        if active_hands >= self.config.max_concurrent_hands {
+        if active_hands >= cfg.max_concurrent_hands {
             if matches!(
-                self.config.overflow_mode,
+                cfg.overflow_mode,
                 OverflowMode::CloudOnPressure | OverflowMode::CloudOnly
             ) {
                 gate.require(CommercialFeature::CloudHandPoolOverflow)?;
@@ -1193,17 +1229,17 @@ impl LocalDaemonBackend {
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
                 used_mb,
-                limit_mb: self.config.max_ram_mb,
+                limit_mb: cfg.max_ram_mb,
             });
         }
-        if enforce_ram && used_mb.saturating_add(requested_mb) > self.config.max_ram_mb {
-            if self.config.overflow_mode == OverflowMode::CloudOnPressure {
+        if enforce_ram && used_mb.saturating_add(requested_mb) > cfg.max_ram_mb {
+            if cfg.overflow_mode == OverflowMode::CloudOnPressure {
                 gate.require(CommercialFeature::CloudHandPoolOverflow)?;
             }
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
                 used_mb,
-                limit_mb: self.config.max_ram_mb,
+                limit_mb: cfg.max_ram_mb,
             });
         }
         Ok(())
@@ -1214,7 +1250,7 @@ impl LocalDaemonBackend {
         store: &DaemonStore,
         timestamp: DateTime<Utc>,
     ) -> Option<DaemonEvent> {
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
         if limit_mb == 0 {
             return None;
         }
@@ -1310,6 +1346,7 @@ impl LocalDaemonBackend {
         };
         self.check_capacity_limits(active_hands, current_ram_mb, estimated_ram_mb, false)?;
 
+        let cfg = self.current_config_snapshot();
         let target = self
             .overflow_scheduler
             .schedule(
@@ -1318,8 +1355,8 @@ impl LocalDaemonBackend {
                     enclave: validated.enclave.clone(),
                     estimated_ram_mb,
                     current_ram_mb,
-                    max_ram_mb: self.config.max_ram_mb,
-                    mode: self.config.overflow_mode,
+                    max_ram_mb: cfg.max_ram_mb,
+                    mode: cfg.overflow_mode,
                 },
             )
             .await?;
@@ -2268,14 +2305,12 @@ impl LocalDaemonBackend {
 
     async fn start_dag_run_inner(&self, req: DagRunRequest) -> SahasraResult<DagRunSummary> {
         let auth = self.auth_provider.authenticate(None).await?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
         let audit_enclave = req
             .enclave
             .clone()
-            .unwrap_or_else(|| self.config.default_enclave.clone());
-        let summary = self
-            .phase456
-            .start_dag_run(req, &self.config.default_enclave)
-            .await?;
+            .unwrap_or_else(|| default_enclave.clone());
+        let summary = self.phase456.start_dag_run(req, &default_enclave).await?;
 
         self.record_audit(AuditRecord::new(
             &audit_enclave,
@@ -2308,8 +2343,9 @@ impl LocalDaemonBackend {
             .approve_dag_node(&run_id, req, &auth.principal)
             .await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "dag.approve",
@@ -2333,8 +2369,9 @@ impl LocalDaemonBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let summary = self.phase456.resume_dag_run(&run_id, req).await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "dag.resume",
@@ -2351,10 +2388,11 @@ impl LocalDaemonBackend {
     }
 
     fn resolve_enclave_name(&self, requested: Option<&str>) -> SahasraResult<String> {
+        let default_enclave = self.current_config_snapshot().default_enclave;
         let enclave_name = requested
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or(&self.config.default_enclave)
+            .unwrap_or(&default_enclave)
             .to_owned();
         EnclaveConfig::default_for(&enclave_name).validate()?;
         Ok(enclave_name)
@@ -2489,8 +2527,9 @@ impl LocalDaemonBackend {
         let status = self.phase7.license().activate_license(&req.license_key)?;
         self.refresh_swarm_bridge_gate();
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "license.activate",
@@ -2535,8 +2574,9 @@ impl LocalDaemonBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let minted = self.phase7.rbac().mint_token(req)?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "rbac.token.mint",
@@ -2553,7 +2593,8 @@ impl LocalDaemonBackend {
 
     async fn list_fleet_nodes_inner(&self) -> SahasraResult<FleetSnapshot> {
         let _auth = self.auth_provider.authenticate(None).await?;
-        Ok(self.phase7.fleet().snapshot(self.config.overflow_mode))
+        let overflow_mode = self.current_config_snapshot().overflow_mode;
+        Ok(self.phase7.fleet().snapshot(overflow_mode))
     }
 
     async fn register_fleet_node_inner(
@@ -2562,9 +2603,10 @@ impl LocalDaemonBackend {
     ) -> SahasraResult<CloudNodeSpec> {
         let auth = self.auth_provider.authenticate(None).await?;
         let spec = self.phase7.fleet().register_node(req)?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
 
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "fleet.node.register",
@@ -2587,8 +2629,9 @@ impl LocalDaemonBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let response = self.phase7.fleet().remove_node(&node_id);
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "fleet.node.delete",
@@ -2611,14 +2654,15 @@ impl LocalDaemonBackend {
             let store = self.store.read().await;
             store.total_rss_mb()
         };
+        let cfg = self.current_config_snapshot();
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
             &req,
-            &self.config.default_enclave,
-            self.config.overflow_mode,
+            &cfg.default_enclave,
+            cfg.overflow_mode,
             current_ram_mb,
-            self.config.max_ram_mb,
+            cfg.max_ram_mb,
         )
     }
 
@@ -2628,9 +2672,10 @@ impl LocalDaemonBackend {
     ) -> SahasraResult<MultiCursorGroupInfo> {
         let auth = self.auth_provider.authenticate(None).await?;
         let info = self.phase456.create_multicursor_group(req).await?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
 
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             Some(info.leader.clone()),
             &auth.principal,
             "multicursor.group.create",
@@ -2653,8 +2698,9 @@ impl LocalDaemonBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let summary = self.phase456.broadcast_multicursor(&group_id, req).await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             Some(summary.leader.clone()),
             &auth.principal,
             "multicursor.broadcast",
@@ -2724,8 +2770,9 @@ impl LocalDaemonBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let closed_hands = self.shutdown().await;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "daemon.shutdown",
@@ -2951,7 +2998,7 @@ impl LocalDaemonBackend {
 
     async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
         let _auth = self.auth_provider.authenticate(None).await?;
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
         let (used_mb, active_hands, hibernated_hands, candidates) = {
             let store = self.store.read().await;
             snapshot_local_governor_state(&store)
@@ -2989,7 +3036,7 @@ impl LocalDaemonBackend {
         let started = Instant::now();
         let _auth = self.auth_provider.authenticate(None).await?;
         let dry_run = req.dry_run.unwrap_or(false);
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
 
         let (used_mb_before, _active_before, _hibernated_before, candidates) = {
             let store = self.store.read().await;
@@ -3095,6 +3142,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 (store.active_hands_count(), store.total_rss_mb())
             };
 
+            let max_ram_mb = self.current_config_snapshot().max_ram_mb;
             Ok(HealthResponse {
                 status: "ok".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -3103,7 +3151,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 edition: self.phase7.license().edition(),
                 active_hands,
                 total_rss_mb,
-                max_ram_mb: self.config.max_ram_mb,
+                max_ram_mb,
                 socket_path: self.socket_path.clone(),
             })
         })
@@ -3115,12 +3163,13 @@ impl ControlPlaneBackend for LocalDaemonBackend {
 
     fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>> {
         Box::pin(async move {
+            let default_enclave = self.current_config_snapshot().default_enclave;
             let mut enclaves = self.net_guard.list_enclaves().await;
             if !enclaves
                 .iter()
-                .any(|cfg| cfg.enclave.name == self.config.default_enclave)
+                .any(|cfg| cfg.enclave.name == default_enclave)
             {
-                enclaves.push(EnclaveConfig::default_for(&self.config.default_enclave));
+                enclaves.push(EnclaveConfig::default_for(&default_enclave));
                 enclaves.sort_by(|left, right| left.enclave.name.cmp(&right.enclave.name));
             }
             Ok(enclaves)
@@ -3380,9 +3429,8 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     fn engine_matrix(&self) -> BoxFuture<'_, SahasraResult<EngineMatrixReport>> {
         Box::pin(async move {
             let _auth = self.auth_provider.authenticate(None).await?;
-            Ok(self
-                .phase7
-                .engine_matrix(self.config.chromium_bin.as_deref()))
+            let chromium_bin = self.current_config_snapshot().chromium_bin;
+            Ok(self.phase7.engine_matrix(chromium_bin.as_deref()))
         })
     }
 
@@ -3623,6 +3671,112 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         req: RamGovernorEnforceRequest,
     ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>> {
         Box::pin(self.enforce_governor_inner(req))
+    }
+
+    fn check_enclave_url_policy(
+        &self,
+        enclave: &str,
+        url: &str,
+        hand_id: Option<HandId>,
+    ) -> BoxFuture<'_, SahasraResult<()>> {
+        let enclave = enclave.to_owned();
+        let url = url.to_owned();
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            self.enforce_network_url(&enclave, &url, hand_id, &auth.principal)
+                .await
+        })
+    }
+
+    fn inject_hand_cookies(
+        &self,
+        hand_id: &HandId,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            let count = cookies.len();
+            let mut store = self.store.write().await;
+            let hand = store
+                .hands
+                .get_mut(&hand_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            for cookie in cookies {
+                if let Some(existing) = hand.cookies.iter_mut().find(|c| {
+                    c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+                }) {
+                    *existing = cookie;
+                } else {
+                    hand.cookies.push(cookie);
+                }
+            }
+            hand.summary.updated_at = Utc::now();
+            Ok(count)
+        })
+    }
+
+    fn reload_config(
+        &self,
+        config: GlobalConfig,
+        enclaves: Vec<EnclaveConfig>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            config.validate()?;
+            for enclave in &enclaves {
+                enclave.validate()?;
+            }
+            let loaded_count = enclaves.len();
+            *self.config.write().unwrap_or_else(PoisonError::into_inner) = config.clone();
+            for enclave in enclaves {
+                self.register_enclave(enclave).await?;
+            }
+            self.record_audit(AuditRecord::new(
+                &config.default_enclave,
+                None,
+                &auth.principal,
+                "system.config.reload",
+                "ok",
+                serde_json::json!({
+                    "max_ram_mb": config.max_ram_mb,
+                    "max_concurrent_hands": config.max_concurrent_hands,
+                    "default_enclave": config.default_enclave,
+                    "overflow_mode": config.overflow_mode,
+                    "enclaves_loaded": loaded_count,
+                }),
+            ))
+            .await?;
+            Ok(loaded_count)
+        })
+    }
+
+    fn current_config(&self) -> GlobalConfig {
+        self.current_config_snapshot()
+    }
+
+    fn record_system_audit(
+        &self,
+        action: String,
+        enclave: String,
+        metadata: serde_json::Value,
+    ) -> BoxFuture<'_, SahasraResult<()>> {
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            let target_enclave = if enclave.trim().is_empty() {
+                self.current_config_snapshot().default_enclave
+            } else {
+                enclave
+            };
+            self.record_audit(AuditRecord::new(
+                &target_enclave,
+                None,
+                &auth.principal,
+                &action,
+                "ok",
+                metadata,
+            ))
+            .await
+        })
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {

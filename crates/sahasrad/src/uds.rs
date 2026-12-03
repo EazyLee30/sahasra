@@ -76,25 +76,25 @@ pub fn bind_unix_listener(socket_path: &Path) -> SahasraResult<tokio::net::UnixL
                 )));
             }
 
-            match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(_) => {
-                    return Err(SahasraError::InvalidConfig(format!(
-                        "another sahasrad instance is already listening on `{}`",
+            if is_unix_socket_actively_listening(socket_path) {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "another sahasrad instance is already listening on `{}`",
+                    socket_path.display()
+                )));
+            }
+
+            tracing::debug!(
+                path = %socket_path.display(),
+                "removing stale unix socket before binding"
+            );
+            match fs::remove_file(socket_path) {
+                Ok(()) => {}
+                Err(remove_err) if remove_err.kind() == io::ErrorKind::NotFound => {}
+                Err(remove_err) => {
+                    return Err(SahasraError::Internal(format!(
+                        "failed to remove stale unix socket `{}`: {remove_err}",
                         socket_path.display()
                     )));
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        path = %socket_path.display(),
-                        %err,
-                        "removing stale unix socket before binding"
-                    );
-                    fs::remove_file(socket_path).map_err(|remove_err| {
-                        SahasraError::Internal(format!(
-                            "failed to remove stale unix socket `{}`: {remove_err}",
-                            socket_path.display()
-                        ))
-                    })?;
                 }
             }
         }
@@ -160,6 +160,59 @@ pub async fn serve_unix(
 ) -> SahasraResult<()> {
     let listener = bind_unix_listener(&socket_path)?;
     serve_unix_listener(listener, socket_path, router, shutdown).await
+}
+
+#[cfg(unix)]
+fn is_unix_socket_actively_listening(socket_path: &Path) -> bool {
+    use std::io::Read as _;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    const PROBE_ATTEMPTS: usize = 3;
+    const PROBE_BACKOFF: Duration = Duration::from_millis(20);
+
+    for attempt in 0..PROBE_ATTEMPTS {
+        let Ok(mut stream) = UnixStream::connect(socket_path) else {
+            return false;
+        };
+
+        // On macOS, a just-closed socket can briefly return Ok from connect() while the
+        // kernel tears down a closing listener fd. Confirm the peer stays reachable across
+        // a brief backoff and does not immediately EOF/reset.
+        let _ = stream.set_nonblocking(true);
+        let mut probe_buf = [0_u8; 1];
+        let peer_closed = match stream.read(&mut probe_buf) {
+            Ok(0) => true,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::NotConnected
+                ) =>
+            {
+                true
+            }
+            Ok(_) | Err(_) => false,
+        };
+        drop(stream);
+
+        if peer_closed {
+            if attempt + 1 < PROBE_ATTEMPTS {
+                std::thread::sleep(PROBE_BACKOFF);
+                continue;
+            }
+            return false;
+        }
+
+        if attempt + 1 < PROBE_ATTEMPTS {
+            std::thread::sleep(PROBE_BACKOFF);
+            continue;
+        }
+        return true;
+    }
+
+    false
 }
 
 #[cfg(unix)]

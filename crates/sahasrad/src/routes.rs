@@ -26,6 +26,10 @@ use crate::backend::{
 use crate::error::{
     ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
 };
+use crate::ota::{
+    ConfigReloadRequest, ConfigReloadResponse, OtaApplyRequest, OtaApplyResponse, OtaCheckRequest,
+    OtaCheckResponse, OtaRollbackResponse, OtaStageRequest, OtaStageResponse, OtaStatusResponse,
+};
 use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
@@ -115,6 +119,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/audit", get(list_audit_records))
         .route("/v1/audit/export", get(export_audit))
         .route("/v1/events", get(events_ws_handler))
+        .route("/v1/system/update/status", get(ota_status))
+        .route("/v1/system/update/check", post(ota_check))
+        .route("/v1/system/update/stage", post(ota_stage))
+        .route("/v1/system/update/apply", post(ota_apply))
+        .route("/v1/system/update/rollback", post(ota_rollback))
+        .route("/v1/system/reload", post(reload_system_config))
         .route("/v1/shutdown", post(shutdown_daemon))
         .fallback(fallback_handler)
         .with_state(state)
@@ -596,6 +606,56 @@ async fn cancel_schedule(
 ) -> ApiResult<CancelScheduleResponse> {
     let resp = state.scheduler().cancel_schedule(&id).await?;
     ok_json(resp)
+}
+
+async fn ota_status(State(state): State<AppState>) -> ApiResult<OtaStatusResponse> {
+    let status = state.ota().status().await?;
+    ok_json(status)
+}
+
+async fn ota_check(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<OtaCheckResponse> {
+    let bytes = extract_body(body)?;
+    let req: OtaCheckRequest = parse_optional_json_body(&bytes)?;
+    let response = state.ota().check(req).await?;
+    ok_json(response)
+}
+
+async fn ota_stage(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<OtaStageResponse> {
+    let bytes = extract_body(body)?;
+    let req: OtaStageRequest = parse_optional_json_body(&bytes)?;
+    let response = state.ota().stage(req).await?;
+    ok_json(response)
+}
+
+async fn ota_apply(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<OtaApplyResponse> {
+    let bytes = extract_body(body)?;
+    let req: OtaApplyRequest = parse_optional_json_body(&bytes)?;
+    let response = state.ota().apply(req).await?;
+    ok_json(response)
+}
+
+async fn ota_rollback(State(state): State<AppState>) -> ApiResult<OtaRollbackResponse> {
+    let response = state.ota().rollback().await?;
+    ok_json(response)
+}
+
+async fn reload_system_config(
+    State(state): State<AppState>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ConfigReloadResponse> {
+    let bytes = extract_body(body)?;
+    let req: ConfigReloadRequest = parse_optional_json_body(&bytes)?;
+    let response = state.ota().reload_config(req).await?;
+    ok_json(response)
 }
 
 async fn shutdown_daemon(

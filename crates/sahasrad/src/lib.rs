@@ -2,6 +2,7 @@
 //!
 //! Provides the local control-plane backend, Axum `/v1` HTTP and WebSocket router,
 //! Unix Domain Socket / loopback TCP transport server, CLI configuration parsing,
+//! hybrid protocol turbo scheduler, non-disruptive OTA / hot-reload manager,
 //! and unified daemon entrypoint [`run_daemon`].
 
 pub mod backend;
@@ -9,6 +10,7 @@ pub mod cli;
 pub mod error;
 pub mod integrations;
 pub mod live_backend;
+pub mod ota;
 pub mod phase456;
 pub mod phase7_control;
 pub mod routes;
@@ -26,6 +28,14 @@ pub use cli::{CliArgs, DaemonDriverKind, LogFormat};
 pub use error::{ApiError, ApiResult};
 pub use integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultBackedAuditSink, VaultPersistence};
 pub use live_backend::LiveChromiumBackend;
+pub use ota::{
+    CheckpointedHandMeta, ConfigReloadRequest, ConfigReloadResponse, DEFAULT_GITHUB_RELEASE_URL,
+    HotUpgradeCheckpoint, OTA_MANIFEST_URL_ENV, OTA_PUBLIC_KEY_B64_ENV, OTA_TARGET_BINARY_ENV,
+    OtaApplyRequest, OtaApplyResponse, OtaChannel, OtaCheckRequest, OtaCheckResponse, OtaManager,
+    OtaManifest, OtaPlatformArtifact, OtaRollbackResponse, OtaStageRequest, OtaStageResponse,
+    OtaState, OtaStatusResponse, canonical_ota_signing_message, load_enclaves_from_dir,
+    verify_ota_ed25519_signature,
+};
 pub use phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetManager, FleetPlanRequest,
@@ -45,8 +55,10 @@ pub use phase456::{
 pub use routes::build_router;
 pub use scheduler::{
     CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest,
-    DEFAULT_CAPTCHA_GUARD_KEYWORDS, HumanHandoffMode, MIN_POLL_INTERVAL_MS, ScheduleManager,
-    ScheduleTaskSummary, WatchActionStep, WatchCondition, WatchTaskState, WatchTrigger,
+    DEFAULT_CAPTCHA_GUARD_KEYWORDS, ExecutionProfile, HumanHandoffMode, MIN_POLL_INTERVAL_MS,
+    ProtocolActionSpec, ProtocolProbeSpec, ScheduleManager, ScheduleTaskSummary,
+    ServerClockCalibration, WatchActionStep, WatchCondition, WatchTaskState, WatchTrigger,
+    calibrate_server_clock, extract_json_path,
 };
 pub use state::AppState;
 pub use uds::ListenTarget;
@@ -55,22 +67,24 @@ pub use v02_controls::{
     RamGovernorStatus, ScreencastQuery, ScreencastWireFrame, ValidatedHumanInput,
 };
 
-use std::ffi::OsStr;
-use std::fs;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use sahasra_core::{EnclaveConfig, SahasraError, SahasraPaths, SahasraResult};
+use sahasra_core::{SahasraPaths, SahasraResult};
 use tokio_util::sync::CancellationToken;
 
 /// Resolves runtime paths and configuration, builds the control-plane router,
-/// and serves requests until `shutdown` is cancelled.
+/// rehydrates persisted schedules, wires OTA / live hot-reload state, and serves
+/// requests until `shutdown` is cancelled.
 pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraResult<()> {
     let paths = resolve_paths(&args)?;
     let config = args.load_config(&paths)?;
     let target = args.resolve_listen_target(paths.socket_path.clone());
     let listen_address = target.display_address();
-    let enclaves = load_enclave_configs_from_dir(&paths.enclaves_dir)?;
+    let enclaves = load_enclaves_from_dir(&paths.enclaves_dir)?;
+    let active_config_path = args
+        .config
+        .clone()
+        .unwrap_or_else(|| paths.config_path.clone());
 
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
@@ -96,10 +110,22 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
             }
             let backend: Arc<dyn ControlPlaneBackend> =
                 Arc::clone(&local) as Arc<dyn ControlPlaneBackend>;
-            let state = AppState::new(backend).with_shutdown_token(shutdown.clone());
+            let state = AppState::with_runtime_dirs(
+                backend,
+                &paths.home_dir,
+                Some(active_config_path),
+                Some(paths.enclaves_dir.clone()),
+            )
+            .with_shutdown_token(shutdown.clone());
+            let rehydrated = state.scheduler().rehydrate_from_disk().await?;
+            if rehydrated > 0 {
+                tracing::info!(rehydrated, "rehydrated persisted schedules from disk");
+            }
+            let scheduler = state.scheduler_arc();
             let router = build_router(state);
 
             let serve_result = uds::serve(target, router, shutdown).await;
+            scheduler.cancel_all().await;
             let _ = local.shutdown().await;
             serve_result?;
         }
@@ -116,10 +142,22 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
             }
             let backend: Arc<dyn ControlPlaneBackend> =
                 Arc::clone(&live) as Arc<dyn ControlPlaneBackend>;
-            let state = AppState::new(backend).with_shutdown_token(shutdown.clone());
+            let state = AppState::with_runtime_dirs(
+                backend,
+                &paths.home_dir,
+                Some(active_config_path),
+                Some(paths.enclaves_dir.clone()),
+            )
+            .with_shutdown_token(shutdown.clone());
+            let rehydrated = state.scheduler().rehydrate_from_disk().await?;
+            if rehydrated > 0 {
+                tracing::info!(rehydrated, "rehydrated persisted schedules from disk");
+            }
+            let scheduler = state.scheduler_arc();
             let router = build_router(state);
 
             let serve_result = uds::serve(target, router, shutdown).await;
+            scheduler.cancel_all().await;
             live.shutdown().await;
             serve_result?;
         }
@@ -127,55 +165,6 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
 
     tracing::info!("sahasrad control plane stopped cleanly");
     Ok(())
-}
-
-fn load_enclave_configs_from_dir(enclaves_dir: &Path) -> SahasraResult<Vec<EnclaveConfig>> {
-    if !enclaves_dir.exists() {
-        return Ok(Vec::new());
-    }
-
-    let entries = fs::read_dir(enclaves_dir).map_err(|err| {
-        SahasraError::InvalidConfig(format!(
-            "failed to read enclaves directory `{}`: {err}",
-            enclaves_dir.display()
-        ))
-    })?;
-
-    let mut toml_paths: Vec<PathBuf> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            SahasraError::InvalidConfig(format!(
-                "failed to inspect entry in `{}`: {err}",
-                enclaves_dir.display()
-            ))
-        })?;
-        let path = entry.path();
-        if path.is_file() && path.extension().and_then(OsStr::to_str) == Some("toml") {
-            toml_paths.push(path);
-        } else if path.is_dir() {
-            let nested = path.join("enclave.toml");
-            if nested.is_file() {
-                toml_paths.push(nested);
-            }
-        }
-    }
-
-    toml_paths.sort();
-
-    let mut configs = Vec::with_capacity(toml_paths.len());
-    for path in toml_paths {
-        let raw = fs::read_to_string(&path).map_err(|err| {
-            SahasraError::InvalidConfig(format!(
-                "failed to read enclave config `{}`: {err}",
-                path.display()
-            ))
-        })?;
-        let enclave = EnclaveConfig::from_toml_str(&raw)?;
-        enclave.validate()?;
-        configs.push(enclave);
-    }
-
-    Ok(configs)
 }
 
 fn resolve_paths(args: &CliArgs) -> SahasraResult<SahasraPaths> {

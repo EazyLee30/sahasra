@@ -1878,8 +1878,10 @@ name = "sahasrad"
 version = "1.0.1"
 dependencies = [
  "axum",
+ "base64",
  "chrono",
  "clap",
+ "ed25519-dalek",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -1895,6 +1897,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
+ "toml",
  "tower",
  "tracing",
  "tracing-subscriber",

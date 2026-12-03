@@ -1,0 +1,1773 @@
+//! Non-Disruptive OTA Auto-Update, Active Work Busy Guard, Hot-Upgrade Checkpointing,
+//! Rollback, and Live Zero-Restart Configuration Hot-Reload for `sahasrad`.
+//!
+//! Safety & integrity guarantees:
+//! - **SHA-256 verification (fail-closed)**: downloaded update artifacts are hashed with
+//!   `sahasra_core::sha256_hex` and compared in constant time (`sahasra_core::ct_eq`). Any
+//!   mismatch deletes the temporary download and aborts staging.
+//! - **Ed25519 signature verification (fail-closed)**: verified using `ed25519_dalek::VerifyingKey::verify_strict`
+//!   over canonical message `sahasra-ota-v1:{version}:{sha256_hex}`.
+//! - **Active Work Busy Guard**: never restarts or swaps while Hands are in `Takeover` or
+//!   schedules are in `WaitingHumanPayment | WaitingHumanVerification | Executing` when
+//!   `defer_while_busy: true` (default). Automatically defers into `pending_idle_swap` and
+//!   completes the atomic swap once busy work reaches `0`.
+//! - **Atomic Hot-Upgrade Checkpoint & Rollback**: snapshots active Hands and Schedules to
+//!   `<ota_dir>/hot_upgrade_checkpoint.json`, backs up the target binary to `<target>.prev`,
+//!   swaps atomically via rename, and supports instant rollback.
+//! - **Live Hot-Reload**: reloads `sahasrad.toml` / `config.toml` and enclave `.toml` policies
+//!   in-place with zero dropped Hands or WebSockets.
+
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+use chrono::{DateTime, Utc};
+use ed25519_dalek::{Signature, VerifyingKey};
+use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
+use hyper::{Method, Request, Uri};
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
+use hyper_util::rt::TokioExecutor;
+use sahasra_core::{
+    EnclaveConfig, EngineMode, GlobalConfig, HandId, HandState, InteractionMode, SahasraError,
+    SahasraResult, ct_eq, sha256_hex,
+};
+use serde::{Deserialize, Serialize};
+use tokio::sync::RwLock;
+
+use crate::backend::{ControlPlaneBackend, HandListFilter};
+use crate::scheduler::{ScheduleManager, ScheduleTaskSummary};
+
+/// Default GitHub Releases API URL used when neither `manifest_url` nor
+/// `SAHASRA_OTA_MANIFEST_URL` is configured.
+pub const DEFAULT_GITHUB_RELEASE_URL: &str =
+    "https://api.github.com/repos/EazyLee30/sahasra/releases/latest";
+
+/// Environment variable overriding the default OTA manifest URL.
+pub const OTA_MANIFEST_URL_ENV: &str = "SAHASRA_OTA_MANIFEST_URL";
+
+/// Environment variable supplying a base64-encoded 32-byte Ed25519 public verifying key for OTA.
+pub const OTA_PUBLIC_KEY_B64_ENV: &str = "SAHASRA_OTA_PUBLIC_KEY_B64";
+
+/// Environment variable overriding the target binary path swapped during `POST /v1/system/update/apply`.
+pub const OTA_TARGET_BINARY_ENV: &str = "SAHASRA_OTA_TARGET_BINARY";
+
+const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const IDLE_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+type OtaHttpClient = Client<HttpConnector, Full<Bytes>>;
+
+const fn default_true() -> bool {
+    true
+}
+
+/// Release channel tracked by [`OtaManager`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtaChannel {
+    #[default]
+    Stable,
+    Beta,
+    Nightly,
+}
+
+/// Lifecycle state of the daemon OTA updater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OtaState {
+    #[default]
+    Idle,
+    Checking,
+    UpdateAvailable,
+    Staging,
+    Staged,
+    PendingIdleSwap,
+    Applying,
+    RolledBack,
+    Error,
+}
+
+/// Platform-specific artifact entry inside a multi-platform [`OtaManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaPlatformArtifact {
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature_b64: Option<String>,
+}
+
+/// Normalized release manifest consumed by `POST /v1/system/update/check` and `/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaManifest {
+    #[serde(alias = "latest_version", alias = "tag_name")]
+    pub version: String,
+    #[serde(default)]
+    pub channel: Option<OtaChannel>,
+    #[serde(default, alias = "body")]
+    pub release_notes: Option<String>,
+    #[serde(default)]
+    pub artifact_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub signature_b64: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub artifacts: BTreeMap<String, OtaPlatformArtifact>,
+}
+
+/// Response payload for `GET /v1/system/update/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaStatusResponse {
+    pub current_version: String,
+    pub channel: OtaChannel,
+    pub state: OtaState,
+    pub available_version: Option<String>,
+    pub staged_version: Option<String>,
+    pub staged_path: Option<String>,
+    pub staged_sha256: Option<String>,
+    pub signature_verified: bool,
+    pub busy_sessions: usize,
+    pub busy_reason: Option<String>,
+    pub deferred_apply: bool,
+    pub rollback_available: bool,
+    pub previous_binary_path: Option<String>,
+    pub last_checked_at: Option<DateTime<Utc>>,
+    pub last_error: Option<String>,
+    pub hot_reloads_count: u64,
+}
+
+/// Request payload for `POST /v1/system/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaCheckRequest {
+    #[serde(default)]
+    pub channel: Option<OtaChannel>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+}
+
+/// Response payload for `POST /v1/system/update/check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaCheckResponse {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub channel: OtaChannel,
+    pub release_notes: Option<String>,
+    pub artifact_url: Option<String>,
+    pub sha256: Option<String>,
+    pub signature_b64: Option<String>,
+    pub published_at: Option<DateTime<Utc>>,
+    pub status: OtaStatusResponse,
+}
+
+/// Request payload for `POST /v1/system/update/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct OtaStageRequest {
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub artifact_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub signature_b64: Option<String>,
+    #[serde(default)]
+    pub manifest_url: Option<String>,
+    #[serde(default)]
+    pub public_key_b64: Option<String>,
+}
+
+/// Response payload for `POST /v1/system/update/stage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaStageResponse {
+    pub staged_version: String,
+    pub staged_path: String,
+    pub sha256: String,
+    pub bytes_written: u64,
+    pub signature_verified: bool,
+    pub status: OtaStatusResponse,
+}
+
+/// Request payload for `POST /v1/system/update/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaApplyRequest {
+    #[serde(default = "default_true")]
+    pub defer_while_busy: bool,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+impl Default for OtaApplyRequest {
+    fn default() -> Self {
+        Self {
+            defer_while_busy: true,
+            force: false,
+            dry_run: false,
+        }
+    }
+}
+
+/// Response payload for `POST /v1/system/update/apply`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaApplyResponse {
+    pub applied: bool,
+    pub deferred: bool,
+    pub dry_run: bool,
+    pub active_version: String,
+    pub target_version: String,
+    pub busy_sessions: usize,
+    pub busy_reason: Option<String>,
+    pub checkpoint_path: Option<String>,
+    pub backup_path: Option<String>,
+    pub status: OtaStatusResponse,
+}
+
+/// Response payload for `POST /v1/system/update/rollback`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtaRollbackResponse {
+    pub rolled_back: bool,
+    pub restored_version: String,
+    pub backup_path: String,
+    pub status: OtaStatusResponse,
+}
+
+/// Request payload for `POST /v1/system/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConfigReloadRequest {
+    #[serde(default)]
+    pub config_path: Option<String>,
+    #[serde(default)]
+    pub enclaves_dir: Option<String>,
+}
+
+/// Response payload for `POST /v1/system/reload`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigReloadResponse {
+    pub reloaded: bool,
+    pub max_ram_mb: u64,
+    pub max_concurrent_hands: usize,
+    pub enclaves_loaded: usize,
+    pub reload_count: u64,
+    pub active_hands_preserved: usize,
+    pub reloaded_at: DateTime<Utc>,
+}
+
+/// Metadata entry captured for each active Hand inside a [`HotUpgradeCheckpoint`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckpointedHandMeta {
+    pub hand_id: HandId,
+    pub enclave: String,
+    pub url: Option<String>,
+    pub engine_mode: EngineMode,
+    pub state: HandState,
+    pub interaction_mode: InteractionMode,
+}
+
+/// Atomic state snapshot written before binary swap for zero-disruption recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotUpgradeCheckpoint {
+    pub created_at: DateTime<Utc>,
+    pub from_version: String,
+    pub to_version: String,
+    pub hands: Vec<CheckpointedHandMeta>,
+    pub schedules: Vec<ScheduleTaskSummary>,
+}
+
+#[derive(Debug, Clone)]
+struct OtaInnerState {
+    current_version: String,
+    previous_version: Option<String>,
+    channel: OtaChannel,
+    state: OtaState,
+    available_version: Option<String>,
+    last_manifest: Option<OtaManifest>,
+    staged_version: Option<String>,
+    staged_path: Option<PathBuf>,
+    staged_sha256: Option<String>,
+    signature_verified: bool,
+    deferred_apply: bool,
+    rollback_available: bool,
+    previous_binary_path: Option<PathBuf>,
+    last_checked_at: Option<DateTime<Utc>>,
+    last_error: Option<String>,
+}
+
+impl Default for OtaInnerState {
+    fn default() -> Self {
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            previous_version: None,
+            channel: OtaChannel::Stable,
+            state: OtaState::Idle,
+            available_version: None,
+            last_manifest: None,
+            staged_version: None,
+            staged_path: None,
+            staged_sha256: None,
+            signature_verified: false,
+            deferred_apply: false,
+            rollback_available: false,
+            previous_binary_path: None,
+            last_checked_at: None,
+            last_error: None,
+        }
+    }
+}
+
+/// Daemon-wide supervisor coordinating verified OTA updates, idle-guarded binary swaps,
+/// rollback, and live in-place configuration hot-reload.
+pub struct OtaManager {
+    backend: Arc<dyn ControlPlaneBackend>,
+    scheduler: Arc<ScheduleManager>,
+    http_client: OtaHttpClient,
+    ota_dir: PathBuf,
+    default_config_path: Option<PathBuf>,
+    default_enclaves_dir: Option<PathBuf>,
+    target_binary_override: Option<PathBuf>,
+    trusted_public_key_b64: Option<String>,
+    inner: RwLock<OtaInnerState>,
+    hot_reloads_count: AtomicU64,
+    temp_seq: AtomicU64,
+    idle_watcher_running: AtomicBool,
+}
+
+impl std::fmt::Debug for OtaManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtaManager")
+            .field("ota_dir", &self.ota_dir)
+            .field("default_config_path", &self.default_config_path)
+            .field("default_enclaves_dir", &self.default_enclaves_dir)
+            .field("target_binary_override", &self.target_binary_override)
+            .field(
+                "has_trusted_public_key",
+                &self.trusted_public_key_b64.is_some(),
+            )
+            .field(
+                "hot_reloads_count",
+                &self.hot_reloads_count.load(Ordering::Relaxed),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl OtaManager {
+    /// Creates an [`OtaManager`] rooted at `ota_dir`.
+    pub fn new(
+        backend: Arc<dyn ControlPlaneBackend>,
+        scheduler: Arc<ScheduleManager>,
+        ota_dir: PathBuf,
+    ) -> Self {
+        let http_client = Client::builder(TokioExecutor::new())
+            .pool_idle_timeout(Duration::from_secs(30))
+            .build_http::<Full<Bytes>>();
+        let trusted_public_key_b64 = std::env::var(OTA_PUBLIC_KEY_B64_ENV)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+        let target_binary_override = std::env::var(OTA_TARGET_BINARY_ENV)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        Self {
+            backend,
+            scheduler,
+            http_client,
+            ota_dir,
+            default_config_path: None,
+            default_enclaves_dir: None,
+            target_binary_override,
+            trusted_public_key_b64,
+            inner: RwLock::new(OtaInnerState::default()),
+            hot_reloads_count: AtomicU64::new(0),
+            temp_seq: AtomicU64::new(0),
+            idle_watcher_running: AtomicBool::new(false),
+        }
+    }
+
+    /// Configures default `config.toml` and `enclaves_dir` paths for `POST /v1/system/reload`.
+    pub fn with_reload_paths(
+        mut self,
+        config_path: Option<PathBuf>,
+        enclaves_dir: Option<PathBuf>,
+    ) -> Self {
+        self.default_config_path = config_path;
+        self.default_enclaves_dir = enclaves_dir;
+        self
+    }
+
+    /// Overrides the target binary path swapped during `apply` / `rollback` (useful in tests and
+    /// packaged launch wrappers).
+    pub fn with_target_binary(mut self, target_binary: PathBuf) -> Self {
+        self.target_binary_override = Some(target_binary);
+        self
+    }
+
+    /// Configures a trusted base64-encoded 32-byte Ed25519 verifying key for OTA staging.
+    pub fn with_trusted_public_key_b64(mut self, public_key_b64: impl Into<String>) -> Self {
+        let trimmed = public_key_b64.into().trim().to_owned();
+        if !trimmed.is_empty() {
+            self.trusted_public_key_b64 = Some(trimmed);
+        }
+        self
+    }
+
+    /// Returns the live [`OtaStatusResponse`] including current active-work busy counts.
+    pub async fn status(&self) -> SahasraResult<OtaStatusResponse> {
+        let (busy_sessions, busy_reason) = self.evaluate_busy_guard().await?;
+        let inner = self.inner.read().await.clone();
+        Ok(self.build_status_response(&inner, busy_sessions, busy_reason))
+    }
+
+    /// Checks for available updates from `manifest_url`, `SAHASRA_OTA_MANIFEST_URL`, or GitHub Releases.
+    pub async fn check(&self, req: OtaCheckRequest) -> SahasraResult<OtaCheckResponse> {
+        let channel = {
+            let mut inner = self.inner.write().await;
+            if let Some(ch) = req.channel {
+                inner.channel = ch;
+            }
+            inner.state = OtaState::Checking;
+            inner.last_error = None;
+            inner.channel
+        };
+
+        let manifest_url = resolve_manifest_url(req.manifest_url.as_deref());
+        let manifest = match self.fetch_and_parse_manifest(&manifest_url).await {
+            Ok(m) => m,
+            Err(err) => {
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::Error;
+                inner.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+
+        let normalized_latest = normalize_version(&manifest.version);
+        let (artifact_url, sha256, signature_b64) = resolve_manifest_artifact(&manifest);
+        let effective_channel = manifest.channel.unwrap_or(channel);
+
+        let (current_version, update_available) = {
+            let mut inner = self.inner.write().await;
+            let current = inner.current_version.clone();
+            let available = is_newer_version(&current, &normalized_latest);
+            inner.channel = effective_channel;
+            inner.available_version = if available {
+                Some(normalized_latest.clone())
+            } else {
+                None
+            };
+            inner.last_manifest = Some(manifest.clone());
+            inner.last_checked_at = Some(Utc::now());
+            inner.last_error = None;
+            if inner.staged_path.is_none() {
+                inner.state = if available {
+                    OtaState::UpdateAvailable
+                } else {
+                    OtaState::Idle
+                };
+            }
+            (current, available)
+        };
+
+        let status = self.status().await?;
+        Ok(OtaCheckResponse {
+            current_version,
+            latest_version: normalized_latest,
+            update_available,
+            channel: effective_channel,
+            release_notes: manifest.release_notes,
+            artifact_url,
+            sha256,
+            signature_b64,
+            published_at: manifest.published_at,
+            status,
+        })
+    }
+
+    async fn resolve_stage_inputs(
+        &self,
+        req: OtaStageRequest,
+    ) -> SahasraResult<ResolvedStageInput> {
+        let fetched_manifest = if let Some(ref url) = req.manifest_url {
+            Some(self.fetch_and_parse_manifest(url).await?)
+        } else {
+            self.inner.read().await.last_manifest.clone()
+        };
+
+        let (manifest_ver, manifest_url, manifest_sha, manifest_sig) =
+            if let Some(ref m) = fetched_manifest {
+                let (a_url, a_sha, a_sig) = resolve_manifest_artifact(m);
+                (Some(normalize_version(&m.version)), a_url, a_sha, a_sig)
+            } else {
+                (None, None, None, None)
+            };
+
+        let version = req
+            .version
+            .as_deref()
+            .map(normalize_version)
+            .filter(|v| !v.is_empty())
+            .or(manifest_ver)
+            .ok_or_else(|| {
+                SahasraError::InvalidConfig(
+                    "OTA stage requires `version` (or a checked/supplied `manifest_url`)"
+                        .to_owned(),
+                )
+            })?;
+        validate_safe_version_segment(&version)?;
+
+        let artifact_url = req
+            .artifact_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .or(manifest_url)
+            .ok_or_else(|| {
+                SahasraError::InvalidConfig(
+                    "OTA stage requires `artifact_url` (or a manifest containing one)".to_owned(),
+                )
+            })?;
+
+        let expected_sha256 = req
+            .sha256
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_ascii_lowercase)
+            .or_else(|| manifest_sha.map(|s| s.trim().to_ascii_lowercase()));
+
+        let signature_b64 = req
+            .signature_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| manifest_sig.filter(|s| !s.trim().is_empty()));
+
+        let trusted_pubkey_b64 = req
+            .public_key_b64
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| self.trusted_public_key_b64.clone());
+
+        Ok(ResolvedStageInput {
+            version,
+            artifact_url,
+            expected_sha256,
+            signature_b64,
+            trusted_pubkey_b64,
+        })
+    }
+
+    /// Downloads, verifies (SHA-256 + Ed25519 fail-closed), and atomically stages an update binary.
+    pub async fn stage(&self, req: OtaStageRequest) -> SahasraResult<OtaStageResponse> {
+        let input = self.resolve_stage_inputs(req).await?;
+
+        {
+            let mut inner = self.inner.write().await;
+            inner.state = OtaState::Staging;
+            inner.last_error = None;
+        }
+
+        let staged_dir = self.ota_dir.join("staged").join(&input.version);
+        let final_path = staged_dir.join("sahasrad");
+        let seq = self.temp_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let tmp_path = staged_dir.join(format!("sahasrad.tmp.{seq}"));
+
+        let stage_res = self
+            .download_verify_and_stage(
+                &input.version,
+                &input.artifact_url,
+                input.expected_sha256.as_deref(),
+                input.signature_b64.as_deref(),
+                input.trusted_pubkey_b64.as_deref(),
+                &staged_dir,
+                &tmp_path,
+                &final_path,
+            )
+            .await;
+
+        let (computed_sha256, bytes_written, signature_verified) = match stage_res {
+            Ok(ok) => ok,
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::Error;
+                inner.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
+
+        {
+            let mut inner = self.inner.write().await;
+            inner.state = OtaState::Staged;
+            inner.staged_version = Some(input.version.clone());
+            inner.staged_path = Some(final_path.clone());
+            inner.staged_sha256 = Some(computed_sha256.clone());
+            inner.signature_verified = signature_verified;
+            inner.deferred_apply = false;
+            inner.last_error = None;
+        }
+
+        let status = self.status().await?;
+        Ok(OtaStageResponse {
+            staged_version: input.version,
+            staged_path: final_path.display().to_string(),
+            sha256: computed_sha256,
+            bytes_written,
+            signature_verified,
+            status,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn download_verify_and_stage(
+        &self,
+        version: &str,
+        artifact_url: &str,
+        expected_sha256: Option<&str>,
+        signature_b64: Option<&str>,
+        trusted_pubkey_b64: Option<&str>,
+        staged_dir: &Path,
+        tmp_path: &Path,
+        final_path: &Path,
+    ) -> SahasraResult<(String, u64, bool)> {
+        let bytes = self.fetch_bytes(artifact_url, MAX_ARTIFACT_BYTES).await?;
+        if bytes.is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "downloaded OTA artifact is empty".to_owned(),
+            ));
+        }
+
+        let staged_dir_buf = staged_dir.to_path_buf();
+        let tmp_path_buf = tmp_path.to_path_buf();
+        let write_bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || -> SahasraResult<()> {
+            fs::create_dir_all(&staged_dir_buf).map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to create OTA staging dir `{}`: {err}",
+                    staged_dir_buf.display()
+                ))
+            })?;
+            let mut file = fs::File::create(&tmp_path_buf).map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to create OTA temp file `{}`: {err}",
+                    tmp_path_buf.display()
+                ))
+            })?;
+            file.write_all(&write_bytes).map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to write OTA temp file `{}`: {err}",
+                    tmp_path_buf.display()
+                ))
+            })?;
+            file.sync_all().map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to sync OTA temp file `{}`: {err}",
+                    tmp_path_buf.display()
+                ))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("OTA write join error: {err}")))??;
+
+        let computed_sha256 = sha256_hex(&bytes);
+        if let Some(expected) = expected_sha256
+            && !ct_eq(computed_sha256.as_bytes(), expected.as_bytes())
+        {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA artifact SHA-256 mismatch: expected `{expected}`, computed `{computed_sha256}`"
+            )));
+        }
+
+        let signature_verified = match (trusted_pubkey_b64, signature_b64) {
+            (Some(pubkey), Some(sig)) => {
+                verify_ota_ed25519_signature(version, &computed_sha256, sig, pubkey)?;
+                true
+            }
+            (Some(_), None) => {
+                return Err(SahasraError::PolicyDenied(
+                    "OTA signature_b64 is required when a trusted Ed25519 public key is configured"
+                        .to_owned(),
+                ));
+            }
+            (None, Some(_)) => {
+                return Err(SahasraError::PolicyDenied(
+                    "OTA signature_b64 was supplied without a trusted Ed25519 public key; refusing unverified signature"
+                        .to_owned(),
+                ));
+            }
+            (None, None) => false,
+        };
+
+        let tmp_move = tmp_path.to_path_buf();
+        let final_move = final_path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> SahasraResult<()> {
+            set_executable_permissions(&tmp_move)?;
+            fs::rename(&tmp_move, &final_move).map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to atomically promote staged binary `{}` to `{}`: {err}",
+                    tmp_move.display(),
+                    final_move.display()
+                ))
+            })?;
+            Ok(())
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("OTA promote join error: {err}")))??;
+
+        let bytes_written = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        Ok((computed_sha256, bytes_written, signature_verified))
+    }
+
+    /// Applies a staged update, deferring into `pending_idle_swap` with a background idle watcher
+    /// when `defer_while_busy && !force` and active Takeover Hands or busy Schedules are present.
+    pub async fn apply(self: &Arc<Self>, req: OtaApplyRequest) -> SahasraResult<OtaApplyResponse> {
+        let (target_version, active_version) = {
+            let inner = self.inner.read().await;
+            let Some(ref staged_ver) = inner.staged_version else {
+                return Err(SahasraError::InvalidConfig(
+                    "no staged OTA update available; call POST /v1/system/update/stage first"
+                        .to_owned(),
+                ));
+            };
+            if inner.staged_path.is_none() {
+                return Err(SahasraError::InvalidConfig(
+                    "staged OTA binary path missing; re-stage the update".to_owned(),
+                ));
+            }
+            (staged_ver.clone(), inner.current_version.clone())
+        };
+
+        let (busy_sessions, busy_reason) = self.evaluate_busy_guard().await?;
+        if busy_sessions > 0 && req.defer_while_busy && !req.force {
+            {
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::PendingIdleSwap;
+                inner.deferred_apply = true;
+                inner.last_error = None;
+            }
+            if !req.dry_run {
+                self.spawn_idle_swap_watcher();
+            }
+            let status = self.status().await?;
+            return Ok(OtaApplyResponse {
+                applied: false,
+                deferred: true,
+                dry_run: req.dry_run,
+                active_version,
+                target_version,
+                busy_sessions,
+                busy_reason,
+                checkpoint_path: None,
+                backup_path: None,
+                status,
+            });
+        }
+
+        self.execute_atomic_swap(req.dry_run, busy_sessions, busy_reason)
+            .await
+    }
+
+    fn spawn_idle_swap_watcher(self: &Arc<Self>) {
+        if self
+            .idle_watcher_running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let manager = Arc::clone(self);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(IDLE_WATCHER_POLL_INTERVAL).await;
+                let still_pending = {
+                    let inner = manager.inner.read().await;
+                    inner.deferred_apply && inner.state == OtaState::PendingIdleSwap
+                };
+                if !still_pending {
+                    break;
+                }
+                match manager.evaluate_busy_guard().await {
+                    Ok((0, _)) => {
+                        if let Err(err) = manager.execute_atomic_swap(false, 0, None).await {
+                            tracing::error!(error = %err, "deferred OTA idle swap failed");
+                            let mut inner = manager.inner.write().await;
+                            inner.state = OtaState::Error;
+                            inner.deferred_apply = false;
+                            inner.last_error = Some(err.to_string());
+                        }
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed checking busy guard during idle OTA watch");
+                    }
+                }
+            }
+            manager.idle_watcher_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    async fn execute_atomic_swap(
+        &self,
+        dry_run: bool,
+        busy_sessions: usize,
+        busy_reason: Option<String>,
+    ) -> SahasraResult<OtaApplyResponse> {
+        let (from_version, target_version, staged_path, expected_sha256) = {
+            let mut inner = self.inner.write().await;
+            let Some(staged_ver) = inner.staged_version.clone() else {
+                return Err(SahasraError::InvalidConfig(
+                    "no staged OTA version available for apply".to_owned(),
+                ));
+            };
+            let Some(staged_path) = inner.staged_path.clone() else {
+                return Err(SahasraError::InvalidConfig(
+                    "staged OTA binary path missing".to_owned(),
+                ));
+            };
+            let expected_sha = inner.staged_sha256.clone();
+            if !dry_run {
+                inner.state = OtaState::Applying;
+                inner.deferred_apply = false;
+                inner.last_error = None;
+            }
+            (
+                inner.current_version.clone(),
+                staged_ver,
+                staged_path,
+                expected_sha,
+            )
+        };
+
+        recheck_staged_binary_integrity(&staged_path, expected_sha256.as_deref()).await?;
+
+        // Write atomic Hot-Upgrade Checkpoint & flush schedules state to disk.
+        let checkpoint_path = self
+            .write_hot_upgrade_checkpoint(&from_version, &target_version)
+            .await?;
+        self.scheduler.persist_state().await?;
+
+        if dry_run {
+            let status = self.status().await?;
+            return Ok(OtaApplyResponse {
+                applied: false,
+                deferred: false,
+                dry_run: true,
+                active_version: from_version,
+                target_version,
+                busy_sessions,
+                busy_reason,
+                checkpoint_path: Some(checkpoint_path.display().to_string()),
+                backup_path: None,
+                status,
+            });
+        }
+
+        let target_binary = self.resolve_target_binary_path()?;
+        let backup_path = backup_path_for(&target_binary);
+        let staged_copy = staged_path.clone();
+        let target_copy = target_binary.clone();
+        let backup_copy = backup_path.clone();
+
+        tokio::task::spawn_blocking(move || {
+            atomic_backup_and_swap(&target_copy, &staged_copy, &backup_copy)
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("OTA swap join error: {err}")))??;
+
+        {
+            let mut inner = self.inner.write().await;
+            inner.previous_version = Some(from_version.clone());
+            inner.current_version.clone_from(&target_version);
+            inner.state = OtaState::Idle;
+            inner.available_version = None;
+            inner.deferred_apply = false;
+            inner.rollback_available = true;
+            inner.previous_binary_path = Some(backup_path.clone());
+            inner.last_error = None;
+        }
+
+        let default_enclave = self.backend.current_config().default_enclave;
+        let _ = self
+            .backend
+            .record_system_audit(
+                "system.ota.apply".to_owned(),
+                default_enclave,
+                serde_json::json!({
+                    "from_version": from_version,
+                    "to_version": target_version,
+                    "target_binary": target_binary.display().to_string(),
+                    "backup_path": backup_path.display().to_string(),
+                    "checkpoint_path": checkpoint_path.display().to_string(),
+                }),
+            )
+            .await;
+
+        let status = self.status().await?;
+        Ok(OtaApplyResponse {
+            applied: true,
+            deferred: false,
+            dry_run: false,
+            active_version: target_version.clone(),
+            target_version,
+            busy_sessions,
+            busy_reason: None,
+            checkpoint_path: Some(checkpoint_path.display().to_string()),
+            backup_path: Some(backup_path.display().to_string()),
+            status,
+        })
+    }
+
+    /// Atomically restores `<target>.prev` back to `<target>` and records a rollback audit event.
+    pub async fn rollback(&self) -> SahasraResult<OtaRollbackResponse> {
+        let (backup_path, restored_version, active_version) = {
+            let inner = self.inner.read().await;
+            let Some(backup) = inner.previous_binary_path.clone() else {
+                return Err(SahasraError::InvalidConfig(
+                    "no previous binary backup available for OTA rollback".to_owned(),
+                ));
+            };
+            let restored = inner
+                .previous_version
+                .clone()
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
+            (backup, restored, inner.current_version.clone())
+        };
+
+        if !backup_path.is_file() {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA rollback backup `{}` does not exist",
+                backup_path.display()
+            )));
+        }
+
+        let target_binary = self.resolve_target_binary_path()?;
+        let target_copy = target_binary.clone();
+        let backup_copy = backup_path.clone();
+
+        tokio::task::spawn_blocking(move || atomic_install_binary(&backup_copy, &target_copy))
+            .await
+            .map_err(|err| SahasraError::Internal(format!("OTA rollback join error: {err}")))??;
+
+        {
+            let mut inner = self.inner.write().await;
+            inner.current_version.clone_from(&restored_version);
+            inner.state = OtaState::RolledBack;
+            inner.deferred_apply = false;
+            inner.last_error = None;
+        }
+
+        let default_enclave = self.backend.current_config().default_enclave;
+        let _ = self
+            .backend
+            .record_system_audit(
+                "system.ota.rollback".to_owned(),
+                default_enclave,
+                serde_json::json!({
+                    "from_version": active_version,
+                    "restored_version": restored_version,
+                    "backup_path": backup_path.display().to_string(),
+                }),
+            )
+            .await;
+
+        let status = self.status().await?;
+        Ok(OtaRollbackResponse {
+            rolled_back: true,
+            restored_version,
+            backup_path: backup_path.display().to_string(),
+            status,
+        })
+    }
+
+    /// Hot-reloads `sahasrad.toml` / `config.toml` and enclave `.toml` policies in-place with
+    /// zero process restart and zero dropped Hands or WebSockets.
+    pub async fn reload_config(
+        &self,
+        req: ConfigReloadRequest,
+    ) -> SahasraResult<ConfigReloadResponse> {
+        let config_path = req
+            .config_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.default_config_path.clone());
+
+        let new_config = if let Some(ref path) = config_path {
+            if req.config_path.is_some() || path.exists() {
+                let raw = tokio::fs::read_to_string(path).await.map_err(|err| {
+                    SahasraError::InvalidConfig(format!(
+                        "failed to read reload config `{}`: {err}",
+                        path.display()
+                    ))
+                })?;
+                GlobalConfig::from_toml_str(&raw)?
+            } else {
+                self.backend.current_config()
+            }
+        } else {
+            self.backend.current_config()
+        };
+
+        let enclaves_dir = req
+            .enclaves_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.default_enclaves_dir.clone());
+
+        let enclaves = if let Some(ref dir) = enclaves_dir {
+            if req.enclaves_dir.is_some() && !dir.exists() {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "enclaves_dir `{}` does not exist",
+                    dir.display()
+                )));
+            }
+            load_enclaves_from_dir(dir)?
+        } else {
+            Vec::new()
+        };
+
+        let enclaves_loaded = self
+            .backend
+            .reload_config(new_config.clone(), enclaves)
+            .await?;
+
+        let hands = self.backend.list_hands(HandListFilter::default()).await?;
+        let active_hands_preserved = hands.iter().filter(|h| !h.state.is_terminal()).count();
+        let reload_count = self.hot_reloads_count.fetch_add(1, Ordering::SeqCst) + 1;
+
+        Ok(ConfigReloadResponse {
+            reloaded: true,
+            max_ram_mb: new_config.max_ram_mb,
+            max_concurrent_hands: new_config.max_concurrent_hands,
+            enclaves_loaded,
+            reload_count,
+            active_hands_preserved,
+            reloaded_at: Utc::now(),
+        })
+    }
+
+    async fn evaluate_busy_guard(&self) -> SahasraResult<(usize, Option<String>)> {
+        let hands = self.backend.list_hands(HandListFilter::default()).await?;
+        let takeover_hands = hands
+            .iter()
+            .filter(|h| !h.state.is_terminal() && h.interaction_mode == InteractionMode::Takeover)
+            .count();
+        let busy_schedules = self.scheduler.busy_task_count().await;
+        let total = takeover_hands.saturating_add(busy_schedules);
+        let reason = match (takeover_hands, busy_schedules) {
+            (0, 0) => None,
+            (h, 0) => Some(format!("{h} active Takeover hand(s)")),
+            (0, s) => Some(format!(
+                "{s} active payment/verification/executing schedule(s)"
+            )),
+            (h, s) => Some(format!(
+                "{h} active Takeover hand(s) and {s} active payment/verification/executing schedule(s)"
+            )),
+        };
+        Ok((total, reason))
+    }
+
+    async fn write_hot_upgrade_checkpoint(
+        &self,
+        from_version: &str,
+        to_version: &str,
+    ) -> SahasraResult<PathBuf> {
+        let hands = self.backend.list_hands(HandListFilter::default()).await?;
+        let active_hands = hands
+            .into_iter()
+            .filter(|h| !h.state.is_terminal())
+            .map(|h| CheckpointedHandMeta {
+                hand_id: h.hand_id,
+                enclave: h.enclave,
+                url: h.url,
+                engine_mode: h.engine_mode,
+                state: h.state,
+                interaction_mode: h.interaction_mode,
+            })
+            .collect();
+        let schedules = self
+            .scheduler
+            .list_schedules()
+            .await
+            .into_iter()
+            .filter(|s| !s.state.is_terminal())
+            .collect();
+
+        let checkpoint = HotUpgradeCheckpoint {
+            created_at: Utc::now(),
+            from_version: from_version.to_owned(),
+            to_version: to_version.to_owned(),
+            hands: active_hands,
+            schedules,
+        };
+        let encoded = serde_json::to_vec_pretty(&checkpoint).map_err(|err| {
+            SahasraError::Internal(format!("failed to serialize hot-upgrade checkpoint: {err}"))
+        })?;
+        let path = self.ota_dir.join("hot_upgrade_checkpoint.json");
+        let path_copy = path.clone();
+        tokio::task::spawn_blocking(move || atomic_write_file(&path_copy, &encoded))
+            .await
+            .map_err(|err| {
+                SahasraError::Internal(format!("checkpoint write join error: {err}"))
+            })??;
+        Ok(path)
+    }
+
+    fn resolve_target_binary_path(&self) -> SahasraResult<PathBuf> {
+        if let Some(ref explicit) = self.target_binary_override {
+            return Ok(explicit.clone());
+        }
+        std::env::current_exe().map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to resolve current sahasrad executable: {err}"
+            ))
+        })
+    }
+
+    fn build_status_response(
+        &self,
+        inner: &OtaInnerState,
+        busy_sessions: usize,
+        busy_reason: Option<String>,
+    ) -> OtaStatusResponse {
+        OtaStatusResponse {
+            current_version: inner.current_version.clone(),
+            channel: inner.channel,
+            state: inner.state,
+            available_version: inner.available_version.clone(),
+            staged_version: inner.staged_version.clone(),
+            staged_path: inner.staged_path.as_ref().map(|p| p.display().to_string()),
+            staged_sha256: inner.staged_sha256.clone(),
+            signature_verified: inner.signature_verified,
+            busy_sessions,
+            busy_reason,
+            deferred_apply: inner.deferred_apply,
+            rollback_available: inner.rollback_available,
+            previous_binary_path: inner
+                .previous_binary_path
+                .as_ref()
+                .map(|p| p.display().to_string()),
+            last_checked_at: inner.last_checked_at,
+            last_error: inner.last_error.clone(),
+            hot_reloads_count: self.hot_reloads_count.load(Ordering::Relaxed),
+        }
+    }
+
+    async fn fetch_and_parse_manifest(&self, manifest_url: &str) -> SahasraResult<OtaManifest> {
+        let bytes = self.fetch_bytes(manifest_url, MAX_MANIFEST_BYTES).await?;
+        parse_manifest_bytes(&bytes)
+    }
+
+    async fn fetch_bytes(&self, url: &str, max_bytes: usize) -> SahasraResult<Vec<u8>> {
+        let trimmed = url.trim();
+        if let Some(file_path) = parse_file_url(trimmed) {
+            let bytes = tokio::fs::read(&file_path).await.map_err(|err| {
+                SahasraError::InvalidConfig(format!(
+                    "failed to read local OTA file `{}`: {err}",
+                    file_path.display()
+                ))
+            })?;
+            if bytes.len() > max_bytes {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "OTA file `{}` exceeds size limit of {max_bytes} bytes",
+                    file_path.display()
+                )));
+            }
+            return Ok(bytes);
+        }
+
+        if trimmed.starts_with("http://") {
+            let uri: Uri = trimmed.parse().map_err(|err| {
+                SahasraError::InvalidConfig(format!("invalid OTA HTTP URL `{trimmed}`: {err}"))
+            })?;
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(
+                    "user-agent",
+                    concat!("sahasrad/", env!("CARGO_PKG_VERSION")),
+                )
+                .header("accept", "application/json, application/octet-stream, */*")
+                .body(Full::new(Bytes::new()))
+                .map_err(|err| SahasraError::ProtocolError(format!("build OTA request: {err}")))?;
+
+            let resp = tokio::time::timeout(HTTP_FETCH_TIMEOUT, self.http_client.request(req))
+                .await
+                .map_err(|_| {
+                    SahasraError::ProtocolError(format!("OTA HTTP fetch timed out for `{trimmed}`"))
+                })?
+                .map_err(|err| {
+                    SahasraError::ProtocolError(format!(
+                        "OTA HTTP fetch failed for `{trimmed}`: {err}"
+                    ))
+                })?;
+
+            let status = resp.status();
+            if !status.is_success() {
+                return Err(SahasraError::ProtocolError(format!(
+                    "OTA HTTP fetch `{trimmed}` returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            let collected = resp
+                .into_body()
+                .collect()
+                .await
+                .map_err(|err| {
+                    SahasraError::ProtocolError(format!(
+                        "failed reading OTA HTTP body `{trimmed}`: {err}"
+                    ))
+                })?
+                .to_bytes();
+            if collected.len() > max_bytes {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "OTA payload from `{trimmed}` exceeds size limit of {max_bytes} bytes"
+                )));
+            }
+            return Ok(collected.to_vec());
+        }
+
+        if trimmed.starts_with("https://") {
+            let output = tokio::time::timeout(
+                HTTP_FETCH_TIMEOUT,
+                tokio::process::Command::new("curl")
+                    .args([
+                        "-fsSL",
+                        "--max-time",
+                        "30",
+                        "-H",
+                        concat!("User-Agent: sahasrad/", env!("CARGO_PKG_VERSION")),
+                        "-H",
+                        "Accept: application/vnd.github+json, application/json, application/octet-stream",
+                        trimmed,
+                    ])
+                    .output(),
+            )
+            .await
+            .map_err(|_| {
+                SahasraError::ProtocolError(format!("OTA HTTPS fetch timed out for `{trimmed}`"))
+            })?
+            .map_err(|err| {
+                SahasraError::ProtocolError(format!(
+                    "OTA HTTPS fetch failed to invoke curl for `{trimmed}`: {err}"
+                ))
+            })?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(SahasraError::ProtocolError(format!(
+                    "OTA HTTPS fetch `{trimmed}` failed: {}",
+                    stderr.trim()
+                )));
+            }
+            if output.stdout.len() > max_bytes {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "OTA HTTPS payload from `{trimmed}` exceeds size limit of {max_bytes} bytes"
+                )));
+            }
+            return Ok(output.stdout);
+        }
+
+        Err(SahasraError::InvalidConfig(format!(
+            "unsupported OTA URL scheme `{trimmed}`; expected http://, https://, or file://"
+        )))
+    }
+}
+
+struct ResolvedStageInput {
+    version: String,
+    artifact_url: String,
+    expected_sha256: Option<String>,
+    signature_b64: Option<String>,
+    trusted_pubkey_b64: Option<String>,
+}
+
+async fn recheck_staged_binary_integrity(
+    staged_path: &Path,
+    expected_sha256: Option<&str>,
+) -> SahasraResult<()> {
+    let staged_bytes = tokio::fs::read(staged_path).await.map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to read staged binary `{}` before apply: {err}",
+            staged_path.display()
+        ))
+    })?;
+    let rechecked_sha = sha256_hex(&staged_bytes);
+    if let Some(recorded) = expected_sha256
+        && !ct_eq(rechecked_sha.as_bytes(), recorded.as_bytes())
+    {
+        return Err(SahasraError::PolicyDenied(format!(
+            "staged binary tampered on disk before apply (expected `{recorded}`, got `{rechecked_sha}`)"
+        )));
+    }
+    Ok(())
+}
+
+/// Canonical Ed25519 signing payload for OTA artifacts: `sahasra-ota-v1:{version}:{sha256_hex}`.
+pub fn canonical_ota_signing_message(version: &str, sha256_hex_str: &str) -> String {
+    format!(
+        "sahasra-ota-v1:{}:{}",
+        normalize_version(version),
+        sha256_hex_str.trim().to_ascii_lowercase()
+    )
+}
+
+/// Verifies an Ed25519 signature over [`canonical_ota_signing_message`] using
+/// `ed25519_dalek::VerifyingKey::verify_strict`.
+pub fn verify_ota_ed25519_signature(
+    version: &str,
+    sha256_hex_str: &str,
+    signature_b64: &str,
+    public_key_b64: &str,
+) -> SahasraResult<()> {
+    let pubkey_raw = decode_flexible_base64(public_key_b64).map_err(|err| {
+        SahasraError::PolicyDenied(format!("invalid base64 OTA Ed25519 public key: {err}"))
+    })?;
+    let pubkey_bytes: [u8; 32] = pubkey_raw.try_into().map_err(|_| {
+        SahasraError::PolicyDenied("OTA Ed25519 public key must be exactly 32 bytes".to_owned())
+    })?;
+    let verifying_key = VerifyingKey::from_bytes(&pubkey_bytes).map_err(|err| {
+        SahasraError::PolicyDenied(format!("invalid OTA Ed25519 public key point: {err}"))
+    })?;
+
+    let sig_raw = decode_flexible_base64(signature_b64).map_err(|err| {
+        SahasraError::PolicyDenied(format!("invalid base64 OTA Ed25519 signature: {err}"))
+    })?;
+    let sig_bytes: [u8; 64] = sig_raw.try_into().map_err(|_| {
+        SahasraError::PolicyDenied("OTA Ed25519 signature must be exactly 64 bytes".to_owned())
+    })?;
+    let signature = Signature::from_bytes(&sig_bytes);
+
+    let message = canonical_ota_signing_message(version, sha256_hex_str);
+    verifying_key
+        .verify_strict(message.as_bytes(), &signature)
+        .map_err(|err| {
+            SahasraError::PolicyDenied(format!("OTA Ed25519 signature verification failed: {err}"))
+        })
+}
+
+fn decode_flexible_base64(raw: &str) -> Result<Vec<u8>, base64::DecodeError> {
+    let trimmed = raw.trim();
+    STANDARD
+        .decode(trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
+        .or_else(|_| URL_SAFE.decode(trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(trimmed))
+}
+
+fn resolve_manifest_url(explicit: Option<&str>) -> String {
+    if let Some(url) = explicit.map(str::trim).filter(|u| !u.is_empty()) {
+        return url.to_owned();
+    }
+    if let Ok(env_url) = std::env::var(OTA_MANIFEST_URL_ENV) {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+    }
+    DEFAULT_GITHUB_RELEASE_URL.to_owned()
+}
+
+fn parse_file_url(raw: &str) -> Option<PathBuf> {
+    let rest = raw.strip_prefix("file://")?;
+    let path_str = rest.strip_prefix("localhost").unwrap_or(rest);
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+fn parse_manifest_bytes(bytes: &[u8]) -> SahasraResult<OtaManifest> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).map_err(|err| {
+        SahasraError::InvalidConfig(format!("failed to parse OTA manifest JSON: {err}"))
+    })?;
+
+    // Normalize GitHub Releases API payloads (`tag_name` + `assets[]`).
+    if value.get("tag_name").is_some() && value.get("version").is_none() {
+        let tag_name = value["tag_name"]
+            .as_str()
+            .map(normalize_version)
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| {
+                SahasraError::InvalidConfig(
+                    "GitHub release payload missing non-empty `tag_name`".to_owned(),
+                )
+            })?;
+        let release_notes = value["body"].as_str().map(ToOwned::to_owned);
+        let published_at = value["published_at"]
+            .as_str()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc));
+        let channel = if value["prerelease"].as_bool() == Some(true) {
+            Some(OtaChannel::Beta)
+        } else {
+            Some(OtaChannel::Stable)
+        };
+        let artifact_url = select_github_asset_url(&value);
+
+        return Ok(OtaManifest {
+            version: tag_name,
+            channel,
+            release_notes,
+            artifact_url,
+            sha256: None,
+            signature_b64: None,
+            published_at,
+            artifacts: BTreeMap::new(),
+        });
+    }
+
+    let mut manifest: OtaManifest = serde_json::from_value(value).map_err(|err| {
+        SahasraError::InvalidConfig(format!("invalid OTA manifest schema: {err}"))
+    })?;
+    manifest.version = normalize_version(&manifest.version);
+    if manifest.version.is_empty() {
+        return Err(SahasraError::InvalidConfig(
+            "OTA manifest `version` must not be empty".to_owned(),
+        ));
+    }
+    Ok(manifest)
+}
+
+fn select_github_asset_url(value: &serde_json::Value) -> Option<String> {
+    let assets = value.get("assets")?.as_array()?;
+    let target_os = std::env::consts::OS;
+    let target_arch = std::env::consts::ARCH;
+
+    let matching = assets.iter().find(|asset| {
+        let name = asset["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let os_match = name.contains(target_os)
+            || (target_os == "macos" && (name.contains("darwin") || name.contains("apple")));
+        let arch_match = name.contains(target_arch)
+            || (target_arch == "aarch64" && name.contains("arm64"))
+            || (target_arch == "x86_64" && name.contains("amd64"));
+        let is_metadata_sidecar = Path::new(&name).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("sha256") || ext.eq_ignore_ascii_case("sig")
+        });
+        os_match && arch_match && !is_metadata_sidecar
+    });
+
+    matching
+        .or_else(|| assets.first())
+        .and_then(|asset| asset["browser_download_url"].as_str())
+        .map(ToOwned::to_owned)
+}
+
+fn resolve_manifest_artifact(
+    manifest: &OtaManifest,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let platform_key = format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH);
+    if let Some(entry) = manifest.artifacts.get(&platform_key) {
+        return (
+            Some(entry.url.clone()),
+            entry.sha256.clone().or_else(|| manifest.sha256.clone()),
+            entry
+                .signature_b64
+                .clone()
+                .or_else(|| manifest.signature_b64.clone()),
+        );
+    }
+    (
+        manifest.artifact_url.clone(),
+        manifest.sha256.clone(),
+        manifest.signature_b64.clone(),
+    )
+}
+
+fn normalize_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed)
+        .to_owned()
+}
+
+fn validate_safe_version_segment(version: &str) -> SahasraResult<()> {
+    if version.is_empty()
+        || version.contains('/')
+        || version.contains('\\')
+        || version.contains("..")
+        || version
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "invalid OTA version identifier `{version}`"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_semver_tuple(version: &str) -> Option<(u64, u64, u64, bool)> {
+    let normalized = normalize_version(version);
+    let (core, is_prerelease) = match normalized.split_once('-') {
+        Some((prefix, _)) => (prefix, true),
+        None => (normalized.as_str(), false),
+    };
+    let core = core.split_once('+').map_or(core, |(prefix, _)| prefix);
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch, is_prerelease))
+}
+
+fn is_newer_version(current: &str, candidate: &str) -> bool {
+    let cur = normalize_version(current);
+    let cand = normalize_version(candidate);
+    if cur == cand {
+        return false;
+    }
+    match (parse_semver_tuple(&cur), parse_semver_tuple(&cand)) {
+        (Some((c_maj, c_min, c_pat, c_pre)), Some((n_maj, n_min, n_pat, n_pre))) => {
+            match (n_maj, n_min, n_pat).cmp(&(c_maj, c_min, c_pat)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                std::cmp::Ordering::Equal => c_pre && !n_pre,
+            }
+        }
+        _ => cand > cur,
+    }
+}
+
+fn backup_path_for(target_binary: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.prev", target_binary.display()))
+}
+
+fn atomic_backup_and_swap(
+    target_binary: &Path,
+    staged_binary: &Path,
+    backup_path: &Path,
+) -> SahasraResult<()> {
+    if target_binary.exists() {
+        atomic_install_binary(target_binary, backup_path)?;
+    }
+    atomic_install_binary(staged_binary, target_binary)
+}
+
+fn atomic_install_binary(src: &Path, dst: &Path) -> SahasraResult<()> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let tmp_path = PathBuf::from(format!("{}.swap.tmp", dst.display()));
+    fs::copy(src, &tmp_path).map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to copy `{}` to `{}`: {err}",
+            src.display(),
+            tmp_path.display()
+        ))
+    })?;
+    set_executable_permissions(&tmp_path)?;
+    fs::rename(&tmp_path, dst).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        SahasraError::Internal(format!(
+            "failed to atomically replace `{}` with `{}`: {err}",
+            dst.display(),
+            tmp_path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8]) -> SahasraResult<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let tmp_path = PathBuf::from(format!("{}.tmp", path.display()));
+    let mut file = fs::File::create(&tmp_path).map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to create temp file `{}`: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.write_all(bytes).map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to write temp file `{}`: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    file.sync_all().map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to sync temp file `{}`: {err}",
+            tmp_path.display()
+        ))
+    })?;
+    drop(file);
+    fs::rename(&tmp_path, path).map_err(|err| {
+        let _ = fs::remove_file(&tmp_path);
+        SahasraError::Internal(format!(
+            "failed to atomically rename `{}` to `{}`: {err}",
+            tmp_path.display(),
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn set_executable_permissions(path: &Path) -> SahasraResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to set 0755 permissions on `{}`: {err}",
+                path.display()
+            ))
+        })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Deterministically loads and validates all enclave `.toml` configs (`*.toml` and `*/enclave.toml`)
+/// from `enclaves_dir`.
+pub fn load_enclaves_from_dir(enclaves_dir: &Path) -> SahasraResult<Vec<EnclaveConfig>> {
+    if !enclaves_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let entries = fs::read_dir(enclaves_dir).map_err(|err| {
+        SahasraError::InvalidConfig(format!(
+            "failed to read enclaves directory `{}`: {err}",
+            enclaves_dir.display()
+        ))
+    })?;
+
+    let mut toml_paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to inspect entry in `{}`: {err}",
+                enclaves_dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(OsStr::to_str) == Some("toml") {
+            toml_paths.push(path);
+        } else if path.is_dir() {
+            let nested = path.join("enclave.toml");
+            if nested.is_file() {
+                toml_paths.push(nested);
+            }
+        }
+    }
+
+    toml_paths.sort();
+
+    let mut configs = Vec::with_capacity(toml_paths.len());
+    for path in toml_paths {
+        let raw = fs::read_to_string(&path).map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to read enclave config `{}`: {err}",
+                path.display()
+            ))
+        })?;
+        let enclave = EnclaveConfig::from_toml_str(&raw)?;
+        enclave.validate()?;
+        configs.push(enclave);
+    }
+    Ok(configs)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use ed25519_dalek::{Signer as _, SigningKey};
+
+    use super::*;
+
+    #[test]
+    fn semver_comparison_and_github_manifest_normalization() {
+        assert!(is_newer_version("1.0.1", "1.0.2"));
+        assert!(is_newer_version("v1.0.1", "v1.1.0"));
+        assert!(is_newer_version("1.1.0-beta.1", "1.1.0"));
+        assert!(!is_newer_version("1.0.1", "1.0.1"));
+        assert!(!is_newer_version("1.0.2", "1.0.1"));
+
+        let gh = serde_json::json!({
+            "tag_name": "v1.2.0",
+            "body": "Turbo Hybrid Protocol release",
+            "prerelease": false,
+            "published_at": "2026-12-01T00:00:00Z",
+            "assets": [
+                {
+                    "name": "sahasrad-macos-aarch64",
+                    "browser_download_url": "https://example.invalid/sahasrad-macos-aarch64"
+                }
+            ]
+        });
+        let manifest = parse_manifest_bytes(&serde_json::to_vec(&gh).expect("serialize"))
+            .expect("parse github manifest");
+        assert_eq!(manifest.version, "1.2.0");
+        assert_eq!(manifest.channel, Some(OtaChannel::Stable));
+        assert!(manifest.artifact_url.is_some());
+    }
+
+    #[test]
+    fn ed25519_ota_signature_verification_is_strict_and_fail_closed() {
+        let signing_key = SigningKey::from_bytes(&[0x42_u8; 32]);
+        let pubkey_b64 = STANDARD.encode(signing_key.verifying_key().to_bytes());
+        let sha = sha256_hex(b"sahasrad-v1.1.0-binary");
+        let msg = canonical_ota_signing_message("1.1.0", &sha);
+        let sig = signing_key.sign(msg.as_bytes());
+        let sig_b64 = STANDARD.encode(sig.to_bytes());
+
+        assert!(verify_ota_ed25519_signature("1.1.0", &sha, &sig_b64, &pubkey_b64).is_ok());
+        // URL-safe no-pad also decodes cleanly.
+        let sig_url = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+        assert!(verify_ota_ed25519_signature("1.1.0", &sha, &sig_url, &pubkey_b64).is_ok());
+
+        // Tampered version or hash must fail closed.
+        assert!(verify_ota_ed25519_signature("1.1.1", &sha, &sig_b64, &pubkey_b64).is_err());
+        assert!(
+            verify_ota_ed25519_signature("1.1.0", &sha256_hex(b"tampered"), &sig_b64, &pubkey_b64)
+                .is_err()
+        );
+    }
+}

@@ -1,7 +1,7 @@
 //! End-to-end integration tests for `sahasrad` Scheduled Watch-and-Order & Human-in-the-Loop
 //! Payment Handoff (`/v1/schedules*`), including real local shop + real Chromium E2E tests.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::too_many_lines)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -20,8 +20,8 @@ use sahasra_core::{
 use sahasra_runtime::discover_chromium;
 use sahasrad::{
     AppState, CancelScheduleResponse, CompleteScheduleRequest, CreateScheduleRequest,
-    HumanHandoffMode, LiveChromiumBackend, ScheduleTaskSummary, WatchActionStep, WatchCondition,
-    WatchTaskState, WatchTrigger, build_router,
+    ExecutionProfile, HumanHandoffMode, LiveChromiumBackend, ScheduleTaskSummary, WatchActionStep,
+    WatchCondition, WatchTaskState, WatchTrigger, build_router,
 };
 use serde::de::DeserializeOwned;
 use tokio::net::TcpListener;
@@ -95,6 +95,10 @@ async fn simulated_at_countdown_manual_trigger_payment_handoff_and_cancel() {
         handoff_mode: HumanHandoffMode::WaitForHumanPayment,
         notify_desktop: false,
         captcha_guard_keywords: Vec::new(),
+        execution_profile: ExecutionProfile::StandardBrowser,
+        calibrate_server_clock: false,
+        protocol_probe: None,
+        protocol_action: None,
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(
@@ -262,6 +266,10 @@ async fn live_chromium_eco_restock_watch_upgrades_to_full_clicks_buy_and_waits_f
         handoff_mode: HumanHandoffMode::WaitForHumanPayment,
         notify_desktop: false,
         captcha_guard_keywords: Vec::new(),
+        execution_profile: ExecutionProfile::StandardBrowser,
+        calibrate_server_clock: false,
+        protocol_probe: None,
+        protocol_action: None,
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(
@@ -377,6 +385,10 @@ async fn live_chromium_captcha_guard_halts_and_resumes_after_human_verification(
         handoff_mode: HumanHandoffMode::WaitForHumanPayment,
         notify_desktop: false,
         captcha_guard_keywords: Vec::new(),
+        execution_profile: ExecutionProfile::StandardBrowser,
+        calibrate_server_clock: false,
+        protocol_probe: None,
+        protocol_action: None,
     };
 
     let (status, created_env) = call_json::<ScheduleTaskSummary>(

@@ -12,9 +12,14 @@ workspace = true
 
 [dependencies]
 axum.workspace = true
+base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+ed25519-dalek.workspace = true
 futures-util.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 sahasra-core.workspace = true
 sahasra-net.workspace = true
 sahasra-proto.workspace = true
@@ -25,12 +30,10 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml.workspace = true
 tower.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-http-body-util.workspace = true
-hyper.workspace = true
-hyper-util.workspace = true
 tempfile.workspace = true

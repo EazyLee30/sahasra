@@ -197,11 +197,36 @@ struct SharedChromiumHost {
 }
 
 impl SharedChromiumHost {
+    async fn is_alive(&self) -> bool {
+        !self.browser_cdp.is_closed()
+            && self.process.try_check_exit().await.ok().flatten().is_none()
+    }
+
+    fn decrement_active_hands(&self) -> usize {
+        let mut current = self.active_hands.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return 0;
+            }
+            match self.active_hands.compare_exchange(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return current - 1,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     async fn shutdown_host(&self, probe_os_processes: bool) {
-        let _ = self
-            .browser_cdp
-            .call_with_timeout("Browser.close", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
-            .await;
+        if !self.browser_cdp.is_closed() {
+            let _ = self
+                .browser_cdp
+                .call_with_timeout("Browser.close", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
+                .await;
+        }
         let _ = self.browser_cdp.close().await;
         if let Err(err) = self.process.terminate(GRACE_SHUTDOWN_TIMEOUT).await {
             tracing::warn!(
@@ -596,7 +621,7 @@ impl Drop for MigrationSpawnGuard {
 /// terminate and reap Chromium child processes, and clean up per-Hand profile directories.
 /// [`Drop`] also performs best-effort synchronous cleanup as a safety net.
 pub struct LiveChromiumBackend {
-    config: GlobalConfig,
+    config: StdRwLock<GlobalConfig>,
     socket_path: String,
     enclaves_dir: PathBuf,
     started_at: Instant,
@@ -629,7 +654,7 @@ pub struct LiveChromiumBackend {
 impl fmt::Debug for LiveChromiumBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LiveChromiumBackend")
-            .field("config", &self.config)
+            .field("config", &self.current_config_snapshot())
             .field("socket_path", &self.socket_path)
             .field("enclaves_dir", &self.enclaves_dir)
             .field("edition", &self.phase7.license().edition())
@@ -697,7 +722,7 @@ impl LiveChromiumBackend {
         let phase7 = Phase7EcosystemManager::new(entitlement_gate.clone(), None);
 
         Self {
-            config,
+            config: StdRwLock::new(config),
             socket_path: socket_path.into(),
             enclaves_dir: default_temp_enclaves_dir(),
             started_at: Instant::now(),
@@ -1123,6 +1148,13 @@ impl LiveChromiumBackend {
         Ok(())
     }
 
+    fn current_config_snapshot(&self) -> GlobalConfig {
+        self.config
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
     fn check_capacity_limits(
         &self,
         active_hands: usize,
@@ -1130,10 +1162,11 @@ impl LiveChromiumBackend {
         requested_mb: u64,
         enforce_ram: bool,
     ) -> SahasraResult<()> {
+        let cfg = self.current_config_snapshot();
         let gate = self.phase7.license().current_gate();
-        if active_hands >= self.config.max_concurrent_hands {
+        if active_hands >= cfg.max_concurrent_hands {
             if matches!(
-                self.config.overflow_mode,
+                cfg.overflow_mode,
                 OverflowMode::CloudOnPressure | OverflowMode::CloudOnly
             ) {
                 gate.require(CommercialFeature::CloudHandPoolOverflow)?;
@@ -1141,17 +1174,17 @@ impl LiveChromiumBackend {
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
                 used_mb,
-                limit_mb: self.config.max_ram_mb,
+                limit_mb: cfg.max_ram_mb,
             });
         }
-        if enforce_ram && used_mb.saturating_add(requested_mb) > self.config.max_ram_mb {
-            if self.config.overflow_mode == OverflowMode::CloudOnPressure {
+        if enforce_ram && used_mb.saturating_add(requested_mb) > cfg.max_ram_mb {
+            if cfg.overflow_mode == OverflowMode::CloudOnPressure {
                 gate.require(CommercialFeature::CloudHandPoolOverflow)?;
             }
             return Err(SahasraError::RamBudgetExceeded {
                 requested_mb,
                 used_mb,
-                limit_mb: self.config.max_ram_mb,
+                limit_mb: cfg.max_ram_mb,
             });
         }
         Ok(())
@@ -1164,7 +1197,7 @@ impl LiveChromiumBackend {
         affected_hands: Vec<HandId>,
         timestamp: DateTime<Utc>,
     ) -> Option<DaemonEvent> {
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
         if limit_mb == 0 {
             return None;
         }
@@ -1356,6 +1389,7 @@ impl LiveChromiumBackend {
             false,
         )?;
 
+        let cfg = self.current_config_snapshot();
         let target = self
             .overflow_scheduler
             .schedule(
@@ -1364,8 +1398,8 @@ impl LiveChromiumBackend {
                     enclave: validated.enclave.clone(),
                     estimated_ram_mb,
                     current_ram_mb,
-                    max_ram_mb: self.config.max_ram_mb,
-                    mode: self.config.overflow_mode,
+                    max_ram_mb: cfg.max_ram_mb,
+                    mode: cfg.overflow_mode,
                 },
             )
             .await?;
@@ -1403,7 +1437,8 @@ impl LiveChromiumBackend {
         engine_mode: EngineMode,
     ) -> SahasraResult<Arc<SharedChromiumHost>> {
         let host_key = (enclave.to_owned(), engine_mode);
-        let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
+        let chromium_bin = self.current_config_snapshot().chromium_bin;
+        let discovered = discover_chromium(chromium_bin.as_deref())?;
         let pool_hand_id = HandId::new(format!(
             "pool-{}",
             match engine_mode {
@@ -1475,101 +1510,143 @@ impl LiveChromiumBackend {
         }))
     }
 
+    async fn evict_unhealthy_pooled_host(
+        &self,
+        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
+        host_key: &(String, EngineMode),
+        host: &Arc<SharedChromiumHost>,
+        freshly_launched: bool,
+    ) {
+        if freshly_launched || !host.is_alive().await {
+            if pool
+                .get(host_key)
+                .is_some_and(|existing| Arc::ptr_eq(existing, host))
+            {
+                pool.remove(host_key);
+            }
+            if host.active_hands.load(Ordering::SeqCst) == 0 {
+                host.shutdown_host(self.probe_os_processes).await;
+            }
+        }
+    }
+
+    async fn acquire_or_launch_pooled_host(
+        &self,
+        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
+        host_key: &(String, EngineMode),
+        enclave: &str,
+        engine_mode: EngineMode,
+    ) -> SahasraResult<(Arc<SharedChromiumHost>, bool)> {
+        if let Some(host) = pool.get(host_key).cloned() {
+            if host.is_alive().await {
+                return Ok((host, false));
+            }
+            if let Some(stale) = pool.remove(host_key)
+                && stale.active_hands.load(Ordering::SeqCst) == 0
+            {
+                stale.shutdown_host(self.probe_os_processes).await;
+            }
+        }
+        let launched = self
+            .launch_shared_chromium_host(enclave, engine_mode)
+            .await?;
+        pool.insert(host_key.clone(), Arc::clone(&launched));
+        Ok((launched, true))
+    }
+
     async fn allocate_pooled_context_and_target(
         &self,
         enclave: &str,
         engine_mode: EngineMode,
-    ) -> SahasraResult<(Arc<SharedChromiumHost>, String, String)> {
+    ) -> SahasraResult<(Arc<SharedChromiumHost>, String, String, bool)> {
         let host_key = (enclave.to_owned(), engine_mode);
         let mut pool = self.chromium_pool.lock().await;
-        let existing_alive = if let Some(host) = pool.get(&host_key).cloned() {
-            let alive = !host.browser_cdp.is_closed()
-                && host.process.try_check_exit().await.ok().flatten().is_none();
-            if alive {
-                Some(host)
-            } else {
-                if let Some(stale) = pool.remove(&host_key)
-                    && stale.active_hands.load(Ordering::SeqCst) == 0
-                {
-                    stale.shutdown_host(self.probe_os_processes).await;
-                }
-                None
-            }
-        } else {
-            None
-        };
 
-        let (host, freshly_launched) = if let Some(host) = existing_alive {
-            (host, false)
-        } else {
-            let launched = self
-                .launch_shared_chromium_host(enclave, engine_mode)
+        for attempt in 0..2_u8 {
+            let (host, freshly_launched) = self
+                .acquire_or_launch_pooled_host(&mut pool, &host_key, enclave, engine_mode)
                 .await?;
-            pool.insert(host_key.clone(), Arc::clone(&launched));
-            (launched, true)
-        };
 
-        let create_ctx = host
-            .browser_cdp
-            .call(
-                "Target.createBrowserContext",
-                json!({ "disposeOnDetach": false }),
-            )
-            .await;
-        let Some(browser_context_id) = create_ctx
-            .ok()
-            .and_then(|val| val["browserContextId"].as_str().map(ToOwned::to_owned))
-            .filter(|id| !id.is_empty())
-        else {
-            if freshly_launched && host.active_hands.load(Ordering::SeqCst) == 0 {
-                pool.remove(&host_key);
-                host.shutdown_host(self.probe_os_processes).await;
-            }
-            return Err(SahasraError::ProtocolError(
-                "Chromium host did not return browserContextId from Target.createBrowserContext"
-                    .to_owned(),
-            ));
-        };
-
-        let create_target = host
-            .browser_cdp
-            .call(
-                "Target.createTarget",
-                json!({
-                    "url": "about:blank",
-                    "browserContextId": browser_context_id,
-                    "width": DEFAULT_VIEWPORT_WIDTH,
-                    "height": DEFAULT_VIEWPORT_HEIGHT,
-                }),
-            )
-            .await;
-        let Some(target_id) = create_target
-            .ok()
-            .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
-            .filter(|id| !id.is_empty())
-        else {
-            let _ = host
+            let create_ctx = host
                 .browser_cdp
-                .call_with_timeout(
-                    "Target.disposeBrowserContext",
-                    json!({ "browserContextId": browser_context_id }),
-                    BROWSER_CLOSE_RPC_TIMEOUT,
+                .call(
+                    "Target.createBrowserContext",
+                    json!({ "disposeOnDetach": false }),
                 )
                 .await;
-            if freshly_launched && host.active_hands.load(Ordering::SeqCst) == 0 {
-                pool.remove(&host_key);
-                host.shutdown_host(self.probe_os_processes).await;
-            }
-            return Err(SahasraError::ProtocolError(
-                "Chromium host did not return targetId from Target.createTarget".to_owned(),
-            ));
-        };
+            let Some(browser_context_id) = create_ctx
+                .ok()
+                .and_then(|val| val["browserContextId"].as_str().map(ToOwned::to_owned))
+                .filter(|id| !id.is_empty())
+            else {
+                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
+                    .await;
+                if !freshly_launched && attempt == 0 {
+                    tracing::warn!(
+                        enclave = %enclave,
+                        pid = host.pid,
+                        "pooled Chromium host failed Target.createBrowserContext; pruning and re-launching fresh host"
+                    );
+                    continue;
+                }
+                return Err(SahasraError::ProtocolError(
+                    "Chromium host did not return browserContextId from Target.createBrowserContext"
+                        .to_owned(),
+                ));
+            };
 
-        host.active_hands.fetch_add(1, Ordering::SeqCst);
-        if freshly_launched {
-            close_unused_default_targets(&host.browser_cdp, &target_id).await;
+            let create_target = host
+                .browser_cdp
+                .call(
+                    "Target.createTarget",
+                    json!({
+                        "url": "about:blank",
+                        "browserContextId": browser_context_id,
+                        "width": DEFAULT_VIEWPORT_WIDTH,
+                        "height": DEFAULT_VIEWPORT_HEIGHT,
+                    }),
+                )
+                .await;
+            let Some(target_id) = create_target
+                .ok()
+                .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
+                .filter(|id| !id.is_empty())
+            else {
+                if !host.browser_cdp.is_closed() {
+                    let _ = host
+                        .browser_cdp
+                        .call_with_timeout(
+                            "Target.disposeBrowserContext",
+                            json!({ "browserContextId": browser_context_id }),
+                            BROWSER_CLOSE_RPC_TIMEOUT,
+                        )
+                        .await;
+                }
+                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
+                    .await;
+                if !freshly_launched && attempt == 0 {
+                    tracing::warn!(
+                        enclave = %enclave,
+                        pid = host.pid,
+                        "pooled Chromium host failed Target.createTarget; pruning and re-launching fresh host"
+                    );
+                    continue;
+                }
+                return Err(SahasraError::ProtocolError(
+                    "Chromium host did not return targetId from Target.createTarget".to_owned(),
+                ));
+            };
+
+            host.active_hands.fetch_add(1, Ordering::SeqCst);
+            if freshly_launched {
+                close_unused_default_targets(&host.browser_cdp, &target_id).await;
+            }
+            return Ok((host, browser_context_id, target_id, freshly_launched));
         }
-        Ok((host, browser_context_id, target_id))
+
+        Err(SahasraError::ProtocolError(
+            "failed to allocate pooled Chromium target after self-healing retry".to_owned(),
+        ))
     }
 
     async fn acquire_pooled_chromium_runtime(
@@ -1577,40 +1654,56 @@ impl LiveChromiumBackend {
         enclave: &str,
         engine_mode: EngineMode,
     ) -> SahasraResult<LiveBrowserRuntime> {
-        let (host, browser_context_id, target_id) = self
-            .allocate_pooled_context_and_target(enclave, engine_mode)
-            .await?;
+        for attempt in 0..2_u8 {
+            let (host, browser_context_id, target_id, freshly_launched) = self
+                .allocate_pooled_context_and_target(enclave, engine_mode)
+                .await?;
 
-        let page_ws_url = format!(
-            "ws://127.0.0.1:{}/devtools/page/{target_id}",
-            host.debug_port
-        );
-        let driver = match ChromiumCdpDriver::connect(&page_ws_url).await {
-            Ok(connected) => Arc::new(connected),
-            Err(err) => {
-                release_pooled_browser_context(
-                    &self.chromium_pool,
-                    &host,
-                    &browser_context_id,
-                    &target_id,
-                    self.probe_os_processes,
-                )
-                .await;
-                return Err(err);
+            let page_ws_url = format!(
+                "ws://127.0.0.1:{}/devtools/page/{target_id}",
+                host.debug_port
+            );
+            let driver = match ChromiumCdpDriver::connect(&page_ws_url).await {
+                Ok(connected) => Arc::new(connected),
+                Err(err) => {
+                    let host_died = !host.is_alive().await;
+                    release_pooled_browser_context(
+                        &self.chromium_pool,
+                        &host,
+                        &browser_context_id,
+                        &target_id,
+                        self.probe_os_processes,
+                    )
+                    .await;
+                    if (!freshly_launched || host_died) && attempt == 0 {
+                        tracing::warn!(
+                            enclave = %enclave,
+                            pid = host.pid,
+                            error = %err,
+                            "pooled Chromium page CDP connect failed; pruned stale host and retrying fresh host"
+                        );
+                        continue;
+                    }
+                    return Err(err);
+                }
+            };
+
+            if engine_mode == EngineMode::Eco {
+                apply_eco_network_blocking(&driver).await;
             }
-        };
 
-        if engine_mode == EngineMode::Eco {
-            apply_eco_network_blocking(&driver).await;
+            return Ok(LiveBrowserRuntime::PooledChromium {
+                pool: Arc::clone(&self.chromium_pool),
+                host,
+                browser_context_id,
+                target_id,
+                driver,
+            });
         }
 
-        Ok(LiveBrowserRuntime::PooledChromium {
-            pool: Arc::clone(&self.chromium_pool),
-            host,
-            browser_context_id,
-            target_id,
-            driver,
-        })
+        Err(SahasraError::ProtocolError(
+            "failed to acquire pooled Chromium runtime after retry".to_owned(),
+        ))
     }
 
     async fn try_launch_pooled_initial_runtime(
@@ -1685,7 +1778,8 @@ impl LiveChromiumBackend {
             }
         }
 
-        let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
+        let chromium_bin = self.current_config_snapshot().chromium_bin;
+        let discovered = discover_chromium(chromium_bin.as_deref())?;
         let profile_dir = self.allocate_profile_dir(&validated.enclave, hand_id);
         tokio::fs::create_dir_all(&profile_dir)
             .await
@@ -2880,7 +2974,8 @@ impl LiveChromiumBackend {
             }
         }
 
-        let discovered = discover_chromium(self.config.chromium_bin.as_deref())?;
+        let chromium_bin = self.current_config_snapshot().chromium_bin;
+        let discovered = discover_chromium(chromium_bin.as_deref())?;
         let profile_dir = self.allocate_profile_dir(enclave, hand_id);
         tokio::fs::create_dir_all(&profile_dir)
             .await
@@ -3743,14 +3838,12 @@ impl LiveChromiumBackend {
 
     async fn start_dag_run_inner(&self, req: DagRunRequest) -> SahasraResult<DagRunSummary> {
         let auth = self.auth_provider.authenticate(None).await?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
         let audit_enclave = req
             .enclave
             .clone()
-            .unwrap_or_else(|| self.config.default_enclave.clone());
-        let summary = self
-            .phase456
-            .start_dag_run(req, &self.config.default_enclave)
-            .await?;
+            .unwrap_or_else(|| default_enclave.clone());
+        let summary = self.phase456.start_dag_run(req, &default_enclave).await?;
 
         self.record_audit(AuditRecord::new(
             &audit_enclave,
@@ -3783,8 +3876,9 @@ impl LiveChromiumBackend {
             .approve_dag_node(&run_id, req, &auth.principal)
             .await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "dag.approve",
@@ -3808,8 +3902,9 @@ impl LiveChromiumBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let summary = self.phase456.resume_dag_run(&run_id, req).await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "dag.resume",
@@ -3826,10 +3921,11 @@ impl LiveChromiumBackend {
     }
 
     fn resolve_enclave_name(&self, requested: Option<&str>) -> SahasraResult<String> {
+        let default_enclave = self.current_config_snapshot().default_enclave;
         let enclave_name = requested
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or(&self.config.default_enclave)
+            .unwrap_or(&default_enclave)
             .to_owned();
         EnclaveConfig::default_for(&enclave_name).validate()?;
         Ok(enclave_name)
@@ -3964,8 +4060,9 @@ impl LiveChromiumBackend {
         let status = self.phase7.license().activate_license(&req.license_key)?;
         self.refresh_swarm_bridge_gate();
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "license.activate",
@@ -4010,8 +4107,9 @@ impl LiveChromiumBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let minted = self.phase7.rbac().mint_token(req)?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "rbac.token.mint",
@@ -4028,7 +4126,8 @@ impl LiveChromiumBackend {
 
     async fn list_fleet_nodes_inner(&self) -> SahasraResult<FleetSnapshot> {
         let _auth = self.auth_provider.authenticate(None).await?;
-        Ok(self.phase7.fleet().snapshot(self.config.overflow_mode))
+        let overflow_mode = self.current_config_snapshot().overflow_mode;
+        Ok(self.phase7.fleet().snapshot(overflow_mode))
     }
 
     async fn register_fleet_node_inner(
@@ -4037,9 +4136,10 @@ impl LiveChromiumBackend {
     ) -> SahasraResult<CloudNodeSpec> {
         let auth = self.auth_provider.authenticate(None).await?;
         let spec = self.phase7.fleet().register_node(req)?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
 
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "fleet.node.register",
@@ -4062,8 +4162,9 @@ impl LiveChromiumBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let response = self.phase7.fleet().remove_node(&node_id);
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "fleet.node.delete",
@@ -4084,14 +4185,15 @@ impl LiveChromiumBackend {
         let _auth = self.auth_provider.authenticate(None).await?;
         let entries = self.snapshot_live_entries().await;
         let (_active_hands, current_ram_mb) = self.refresh_entries_rss(&entries).await;
+        let cfg = self.current_config_snapshot();
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
             &req,
-            &self.config.default_enclave,
-            self.config.overflow_mode,
+            &cfg.default_enclave,
+            cfg.overflow_mode,
             current_ram_mb,
-            self.config.max_ram_mb,
+            cfg.max_ram_mb,
         )
     }
 
@@ -4101,9 +4203,10 @@ impl LiveChromiumBackend {
     ) -> SahasraResult<MultiCursorGroupInfo> {
         let auth = self.auth_provider.authenticate(None).await?;
         let info = self.phase456.create_multicursor_group(req).await?;
+        let default_enclave = self.current_config_snapshot().default_enclave;
 
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             Some(info.leader.clone()),
             &auth.principal,
             "multicursor.group.create",
@@ -4126,8 +4229,9 @@ impl LiveChromiumBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let summary = self.phase456.broadcast_multicursor(&group_id, req).await?;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             Some(summary.leader.clone()),
             &auth.principal,
             "multicursor.broadcast",
@@ -4197,8 +4301,9 @@ impl LiveChromiumBackend {
         let auth = self.auth_provider.authenticate(None).await?;
         let closed_hands = self.shutdown_and_count().await;
 
+        let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
-            &self.config.default_enclave,
+            &default_enclave,
             None,
             &auth.principal,
             "daemon.shutdown",
@@ -4381,7 +4486,7 @@ impl LiveChromiumBackend {
 
     async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
         let _auth = self.auth_provider.authenticate(None).await?;
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
         let (used_mb, active_hands, hibernated_hands, candidates) =
             self.collect_governor_snapshot().await;
 
@@ -4417,7 +4522,7 @@ impl LiveChromiumBackend {
         let started = Instant::now();
         let _auth = self.auth_provider.authenticate(None).await?;
         let dry_run = req.dry_run.unwrap_or(false);
-        let limit_mb = self.config.max_ram_mb;
+        let limit_mb = self.current_config_snapshot().max_ram_mb;
 
         let (used_mb_before, _active_before, _hibernated_before, candidates) =
             self.collect_governor_snapshot().await;
@@ -4511,6 +4616,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             let entries = self.snapshot_live_entries().await;
             let (active_hands, total_rss_mb) = self.refresh_entries_rss(&entries).await;
 
+            let max_ram_mb = self.current_config_snapshot().max_ram_mb;
             Ok(HealthResponse {
                 status: "ok".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -4519,7 +4625,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 edition: self.phase7.license().edition(),
                 active_hands,
                 total_rss_mb,
-                max_ram_mb: self.config.max_ram_mb,
+                max_ram_mb,
                 socket_path: self.socket_path.clone(),
             })
         })
@@ -4531,12 +4637,13 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>> {
         Box::pin(async move {
+            let default_enclave = self.current_config_snapshot().default_enclave;
             let mut enclaves = self.net_guard.list_enclaves().await;
             if !enclaves
                 .iter()
-                .any(|cfg| cfg.enclave.name == self.config.default_enclave)
+                .any(|cfg| cfg.enclave.name == default_enclave)
             {
-                enclaves.push(EnclaveConfig::default_for(&self.config.default_enclave));
+                enclaves.push(EnclaveConfig::default_for(&default_enclave));
                 enclaves.sort_by(|left, right| left.enclave.name.cmp(&right.enclave.name));
             }
             Ok(enclaves)
@@ -4727,9 +4834,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     fn engine_matrix(&self) -> BoxFuture<'_, SahasraResult<EngineMatrixReport>> {
         Box::pin(async move {
             let _auth = self.auth_provider.authenticate(None).await?;
-            Ok(self
-                .phase7
-                .engine_matrix(self.config.chromium_bin.as_deref()))
+            let chromium_bin = self.current_config_snapshot().chromium_bin;
+            Ok(self.phase7.engine_matrix(chromium_bin.as_deref()))
         })
     }
 
@@ -4970,6 +5076,133 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         req: RamGovernorEnforceRequest,
     ) -> BoxFuture<'_, SahasraResult<RamGovernorEnforceResponse>> {
         Box::pin(self.enforce_governor_inner(req))
+    }
+
+    fn check_enclave_url_policy(
+        &self,
+        enclave: &str,
+        url: &str,
+        hand_id: Option<HandId>,
+    ) -> BoxFuture<'_, SahasraResult<()>> {
+        let enclave = enclave.to_owned();
+        let url = url.to_owned();
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            self.enforce_network_url(&enclave, &url, hand_id, &auth.principal)
+                .await
+        })
+    }
+
+    fn inject_hand_cookies(
+        &self,
+        hand_id: &HandId,
+        cookies: Vec<CookieRecord>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            if cookies.is_empty() {
+                return Ok(0);
+            }
+            let entry = {
+                let store = self.store.read().await;
+                store
+                    .hands
+                    .get(&hand_id)
+                    .cloned()
+                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
+            };
+            let runtime = entry.runtime.read().await;
+            let injected = match runtime.as_ref().map(LiveBrowserRuntime::driver) {
+                Some(LiveHandDriver::Chromium(driver)) => {
+                    restore_cookies_to_driver(&driver, &cookies).await
+                }
+                Some(LiveHandDriver::NativeEco(driver)) => {
+                    let batch = StorageSnapshot {
+                        url: String::new(),
+                        cookies: cookies.clone(),
+                        local_storage: BTreeMap::new(),
+                    };
+                    if driver.import_storage(&batch).await.is_ok() {
+                        cookies.len()
+                    } else {
+                        0
+                    }
+                }
+                None => {
+                    let mut meta = entry.meta.write().await;
+                    if let Some(cp) = meta.hibernated_checkpoint.as_mut() {
+                        cp.cookies.extend(cookies.clone());
+                    }
+                    cookies.len()
+                }
+            };
+            entry.meta.write().await.summary.updated_at = Utc::now();
+            Ok(injected)
+        })
+    }
+
+    fn reload_config(
+        &self,
+        config: GlobalConfig,
+        enclaves: Vec<EnclaveConfig>,
+    ) -> BoxFuture<'_, SahasraResult<usize>> {
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            config.validate()?;
+            for enclave in &enclaves {
+                enclave.validate()?;
+            }
+            let loaded_count = enclaves.len();
+            *self.config.write().unwrap_or_else(PoisonError::into_inner) = config.clone();
+            for enclave in enclaves {
+                self.register_enclave(enclave).await?;
+            }
+            self.record_audit(AuditRecord::new(
+                &config.default_enclave,
+                None,
+                &auth.principal,
+                "system.config.reload",
+                "ok",
+                json!({
+                    "max_ram_mb": config.max_ram_mb,
+                    "max_concurrent_hands": config.max_concurrent_hands,
+                    "default_enclave": config.default_enclave,
+                    "overflow_mode": config.overflow_mode,
+                    "enclaves_loaded": loaded_count,
+                }),
+            ))
+            .await?;
+            Ok(loaded_count)
+        })
+    }
+
+    fn current_config(&self) -> GlobalConfig {
+        self.current_config_snapshot()
+    }
+
+    fn record_system_audit(
+        &self,
+        action: String,
+        enclave: String,
+        metadata: serde_json::Value,
+    ) -> BoxFuture<'_, SahasraResult<()>> {
+        Box::pin(async move {
+            let auth = self.auth_provider.authenticate(None).await?;
+            let target_enclave = if enclave.trim().is_empty() {
+                self.current_config_snapshot().default_enclave
+            } else {
+                enclave
+            };
+            self.record_audit(AuditRecord::new(
+                &target_enclave,
+                None,
+                &auth.principal,
+                &action,
+                "ok",
+                metadata,
+            ))
+            .await
+        })
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
@@ -5530,41 +5763,42 @@ async fn release_pooled_browser_context(
     target_id: &str,
     probe_os_processes: bool,
 ) {
-    let _ = host
-        .browser_cdp
-        .call_with_timeout(
-            "Target.closeTarget",
-            json!({ "targetId": target_id }),
-            BROWSER_CLOSE_RPC_TIMEOUT,
-        )
-        .await;
-    let _ = host
-        .browser_cdp
-        .call_with_timeout(
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": browser_context_id }),
-            BROWSER_CLOSE_RPC_TIMEOUT,
-        )
-        .await;
+    let alive = host.is_alive().await;
+    if alive {
+        let _ = host
+            .browser_cdp
+            .call_with_timeout(
+                "Target.closeTarget",
+                json!({ "targetId": target_id }),
+                BROWSER_CLOSE_RPC_TIMEOUT,
+            )
+            .await;
+        let _ = host
+            .browser_cdp
+            .call_with_timeout(
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": browser_context_id }),
+                BROWSER_CLOSE_RPC_TIMEOUT,
+            )
+            .await;
+    }
 
-    let prev = host.active_hands.fetch_sub(1, Ordering::SeqCst);
-    if prev <= 1 {
-        let should_shutdown = {
-            let mut guard = pool.lock().await;
-            if host.active_hands.load(Ordering::SeqCst) == 0
-                && guard
-                    .get(&host.host_key)
-                    .is_some_and(|existing| Arc::ptr_eq(existing, host))
-            {
-                guard.remove(&host.host_key);
-                true
-            } else {
-                false
-            }
-        };
-        if should_shutdown {
-            host.shutdown_host(probe_os_processes).await;
+    let remaining = host.decrement_active_hands();
+    let dead_after_close = !alive || !host.is_alive().await;
+
+    let should_shutdown = {
+        let mut guard = pool.lock().await;
+        let is_current = guard
+            .get(&host.host_key)
+            .is_some_and(|existing| Arc::ptr_eq(existing, host));
+        if is_current && (remaining == 0 || dead_after_close) {
+            guard.remove(&host.host_key);
         }
+        remaining == 0
+    };
+
+    if should_shutdown {
+        host.shutdown_host(probe_os_processes).await;
     }
 }
 
@@ -8023,5 +8257,68 @@ Shared_Clean:     140000 kB
         assert_eq!(shares, vec![67, 67, 66]);
         assert_eq!(shares.iter().sum::<u64>(), 200);
         assert_eq!(distribute_shared_rss_mb(192, 1, 0), 192);
+    }
+
+    #[tokio::test]
+    async fn dead_pooled_chromium_host_evicts_cleanly_without_refcount_leak()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = tempfile::tempdir()?;
+        let profile_dir = temp.path().join("pooled-profile");
+        std::fs::create_dir_all(&profile_dir)?;
+
+        let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
+        let port = allocate_ephemeral_port()?;
+        let server_handle = spawn_mock_cdp_server(port, state).await?;
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
+        let browser_cdp = Arc::new(CdpClient::connect(&ws_url).await?);
+
+        let terminated = Arc::new(AtomicBool::new(false));
+        let terminate_count = Arc::new(AtomicUsize::new(0));
+        let process: Arc<dyn ManagedBrowserProcess> = Arc::new(MockManagedProcess {
+            pid: 99_001,
+            cdp_endpoint: ws_url,
+            terminated: Arc::clone(&terminated),
+            terminate_count: Arc::clone(&terminate_count),
+            server_handle: StdMutex::new(Some(server_handle)),
+        });
+
+        let host_key = ("default".to_owned(), EngineMode::Full);
+        let host = Arc::new(SharedChromiumHost {
+            host_key: host_key.clone(),
+            pid: 99_001,
+            debug_port: port,
+            profile_dir: profile_dir.clone(),
+            browser_cdp,
+            process,
+            active_hands: AtomicUsize::new(2),
+        });
+
+        let pool: ChromiumHostPool = Arc::new(TokioMutex::new(HashMap::new()));
+        pool.lock()
+            .await
+            .insert(host_key.clone(), Arc::clone(&host));
+
+        // Simulate unexpected Chromium host process crash while 2 Hands hold contexts.
+        terminated.store(true, Ordering::SeqCst);
+        assert!(!host.is_alive().await);
+
+        // First Hand releases: dead host must be immediately evicted from pool so no new Hand
+        // acquires it, while refcount cleanly drops 2 -> 1 without underflow.
+        release_pooled_browser_context(&pool, &host, "ctx-1", "tgt-1", false).await;
+        assert!(pool.lock().await.get(&host_key).is_none());
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 1);
+
+        // Second (last) Hand releases: even though host was already evicted from pool earlier,
+        // active_hands drops 1 -> 0 and shutdown_host MUST run to terminate & remove profile_dir.
+        release_pooled_browser_context(&pool, &host, "ctx-2", "tgt-2", false).await;
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert!(terminate_count.load(Ordering::SeqCst) >= 1);
+        assert!(!profile_dir.exists());
+
+        // Extra defensive release at refcount == 0 must not underflow active_hands.
+        release_pooled_browser_context(&pool, &host, "ctx-extra", "tgt-extra", false).await;
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+
+        Ok(())
     }
 }
