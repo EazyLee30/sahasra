@@ -1396,6 +1396,150 @@ pub struct ScriptRunResult {
     pub error: Option<String>,
 }
 
+/// Request payload for `POST /v1/hands/{id}/record/start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartScriptRecordingRequest {
+    #[serde(default)]
+    pub include_hosts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ignore_static_assets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_entries: Option<usize>,
+}
+
+impl Default for StartScriptRecordingRequest {
+    fn default() -> Self {
+        Self {
+            include_hosts: Vec::new(),
+            ignore_static_assets: true,
+            max_entries: None,
+        }
+    }
+}
+
+/// Compact summary of a single HTTP/Fetch/XHR exchange captured during script recording.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct CapturedHttpExchangeSummary {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub method: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub captured_at: Option<String>,
+}
+
+/// Live Zero-Browser Recorder capture status returned by
+/// `POST /v1/hands/{id}/record/start` and `GET /v1/hands/{id}/record/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptRecordingStatus {
+    #[serde(default)]
+    pub hand_id: String,
+    #[serde(default)]
+    pub recording: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<String>,
+    #[serde(default)]
+    pub captured_count: usize,
+    #[serde(default)]
+    pub ignored_static_count: usize,
+    #[serde(default)]
+    pub include_hosts: Vec<String>,
+    #[serde(default = "default_true")]
+    pub ignore_static_assets: bool,
+    #[serde(default)]
+    pub max_entries: usize,
+    #[serde(default)]
+    pub captured_requests: Vec<CapturedHttpExchangeSummary>,
+}
+
+impl Default for ScriptRecordingStatus {
+    fn default() -> Self {
+        Self {
+            hand_id: String::new(),
+            recording: false,
+            started_at: None,
+            captured_count: 0,
+            ignored_static_count: 0,
+            include_hosts: Vec::new(),
+            ignore_static_assets: true,
+            max_entries: 0,
+            captured_requests: Vec::new(),
+        }
+    }
+}
+
+/// Request payload for `POST /v1/hands/{id}/record/stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopScriptRecordingRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub save_script: bool,
+    #[serde(default = "default_true")]
+    pub save_cookies_to_vault: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_session_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_status: Option<u16>,
+}
+
+impl Default for StopScriptRecordingRequest {
+    fn default() -> Self {
+        Self {
+            script_name: None,
+            description: None,
+            save_script: false,
+            save_cookies_to_vault: true,
+            vault_session_key: None,
+            min_status: None,
+            max_status: None,
+        }
+    }
+}
+
+/// Synthesis and Vault cookie capture report returned by `POST /v1/hands/{id}/record/stop`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct StopScriptRecordingResponse {
+    #[serde(default)]
+    pub hand_id: String,
+    #[serde(default)]
+    pub enclave: String,
+    #[serde(default)]
+    pub captured_count: usize,
+    #[serde(default)]
+    pub synthesized_steps: usize,
+    #[serde(default)]
+    pub extracted_variables: Vec<String>,
+    #[serde(default)]
+    pub cookies_captured: usize,
+    #[serde(default)]
+    pub cookies_saved_to_vault: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_session_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_script_name: Option<String>,
+    #[serde(default)]
+    pub pipeline: serde_json::Value,
+    #[serde(default)]
+    pub pipeline_toml: String,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// Request payload for `POST /v1/fleet/plan`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FleetPlanRequest {
@@ -1888,6 +2032,44 @@ impl DaemonClient {
         self.post("/v1/hands/script/run", req).await
     }
 
+    /// `POST /v1/hands/{id}/record/start`
+    pub async fn start_script_recording(
+        &self,
+        hand_id: &str,
+        req: &StartScriptRecordingRequest,
+    ) -> Result<ScriptRecordingStatus, CliError> {
+        let valid_hand = validate_hand_path_segment(hand_id)?;
+        let path = format!(
+            "/v1/hands/{}/record/start",
+            encode_uri_component(valid_hand)
+        );
+        self.post(&path, req).await
+    }
+
+    /// `GET /v1/hands/{id}/record/status`
+    pub async fn get_script_recording_status(
+        &self,
+        hand_id: &str,
+    ) -> Result<ScriptRecordingStatus, CliError> {
+        let valid_hand = validate_hand_path_segment(hand_id)?;
+        let path = format!(
+            "/v1/hands/{}/record/status",
+            encode_uri_component(valid_hand)
+        );
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/{id}/record/stop`
+    pub async fn stop_script_recording(
+        &self,
+        hand_id: &str,
+        req: &StopScriptRecordingRequest,
+    ) -> Result<StopScriptRecordingResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand_id)?;
+        let path = format!("/v1/hands/{}/record/stop", encode_uri_component(valid_hand));
+        self.post(&path, req).await
+    }
+
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
         self.request::<(), Resp>(Method::GET, path, None).await
     }
@@ -2142,6 +2324,45 @@ fn audit_export_path(format: &str, enclave: Option<&str>, limit: Option<usize>) 
         let _ = write!(path, "&limit={limit_val}");
     }
     path
+}
+
+/// Validates a Hand identifier used inside `/v1/hands/{id}/...` URL path segments.
+///
+/// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
+/// and control characters before percent-encoding into the daemon request path.
+pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError> {
+    if hand_id.chars().any(char::is_control) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            format!(
+                "invalid hand identifier `{hand_id}`: must not contain path separators, traversal segments, or control characters"
+            ),
+            Some("Provide a valid Hand ID (e.g. `h1`) or unique Hand name.".to_owned()),
+        ));
+    }
+    let trimmed = hand_id.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "hand identifier must not be empty",
+            None,
+        ));
+    }
+    if trimmed == "."
+        || trimmed == ".."
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            format!(
+                "invalid hand identifier `{hand_id}`: must not contain path separators, traversal segments, or control characters"
+            ),
+            Some("Provide a valid Hand ID (e.g. `h1`) or unique Hand name.".to_owned()),
+        ));
+    }
+    Ok(trimmed)
 }
 
 /// Percent-encodes a URI path segment or query parameter value (RFC 3986 unreserved set).
@@ -3324,5 +3545,124 @@ mod tests {
         let legacy_reload: ConfigReloadResponse =
             serde_json::from_str(r#"{"reloaded":true,"reload_count":1}"#).unwrap();
         assert_eq!(legacy_reload.scripts_loaded, 0);
+    }
+
+    #[test]
+    fn script_recorder_dtos_roundtrip_and_defaults() {
+        let start_default = StartScriptRecordingRequest::default();
+        assert!(start_default.include_hosts.is_empty());
+        assert!(start_default.ignore_static_assets);
+        assert!(start_default.max_entries.is_none());
+
+        let start_from_empty: StartScriptRecordingRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(start_from_empty, start_default);
+
+        let start_req = StartScriptRecordingRequest {
+            include_hosts: vec!["shop.example.com".to_owned()],
+            ignore_static_assets: false,
+            max_entries: Some(250),
+        };
+        assert_eq!(
+            serde_json::from_str::<StartScriptRecordingRequest>(
+                &serde_json::to_string(&start_req).unwrap()
+            )
+            .unwrap(),
+            start_req
+        );
+
+        let status = ScriptRecordingStatus {
+            hand_id: "h1".to_owned(),
+            recording: true,
+            started_at: Some("2026-12-03T03:20:00Z".to_owned()),
+            captured_count: 1,
+            ignored_static_count: 4,
+            include_hosts: vec!["shop.example.com".to_owned()],
+            ignore_static_assets: true,
+            max_entries: 200,
+            captured_requests: vec![CapturedHttpExchangeSummary {
+                seq: 1,
+                method: "POST".to_owned(),
+                url: "https://shop.example.com/api/order".to_owned(),
+                status: Some(200),
+                content_type: Some("application/json".to_owned()),
+                resource_type: Some("Fetch".to_owned()),
+                duration_ms: Some(18),
+                captured_at: Some("2026-12-03T03:20:01Z".to_owned()),
+            }],
+        };
+        assert_eq!(
+            serde_json::from_str::<ScriptRecordingStatus>(&serde_json::to_string(&status).unwrap())
+                .unwrap(),
+            status
+        );
+
+        let stop_default = StopScriptRecordingRequest::default();
+        assert!(!stop_default.save_script);
+        assert!(stop_default.save_cookies_to_vault);
+        let stop_from_empty: StopScriptRecordingRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(stop_from_empty, stop_default);
+
+        let stop_req = StopScriptRecordingRequest {
+            script_name: Some("my-checkout-flow".to_owned()),
+            description: Some("Recorded from browser hand".to_owned()),
+            save_script: true,
+            save_cookies_to_vault: true,
+            vault_session_key: Some("default".to_owned()),
+            min_status: Some(200),
+            max_status: Some(399),
+        };
+        assert_eq!(
+            serde_json::from_str::<StopScriptRecordingRequest>(
+                &serde_json::to_string(&stop_req).unwrap()
+            )
+            .unwrap(),
+            stop_req
+        );
+
+        let stop_resp = StopScriptRecordingResponse {
+            hand_id: "h1".to_owned(),
+            enclave: "default".to_owned(),
+            captured_count: 3,
+            synthesized_steps: 3,
+            extracted_variables: vec![
+                "step1_token".to_owned(),
+                "order_id".to_owned(),
+                "checkout_url".to_owned(),
+            ],
+            cookies_captured: 2,
+            cookies_saved_to_vault: true,
+            vault_session_key: Some("default".to_owned()),
+            saved_script_name: Some("my-checkout-flow".to_owned()),
+            pipeline: serde_json::json!({
+                "name": "my-checkout-flow",
+                "steps": [{ "name": "step_1", "method": "POST", "url": "https://shop.example.com/api/order" }]
+            }),
+            pipeline_toml:
+                "# Generated by Sahasra Zero-Browser Recorder\nname = \"my-checkout-flow\"\n"
+                    .to_owned(),
+            warnings: vec!["Skipped 1 telemetry ping".to_owned()],
+        };
+        assert_eq!(
+            serde_json::from_str::<StopScriptRecordingResponse>(
+                &serde_json::to_string(&stop_resp).unwrap()
+            )
+            .unwrap(),
+            stop_resp
+        );
+    }
+
+    #[test]
+    fn validate_hand_path_segment_accepts_valid_and_rejects_traversal() {
+        assert_eq!(validate_hand_path_segment("h1").unwrap(), "h1");
+        assert_eq!(
+            validate_hand_path_segment(" shop-hand_1.prod ").unwrap(),
+            "shop-hand_1.prod"
+        );
+        for bad in [
+            "", "   ", ".", "..", "../other", "h1/../h2", "a/b", "a\\b", "h1\n", "h1\0",
+        ] {
+            let err = validate_hand_path_segment(bad).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG, "failed on `{bad:?}`");
+        }
     }
 }

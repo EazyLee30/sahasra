@@ -1,5 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 23 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools + 2 Wave F script engine tools).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 24 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools + 2 Wave F script engine tools + 1 Wave G Zero-Browser Recorder tool).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -20,8 +20,9 @@ use crate::client::{
     ApiHttpMethod, ApiRequestSpec, ConfigReloadRequest, CreateScheduleRequestDto, DaemonClient,
     DagApproveRequest, DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, OtaApplyRequest,
     OtaChannelDto, OtaCheckRequest, OtaStageRequest, ProtocolActionDto, ProtocolProbeDto,
-    ScheduleExecutionProfileDto, ScriptKindDto, ScriptRunRequest, UpsertScriptRequest,
-    WatchActionStepDto, WatchConditionDto, WatchTriggerDto,
+    ScheduleExecutionProfileDto, ScriptKindDto, ScriptRunRequest, StartScriptRecordingRequest,
+    StopScriptRecordingRequest, UpsertScriptRequest, WatchActionStepDto, WatchConditionDto,
+    WatchTriggerDto, validate_hand_path_segment,
 };
 use crate::error::CliError;
 
@@ -61,9 +62,12 @@ pub const WAVE_E_TOOL_NAMES: [&str; 2] = ["sahasra_system_update", "sahasra_syst
 /// Canonical names of the 2 Wave F script engine MCP tools.
 pub const WAVE_F_TOOL_NAMES: [&str; 2] = ["sahasra_script_run", "sahasra_script_manage"];
 
-/// Canonical names of all 23 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F).
-pub const ALL_TOOL_NAMES: [&str; 23] = [
+/// Canonical names of the 1 Wave G Zero-Browser Recorder MCP tool.
+pub const WAVE_G_TOOL_NAMES: [&str; 1] = ["sahasra_script_record"];
+
+/// Canonical names of all 24 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G).
+pub const ALL_TOOL_NAMES: [&str; 24] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -87,6 +91,7 @@ pub const ALL_TOOL_NAMES: [&str; 23] = [
     "sahasra_system_reload",
     "sahasra_script_run",
     "sahasra_script_manage",
+    "sahasra_script_record",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -368,6 +373,7 @@ async fn handle_tools_call(
         "sahasra_system_reload" => call_sahasra_system_reload(&args, client).await,
         "sahasra_script_run" => call_sahasra_script_run(&args, config, client).await,
         "sahasra_script_manage" => call_sahasra_script_manage(&args, client).await,
+        "sahasra_script_record" => call_sahasra_script_record(&args, config, client).await,
         _ => Err(McpToolErrorPayload {
             code: "INVALID_PARAMS".to_owned(),
             message: format!("unknown tool `{tool_name}`"),
@@ -1894,6 +1900,90 @@ async fn call_sahasra_script_manage(
     }
 }
 
+async fn call_sahasra_script_record(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<Value, McpToolErrorPayload> {
+    let action = required_str(args, "action", None)?
+        .trim()
+        .to_ascii_lowercase();
+    let raw_hand_id = required_str(args, "hand_id", None)?;
+    let hand_id = validate_hand_path_segment(raw_hand_id)
+        .map_err(|err| invalid_arg_error(&err.to_string(), Some(raw_hand_id)))?;
+
+    match action.as_str() {
+        "start" => {
+            let include_hosts = parse_optional_string_array(args, "include_hosts")?;
+            let ignore_static_assets =
+                parse_optional_bool(args, "ignore_static_assets")?.unwrap_or(true);
+            let max_entries = parse_optional_positive_usize(args, "max_entries", Some(hand_id))?;
+
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let req = StartScriptRecordingRequest {
+                include_hosts,
+                ignore_static_assets,
+                max_entries,
+            };
+            let status = client
+                .start_script_recording(hand_id, &req)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(status)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
+        "status" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let status = client
+                .get_script_recording_status(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(status)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
+        "stop" => {
+            let script_name = parse_optional_trimmed_str(args, "script_name", Some(hand_id))?;
+            let description = parse_optional_trimmed_str(args, "description", Some(hand_id))?;
+            let save_script = parse_optional_bool(args, "save_script")?.unwrap_or(false);
+            let save_cookies_to_vault =
+                parse_optional_bool(args, "save_cookies_to_vault")?.unwrap_or(true);
+            let vault_session_key =
+                parse_optional_trimmed_str(args, "vault_session_key", Some(hand_id))?;
+            let min_status = parse_optional_http_status(args, "min_status")?;
+            let max_status = parse_optional_http_status(args, "max_status")?;
+            if let (Some(min), Some(max)) = (min_status, max_status)
+                && min > max
+            {
+                return Err(invalid_arg_error(
+                    "`min_status` must not exceed `max_status`",
+                    Some(hand_id),
+                ));
+            }
+
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let req = StopScriptRecordingRequest {
+                script_name,
+                description,
+                save_script,
+                save_cookies_to_vault,
+                vault_session_key,
+                min_status,
+                max_status,
+            };
+            let resp = client
+                .stop_script_recording(hand_id, &req)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(resp)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
+        other => Err(invalid_arg_error(
+            &format!("invalid `action` `{other}`; expected `start`, `status`, or `stop`"),
+            Some(hand_id),
+        )),
+    }
+}
+
 fn parse_mcp_script_kind(args: &Value) -> Result<Option<ScriptKindDto>, McpToolErrorPayload> {
     let Some(raw) = args.get("kind").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -2371,15 +2461,87 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     defs
 }
 
-/// Returns the JSON Schema definitions for all 23 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F).
+/// Returns the JSON Schema definitions for all 24 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G).
 pub fn all_tool_definitions() -> Vec<Value> {
     let mut defs = mvp_tool_definitions();
     defs.extend(phase456_tool_definitions());
     defs.extend(phase7_tool_definitions());
     defs.extend(wave_e_tool_definitions());
     defs.extend(wave_f_tool_definitions());
+    defs.extend(wave_g_tool_definitions());
     defs
+}
+
+fn wave_g_tool_definitions() -> Vec<Value> {
+    vec![json!({
+        "name": "sahasra_script_record",
+        "description": "Start, inspect, or stop the Zero-Browser Recorder on a browser Hand to capture live HTTP/Fetch/XHR exchanges, synthesize a reusable protocol_pipeline TOML script, and optionally persist the script and Enclave Vault cookies.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "status", "stop"],
+                    "description": "Zero-Browser Recorder operation to perform (`start`, `status`, or `stop`)"
+                },
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target browser Hand ID or unique Hand name"
+                },
+                "include_hosts": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional host allowlist filter for `start` (empty captures all hosts)"
+                },
+                "ignore_static_assets": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Ignore static assets (CSS, JS, images, fonts) during `start` capture (default true)"
+                },
+                "max_entries": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum captured HTTP exchanges to retain during `start`"
+                },
+                "script_name": {
+                    "type": "string",
+                    "description": "Optional script identifier name for `stop` synthesis and catalog saving"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional human-readable description for the synthesized protocol pipeline (`stop`)"
+                },
+                "save_script": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Persist the synthesized protocol pipeline into sahasrad's script catalog on `stop`"
+                },
+                "save_cookies_to_vault": {
+                    "type": "boolean",
+                    "default": true,
+                    "description": "Persist captured Hand cookies into the Enclave Vault session store on `stop` (default true)"
+                },
+                "vault_session_key": {
+                    "type": "string",
+                    "description": "Optional Vault session key for captured cookies on `stop` (default `default`)"
+                },
+                "min_status": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "description": "Optional minimum HTTP response status code included in synthesis on `stop`"
+                },
+                "max_status": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "description": "Optional maximum HTTP response status code included in synthesis on `stop`"
+                }
+            },
+            "required": ["action", "hand_id"]
+        }
+    })]
 }
 
 fn wave_f_tool_definitions() -> Vec<Value> {

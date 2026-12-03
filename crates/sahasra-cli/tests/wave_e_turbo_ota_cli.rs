@@ -1,6 +1,6 @@
 //! Wave E end-to-end integration tests for Turbo/Hybrid Protocol scheduling,
 //! zero-disruption OTA updates (`sahasra update ...`), hot-reload (`sahasra reload`),
-//! and the 23-tool MCP stdio bridge against a lightweight local HTTP/1.1-over-UDS mock daemon.
+//! and the 24-tool MCP stdio bridge against a lightweight local HTTP/1.1-over-UDS mock daemon.
 
 #![cfg(unix)]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
@@ -20,7 +20,7 @@ use sahasra_cli::client::{
 use sahasra_cli::error::{EXIT_OK, EXIT_USAGE_OR_CONFIG};
 use sahasra_cli::mcp::{
     ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
-    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES, serve_io,
+    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES, WAVE_G_TOOL_NAMES, serve_io,
 };
 use sahasra_cli::output::OutputConfig;
 use sahasra_core::{ApiEnvelope, SahasraError};
@@ -935,7 +935,7 @@ async fn mcp_wave_e_tools_list_21_and_calls() {
     );
 
     let tools = responses[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, ALL_TOOL_NAMES);
     for expected in MVP_TOOL_NAMES
@@ -944,6 +944,7 @@ async fn mcp_wave_e_tools_list_21_and_calls() {
         .chain(PHASE7_TOOL_NAMES.iter())
         .chain(WAVE_E_TOOL_NAMES.iter())
         .chain(WAVE_F_TOOL_NAMES.iter())
+        .chain(WAVE_G_TOOL_NAMES.iter())
     {
         assert!(names.contains(expected), "missing MCP tool `{expected}`");
     }

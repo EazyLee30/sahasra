@@ -19,7 +19,7 @@ use sahasra_cli::error::{
 };
 use sahasra_cli::mcp::{
     ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
-    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES, serve_io,
+    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES, WAVE_G_TOOL_NAMES, serve_io,
 };
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_cli::top::TopSnapshot;
@@ -927,7 +927,7 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 24);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tool_names, ALL_TOOL_NAMES);
     for name in MVP_TOOL_NAMES {
@@ -947,6 +947,9 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     }
     for name in WAVE_F_TOOL_NAMES {
         assert!(tool_names.contains(&name), "missing Wave F tool `{name}`");
+    }
+    for name in WAVE_G_TOOL_NAMES {
+        assert!(tool_names.contains(&name), "missing Wave G tool `{name}`");
     }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");

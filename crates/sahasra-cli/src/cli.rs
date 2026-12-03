@@ -135,7 +135,7 @@ pub enum Command {
     /// Hot-reload `sahasrad` runtime configuration, Enclave profiles, and scripts without disrupting active Hands.
     Reload(ReloadArgs),
 
-    /// Manage and run zero-browser protocol pipelines and local scripts (`list`, `get`, `save`, `delete`, `run`).
+    /// Manage, record, and run zero-browser protocol pipelines and local scripts (`list`, `get`, `save`, `delete`, `run`, `record`).
     Script(ScriptArgs),
 }
 
@@ -1743,6 +1743,9 @@ pub enum ScriptCommand {
 
     /// Execute a registered script or inline pipeline/file in zero-browser mode.
     Run(ScriptRunArgs),
+
+    /// Record live browser HTTP traffic into a zero-browser protocol pipeline (`start`, `status`, `stop`).
+    Record(ScriptRecordArgs),
 }
 
 /// Arguments for `sahasra script save`.
@@ -1815,6 +1818,91 @@ pub struct ScriptRunArgs {
     /// Disable local OS desktop notification on human handoff.
     #[arg(long)]
     pub no_notify: bool,
+}
+
+/// Arguments for `sahasra script record <ACTION>`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptRecordArgs {
+    /// Zero-browser recorder action to execute (`start`, `status`, or `stop`).
+    #[command(subcommand)]
+    pub command: ScriptRecordCommand,
+}
+
+/// Subcommands under `sahasra script record`.
+#[derive(Subcommand, Debug, Clone)]
+pub enum ScriptRecordCommand {
+    /// Start capturing HTTP/Fetch/XHR exchanges on a running browser Hand.
+    Start(ScriptRecordStartArgs),
+
+    /// Inspect live Zero-Browser Recorder capture status and buffered exchanges for a Hand.
+    Status {
+        /// Target Hand ID (e.g. `h1`) or unique Hand name.
+        #[arg(value_name = "HAND_ID")]
+        hand_id: String,
+    },
+
+    /// Stop recording, synthesize a zero-browser protocol pipeline TOML, and optionally save script/cookies.
+    Stop(ScriptRecordStopArgs),
+}
+
+/// Arguments for `sahasra script record start`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptRecordStartArgs {
+    /// Target Hand ID (e.g. `h1`) or unique Hand name.
+    #[arg(value_name = "HAND_ID")]
+    pub hand_id: String,
+
+    /// Repeatable host allowlist filter (`--host shop.example.com --host api.shop.example.com`).
+    #[arg(long = "host", value_name = "HOST")]
+    pub hosts: Vec<String>,
+
+    /// Include static assets (CSS, JS, images, fonts) instead of ignoring them.
+    #[arg(long)]
+    pub include_static: bool,
+
+    /// Maximum number of HTTP exchanges to buffer during capture.
+    #[arg(long, value_name = "N")]
+    pub max_entries: Option<usize>,
+}
+
+/// Arguments for `sahasra script record stop`.
+#[derive(Args, Debug, Clone)]
+pub struct ScriptRecordStopArgs {
+    /// Target Hand ID (e.g. `h1`) or unique Hand name.
+    #[arg(value_name = "HAND_ID")]
+    pub hand_id: String,
+
+    /// Script identifier name embedded in the synthesized pipeline (and saved when `--save-script` is set).
+    #[arg(long, value_name = "SCRIPT_NAME")]
+    pub name: Option<String>,
+
+    /// Optional human-readable description for the synthesized protocol pipeline.
+    #[arg(long, value_name = "DESC")]
+    pub description: Option<String>,
+
+    /// Save the synthesized protocol pipeline directly into `sahasrad`'s script catalog.
+    #[arg(long)]
+    pub save_script: bool,
+
+    /// Skip saving captured Hand cookies into the Enclave Vault session store.
+    #[arg(long)]
+    pub no_save_cookies: bool,
+
+    /// Vault session key used when storing captured cookies.
+    #[arg(long, value_name = "KEY")]
+    pub vault_session_key: Option<String>,
+
+    /// Minimum HTTP response status code to include in pipeline synthesis (`100..=599`).
+    #[arg(long, value_name = "U16")]
+    pub min_status: Option<u16>,
+
+    /// Maximum HTTP response status code to include in pipeline synthesis (`100..=599`).
+    #[arg(long, value_name = "U16")]
+    pub max_status: Option<u16>,
+
+    /// Optional output `.toml` file path where the synthesized `pipeline_toml` will be written.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -3365,5 +3453,138 @@ mod tests {
         assert!(
             Cli::try_parse_from(["sahasra", "update", "policy", "--enable", "--disable"]).is_err()
         );
+    }
+
+    #[test]
+    fn parses_script_record_start_and_status_flags() {
+        let start_defaults =
+            Cli::try_parse_from(["sahasra", "script", "record", "start", "h1"]).unwrap();
+        match start_defaults.command {
+            Command::Script(ScriptArgs {
+                command:
+                    ScriptCommand::Record(ScriptRecordArgs {
+                        command: ScriptRecordCommand::Start(args),
+                    }),
+            }) => {
+                assert_eq!(args.hand_id, "h1");
+                assert!(args.hosts.is_empty());
+                assert!(!args.include_static);
+                assert!(args.max_entries.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let start_full = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "script",
+            "record",
+            "start",
+            "h1",
+            "--host",
+            "shop.example.com",
+            "--host",
+            "api.shop.example.com",
+            "--include-static",
+            "--max-entries",
+            "250",
+        ])
+        .unwrap();
+        assert!(start_full.json);
+        match start_full.command {
+            Command::Script(ScriptArgs {
+                command:
+                    ScriptCommand::Record(ScriptRecordArgs {
+                        command: ScriptRecordCommand::Start(args),
+                    }),
+            }) => {
+                assert_eq!(args.hand_id, "h1");
+                assert_eq!(args.hosts, vec!["shop.example.com", "api.shop.example.com"]);
+                assert!(args.include_static);
+                assert_eq!(args.max_entries, Some(250));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let status = Cli::try_parse_from(["sahasra", "script", "record", "status", "h1"]).unwrap();
+        match status.command {
+            Command::Script(ScriptArgs {
+                command:
+                    ScriptCommand::Record(ScriptRecordArgs {
+                        command: ScriptRecordCommand::Status { hand_id },
+                    }),
+            }) => assert_eq!(hand_id, "h1"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_script_record_stop_flags() {
+        let stop_defaults =
+            Cli::try_parse_from(["sahasra", "script", "record", "stop", "h1"]).unwrap();
+        match stop_defaults.command {
+            Command::Script(ScriptArgs {
+                command:
+                    ScriptCommand::Record(ScriptRecordArgs {
+                        command: ScriptRecordCommand::Stop(args),
+                    }),
+            }) => {
+                assert_eq!(args.hand_id, "h1");
+                assert!(args.name.is_none());
+                assert!(args.description.is_none());
+                assert!(!args.save_script);
+                assert!(!args.no_save_cookies);
+                assert!(args.vault_session_key.is_none());
+                assert!(args.min_status.is_none());
+                assert!(args.max_status.is_none());
+                assert!(args.out.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let stop_full = Cli::try_parse_from([
+            "sahasra",
+            "script",
+            "record",
+            "stop",
+            "h1",
+            "--name",
+            "my-checkout-flow",
+            "--description",
+            "Recorded from browser hand",
+            "--save-script",
+            "--no-save-cookies",
+            "--vault-session-key",
+            "checkout-sess",
+            "--min-status",
+            "200",
+            "--max-status",
+            "399",
+            "--out",
+            "/tmp/my-checkout-flow.toml",
+        ])
+        .unwrap();
+        match stop_full.command {
+            Command::Script(ScriptArgs {
+                command:
+                    ScriptCommand::Record(ScriptRecordArgs {
+                        command: ScriptRecordCommand::Stop(args),
+                    }),
+            }) => {
+                assert_eq!(args.hand_id, "h1");
+                assert_eq!(args.name.as_deref(), Some("my-checkout-flow"));
+                assert_eq!(
+                    args.description.as_deref(),
+                    Some("Recorded from browser hand")
+                );
+                assert!(args.save_script);
+                assert!(args.no_save_cookies);
+                assert_eq!(args.vault_session_key.as_deref(), Some("checkout-sess"));
+                assert_eq!(args.min_status, Some(200));
+                assert_eq!(args.max_status, Some(399));
+                assert_eq!(args.out, Some(PathBuf::from("/tmp/my-checkout-flow.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 }
