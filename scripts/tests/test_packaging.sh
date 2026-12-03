@@ -193,6 +193,7 @@ test_shell_scripts() {
   for rel_path in \
     "scripts/install.sh" \
     "scripts/local-release.sh" \
+    "scripts/build-linux-docker.sh" \
     "scripts/notarize-macos.sh" \
     "scripts/verify-workspace.sh" \
     "scripts/release-check.sh" \
@@ -1720,14 +1721,16 @@ assert "CycloneDX" in raw and "sbom.cdx.json" in raw and "cargo metadata" in raw
 }
 
 # ------------------------------------------------------------------------------
-# 15. scripts/local-release.sh & CI/Release Quota Rescue (.github/workflows/*)
+# 15. scripts/local-release.sh, scripts/build-linux-docker.sh & CI/Release Quota Rescue
 # ------------------------------------------------------------------------------
 test_local_release_and_ci_quota() {
   local local_rel="${REPO_ROOT}/scripts/local-release.sh"
+  local docker_rel="${REPO_ROOT}/scripts/build-linux-docker.sh"
   local ci_wf="${REPO_ROOT}/.github/workflows/ci.yml"
   local rel_wf="${REPO_ROOT}/.github/workflows/release.yml"
 
   assert_file_nonempty "Local release script" "scripts/local-release.sh"
+  assert_file_nonempty "Docker Linux release script" "scripts/build-linux-docker.sh"
   assert_file_nonempty "CI workflow" ".github/workflows/ci.yml"
 
   if [ -f "${local_rel}" ]; then
@@ -1738,8 +1741,9 @@ test_local_release_and_ci_quota() {
       && assert_contains "${help_out}" "--skip-desk" \
       && assert_contains "${help_out}" "--dry-run" \
       && assert_contains "${help_out}" "--upload" \
-      && assert_contains "${help_out}" "--sign-key-file"; then
-      pass "local-release.sh --help exits 0 and documents all required options"
+      && assert_contains "${help_out}" "--sign-key-file" \
+      && assert_contains "${help_out}" "--extra-artifact"; then
+      pass "local-release.sh --help exits 0 and documents all required options (including --extra-artifact)"
     else
       fail "local-release.sh --help failed or missing option documentation"
     fi
@@ -1794,6 +1798,7 @@ test_local_release_and_ci_quota() {
       && assert_contains "${upload_out}" "sahasra-v1.2.3-rc.1-darwin-x86_64.tar.gz" \
       && assert_contains "${upload_out}" "sahasra-desk-v1.2.3-rc.1-darwin-x86_64.dmg" \
       && assert_contains "${upload_out}" '"channel": "beta"' \
+      && assert_contains "${upload_out}" "sahasra-ota-v1:1.2.3-rc.1:<sha256>" \
       && assert_contains "${upload_out}" "openssl pkeyutl -sign" \
       && assert_contains "${upload_out}" "gh release upload v1.2.3-rc.1" \
       && assert_contains "${upload_out}" "--clobber" \
@@ -1803,11 +1808,266 @@ test_local_release_and_ci_quota() {
       fail "local-release.sh --dry-run (--sign-key-file + --upload) check failed"
     fi
 
+    # --extra-artifact dry-run: multi-platform manifest merging & upload preview with zero mutations.
+    local multi_dry_dir="${TEST_TMP}/local-release-multi-dry"
+    local multi_dry_tmp="${TEST_TMP}/local-release-multi-dry-tmp"
+    local multi_dry_out=""
+    mkdir -p "${multi_dry_tmp}"
+    if multi_dry_out="$(TMPDIR="${multi_dry_tmp}" "${local_rel}" \
+        --dry-run \
+        --version 1.3.0 \
+        --target aarch64-apple-darwin \
+        --out-dir "${multi_dry_dir}" \
+        --skip-desk \
+        --extra-artifact "x86_64-unknown-linux-gnu:/tmp/sahasra-v1.3.0-linux-x86_64.tar.gz" \
+        --extra-artifact "aarch64-unknown-linux-gnu:/tmp/sahasra-v1.3.0-linux-aarch64.tar.gz" \
+        --sign-key-file "${TEST_TMP}/fake-ed25519.pem" \
+        --upload v1.3.0 2>&1)" \
+      && assert_contains "${multi_dry_out}" '"aarch64-apple-darwin":' \
+      && assert_contains "${multi_dry_out}" '"x86_64-unknown-linux-gnu":' \
+      && assert_contains "${multi_dry_out}" '"aarch64-unknown-linux-gnu":' \
+      && assert_contains "${multi_dry_out}" "sahasra-v1.3.0-linux-x86_64.tar.gz" \
+      && assert_contains "${multi_dry_out}" "sahasra-v1.3.0-linux-aarch64.tar.gz" \
+      && assert_contains "${multi_dry_out}" "gh release upload v1.3.0" \
+      && [ ! -e "${multi_dry_dir}" ] \
+      && [ -z "$(ls -A "${multi_dry_tmp}")" ]; then
+      pass "local-release.sh --dry-run --extra-artifact merges multi-platform artifacts with zero mutations"
+    else
+      fail "local-release.sh --dry-run --extra-artifact check failed: ${multi_dry_out}"
+    fi
+
+    # Real end-to-end canonical Ed25519 signing + multi-artifact manifest merging test.
+    if command -v openssl >/dev/null 2>&1; then
+      local real_root="${TEST_TMP}/local-release-real"
+      local real_bins="${real_root}/prebuilt-bins"
+      local real_out="${real_root}/out"
+      local real_ext_src="${real_root}/external"
+      local priv_pem="${real_root}/ota-test-ed25519.pem"
+      local pub_pem="${real_root}/ota-test-ed25519.pub.pem"
+      mkdir -p "${real_bins}" "${real_out}" "${real_ext_src}"
+
+      printf '#!/bin/sh\necho sahasra-stub\n' > "${real_bins}/sahasra"
+      printf '#!/bin/sh\necho sahasrad-stub\n' > "${real_bins}/sahasrad"
+      chmod +x "${real_bins}/sahasra" "${real_bins}/sahasrad"
+
+      local linux_x64_src="${real_ext_src}/sahasra-v1.3.0-linux-x86_64.tar.gz"
+      local linux_arm64_in_out="${real_out}/sahasra-v1.3.0-linux-aarch64.tar.gz"
+      printf 'synthetic-linux-x86_64-archive-bytes\n' > "${linux_x64_src}"
+      printf 'synthetic-linux-aarch64-archive-bytes\n' > "${linux_arm64_in_out}"
+
+      if openssl genpkey -algorithm ED25519 -out "${priv_pem}" >/dev/null 2>&1 \
+        && openssl pkey -in "${priv_pem}" -pubout -out "${pub_pem}" >/dev/null 2>&1; then
+        local real_run_out=""
+        if real_run_out="$("${local_rel}" \
+            --version 1.3.0 \
+            --target aarch64-apple-darwin \
+            --prebuilt-bin-dir "${real_bins}" \
+            --out-dir "${real_out}" \
+            --skip-desk \
+            --extra-artifact "x86_64-unknown-linux-gnu:${linux_x64_src}" \
+            --extra-artifact "aarch64-unknown-linux-gnu:${linux_arm64_in_out}" \
+            --sign-key-file "${priv_pem}" 2>&1)"; then
+          if python3 -c '
+import base64
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
+out_dir, pub_pem, work_dir = sys.argv[1:4]
+manifest_path = os.path.join(out_dir, "ota-manifest.json")
+sums_path = os.path.join(out_dir, "SHA256SUMS.txt")
+
+with open(manifest_path, "r", encoding="utf-8") as fh:
+    manifest = json.load(fh)
+with open(sums_path, "r", encoding="utf-8") as fh:
+    sums_lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+
+assert manifest["version"] == "1.3.0", "unexpected version: %r" % (manifest["version"],)
+assert manifest["channel"] == "stable", "unexpected channel: %r" % (manifest["channel"],)
+artifacts = manifest["artifacts"]
+
+expected_files = {
+    "aarch64-apple-darwin": "sahasra-v1.3.0-darwin-arm64.tar.gz",
+    "x86_64-unknown-linux-gnu": "sahasra-v1.3.0-linux-x86_64.tar.gz",
+    "aarch64-unknown-linux-gnu": "sahasra-v1.3.0-linux-aarch64.tar.gz",
+}
+assert set(artifacts.keys()) == set(expected_files.keys()), (
+    "manifest triples mismatch: %r" % (sorted(artifacts.keys()),)
+)
+
+sums_map = {}
+for ln in sums_lines:
+    parts = ln.split()
+    assert len(parts) == 2, "malformed SHA256SUMS line: %r" % (ln,)
+    sums_map[parts[1]] = parts[0]
+
+for triple, fname in expected_files.items():
+    fpath = os.path.join(out_dir, fname)
+    assert os.path.isfile(fpath), "missing output archive: %s" % (fpath,)
+    with open(fpath, "rb") as fh:
+        raw_bytes = fh.read()
+    expected_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+
+    entry = artifacts[triple]
+    assert entry["url"].endswith("/v1.3.0/" + fname), "bad url for %s: %r" % (triple, entry["url"])
+    assert entry["sha256"] == expected_sha, "sha mismatch for %s" % (triple,)
+    assert sums_map.get(fname) == expected_sha, "SHA256SUMS mismatch for %s" % (fname,)
+
+    sig_b64 = entry.get("signature_b64")
+    assert isinstance(sig_b64, str) and sig_b64, "missing signature_b64 for %s" % (triple,)
+    sig_bytes = base64.b64decode(sig_b64)
+    assert len(sig_bytes) == 64, "Ed25519 signature must be 64 bytes, got %d" % (len(sig_bytes),)
+
+    msg_path = os.path.join(work_dir, "verify-" + triple + ".msg")
+    sig_path = os.path.join(work_dir, "verify-" + triple + ".sig")
+    canonical = ("sahasra-ota-v1:1.3.0:" + expected_sha).encode("utf-8")
+    with open(msg_path, "wb") as fh:
+        fh.write(canonical)
+    with open(sig_path, "wb") as fh:
+        fh.write(sig_bytes)
+
+    ok_proc = subprocess.run(
+        [
+            "openssl", "pkeyutl", "-verify",
+            "-pubin", "-inkey", pub_pem,
+            "-rawin", "-in", msg_path,
+            "-sigfile", sig_path,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, (
+        "canonical Ed25519 verify failed for %s: %s %s"
+        % (triple, ok_proc.stdout.decode("utf-8", "replace"), ok_proc.stderr.decode("utf-8", "replace"))
+    )
+
+    # Confirm signature is NOT over raw tarball bytes (regression guard for Bug #1).
+    bad_proc = subprocess.run(
+        [
+            "openssl", "pkeyutl", "-verify",
+            "-pubin", "-inkey", pub_pem,
+            "-rawin", "-in", fpath,
+            "-sigfile", sig_path,
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        check=False,
+    )
+    assert bad_proc.returncode != 0, "signature unexpectedly verified against raw tarball bytes for %s" % (triple,)
+' "${real_out}" "${pub_pem}" "${real_root}"; then
+            pass "local-release.sh canonical Ed25519 signing (sahasra-ota-v1:<ver>:<sha256>) & multi-artifact manifest merging verified via openssl pkeyutl -verify"
+          else
+            fail "local-release.sh canonical Ed25519 signature or multi-artifact verification failed"
+          fi
+        else
+          fail "local-release.sh real signing/merging run failed: ${real_run_out}"
+        fi
+      else
+        skip "local-release.sh canonical Ed25519 verification" "openssl ED25519 keygen unavailable"
+      fi
+    else
+      skip "local-release.sh canonical Ed25519 verification" "openssl not available"
+    fi
+
     local bad_rel_out=""
     if bad_rel_out="$("${local_rel}" --dry-run --no-such-flag 2>&1)"; then
       fail "local-release.sh unexpectedly accepted unknown flag --no-such-flag"
     else
       pass "local-release.sh rejects unknown flags with non-zero exit"
+    fi
+
+    if bad_rel_out="$("${local_rel}" --dry-run --extra-artifact "missing-colon" 2>&1)"; then
+      fail "local-release.sh unexpectedly accepted malformed --extra-artifact without colon"
+    else
+      pass "local-release.sh rejects malformed --extra-artifact (missing colon)"
+    fi
+
+    if bad_rel_out="$("${local_rel}" --dry-run --target aarch64-apple-darwin --extra-artifact "aarch64-apple-darwin:/tmp/dup.tar.gz" 2>&1)"; then
+      fail "local-release.sh unexpectedly accepted duplicate target triple in --extra-artifact"
+    else
+      pass "local-release.sh rejects duplicate target triple in --extra-artifact"
+    fi
+  fi
+
+  if [ -f "${docker_rel}" ]; then
+    local docker_help=""
+    if docker_help="$("${docker_rel}" --help 2>&1)" \
+      && assert_contains "${docker_help}" "--version" \
+      && assert_contains "${docker_help}" "--arch" \
+      && assert_contains "${docker_help}" "--out-dir" \
+      && assert_contains "${docker_help}" "--dry-run"; then
+      pass "build-linux-docker.sh --help exits 0 and documents all required options"
+    else
+      fail "build-linux-docker.sh --help failed or missing option documentation"
+    fi
+
+    local docker_dry_dir="${TEST_TMP}/docker-linux-dry-out"
+    local docker_dry_tmp="${TEST_TMP}/docker-linux-dry-tmp"
+    local docker_dry_out=""
+    local docker_err=""
+    mkdir -p "${docker_dry_tmp}"
+    if docker_dry_out="$(TMPDIR="${docker_dry_tmp}" "${docker_rel}" \
+        --dry-run \
+        --version 1.3.0 \
+        --arch both \
+        --out-dir "${docker_dry_dir}" 2>&1)"; then
+      assert_contains "${docker_dry_out}" "rust:1.94-bookworm" || docker_err="${docker_err} missing rust:1.94-bookworm;"
+      assert_contains "${docker_dry_out}" "linux/amd64" || docker_err="${docker_err} missing linux/amd64;"
+      assert_contains "${docker_dry_out}" "linux/arm64" || docker_err="${docker_err} missing linux/arm64;"
+      assert_contains "${docker_dry_out}" "sahasra-cargo-registry" || docker_err="${docker_err} missing sahasra-cargo-registry;"
+      assert_contains "${docker_dry_out}" "sahasra-cargo-target-amd64" || docker_err="${docker_err} missing sahasra-cargo-target-amd64;"
+      assert_contains "${docker_dry_out}" "sahasra-cargo-target-arm64" || docker_err="${docker_err} missing sahasra-cargo-target-arm64;"
+      assert_contains "${docker_dry_out}" "cargo build --release --locked --bin sahasra --bin sahasrad" || docker_err="${docker_err} missing cargo build command;"
+      assert_contains "${docker_dry_out}" "sahasra-v1.3.0-linux-x86_64.tar.gz" || docker_err="${docker_err} missing linux-x86_64 archive;"
+      assert_contains "${docker_dry_out}" "sahasra-v1.3.0-linux-aarch64.tar.gz" || docker_err="${docker_err} missing linux-aarch64 archive;"
+      assert_contains "${docker_dry_out}" "--extra-artifact" || docker_err="${docker_err} missing local-release.sh follow-up command;"
+
+      if [ -e "${docker_dry_dir}" ]; then
+        docker_err="${docker_err} --out-dir was created during --dry-run;"
+      fi
+      if [ -n "$(ls -A "${docker_dry_tmp}")" ]; then
+        docker_err="${docker_err} TMPDIR was mutated during --dry-run;"
+      fi
+
+      if [ -z "${docker_err}" ]; then
+        pass "build-linux-docker.sh --dry-run (--arch both) prints Docker commands, cache volumes & archives with zero mutations"
+      else
+        fail "build-linux-docker.sh --dry-run (--arch both):${docker_err}"
+      fi
+    else
+      fail "build-linux-docker.sh --dry-run (--arch both) exited non-zero: ${docker_dry_out}"
+    fi
+
+    local amd64_out=""
+    if amd64_out="$("${docker_rel}" --dry-run --version v1.3.0 --arch amd64 --out-dir "${docker_dry_dir}" 2>&1)" \
+      && assert_contains "${amd64_out}" "linux/amd64" \
+      && assert_contains "${amd64_out}" "sahasra-cargo-target-amd64" \
+      && ! assert_contains "${amd64_out}" "linux/arm64" \
+      && [ ! -e "${docker_dry_dir}" ]; then
+      pass "build-linux-docker.sh --dry-run --arch amd64 targets only linux/amd64"
+    else
+      fail "build-linux-docker.sh --dry-run --arch amd64 check failed"
+    fi
+
+    local arm64_out=""
+    if arm64_out="$("${docker_rel}" --dry-run --version 1.3.0 --arch arm64 --out-dir "${docker_dry_dir}" 2>&1)" \
+      && assert_contains "${arm64_out}" "linux/arm64" \
+      && assert_contains "${arm64_out}" "sahasra-cargo-target-arm64" \
+      && ! assert_contains "${arm64_out}" "linux/amd64" \
+      && [ ! -e "${docker_dry_dir}" ]; then
+      pass "build-linux-docker.sh --dry-run --arch arm64 targets only linux/arm64"
+    else
+      fail "build-linux-docker.sh --dry-run --arch arm64 check failed"
+    fi
+
+    local bad_docker_out=""
+    if bad_docker_out="$("${docker_rel}" --dry-run --arch sparc64 2>&1)"; then
+      fail "build-linux-docker.sh unexpectedly accepted invalid --arch sparc64"
+    else
+      pass "build-linux-docker.sh rejects invalid --arch sparc64 with non-zero exit"
     fi
   fi
 
@@ -1839,35 +2099,71 @@ for event_name in ("push", "pull_request"):
 wd = on_cfg.get("workflow_dispatch")
 assert isinstance(wd, dict), "ci.yml must support workflow_dispatch"
 wd_inputs = wd.get("inputs") or {}
+
+use_cloud = wd_inputs.get("use_cloud_runners")
+assert isinstance(use_cloud, dict), "ci.yml workflow_dispatch missing use_cloud_runners input"
+assert use_cloud.get("type") == "boolean", "use_cloud_runners must be boolean, got %r" % (use_cloud,)
+assert use_cloud.get("default") is False, "use_cloud_runners must default to false, got %r" % (use_cloud,)
+
 inc_mac = wd_inputs.get("include_macos")
 assert isinstance(inc_mac, dict), "ci.yml workflow_dispatch missing include_macos input"
 assert inc_mac.get("type") == "boolean", "include_macos must be boolean, got %r" % (inc_mac,)
 assert inc_mac.get("default") is False, "include_macos must default to false, got %r" % (inc_mac,)
 
 jobs = data.get("jobs") or {}
+
+sh_job = jobs.get("self-hosted-ci")
+assert isinstance(sh_job, dict), "ci.yml missing self-hosted-ci job"
+assert sh_job.get("runs-on") == ["self-hosted", "macOS", "ARM64"], (
+    "self-hosted-ci must target [self-hosted, macOS, ARM64], got %r" % (sh_job.get("runs-on"),)
+)
+sh_if = str(sh_job.get("if") or "")
+assert "use_cloud_runners" in sh_if, (
+    "self-hosted-ci must gate off when use_cloud_runners is true, got %r" % (sh_if,)
+)
+sh_steps_str = json.dumps(sh_job.get("steps") or [])
+for required_cmd in (
+    "cargo fmt",
+    "cargo clippy --workspace --all-targets -- -D warnings",
+    "cargo test --workspace",
+    "cargo doc --workspace --no-deps",
+    "apps/sahasra-desk",
+    "apps/sahasra-desk/src-tauri/Cargo.toml",
+    "sdk/typescript",
+    "sdk/python",
+    "benchmarks",
+    "scripts/tests/test_packaging.sh",
+):
+    assert required_cmd in sh_steps_str, "self-hosted-ci missing step for %r" % (required_cmd,)
+
 for linux_job in ("rust-check", "desk-tauri-rust", "license-audit", "desk-frontend", "sdk-benchmarks-packaging"):
     assert linux_job in jobs, "ci.yml missing job %r" % (linux_job,)
     assert jobs[linux_job].get("runs-on") == "ubuntu-latest", (
-        "job %s must run on ubuntu-latest by default (1x billing), got %r"
+        "job %s must run on ubuntu-latest (1x cloud fallback), got %r"
         % (linux_job, jobs[linux_job].get("runs-on"))
+    )
+    job_if = str(jobs[linux_job].get("if") or "")
+    assert "workflow_dispatch" in job_if and "use_cloud_runners" in job_if, (
+        "cloud job %s must be gated on workflow_dispatch && use_cloud_runners, got %r"
+        % (linux_job, job_if)
     )
     strat = jobs[linux_job].get("strategy") or {}
     mat = strat.get("matrix") or {}
     assert "macos-latest" not in str(mat), (
-        "job %s must not include macos-latest in default push/PR matrix" % (linux_job,)
+        "job %s must not include macos-latest in matrix" % (linux_job,)
     )
 
 mac_job = jobs.get("macos-check")
 assert isinstance(mac_job, dict), "ci.yml missing opt-in macos-check job"
 assert mac_job.get("runs-on") == "macos-latest", "macos-check must run on macos-latest"
 mac_if = str(mac_job.get("if") or "")
-assert "workflow_dispatch" in mac_if and "include_macos" in mac_if, (
-    "macos-check must be gated on workflow_dispatch + include_macos, got %r" % (mac_if,)
+assert "workflow_dispatch" in mac_if and "use_cloud_runners" in mac_if and "include_macos" in mac_if, (
+    "macos-check must be gated on workflow_dispatch + use_cloud_runners + include_macos, got %r" % (mac_if,)
 )
 ' "${ci_json}"; then
-        pass "ci.yml quota rescue checks (paths-ignore, ubuntu-latest defaults, opt-in macos-check via include_macos=false)"
+        pass "ci.yml self-hosted \$0 CI & cloud fallback checks (self-hosted-ci macOS ARM64, use_cloud_runners=false, ubuntu-latest/macos-latest dispatch-gated)"
       else
-        fail "ci.yml quota rescue assertions failed"
+        fail "ci.yml self-hosted & cloud fallback assertions failed"
       fi
     elif [ "${rc}" -eq 2 ]; then
       skip "ci.yml YAML parse" "neither ruby nor python3 PyYAML is available"

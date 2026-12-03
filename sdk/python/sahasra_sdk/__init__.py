@@ -18,11 +18,13 @@ from .errors import (
 )
 from .tools import (
     async_dispatch_tool_call,
+    async_record_script_tool,
     async_run_script_tool,
     dispatch_tool_call,
     get_anthropic_tool_schemas,
     get_mcp_tool_descriptors,
     get_openai_tool_schemas,
+    record_script_tool,
     run_script_tool,
 )
 from .transport import (
@@ -55,6 +57,7 @@ from .types import (
     AuditRecord,
     BrowserEngine,
     CallMcpHandRequest,
+    CapturedHttpExchangeSummary,
     CloudNodeHealth,
     CloudNodeSpec,
     CommercialFeature,
@@ -183,6 +186,7 @@ from .types import (
     ScriptHandoffAction,
     ScriptKind,
     ScriptRecord,
+    ScriptRecordingStatus,
     ScriptRunRequest,
     ScriptRunResult,
     ScriptSource,
@@ -194,6 +198,9 @@ from .types import (
     SnapshotRequest,
     SnapshotResponse,
     StartProxyRequest,
+    StartScriptRecordingRequest,
+    StopScriptRecordingRequest,
+    StopScriptRecordingResponse,
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskResult,
@@ -266,6 +273,8 @@ __all__ = [
     "async_dispatch_tool_call",
     "run_script_tool",
     "async_run_script_tool",
+    "record_script_tool",
+    "async_record_script_tool",
     # Types & Constants
     "COMMERCIAL_FEATURES",
     "DAEMON_EVENT_TYPES",
@@ -451,4 +460,9 @@ __all__ = [
     "ScriptRunRequest",
     "PipelineStepTelemetry",
     "ScriptRunResult",
+    "StartScriptRecordingRequest",
+    "CapturedHttpExchangeSummary",
+    "ScriptRecordingStatus",
+    "StopScriptRecordingRequest",
+    "StopScriptRecordingResponse",
 ]

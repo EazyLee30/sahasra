@@ -37,6 +37,7 @@ from sahasra_sdk import (
     TakeoverRequestedEvent,
     WebSocketClient,
     async_dispatch_tool_call,
+    async_record_script_tool,
     async_run_script_tool,
     async_subscribe_events,
     async_subscribe_screencast,
@@ -46,6 +47,7 @@ from sahasra_sdk import (
     get_openai_tool_schemas,
     parse_daemon_event,
     parse_screencast_frame,
+    record_script_tool,
     run_script_tool,
     subscribe_events,
     subscribe_screencast,
@@ -828,7 +830,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
         self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
-        self.assertEqual(len(EXTENDED_TOOL_NAMES), 15)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 16)
         self.assertEqual(
             EXTENDED_TOOL_NAMES,
             (
@@ -847,6 +849,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_schedule_list",
                 "sahasra_schedule_create",
                 "sahasra_script_run",
+                "sahasra_script_record",
             ),
         )
         self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
@@ -908,7 +911,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             list(READ_ONLY_TOOL_NAMES),
         )
         openai_extended = get_openai_tool_schemas(include_extended=True)
-        self.assertEqual(len(openai_extended), 29)
+        self.assertEqual(len(openai_extended), 30)
         extended_names = [t["function"]["name"] for t in openai_extended]
         for new_tool in (
             "sahasra_engines_matrix",
@@ -921,6 +924,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             "sahasra_schedule_list",
             "sahasra_schedule_create",
             "sahasra_script_run",
+            "sahasra_script_record",
         ):
             self.assertIn(new_tool, extended_names)
 
@@ -1120,6 +1124,33 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                         "enclave": "shop",
                         "vars": {"sku": "LIMITED-01"},
                         "materialize_browser_on_handoff": False,
+                    },
+                ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "start",
+                        "include_hosts": ["shop.example"],
+                        "ignore_static_assets": True,
+                        "max_entries": 100,
+                    },
+                ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "status",
+                    },
+                ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "stop",
+                        "script_name": "recorded-drop",
+                        "save_script": True,
+                        "save_cookies_to_vault": True,
                     },
                 ),
             ]
@@ -1322,6 +1353,30 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                         "materialize_browser_on_handoff": False,
                     },
                 ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "start",
+                        "include_hosts": ["shop.example"],
+                    },
+                ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "status",
+                    },
+                ),
+                (
+                    "sahasra_script_record",
+                    {
+                        "hand_id": "h1",
+                        "action": "stop",
+                        "script_name": "async-recorded-drop",
+                        "save_script": True,
+                    },
+                ),
             ]
 
             for tool_name, arguments in calls:
@@ -1457,6 +1512,131 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 await async_run_script_tool(
                     client,
                     script_name="multi-step-order-pipeline",
+                    read_only=True,
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
+
+    def test_record_script_tool_sync_wrapper_and_validation(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
+            # Start via keyword args
+            started = record_script_tool(
+                client,
+                hand_id="h1",
+                action="start",
+                include_hosts=["shop.example"],
+                ignore_static_assets=True,
+                max_entries=120,
+            )
+            self.assertEqual(started["tool"], "sahasra_script_record")
+            self.assertTrue(started["result"]["recording"])
+            self.assertEqual(started["result"]["max_entries"], 120)
+            json.dumps(started)
+
+            # Status via JSON string arguments
+            status = record_script_tool(
+                client,
+                json.dumps({"hand_id": "h1", "action": "status"}),
+            )
+            self.assertEqual(status["tool"], "sahasra_script_record")
+            self.assertEqual(status["result"]["captured_count"], 2)
+            self.assertEqual(len(status["result"]["captured_requests"]), 2)
+            json.dumps(status)
+
+            # Stop via JSON string arguments + keyword override
+            stopped = record_script_tool(
+                client,
+                json.dumps(
+                    {
+                        "hand_id": "h1",
+                        "action": "stop",
+                        "script_name": "initial-name",
+                        "save_script": False,
+                    }
+                ),
+                script_name="tool-recorded-flow",
+                description="Synthesized via agent tool",
+                save_script=True,
+                save_cookies_to_vault=True,
+                vault_session_key="tool_vault_key",
+                min_status=200,
+                max_status=299,
+            )
+            self.assertEqual(stopped["tool"], "sahasra_script_record")
+            self.assertEqual(stopped["result"]["saved_script_name"], "tool-recorded-flow")
+            self.assertEqual(stopped["result"]["vault_session_key"], "tool_vault_key")
+            self.assertEqual(stopped["result"]["synthesized_steps"], 2)
+            json.dumps(stopped)
+
+            # Read-only denial
+            with self.assertRaises(SahasraApiError) as denied:
+                record_script_tool(
+                    client,
+                    hand_id="h1",
+                    action="start",
+                    read_only=True,
+                )
+            self.assertEqual(denied.exception.code, "POLICY_DENIED")
+            self.assertEqual(denied.exception.http_status, 403)
+
+            # Validation errors -> INVALID_CONFIG
+            with self.assertRaises(SahasraApiError) as bad_action:
+                record_script_tool(client, hand_id="h1", action="pause")
+            self.assertEqual(bad_action.exception.code, "INVALID_CONFIG")
+
+            with self.assertRaises(SahasraApiError) as bad_hosts:
+                record_script_tool(
+                    client, {"hand_id": "h1", "action": "start", "include_hosts": "shop.example"}
+                )
+            self.assertEqual(bad_hosts.exception.code, "INVALID_CONFIG")
+
+            with self.assertRaises(SahasraApiError) as bad_range:
+                record_script_tool(
+                    client,
+                    hand_id="h1",
+                    action="stop",
+                    min_status=300,
+                    max_status=200,
+                )
+            self.assertEqual(bad_range.exception.code, "INVALID_CONFIG")
+
+    async def test_async_record_script_tool_wrapper(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url, timeout=5.0
+        ) as client:
+            started = await async_record_script_tool(
+                client,
+                hand_id="h1",
+                action="start",
+                include_hosts=["shop.example"],
+                max_entries=80,
+            )
+            self.assertEqual(started["tool"], "sahasra_script_record")
+            self.assertTrue(started["result"]["recording"])
+            self.assertEqual(started["result"]["max_entries"], 80)
+
+            status = await async_record_script_tool(
+                client,
+                hand_id="h1",
+                action="status",
+            )
+            self.assertEqual(status["result"]["captured_count"], 2)
+
+            stopped = await async_record_script_tool(
+                client,
+                hand_id="h1",
+                action="stop",
+                script_name="async-tool-recorded",
+                save_script=True,
+                vault_session_key="async_tool_vault",
+            )
+            self.assertEqual(stopped["result"]["saved_script_name"], "async-tool-recorded")
+            self.assertEqual(stopped["result"]["vault_session_key"], "async_tool_vault")
+
+            with self.assertRaises(SahasraApiError) as denied:
+                await async_record_script_tool(
+                    client,
+                    hand_id="h1",
+                    action="stop",
                     read_only=True,
                 )
             self.assertEqual(denied.exception.code, "POLICY_DENIED")

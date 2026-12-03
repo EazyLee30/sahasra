@@ -4859,6 +4859,246 @@ class ScriptRunResult(TypedDict, total=False):
     error: Optional[str]
 
 
+# ---------------------------------------------------------------------------
+# Wave G: Zero-Browser Script Recorder (`/v1/hands/{id}/record/{start,status,stop}`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class StartScriptRecordingRequest:
+    """Request DTO for ``POST /v1/hands/{id}/record/start``."""
+
+    include_hosts: Optional[list[str]] = None
+    ignore_static_assets: Optional[bool] = None
+    max_entries: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StartScriptRecordingRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_hosts = m.get("include_hosts")
+        raw_ignore = m.get("ignore_static_assets")
+        return cls(
+            include_hosts=_as_str_list(raw_hosts) if raw_hosts is not None else None,
+            ignore_static_assets=bool(raw_ignore) if raw_ignore is not None else None,
+            max_entries=_as_optional_int(m.get("max_entries")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "include_hosts": (
+                    list(self.include_hosts) if self.include_hosts is not None else None
+                ),
+                "ignore_static_assets": self.ignore_static_assets,
+                "max_entries": self.max_entries,
+            }
+        )
+
+
+@dataclass
+class CapturedHttpExchangeSummary:
+    """Summary of a single captured HTTP exchange during browser script recording."""
+
+    seq: int
+    method: str
+    url: str
+    status: int
+    content_type: Optional[str] = None
+    resource_type: Optional[str] = None
+    duration_ms: int = 0
+    captured_at: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> CapturedHttpExchangeSummary:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_ct = m.get("content_type")
+        raw_rt = m.get("resource_type")
+        return cls(
+            seq=int(m.get("seq", 0)),
+            method=str(m.get("method", "")),
+            url=str(m.get("url", "")),
+            status=int(m.get("status", 0)),
+            content_type=str(raw_ct) if raw_ct is not None else None,
+            resource_type=str(raw_rt) if raw_rt is not None else None,
+            duration_ms=int(m.get("duration_ms", 0)),
+            captured_at=str(m.get("captured_at", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "seq": self.seq,
+            "method": self.method,
+            "url": self.url,
+            "status": self.status,
+            "content_type": self.content_type,
+            "resource_type": self.resource_type,
+            "duration_ms": self.duration_ms,
+            "captured_at": self.captured_at,
+        }
+
+
+@dataclass
+class ScriptRecordingStatus:
+    """Live recording status returned by ``POST /v1/hands/{id}/record/start`` and ``GET /v1/hands/{id}/record/status``."""
+
+    hand_id: HandId
+    recording: bool
+    started_at: Optional[str] = None
+    captured_count: int = 0
+    ignored_static_count: int = 0
+    include_hosts: list[str] = field(default_factory=list)
+    ignore_static_assets: bool = True
+    max_entries: int = 200
+    captured_requests: list[CapturedHttpExchangeSummary] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ScriptRecordingStatus:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_started = m.get("started_at")
+        raw_reqs = m.get("captured_requests")
+        exchanges = (
+            [CapturedHttpExchangeSummary.from_dict(item) for item in raw_reqs]
+            if isinstance(raw_reqs, list)
+            else []
+        )
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            recording=bool(m.get("recording", False)),
+            started_at=str(raw_started) if raw_started is not None else None,
+            captured_count=int(m.get("captured_count", len(exchanges))),
+            ignored_static_count=int(m.get("ignored_static_count", 0)),
+            include_hosts=_as_str_list(m.get("include_hosts")),
+            ignore_static_assets=bool(m.get("ignore_static_assets", True)),
+            max_entries=int(m.get("max_entries", 200)),
+            captured_requests=exchanges,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "recording": self.recording,
+            "started_at": self.started_at,
+            "captured_count": self.captured_count,
+            "ignored_static_count": self.ignored_static_count,
+            "include_hosts": list(self.include_hosts),
+            "ignore_static_assets": self.ignore_static_assets,
+            "max_entries": self.max_entries,
+            "captured_requests": [req.to_dict() for req in self.captured_requests],
+        }
+
+
+@dataclass
+class StopScriptRecordingRequest:
+    """Request DTO for ``POST /v1/hands/{id}/record/stop``."""
+
+    script_name: Optional[str] = None
+    description: Optional[str] = None
+    save_script: Optional[bool] = None
+    save_cookies_to_vault: Optional[bool] = None
+    vault_session_key: Optional[str] = None
+    min_status: Optional[int] = None
+    max_status: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StopScriptRecordingRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_save_script = m.get("save_script")
+        raw_save_cookies = m.get("save_cookies_to_vault")
+        return cls(
+            script_name=m.get("script_name"),
+            description=m.get("description"),
+            save_script=bool(raw_save_script) if raw_save_script is not None else None,
+            save_cookies_to_vault=(
+                bool(raw_save_cookies) if raw_save_cookies is not None else None
+            ),
+            vault_session_key=m.get("vault_session_key"),
+            min_status=_as_optional_int(m.get("min_status")),
+            max_status=_as_optional_int(m.get("max_status")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "script_name": self.script_name,
+                "description": self.description,
+                "save_script": self.save_script,
+                "save_cookies_to_vault": self.save_cookies_to_vault,
+                "vault_session_key": self.vault_session_key,
+                "min_status": self.min_status,
+                "max_status": self.max_status,
+            }
+        )
+
+
+@dataclass
+class StopScriptRecordingResponse:
+    """Response DTO for ``POST /v1/hands/{id}/record/stop`` with the synthesized zero-browser pipeline."""
+
+    hand_id: HandId
+    enclave: str
+    captured_count: int = 0
+    synthesized_steps: int = 0
+    extracted_variables: list[str] = field(default_factory=list)
+    cookies_captured: int = 0
+    cookies_saved_to_vault: bool = True
+    vault_session_key: str = ""
+    saved_script_name: Optional[str] = None
+    pipeline: dict[str, Any] = field(default_factory=dict)
+    pipeline_toml: str = ""
+    warnings: list[str] = field(default_factory=list)
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> StopScriptRecordingResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_saved_name = m.get("saved_script_name")
+        raw_pipeline = m.get("pipeline")
+        pipeline_dict = (
+            dict(raw_pipeline) if isinstance(raw_pipeline, Mapping) else {}
+        )
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            enclave=str(m.get("enclave", "")),
+            captured_count=int(m.get("captured_count", 0)),
+            synthesized_steps=int(m.get("synthesized_steps", 0)),
+            extracted_variables=_as_str_list(m.get("extracted_variables")),
+            cookies_captured=int(m.get("cookies_captured", 0)),
+            cookies_saved_to_vault=bool(m.get("cookies_saved_to_vault", True)),
+            vault_session_key=str(m.get("vault_session_key", "")),
+            saved_script_name=(
+                str(raw_saved_name) if raw_saved_name is not None else None
+            ),
+            pipeline=pipeline_dict,
+            pipeline_toml=str(m.get("pipeline_toml", "")),
+            warnings=_as_str_list(m.get("warnings")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "enclave": self.enclave,
+            "captured_count": self.captured_count,
+            "synthesized_steps": self.synthesized_steps,
+            "extracted_variables": list(self.extracted_variables),
+            "cookies_captured": self.cookies_captured,
+            "cookies_saved_to_vault": self.cookies_saved_to_vault,
+            "vault_session_key": self.vault_session_key,
+            "saved_script_name": self.saved_script_name,
+            "pipeline": dict(self.pipeline),
+            "pipeline_toml": self.pipeline_toml,
+            "warnings": list(self.warnings),
+        }
+
+
 __all__ = [
     "ActKind",
     "ActRequest",
@@ -5030,6 +5270,11 @@ __all__ = [
     "ScriptRunRequest",
     "PipelineStepTelemetry",
     "ScriptRunResult",
+    "StartScriptRecordingRequest",
+    "CapturedHttpExchangeSummary",
+    "ScriptRecordingStatus",
+    "StopScriptRecordingRequest",
+    "StopScriptRecordingResponse",
     "act_click",
     "act_eval",
     "act_key",

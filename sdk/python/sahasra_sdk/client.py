@@ -72,10 +72,14 @@ from .types import (
     ResumeResponse,
     RunDesktopActionRequest,
     ScreencastWireFrame,
+    ScriptRecordingStatus,
     ShutdownRequest,
     ShutdownResponse,
     SnapshotRequest,
     SnapshotResponse,
+    StartScriptRecordingRequest,
+    StopScriptRecordingRequest,
+    StopScriptRecordingResponse,
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskSpec,
@@ -635,6 +639,76 @@ def _build_run_script_payload(
         payload["materialize_browser_on_handoff"] = materialize_browser_on_handoff
     if notify_desktop is not None:
         payload["notify_desktop"] = notify_desktop
+    return payload
+
+
+def _build_start_script_recording_payload(
+    request: Optional[Union[StartScriptRecordingRequest, Mapping[str, Any]]] = None,
+    *,
+    include_hosts: Optional[Sequence[str]] = None,
+    ignore_static_assets: Optional[bool] = None,
+    max_entries: Optional[int] = None,
+) -> dict[str, Any]:
+    if isinstance(request, StartScriptRecordingRequest):
+        payload: dict[str, Any] = request.to_dict()
+    elif isinstance(request, Mapping):
+        payload = {k: v for k, v in request.items() if v is not None}
+    elif request is None:
+        payload = {}
+    else:
+        raise SahasraApiError(
+            "INVALID_CONFIG",
+            f"start_script_recording request must be a StartScriptRecordingRequest or mapping, got {type(request).__name__}",
+            http_status=0,
+        )
+
+    if include_hosts is not None:
+        payload["include_hosts"] = list(include_hosts)
+    if ignore_static_assets is not None:
+        payload["ignore_static_assets"] = ignore_static_assets
+    if max_entries is not None:
+        payload["max_entries"] = max_entries
+    return payload
+
+
+def _build_stop_script_recording_payload(
+    request: Optional[Union[StopScriptRecordingRequest, Mapping[str, Any]]] = None,
+    *,
+    script_name: Optional[str] = None,
+    description: Optional[str] = None,
+    save_script: Optional[bool] = None,
+    save_cookies_to_vault: Optional[bool] = None,
+    vault_session_key: Optional[str] = None,
+    min_status: Optional[int] = None,
+    max_status: Optional[int] = None,
+) -> dict[str, Any]:
+    if isinstance(request, StopScriptRecordingRequest):
+        payload: dict[str, Any] = request.to_dict()
+    elif isinstance(request, Mapping):
+        payload = {k: v for k, v in request.items() if v is not None}
+    elif request is None:
+        payload = {}
+    else:
+        raise SahasraApiError(
+            "INVALID_CONFIG",
+            f"stop_script_recording request must be a StopScriptRecordingRequest or mapping, got {type(request).__name__}",
+            http_status=0,
+        )
+
+    if script_name is not None:
+        payload["script_name"] = script_name
+    if description is not None:
+        payload["description"] = description
+    if save_script is not None:
+        payload["save_script"] = save_script
+    if save_cookies_to_vault is not None:
+        payload["save_cookies_to_vault"] = save_cookies_to_vault
+    if vault_session_key is not None:
+        payload["vault_session_key"] = vault_session_key
+    if min_status is not None:
+        payload["min_status"] = min_status
+    if max_status is not None:
+        payload["max_status"] = max_status
     return payload
 
 
@@ -1865,6 +1939,69 @@ class SahasraClient:
         )
         data = self._transport.request("POST", "/v1/hands/script/run", body=body)
         return dict(_expect_mapping(data, "POST /v1/hands/script/run"))
+
+    # ------------------------------------------------------------------
+    # Wave G: Zero-Browser Script Recorder (`/v1/hands/{id}/record/*`)
+    # ------------------------------------------------------------------
+
+    def start_script_recording(
+        self,
+        hand_id: str,
+        request: Optional[Union[StartScriptRecordingRequest, Mapping[str, Any]]] = None,
+        *,
+        include_hosts: Optional[Sequence[str]] = None,
+        ignore_static_assets: Optional[bool] = None,
+        max_entries: Optional[int] = None,
+    ) -> ScriptRecordingStatus:
+        """``POST /v1/hands/{id}/record/start`` — Starts capturing HTTP exchanges on a Hand."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/start"
+        body = _build_start_script_recording_payload(
+            request,
+            include_hosts=include_hosts,
+            ignore_static_assets=ignore_static_assets,
+            max_entries=max_entries,
+        )
+        data = self._transport.request("POST", path, body=body)
+        return ScriptRecordingStatus.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    def get_script_recording_status(self, hand_id: str) -> ScriptRecordingStatus:
+        """``GET /v1/hands/{id}/record/status`` — Retrieves live recording status and captured exchanges."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/status"
+        data = self._transport.request("GET", path)
+        return ScriptRecordingStatus.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def stop_script_recording(
+        self,
+        hand_id: str,
+        request: Optional[Union[StopScriptRecordingRequest, Mapping[str, Any]]] = None,
+        *,
+        script_name: Optional[str] = None,
+        description: Optional[str] = None,
+        save_script: Optional[bool] = None,
+        save_cookies_to_vault: Optional[bool] = None,
+        vault_session_key: Optional[str] = None,
+        min_status: Optional[int] = None,
+        max_status: Optional[int] = None,
+    ) -> StopScriptRecordingResponse:
+        """``POST /v1/hands/{id}/record/stop`` — Stops recording and synthesizes a zero-browser pipeline."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/record/stop"
+        body = _build_stop_script_recording_payload(
+            request,
+            script_name=script_name,
+            description=description,
+            save_script=save_script,
+            save_cookies_to_vault=save_cookies_to_vault,
+            vault_session_key=vault_session_key,
+            min_status=min_status,
+            max_status=max_status,
+        )
+        data = self._transport.request("POST", path, body=body)
+        return StopScriptRecordingResponse.from_dict(
+            _expect_mapping(data, f"POST {path}")
+        )
 
     subscribe_screencast = stream_hand_screencast
 

@@ -28,6 +28,7 @@ import {
   type BroadcastMultiCursorRequest,
   type BroadcastReceipt,
   type CallMcpHandRequest,
+  type CapturedHttpExchangeSummary,
   type CloudNodeSpec,
   type ConfigReloadRequest,
   type ConfigReloadResponse,
@@ -98,6 +99,7 @@ import {
   type ScriptHandoffAction,
   type ScriptKind,
   type ScriptRecord,
+  type ScriptRecordingStatus,
   type ScriptRunRequest,
   type ScriptRunResult,
   type ScriptSource,
@@ -108,6 +110,9 @@ import {
   type SnapshotResponse,
   type StartDagRunRequest,
   type StartEnclaveProxyRequest,
+  type StartScriptRecordingRequest,
+  type StopScriptRecordingRequest,
+  type StopScriptRecordingResponse,
   type SwarmRunStatus,
   type UpsertScriptRequest,
   type VerifyLicenseRequest,
@@ -6161,6 +6166,350 @@ describe('Wave F Zero-Browser Script Engine, Auto-OTA Policy & Hot-Upgrade Recov
       script_name: 'multi-step-order-pipeline',
       script_pipeline: samplePipeline,
       script_vars: { sku: 'LIMITED-01', qty: '1' },
+    });
+  });
+});
+
+describe('SahasraClient Wave G Zero-Browser Script Recorder', () => {
+  let waveGServer: ReturnType<typeof Bun.serve>;
+  let waveGBaseUrl = '';
+  let observed: Array<{
+    method: string;
+    pathname: string;
+    rawPath: string;
+    auth: string | null;
+    body: unknown;
+  }> = [];
+
+  const capturedExchanges: CapturedHttpExchangeSummary[] = [
+    {
+      seq: 1,
+      method: 'GET',
+      url: 'https://shop.example/api/session',
+      status: 200,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 14,
+      captured_at: '2026-12-03T11:00:01Z',
+    },
+    {
+      seq: 2,
+      method: 'POST',
+      url: 'https://shop.example/api/orders',
+      status: 201,
+      content_type: 'application/json',
+      resource_type: 'xhr',
+      duration_ms: 28,
+      captured_at: '2026-12-03T11:00:02Z',
+    },
+  ];
+
+  const synthesizedPipeline: ProtocolPipelineSpec = {
+    name: 'recorded-checkout-flow',
+    description: 'Synthesized from browser Hand session',
+    enclave: 'shop',
+    steps: [
+      {
+        id: 'step_1',
+        method: 'GET',
+        url: 'https://shop.example/api/session',
+        extract: { csrf_token: 'data.csrf_token' },
+      },
+      {
+        id: 'step_2',
+        method: 'POST',
+        url: 'https://shop.example/api/orders',
+        headers: { 'X-CSRF-Token': '{{csrf_token}}' },
+        body: '{"sku":"LIMITED-01"}',
+        extract: {
+          order_id: 'data.order_id',
+          checkout_url: 'data.checkout_url',
+        },
+      },
+    ],
+    handoff_action: 'handoff_payment',
+  };
+
+  beforeAll(() => {
+    waveGServer = Bun.serve({
+      port: 0,
+      hostname: '127.0.0.1',
+      async fetch(req: Request): Promise<Response> {
+        const url = new URL(req.url);
+        const rawText = req.method === 'GET' ? '' : await req.text();
+        let parsedBody: unknown = undefined;
+        if (rawText.trim().length > 0) {
+          parsedBody = JSON.parse(rawText);
+        }
+        observed.push({
+          method: req.method,
+          pathname: url.pathname,
+          rawPath: url.pathname + url.search,
+          auth: req.headers.get('authorization'),
+          body: parsedBody,
+        });
+
+        const wrap = (data: unknown, status = 200): Response =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_wave_g_ok', daemon_version: '1.3.0' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        const match = /^\/v1\/hands\/([^/]+)\/record\/(start|status|stop)$/.exec(url.pathname);
+        if (match) {
+          const handId = decodeURIComponent(match[1]!);
+          const action = match[2]!;
+
+          if (handId === 'missing-hand') {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: `Hand "${handId}" not found`,
+                  retryable: false,
+                },
+                meta: { request_id: 'req_rec_404' },
+              }),
+              { status: 404, headers: { 'content-type': 'application/json' } },
+            );
+          }
+
+          if (action === 'start' && req.method === 'POST') {
+            const body = (parsedBody ?? {}) as StartScriptRecordingRequest;
+            const statusResp: ScriptRecordingStatus = {
+              hand_id: handId,
+              recording: true,
+              started_at: '2026-12-03T11:00:00Z',
+              captured_count: 0,
+              ignored_static_count: 0,
+              include_hosts: body.include_hosts ?? [],
+              ignore_static_assets: body.ignore_static_assets ?? true,
+              max_entries: body.max_entries ?? 200,
+              captured_requests: [],
+            };
+            return wrap(statusResp);
+          }
+
+          if (action === 'status' && req.method === 'GET') {
+            const statusResp: ScriptRecordingStatus = {
+              hand_id: handId,
+              recording: true,
+              started_at: '2026-12-03T11:00:00Z',
+              captured_count: capturedExchanges.length,
+              ignored_static_count: 11,
+              include_hosts: ['shop.example'],
+              ignore_static_assets: true,
+              max_entries: 150,
+              captured_requests: capturedExchanges,
+            };
+            return wrap(statusResp);
+          }
+
+          if (action === 'stop' && req.method === 'POST') {
+            if (handId === 'not-recording') {
+              return new Response(
+                JSON.stringify({
+                  ok: false,
+                  data: null,
+                  error: {
+                    code: 'INVALID_STATE_TRANSITION',
+                    message: `Hand "${handId}" is not currently recording`,
+                    retryable: false,
+                  },
+                  meta: { request_id: 'req_rec_409' },
+                }),
+                { status: 409, headers: { 'content-type': 'application/json' } },
+              );
+            }
+            const body = (parsedBody ?? {}) as StopScriptRecordingRequest;
+            const saveScript = body.save_script === true;
+            const saveCookies = body.save_cookies_to_vault ?? true;
+            const vaultKey = body.vault_session_key ?? `recorded_session:${handId}`;
+            const scriptName = body.script_name ?? 'recorded-checkout-flow';
+            const stopResp: StopScriptRecordingResponse = {
+              hand_id: handId,
+              enclave: 'shop',
+              captured_count: capturedExchanges.length,
+              synthesized_steps: 2,
+              extracted_variables: ['csrf_token', 'order_id', 'checkout_url'],
+              cookies_captured: 4,
+              cookies_saved_to_vault: saveCookies,
+              vault_session_key: vaultKey,
+              saved_script_name: saveScript ? scriptName : null,
+              pipeline: synthesizedPipeline,
+              pipeline_toml: 'name = "recorded-checkout-flow"\n[[steps]]\nid = "step_1"\n',
+              warnings: ['Filtered 11 static asset requests'],
+            };
+            return wrap(stopResp);
+          }
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: {
+              code: 'PROTOCOL_ERROR',
+              message: `Unhandled ${req.method} ${url.pathname}`,
+              retryable: false,
+            },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    waveGBaseUrl = `http://127.0.0.1:${waveGServer.port}`;
+  });
+
+  afterAll(() => {
+    waveGServer.stop(true);
+  });
+
+  beforeEach(() => {
+    observed = [];
+  });
+
+  test('startScriptRecording, getScriptRecordingStatus, and stopScriptRecording cover full wire contract, defaults, encoding, and errors', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveGBaseUrl,
+      bearerToken: 'wave-g-rec-token',
+    });
+
+    // 1. startScriptRecording with default options
+    const startedDefault = await client.startScriptRecording('h1');
+    expect(startedDefault.hand_id).toBe('h1');
+    expect(startedDefault.recording).toBe(true);
+    expect(startedDefault.ignore_static_assets).toBe(true);
+    expect(startedDefault.max_entries).toBe(200);
+    expect(startedDefault.captured_requests).toEqual([]);
+
+    // 2. startScriptRecording with full options & URL-encoded handId
+    const startedCustom = await client.startScriptRecording('hand/rec 1', {
+      include_hosts: ['shop.example', 'api.shop.example'],
+      ignore_static_assets: false,
+      max_entries: 150,
+    });
+    expect(startedCustom.hand_id).toBe('hand/rec 1');
+    expect(startedCustom.include_hosts).toEqual(['shop.example', 'api.shop.example']);
+    expect(startedCustom.ignore_static_assets).toBe(false);
+    expect(startedCustom.max_entries).toBe(150);
+
+    // 3. getScriptRecordingStatus
+    const status = await client.getScriptRecordingStatus('hand/rec 1');
+    expect(status.hand_id).toBe('hand/rec 1');
+    expect(status.recording).toBe(true);
+    expect(status.started_at).toBe('2026-12-03T11:00:00Z');
+    expect(status.captured_count).toBe(2);
+    expect(status.ignored_static_count).toBe(11);
+    expect(status.captured_requests).toHaveLength(2);
+    expect(status.captured_requests[0]).toEqual({
+      seq: 1,
+      method: 'GET',
+      url: 'https://shop.example/api/session',
+      status: 200,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 14,
+      captured_at: '2026-12-03T11:00:01Z',
+    });
+
+    // 4. stopScriptRecording with default options
+    const stoppedDefault = await client.stopScriptRecording('h1');
+    expect(stoppedDefault.hand_id).toBe('h1');
+    expect(stoppedDefault.saved_script_name).toBeNull();
+    expect(stoppedDefault.cookies_saved_to_vault).toBe(true);
+    expect(stoppedDefault.synthesized_steps).toBe(2);
+
+    // 5. stopScriptRecording with full options
+    const stoppedFull = await client.stopScriptRecording('hand/rec 1', {
+      script_name: 'recorded-checkout-flow',
+      description: 'Auto-recorded zero-browser checkout',
+      save_script: true,
+      save_cookies_to_vault: true,
+      vault_session_key: 'shop_session_cookies',
+      min_status: 200,
+      max_status: 299,
+    });
+    expect(stoppedFull.hand_id).toBe('hand/rec 1');
+    expect(stoppedFull.enclave).toBe('shop');
+    expect(stoppedFull.captured_count).toBe(2);
+    expect(stoppedFull.synthesized_steps).toBe(2);
+    expect(stoppedFull.extracted_variables).toEqual(['csrf_token', 'order_id', 'checkout_url']);
+    expect(stoppedFull.cookies_captured).toBe(4);
+    expect(stoppedFull.cookies_saved_to_vault).toBe(true);
+    expect(stoppedFull.vault_session_key).toBe('shop_session_cookies');
+    expect(stoppedFull.saved_script_name).toBe('recorded-checkout-flow');
+    expect(stoppedFull.pipeline.steps).toHaveLength(2);
+    expect(stoppedFull.pipeline_toml).toContain('recorded-checkout-flow');
+    expect(stoppedFull.warnings).toEqual(['Filtered 11 static asset requests']);
+
+    // 6. Error propagation (404, 409, and empty handId)
+    try {
+      await client.getScriptRecordingStatus('missing-hand');
+      throw new Error('Expected 404 HAND_NOT_FOUND');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+        expect(err.requestId).toBe('req_rec_404');
+      }
+    }
+
+    try {
+      await client.stopScriptRecording('not-recording');
+      throw new Error('Expected 409 INVALID_STATE_TRANSITION');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_STATE_TRANSITION');
+        expect(err.httpStatus).toBe(409);
+        expect(err.requestId).toBe('req_rec_409');
+      }
+    }
+
+    try {
+      await client.startScriptRecording('');
+      throw new Error('Expected INVALID_CONFIG on empty handId');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('INVALID_CONFIG');
+      }
+    }
+
+    expect(observed.map((r) => `${r.method} ${r.rawPath}`)).toEqual([
+      'POST /v1/hands/h1/record/start',
+      'POST /v1/hands/hand%2Frec%201/record/start',
+      'GET /v1/hands/hand%2Frec%201/record/status',
+      'POST /v1/hands/h1/record/stop',
+      'POST /v1/hands/hand%2Frec%201/record/stop',
+      'GET /v1/hands/missing-hand/record/status',
+      'POST /v1/hands/not-recording/record/stop',
+    ]);
+    expect(observed.every((r) => r.auth === 'Bearer wave-g-rec-token')).toBe(true);
+    expect(observed[0]?.body).toEqual({});
+    expect(observed[1]?.body).toEqual({
+      include_hosts: ['shop.example', 'api.shop.example'],
+      ignore_static_assets: false,
+      max_entries: 150,
+    });
+    expect(observed[3]?.body).toEqual({});
+    expect(observed[4]?.body).toEqual({
+      script_name: 'recorded-checkout-flow',
+      description: 'Auto-recorded zero-browser checkout',
+      save_script: true,
+      save_cookies_to_vault: true,
+      vault_session_key: 'shop_session_cookies',
+      min_status: 200,
+      max_status: 299,
     });
   });
 });

@@ -41,6 +41,7 @@ from sahasra_sdk import (
     AuditExportResponse,
     AuditRecord,
     CallMcpHandRequest,
+    CapturedHttpExchangeSummary,
     CloudNodeSpec,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
@@ -98,9 +99,13 @@ from sahasra_sdk import (
     SahasraApiError,
     SahasraClient,
     SahasraError,
+    ScriptRecordingStatus,
     ShutdownResponse,
     SnapshotResponse,
     StartProxyRequest,
+    StartScriptRecordingRequest,
+    StopScriptRecordingRequest,
+    StopScriptRecordingResponse,
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskSpec,
@@ -952,6 +957,140 @@ def _make_handler_class(
                                 "accepted": True,
                                 "kind": req.get("kind", "pointer"),
                                 "rtt_ms": 3,
+                            }
+                        )
+                        return
+
+                if len(parts) == 3 and parts[1] == "record":
+                    rec_action = parts[2]
+                    req = body or {}
+                    if hand_id == "missing-hand":
+                        self._send_api_error(
+                            404,
+                            "HAND_NOT_FOUND",
+                            f"hand not found: {hand_id}",
+                            retryable=False,
+                            meta_request_id="req-rec-404",
+                        )
+                        return
+                    if rec_action == "start" and method == "POST":
+                        self._send_ok(
+                            {
+                                "hand_id": hand_id,
+                                "recording": True,
+                                "started_at": NOW_ISO,
+                                "captured_count": 0,
+                                "ignored_static_count": 0,
+                                "include_hosts": list(req.get("include_hosts") or []),
+                                "ignore_static_assets": bool(
+                                    req.get("ignore_static_assets", True)
+                                ),
+                                "max_entries": int(req.get("max_entries", 200)),
+                                "captured_requests": [],
+                            }
+                        )
+                        return
+                    if rec_action == "status" and method == "GET":
+                        self._send_ok(
+                            {
+                                "hand_id": hand_id,
+                                "recording": True,
+                                "started_at": NOW_ISO,
+                                "captured_count": 2,
+                                "ignored_static_count": 9,
+                                "include_hosts": ["shop.example"],
+                                "ignore_static_assets": True,
+                                "max_entries": 150,
+                                "captured_requests": [
+                                    {
+                                        "seq": 1,
+                                        "method": "GET",
+                                        "url": "https://shop.example/api/session",
+                                        "status": 200,
+                                        "content_type": "application/json",
+                                        "resource_type": "fetch",
+                                        "duration_ms": 12,
+                                        "captured_at": NOW_ISO,
+                                    },
+                                    {
+                                        "seq": 2,
+                                        "method": "POST",
+                                        "url": "https://shop.example/api/orders",
+                                        "status": 201,
+                                        "content_type": "application/json",
+                                        "resource_type": "xhr",
+                                        "duration_ms": 24,
+                                        "captured_at": NOW_ISO,
+                                    },
+                                ],
+                            }
+                        )
+                        return
+                    if rec_action == "stop" and method == "POST":
+                        if hand_id == "not-recording":
+                            self._send_api_error(
+                                409,
+                                "INVALID_STATE_TRANSITION",
+                                f"hand `{hand_id}` is not recording",
+                                retryable=False,
+                                meta_request_id="req-rec-409",
+                            )
+                            return
+                        save_script = bool(req.get("save_script", False))
+                        save_cookies = bool(req.get("save_cookies_to_vault", True))
+                        script_name = req.get("script_name") or "recorded-flow"
+                        vault_key = (
+                            req.get("vault_session_key")
+                            or f"recorded_session:{hand_id}"
+                        )
+                        self._send_ok(
+                            {
+                                "hand_id": hand_id,
+                                "enclave": "shop",
+                                "captured_count": 2,
+                                "synthesized_steps": 2,
+                                "extracted_variables": [
+                                    "csrf_token",
+                                    "order_id",
+                                    "checkout_url",
+                                ],
+                                "cookies_captured": 3,
+                                "cookies_saved_to_vault": save_cookies,
+                                "vault_session_key": vault_key,
+                                "saved_script_name": (
+                                    script_name if save_script else None
+                                ),
+                                "pipeline": {
+                                    "name": script_name,
+                                    "description": req.get("description")
+                                    or "Recorded zero-browser pipeline",
+                                    "enclave": "shop",
+                                    "steps": [
+                                        {
+                                            "id": "step_1",
+                                            "method": "GET",
+                                            "url": "https://shop.example/api/session",
+                                            "extract": {
+                                                "csrf_token": "data.csrf_token"
+                                            },
+                                        },
+                                        {
+                                            "id": "step_2",
+                                            "method": "POST",
+                                            "url": "https://shop.example/api/orders",
+                                            "headers": {
+                                                "X-CSRF-Token": "{{csrf_token}}"
+                                            },
+                                            "extract": {
+                                                "order_id": "data.order_id",
+                                                "checkout_url": "data.checkout_url",
+                                            },
+                                        },
+                                    ],
+                                    "handoff_action": "handoff_payment",
+                                },
+                                "pipeline_toml": f'name = "{script_name}"\n[[steps]]\nid = "step_1"\n',
+                                "warnings": ["Filtered 9 static assets"],
                             }
                         )
                         return
@@ -4111,6 +4250,264 @@ class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase)
             )
             self.assertEqual(sched["execution_profile"], "script_pipeline")
             self.assertEqual(sched["script_name"], "multi-step-order-pipeline")
+
+
+class TestWaveGScriptRecorderSyncAsync(unittest.IsolatedAsyncioTestCase):
+    """Tests Wave G Zero-Browser Script Recorder DTOs and sync/async client endpoints."""
+
+    fixture: _LocalHTTPServerFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _LocalHTTPServerFixture().start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.close()
+
+    def setUp(self) -> None:
+        self.fixture.state.requests.clear()
+
+    def test_recorder_dataclasses_roundtrip(self) -> None:
+        start_req = StartScriptRecordingRequest(
+            include_hosts=["shop.example"],
+            ignore_static_assets=True,
+            max_entries=100,
+        )
+        self.assertEqual(
+            StartScriptRecordingRequest.from_dict(start_req.to_dict()),
+            start_req,
+        )
+
+        exch = CapturedHttpExchangeSummary(
+            seq=1,
+            method="GET",
+            url="https://shop.example/api/session",
+            status=200,
+            content_type="application/json",
+            resource_type="fetch",
+            duration_ms=11,
+            captured_at=NOW_ISO,
+        )
+        self.assertEqual(
+            CapturedHttpExchangeSummary.from_dict(exch.to_dict()),
+            exch,
+        )
+
+        status = ScriptRecordingStatus(
+            hand_id="h1",
+            recording=True,
+            started_at=NOW_ISO,
+            captured_count=1,
+            ignored_static_count=4,
+            include_hosts=["shop.example"],
+            ignore_static_assets=True,
+            max_entries=100,
+            captured_requests=[exch],
+        )
+        self.assertEqual(ScriptRecordingStatus.from_dict(status.to_dict()), status)
+
+        stop_req = StopScriptRecordingRequest(
+            script_name="checkout-flow",
+            description="Auto-wired flow",
+            save_script=True,
+            save_cookies_to_vault=True,
+            vault_session_key="shop_cookies",
+            min_status=200,
+            max_status=299,
+        )
+        self.assertEqual(
+            StopScriptRecordingRequest.from_dict(stop_req.to_dict()),
+            stop_req,
+        )
+
+        stop_resp = StopScriptRecordingResponse(
+            hand_id="h1",
+            enclave="shop",
+            captured_count=2,
+            synthesized_steps=2,
+            extracted_variables=["csrf_token", "order_id"],
+            cookies_captured=3,
+            cookies_saved_to_vault=True,
+            vault_session_key="shop_cookies",
+            saved_script_name="checkout-flow",
+            pipeline={"name": "checkout-flow", "steps": []},
+            pipeline_toml='name = "checkout-flow"\n',
+            warnings=["Filtered static assets"],
+        )
+        self.assertEqual(
+            StopScriptRecordingResponse.from_dict(stop_resp.to_dict()),
+            stop_resp,
+        )
+
+    def test_sync_script_recorder_lifecycle_and_errors(self) -> None:
+        with SahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-g-py-sync",
+            timeout=5.0,
+        ) as client:
+            # 1. start_script_recording (defaults + custom kwargs + DTO + URL encoding)
+            st_default = client.start_script_recording("h1")
+            self.assertIsInstance(st_default, ScriptRecordingStatus)
+            self.assertEqual(st_default.hand_id, "h1")
+            self.assertTrue(st_default.recording)
+            self.assertTrue(st_default.ignore_static_assets)
+            self.assertEqual(st_default.max_entries, 200)
+            self.assertEqual(self.fixture.state.last_request()["body"], {})
+
+            st_custom = client.start_script_recording(
+                "hand/rec 1",
+                include_hosts=["shop.example", "api.shop.example"],
+                ignore_static_assets=False,
+                max_entries=150,
+            )
+            self.assertEqual(st_custom.hand_id, "hand/rec 1")
+            self.assertEqual(
+                st_custom.include_hosts, ["shop.example", "api.shop.example"]
+            )
+            self.assertFalse(st_custom.ignore_static_assets)
+            self.assertEqual(st_custom.max_entries, 150)
+            self.assertEqual(
+                self.fixture.state.last_request()["raw_path"],
+                "/v1/hands/hand%2Frec%201/record/start",
+            )
+
+            st_dto = client.start_script_recording(
+                "h1",
+                StartScriptRecordingRequest(
+                    include_hosts=["shop.example"], max_entries=50
+                ),
+            )
+            self.assertEqual(st_dto.max_entries, 50)
+
+            # 2. get_script_recording_status
+            live = client.get_script_recording_status("hand/rec 1")
+            self.assertIsInstance(live, ScriptRecordingStatus)
+            self.assertEqual(live.hand_id, "hand/rec 1")
+            self.assertTrue(live.recording)
+            self.assertEqual(live.captured_count, 2)
+            self.assertEqual(live.ignored_static_count, 9)
+            self.assertEqual(len(live.captured_requests), 2)
+            self.assertIsInstance(
+                live.captured_requests[0], CapturedHttpExchangeSummary
+            )
+            self.assertEqual(live.captured_requests[0].method, "GET")
+            self.assertEqual(live.captured_requests[1].status, 201)
+            self.assertEqual(
+                self.fixture.state.last_request()["raw_path"],
+                "/v1/hands/hand%2Frec%201/record/status",
+            )
+
+            # 3. stop_script_recording (defaults + full kwargs + DTO)
+            stop_default = client.stop_script_recording("h1")
+            self.assertIsInstance(stop_default, StopScriptRecordingResponse)
+            self.assertEqual(stop_default.hand_id, "h1")
+            self.assertIsNone(stop_default.saved_script_name)
+            self.assertTrue(stop_default.cookies_saved_to_vault)
+
+            stop_full = client.stop_script_recording(
+                "hand/rec 1",
+                script_name="recorded-checkout",
+                description="Auto-recorded drop flow",
+                save_script=True,
+                save_cookies_to_vault=True,
+                vault_session_key="shop_session_cookies",
+                min_status=200,
+                max_status=299,
+            )
+            self.assertIsInstance(stop_full, StopScriptRecordingResponse)
+            self.assertEqual(stop_full.enclave, "shop")
+            self.assertEqual(stop_full.synthesized_steps, 2)
+            self.assertEqual(
+                stop_full.extracted_variables,
+                ["csrf_token", "order_id", "checkout_url"],
+            )
+            self.assertEqual(stop_full.cookies_captured, 3)
+            self.assertTrue(stop_full.cookies_saved_to_vault)
+            self.assertEqual(stop_full.vault_session_key, "shop_session_cookies")
+            self.assertEqual(stop_full.saved_script_name, "recorded-checkout")
+            self.assertIn("recorded-checkout", stop_full.pipeline_toml)
+            self.assertEqual(len(stop_full.pipeline["steps"]), 2)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "script_name": "recorded-checkout",
+                    "description": "Auto-recorded drop flow",
+                    "save_script": True,
+                    "save_cookies_to_vault": True,
+                    "vault_session_key": "shop_session_cookies",
+                    "min_status": 200,
+                    "max_status": 299,
+                },
+            )
+
+            stop_dto = client.stop_script_recording(
+                "h1",
+                StopScriptRecordingRequest(
+                    script_name="dto-flow",
+                    save_script=True,
+                    save_cookies_to_vault=False,
+                ),
+            )
+            self.assertEqual(stop_dto.saved_script_name, "dto-flow")
+            self.assertFalse(stop_dto.cookies_saved_to_vault)
+
+            # 4. Error propagation & client-side validation
+            with self.assertRaises(SahasraApiError) as err_404:
+                client.get_script_recording_status("missing-hand")
+            self.assertEqual(err_404.exception.http_status, 404)
+            self.assertEqual(err_404.exception.code, "HAND_NOT_FOUND")
+            self.assertEqual(err_404.exception.request_id, "req-rec-404")
+
+            with self.assertRaises(SahasraApiError) as err_409:
+                client.stop_script_recording("not-recording")
+            self.assertEqual(err_409.exception.http_status, 409)
+            self.assertEqual(err_409.exception.code, "INVALID_STATE_TRANSITION")
+            self.assertEqual(err_409.exception.request_id, "req-rec-409")
+
+            with self.assertRaises(SahasraApiError) as err_empty:
+                client.start_script_recording("")
+            self.assertEqual(err_empty.exception.code, "INVALID_CONFIG")
+
+    async def test_async_script_recorder_lifecycle_and_errors(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-g-py-async",
+            timeout=5.0,
+        ) as client:
+            started = await client.start_script_recording(
+                "h1",
+                include_hosts=["shop.example"],
+                ignore_static_assets=True,
+                max_entries=120,
+            )
+            self.assertIsInstance(started, ScriptRecordingStatus)
+            self.assertTrue(started.recording)
+            self.assertEqual(started.max_entries, 120)
+
+            status = await client.get_script_recording_status("h1")
+            self.assertIsInstance(status, ScriptRecordingStatus)
+            self.assertEqual(status.captured_count, 2)
+            self.assertEqual(len(status.captured_requests), 2)
+
+            stopped = await client.stop_script_recording(
+                "h1",
+                script_name="async-recorded-flow",
+                save_script=True,
+                save_cookies_to_vault=True,
+                vault_session_key="async_vault_key",
+                min_status=200,
+                max_status=399,
+            )
+            self.assertIsInstance(stopped, StopScriptRecordingResponse)
+            self.assertEqual(stopped.saved_script_name, "async-recorded-flow")
+            self.assertEqual(stopped.vault_session_key, "async_vault_key")
+            self.assertEqual(stopped.synthesized_steps, 2)
+
+            with self.assertRaises(SahasraApiError) as err_409:
+                await client.stop_script_recording("not-recording")
+            self.assertEqual(err_409.exception.http_status, 409)
+            self.assertEqual(err_409.exception.code, "INVALID_STATE_TRANSITION")
 
 
 if __name__ == "__main__":

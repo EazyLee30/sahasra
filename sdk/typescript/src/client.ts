@@ -79,6 +79,7 @@ import type {
   ScheduleTaskSummary,
   ScreencastWireFrame,
   ScriptRecord,
+  ScriptRecordingStatus,
   ScriptRunRequest,
   ScriptRunResult,
   ScriptSummary,
@@ -88,6 +89,9 @@ import type {
   SnapshotResponse,
   StartDagRunRequest,
   StartEnclaveProxyRequest,
+  StartScriptRecordingRequest,
+  StopScriptRecordingRequest,
+  StopScriptRecordingResponse,
   SwarmRunRequest,
   SwarmRunStatus,
   TakeoverRequest,
@@ -1186,6 +1190,50 @@ export class SahasraClient {
     options?: CallSignalOrOptions,
   ): Promise<ScriptRunResult> {
     return this.request<ScriptRunResult>('POST', '/v1/hands/script/run', { body: req }, options);
+  }
+
+  /** `POST /v1/hands/{id}/record/start` — Starts capturing HTTP traffic on a Hand for zero-browser script synthesis. */
+  async startScriptRecording(
+    handId: HandId,
+    req: StartScriptRecordingRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<ScriptRecordingStatus> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ScriptRecordingStatus>(
+      'POST',
+      `/v1/hands/${id}/record/start`,
+      { body: req },
+      options,
+    );
+  }
+
+  /** `GET /v1/hands/{id}/record/status` — Retrieves live HTTP capture status and recorded exchange summaries for a Hand. */
+  async getScriptRecordingStatus(
+    handId: HandId,
+    options?: CallSignalOrOptions,
+  ): Promise<ScriptRecordingStatus> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ScriptRecordingStatus>(
+      'GET',
+      `/v1/hands/${id}/record/status`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/record/stop` — Stops recording and synthesizes a zero-browser ProtocolPipeline with auto-wired variables and Vault cookies. */
+  async stopScriptRecording(
+    handId: HandId,
+    req: StopScriptRecordingRequest = {},
+    options?: CallSignalOrOptions,
+  ): Promise<StopScriptRecordingResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<StopScriptRecordingResponse>(
+      'POST',
+      `/v1/hands/${id}/record/stop`,
+      { body: req },
+      options,
+    );
   }
 
   private async request<T>(
