@@ -175,6 +175,20 @@ fn validate_audit_export_format(format: Option<String>) -> Result<&'static str, 
     }
 }
 
+fn validate_ota_channel(channel: Option<String>) -> Result<Option<&'static str>, String> {
+    match clean_optional_str(channel) {
+        None => Ok(None),
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "stable" => Ok(Some("stable")),
+            "beta" => Ok(Some("beta")),
+            "nightly" => Ok(Some("nightly")),
+            _ => Err(format!(
+                "invalid OTA channel `{raw}`: expected `stable`, `beta`, or `nightly`"
+            )),
+        },
+    }
+}
+
 fn clean_optional_str(value: Option<String>) -> Option<String> {
     value
         .as_deref()
@@ -1031,6 +1045,180 @@ fn register_fleet_node_with_client(
     map_bridge_result(client.post_json::<Value, Value>("/v1/fleet/nodes", &payload))
 }
 
+fn list_schedules_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    match client.get_json::<Value>("/v1/schedules") {
+        Ok(Value::Array(schedules)) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "schedules": schedules })),
+            error_message: None,
+        }),
+        Ok(Value::Object(mut obj)) => {
+            if !obj.get("schedules").is_some_and(Value::is_array) {
+                obj.insert("schedules".to_owned(), Value::Array(Vec::new()));
+            }
+            Ok(BridgeResponseDto {
+                daemon_connected: true,
+                ok: true,
+                data: Some(Value::Object(obj)),
+                error_message: None,
+            })
+        }
+        Ok(Value::Null) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "schedules": [] })),
+            error_message: None,
+        }),
+        Ok(_) => Err("unexpected non-array payload from GET /v1/schedules".to_owned()),
+        Err(err) if is_unreachable(&err) => Ok(BridgeResponseDto {
+            daemon_connected: false,
+            ok: false,
+            data: None,
+            error_message: Some(err.to_string()),
+        }),
+        Err(err) if err.is_http_not_found() => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "schedules": [] })),
+            error_message: None,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn create_schedule_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("schedule payload must be a JSON object".to_owned());
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/schedules", &payload))
+}
+
+fn get_schedule_with_client(
+    client: &UdsClient,
+    schedule_id: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("schedule_id", &schedule_id)?;
+    let path = format!("/v1/schedules/{valid_id}");
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn trigger_schedule_with_client(
+    client: &UdsClient,
+    schedule_id: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("schedule_id", &schedule_id)?;
+    let path = format!("/v1/schedules/{valid_id}/trigger");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &json!({})))
+}
+
+fn complete_schedule_with_client(
+    client: &UdsClient,
+    schedule_id: String,
+    note: Option<String>,
+    resume_after_verification: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("schedule_id", &schedule_id)?;
+    let path = format!("/v1/schedules/{valid_id}/complete");
+
+    let mut body = Map::new();
+    if let Some(clean_note) = clean_optional_str(note) {
+        body.insert("note".to_owned(), Value::String(clean_note));
+    }
+    if let Some(resume) = resume_after_verification {
+        body.insert("resume_after_verification".to_owned(), Value::Bool(resume));
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &Value::Object(body)))
+}
+
+fn cancel_schedule_with_client(
+    client: &UdsClient,
+    schedule_id: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("schedule_id", &schedule_id)?;
+    let path = format!("/v1/schedules/{valid_id}");
+
+    map_bridge_result(client.delete_json::<Value>(&path))
+}
+
+fn ota_update_status_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.get_json::<Value>("/v1/system/update/status"))
+}
+
+fn ota_update_check_with_client(
+    client: &UdsClient,
+    channel: Option<String>,
+    manifest_url: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    let normalized_channel = validate_ota_channel(channel)?;
+    let mut body = Map::new();
+    if let Some(ch) = normalized_channel {
+        body.insert("channel".to_owned(), Value::String(ch.to_owned()));
+    }
+    if let Some(url) = clean_optional_str(manifest_url) {
+        body.insert("manifest_url".to_owned(), Value::String(url));
+    }
+
+    map_bridge_result(
+        client.post_json::<Value, Value>("/v1/system/update/check", &Value::Object(body)),
+    )
+}
+
+fn ota_update_stage_with_client(
+    client: &UdsClient,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let body = match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(val) if val.is_object() => val,
+        Some(_) => return Err("ota stage payload must be a JSON object".to_owned()),
+    };
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/system/update/stage", &body))
+}
+
+fn ota_update_apply_with_client(
+    client: &UdsClient,
+    defer_while_busy: Option<bool>,
+    force: Option<bool>,
+    dry_run: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    let body = json!({
+        "defer_while_busy": defer_while_busy.unwrap_or(true),
+        "force": force.unwrap_or(false),
+        "dry_run": dry_run.unwrap_or(false),
+    });
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/system/update/apply", &body))
+}
+
+fn ota_update_rollback_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.post_json::<Value, Value>("/v1/system/update/rollback", &json!({})))
+}
+
+fn system_reload_config_with_client(
+    client: &UdsClient,
+    config_path: Option<String>,
+    enclaves_dir: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    let mut body = Map::new();
+    if let Some(path) = clean_optional_str(config_path) {
+        body.insert("config_path".to_owned(), Value::String(path));
+    }
+    if let Some(dir) = clean_optional_str(enclaves_dir) {
+        body.insert("enclaves_dir".to_owned(), Value::String(dir));
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/system/reload", &Value::Object(body)))
+}
+
 #[tauri::command]
 fn daemon_health() -> Result<DaemonHealthDto, String> {
     daemon_health_with_client(&UdsClient::from_env())
@@ -1237,6 +1425,85 @@ fn register_fleet_node(payload: Value) -> Result<BridgeResponseDto, String> {
     register_fleet_node_with_client(&UdsClient::from_env(), payload)
 }
 
+#[tauri::command]
+fn list_schedules() -> Result<BridgeResponseDto, String> {
+    list_schedules_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn create_schedule(payload: Value) -> Result<BridgeResponseDto, String> {
+    create_schedule_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn get_schedule(schedule_id: String) -> Result<BridgeResponseDto, String> {
+    get_schedule_with_client(&UdsClient::from_env(), schedule_id)
+}
+
+#[tauri::command]
+fn trigger_schedule(schedule_id: String) -> Result<BridgeResponseDto, String> {
+    trigger_schedule_with_client(&UdsClient::from_env(), schedule_id)
+}
+
+#[tauri::command]
+fn complete_schedule(
+    schedule_id: String,
+    note: Option<String>,
+    resume_after_verification: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    complete_schedule_with_client(
+        &UdsClient::from_env(),
+        schedule_id,
+        note,
+        resume_after_verification,
+    )
+}
+
+#[tauri::command]
+fn cancel_schedule(schedule_id: String) -> Result<BridgeResponseDto, String> {
+    cancel_schedule_with_client(&UdsClient::from_env(), schedule_id)
+}
+
+#[tauri::command]
+fn ota_update_status() -> Result<BridgeResponseDto, String> {
+    ota_update_status_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn ota_update_check(
+    channel: Option<String>,
+    manifest_url: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    ota_update_check_with_client(&UdsClient::from_env(), channel, manifest_url)
+}
+
+#[tauri::command]
+fn ota_update_stage(payload: Option<Value>) -> Result<BridgeResponseDto, String> {
+    ota_update_stage_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn ota_update_apply(
+    defer_while_busy: Option<bool>,
+    force: Option<bool>,
+    dry_run: Option<bool>,
+) -> Result<BridgeResponseDto, String> {
+    ota_update_apply_with_client(&UdsClient::from_env(), defer_while_busy, force, dry_run)
+}
+
+#[tauri::command]
+fn ota_update_rollback() -> Result<BridgeResponseDto, String> {
+    ota_update_rollback_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn system_reload_config(
+    config_path: Option<String>,
+    enclaves_dir: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    system_reload_config_with_client(&UdsClient::from_env(), config_path, enclaves_dir)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
@@ -1271,6 +1538,18 @@ pub fn run() {
         get_rbac_status,
         get_fleet_snapshot,
         register_fleet_node,
+        list_schedules,
+        create_schedule,
+        get_schedule,
+        trigger_schedule,
+        complete_schedule,
+        cancel_schedule,
+        ota_update_status,
+        ota_update_check,
+        ota_update_stage,
+        ota_update_apply,
+        ota_update_rollback,
+        system_reload_config,
     ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -3400,5 +3679,404 @@ mod tests {
         let err403 = invoke_mcp_hand_with_client(&sock403.client(), payload).unwrap_err();
         let _ = handle.join().unwrap();
         assert!(err403.contains("tool not in allowlist"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod wave_e_tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, TcpListener};
+    use std::thread;
+
+    use super::*;
+
+    const BAD_SEGMENTS: [&str; 12] = [
+        "",
+        "   ",
+        " s1",
+        "s1 ",
+        ".",
+        "../etc",
+        "a..b",
+        "s1/extra",
+        "s1\\extra",
+        "s1?force=1",
+        "s1#frag",
+        "s1%20x",
+    ];
+
+    fn closed_loopback_client() -> UdsClient {
+        let port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        UdsClient::new(format!("127.0.0.1:{port}"))
+    }
+
+    fn serve_tcp_once(
+        status: &str,
+        body: &str,
+    ) -> (UdsClient, thread::JoinHandle<(String, String)>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut req_body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut req_body).unwrap();
+            }
+            drop(reader);
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            (
+                req_line.trim().to_owned(),
+                String::from_utf8(req_body).unwrap(),
+            )
+        });
+        (UdsClient::new(format!("http://{addr}")), handle)
+    }
+
+    #[test]
+    fn list_and_create_schedules_validate_normalize_and_handle_offline() {
+        let offline_client = closed_loopback_client();
+        for bad in [
+            json!([]),
+            json!("sched"),
+            json!(42),
+            json!(true),
+            Value::Null,
+        ] {
+            let err = create_schedule_with_client(&offline_client, bad).unwrap_err();
+            assert_eq!(err, "schedule payload must be a JSON object");
+        }
+
+        // Bare array from GET /v1/schedules wraps into { "schedules": [...] }
+        let (client1, handle1) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":[{"id":"sched_1","name":"Limited Drop","state":"watching","execution_profile":"hybrid_protocol","trigger_dispatch_latency_ms":11}],"error":null}"#,
+        );
+        let list_res = list_schedules_with_client(&client1).unwrap();
+        let (req_line, _) = handle1.join().unwrap();
+        assert_eq!(req_line, "GET /v1/schedules HTTP/1.1");
+        assert!(list_res.daemon_connected);
+        assert!(list_res.ok);
+        let schedules = list_res.data.unwrap()["schedules"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(schedules.len(), 1);
+        assert_eq!(schedules[0]["id"], "sched_1");
+        assert_eq!(schedules[0]["trigger_dispatch_latency_ms"], 11);
+
+        // HTTP 404 fallback returns empty schedules array
+        let (client404, handle404) = serve_tcp_once(
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"schedules disabled","retryable":false}}"#,
+        );
+        let res404 = list_schedules_with_client(&client404).unwrap();
+        let _ = handle404.join().unwrap();
+        assert!(res404.daemon_connected);
+        assert!(res404.ok);
+        assert_eq!(res404.data.unwrap(), json!({ "schedules": [] }));
+
+        // Offline list fallback
+        let list_off = list_schedules_with_client(&offline_client).unwrap();
+        assert!(!list_off.daemon_connected);
+        assert!(!list_off.ok);
+        assert!(list_off.error_message.is_some());
+
+        // POST /v1/schedules forwards hybrid_protocol payload verbatim
+        let payload = json!({
+            "name": "Limited Drop",
+            "enclave": "shop",
+            "url": "https://example.com/item",
+            "execution_profile": "hybrid_protocol",
+            "calibrate_server_clock": true,
+            "trigger": {
+                "kind": "at",
+                "run_at": "2026-12-03T12:00:00Z",
+                "prewarm_secs": 15,
+            },
+            "protocol_probe": {
+                "url": "https://example.com/api/stock",
+                "method": "GET",
+                "match_json_path": "in_stock",
+                "match_contains": "true",
+                "respect_etag": true,
+            },
+            "protocol_action": {
+                "url": "https://example.com/api/order",
+                "method": "POST",
+                "body": "{\"sku\":\"A1\"}",
+                "extract_checkout_url_json_path": "data.checkout_url",
+                "extract_order_id_json_path": "data.order_id",
+            },
+            "pre_payment_actions": [{ "kind": "click_text", "name_contains": "立即购买" }],
+            "handoff_mode": "wait_for_human_payment",
+            "notify_desktop": true,
+        });
+        let (client2, handle2) = serve_tcp_once(
+            "201 Created",
+            r#"{"ok":true,"data":{"id":"sched_2","name":"Limited Drop","state":"scheduled","execution_profile":"hybrid_protocol","persisted":true},"error":null}"#,
+        );
+        let created = create_schedule_with_client(&client2, payload.clone()).unwrap();
+        let (req_line, req_body) = handle2.join().unwrap();
+        assert_eq!(req_line, "POST /v1/schedules HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(created.daemon_connected);
+        assert!(created.ok);
+        assert_eq!(created.data.unwrap()["id"], "sched_2");
+
+        // Offline create fallback
+        let create_off = create_schedule_with_client(&offline_client, payload).unwrap();
+        assert!(!create_off.daemon_connected);
+        assert!(!create_off.ok);
+    }
+
+    #[test]
+    fn get_trigger_complete_and_cancel_schedule_validate_path_and_forward() {
+        let offline_client = closed_loopback_client();
+        for bad in BAD_SEGMENTS.into_iter().chain(["s1 s2", "s1\ns2"]) {
+            assert!(
+                get_schedule_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected get_schedule to reject `{bad}`"
+            );
+            assert!(
+                trigger_schedule_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected trigger_schedule to reject `{bad}`"
+            );
+            assert!(
+                complete_schedule_with_client(&offline_client, bad.to_owned(), None, None).is_err(),
+                "expected complete_schedule to reject `{bad}`"
+            );
+            assert!(
+                cancel_schedule_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected cancel_schedule to reject `{bad}`"
+            );
+        }
+
+        // GET /v1/schedules/{id}
+        let (client_get, h_get) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"id":"sched_7","state":"waiting_human_payment","hand_id":"h3","order_id":"ORD-8821","checkout_url":"https://shop.example/pay/8821"},"error":null}"#,
+        );
+        let got = get_schedule_with_client(&client_get, "sched_7".to_owned()).unwrap();
+        let (req_line, _) = h_get.join().unwrap();
+        assert_eq!(req_line, "GET /v1/schedules/sched_7 HTTP/1.1");
+        assert!(got.daemon_connected);
+        assert!(got.ok);
+        assert_eq!(got.data.unwrap()["order_id"], "ORD-8821");
+
+        // POST /v1/schedules/{id}/trigger
+        let (client_trig, h_trig) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"id":"sched_7","state":"executing","trigger_dispatch_latency_ms":9},"error":null}"#,
+        );
+        let trig = trigger_schedule_with_client(&client_trig, "sched_7".to_owned()).unwrap();
+        let (req_line, req_body) = h_trig.join().unwrap();
+        assert_eq!(req_line, "POST /v1/schedules/sched_7/trigger HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), json!({}));
+        assert!(trig.ok);
+        assert_eq!(trig.data.unwrap()["trigger_dispatch_latency_ms"], 9);
+
+        // POST /v1/schedules/{id}/complete with trimmed note and optional resume flag
+        let (client_comp, h_comp) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"id":"sched_7","state":"completed","last_note":"Paid via Apple Pay"},"error":null}"#,
+        );
+        let comp = complete_schedule_with_client(
+            &client_comp,
+            "sched_7".to_owned(),
+            Some("  Paid via Apple Pay  ".to_owned()),
+            Some(false),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_comp.join().unwrap();
+        assert_eq!(req_line, "POST /v1/schedules/sched_7/complete HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({ "note": "Paid via Apple Pay", "resume_after_verification": false })
+        );
+        assert!(comp.ok);
+        assert_eq!(comp.data.unwrap()["state"], "completed");
+
+        // DELETE /v1/schedules/{id}
+        let (client_del, h_del) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"id":"sched_7","state":"cancelled","cancelled":true},"error":null}"#,
+        );
+        let del = cancel_schedule_with_client(&client_del, "sched_7".to_owned()).unwrap();
+        let (req_line, _) = h_del.join().unwrap();
+        assert_eq!(req_line, "DELETE /v1/schedules/sched_7 HTTP/1.1");
+        assert!(del.ok);
+        assert_eq!(del.data.unwrap()["cancelled"], true);
+
+        // Offline fallback for cancel
+        let cancel_off =
+            cancel_schedule_with_client(&offline_client, "sched_7".to_owned()).unwrap();
+        assert!(!cancel_off.daemon_connected);
+        assert!(!cancel_off.ok);
+    }
+
+    #[test]
+    fn ota_and_hot_reload_commands_validate_serialize_and_handle_offline() {
+        let offline_client = closed_loopback_client();
+
+        // Channel validation on ota_update_check
+        for bad_channel in ["canary", "dev", "stable2", "prod"] {
+            assert!(
+                ota_update_check_with_client(&offline_client, Some(bad_channel.to_owned()), None)
+                    .is_err(),
+                "expected invalid channel `{bad_channel}` to be rejected"
+            );
+        }
+
+        // Payload validation on ota_update_stage
+        for bad_stage in [json!([]), json!("1.1.0"), json!(7), json!(true)] {
+            let err = ota_update_stage_with_client(&offline_client, Some(bad_stage)).unwrap_err();
+            assert_eq!(err, "ota stage payload must be a JSON object");
+        }
+
+        // GET /v1/system/update/status
+        let (c_status, h_status) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"current_version":"1.0.1","channel":"stable","state":"staged","available_version":"1.1.0","staged_version":"1.1.0","staged_sha256":"abc123","signature_verified":true,"busy_sessions":2,"busy_reason":"2 active hands","deferred_apply":true,"rollback_available":true,"hot_reloads_count":3},"error":null}"#,
+        );
+        let status = ota_update_status_with_client(&c_status).unwrap();
+        let (req_line, _) = h_status.join().unwrap();
+        assert_eq!(req_line, "GET /v1/system/update/status HTTP/1.1");
+        assert!(status.daemon_connected);
+        assert!(status.ok);
+        let status_data = status.data.unwrap();
+        assert_eq!(status_data["signature_verified"], true);
+        assert_eq!(status_data["hot_reloads_count"], 3);
+
+        // POST /v1/system/update/check
+        let (c_check, h_check) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"current_version":"1.0.1","channel":"beta","update_available":true,"available_version":"1.1.0-beta.1"},"error":null}"#,
+        );
+        let checked = ota_update_check_with_client(
+            &c_check,
+            Some("  BETA ".to_owned()),
+            Some("  https://releases.sahasra.dev/manifest.json  ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_check.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/update/check HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "channel": "beta",
+                "manifest_url": "https://releases.sahasra.dev/manifest.json",
+            })
+        );
+        assert!(checked.ok);
+        assert_eq!(checked.data.unwrap()["available_version"], "1.1.0-beta.1");
+
+        // POST /v1/system/update/stage
+        let stage_payload = json!({
+            "version": "1.1.0",
+            "artifact_url": "https://releases.sahasra.dev/sahasrad-1.1.0",
+            "sha256": "deadbeef",
+            "signature_b64": "c2lnbmF0dXJl",
+        });
+        let (c_stage, h_stage) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"staged":true,"staged_version":"1.1.0","signature_verified":true},"error":null}"#,
+        );
+        let staged = ota_update_stage_with_client(&c_stage, Some(stage_payload.clone())).unwrap();
+        let (req_line, req_body) = h_stage.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/update/stage HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            stage_payload
+        );
+        assert!(staged.ok);
+        assert_eq!(staged.data.unwrap()["signature_verified"], true);
+
+        // POST /v1/system/update/apply defaults (defer_while_busy: true, force: false, dry_run: false)
+        let (c_apply, h_apply) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"applied":false,"deferred":true,"busy_sessions":1,"restarting":false},"error":null}"#,
+        );
+        let applied = ota_update_apply_with_client(&c_apply, None, None, None).unwrap();
+        let (req_line, req_body) = h_apply.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/update/apply HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "defer_while_busy": true,
+                "force": false,
+                "dry_run": false,
+            })
+        );
+        assert!(applied.ok);
+        assert_eq!(applied.data.unwrap()["deferred"], true);
+
+        // POST /v1/system/update/rollback
+        let (c_rb, h_rb) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"rolled_back":true,"restored_version":"1.0.1","restarting":true},"error":null}"#,
+        );
+        let rolled = ota_update_rollback_with_client(&c_rb).unwrap();
+        let (req_line, req_body) = h_rb.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/update/rollback HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), json!({}));
+        assert!(rolled.ok);
+        assert_eq!(rolled.data.unwrap()["rolled_back"], true);
+
+        // POST /v1/system/reload
+        let (c_rel, h_rel) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"reloaded":true,"zero_downtime":true,"hot_reloads_count":4,"preserved_hands":6},"error":null}"#,
+        );
+        let reloaded = system_reload_config_with_client(
+            &c_rel,
+            Some("  ~/.sahasra/config.toml  ".to_owned()),
+            Some("  ~/.sahasra/enclaves  ".to_owned()),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_rel.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/reload HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "config_path": "~/.sahasra/config.toml",
+                "enclaves_dir": "~/.sahasra/enclaves",
+            })
+        );
+        assert!(reloaded.ok);
+        assert_eq!(reloaded.data.unwrap()["preserved_hands"], 6);
+
+        // Offline fallback check
+        let status_off = ota_update_status_with_client(&offline_client).unwrap();
+        assert!(!status_off.daemon_connected);
+        assert!(!status_off.ok);
+        let reload_off = system_reload_config_with_client(&offline_client, None, None).unwrap();
+        assert!(!reload_off.daemon_connected);
+        assert!(!reload_off.ok);
     }
 }

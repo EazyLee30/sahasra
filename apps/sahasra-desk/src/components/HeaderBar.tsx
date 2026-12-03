@@ -21,6 +21,11 @@ export interface HeaderBarProps {
   eventCount: number;
   pendingApprovalCount: number;
   activeProxyCount: number;
+  watchActionCount?: number;
+  watchActiveCount?: number;
+  hotSwapReconnecting?: boolean;
+  hotSwapNotice?: string | null;
+  otaUpdateAvailableVersion?: string | null;
   edition: Edition;
   gridLayout: GridLayout;
   dataSourceMode: DataSourceMode;
@@ -31,12 +36,15 @@ export interface HeaderBarProps {
   onDataSourceModeChange: (mode: DataSourceMode) => void;
   onDaemonConfigChange: (config: DaemonClientConfig) => void;
   onRetryLive: () => void;
+  onDismissHotSwapNotice?: () => void;
   onOpenCommercialDrawer: () => void;
   onOpenSwarmLauncher: () => void;
   onOpenEventTimeline: () => void;
   onOpenDagDrawer: () => void;
   onOpenEngineProxyDrawer: () => void;
   onOpenEcosystemDrawer: () => void;
+  onOpenWatchOrderDrawer?: () => void;
+  onOpenUpdatesTab?: () => void;
   onOpenGovernor?: () => void;
 }
 
@@ -105,6 +113,11 @@ export function HeaderBar({
   eventCount,
   pendingApprovalCount,
   activeProxyCount,
+  watchActionCount = 0,
+  watchActiveCount = 0,
+  hotSwapReconnecting = false,
+  hotSwapNotice = null,
+  otaUpdateAvailableVersion = null,
   edition,
   gridLayout,
   dataSourceMode,
@@ -115,12 +128,15 @@ export function HeaderBar({
   onDataSourceModeChange,
   onDaemonConfigChange,
   onRetryLive,
+  onDismissHotSwapNotice,
   onOpenCommercialDrawer,
   onOpenSwarmLauncher,
   onOpenEventTimeline,
   onOpenDagDrawer,
   onOpenEngineProxyDrawer,
   onOpenEcosystemDrawer,
+  onOpenWatchOrderDrawer,
+  onOpenUpdatesTab,
   onOpenGovernor,
 }: HeaderBarProps) {
   const usedMb = governorStatus ? governorStatus.used_mb : health.ram_budget.used_mb;
@@ -151,12 +167,21 @@ export function HeaderBar({
   const isTauri = isTauriRuntime();
 
   const statusMeta = (() => {
+    if (hotSwapReconnecting) {
+      return {
+        pillClass: 'status-pill--hotswap',
+        dotClass: 'status-dot--jade',
+        label: 'Hot-Swap Reconnecting…',
+        transport: 'OTA SWAP',
+      };
+    }
+
     if (connectionMode === 'live-tauri') {
       return {
         pillClass: 'status-pill--online',
         dotClass: 'status-dot--jade',
-        label: `LIVE · TAURI UDS · ${health.latency_ms.toFixed(1)}ms`,
-        transport: 'UDS · IPC',
+        label: `LIVE · TAURI IPC · ${health.latency_ms.toFixed(1)}ms`,
+        transport: 'UDS / TCP',
       };
     }
 
@@ -174,7 +199,7 @@ export function HeaderBar({
         pillClass: 'status-pill--reconnecting',
         dotClass: 'status-dot--amber',
         label: 'CONNECTING…',
-        transport: isTauri ? 'TAURI UDS' : 'HTTP',
+        transport: isTauri ? 'TAURI IPC' : 'HTTP',
       };
     }
 
@@ -215,6 +240,23 @@ export function HeaderBar({
             <span>{statusMeta.label}</span>
             <span className="transport-chip">{statusMeta.transport}</span>
           </div>
+
+          {hotSwapNotice && (
+            <button
+              type="button"
+              className="hotswap-toast-pill"
+              onClick={onDismissHotSwapNotice}
+              title="Click to dismiss hot-swap confirmation"
+              role="status"
+              aria-live="polite"
+            >
+              <span className="status-dot status-dot--jade" aria-hidden="true" />
+              <span>{hotSwapNotice}</span>
+              <span className="hotswap-toast-dismiss" aria-hidden="true">
+                ×
+              </span>
+            </button>
+          )}
         </div>
 
         <div className="header-telemetry">
@@ -334,15 +376,55 @@ export function HeaderBar({
             </span>
           </button>
 
+          {onOpenWatchOrderDrawer && (
+            <button
+              type="button"
+              className={`btn btn--xs header-action-btn ${
+                watchActionCount > 0 ? 'header-action-btn--alert' : ''
+              }`}
+              onClick={onOpenWatchOrderDrawer}
+              title={
+                watchActionCount > 0
+                  ? `${watchActionCount} Watch & Order task(s) waiting for human verification or payment takeover`
+                  : 'Open Turbo Watch-and-Order scheduler (always pauses for human verification & payment)'
+              }
+            >
+              <span>Watch &amp; Order</span>
+              <span
+                className={`header-count-badge ${
+                  watchActionCount > 0
+                    ? 'header-count-badge--alert'
+                    : watchActiveCount > 0
+                      ? ''
+                      : 'header-count-badge--muted'
+                }`}
+              >
+                {watchActionCount > 0 ? watchActionCount : watchActiveCount}
+              </span>
+            </button>
+          )}
+
           <button
             type="button"
             className="btn btn--xs header-action-btn"
             onClick={onOpenEcosystemDrawer}
-            title="Open Phase 5–7 Ecosystem, Isolation, Multi-Kind Hands & Commercial Plane"
+            title="Open Ecosystem, Isolation, Multi-Kind Hands, Commercial Plane & OTA Updates"
           >
             <span>Ecosystem</span>
             <span className="header-count-badge">P5–7</span>
           </button>
+
+          {otaUpdateAvailableVersion && onOpenUpdatesTab && (
+            <button
+              type="button"
+              className="ota-update-pill"
+              onClick={onOpenUpdatesTab}
+              title={`Sahasra v${otaUpdateAvailableVersion} available — open Zero-Disruption OTA & Hot-Reload panel`}
+            >
+              <span className="ota-update-dot" aria-hidden="true" />
+              <span>↑ v{otaUpdateAvailableVersion}</span>
+            </button>
+          )}
 
           <button
             type="button"

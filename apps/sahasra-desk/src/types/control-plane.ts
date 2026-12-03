@@ -296,7 +296,9 @@ export type DaemonEventCategory =
   | 'cursor'
   | 'dag'
   | 'proxy'
-  | 'engine';
+  | 'engine'
+  | 'schedule'
+  | 'system';
 
 export type DaemonEventLevel = 'info' | 'warn' | 'error';
 
@@ -948,4 +950,249 @@ export interface FleetSnapshotDto {
   used_ram_mb: number;
   total_active_hands: number;
   nodes: CloudNodeSpecDto[];
+}
+
+// ---------------------------------------------------------------------------
+// Wave E Scheduled Watch-and-Order & Turbo Protocol DTOs (`/v1/schedules*`)
+// ---------------------------------------------------------------------------
+
+export type ScheduleExecutionProfile =
+  | 'standard_browser'
+  | 'turbo_browser'
+  | 'hybrid_protocol';
+
+export type ScheduleTaskState =
+  | 'scheduled'
+  | 'prewarming'
+  | 'watching'
+  | 'executing'
+  | 'waiting_human_verification'
+  | 'waiting_human_payment'
+  | 'completed'
+  | 'cancelled'
+  | 'failed';
+
+export type ScheduleHandoffMode = 'wait_for_human_payment' | 'wait_for_human_review';
+
+export type ScheduleWatchCondition =
+  | { kind: 'always' }
+  | { kind: 'text_contains'; needle: string; case_sensitive?: boolean }
+  | { kind: 'text_absent'; needle: string; case_sensitive?: boolean }
+  | { kind: 'element_present'; name_contains: string; role?: string | null };
+
+export type ScheduleTrigger =
+  | {
+      kind: 'at';
+      run_at: string;
+      prewarm_secs?: number;
+    }
+  | {
+      kind: 'poll';
+      interval_ms: number;
+      max_attempts?: number | null;
+      watch_mode?: 'eco' | 'full';
+      condition: ScheduleWatchCondition;
+    };
+
+export interface ScheduleProtocolProbe {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  match_json_path?: string | null;
+  match_contains?: string | null;
+  respect_etag?: boolean;
+}
+
+export interface ScheduleProtocolAction {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  extract_checkout_url_json_path?: string | null;
+  extract_order_id_json_path?: string | null;
+}
+
+export type SchedulePrePaymentAction =
+  | { kind: 'navigate'; url: string }
+  | { kind: 'click_text'; name_contains: string; role?: string | null }
+  | { kind: 'type_into'; name_contains: string; text: string; submit?: boolean }
+  | { kind: 'press_key'; key: string }
+  | { kind: 'wait_ms'; ms: number };
+
+export interface CreateScheduleRequestDto {
+  name: string;
+  enclave?: string;
+  url: string;
+  execution_profile?: ScheduleExecutionProfile;
+  calibrate_server_clock?: boolean;
+  trigger: ScheduleTrigger;
+  protocol_probe?: ScheduleProtocolProbe | null;
+  protocol_action?: ScheduleProtocolAction | null;
+  pre_payment_actions?: SchedulePrePaymentAction[];
+  handoff_mode?: ScheduleHandoffMode;
+  notify_desktop?: boolean;
+}
+
+export interface ScheduleTaskSummaryDto {
+  id: string;
+  name: string;
+  enclave: string;
+  url: string;
+  state: ScheduleTaskState;
+  execution_profile: ScheduleExecutionProfile;
+  hand_id: string | null;
+  takeover_token: string | null;
+  attempts: number;
+  last_condition_matched: boolean;
+  last_note: string | null;
+  last_error: string | null;
+  clock_offset_ms: number | null;
+  probe_rtt_ms: number | null;
+  trigger_dispatch_latency_ms: number | null;
+  checkout_url: string | null;
+  order_id: string | null;
+  persisted: boolean;
+  created_at: string;
+  updated_at: string;
+  triggered_at: string | null;
+  handoff_at: string | null;
+  completed_at: string | null;
+  trigger?: ScheduleTrigger;
+  handoff_mode?: ScheduleHandoffMode;
+  notify_desktop?: boolean;
+}
+
+export interface CompleteScheduleRequestDto {
+  note?: string;
+  resume_after_verification?: boolean;
+}
+
+export interface CancelScheduleResponseDto {
+  id: string;
+  state: ScheduleTaskState;
+  cancelled: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Wave E Zero-Disruption OTA & Config Hot-Reload DTOs (`/v1/system/*`)
+// ---------------------------------------------------------------------------
+
+export type OtaChannel = 'stable' | 'beta' | 'nightly';
+
+export type OtaUpdateState =
+  | 'idle'
+  | 'checking'
+  | 'up_to_date'
+  | 'available'
+  | 'staging'
+  | 'staged'
+  | 'deferred_busy'
+  | 'applying'
+  | 'applied'
+  | 'rolled_back'
+  | 'failed';
+
+export interface OtaStatusResponseDto {
+  current_version: string;
+  channel: OtaChannel;
+  state: OtaUpdateState;
+  available_version: string | null;
+  staged_version: string | null;
+  staged_path: string | null;
+  staged_sha256: string | null;
+  signature_verified: boolean;
+  busy_sessions: number;
+  busy_reason: string | null;
+  deferred_apply: boolean;
+  rollback_available: boolean;
+  previous_binary_path: string | null;
+  last_checked_at: string | null;
+  last_error: string | null;
+  hot_reloads_count: number;
+}
+
+export interface OtaCheckRequestDto {
+  channel?: OtaChannel;
+  manifest_url?: string;
+}
+
+export interface OtaCheckResponseDto {
+  current_version: string;
+  channel: OtaChannel;
+  update_available: boolean;
+  available_version: string | null;
+  artifact_url: string | null;
+  sha256: string | null;
+  signature_b64: string | null;
+  release_notes: string | null;
+  checked_at: string;
+  status?: OtaStatusResponseDto;
+}
+
+export interface OtaStageRequestDto {
+  version?: string;
+  artifact_url?: string;
+  sha256?: string;
+  signature_b64?: string;
+  manifest_url?: string;
+  public_key_b64?: string;
+}
+
+export interface OtaStageResponseDto {
+  staged: boolean;
+  staged_version: string;
+  staged_path: string;
+  staged_sha256: string;
+  signature_verified: boolean;
+  bytes_downloaded?: number;
+  message: string;
+  status?: OtaStatusResponseDto;
+}
+
+export interface OtaApplyRequestDto {
+  defer_while_busy?: boolean;
+  force?: boolean;
+  dry_run?: boolean;
+}
+
+export interface OtaApplyResponseDto {
+  applied: boolean;
+  deferred: boolean;
+  dry_run: boolean;
+  previous_version: string;
+  target_version: string | null;
+  busy_sessions: number;
+  busy_reason: string | null;
+  rollback_available: boolean;
+  restarting: boolean;
+  message: string;
+  status?: OtaStatusResponseDto;
+}
+
+export interface OtaRollbackResponseDto {
+  rolled_back: boolean;
+  previous_version: string;
+  restored_version: string | null;
+  restored_binary_path: string | null;
+  restarting: boolean;
+  message: string;
+  status?: OtaStatusResponseDto;
+}
+
+export interface ConfigReloadRequestDto {
+  config_path?: string;
+  enclaves_dir?: string;
+}
+
+export interface ConfigReloadResponseDto {
+  reloaded: boolean;
+  zero_downtime: boolean;
+  hot_reloads_count: number;
+  preserved_hands: number;
+  enclaves_reloaded: number;
+  changed_keys: string[];
+  config_path: string | null;
+  reloaded_at: string;
+  message: string;
 }

@@ -1,30 +1,50 @@
-//! Pure-`std` HTTP/1.1 client over a local Unix Domain Socket (`sahasrad.sock`).
+//! Pure-`std` HTTP/1.1 client over a local Unix Domain Socket (`sahasrad.sock`)
+//! or strictly loopback-only TCP (`127.0.0.1:<port>` / `[::1]:<port>` / `localhost:<port>`).
 //!
 //! Designed specifically for the `apps/sahasra-desk` Tauri v2 desktop bridge so
-//! it requires zero extra Cargo dependencies, uses zero `unsafe` code, and
-//! fails cleanly when `sahasrad` is offline.
+//! it requires zero extra Cargo dependencies, uses zero `unsafe` code, works on
+//! macOS, Linux, and Windows, and fails cleanly when `sahasrad` is offline.
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-/// Default socket read/write timeout for local UDS daemon calls.
+/// Default socket read/write timeout for local daemon calls.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// Default loopback TCP endpoint used on non-Unix platforms (Windows) when
+/// neither `SAHASRA_SOCKET` nor `SAHASRA_LISTEN_TCP` is set.
+pub const DEFAULT_WINDOWS_TCP_ENDPOINT: &str = "127.0.0.1:8787";
 
 const DEFAULT_SOCKET_REL: &str = "~/.sahasra/sahasrad.sock";
 const MAX_HEADER_LINE_BYTES: usize = 16 * 1024;
 const MAX_HEADER_COUNT: usize = 128;
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
-/// Resolves the `sahasrad` Unix Domain Socket path from `SAHASRA_SOCKET`
-/// (expanding leading `~/` via `HOME`), defaulting to `~/.sahasra/sahasrad.sock`.
+/// Resolved local transport target for [`UdsClient`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportEndpoint {
+    /// Local Unix Domain Socket path (Unix platforms only).
+    Unix(PathBuf),
+    /// Strictly loopback TCP socket address (`127.0.0.0/8` or `::1`).
+    Tcp(SocketAddr),
+}
+
+/// Resolves the `sahasrad` local endpoint from `SAHASRA_SOCKET`
+/// (expanding leading `~/` via `HOME`/`USERPROFILE`).
+///
+/// - On Unix, defaults to `~/.sahasra/sahasrad.sock` when `SAHASRA_SOCKET` is unset.
+/// - On non-Unix (Windows), checks `SAHASRA_LISTEN_TCP` when `SAHASRA_SOCKET` is unset,
+///   falling back to `127.0.0.1:8787`.
 pub fn resolve_socket_path() -> PathBuf {
     let socket_env = std::env::var("SAHASRA_SOCKET").ok();
+    let listen_tcp_env = std::env::var("SAHASRA_LISTEN_TCP").ok();
     let home_dir = std::env::var("HOME")
         .ok()
         .filter(|value| !value.trim().is_empty())
@@ -34,17 +54,174 @@ pub fn resolve_socket_path() -> PathBuf {
                 .filter(|value| !value.trim().is_empty())
         });
 
-    resolve_socket_path_from(socket_env.as_deref(), home_dir.as_deref())
+    resolve_endpoint_target_from(
+        socket_env.as_deref(),
+        listen_tcp_env.as_deref(),
+        home_dir.as_deref(),
+        cfg!(unix),
+    )
 }
 
-/// Pure helper resolving socket path and expanding leading `~/` without reading global env.
+/// Pure helper resolving Unix socket path and expanding leading `~/` without reading global env.
 pub fn resolve_socket_path_from(socket_env: Option<&str>, home_dir: Option<&str>) -> PathBuf {
-    let raw = socket_env
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or(DEFAULT_SOCKET_REL);
+    resolve_endpoint_target_from(socket_env, None, home_dir, true)
+}
 
-    expand_tilde(raw, home_dir)
+/// Pure cross-platform helper resolving the daemon target from `SAHASRA_SOCKET`,
+/// `SAHASRA_LISTEN_TCP`, and `HOME`/`USERPROFILE` without mutating process env.
+pub fn resolve_endpoint_target_from(
+    socket_env: Option<&str>,
+    listen_tcp_env: Option<&str>,
+    home_dir: Option<&str>,
+    prefer_unix: bool,
+) -> PathBuf {
+    if let Some(raw_socket) = socket_env.map(str::trim).filter(|value| !value.is_empty()) {
+        if looks_like_tcp_endpoint(raw_socket) {
+            return PathBuf::from(raw_socket);
+        }
+        return expand_tilde(raw_socket, home_dir);
+    }
+
+    if !prefer_unix {
+        if let Some(raw_tcp) = listen_tcp_env
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return PathBuf::from(raw_tcp);
+        }
+        return PathBuf::from(DEFAULT_WINDOWS_TCP_ENDPOINT);
+    }
+
+    expand_tilde(DEFAULT_SOCKET_REL, home_dir)
+}
+
+fn looks_like_tcp_endpoint(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("tcp://")
+        || lower.starts_with("localhost:")
+        || raw.parse::<SocketAddr>().is_ok()
+}
+
+/// Parses a raw endpoint string into a strictly loopback TCP [`SocketAddr`].
+///
+/// Returns:
+/// - `Ok(Some(addr))` when `raw` specifies a valid loopback TCP endpoint
+///   (`http://127.0.0.1:<port>`, `tcp://127.0.0.1:<port>`, `http://localhost:<port>`,
+///   `tcp://[::1]:<port>`, `localhost:<port>`, `127.0.0.1:<port>`, or `[::1]:<port>`).
+/// - `Err(UdsError::InvalidRequest(_))` when `raw` attempts to target a non-loopback host,
+///   an unsupported scheme (`https://`), a zero/invalid port, or a URL with a path suffix.
+/// - `Ok(None)` when `raw` represents a filesystem path (Unix Domain Socket).
+pub fn parse_loopback_tcp_addr(raw: &str) -> Result<Option<SocketAddr>, UdsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("https://") {
+        return Err(UdsError::InvalidRequest(format!(
+            "unsupported scheme in `{trimmed}`: local daemon transport only permits loopback http:// or tcp://"
+        )));
+    }
+
+    if lower.starts_with("http://") || lower.starts_with("tcp://") {
+        let prefix_len = if lower.starts_with("http://") { 7 } else { 6 };
+        let rest = &trimmed[prefix_len..];
+        let authority = rest.trim_end_matches('/');
+        if authority.is_empty()
+            || authority.contains('/')
+            || authority.contains('?')
+            || authority.contains('#')
+            || authority.contains('@')
+        {
+            return Err(UdsError::InvalidRequest(format!(
+                "invalid loopback TCP endpoint `{trimmed}`: expected scheme://host:port without path or userinfo"
+            )));
+        }
+        return parse_loopback_authority(authority, trimmed).map(Some);
+    }
+
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return validate_loopback_socket_addr(addr, trimmed).map(Some);
+    }
+
+    if !trimmed.contains('/')
+        && !trimmed.contains('\\')
+        && !trimmed.starts_with('~')
+        && !trimmed.starts_with('.')
+        && let Some((host, port_str)) = trimmed.rsplit_once(':')
+    {
+        if host.eq_ignore_ascii_case("localhost") {
+            let port = parse_nonzero_port(port_str, trimmed)?;
+            return Ok(Some(SocketAddr::from(([127, 0, 0, 1], port))));
+        }
+
+        // Guard against bare non-loopback `host:port` (e.g. `example.com:8787` or `[::1]:0`)
+        // while leaving single-character Windows drive prefixes untouched.
+        if host.len() > 1 && !port_str.is_empty() && port_str.bytes().all(|b| b.is_ascii_digit()) {
+            return parse_loopback_authority(trimmed, trimmed).map(Some);
+        }
+    }
+
+    Ok(None)
+}
+
+/// Classifies a configured [`Path`] target as either a strictly loopback TCP socket
+/// or a local Unix Domain Socket path.
+pub fn parse_transport_endpoint(target: &Path) -> Result<TransportEndpoint, UdsError> {
+    if let Some(raw) = target.to_str()
+        && let Some(addr) = parse_loopback_tcp_addr(raw)?
+    {
+        return Ok(TransportEndpoint::Tcp(addr));
+    }
+    Ok(TransportEndpoint::Unix(target.to_path_buf()))
+}
+
+fn parse_loopback_authority(authority: &str, original: &str) -> Result<SocketAddr, UdsError> {
+    if let Ok(addr) = authority.parse::<SocketAddr>() {
+        return validate_loopback_socket_addr(addr, original);
+    }
+
+    if let Some((host, port_str)) = authority.rsplit_once(':')
+        && host.eq_ignore_ascii_case("localhost")
+    {
+        let port = parse_nonzero_port(port_str, original)?;
+        return Ok(SocketAddr::from(([127, 0, 0, 1], port)));
+    }
+
+    Err(UdsError::InvalidRequest(format!(
+        "non-loopback or invalid TCP endpoint `{original}` is forbidden (only loopback 127.0.0.1, [::1], or localhost with a valid port are allowed)"
+    )))
+}
+
+fn validate_loopback_socket_addr(addr: SocketAddr, original: &str) -> Result<SocketAddr, UdsError> {
+    if !addr.ip().is_loopback() {
+        return Err(UdsError::InvalidRequest(format!(
+            "non-loopback TCP endpoint `{original}` is forbidden (only loopback 127.0.0.1, [::1], or localhost are allowed)"
+        )));
+    }
+    if addr.port() == 0 {
+        return Err(UdsError::InvalidRequest(format!(
+            "invalid TCP port 0 in loopback endpoint `{original}`"
+        )));
+    }
+    Ok(addr)
+}
+
+fn parse_nonzero_port(port_str: &str, original: &str) -> Result<u16, UdsError> {
+    let port = port_str.parse::<u16>().map_err(|_| {
+        UdsError::InvalidRequest(format!(
+            "invalid port in loopback TCP endpoint `{original}`"
+        ))
+    })?;
+    if port == 0 {
+        return Err(UdsError::InvalidRequest(format!(
+            "invalid TCP port 0 in loopback endpoint `{original}`"
+        )));
+    }
+    Ok(port)
 }
 
 fn expand_tilde(path: &str, home_dir: Option<&str>) -> PathBuf {
@@ -304,20 +481,30 @@ impl UdsClient {
         decode_json_response(&response)
     }
 
-    /// Executes a raw HTTP/1.1 request over the configured Unix Domain Socket.
-    #[cfg(unix)]
+    /// Executes a raw HTTP/1.1 request over the configured local Unix Domain Socket
+    /// or strictly loopback TCP endpoint (cross-platform, including Windows).
     pub fn request_raw(
         &self,
         method: HttpMethod,
         path: &str,
         json_body: Option<&[u8]>,
     ) -> Result<HttpResponse, UdsError> {
-        use std::io::{BufReader, Write};
-        use std::os::unix::net::UnixStream;
-
         let request_bytes = build_http_request(method, path, json_body)?;
 
-        let mut stream = UnixStream::connect(&self.socket_path)
+        match parse_transport_endpoint(&self.socket_path)? {
+            TransportEndpoint::Tcp(addr) => self.request_over_tcp(addr, &request_bytes),
+            TransportEndpoint::Unix(unix_path) => {
+                self.request_over_unix(&unix_path, &request_bytes)
+            }
+        }
+    }
+
+    fn request_over_tcp(
+        &self,
+        addr: SocketAddr,
+        request_bytes: &[u8],
+    ) -> Result<HttpResponse, UdsError> {
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)
             .map_err(|err| map_connect_error(&self.socket_path, err))?;
 
         stream
@@ -328,7 +515,7 @@ impl UdsClient {
             .map_err(|err| map_io_error("set write timeout", err))?;
 
         stream
-            .write_all(&request_bytes)
+            .write_all(request_bytes)
             .map_err(|err| map_io_error("write HTTP request", err))?;
         stream
             .flush()
@@ -338,13 +525,40 @@ impl UdsClient {
         read_http_response(&mut reader)
     }
 
-    /// Clean non-Unix fallback returning [`UdsError::UnsupportedPlatform`].
-    #[cfg(not(unix))]
-    pub fn request_raw(
+    #[cfg(unix)]
+    fn request_over_unix(
         &self,
-        _method: HttpMethod,
-        _path: &str,
-        _json_body: Option<&[u8]>,
+        unix_path: &Path,
+        request_bytes: &[u8],
+    ) -> Result<HttpResponse, UdsError> {
+        use std::os::unix::net::UnixStream;
+
+        let mut stream =
+            UnixStream::connect(unix_path).map_err(|err| map_connect_error(unix_path, err))?;
+
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|err| map_io_error("set read timeout", err))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|err| map_io_error("set write timeout", err))?;
+
+        stream
+            .write_all(request_bytes)
+            .map_err(|err| map_io_error("write HTTP request", err))?;
+        stream
+            .flush()
+            .map_err(|err| map_io_error("flush HTTP request", err))?;
+
+        let mut reader = BufReader::new(stream);
+        read_http_response(&mut reader)
+    }
+
+    #[cfg(not(unix))]
+    fn request_over_unix(
+        &self,
+        _unix_path: &Path,
+        _request_bytes: &[u8],
     ) -> Result<HttpResponse, UdsError> {
         Err(UdsError::UnsupportedPlatform)
     }
@@ -744,7 +958,6 @@ fn trim_line_end(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-#[cfg(unix)]
 fn map_connect_error(path: &Path, err: io::Error) -> UdsError {
     match err.kind() {
         io::ErrorKind::NotFound => UdsError::NotFound(path.to_path_buf()),
@@ -1127,5 +1340,289 @@ mod tests {
             resolve_socket_path_from(None, None),
             PathBuf::from("~/.sahasra/sahasrad.sock")
         );
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tcp_tests {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+    use std::thread;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct CapturedTcpRequest {
+        request_line: String,
+        headers: BTreeMap<String, String>,
+        body: Vec<u8>,
+    }
+
+    fn read_tcp_request(stream: &mut TcpStream) -> CapturedTcpRequest {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let request_line = request_line.trim_end_matches(['\r', '\n']).to_owned();
+
+        let mut headers = BTreeMap::new();
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            let (name, value) = trimmed.split_once(':').unwrap();
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+
+        let content_len = headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let mut body = vec![0_u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).unwrap();
+        }
+
+        CapturedTcpRequest {
+            request_line,
+            headers,
+            body,
+        }
+    }
+
+    fn spawn_tcp_single_response(
+        raw_response: Vec<u8>,
+    ) -> (SocketAddr, thread::JoinHandle<CapturedTcpRequest>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let req = read_tcp_request(&mut stream);
+            stream.write_all(&raw_response).unwrap();
+            stream.flush().unwrap();
+            req
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn loopback_tcp_endpoint_resolution_and_windows_defaults() {
+        let expected_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, 8787));
+        for raw in [
+            "http://127.0.0.1:8787",
+            "http://127.0.0.1:8787/",
+            "HTTP://127.0.0.1:8787",
+            "tcp://127.0.0.1:8787",
+            "TCP://127.0.0.1:8787/",
+            "http://localhost:8787",
+            "tcp://localhost:8787",
+            "localhost:8787",
+            "LOCALHOST:8787",
+            "127.0.0.1:8787",
+        ] {
+            assert_eq!(
+                parse_loopback_tcp_addr(raw).unwrap(),
+                Some(expected_v4),
+                "expected `{raw}` to parse as 127.0.0.1:8787"
+            );
+            assert_eq!(
+                parse_transport_endpoint(Path::new(raw)).unwrap(),
+                TransportEndpoint::Tcp(expected_v4),
+                "expected `{raw}` to classify as Tcp"
+            );
+        }
+
+        let expected_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, 47821));
+        for raw in ["http://[::1]:47821", "tcp://[::1]:47821/", "[::1]:47821"] {
+            assert_eq!(
+                parse_loopback_tcp_addr(raw).unwrap(),
+                Some(expected_v6),
+                "expected `{raw}` to parse as [::1]:47821"
+            );
+        }
+
+        // Filesystem UDS paths classify as Unix without error
+        for unix_path in [
+            "/tmp/sahasrad.sock",
+            "~/.sahasra/sahasrad.sock",
+            "./sahasrad.sock",
+            "C:\\Users\\alice\\sahasrad.sock",
+        ] {
+            assert_eq!(
+                parse_loopback_tcp_addr(unix_path).unwrap(),
+                None,
+                "expected `{unix_path}` to remain non-TCP path"
+            );
+            assert_eq!(
+                parse_transport_endpoint(Path::new(unix_path)).unwrap(),
+                TransportEndpoint::Unix(PathBuf::from(unix_path))
+            );
+        }
+
+        // Cross-platform env resolution: non-Unix (Windows) checks SAHASRA_SOCKET -> SAHASRA_LISTEN_TCP -> 127.0.0.1:8787
+        assert_eq!(
+            resolve_endpoint_target_from(None, None, Some("C:\\Users\\alice"), false),
+            PathBuf::from("127.0.0.1:8787")
+        );
+        assert_eq!(
+            resolve_endpoint_target_from(
+                None,
+                Some("127.0.0.1:47821"),
+                Some("C:\\Users\\alice"),
+                false
+            ),
+            PathBuf::from("127.0.0.1:47821")
+        );
+        assert_eq!(
+            resolve_endpoint_target_from(
+                Some("http://127.0.0.1:9999"),
+                Some("127.0.0.1:47821"),
+                Some("C:\\Users\\alice"),
+                false
+            ),
+            PathBuf::from("http://127.0.0.1:9999")
+        );
+
+        // On Unix, explicit TCP SAHASRA_SOCKET is preserved while unset falls back to ~/.sahasra/sahasrad.sock
+        assert_eq!(
+            resolve_endpoint_target_from(
+                Some("tcp://localhost:8787"),
+                Some("127.0.0.1:9999"),
+                Some("/Users/alice"),
+                true
+            ),
+            PathBuf::from("tcp://localhost:8787")
+        );
+        assert_eq!(
+            resolve_endpoint_target_from(None, Some("127.0.0.1:9999"), Some("/Users/alice"), true),
+            PathBuf::from("/Users/alice/.sahasra/sahasrad.sock")
+        );
+    }
+
+    #[test]
+    fn non_loopback_and_invalid_tcp_endpoints_are_strictly_rejected() {
+        for forbidden in [
+            "http://192.168.1.25:8787",
+            "tcp://10.0.0.5:8787",
+            "http://0.0.0.0:8787",
+            "0.0.0.0:8787",
+            "192.168.1.25:8787",
+            "[::]:8787",
+            "tcp://[::]:8787",
+            "http://example.com:8787",
+            "tcp://evil.internal:47821",
+            "example.com:8787",
+            "https://127.0.0.1:8787",
+            "http://127.0.0.1:8787/v1/health",
+            "http://user:pass@127.0.0.1:8787",
+            "http://127.0.0.1:0",
+            "localhost:0",
+            "127.0.0.1:0",
+        ] {
+            let err = parse_loopback_tcp_addr(forbidden).unwrap_err();
+            assert!(
+                matches!(err, UdsError::InvalidRequest(_)),
+                "expected InvalidRequest for `{forbidden}`, got {err:?}"
+            );
+
+            // End-to-end UdsClient call rejects before dialing
+            let client = UdsClient::new(forbidden);
+            let client_err = client
+                .get_json::<serde_json::Value>("/v1/health")
+                .unwrap_err();
+            assert!(
+                matches!(client_err, UdsError::InvalidRequest(_)),
+                "expected UdsClient to reject `{forbidden}` with InvalidRequest, got {client_err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_tcp_real_listener_http_get_post_delete_roundtrip_and_offline() {
+        // (1) GET over http://127.0.0.1:<port>
+        let resp_body = r#"{"ok":true,"data":{"status":"ok","version":"1.1.0","transport":"tcp"},"error":null}"#;
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (addr, handle) = spawn_tcp_single_response(raw_resp.into_bytes());
+        let client = UdsClient::new(format!("http://{addr}"));
+        let health: serde_json::Value = client.get_json("/v1/health").unwrap();
+        let captured = handle.join().unwrap();
+
+        assert_eq!(captured.request_line, "GET /v1/health HTTP/1.1");
+        assert_eq!(
+            captured.headers.get("host").map(String::as_str),
+            Some("localhost")
+        );
+        assert!(captured.body.is_empty());
+        assert_eq!(health["status"], "ok");
+        assert_eq!(health["version"], "1.1.0");
+        assert_eq!(health["transport"], "tcp");
+
+        // (2) POST over tcp://127.0.0.1:<port> with JSON body and ApiEnvelope unwrapping
+        let post_resp_body = r#"{"ok":true,"data":{"id":"sched_tcp_1","state":"scheduled","execution_profile":"hybrid_protocol"},"error":null}"#;
+        let raw_post_resp = format!(
+            "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            post_resp_body.len(),
+            post_resp_body
+        );
+        let (addr2, handle2) = spawn_tcp_single_response(raw_post_resp.into_bytes());
+        let client2 = UdsClient::new(format!("tcp://{addr2}"));
+        let req_payload = serde_json::json!({
+            "name": "Limited Drop",
+            "enclave": "shop",
+            "url": "https://example.com/item",
+            "execution_profile": "hybrid_protocol",
+        });
+        let created: serde_json::Value = client2.post_json("/v1/schedules", &req_payload).unwrap();
+        let captured2 = handle2.join().unwrap();
+
+        assert_eq!(captured2.request_line, "POST /v1/schedules HTTP/1.1");
+        assert_eq!(
+            captured2.headers.get("content-type").map(String::as_str),
+            Some("application/json")
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&captured2.body).unwrap(),
+            req_payload
+        );
+        assert_eq!(created["id"], "sched_tcp_1");
+        assert_eq!(created["execution_profile"], "hybrid_protocol");
+
+        // (3) DELETE over localhost:<port>
+        let del_resp_body = r#"{"ok":true,"data":{"id":"sched_tcp_1","state":"cancelled","cancelled":true},"error":null}"#;
+        let raw_del_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            del_resp_body.len(),
+            del_resp_body
+        );
+        let (addr3, handle3) = spawn_tcp_single_response(raw_del_resp.into_bytes());
+        let client3 = UdsClient::new(format!("localhost:{}", addr3.port()));
+        let cancelled: serde_json::Value =
+            client3.delete_json("/v1/schedules/sched_tcp_1").unwrap();
+        let captured3 = handle3.join().unwrap();
+
+        assert_eq!(
+            captured3.request_line,
+            "DELETE /v1/schedules/sched_tcp_1 HTTP/1.1"
+        );
+        assert_eq!(cancelled["cancelled"], true);
+
+        // (4) Closed loopback TCP port -> ConnectionRefused -> is_offline() == true
+        let closed_port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let offline_client = UdsClient::new(format!("127.0.0.1:{closed_port}"));
+        let offline_err = offline_client
+            .get_json::<serde_json::Value>("/v1/health")
+            .unwrap_err();
+        assert!(matches!(offline_err, UdsError::ConnectionRefused(_)));
+        assert!(offline_err.is_offline());
     }
 }

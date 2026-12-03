@@ -16,6 +16,7 @@ import type {
   AuditExportFormat,
   AuditExportResponseDto,
   CloudNodeHealthDto,
+  ConfigReloadResponseDto,
   ConnectionMode,
   DesktopActionInvokeRequestDto,
   DesktopActionResultDto,
@@ -30,13 +31,25 @@ import type {
   LicenseVerifyResponseDto,
   McpToolCallResultDto,
   McpToolInvokeRequestDto,
+  OtaApplyResponseDto,
+  OtaChannel,
+  OtaCheckResponseDto,
+  OtaRollbackResponseDto,
+  OtaStageResponseDto,
+  OtaStatusResponseDto,
+  OtaUpdateState,
   OverflowModeDto,
   PreflightCheckStatusDto,
   RbacStatusDto,
   RegisterFleetNodeRequestDto,
 } from '../types/control-plane';
 
-export type EcosystemTabId = 'engines' | 'isolation_audit' | 'hands' | 'commercial';
+export type EcosystemTabId =
+  | 'engines'
+  | 'isolation_audit'
+  | 'hands'
+  | 'commercial'
+  | 'updates_reload';
 
 export interface EcosystemDrawerProps {
   open: boolean;
@@ -45,8 +58,16 @@ export interface EcosystemDrawerProps {
   daemonClient: DaemonControlClient;
   enclaves: string[];
   licenseStatus: LicenseStatusResponse;
+  activeHandsCount?: number;
+  otaStatus?: OtaStatusResponseDto | null;
   onClose: () => void;
   onLicenseActivated?: (result: LicenseVerifyResponseDto) => void;
+  onOtaStatusChange?: (status: OtaStatusResponseDto) => void;
+  onOtaSwapInitiated?: (info: {
+    fromVersion: string;
+    toVersion: string | null;
+    action: 'apply' | 'rollback';
+  }) => void;
 }
 
 interface TabDescriptor {
@@ -60,7 +81,32 @@ const ECOSYSTEM_TABS: readonly TabDescriptor[] = [
   { id: 'isolation_audit', label: 'Isolation & Audit', phase: 'P6' },
   { id: 'hands', label: 'Multi-Kind Hands', phase: 'P5–6' },
   { id: 'commercial', label: 'Pro / Team / Cloud', phase: 'P7' },
+  { id: 'updates_reload', label: 'Updates & Reload', phase: 'OTA' },
 ] as const;
+
+const OTA_CHANNELS: readonly OtaChannel[] = ['stable', 'beta', 'nightly'] as const;
+
+function otaStatePillClass(state: OtaUpdateState): string {
+  switch (state) {
+    case 'staged':
+    case 'applied':
+    case 'up_to_date':
+      return 'eco-pill--emerald';
+    case 'available':
+      return 'eco-pill--jade';
+    case 'deferred_busy':
+    case 'rolled_back':
+      return 'eco-pill--gold';
+    case 'checking':
+    case 'staging':
+    case 'applying':
+      return 'eco-pill--azure';
+    case 'failed':
+      return 'eco-pill--crimson';
+    case 'idle':
+      return 'eco-pill--muted';
+  }
+}
 
 const API_HTTP_METHODS: readonly ApiHttpMethodDto[] = [
   'GET',
@@ -292,8 +338,12 @@ export function EcosystemDrawer({
   daemonClient,
   enclaves,
   licenseStatus,
+  activeHandsCount = 0,
+  otaStatus: externalOtaStatus = null,
   onClose,
   onLicenseActivated,
+  onOtaStatusChange,
+  onOtaSwapInitiated,
 }: EcosystemDrawerProps) {
   const availableEnclaves = useMemo(() => {
     const unique = Array.from(
@@ -394,6 +444,30 @@ export function EcosystemDrawer({
   );
   const [nodeRamDraft, setNodeRamDraft] = useState('16384');
   const [nodeMaxHandsDraft, setNodeMaxHandsDraft] = useState('48');
+
+  // Tab 5: Zero-Disruption OTA & Config Hot-Reload state
+  const [otaStatus, setOtaStatus] = useState<OtaStatusResponseDto | null>(externalOtaStatus);
+  const [otaChannel, setOtaChannel] = useState<OtaChannel>(externalOtaStatus?.channel ?? 'stable');
+  const [otaManifestUrl, setOtaManifestUrl] = useState('');
+  const [otaLoading, setOtaLoading] = useState(false);
+  const [otaActionBusy, setOtaActionBusy] = useState<
+    'check' | 'stage' | 'apply_idle' | 'apply_dry' | 'apply_force' | 'rollback' | 'reload' | null
+  >(null);
+  const [otaError, setOtaError] = useState<string | null>(null);
+  const [otaCheckResult, setOtaCheckResult] = useState<OtaCheckResponseDto | null>(null);
+  const [otaStageResult, setOtaStageResult] = useState<OtaStageResponseDto | null>(null);
+  const [otaApplyResult, setOtaApplyResult] = useState<OtaApplyResponseDto | null>(null);
+  const [otaRollbackResult, setOtaRollbackResult] = useState<OtaRollbackResponseDto | null>(null);
+  const [reloadConfigPath, setReloadConfigPath] = useState('');
+  const [reloadEnclavesDir, setReloadEnclavesDir] = useState('');
+  const [lastConfigReload, setLastConfigReload] = useState<ConfigReloadResponseDto | null>(null);
+
+  useEffect(() => {
+    if (externalOtaStatus) {
+      setOtaStatus(externalOtaStatus);
+      setOtaChannel(externalOtaStatus.channel);
+    }
+  }, [externalOtaStatus]);
 
   const effectiveEnclave = availableEnclaves.includes(selectedEnclave)
     ? selectedEnclave
@@ -564,6 +638,21 @@ export function EcosystemDrawer({
     void runAuditExport({ enclaveOverride: effectiveEnclave });
   }, [open, activeTab, connectionMode, effectiveEnclave, loadIsolationReport, runAuditExport]);
 
+  const loadOtaStatus = useCallback(async () => {
+    setOtaLoading(true);
+    setOtaError(null);
+    try {
+      const status = await daemonClient.getOtaStatus();
+      setOtaStatus(status);
+      setOtaChannel(status.channel);
+      onOtaStatusChange?.(status);
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'Failed to load OTA updater status.');
+    } finally {
+      setOtaLoading(false);
+    }
+  }, [daemonClient, onOtaStatusChange]);
+
   useEffect(() => {
     if (!open || activeTab !== 'commercial') {
       return;
@@ -571,6 +660,13 @@ export function EcosystemDrawer({
     void loadRbacStatus();
     void loadFleetSnapshot();
   }, [open, activeTab, connectionMode, loadRbacStatus, loadFleetSnapshot]);
+
+  useEffect(() => {
+    if (!open || activeTab !== 'updates_reload') {
+      return;
+    }
+    void loadOtaStatus();
+  }, [open, activeTab, connectionMode, loadOtaStatus]);
 
   const handleTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
     let nextIndex: number | null = null;
@@ -603,6 +699,140 @@ export function EcosystemDrawer({
     } else if (activeTab === 'commercial') {
       void loadRbacStatus();
       void loadFleetSnapshot();
+    } else if (activeTab === 'updates_reload') {
+      void loadOtaStatus();
+    }
+  };
+
+  const handleOtaCheck = async () => {
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy('check');
+    setOtaError(null);
+    try {
+      const res = await daemonClient.checkOtaUpdate({
+        channel: otaChannel,
+        manifest_url: otaManifestUrl.trim() || undefined,
+      });
+      setOtaCheckResult(res);
+      const refreshed = res.status ?? (await daemonClient.getOtaStatus());
+      setOtaStatus(refreshed);
+      onOtaStatusChange?.(refreshed);
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'OTA update check failed.');
+    } finally {
+      setOtaActionBusy(null);
+    }
+  };
+
+  const handleOtaStage = async () => {
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy('stage');
+    setOtaError(null);
+    try {
+      const res = await daemonClient.stageOtaUpdate({
+        version: otaCheckResult?.available_version ?? otaStatus?.available_version ?? undefined,
+        artifact_url: otaCheckResult?.artifact_url ?? undefined,
+        sha256: otaCheckResult?.sha256 ?? undefined,
+        signature_b64: otaCheckResult?.signature_b64 ?? undefined,
+        manifest_url: otaManifestUrl.trim() || undefined,
+      });
+      setOtaStageResult(res);
+      const refreshed = res.status ?? (await daemonClient.getOtaStatus());
+      setOtaStatus(refreshed);
+      onOtaStatusChange?.(refreshed);
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'OTA background staging failed.');
+    } finally {
+      setOtaActionBusy(null);
+    }
+  };
+
+  const handleOtaApply = async (mode: 'apply_idle' | 'apply_dry' | 'apply_force') => {
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy(mode);
+    setOtaError(null);
+    try {
+      const res = await daemonClient.applyOtaUpdate({
+        defer_while_busy: mode !== 'apply_force',
+        force: mode === 'apply_force',
+        dry_run: mode === 'apply_dry',
+      });
+      setOtaApplyResult(res);
+      const refreshed = res.status ?? (await daemonClient.getOtaStatus());
+      setOtaStatus(refreshed);
+      onOtaStatusChange?.(refreshed);
+      if (res.restarting && !res.dry_run) {
+        onOtaSwapInitiated?.({
+          fromVersion: res.previous_version,
+          toVersion: res.target_version,
+          action: 'apply',
+        });
+      }
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'OTA apply failed.');
+    } finally {
+      setOtaActionBusy(null);
+    }
+  };
+
+  const handleOtaRollback = async () => {
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy('rollback');
+    setOtaError(null);
+    try {
+      const res = await daemonClient.rollbackOtaUpdate();
+      setOtaRollbackResult(res);
+      const refreshed = res.status ?? (await daemonClient.getOtaStatus());
+      setOtaStatus(refreshed);
+      onOtaStatusChange?.(refreshed);
+      if (res.restarting) {
+        onOtaSwapInitiated?.({
+          fromVersion: res.previous_version,
+          toVersion: res.restored_version,
+          action: 'rollback',
+        });
+      }
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'OTA rollback failed.');
+    } finally {
+      setOtaActionBusy(null);
+    }
+  };
+
+  const handleReloadSystemConfig = async (event?: FormEvent<HTMLFormElement>) => {
+    event?.preventDefault();
+    if (otaActionBusy) {
+      return;
+    }
+    setOtaActionBusy('reload');
+    setOtaError(null);
+    try {
+      const res = await daemonClient.reloadSystemConfig({
+        config_path: reloadConfigPath.trim() || undefined,
+        enclaves_dir: reloadEnclavesDir.trim() || undefined,
+      });
+      setLastConfigReload(res);
+      const refreshed = await daemonClient.getOtaStatus();
+      setOtaStatus({
+        ...refreshed,
+        hot_reloads_count: Math.max(refreshed.hot_reloads_count, res.hot_reloads_count),
+      });
+      onOtaStatusChange?.({
+        ...refreshed,
+        hot_reloads_count: Math.max(refreshed.hot_reloads_count, res.hot_reloads_count),
+      });
+    } catch (err) {
+      setOtaError(err instanceof Error ? err.message : 'Zero-downtime config reload failed.');
+    } finally {
+      setOtaActionBusy(null);
     }
   };
 
@@ -3108,6 +3338,387 @@ export function EcosystemDrawer({
                     </div>
                   )}
                 </form>
+              </section>
+            </div>
+          )}
+
+          {/* ============================================================== */}
+          {/* Tab 5: Zero-Disruption OTA & Hot-Reload Config                  */}
+          {/* ============================================================== */}
+          {activeTab === 'updates_reload' && (
+            <div
+              id="eco-panel-updates_reload"
+              role="tabpanel"
+              aria-labelledby="eco-tab-updates_reload"
+              className="eco-tab-panel"
+            >
+              {otaError && (
+                <div className="validation-banner validation-banner--err" role="alert">
+                  {otaError}
+                </div>
+              )}
+
+              {/* Section 1: Zero-Disruption OTA Updater */}
+              <section className="eco-card" aria-label="Zero-disruption OTA updater">
+                <div className="eco-card-header">
+                  <div>
+                    <h3 className="eco-card-title">Zero-Disruption OTA Updater</h3>
+                    <p className="eco-card-subtitle">
+                      Background download with SHA-256 + Ed25519 signature verification, active-work
+                      busy guard, and instant previous-binary rollback.
+                    </p>
+                  </div>
+                  <div className="eco-inline-group">
+                    <span className="eco-pill eco-pill--azure">
+                      v{otaStatus?.current_version ?? '1.0.1'}
+                    </span>
+                    <span
+                      className={`eco-pill ${otaStatePillClass(otaStatus?.state ?? 'idle')}`}
+                    >
+                      {(otaStatus?.state ?? 'idle').toUpperCase()}
+                    </span>
+                  </div>
+                </div>
+
+                {/* Channel Selector & Check Controls */}
+                <div className="eco-subpanel">
+                  <div className="ota-channel-row">
+                    <div className="eco-field-group">
+                      <span className="eco-field-label">Release Channel</span>
+                      <div className="segmented" role="group" aria-label="OTA release channel">
+                        {OTA_CHANNELS.map((ch) => (
+                          <button
+                            key={ch}
+                            type="button"
+                            className={`segmented-btn ${
+                              otaChannel === ch ? 'segmented-btn--active' : ''
+                            }`}
+                            onClick={() => setOtaChannel(ch)}
+                            aria-pressed={otaChannel === ch}
+                            disabled={otaActionBusy !== null}
+                          >
+                            {ch}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="eco-field-group ota-manifest-field">
+                      <label htmlFor="ota-manifest-url" className="eco-field-label">
+                        Optional Manifest URL Override
+                      </label>
+                      <input
+                        id="ota-manifest-url"
+                        type="text"
+                        className="eco-input"
+                        value={otaManifestUrl}
+                        onChange={(e) => setOtaManifestUrl(e.target.value)}
+                        placeholder="Default signed release channel manifest"
+                        disabled={otaActionBusy !== null}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="eco-form-actions">
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--jade"
+                      onClick={() => void handleOtaCheck()}
+                      disabled={otaActionBusy !== null || otaLoading}
+                    >
+                      {otaActionBusy === 'check' ? 'Checking…' : 'Check for Updates'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--gold"
+                      onClick={() => void handleOtaStage()}
+                      disabled={otaActionBusy !== null || otaLoading}
+                    >
+                      {otaActionBusy === 'stage' ? 'Staging in Background…' : 'Background Stage'}
+                    </button>
+                    {otaStatus?.last_checked_at && (
+                      <span className="eco-meta-label">
+                        Last checked {formatShortTimestamp(otaStatus.last_checked_at)}
+                      </span>
+                    )}
+                  </div>
+
+                  {otaStatus?.available_version && (
+                    <div className="ota-release-banner">
+                      <div className="eco-inline-group">
+                        <span className="eco-pill eco-pill--jade">
+                          UPDATE AVAILABLE · v{otaStatus.available_version}
+                        </span>
+                        <span className="eco-meta-label">Channel: {otaStatus.channel}</span>
+                      </div>
+                      {otaCheckResult?.release_notes && (
+                        <p className="eco-result-summary">{otaCheckResult.release_notes}</p>
+                      )}
+                    </div>
+                  )}
+                </div>
+
+                {/* Staged Artifact Verification (SHA-256 & Ed25519) */}
+                {(otaStatus?.staged_version || otaStageResult) && (
+                  <div className="eco-subpanel ota-staged-box">
+                    <div className="eco-result-header">
+                      <div className="eco-inline-group">
+                        <span className="eco-sub-heading">Staged Binary Artifact</span>
+                        <span className="eco-pill eco-pill--emerald">
+                          v{otaStatus?.staged_version ?? otaStageResult?.staged_version}
+                        </span>
+                      </div>
+                      <div className="eco-inline-group">
+                        <span
+                          className={`eco-pill ${
+                            (otaStatus?.signature_verified ?? otaStageResult?.signature_verified)
+                              ? 'eco-pill--emerald'
+                              : 'eco-pill--gold'
+                          }`}
+                        >
+                          {(otaStatus?.signature_verified ?? otaStageResult?.signature_verified)
+                            ? 'Ed25519 SIGNATURE VERIFIED'
+                            : 'Ed25519 UNVERIFIED'}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="eco-hash-row">
+                      <span className="eco-meta-label">SHA-256:</span>
+                      <button
+                        type="button"
+                        className="eco-hash-badge"
+                        onClick={() =>
+                          void copyText(
+                            otaStatus?.staged_sha256 ?? otaStageResult?.staged_sha256 ?? '',
+                            'SHA-256 digest'
+                          )
+                        }
+                        title="Click to copy full SHA-256 checksum"
+                      >
+                        {truncateHash(
+                          otaStatus?.staged_sha256 ?? otaStageResult?.staged_sha256 ?? null
+                        )}
+                      </button>
+                      {(otaStatus?.staged_path ?? otaStageResult?.staged_path) && (
+                        <code className="eco-preflight-id">
+                          {otaStatus?.staged_path ?? otaStageResult?.staged_path}
+                        </code>
+                      )}
+                    </div>
+                    {otaStageResult?.message && (
+                      <p className="eco-result-summary">{otaStageResult.message}</p>
+                    )}
+                  </div>
+                )}
+
+                {/* Active Work Busy Guard */}
+                <div
+                  className={`ota-busy-guard ${
+                    (otaStatus?.busy_sessions ?? 0) > 0
+                      ? 'ota-busy-guard--active'
+                      : 'ota-busy-guard--idle'
+                  }`}
+                >
+                  <div className="eco-result-header">
+                    <div className="eco-inline-group">
+                      <span className="eco-sub-heading">Active Work Busy Guard</span>
+                      <span
+                        className={`eco-pill ${
+                          (otaStatus?.busy_sessions ?? 0) > 0
+                            ? 'eco-pill--gold'
+                            : 'eco-pill--emerald'
+                        }`}
+                      >
+                        {otaStatus?.busy_sessions ?? 0} BUSY SESSION(S)
+                      </span>
+                      {otaStatus?.deferred_apply && (
+                        <span className="eco-pill eco-pill--violet">DEFERRED UNTIL IDLE</span>
+                      )}
+                    </div>
+                  </div>
+                  <p className="eco-result-summary">
+                    {(otaStatus?.busy_sessions ?? 0) > 0
+                      ? (otaStatus?.busy_reason ??
+                        'Active Hands, Focus Takeover, or Watch tasks are running. "Apply on Idle" defers binary swap until all sessions settle.')
+                      : 'No busy sessions blocking swap. Safe to apply staged update immediately with seamless Desk auto-reconnect.'}
+                  </p>
+
+                  <div className="eco-form-actions">
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--jade"
+                      onClick={() => void handleOtaApply('apply_idle')}
+                      disabled={otaActionBusy !== null}
+                      title="Defers hot-swap automatically if active sessions or Takeover are in progress"
+                    >
+                      {otaActionBusy === 'apply_idle' ? 'Applying…' : 'Apply on Idle'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs"
+                      onClick={() => void handleOtaApply('apply_dry')}
+                      disabled={otaActionBusy !== null}
+                    >
+                      {otaActionBusy === 'apply_dry' ? 'Checking…' : 'Dry Run'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs btn--danger-subtle"
+                      onClick={() => void handleOtaApply('apply_force')}
+                      disabled={otaActionBusy !== null}
+                      title="Bypass Active Work Busy Guard and swap immediately (Desk reconnects automatically)"
+                    >
+                      {otaActionBusy === 'apply_force' ? 'Force Swapping…' : 'Force Apply'}
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn--xs"
+                      onClick={() => void handleOtaRollback()}
+                      disabled={otaActionBusy !== null || !otaStatus?.rollback_available}
+                      title={
+                        otaStatus?.previous_binary_path
+                          ? `Restore ${otaStatus.previous_binary_path}`
+                          : 'No previous binary backup available'
+                      }
+                    >
+                      {otaActionBusy === 'rollback'
+                        ? 'Rolling Back…'
+                        : 'Rollback Previous Binary'}
+                    </button>
+                  </div>
+
+                  {otaStatus?.previous_binary_path && (
+                    <div className="eco-hash-row">
+                      <span className="eco-meta-label">Rollback backup:</span>
+                      <code className="eco-preflight-id">{otaStatus.previous_binary_path}</code>
+                    </div>
+                  )}
+
+                  {otaApplyResult && (
+                    <div
+                      className={`validation-banner ${
+                        otaApplyResult.deferred ? 'validation-banner--warn' : 'validation-banner--ok'
+                      }`}
+                      role="status"
+                    >
+                      {otaApplyResult.message}
+                    </div>
+                  )}
+
+                  {otaRollbackResult && (
+                    <div className="validation-banner validation-banner--ok" role="status">
+                      {otaRollbackResult.message}
+                    </div>
+                  )}
+
+                  {otaStatus?.last_error && (
+                    <div className="validation-banner validation-banner--err" role="alert">
+                      OTA Error: {otaStatus.last_error}
+                    </div>
+                  )}
+                </div>
+              </section>
+
+              {/* Section 2: Zero-Downtime Hot-Reload Config */}
+              <section className="eco-card" aria-label="Zero-downtime config hot-reload">
+                <div className="eco-card-header">
+                  <div>
+                    <h3 className="eco-card-title">Hot-Reload Config (Zero Downtime)</h3>
+                    <p className="eco-card-subtitle">
+                      Reload <code>config.toml</code> and Enclave policies live without restarting{' '}
+                      <code>sahasrad</code> or dropping any active Browser / CLI Hands.
+                    </p>
+                  </div>
+                  <div className="eco-inline-group">
+                    <span className="eco-pill eco-pill--jade">
+                      HOT RELOADS: {otaStatus?.hot_reloads_count ?? 0}
+                    </span>
+                    <span className="eco-pill eco-pill--emerald">
+                      PRESERVED HANDS: {lastConfigReload?.preserved_hands ?? activeHandsCount}
+                    </span>
+                  </div>
+                </div>
+
+                <form
+                  className="eco-subpanel eco-form"
+                  onSubmit={(event) => void handleReloadSystemConfig(event)}
+                >
+                  <div className="eco-kv-grid">
+                    <div className="eco-field-group">
+                      <label htmlFor="ota-config-path" className="eco-field-label">
+                        Optional Config Path Override
+                      </label>
+                      <input
+                        id="ota-config-path"
+                        type="text"
+                        className="eco-input"
+                        value={reloadConfigPath}
+                        onChange={(e) => setReloadConfigPath(e.target.value)}
+                        placeholder="~/.sahasra/config.toml (default)"
+                        disabled={otaActionBusy !== null}
+                      />
+                    </div>
+                    <div className="eco-field-group">
+                      <label htmlFor="ota-enclaves-dir" className="eco-field-label">
+                        Optional Enclaves Directory Override
+                      </label>
+                      <input
+                        id="ota-enclaves-dir"
+                        type="text"
+                        className="eco-input"
+                        value={reloadEnclavesDir}
+                        onChange={(e) => setReloadEnclavesDir(e.target.value)}
+                        placeholder="~/.sahasra/enclaves (default)"
+                        disabled={otaActionBusy !== null}
+                      />
+                    </div>
+                  </div>
+
+                  <div className="eco-form-actions">
+                    <button
+                      type="submit"
+                      className="btn btn--xs btn--gold"
+                      disabled={otaActionBusy !== null}
+                    >
+                      {otaActionBusy === 'reload'
+                        ? 'Hot-Reloading Config…'
+                        : 'Hot-Reload Config (Zero Downtime)'}
+                    </button>
+                  </div>
+                </form>
+
+                {lastConfigReload && (
+                  <div className="eco-result-box" role="status">
+                    <div className="eco-result-header">
+                      <div className="eco-inline-group">
+                        <span className="eco-pill eco-pill--emerald">ZERO DOWNTIME</span>
+                        <span className="eco-pill eco-pill--jade">
+                          Reload #{lastConfigReload.hot_reloads_count}
+                        </span>
+                        <span className="eco-pill eco-pill--azure">
+                          {lastConfigReload.preserved_hands} Hands preserved
+                        </span>
+                        <span className="eco-pill eco-pill--muted">
+                          {lastConfigReload.enclaves_reloaded} Enclaves reloaded
+                        </span>
+                      </div>
+                      <span className="eco-meta-label">
+                        {formatShortTimestamp(lastConfigReload.reloaded_at)}
+                      </span>
+                    </div>
+                    <p className="eco-result-summary">{lastConfigReload.message}</p>
+                    {lastConfigReload.changed_keys.length > 0 && (
+                      <div className="eco-chip-wrap">
+                        {lastConfigReload.changed_keys.map((key) => (
+                          <span key={key} className="eco-perm-chip">
+                            {key}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </section>
             </div>
           )}

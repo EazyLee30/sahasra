@@ -6723,3 +6723,502 @@ button {
     grid-column: span 1;
   }
 }
+
+/* ============================================================================
+   Wave E: Hot-Swap Reconnect Pill, Update Indicator, Watch & Order & OTA Panel
+   ============================================================================ */
+
+.status-pill--hotswap {
+  border-color: var(--jade-border);
+  background: linear-gradient(90deg, rgba(19, 38, 41, 0.85), rgba(58, 45, 19, 0.55));
+  color: var(--jade);
+}
+
+.hotswap-toast-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--jade-border);
+  background: rgba(19, 38, 41, 0.72);
+  color: var(--emerald);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 500;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.hotswap-toast-pill:hover {
+  border-color: var(--jade);
+  background: rgba(24, 49, 53, 0.88);
+}
+
+.hotswap-toast-dismiss {
+  opacity: 0.7;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.ota-update-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--jade-border);
+  background: var(--jade-soft);
+  color: var(--jade);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.ota-update-pill:hover {
+  border-color: var(--jade);
+  background: rgba(88, 199, 188, 0.24);
+}
+
+.ota-update-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--jade);
+  box-shadow: 0 0 8px rgba(88, 199, 188, 0.75);
+}
+
+.validation-banner--warn {
+  border-color: var(--gold-border);
+  background: rgba(58, 45, 19, 0.45);
+  color: var(--gold-bright);
+}
+
+.btn--crimson {
+  border-color: rgba(228, 104, 118, 0.6);
+  background: rgba(228, 104, 118, 0.18);
+  color: #ffb3bc;
+}
+
+.btn--crimson:hover:not(:disabled) {
+  border-color: var(--crimson);
+  background: rgba(228, 104, 118, 0.3);
+}
+
+.btn--danger-subtle {
+  border-color: rgba(228, 104, 118, 0.38);
+  color: #f3a1ab;
+}
+
+.btn--danger-subtle:hover:not(:disabled) {
+  border-color: var(--crimson);
+  background: rgba(228, 104, 118, 0.14);
+}
+
+/* Watch & Order Drawer */
+.watch-drawer-panel {
+  width: min(860px, 95vw);
+}
+
+.watch-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.watch-safety-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--gold-border);
+  background: linear-gradient(135deg, rgba(58, 45, 19, 0.34), rgba(19, 23, 32, 0.9));
+}
+
+.watch-safety-badge {
+  align-self: flex-start;
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px solid var(--gold-border);
+  background: var(--gold-soft);
+  color: var(--gold-bright);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.watch-safety-copy {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+.watch-safety-copy code {
+  padding: 1px 4px;
+  border-radius: 3px;
+  background: rgba(11, 13, 17, 0.7);
+  color: var(--gold-bright);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+}
+
+.watch-summary-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .watch-summary-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.watch-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-viewport);
+}
+
+.watch-summary-num {
+  font-family: var(--font-mono);
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-summary-num--alert {
+  color: var(--gold-bright);
+}
+
+.watch-summary-num--ok {
+  color: var(--emerald);
+}
+
+.watch-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 9px;
+}
+
+.watch-form-span-2 {
+  grid-column: span 2;
+}
+
+.watch-align-end {
+  justify-content: flex-end;
+  padding-bottom: 6px;
+}
+
+@media (max-width: 600px) {
+  .watch-form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .watch-form-span-2 {
+    grid-column: span 1;
+  }
+}
+
+.watch-profile-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .watch-profile-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.watch-profile-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-viewport);
+  text-align: left;
+  transition: border-color 140ms ease, background 140ms ease;
+}
+
+.watch-profile-card strong {
+  font-size: 11.5px;
+  color: var(--text-primary);
+}
+
+.watch-profile-card span {
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.watch-profile-card:hover:not(:disabled) {
+  border-color: var(--border-strong);
+}
+
+.watch-profile-card--active {
+  border-color: var(--jade);
+  background: rgba(19, 38, 41, 0.55);
+}
+
+.watch-profile-card--active strong {
+  color: var(--jade);
+}
+
+.watch-trigger-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.watch-preset-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.watch-hybrid-panel {
+  border-color: var(--jade-border);
+  background: rgba(16, 30, 36, 0.52);
+}
+
+.watch-submit-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.watch-handoff-pledge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--gold-bright);
+  padding: 2px 7px;
+  border-radius: 4px;
+  border: 1px dashed var(--gold-border);
+  background: rgba(58, 45, 19, 0.25);
+}
+
+/* Watch Task Cards */
+.watch-task-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.watch-task-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 12px 13px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-viewport);
+}
+
+.watch-task-card--payment {
+  border-color: var(--gold-border);
+  background: linear-gradient(180deg, rgba(58, 45, 19, 0.28), rgba(13, 17, 24, 0.96));
+}
+
+.watch-task-card--verify {
+  border-color: rgba(228, 104, 118, 0.55);
+  background: linear-gradient(180deg, rgba(64, 21, 28, 0.3), rgba(13, 17, 24, 0.96));
+}
+
+.watch-task-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.watch-task-name {
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.watch-task-url {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-telemetry-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 7px;
+}
+
+@media (max-width: 640px) {
+  .watch-telemetry-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.watch-metric-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: rgba(17, 21, 29, 0.85);
+}
+
+.watch-metric-cell--turbo {
+  border-color: rgba(124, 217, 146, 0.5);
+  background: rgba(24, 52, 39, 0.42);
+}
+
+.watch-metric-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.watch-sub20-tag {
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(124, 217, 146, 0.22);
+  border: 1px solid rgba(124, 217, 146, 0.55);
+  color: var(--emerald);
+  font-size: 9.5px;
+  font-weight: 700;
+}
+
+.watch-handoff-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+
+.watch-checkout-chip {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.watch-task-note {
+  margin: 0;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.watch-task-error {
+  margin: 0;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: #ffb3bc;
+}
+
+.watch-task-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.watch-task-timestamps {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
+.watch-task-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.watch-takeover-cta {
+  font-weight: 600;
+}
+
+.watch-note-input {
+  width: 156px;
+  padding: 4px 7px;
+  font-size: 11px;
+}
+
+/* OTA & Hot-Reload Tab */
+.ota-channel-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.ota-manifest-field {
+  flex: 1 1 240px;
+}
+
+.ota-release-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--jade-border);
+  background: rgba(19, 38, 41, 0.48);
+}
+
+.ota-staged-box {
+  border-color: rgba(124, 217, 146, 0.4);
+  background: rgba(20, 42, 34, 0.34);
+}
+
+.ota-busy-guard {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-default);
+  background: var(--bg-viewport);
+}
+
+.ota-busy-guard--active {
+  border-color: var(--gold-border);
+  background: rgba(58, 45, 19, 0.22);
+}
+
+.ota-busy-guard--idle {
+  border-color: rgba(124, 217, 146, 0.36);
+  background: rgba(20, 42, 34, 0.24);
+}
