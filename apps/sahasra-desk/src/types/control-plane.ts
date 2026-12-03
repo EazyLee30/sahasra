@@ -298,6 +298,7 @@ export type DaemonEventCategory =
   | 'proxy'
   | 'engine'
   | 'schedule'
+  | 'script'
   | 'system';
 
 export type DaemonEventLevel = 'info' | 'warn' | 'error';
@@ -959,7 +960,8 @@ export interface FleetSnapshotDto {
 export type ScheduleExecutionProfile =
   | 'standard_browser'
   | 'turbo_browser'
-  | 'hybrid_protocol';
+  | 'hybrid_protocol'
+  | 'script_pipeline';
 
 export type ScheduleTaskState =
   | 'scheduled'
@@ -1032,6 +1034,9 @@ export interface CreateScheduleRequestDto {
   pre_payment_actions?: SchedulePrePaymentAction[];
   handoff_mode?: ScheduleHandoffMode;
   notify_desktop?: boolean;
+  script_name?: string | null;
+  script_pipeline?: Record<string, unknown> | null;
+  script_vars?: Record<string, string>;
 }
 
 export interface ScheduleTaskSummaryDto {
@@ -1061,6 +1066,7 @@ export interface ScheduleTaskSummaryDto {
   trigger?: ScheduleTrigger;
   handoff_mode?: ScheduleHandoffMode;
   notify_desktop?: boolean;
+  script_name?: string | null;
 }
 
 export interface CompleteScheduleRequestDto {
@@ -1093,6 +1099,26 @@ export type OtaUpdateState =
   | 'rolled_back'
   | 'failed';
 
+export interface OtaRecoverySummaryDto {
+  recovered: boolean;
+  from_version: string;
+  to_version: string;
+  hands_restored: number;
+  hands_failed: number;
+  schedules_restored: number;
+  recovered_at: string | null;
+}
+
+export interface OtaAutoPolicyDto {
+  enabled: boolean;
+  check_interval_secs: number;
+  auto_stage: boolean;
+  auto_apply_when_idle: boolean;
+  channel: OtaChannel;
+  manifest_url: string | null;
+  require_ed25519_signature: boolean;
+}
+
 export interface OtaStatusResponseDto {
   current_version: string;
   channel: OtaChannel;
@@ -1110,6 +1136,7 @@ export interface OtaStatusResponseDto {
   last_checked_at: string | null;
   last_error: string | null;
   hot_reloads_count: number;
+  last_recovery?: OtaRecoverySummaryDto | null;
 }
 
 export interface OtaCheckRequestDto {
@@ -1191,8 +1218,100 @@ export interface ConfigReloadResponseDto {
   hot_reloads_count: number;
   preserved_hands: number;
   enclaves_reloaded: number;
+  scripts_loaded?: number;
   changed_keys: string[];
   config_path: string | null;
   reloaded_at: string;
   message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Wave F Zero-Browser Script Engine & Hot-Reload Pipeline DTOs (`/v1/scripts*`, `/v1/hands/script/run`)
+// ---------------------------------------------------------------------------
+
+export type ScriptKind = 'protocol_pipeline' | 'python' | 'bun' | 'node' | 'shell';
+
+export type ScriptSource = 'builtin' | 'user';
+
+export type ScriptHandoffAction = 'done' | 'handoff_payment' | 'halt_verification' | 'retry';
+
+export interface ScriptSummaryDto {
+  name: string;
+  kind: ScriptKind;
+  description: string;
+  source: ScriptSource;
+  path: string | null;
+  hot_reloaded: boolean;
+  updated_at: string;
+  tags: string[];
+}
+
+export interface ScriptRecordDto {
+  name: string;
+  kind: ScriptKind;
+  description: string;
+  source: ScriptSource;
+  path: string | null;
+  content: string | null;
+  pipeline: Record<string, unknown> | null;
+  tags: string[];
+  updated_at: string;
+}
+
+export interface SaveScriptRequestDto {
+  name: string;
+  kind: ScriptKind;
+  description?: string;
+  content?: string | null;
+  pipeline?: Record<string, unknown> | null;
+  tags?: string[];
+}
+
+export interface DeleteScriptResponseDto {
+  name: string;
+  deleted: boolean;
+}
+
+export interface ScriptRunRequestDto {
+  script_name?: string;
+  kind?: ScriptKind;
+  content?: string;
+  pipeline?: Record<string, unknown>;
+  enclave?: string;
+  source_hand_id?: string;
+  vars?: Record<string, string>;
+  timeout_ms?: number;
+  materialize_browser_on_handoff?: boolean;
+  notify_desktop?: boolean;
+}
+
+export interface ScriptStepResultDto {
+  name: string;
+  method: string;
+  url: string;
+  status_code: number | null;
+  latency_ms: number;
+  extracted_keys: string[];
+  error: string | null;
+}
+
+export interface ScriptRunResultDto {
+  run_id: string;
+  script_name: string | null;
+  kind: ScriptKind;
+  enclave: string;
+  ok: boolean;
+  browser_launched: boolean;
+  hand_id: string | null;
+  takeover_token: string | null;
+  handoff_action: ScriptHandoffAction;
+  checkout_url: string | null;
+  order_id: string | null;
+  extracted_vars: Record<string, string>;
+  steps: ScriptStepResultDto[];
+  stdout: string;
+  stderr: string;
+  exit_code: number | null;
+  total_latency_ms: number;
+  error: string | null;
 }

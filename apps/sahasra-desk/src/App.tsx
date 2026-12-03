@@ -6,6 +6,7 @@ import { EngineProxyDrawer } from './components/EngineProxyDrawer';
 import { EventTimeline } from './components/EventTimeline';
 import { HeaderBar } from './components/HeaderBar';
 import { MultiCursorBar } from './components/MultiCursorBar';
+import { ScriptStudioDrawer } from './components/ScriptStudioDrawer';
 import { SwarmGrid, type HandFilter } from './components/SwarmGrid';
 import { SwarmLauncherModal } from './components/SwarmLauncherModal';
 import { TakeoverModal } from './components/TakeoverModal';
@@ -21,7 +22,9 @@ import {
   INITIAL_DEMO_MULTI_CURSOR_GROUP,
   INITIAL_DEMO_OTA_STATUS,
   INITIAL_DEMO_SCHEDULES,
+  INITIAL_DEMO_SCRIPTS,
   INITIAL_DEMO_SWARM_RUN,
+  scriptRecordToSummary,
 } from './data/demo-fixtures';
 import {
   createDaemonClient,
@@ -59,6 +62,8 @@ import type {
   ScheduleTaskSummaryDto,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
+  ScriptRunResultDto,
+  ScriptSummaryDto,
   SwarmRunDto,
   SwarmRunRequestDto,
 } from './types/control-plane';
@@ -151,9 +156,13 @@ export function App() {
   const [ecosystemDrawerOpen, setEcosystemDrawerOpen] = useState(false);
   const [ecosystemInitialTab, setEcosystemInitialTab] = useState<EcosystemTabId>('engines');
   const [watchOrderDrawerOpen, setWatchOrderDrawerOpen] = useState(false);
+  const [scriptStudioDrawerOpen, setScriptStudioDrawerOpen] = useState(false);
   const [schedules, setSchedules] = useState<ScheduleTaskSummaryDto[]>(() => [
     ...INITIAL_DEMO_SCHEDULES,
   ]);
+  const [scripts, setScripts] = useState<ScriptSummaryDto[]>(() =>
+    INITIAL_DEMO_SCRIPTS.map((script) => scriptRecordToSummary(script))
+  );
   const [watchBusy, setWatchBusy] = useState(false);
   const [otaStatus, setOtaStatus] = useState<OtaStatusResponseDto | null>(INITIAL_DEMO_OTA_STATUS);
   const [hotSwapReconnecting, setHotSwapReconnecting] = useState(false);
@@ -307,13 +316,14 @@ export function App() {
           ? snapshot.hands
           : handsRef.current;
       const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
-      const [runsResult, proxiesResult, governorResult, schedulesResult, otaResult] =
+      const [runsResult, proxiesResult, governorResult, schedulesResult, otaResult, scriptsResult] =
         await Promise.allSettled([
           daemonClient.listDagRuns(),
           daemonClient.listEnclaveProxyStatuses(trackedEnclaves),
           daemonClient.getGovernorStatus(effectiveHands),
           daemonClient.listSchedules(),
           daemonClient.getOtaStatus(),
+          daemonClient.listScripts(),
         ]);
       if (runsResult.status === 'fulfilled') {
         setDagRuns(runsResult.value);
@@ -329,6 +339,9 @@ export function App() {
       }
       if (otaResult.status === 'fulfilled') {
         setOtaStatus(otaResult.value);
+      }
+      if (scriptsResult.status === 'fulfilled') {
+        setScripts(scriptsResult.value);
       }
     },
     [daemonClient]
@@ -1212,10 +1225,77 @@ export function App() {
     [handleTakeover]
   );
 
+  const handleRefreshScripts = useCallback(async () => {
+    const list = await daemonClient.listScripts();
+    setScripts(list);
+  }, [daemonClient]);
+
   const handleOpenWatchOrderDrawer = useCallback(() => {
     setWatchOrderDrawerOpen(true);
     void handleRefreshSchedules();
-  }, [handleRefreshSchedules]);
+    void handleRefreshScripts();
+  }, [handleRefreshSchedules, handleRefreshScripts]);
+
+  const handleOpenScriptStudioDrawer = useCallback(() => {
+    setScriptStudioDrawerOpen(true);
+    void handleRefreshScripts();
+  }, [handleRefreshScripts]);
+
+  const handleTakeoverScriptHand = useCallback(
+    async (result: ScriptRunResultDto) => {
+      const targetHandId = result.hand_id ?? 'h3';
+      const existing = handsRef.current.find((h) => h.hand_id === targetHandId);
+      const isVerify = result.handoff_action === 'halt_verification';
+      const label = result.script_name ?? `Script ${result.run_id}`;
+      const reason = isVerify
+        ? `Human verification required for script "${label}" (never bypasses CAPTCHAs)`
+        : `Human payment handoff for script "${label}"${result.order_id ? ` (${result.order_id})` : ''} — never auto-pays`;
+
+      if (!existing) {
+        const synthesized: HandSummary = {
+          hand_id: targetHandId,
+          uuid: `script-hand-${targetHandId}`,
+          name: label,
+          enclave: result.enclave,
+          kind: 'browser',
+          engine_mode: 'full',
+          interaction_mode: 'takeover',
+          policy: 'supervised',
+          state: 'Paused',
+          pause_reason: 'Takeover',
+          url: result.checkout_url ?? 'https://shop.example.com/checkout',
+          title: label,
+          rss_mb: 164,
+          snapshot_rev: 1,
+          takeover_reason: reason,
+          takeover_category: isVerify ? 'captcha' : 'payment',
+          takeover_token: result.takeover_token ?? `tk_script_${result.run_id}`,
+          agent_queue_depth: 1,
+          updated_at: new Date().toISOString(),
+        };
+        handsRef.current = [synthesized, ...handsRef.current];
+        setHands((prev) => [synthesized, ...prev]);
+      } else {
+        setHands((prev) =>
+          prev.map((h) =>
+            h.hand_id === targetHandId
+              ? {
+                  ...h,
+                  url: result.checkout_url ?? h.url,
+                  takeover_reason: reason,
+                  takeover_category: isVerify ? 'captcha' : 'payment',
+                  takeover_token: result.takeover_token ?? h.takeover_token,
+                }
+              : h
+          )
+        );
+      }
+
+      setScriptStudioDrawerOpen(false);
+      await handleTakeover(targetHandId);
+    },
+    [handleTakeover]
+  );
 
   const handleOpenEcosystemDrawer = useCallback((tab: EcosystemTabId = 'engines') => {
     setEcosystemInitialTab(tab);
@@ -1251,6 +1331,11 @@ export function App() {
       }
 
       if (event.key === 'Escape') {
+        if (scriptStudioDrawerOpen) {
+          event.preventDefault();
+          setScriptStudioDrawerOpen(false);
+          return;
+        }
         if (watchOrderDrawerOpen) {
           event.preventDefault();
           setWatchOrderDrawerOpen(false);
@@ -1296,6 +1381,7 @@ export function App() {
 
       if (
         event.key.toLowerCase() === 'e' &&
+        !scriptStudioDrawerOpen &&
         !watchOrderDrawerOpen &&
         !ecosystemDrawerOpen &&
         !dagDrawerOpen &&
@@ -1311,6 +1397,7 @@ export function App() {
       }
 
       if (
+        scriptStudioDrawerOpen ||
         watchOrderDrawerOpen ||
         ecosystemDrawerOpen ||
         dagDrawerOpen ||
@@ -1380,6 +1467,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    scriptStudioDrawerOpen,
     watchOrderDrawerOpen,
     ecosystemDrawerOpen,
     dagDrawerOpen,
@@ -1413,6 +1501,7 @@ export function App() {
         activeProxyCount={activeProxyCount}
         watchActionCount={watchActionCount}
         watchActiveCount={watchActiveCount}
+        scriptsCount={scripts.length}
         hotSwapReconnecting={hotSwapReconnecting}
         hotSwapNotice={hotSwapNotice}
         otaUpdateAvailableVersion={otaUpdateAvailableVersion}
@@ -1439,6 +1528,7 @@ export function App() {
         onOpenEngineProxyDrawer={handleOpenEngineProxyDrawer}
         onOpenEcosystemDrawer={() => handleOpenEcosystemDrawer('engines')}
         onOpenWatchOrderDrawer={handleOpenWatchOrderDrawer}
+        onOpenScriptStudioDrawer={handleOpenScriptStudioDrawer}
         onOpenUpdatesTab={() => handleOpenEcosystemDrawer('updates_reload')}
         onOpenGovernor={handleOpenEngineProxyDrawer}
       />
@@ -1610,6 +1700,7 @@ export function App() {
       <WatchOrderDrawer
         open={watchOrderDrawerOpen}
         schedules={schedules}
+        scripts={scripts}
         enclaves={trackedEnclaves}
         connectionMode={connectionMode}
         busy={watchBusy}
@@ -1620,6 +1711,18 @@ export function App() {
         onCompleteSchedule={handleCompleteSchedule}
         onCancelSchedule={handleCancelSchedule}
         onTakeoverScheduleHand={handleTakeoverScheduleHand}
+      />
+
+      <ScriptStudioDrawer
+        open={scriptStudioDrawerOpen}
+        scripts={scripts}
+        hands={hands}
+        enclaves={trackedEnclaves}
+        connectionMode={connectionMode}
+        daemonClient={daemonClient}
+        onClose={() => setScriptStudioDrawerOpen(false)}
+        onScriptsChanged={setScripts}
+        onTakeoverScriptHand={handleTakeoverScriptHand}
       />
 
       <EngineProxyDrawer

@@ -8,12 +8,18 @@ import {
   fetchLiveDaemonSnapshot,
   normalizeCancelScheduleResponse,
   normalizeConfigReloadResponse,
+  normalizeDeleteScriptResponse,
   normalizeOtaApplyResponse,
+  normalizeOtaAutoPolicy,
   normalizeOtaCheckResponse,
   normalizeOtaRollbackResponse,
   normalizeOtaStageResponse,
   normalizeOtaStatusResponse,
+  normalizeScheduleExecutionProfile,
   normalizeScheduleTaskSummary,
+  normalizeScriptRecord,
+  normalizeScriptRunResult,
+  normalizeScriptSummary,
 } from './daemon-client';
 import {
   EDITION_CATALOG,
@@ -4902,5 +4908,706 @@ describe('DaemonControlClient — Wave E Zero-Disruption OTA & Config Hot-Reload
     failNext = true;
     const fallbackStatus = await client.getOtaStatus();
     expect(fallbackStatus.current_version).toBe('1.0.1');
+  });
+});
+
+describe('DaemonControlClient — Wave F Zero-Browser Script Studio, Auto-OTA Policy & Extended Normalizers', () => {
+  test('normalizes ScriptSummary, ScriptRecord, DeleteScriptResponse, ScriptRunResult, OtaAutoPolicy, OtaStatus.last_recovery, ConfigReload.scripts_loaded, and script_pipeline schedule profile', () => {
+    const summary = normalizeScriptSummary({
+      name: 'builtin-order-pipeline',
+      kind: 'protocol_pipeline',
+      description: 'Zero-browser order flow',
+      source: 'builtin',
+      path: 'builtin://order.json',
+      hot_reloaded: false,
+      updated_at: '2026-12-03T08:00:00Z',
+      tags: ['zero-browser', 'commerce'],
+    });
+    expect(summary).not.toBeNull();
+    expect(summary?.kind).toBe('protocol_pipeline');
+    expect(summary?.source).toBe('builtin');
+    expect(summary?.tags).toEqual(['zero-browser', 'commerce']);
+
+    const record = normalizeScriptRecord({
+      name: 'custom-probe',
+      kind: 'bun',
+      description: 'Bun HTTP probe',
+      source: 'user',
+      path: '~/.sahasra/scripts/custom-probe.ts',
+      content: 'console.log("ok")',
+      pipeline: null,
+      tags: ['zero-browser'],
+      updated_at: '2026-12-03T08:05:00Z',
+    });
+    expect(record?.kind).toBe('bun');
+    expect(record?.content).toBe('console.log("ok")');
+    expect(record?.pipeline).toBeNull();
+
+    expect(normalizeDeleteScriptResponse({ name: 'custom-probe', deleted: true }, 'fallback')).toEqual(
+      { name: 'custom-probe', deleted: true }
+    );
+
+    const run = normalizeScriptRunResult({
+      run_id: 'srun_42',
+      script_name: 'builtin-order-pipeline',
+      kind: 'protocol_pipeline',
+      enclave: 'shop',
+      ok: true,
+      browser_launched: true,
+      hand_id: 'h3',
+      takeover_token: 'tk_pay_42',
+      handoff_action: 'handoff_payment',
+      checkout_url: 'https://shop.example/pay/42',
+      order_id: 'ORD-42',
+      extracted_vars: { order_id: 'ORD-42', total: 99 },
+      steps: [
+        {
+          name: 'probe',
+          method: 'get',
+          url: 'https://shop.example/api/stock',
+          status_code: 200,
+          latency_ms: 6,
+          extracted_keys: ['in_stock'],
+          error: null,
+        },
+      ],
+      stdout: '',
+      stderr: '',
+      exit_code: 0,
+      total_latency_ms: 11,
+      error: null,
+    });
+    expect(run).not.toBeNull();
+    expect(run?.handoff_action).toBe('handoff_payment');
+    expect(run?.browser_launched).toBe(true);
+    expect(run?.extracted_vars).toEqual({ order_id: 'ORD-42', total: '99' });
+    expect(run?.steps).toHaveLength(1);
+    expect(run?.steps[0]?.method).toBe('GET');
+
+    const policy = normalizeOtaAutoPolicy({
+      enabled: true,
+      check_interval_secs: 1800,
+      auto_stage: true,
+      auto_apply_when_idle: false,
+      channel: 'BETA',
+      manifest_url: 'https://releases.sahasra.dev/manifest.json',
+      require_ed25519_signature: true,
+    });
+    expect(policy).toEqual({
+      enabled: true,
+      check_interval_secs: 1800,
+      auto_stage: true,
+      auto_apply_when_idle: false,
+      channel: 'beta',
+      manifest_url: 'https://releases.sahasra.dev/manifest.json',
+      require_ed25519_signature: true,
+    });
+
+    // OtaStatusResponse preserves last_recovery
+    const otaWithRecovery = normalizeOtaStatusResponse({
+      current_version: '1.1.0',
+      channel: 'stable',
+      state: 'up_to_date',
+      hot_reloads_count: 3,
+      last_recovery: {
+        recovered: true,
+        from_version: '1.0.1',
+        to_version: '1.1.0',
+        hands_restored: 6,
+        hands_failed: 0,
+        schedules_restored: 2,
+        recovered_at: '2026-12-03T08:10:00Z',
+      },
+    });
+    expect(otaWithRecovery?.last_recovery).toEqual({
+      recovered: true,
+      from_version: '1.0.1',
+      to_version: '1.1.0',
+      hands_restored: 6,
+      hands_failed: 0,
+      schedules_restored: 2,
+      recovered_at: '2026-12-03T08:10:00Z',
+    });
+
+    const otaNullRecovery = normalizeOtaStatusResponse({
+      current_version: '1.1.0',
+      last_recovery: null,
+    });
+    expect(otaNullRecovery?.last_recovery).toBeNull();
+
+    // ConfigReloadResponse preserves scripts_loaded
+    const reload = normalizeConfigReloadResponse(
+      {
+        reloaded: true,
+        zero_downtime: true,
+        hot_reloads_count: 4,
+        preserved_hands: 8,
+        enclaves_reloaded: 4,
+        scripts_loaded: 5,
+        changed_keys: ['scripts.hot_reload'],
+      },
+      1
+    );
+    expect(reload?.scripts_loaded).toBe(5);
+
+    // 4th schedule execution profile: script_pipeline
+    expect(normalizeScheduleExecutionProfile('script_pipeline')).toBe('script_pipeline');
+    const sched = normalizeScheduleTaskSummary({
+      id: 'sched_sp_1',
+      name: 'Zero-Browser Drop',
+      enclave: 'shop',
+      url: 'https://shop.example/item',
+      state: 'watching',
+      execution_profile: 'script_pipeline',
+      script_name: 'builtin-order-pipeline',
+    });
+    expect(sched?.execution_profile).toBe('script_pipeline');
+    expect(sched?.script_name).toBe('builtin-order-pipeline');
+  });
+
+  test('demo mode lists 3 builtin scripts, saves/hot-reloads user script, runs zero-browser & payment-handoff flows, deletes user script, updates OTA policy, and arms script_pipeline schedules', async () => {
+    const client = createDaemonClient();
+
+    const scripts = await client.listScripts();
+    expect(scripts.map((s) => s.name)).toEqual([
+      'builtin-order-pipeline',
+      'builtin-restock-probe',
+      'builtin-webhook-monitor',
+    ]);
+
+    const builtin = await client.getScript('builtin-order-pipeline');
+    expect(builtin?.kind).toBe('protocol_pipeline');
+    expect(builtin?.pipeline).not.toBeNull();
+
+    // Reject path traversal script names
+    let invalidNameErr: Error | null = null;
+    try {
+      await client.saveScript({ name: '../evil', kind: 'python', content: 'print(1)' });
+    } catch (err) {
+      invalidNameErr = err as Error;
+    }
+    expect(invalidNameErr?.message).toContain('Invalid script name');
+
+    // Hot-reload save new user script
+    const saved = await client.saveScript({
+      name: 'user-stock-checker',
+      kind: 'protocol_pipeline',
+      description: 'Custom zero-browser checker',
+      pipeline: {
+        steps: [
+          {
+            name: 'check',
+            method: 'GET',
+            url: 'https://shop.example.com/api/stock?sku={{sku}}',
+            extract_json: { in_stock: 'in_stock' },
+          },
+        ],
+      },
+      tags: ['zero-browser', 'custom'],
+    });
+    expect(saved.source).toBe('user');
+    expect(saved.path).toContain('user-stock-checker');
+
+    const afterSave = await client.listScripts();
+    const savedSummary = afterSave.find((s) => s.name === 'user-stock-checker');
+    expect(savedSummary?.hot_reloaded).toBe(true);
+
+    // Run zero-browser probe (browser_launched === false)
+    const probeRun = await client.runScriptHand({
+      script_name: 'builtin-restock-probe',
+      enclave: 'research',
+      vars: { sku: 'GPU-4090' },
+      materialize_browser_on_handoff: true,
+    });
+    expect(probeRun.ok).toBe(true);
+    expect(probeRun.browser_launched).toBe(false);
+    expect(probeRun.handoff_action).toBe('done');
+    expect(probeRun.steps.length).toBeGreaterThanOrEqual(2);
+    expect(probeRun.extracted_vars.in_stock).toBe('true');
+
+    // Run order pipeline (materializes browser on handoff_payment)
+    const payRun = await client.runScriptHand({
+      script_name: 'builtin-order-pipeline',
+      enclave: 'shop',
+      source_hand_id: 'h3',
+      vars: { sku: 'KEYCAP-A1', qty: '1' },
+      materialize_browser_on_handoff: true,
+    });
+    expect(payRun.ok).toBe(true);
+    expect(payRun.handoff_action).toBe('handoff_payment');
+    expect(payRun.browser_launched).toBe(true);
+    expect(payRun.hand_id).toBe('h3');
+    expect(payRun.order_id).toBeTruthy();
+    expect(payRun.checkout_url).toBeTruthy();
+
+    // Run Python webhook monitor (0 Chromium, stdout captured)
+    const pyRun = await client.runScriptHand({
+      script_name: 'builtin-webhook-monitor',
+      enclave: 'research',
+    });
+    expect(pyRun.ok).toBe(true);
+    expect(pyRun.browser_launched).toBe(false);
+    expect(pyRun.exit_code).toBe(0);
+    expect(pyRun.stdout).toContain('builtin-webhook-monitor');
+
+    // Delete user script succeeds, deleting builtin returns deleted: false
+    const delBuiltin = await client.deleteScript('builtin-order-pipeline');
+    expect(delBuiltin.deleted).toBe(false);
+    const delUser = await client.deleteScript('user-stock-checker');
+    expect(delUser).toEqual({ name: 'user-stock-checker', deleted: true });
+
+    // Auto-OTA Policy get & set
+    const initialPolicy = await client.getOtaPolicy();
+    expect(initialPolicy.enabled).toBe(true);
+    expect(initialPolicy.require_ed25519_signature).toBe(true);
+
+    const updatedPolicy = await client.setOtaPolicy({
+      ...initialPolicy,
+      check_interval_secs: 900,
+      auto_apply_when_idle: false,
+      channel: 'beta',
+    });
+    expect(updatedPolicy.check_interval_secs).toBe(900);
+    expect(updatedPolicy.auto_apply_when_idle).toBe(false);
+    expect(updatedPolicy.channel).toBe('beta');
+
+    // Config reload includes scripts_loaded
+    const reloaded = await client.reloadSystemConfig();
+    expect(reloaded.scripts_loaded).toBe(3);
+
+    // Create schedule with 4th execution profile script_pipeline
+    const sched = await client.createSchedule({
+      name: 'Script Pipeline Watch',
+      enclave: 'shop',
+      url: 'https://shop.example.com/item/keycap',
+      execution_profile: 'script_pipeline',
+      script_name: 'builtin-order-pipeline',
+      script_vars: { sku: 'KEYCAP-A1' },
+      trigger: { kind: 'at', run_at: '2026-12-03T12:00:00Z', prewarm_secs: 10 },
+    });
+    expect(sched.execution_profile).toBe('script_pipeline');
+    expect(sched.script_name).toBe('builtin-order-pipeline');
+
+    const events = client.getRecentEvents();
+    expect(events.some((e) => e.type === 'script.saved' && e.category === 'script')).toBe(true);
+    expect(events.some((e) => e.type === 'script.executed' && e.category === 'script')).toBe(true);
+    expect(events.some((e) => e.type === 'system.ota_policy_updated')).toBe(true);
+  });
+
+  test('live-tauri invokes all 7 Wave F IPC commands (list_scripts, get_script, save_script, delete_script, run_script_hand, ota_get_policy, ota_set_policy)', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      switch (cmd) {
+        case 'list_scripts':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              scripts: [
+                {
+                  name: 'builtin-order-pipeline',
+                  kind: 'protocol_pipeline',
+                  description: 'Live Tauri builtin',
+                  source: 'builtin',
+                  path: 'builtin://order.json',
+                  hot_reloaded: false,
+                  updated_at: '2026-12-03T08:00:00Z',
+                  tags: ['zero-browser'],
+                },
+              ],
+            },
+          };
+        case 'get_script':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              name: String(args?.name),
+              kind: 'protocol_pipeline',
+              description: 'Fetched via Tauri',
+              source: 'builtin',
+              path: 'builtin://order.json',
+              content: null,
+              pipeline: { steps: [] },
+              tags: ['zero-browser'],
+              updated_at: '2026-12-03T08:00:00Z',
+            },
+          };
+        case 'save_script': {
+          const p = args?.payload as Record<string, unknown>;
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              name: String(p.name),
+              kind: String(p.kind),
+              description: String(p.description ?? ''),
+              source: 'user',
+              path: '~/.sahasra/scripts/live-script.py',
+              content: p.content ?? null,
+              pipeline: p.pipeline ?? null,
+              tags: p.tags ?? [],
+              updated_at: '2026-12-03T08:15:00Z',
+            },
+          };
+        }
+        case 'delete_script':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: { name: String(args?.name), deleted: true },
+          };
+        case 'run_script_hand':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              run_id: 'srun_tauri_1',
+              script_name: 'builtin-order-pipeline',
+              kind: 'protocol_pipeline',
+              enclave: 'shop',
+              ok: true,
+              browser_launched: false,
+              hand_id: null,
+              takeover_token: null,
+              handoff_action: 'done',
+              checkout_url: null,
+              order_id: null,
+              extracted_vars: { in_stock: 'true' },
+              steps: [
+                {
+                  name: 'probe',
+                  method: 'GET',
+                  url: 'https://shop.example/api/stock',
+                  status_code: 200,
+                  latency_ms: 5,
+                  extracted_keys: ['in_stock'],
+                  error: null,
+                },
+              ],
+              stdout: '',
+              stderr: '',
+              exit_code: 0,
+              total_latency_ms: 7,
+              error: null,
+            },
+          };
+        case 'ota_get_policy':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              enabled: true,
+              check_interval_secs: 3600,
+              auto_stage: true,
+              auto_apply_when_idle: true,
+              channel: 'stable',
+              manifest_url: null,
+              require_ed25519_signature: true,
+            },
+          };
+        case 'ota_set_policy':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: args?.payload,
+          };
+        default:
+          throw new Error(`Unexpected command ${cmd}`);
+      }
+    });
+
+    const list = await client.listScripts();
+    expect(list).toHaveLength(1);
+    expect(list[0]?.description).toBe('Live Tauri builtin');
+
+    const got = await client.getScript('builtin-order-pipeline');
+    expect(got?.description).toBe('Fetched via Tauri');
+
+    const saved = await client.saveScript({
+      name: 'live-script',
+      kind: 'python',
+      description: 'Live Python',
+      content: 'print("ok")',
+    });
+    expect(saved.source).toBe('user');
+
+    const run = await client.runScriptHand({
+      script_name: 'builtin-order-pipeline',
+      enclave: 'shop',
+      source_hand_id: 'h1',
+      vars: { sku: 'A1' },
+      materialize_browser_on_handoff: true,
+    });
+    expect(run.run_id).toBe('srun_tauri_1');
+    expect(run.browser_launched).toBe(false);
+    expect(run.total_latency_ms).toBe(7);
+
+    const del = await client.deleteScript('live-script');
+    expect(del).toEqual({ name: 'live-script', deleted: true });
+
+    const policy = await client.getOtaPolicy();
+    expect(policy.check_interval_secs).toBe(3600);
+
+    const updatedPolicy = await client.setOtaPolicy({
+      ...policy,
+      enabled: false,
+      check_interval_secs: 7200,
+    });
+    expect(updatedPolicy.enabled).toBe(false);
+    expect(updatedPolicy.check_interval_secs).toBe(7200);
+
+    expect(calls.find((c) => c.cmd === 'get_script')?.args).toEqual({
+      name: 'builtin-order-pipeline',
+    });
+    expect(calls.find((c) => c.cmd === 'delete_script')?.args).toEqual({ name: 'live-script' });
+    expect(calls.some((c) => c.cmd === 'run_script_hand')).toBe(true);
+    expect(calls.some((c) => c.cmd === 'ota_get_policy')).toBe(true);
+    expect(calls.some((c) => c.cmd === 'ota_set_policy')).toBe(true);
+  });
+
+  test('live-http calls all 7 Wave F REST endpoints and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (failNext) {
+        throw new Error('ECONNREFUSED');
+      }
+      if (url.endsWith('/v1/scripts') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: [
+            {
+              name: 'http-probe',
+              kind: 'protocol_pipeline',
+              description: 'HTTP script',
+              source: 'user',
+              path: '~/.sahasra/scripts/http-probe.json',
+              hot_reloaded: true,
+              updated_at: '2026-12-03T08:20:00Z',
+              tags: ['zero-browser'],
+            },
+          ],
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/scripts/http-probe') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            name: 'http-probe',
+            kind: 'protocol_pipeline',
+            description: 'HTTP script',
+            source: 'user',
+            path: '~/.sahasra/scripts/http-probe.json',
+            content: null,
+            pipeline: { steps: [{ name: 'ping', method: 'GET', url: 'https://api.example/ping' }] },
+            tags: ['zero-browser'],
+            updated_at: '2026-12-03T08:20:00Z',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/scripts') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            name: String(body?.name),
+            kind: String(body?.kind),
+            description: String(body?.description ?? ''),
+            source: 'user',
+            path: '~/.sahasra/scripts/http-probe.json',
+            content: body?.content ?? null,
+            pipeline: body?.pipeline ?? null,
+            tags: body?.tags ?? [],
+            updated_at: '2026-12-03T08:21:00Z',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/scripts/http-probe') && method === 'DELETE') {
+        return makeJsonResponse({
+          ok: true,
+          data: { name: 'http-probe', deleted: true },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/script/run') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            run_id: 'srun_http_1',
+            script_name: String(body?.script_name ?? 'http-probe'),
+            kind: 'protocol_pipeline',
+            enclave: String(body?.enclave ?? 'shop'),
+            ok: true,
+            browser_launched: true,
+            hand_id: 'h3',
+            takeover_token: 'tk_http_pay',
+            handoff_action: 'handoff_payment',
+            checkout_url: 'https://shop.example/checkout/HTTP-1',
+            order_id: 'ORD-HTTP-1',
+            extracted_vars: { order_id: 'ORD-HTTP-1' },
+            steps: [],
+            stdout: '',
+            stderr: '',
+            exit_code: 0,
+            total_latency_ms: 9,
+            error: null,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/policy') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enabled: true,
+            check_interval_secs: 1800,
+            auto_stage: true,
+            auto_apply_when_idle: true,
+            channel: 'stable',
+            manifest_url: null,
+            require_ed25519_signature: true,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/policy') && method === 'POST') {
+        return makeJsonResponse({ ok: true, data: body, error: null });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const list = await client.listScripts();
+    expect(list[0]?.name).toBe('http-probe');
+    expect((await client.getScript('http-probe'))?.pipeline).not.toBeNull();
+    expect(
+      (
+        await client.saveScript({
+          name: 'http-probe',
+          kind: 'protocol_pipeline',
+          pipeline: { steps: [] },
+        })
+      ).name
+    ).toBe('http-probe');
+
+    const run = await client.runScriptHand({
+      script_name: 'http-probe',
+      enclave: 'shop',
+      materialize_browser_on_handoff: true,
+    });
+    expect(run.handoff_action).toBe('handoff_payment');
+    expect(run.order_id).toBe('ORD-HTTP-1');
+
+    expect((await client.deleteScript('http-probe')).deleted).toBe(true);
+
+    const policy = await client.getOtaPolicy();
+    expect(policy.check_interval_secs).toBe(1800);
+    const savedPolicy = await client.setOtaPolicy({ ...policy, auto_stage: false });
+    expect(savedPolicy.auto_stage).toBe(false);
+
+    expect(requests.some((r) => r.method === 'DELETE' && r.url.endsWith('/v1/scripts/http-probe'))).toBe(
+      true
+    );
+    expect(requests.some((r) => r.method === 'POST' && r.url.endsWith('/v1/hands/script/run'))).toBe(
+      true
+    );
+    expect(
+      requests.some((r) => r.method === 'POST' && r.url.endsWith('/v1/system/update/policy'))
+    ).toBe(true);
+
+    // Offline fallback
+    failNext = true;
+    const fallbackScripts = await client.listScripts();
+    expect(fallbackScripts.length).toBe(3);
+    const fallbackPolicy = await client.getOtaPolicy();
+    expect(fallbackPolicy.require_ed25519_signature).toBe(true);
+  });
+
+  test('forwards script_pipeline schedule fields and preserves OtaStatus.last_recovery and ConfigReload.scripts_loaded over live-http', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (url.endsWith('/v1/schedules') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            id: 'sched_sp_live',
+            name: String(body?.name ?? 'SP'),
+            enclave: String(body?.enclave ?? 'shop'),
+            url: String(body?.url ?? ''),
+            state: 'scheduled',
+            execution_profile: String(body?.execution_profile ?? 'script_pipeline'),
+            script_name: body?.script_name ?? null,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/update/status') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            current_version: '1.2.0',
+            channel: 'stable',
+            state: 'up_to_date',
+            hot_reloads_count: 6,
+            last_recovery: {
+              recovered: true,
+              from_version: '1.1.0',
+              to_version: '1.2.0',
+              hands_restored: 5,
+              hands_failed: 0,
+              schedules_restored: 2,
+              recovered_at: '2026-12-03T09:00:00Z',
+            },
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/system/reload') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            reloaded: true,
+            zero_downtime: true,
+            hot_reloads_count: 7,
+            preserved_hands: 5,
+            enclaves_reloaded: 4,
+            scripts_loaded: 6,
+            changed_keys: ['scripts.hot_reload'],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const sched = await client.createSchedule({
+      name: 'Zero-Browser Drop',
+      enclave: 'shop',
+      url: 'https://shop.example.com/item/drop',
+      execution_profile: 'script_pipeline',
+      script_name: 'builtin-order-pipeline',
+      script_vars: { sku: 'KEYCAP-Z1', qty: '2' },
+      trigger: { kind: 'at', run_at: '2026-12-03T12:00:00Z', prewarm_secs: 5 },
+    });
+    expect(sched.execution_profile).toBe('script_pipeline');
+    expect(sched.script_name).toBe('builtin-order-pipeline');
+
+    const schedReq = requests.find((r) => r.url.endsWith('/v1/schedules') && r.method === 'POST');
+    expect(schedReq?.body?.execution_profile).toBe('script_pipeline');
+    expect(schedReq?.body?.script_name).toBe('builtin-order-pipeline');
+    expect(schedReq?.body?.script_vars).toEqual({ sku: 'KEYCAP-Z1', qty: '2' });
+
+    const ota = await client.getOtaStatus();
+    expect(ota.last_recovery).toEqual({
+      recovered: true,
+      from_version: '1.1.0',
+      to_version: '1.2.0',
+      hands_restored: 5,
+      hands_failed: 0,
+      schedules_restored: 2,
+      recovered_at: '2026-12-03T09:00:00Z',
+    });
+
+    const reload = await client.reloadSystemConfig();
+    expect(reload.scripts_loaded).toBe(6);
   });
 });

@@ -1219,6 +1219,130 @@ fn system_reload_config_with_client(
     map_bridge_result(client.post_json::<Value, Value>("/v1/system/reload", &Value::Object(body)))
 }
 
+fn list_scripts_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    match client.get_json::<Value>("/v1/scripts") {
+        Ok(Value::Array(scripts)) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "scripts": scripts })),
+            error_message: None,
+        }),
+        Ok(Value::Object(mut obj)) => {
+            if !obj.get("scripts").is_some_and(Value::is_array) {
+                obj.insert("scripts".to_owned(), Value::Array(Vec::new()));
+            }
+            Ok(BridgeResponseDto {
+                daemon_connected: true,
+                ok: true,
+                data: Some(Value::Object(obj)),
+                error_message: None,
+            })
+        }
+        Ok(Value::Null) => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "scripts": [] })),
+            error_message: None,
+        }),
+        Ok(_) => Err("unexpected non-array payload from GET /v1/scripts".to_owned()),
+        Err(err) if is_unreachable(&err) => Ok(BridgeResponseDto {
+            daemon_connected: false,
+            ok: false,
+            data: None,
+            error_message: Some(err.to_string()),
+        }),
+        Err(err) if err.is_http_not_found() => Ok(BridgeResponseDto {
+            daemon_connected: true,
+            ok: true,
+            data: Some(json!({ "scripts": [] })),
+            error_message: None,
+        }),
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn get_script_with_client(client: &UdsClient, name: String) -> Result<BridgeResponseDto, String> {
+    let valid_name = validate_path_segment("script_name", &name)?;
+    let path = format!("/v1/scripts/{valid_name}");
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn save_script_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("script payload must be a JSON object".to_owned());
+    }
+    let raw_name = payload
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "script payload must include a non-empty `name` string".to_owned())?;
+    validate_path_segment("script_name", raw_name)?;
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/scripts", &payload))
+}
+
+fn delete_script_with_client(
+    client: &UdsClient,
+    name: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_name = validate_path_segment("script_name", &name)?;
+    let path = format!("/v1/scripts/{valid_name}");
+
+    map_bridge_result(client.delete_json::<Value>(&path))
+}
+
+fn run_script_hand_with_client(
+    client: &UdsClient,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("script run payload must be a JSON object".to_owned());
+    }
+    if let Some(raw_name) = payload.get("script_name") {
+        match raw_name {
+            Value::Null => {}
+            Value::String(name) => {
+                validate_path_segment("script_name", name)?;
+            }
+            _ => return Err("script run `script_name` must be a string".to_owned()),
+        }
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/hands/script/run", &payload))
+}
+
+fn ota_get_policy_with_client(client: &UdsClient) -> Result<BridgeResponseDto, String> {
+    map_bridge_result(client.get_json::<Value>("/v1/system/update/policy"))
+}
+
+fn ota_set_policy_with_client(
+    client: &UdsClient,
+    mut payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    if !payload.is_object() {
+        return Err("ota policy payload must be a JSON object".to_owned());
+    }
+    if let Some(obj) = payload.as_object_mut()
+        && let Some(raw_ch) = obj.get("channel")
+    {
+        match raw_ch {
+            Value::Null => {}
+            Value::String(ch) => {
+                let normalized = validate_ota_channel(Some(ch.clone()))?;
+                if let Some(clean) = normalized {
+                    obj.insert("channel".to_owned(), Value::String(clean.to_owned()));
+                }
+            }
+            _ => return Err("ota policy `channel` must be a string".to_owned()),
+        }
+    }
+
+    map_bridge_result(client.post_json::<Value, Value>("/v1/system/update/policy", &payload))
+}
+
 #[tauri::command]
 fn daemon_health() -> Result<DaemonHealthDto, String> {
     daemon_health_with_client(&UdsClient::from_env())
@@ -1504,6 +1628,41 @@ fn system_reload_config(
     system_reload_config_with_client(&UdsClient::from_env(), config_path, enclaves_dir)
 }
 
+#[tauri::command]
+fn list_scripts() -> Result<BridgeResponseDto, String> {
+    list_scripts_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn get_script(name: String) -> Result<BridgeResponseDto, String> {
+    get_script_with_client(&UdsClient::from_env(), name)
+}
+
+#[tauri::command]
+fn save_script(payload: Value) -> Result<BridgeResponseDto, String> {
+    save_script_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn delete_script(name: String) -> Result<BridgeResponseDto, String> {
+    delete_script_with_client(&UdsClient::from_env(), name)
+}
+
+#[tauri::command]
+fn run_script_hand(payload: Value) -> Result<BridgeResponseDto, String> {
+    run_script_hand_with_client(&UdsClient::from_env(), payload)
+}
+
+#[tauri::command]
+fn ota_get_policy() -> Result<BridgeResponseDto, String> {
+    ota_get_policy_with_client(&UdsClient::from_env())
+}
+
+#[tauri::command]
+fn ota_set_policy(payload: Value) -> Result<BridgeResponseDto, String> {
+    ota_set_policy_with_client(&UdsClient::from_env(), payload)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
@@ -1550,6 +1709,13 @@ pub fn run() {
         ota_update_apply,
         ota_update_rollback,
         system_reload_config,
+        list_scripts,
+        get_script,
+        save_script,
+        delete_script,
+        run_script_hand,
+        ota_get_policy,
+        ota_set_policy,
     ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -4078,5 +4244,274 @@ mod wave_e_tests {
         let reload_off = system_reload_config_with_client(&offline_client, None, None).unwrap();
         assert!(!reload_off.daemon_connected);
         assert!(!reload_off.ok);
+    }
+
+    #[test]
+    fn list_get_save_and_delete_scripts_validate_path_and_handle_offline() {
+        let offline_client = closed_loopback_client();
+
+        // Path validation on get_script, delete_script, and save_script
+        for bad in BAD_SEGMENTS.into_iter().chain(["s1 s2", "s1\ns2"]) {
+            assert!(
+                get_script_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected get_script to reject `{bad}`"
+            );
+            assert!(
+                delete_script_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected delete_script to reject `{bad}`"
+            );
+            assert!(
+                save_script_with_client(
+                    &offline_client,
+                    json!({ "name": bad, "kind": "python", "content": "print(1)" })
+                )
+                .is_err(),
+                "expected save_script to reject `{bad}`"
+            );
+        }
+
+        for bad_payload in [
+            json!([]),
+            json!("script"),
+            json!(42),
+            json!(true),
+            Value::Null,
+            json!({ "kind": "python" }),
+        ] {
+            assert!(
+                save_script_with_client(&offline_client, bad_payload).is_err(),
+                "expected save_script to reject malformed payload"
+            );
+        }
+
+        // GET /v1/scripts bare array wraps into { "scripts": [...] }
+        let (c_list1, h_list1) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":[{"name":"builtin-order-pipeline","kind":"protocol_pipeline","source":"builtin","hot_reloaded":false,"tags":["zero-browser","commerce"]}],"error":null}"#,
+        );
+        let list_res = list_scripts_with_client(&c_list1).unwrap();
+        let (req_line, _) = h_list1.join().unwrap();
+        assert_eq!(req_line, "GET /v1/scripts HTTP/1.1");
+        assert!(list_res.daemon_connected);
+        assert!(list_res.ok);
+        let scripts = list_res.data.unwrap()["scripts"]
+            .as_array()
+            .unwrap()
+            .clone();
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(scripts[0]["name"], "builtin-order-pipeline");
+
+        // GET /v1/scripts 404 fallback returns online empty scripts list
+        let (c_list404, h_list404) = serve_tcp_once(
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_FOUND","message":"scripts disabled","retryable":false}}"#,
+        );
+        let list404 = list_scripts_with_client(&c_list404).unwrap();
+        let _ = h_list404.join().unwrap();
+        assert!(list404.daemon_connected);
+        assert!(list404.ok);
+        assert_eq!(list404.data.unwrap(), json!({ "scripts": [] }));
+
+        // GET /v1/scripts/{name}
+        let (c_get, h_get) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"name":"builtin-order-pipeline","kind":"protocol_pipeline","source":"builtin","pipeline":{"steps":[{"name":"probe","method":"GET","url":"https://shop.example/api/stock"}]}},"error":null}"#,
+        );
+        let got = get_script_with_client(&c_get, "builtin-order-pipeline".to_owned()).unwrap();
+        let (req_line, _) = h_get.join().unwrap();
+        assert_eq!(req_line, "GET /v1/scripts/builtin-order-pipeline HTTP/1.1");
+        assert!(got.ok);
+        assert_eq!(got.data.unwrap()["kind"], "protocol_pipeline");
+
+        // POST /v1/scripts
+        let save_payload = json!({
+            "name": "my-restock-probe",
+            "kind": "protocol_pipeline",
+            "description": "Zero-browser stock probe",
+            "pipeline": { "steps": [{ "name": "check", "method": "GET", "url": "https://api.example.com/stock" }] },
+            "tags": ["zero-browser", "custom"],
+        });
+        let (c_save, h_save) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"name":"my-restock-probe","kind":"protocol_pipeline","source":"user","path":"~/.sahasra/scripts/my-restock-probe.json","tags":["zero-browser","custom"]},"error":null}"#,
+        );
+        let saved = save_script_with_client(&c_save, save_payload.clone()).unwrap();
+        let (req_line, req_body) = h_save.join().unwrap();
+        assert_eq!(req_line, "POST /v1/scripts HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            save_payload
+        );
+        assert!(saved.ok);
+        assert_eq!(saved.data.unwrap()["source"], "user");
+
+        // DELETE /v1/scripts/{name}
+        let (c_del, h_del) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"name":"my-restock-probe","deleted":true},"error":null}"#,
+        );
+        let deleted = delete_script_with_client(&c_del, "my-restock-probe".to_owned()).unwrap();
+        let (req_line, _) = h_del.join().unwrap();
+        assert_eq!(req_line, "DELETE /v1/scripts/my-restock-probe HTTP/1.1");
+        assert!(deleted.ok);
+        assert_eq!(deleted.data.unwrap()["deleted"], true);
+
+        // Offline fallbacks
+        let list_off = list_scripts_with_client(&offline_client).unwrap();
+        assert!(!list_off.daemon_connected);
+        assert!(!list_off.ok);
+        let get_off =
+            get_script_with_client(&offline_client, "builtin-order-pipeline".to_owned()).unwrap();
+        assert!(!get_off.daemon_connected);
+        let del_off =
+            delete_script_with_client(&offline_client, "my-restock-probe".to_owned()).unwrap();
+        assert!(!del_off.daemon_connected);
+    }
+
+    #[test]
+    fn run_script_hand_validates_forwards_and_handles_offline_and_errors() {
+        let offline_client = closed_loopback_client();
+        for bad in [
+            json!([]),
+            json!("run"),
+            json!(12),
+            json!(false),
+            Value::Null,
+            json!({ "script_name": "../etc/passwd" }),
+            json!({ "script_name": "a/b" }),
+            json!({ "script_name": 123 }),
+        ] {
+            assert!(
+                run_script_hand_with_client(&offline_client, bad).is_err(),
+                "expected run_script_hand to reject invalid payload"
+            );
+        }
+
+        // Named script run with Vault cookie bridge & handoff toggle
+        let payload = json!({
+            "script_name": "builtin-order-pipeline",
+            "enclave": "shop",
+            "source_hand_id": "h3",
+            "vars": { "sku": "KEYCAP-99" },
+            "materialize_browser_on_handoff": true,
+            "notify_desktop": true,
+        });
+        let (c_run, h_run) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"srun_1","script_name":"builtin-order-pipeline","kind":"protocol_pipeline","enclave":"shop","ok":true,"browser_launched":true,"hand_id":"h3","takeover_token":"tk_pay_1","handoff_action":"handoff_payment","checkout_url":"https://shop.example/pay/1","order_id":"ORD-1","extracted_vars":{"order_id":"ORD-1"},"steps":[{"name":"reserve","method":"POST","url":"https://shop.example/api/order","status_code":200,"latency_ms":9,"extracted_keys":["order_id","checkout_url"],"error":null}],"stdout":"","stderr":"","exit_code":0,"total_latency_ms":14,"error":null},"error":null}"#,
+        );
+        let ran = run_script_hand_with_client(&c_run, payload.clone()).unwrap();
+        let (req_line, req_body) = h_run.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/script/run HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), payload);
+        assert!(ran.daemon_connected);
+        assert!(ran.ok);
+        let data = ran.data.unwrap();
+        assert_eq!(data["handoff_action"], "handoff_payment");
+        assert_eq!(data["total_latency_ms"], 14);
+
+        // Inline run without script_name succeeds
+        let inline_payload = json!({
+            "kind": "protocol_pipeline",
+            "enclave": "research",
+            "pipeline": { "steps": [{ "name": "ping", "method": "GET", "url": "https://api.example/ping" }] },
+            "materialize_browser_on_handoff": false,
+        });
+        let (c_inline, h_inline) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"run_id":"srun_2","script_name":null,"kind":"protocol_pipeline","enclave":"research","ok":true,"browser_launched":false,"handoff_action":"done","total_latency_ms":6},"error":null}"#,
+        );
+        let inline_res = run_script_hand_with_client(&c_inline, inline_payload.clone()).unwrap();
+        let (req_line, req_body) = h_inline.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/script/run HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            inline_payload
+        );
+        assert!(inline_res.ok);
+        assert_eq!(inline_res.data.unwrap()["browser_launched"], false);
+
+        // Offline fallback
+        let run_off = run_script_hand_with_client(&offline_client, payload).unwrap();
+        assert!(!run_off.daemon_connected);
+        assert!(!run_off.ok);
+
+        // HTTP 403 error propagation
+        let (c_err, h_err) = serve_tcp_once(
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"host blocked by enclave egress policy","retryable":false}}"#,
+        );
+        let err =
+            run_script_hand_with_client(&c_err, json!({ "script_name": "builtin-order-pipeline" }))
+                .unwrap_err();
+        let _ = h_err.join().unwrap();
+        assert!(err.contains("host blocked by enclave egress policy"));
+    }
+
+    #[test]
+    fn ota_policy_commands_validate_normalize_and_handle_offline() {
+        let offline_client = closed_loopback_client();
+
+        for bad in [
+            json!([]),
+            json!("policy"),
+            json!(99),
+            json!(true),
+            Value::Null,
+            json!({ "channel": "canary" }),
+            json!({ "channel": 42 }),
+        ] {
+            assert!(
+                ota_set_policy_with_client(&offline_client, bad).is_err(),
+                "expected ota_set_policy to reject invalid payload"
+            );
+        }
+
+        // GET /v1/system/update/policy
+        let (c_get, h_get) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"enabled":true,"check_interval_secs":3600,"auto_stage":true,"auto_apply_when_idle":true,"channel":"stable","manifest_url":null,"require_ed25519_signature":true},"error":null}"#,
+        );
+        let got = ota_get_policy_with_client(&c_get).unwrap();
+        let (req_line, _) = h_get.join().unwrap();
+        assert_eq!(req_line, "GET /v1/system/update/policy HTTP/1.1");
+        assert!(got.daemon_connected);
+        assert!(got.ok);
+        assert_eq!(got.data.unwrap()["require_ed25519_signature"], true);
+
+        // POST /v1/system/update/policy normalizes channel casing
+        let (c_set, h_set) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"enabled":true,"check_interval_secs":1800,"auto_stage":true,"auto_apply_when_idle":false,"channel":"beta","manifest_url":"https://releases.sahasra.dev/manifest.json","require_ed25519_signature":true},"error":null}"#,
+        );
+        let set_res = ota_set_policy_with_client(
+            &c_set,
+            json!({
+                "enabled": true,
+                "check_interval_secs": 1800,
+                "auto_stage": true,
+                "auto_apply_when_idle": false,
+                "channel": "  BETA ",
+                "manifest_url": "https://releases.sahasra.dev/manifest.json",
+                "require_ed25519_signature": true,
+            }),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_set.join().unwrap();
+        assert_eq!(req_line, "POST /v1/system/update/policy HTTP/1.1");
+        let sent: Value = serde_json::from_str(&req_body).unwrap();
+        assert_eq!(sent["channel"], "beta");
+        assert_eq!(sent["check_interval_secs"], 1800);
+        assert!(set_res.ok);
+        assert_eq!(set_res.data.unwrap()["auto_apply_when_idle"], false);
+
+        // Offline fallback
+        let get_off = ota_get_policy_with_client(&offline_client).unwrap();
+        assert!(!get_off.daemon_connected);
+        assert!(!get_off.ok);
+        let set_off =
+            ota_set_policy_with_client(&offline_client, json!({ "enabled": false })).unwrap();
+        assert!(!set_off.daemon_connected);
+        assert!(!set_off.ok);
     }
 }

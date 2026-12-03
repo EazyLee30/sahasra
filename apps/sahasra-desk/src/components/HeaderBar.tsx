@@ -23,6 +23,7 @@ export interface HeaderBarProps {
   activeProxyCount: number;
   watchActionCount?: number;
   watchActiveCount?: number;
+  scriptsCount?: number;
   hotSwapReconnecting?: boolean;
   hotSwapNotice?: string | null;
   otaUpdateAvailableVersion?: string | null;
@@ -44,6 +45,7 @@ export interface HeaderBarProps {
   onOpenEngineProxyDrawer: () => void;
   onOpenEcosystemDrawer: () => void;
   onOpenWatchOrderDrawer?: () => void;
+  onOpenScriptStudioDrawer?: () => void;
   onOpenUpdatesTab?: () => void;
   onOpenGovernor?: () => void;
 }
@@ -115,6 +117,7 @@ export function HeaderBar({
   activeProxyCount,
   watchActionCount = 0,
   watchActiveCount = 0,
+  scriptsCount = 0,
   hotSwapReconnecting = false,
   hotSwapNotice = null,
   otaUpdateAvailableVersion = null,
@@ -136,6 +139,7 @@ export function HeaderBar({
   onOpenEngineProxyDrawer,
   onOpenEcosystemDrawer,
   onOpenWatchOrderDrawer,
+  onOpenScriptStudioDrawer,
   onOpenUpdatesTab,
   onOpenGovernor,
 }: HeaderBarProps) {
@@ -400,6 +404,24 @@ export function HeaderBar({
                 }`}
               >
                 {watchActionCount > 0 ? watchActionCount : watchActiveCount}
+              </span>
+            </button>
+          )}
+
+          {onOpenScriptStudioDrawer && (
+            <button
+              type="button"
+              className="btn btn--xs header-action-btn"
+              onClick={onOpenScriptStudioDrawer}
+              title="Open Zero-Browser Script Studio (~2–8 MiB RAM without Chromium; only opens browser on human handoff)"
+            >
+              <span>Scripts</span>
+              <span
+                className={`header-count-badge ${
+                  scriptsCount > 0 ? '' : 'header-count-badge--muted'
+                }`}
+              >
+                {scriptsCount}
               </span>
             </button>
           )}
