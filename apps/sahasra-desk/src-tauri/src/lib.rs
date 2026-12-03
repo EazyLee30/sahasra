@@ -1343,6 +1343,84 @@ fn ota_set_policy_with_client(
     map_bridge_result(client.post_json::<Value, Value>("/v1/system/update/policy", &payload))
 }
 
+fn uds_client_for_endpoint(endpoint: Option<String>) -> UdsClient {
+    match clean_optional_str(endpoint) {
+        Some(raw) => {
+            let home_dir = std::env::var("HOME")
+                .ok()
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| {
+                    std::env::var("USERPROFILE")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                });
+            let resolved = crate::uds_client::resolve_endpoint_target_from(
+                Some(&raw),
+                None,
+                home_dir.as_deref(),
+                cfg!(unix),
+            );
+            UdsClient::new(resolved)
+        }
+        None => UdsClient::from_env(),
+    }
+}
+
+fn start_script_recording_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("hand_id", &hand_id)?;
+    let body = match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(obj) if obj.is_object() => obj,
+        Some(_) => {
+            return Err("script recording start payload must be a JSON object".to_owned());
+        }
+    };
+    let path = format!("/v1/hands/{valid_id}/record/start");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
+}
+
+fn get_script_recording_status_with_client(
+    client: &UdsClient,
+    hand_id: String,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("hand_id", &hand_id)?;
+    let path = format!("/v1/hands/{valid_id}/record/status");
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn stop_script_recording_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_path_segment("hand_id", &hand_id)?;
+    let body = match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(obj) if obj.is_object() => obj,
+        Some(_) => {
+            return Err("script recording stop payload must be a JSON object".to_owned());
+        }
+    };
+    if let Some(raw_name) = body.get("script_name") {
+        match raw_name {
+            Value::Null => {}
+            Value::String(name) => {
+                validate_path_segment("script_name", name)?;
+            }
+            _ => return Err("script recording stop `script_name` must be a string".to_owned()),
+        }
+    }
+    let path = format!("/v1/hands/{valid_id}/record/stop");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
+}
+
 #[tauri::command]
 fn daemon_health() -> Result<DaemonHealthDto, String> {
     daemon_health_with_client(&UdsClient::from_env())
@@ -1663,6 +1741,32 @@ fn ota_set_policy(payload: Value) -> Result<BridgeResponseDto, String> {
     ota_set_policy_with_client(&UdsClient::from_env(), payload)
 }
 
+#[tauri::command]
+fn start_script_recording(
+    endpoint: Option<String>,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    start_script_recording_with_client(&uds_client_for_endpoint(endpoint), hand_id, payload)
+}
+
+#[tauri::command]
+fn get_script_recording_status(
+    endpoint: Option<String>,
+    hand_id: String,
+) -> Result<BridgeResponseDto, String> {
+    get_script_recording_status_with_client(&uds_client_for_endpoint(endpoint), hand_id)
+}
+
+#[tauri::command]
+fn stop_script_recording(
+    endpoint: Option<String>,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    stop_script_recording_with_client(&uds_client_for_endpoint(endpoint), hand_id, payload)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
@@ -1716,6 +1820,9 @@ pub fn run() {
         run_script_hand,
         ota_get_policy,
         ota_set_policy,
+        start_script_recording,
+        get_script_recording_status,
+        stop_script_recording,
     ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -4513,5 +4620,197 @@ mod wave_e_tests {
             ota_set_policy_with_client(&offline_client, json!({ "enabled": false })).unwrap();
         assert!(!set_off.daemon_connected);
         assert!(!set_off.ok);
+    }
+
+    #[test]
+    fn script_recording_commands_validate_paths_payloads_and_endpoints() {
+        let offline_client = closed_loopback_client();
+
+        // Reject invalid hand_id path segments on all 3 recording commands
+        for bad in BAD_SEGMENTS
+            .into_iter()
+            .chain(["h1 h2", "h1\nh2", "h1\th2"])
+        {
+            assert!(
+                start_script_recording_with_client(&offline_client, bad.to_owned(), None).is_err(),
+                "expected start_script_recording to reject `{bad}`"
+            );
+            assert!(
+                get_script_recording_status_with_client(&offline_client, bad.to_owned()).is_err(),
+                "expected get_script_recording_status to reject `{bad}`"
+            );
+            assert!(
+                stop_script_recording_with_client(&offline_client, bad.to_owned(), None).is_err(),
+                "expected stop_script_recording to reject `{bad}`"
+            );
+        }
+
+        // Reject malformed non-object payloads
+        for bad_payload in [json!([]), json!("start"), json!(123), json!(true)] {
+            assert!(
+                start_script_recording_with_client(
+                    &offline_client,
+                    "h1".to_owned(),
+                    Some(bad_payload.clone()),
+                )
+                .is_err(),
+                "expected start_script_recording to reject non-object payload"
+            );
+            assert!(
+                stop_script_recording_with_client(
+                    &offline_client,
+                    "h1".to_owned(),
+                    Some(bad_payload),
+                )
+                .is_err(),
+                "expected stop_script_recording to reject non-object payload"
+            );
+        }
+
+        // Reject dangerous or non-string script_name in stop payload
+        for bad_stop in [
+            json!({ "script_name": "../escape" }),
+            json!({ "script_name": "a/b" }),
+            json!({ "script_name": "bad name" }),
+            json!({ "script_name": 42 }),
+        ] {
+            assert!(
+                stop_script_recording_with_client(&offline_client, "h1".to_owned(), Some(bad_stop))
+                    .is_err(),
+                "expected stop_script_recording to reject invalid script_name"
+            );
+        }
+
+        // Reject non-loopback endpoint fail-closed
+        let non_loopback_err = start_script_recording(
+            Some("http://example.com:8080".to_owned()),
+            "h1".to_owned(),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            non_loopback_err.contains("non-loopback") || non_loopback_err.contains("forbidden"),
+            "unexpected error: {non_loopback_err}"
+        );
+
+        // POST /v1/hands/h3/record/start via explicit loopback endpoint
+        let start_payload = json!({
+            "include_hosts": ["api.shop.example.com"],
+            "ignore_static_assets": true,
+            "max_entries": 150,
+        });
+        let (c_start, h_start) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h3","recording":true,"started_at":"2026-12-03T11:00:00Z","captured_count":0,"ignored_static_count":0,"include_hosts":["api.shop.example.com"],"ignore_static_assets":true,"max_entries":150,"captured_requests":[]},"error":null}"#,
+        );
+        let started = start_script_recording(
+            Some(c_start.socket_path_display()),
+            "h3".to_owned(),
+            Some(start_payload.clone()),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_start.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h3/record/start HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            start_payload
+        );
+        assert!(started.daemon_connected);
+        assert!(started.ok);
+        assert_eq!(started.data.unwrap()["recording"], true);
+
+        // Null / None payload defaults to {}
+        let (c_start_empty, h_start_empty) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h3","recording":true,"captured_count":0,"ignored_static_count":0,"include_hosts":[],"ignore_static_assets":true,"max_entries":200,"captured_requests":[]},"error":null}"#,
+        );
+        let started_empty =
+            start_script_recording_with_client(&c_start_empty, "h3".to_owned(), None).unwrap();
+        let (req_line, req_body) = h_start_empty.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h3/record/start HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&req_body).unwrap(), json!({}));
+        assert!(started_empty.ok);
+
+        // GET /v1/hands/h3/record/status
+        let (c_status, h_status) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h3","recording":true,"started_at":"2026-12-03T11:00:00Z","captured_count":2,"ignored_static_count":14,"include_hosts":["api.shop.example.com"],"ignore_static_assets":true,"max_entries":150,"captured_requests":[{"seq":1,"method":"GET","url":"https://api.shop.example.com/v1/session","status":200,"content_type":"application/json","resource_type":"fetch","duration_ms":18,"captured_at":"2026-12-03T11:00:02Z"},{"seq":2,"method":"POST","url":"https://api.shop.example.com/v1/cart","status":201,"content_type":"application/json","resource_type":"xhr","duration_ms":34,"captured_at":"2026-12-03T11:00:05Z"}]},"error":null}"#,
+        );
+        let status =
+            get_script_recording_status(Some(c_status.socket_path_display()), "h3".to_owned())
+                .unwrap();
+        let (req_line, _) = h_status.join().unwrap();
+        assert_eq!(req_line, "GET /v1/hands/h3/record/status HTTP/1.1");
+        assert!(status.daemon_connected);
+        assert!(status.ok);
+        let status_data = status.data.unwrap();
+        assert_eq!(status_data["captured_count"], 2);
+        assert_eq!(status_data["ignored_static_count"], 14);
+        assert_eq!(
+            status_data["captured_requests"].as_array().unwrap().len(),
+            2
+        );
+
+        // POST /v1/hands/h3/record/stop
+        let stop_payload = json!({
+            "script_name": "recorded-shop-flow",
+            "description": "Synthesized from h3",
+            "save_script": true,
+            "save_cookies_to_vault": true,
+            "vault_session_key": "vault://enclaves/shop/sessions/h3",
+            "min_status": 200,
+            "max_status": 299,
+        });
+        let (c_stop, h_stop) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h3","enclave":"shop","captured_count":2,"synthesized_steps":2,"extracted_variables":["csrf_token","cart_id"],"cookies_captured":3,"cookies_saved_to_vault":true,"vault_session_key":"vault://enclaves/shop/sessions/h3","saved_script_name":"recorded-shop-flow","pipeline":{"steps":[{"name":"step_1","method":"GET","url":"https://api.shop.example.com/v1/session"}]},"pipeline_toml":"[[steps]]\nname = \"step_1\"\nmethod = \"GET\"\nurl = \"https://api.shop.example.com/v1/session\"\n","warnings":[]},"error":null}"#,
+        );
+        let stopped = stop_script_recording(
+            Some(c_stop.socket_path_display()),
+            "h3".to_owned(),
+            Some(stop_payload.clone()),
+        )
+        .unwrap();
+        let (req_line, req_body) = h_stop.join().unwrap();
+        assert_eq!(req_line, "POST /v1/hands/h3/record/stop HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            stop_payload
+        );
+        assert!(stopped.daemon_connected);
+        assert!(stopped.ok);
+        let stop_data = stopped.data.unwrap();
+        assert_eq!(stop_data["synthesized_steps"], 2);
+        assert_eq!(stop_data["cookies_saved_to_vault"], true);
+        assert_eq!(stop_data["saved_script_name"], "recorded-shop-flow");
+        assert!(
+            stop_data["pipeline_toml"]
+                .as_str()
+                .unwrap()
+                .contains("[[steps]]")
+        );
+
+        // Offline fallback on all 3 commands
+        let start_off =
+            start_script_recording_with_client(&offline_client, "h3".to_owned(), None).unwrap();
+        assert!(!start_off.daemon_connected);
+        assert!(!start_off.ok);
+        let status_off =
+            get_script_recording_status_with_client(&offline_client, "h3".to_owned()).unwrap();
+        assert!(!status_off.daemon_connected);
+        assert!(!status_off.ok);
+        let stop_off =
+            stop_script_recording_with_client(&offline_client, "h3".to_owned(), None).unwrap();
+        assert!(!stop_off.daemon_connected);
+        assert!(!stop_off.ok);
+
+        // Non-offline HTTP error propagates as Err
+        let (c_err, h_err) = serve_tcp_once(
+            "409 Conflict",
+            r#"{"ok":false,"data":null,"error":{"code":"NOT_RECORDING","message":"hand h3 is not actively recording","retryable":false}}"#,
+        );
+        let err = stop_script_recording_with_client(&c_err, "h3".to_owned(), None).unwrap_err();
+        let _ = h_err.join().unwrap();
+        assert!(err.contains("hand h3 is not actively recording"));
     }
 }

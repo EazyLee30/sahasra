@@ -8,6 +8,7 @@ import type {
   AuditRecordDto,
   BrowserEngineId,
   CancelScheduleResponseDto,
+  CapturedHttpExchangeSummary,
   CloudNodeHealthDto,
   CloudNodeSpecDto,
   CompleteScheduleRequestDto,
@@ -101,12 +102,16 @@ import type {
   ScriptHandoffAction,
   ScriptKind,
   ScriptRecordDto,
+  ScriptRecordingStatus,
   ScriptRunRequestDto,
   ScriptRunResultDto,
   ScriptSource,
   ScriptStepResultDto,
   ScriptSummaryDto,
   StartDagRunRequestDto,
+  StartScriptRecordingRequest,
+  StopScriptRecordingRequest,
+  StopScriptRecordingResponse,
   SwarmRunDto,
   SwarmRunRequestDto,
   SwarmTaskResultDto,
@@ -118,7 +123,10 @@ import {
   buildDemoAuditExport,
   buildDemoEnclaveIsolationReport,
   buildDemoRbacStatus,
+  buildDemoRecordingExchangeSequence,
+  buildDemoStopRecordingSynthesis,
   buildFleetSnapshotFromNodes,
+  buildIdleDemoRecordingStatus,
   buildLicenseStatus,
   computeDemoGovernorStatus,
   computeDemoHealth,
@@ -145,6 +153,7 @@ import {
   INITIAL_DEMO_SCRIPTS,
   renderDemoScreencastSvgBase64,
   scriptRecordToSummary,
+  serializeProtocolPipelineToToml,
   validateOfflineLicensePreview,
 } from '../data/demo-fixtures';
 
@@ -4250,6 +4259,445 @@ function validateScriptNameInput(rawName: string): string {
   return trimmed;
 }
 
+// ---------------------------------------------------------------------------
+// Wave G Zero-Browser Script Recorder Normalizers & Pipeline TOML Parser
+// ---------------------------------------------------------------------------
+
+export function validateHandIdInput(rawHandId: string): string {
+  const trimmed = rawHandId.trim();
+  if (!trimmed) {
+    throw new Error('Hand ID must not be empty.');
+  }
+  if (trimmed !== rawHandId) {
+    throw new Error('Hand ID must not contain leading or trailing whitespace.');
+  }
+  if (
+    trimmed === '.' ||
+    trimmed.includes('..') ||
+    /[\/\\?#%\s]/.test(trimmed) ||
+    /[\x00-\x1f\x7f]/.test(trimmed)
+  ) {
+    throw new Error(`Invalid hand_id "${rawHandId}".`);
+  }
+  return trimmed;
+}
+
+export function normalizeCapturedHttpExchangeSummary(
+  raw: unknown,
+  fallbackSeq = 1
+): CapturedHttpExchangeSummary | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (!url) {
+    return null;
+  }
+  return {
+    seq: Math.max(1, Math.round(finiteNumberOr(raw.seq, fallbackSeq))),
+    method: nonEmptyStringOrNull(raw.method)?.toUpperCase() ?? 'GET',
+    url,
+    status: optionalFiniteNumber(raw.status ?? raw.status_code),
+    content_type: nonEmptyStringOrNull(raw.content_type),
+    resource_type: nonEmptyStringOrNull(raw.resource_type),
+    duration_ms: optionalFiniteNumber(raw.duration_ms),
+    captured_at: nonEmptyStringOrNull(raw.captured_at) ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeScriptRecordingStatus(
+  raw: unknown,
+  fallbackHandId: string
+): ScriptRecordingStatus | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const capturedRequests = Array.isArray(raw.captured_requests)
+    ? raw.captured_requests
+        .map((item, idx) => normalizeCapturedHttpExchangeSummary(item, idx + 1))
+        .filter((item): item is CapturedHttpExchangeSummary => item !== null)
+    : [];
+  const capturedCount = Math.max(
+    capturedRequests.length,
+    Math.round(finiteNumberOr(raw.captured_count, capturedRequests.length))
+  );
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    recording: raw.recording === true,
+    started_at: nonEmptyStringOrNull(raw.started_at),
+    captured_count: capturedCount,
+    ignored_static_count: Math.max(0, Math.round(finiteNumberOr(raw.ignored_static_count, 0))),
+    include_hosts: normalizeStringArray(raw.include_hosts),
+    ignore_static_assets:
+      typeof raw.ignore_static_assets === 'boolean' ? raw.ignore_static_assets : true,
+    max_entries: Math.max(1, Math.round(finiteNumberOr(raw.max_entries, 200))),
+    captured_requests: capturedRequests,
+  };
+}
+
+export function normalizeStopScriptRecordingResponse(
+  raw: unknown,
+  fallbackHandId: string,
+  fallbackEnclave = 'default'
+): StopScriptRecordingResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const rawPipelineToml = typeof raw.pipeline_toml === 'string' ? raw.pipeline_toml : '';
+  let pipeline: Record<string, unknown>;
+  if (isRecord(raw.pipeline)) {
+    pipeline = raw.pipeline;
+  } else if (rawPipelineToml.trim()) {
+    try {
+      pipeline = parseProtocolPipelineInput(rawPipelineToml);
+    } catch {
+      pipeline = { steps: [], vars: {}, materialize_browser_on_handoff: true };
+    }
+  } else {
+    pipeline = { steps: [], vars: {}, materialize_browser_on_handoff: true };
+  }
+
+  const pipelineToml =
+    rawPipelineToml.trim().length > 0 ? rawPipelineToml : serializeProtocolPipelineToToml(pipeline);
+
+  const stepsLen = Array.isArray(pipeline.steps) ? pipeline.steps.length : 0;
+  const extractedVariables = Array.isArray(raw.extracted_variables)
+    ? normalizeStringArray(raw.extracted_variables)
+    : isRecord(raw.extracted_variables)
+      ? Object.keys(raw.extracted_variables)
+      : [];
+
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    enclave: nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave,
+    captured_count: Math.max(0, Math.round(finiteNumberOr(raw.captured_count, stepsLen))),
+    synthesized_steps: Math.max(0, Math.round(finiteNumberOr(raw.synthesized_steps, stepsLen))),
+    extracted_variables: extractedVariables,
+    cookies_captured: Math.max(0, Math.round(finiteNumberOr(raw.cookies_captured, 0))),
+    cookies_saved_to_vault: raw.cookies_saved_to_vault === true,
+    vault_session_key: nonEmptyStringOrNull(raw.vault_session_key),
+    saved_script_name: nonEmptyStringOrNull(raw.saved_script_name),
+    pipeline,
+    pipeline_toml: pipelineToml,
+    warnings: normalizeStringArray(raw.warnings),
+  };
+}
+
+function stripTomlComment(line: string): string {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function splitTomlTopLevel(raw: string, delimiter: string): string[] {
+  const parts: string[] = [];
+  let start = 0;
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '{') {
+      braceDepth += 1;
+    } else if (ch === '}') {
+      braceDepth = Math.max(0, braceDepth - 1);
+    } else if (ch === '[') {
+      bracketDepth += 1;
+    } else if (ch === ']') {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+    } else if (ch === delimiter && braceDepth === 0 && bracketDepth === 0) {
+      parts.push(raw.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(raw.slice(start));
+  return parts;
+}
+
+function parseTomlKeySegment(segment: string): string {
+  const trimmed = segment.trim();
+  if (!trimmed) {
+    throw new Error('Empty key segment in TOML pipeline');
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return JSON.parse(trimmed) as string;
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1);
+  }
+  return trimmed;
+}
+
+function parseTomlKeyPath(rawKey: string): string[] {
+  return splitTomlTopLevel(rawKey.trim(), '.').map(parseTomlKeySegment);
+}
+
+function parseTomlValue(rawValue: string): unknown {
+  const trimmed = rawValue.trim();
+  if (!trimmed) {
+    throw new Error('Empty value in TOML pipeline');
+  }
+  if (trimmed.startsWith('"""') && trimmed.endsWith('"""') && trimmed.length >= 6) {
+    const inner = trimmed.slice(3, -3).replace(/^\r?\n/, '');
+    return JSON.parse(`"${inner.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n')}"`) as string;
+  }
+  if (trimmed.startsWith("'''") && trimmed.endsWith("'''") && trimmed.length >= 6) {
+    return trimmed.slice(3, -3).replace(/^\r?\n/, '');
+  }
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    return JSON.parse(trimmed) as string;
+  }
+  if (trimmed.startsWith("'") && trimmed.endsWith("'") && trimmed.length >= 2) {
+    return trimmed.slice(1, -1);
+  }
+  if (trimmed === 'true') {
+    return true;
+  }
+  if (trimmed === 'false') {
+    return false;
+  }
+  if (/^[+-]?\d+(?:_\d+)*$/.test(trimmed)) {
+    return Number.parseInt(trimmed.replace(/_/g, ''), 10);
+  }
+  if (/^[+-]?\d+(?:_\d+)*\.\d+(?:_\d+)*$/.test(trimmed)) {
+    return Number.parseFloat(trimmed.replace(/_/g, ''));
+  }
+  if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+    const inner = trimmed.slice(1, -1).trim();
+    if (!inner) {
+      return [];
+    }
+    return splitTomlTopLevel(inner, ',')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0)
+      .map(parseTomlValue);
+  }
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    const inner = trimmed.slice(1, -1).trim();
+    const out: Record<string, unknown> = {};
+    if (!inner) {
+      return out;
+    }
+    for (const pair of splitTomlTopLevel(inner, ',')) {
+      const cleanedPair = pair.trim();
+      if (!cleanedPair) {
+        continue;
+      }
+      const eqIdx = findTomlAssignmentIndex(cleanedPair);
+      if (eqIdx <= 0) {
+        throw new Error(`Invalid inline table entry "${cleanedPair}"`);
+      }
+      const keyPath = parseTomlKeyPath(cleanedPair.slice(0, eqIdx));
+      const val = parseTomlValue(cleanedPair.slice(eqIdx + 1));
+      assignNestedRecord(out, keyPath, val);
+    }
+    return out;
+  }
+  throw new Error(`Unsupported TOML value: ${trimmed}`);
+}
+
+function findTomlAssignmentIndex(line: string): number {
+  let inDouble = false;
+  let inSingle = false;
+  let escaped = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i]!;
+    if (inDouble) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+    } else if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '=') {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function assignNestedRecord(
+  target: Record<string, unknown>,
+  keyPath: string[],
+  value: unknown
+): void {
+  let cursor: Record<string, unknown> = target;
+  for (let i = 0; i < keyPath.length - 1; i += 1) {
+    const seg = keyPath[i]!;
+    if (!isRecord(cursor[seg])) {
+      cursor[seg] = {};
+    }
+    cursor = cursor[seg] as Record<string, unknown>;
+  }
+  const leaf = keyPath[keyPath.length - 1]!;
+  cursor[leaf] = value;
+}
+
+/**
+ * Parses either a JSON object or a TOML `ProtocolPipelineSpec` document
+ * (including `[[steps]]`, `[vars]`, `[steps.headers]`, `[steps.extract_json]`, etc.).
+ */
+export function parseProtocolPipelineInput(rawText: string): Record<string, unknown> {
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    throw new Error('Protocol pipeline definition must not be empty.');
+  }
+
+  if (trimmed.startsWith('{')) {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!isRecord(parsed)) {
+      throw new Error('Protocol pipeline JSON must be an object (e.g. { "steps": [...] }).');
+    }
+    return parsed;
+  }
+
+  const root: Record<string, unknown> = {};
+  const steps: Record<string, unknown>[] = [];
+  let currentTarget: Record<string, unknown> = root;
+  let currentStep: Record<string, unknown> | null = null;
+
+  const rawLines = trimmed.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i += 1) {
+    const rawLine = rawLines[i]!;
+    const cleaned = stripTomlComment(rawLine).trim();
+    if (!cleaned) {
+      continue;
+    }
+
+    if (cleaned.startsWith('[[') && cleaned.endsWith(']]')) {
+      const tableName = cleaned.slice(2, -2).trim();
+      const keyPath = parseTomlKeyPath(tableName);
+      if (keyPath.length === 1 && keyPath[0] === 'steps') {
+        const nextStep: Record<string, unknown> = {};
+        steps.push(nextStep);
+        currentStep = nextStep;
+        currentTarget = nextStep;
+        continue;
+      }
+      throw new Error(`Unsupported TOML array table [[${tableName}]] on line ${i + 1}`);
+    }
+
+    if (cleaned.startsWith('[') && cleaned.endsWith(']')) {
+      const tableName = cleaned.slice(1, -1).trim();
+      const keyPath = parseTomlKeyPath(tableName);
+      if (keyPath[0] === 'steps' && keyPath.length >= 2) {
+        if (!currentStep) {
+          throw new Error(`TOML table [${tableName}] appeared before any [[steps]] on line ${i + 1}`);
+        }
+        let cursor = currentStep;
+        for (let segIdx = 1; segIdx < keyPath.length; segIdx += 1) {
+          const seg = keyPath[segIdx]!;
+          if (!isRecord(cursor[seg])) {
+            cursor[seg] = {};
+          }
+          cursor = cursor[seg] as Record<string, unknown>;
+        }
+        currentTarget = cursor;
+        continue;
+      }
+      let cursor = root;
+      for (const seg of keyPath) {
+        if (!isRecord(cursor[seg])) {
+          cursor[seg] = {};
+        }
+        cursor = cursor[seg] as Record<string, unknown>;
+      }
+      currentTarget = cursor;
+      continue;
+    }
+
+    const eqIdx = findTomlAssignmentIndex(cleaned);
+    if (eqIdx <= 0) {
+      throw new Error(`Invalid TOML syntax on line ${i + 1}: "${cleaned}"`);
+    }
+    const rawKey = cleaned.slice(0, eqIdx).trim();
+    let rawVal = cleaned.slice(eqIdx + 1).trim();
+
+    // Join multi-line triple-quoted strings if spanning multiple lines
+    for (const quote of ['"""', "'''"] as const) {
+      if (rawVal.startsWith(quote) && (rawVal.length < 6 || !rawVal.endsWith(quote))) {
+        const acc = [rawVal];
+        let closed = false;
+        while (i + 1 < rawLines.length) {
+          i += 1;
+          const nextLine = rawLines[i]!;
+          acc.push(nextLine);
+          if (nextLine.trimEnd().endsWith(quote)) {
+            closed = true;
+            break;
+          }
+        }
+        if (!closed) {
+          throw new Error(`Unterminated multi-line TOML string for key "${rawKey}"`);
+        }
+        rawVal = acc.join('\n').trim();
+        break;
+      }
+    }
+
+    const keyPath = parseTomlKeyPath(rawKey);
+    const parsedVal = parseTomlValue(rawVal);
+    assignNestedRecord(currentTarget, keyPath, parsedVal);
+  }
+
+  if (steps.length > 0 || !Array.isArray(root.steps)) {
+    root.steps = steps;
+  }
+
+  return root;
+}
+
 function interpolateDemoVars(template: string, vars: Record<string, string>): string {
   return template.replace(TEMPLATE_VAR_REGEX, (_match, rawKey: string) => {
     const key = rawKey.trim();
@@ -4286,6 +4734,19 @@ interface DemoHandInputTrack {
   typedText: string;
 }
 
+interface DemoScriptRecordingSession {
+  hand_id: string;
+  enclave: string;
+  recording: boolean;
+  started_at: string;
+  include_hosts: string[];
+  ignore_static_assets: boolean;
+  max_entries: number;
+  ignored_static_count: number;
+  exchange_pool: CapturedHttpExchangeSummary[];
+  captured_requests: CapturedHttpExchangeSummary[];
+}
+
 export class DaemonControlClient {
   private config: DaemonClientConfig;
   private _connectionMode: ConnectionMode = 'demo-simulation';
@@ -4317,6 +4778,7 @@ export class DaemonControlClient {
   private demoLastConfigReload: ConfigReloadResponseDto;
   private demoScripts: Map<string, ScriptRecordDto>;
   private demoHotReloadedScripts: Set<string> = new Set();
+  private demoRecordings: Map<string, DemoScriptRecordingSession> = new Map();
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -9515,6 +9977,334 @@ export class DaemonControlClient {
         handoff_action: result.handoff_action,
         total_latency_ms: result.total_latency_ms,
         order_id: result.order_id,
+      },
+    });
+
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave G Zero-Browser Script Recorder (`/v1/hands/{id}/record/*`)
+  // ---------------------------------------------------------------------------
+
+  public async startScriptRecording(
+    handId: string,
+    req?: StartScriptRecordingRequest
+  ): Promise<ScriptRecordingStatus> {
+    const cleanHandId = validateHandIdInput(handId);
+    const includeHosts = req?.include_hosts ? normalizeStringArray(req.include_hosts) : [];
+    const ignoreStaticAssets =
+      typeof req?.ignore_static_assets === 'boolean' ? req.ignore_static_assets : true;
+    const maxEntries =
+      typeof req?.max_entries === 'number' && Number.isFinite(req.max_entries) && req.max_entries > 0
+        ? Math.round(req.max_entries)
+        : 200;
+
+    const wirePayload: Record<string, unknown> = {
+      ignore_static_assets: ignoreStaticAssets,
+      max_entries: maxEntries,
+    };
+    if (includeHosts.length > 0) {
+      wirePayload.include_hosts = includeHosts;
+    }
+
+    let status: ScriptRecordingStatus | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('start_script_recording', {
+            endpoint: null,
+            handId: cleanHandId,
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            status = normalizeScriptRecordingStatus(unwrapped.data, cleanHandId);
+          }
+        } catch {
+          status = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/record/start`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(wirePayload),
+            }
+          );
+          status = normalizeScriptRecordingStatus(resp, cleanHandId);
+        } catch {
+          status = null;
+        }
+      }
+    }
+
+    if (!status) {
+      const now = new Date().toISOString();
+      const fixtureHand = INITIAL_DEMO_HANDS.find((h) => h.hand_id === cleanHandId);
+      const trackedHand = this.demoHandState.get(cleanHandId);
+      const handUrl = trackedHand?.url ?? fixtureHand?.url;
+      const enclave = fixtureHand?.enclave ?? 'shop';
+      const exchangePool = buildDemoRecordingExchangeSequence({
+        handUrl,
+        includeHosts,
+        startedAtIso: now,
+      });
+      const initialCount = Math.min(2, maxEntries, exchangePool.length);
+      const capturedRequests = exchangePool.slice(0, initialCount).map((item) => ({ ...item }));
+      const ignoredStaticCount = ignoreStaticAssets ? 6 : 0;
+
+      const session: DemoScriptRecordingSession = {
+        hand_id: cleanHandId,
+        enclave,
+        recording: true,
+        started_at: now,
+        include_hosts: [...includeHosts],
+        ignore_static_assets: ignoreStaticAssets,
+        max_entries: maxEntries,
+        ignored_static_count: ignoredStaticCount,
+        exchange_pool: exchangePool,
+        captured_requests: capturedRequests,
+      };
+      this.demoRecordings.set(cleanHandId, session);
+      status = {
+        hand_id: session.hand_id,
+        recording: session.recording,
+        started_at: session.started_at,
+        captured_count: session.captured_requests.length,
+        ignored_static_count: session.ignored_static_count,
+        include_hosts: [...session.include_hosts],
+        ignore_static_assets: session.ignore_static_assets,
+        max_entries: session.max_entries,
+        captured_requests: session.captured_requests.map((item) => ({ ...item })),
+      };
+    }
+
+    this.emitEvent({
+      type: 'script.recording_started',
+      category: 'script',
+      level: 'info',
+      hand_id: cleanHandId,
+      summary: `Zero-browser recorder armed on ${cleanHandId}${
+        status.include_hosts.length > 0 ? ` (hosts: ${status.include_hosts.join(', ')})` : ''
+      }`,
+      payload: {
+        hand_id: status.hand_id,
+        include_hosts: status.include_hosts,
+        ignore_static_assets: status.ignore_static_assets,
+        max_entries: status.max_entries,
+      },
+    });
+
+    return status;
+  }
+
+  public async getScriptRecordingStatus(handId: string): Promise<ScriptRecordingStatus> {
+    const cleanHandId = validateHandIdInput(handId);
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_script_recording_status', {
+            endpoint: null,
+            handId: cleanHandId,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeScriptRecordingStatus(unwrapped.data, cleanHandId);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back to demo status below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/record/status`,
+            this.config
+          );
+          const normalized = normalizeScriptRecordingStatus(resp, cleanHandId);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back to demo status below.
+        }
+      }
+    }
+
+    const session = this.demoRecordings.get(cleanHandId);
+    if (!session) {
+      return buildIdleDemoRecordingStatus(cleanHandId);
+    }
+
+    if (session.recording) {
+      const cap = Math.min(session.max_entries, session.exchange_pool.length);
+      if (session.captured_requests.length < cap) {
+        const nextSeed = session.exchange_pool[session.captured_requests.length];
+        if (nextSeed) {
+          session.captured_requests.push({
+            ...nextSeed,
+            captured_at: new Date().toISOString(),
+          });
+        }
+      }
+      if (session.ignore_static_assets && session.ignored_static_count < 32) {
+        session.ignored_static_count += 4;
+      }
+    }
+
+    return {
+      hand_id: session.hand_id,
+      recording: session.recording,
+      started_at: session.started_at,
+      captured_count: session.captured_requests.length,
+      ignored_static_count: session.ignored_static_count,
+      include_hosts: [...session.include_hosts],
+      ignore_static_assets: session.ignore_static_assets,
+      max_entries: session.max_entries,
+      captured_requests: session.captured_requests.map((item) => ({ ...item })),
+    };
+  }
+
+  public async stopScriptRecording(
+    handId: string,
+    req?: StopScriptRecordingRequest
+  ): Promise<StopScriptRecordingResponse> {
+    const cleanHandId = validateHandIdInput(handId);
+    const cleanScriptName = req?.script_name?.trim()
+      ? validateScriptNameInput(req.script_name)
+      : undefined;
+    const description = req?.description?.trim() || undefined;
+    const saveScript =
+      typeof req?.save_script === 'boolean' ? req.save_script : Boolean(cleanScriptName);
+    const saveCookiesToVault =
+      typeof req?.save_cookies_to_vault === 'boolean' ? req.save_cookies_to_vault : true;
+    const vaultSessionKey = req?.vault_session_key?.trim() || undefined;
+    const minStatus =
+      typeof req?.min_status === 'number' && Number.isFinite(req.min_status)
+        ? Math.round(req.min_status)
+        : undefined;
+    const maxStatus =
+      typeof req?.max_status === 'number' && Number.isFinite(req.max_status)
+        ? Math.round(req.max_status)
+        : undefined;
+
+    const wirePayload: Record<string, unknown> = {
+      save_script: saveScript,
+      save_cookies_to_vault: saveCookiesToVault,
+    };
+    if (cleanScriptName) wirePayload.script_name = cleanScriptName;
+    if (description) wirePayload.description = description;
+    if (vaultSessionKey) wirePayload.vault_session_key = vaultSessionKey;
+    if (minStatus !== undefined) wirePayload.min_status = minStatus;
+    if (maxStatus !== undefined) wirePayload.max_status = maxStatus;
+
+    let result: StopScriptRecordingResponse | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('stop_script_recording', {
+            endpoint: null,
+            handId: cleanHandId,
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeStopScriptRecordingResponse(unwrapped.data, cleanHandId);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/record/stop`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(wirePayload),
+            }
+          );
+          result = normalizeStopScriptRecordingResponse(resp, cleanHandId);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const session = this.demoRecordings.get(cleanHandId);
+      const fixtureHand = INITIAL_DEMO_HANDS.find((h) => h.hand_id === cleanHandId);
+      const enclave = session?.enclave ?? fixtureHand?.enclave ?? 'shop';
+      const captured = session ? session.captured_requests.map((item) => ({ ...item })) : [];
+
+      if (session) {
+        session.recording = false;
+      }
+
+      result = buildDemoStopRecordingSynthesis({
+        handId: cleanHandId,
+        enclave,
+        capturedRequests: captured,
+        scriptName: cleanScriptName ?? null,
+        saveScript,
+        saveCookiesToVault,
+        vaultSessionKey: vaultSessionKey ?? null,
+        minStatus,
+        maxStatus,
+      });
+
+      if (result.saved_script_name) {
+        const now = new Date().toISOString();
+        const savedRecord: ScriptRecordDto = {
+          name: result.saved_script_name,
+          kind: 'protocol_pipeline',
+          description:
+            description ??
+            `Zero-browser pipeline recorded from ${cleanHandId} (${result.synthesized_steps} steps, ${result.extracted_variables.length} auto-extracted vars).`,
+          source: 'user',
+          path: `~/.sahasra/scripts/${result.saved_script_name}.json`,
+          content: null,
+          pipeline: JSON.parse(JSON.stringify(result.pipeline)) as Record<string, unknown>,
+          tags: ['zero-browser', 'recorded', 'hot-reload'],
+          updated_at: now,
+        };
+        this.demoScripts.set(result.saved_script_name, cloneScriptRecord(savedRecord));
+        this.demoHotReloadedScripts.add(result.saved_script_name);
+      }
+    }
+
+    this.emitEvent({
+      type: 'script.recording_stopped',
+      category: 'script',
+      level: result.warnings.length > 0 ? 'warn' : 'info',
+      hand_id: cleanHandId,
+      summary: `Synthesized ${result.synthesized_steps}-step Zero-Browser Pipeline from ${cleanHandId} (${result.extracted_variables.length} vars, ${result.cookies_captured} cookies${
+        result.saved_script_name ? ` → saved "${result.saved_script_name}"` : ''
+      })`,
+      payload: {
+        hand_id: result.hand_id,
+        enclave: result.enclave,
+        captured_count: result.captured_count,
+        synthesized_steps: result.synthesized_steps,
+        extracted_variables: result.extracted_variables,
+        cookies_captured: result.cookies_captured,
+        cookies_saved_to_vault: result.cookies_saved_to_vault,
+        vault_session_key: result.vault_session_key,
+        saved_script_name: result.saved_script_name,
       },
     });
 

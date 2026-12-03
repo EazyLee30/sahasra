@@ -7,6 +7,7 @@ import {
   daemonEventToDto,
   fetchLiveDaemonSnapshot,
   normalizeCancelScheduleResponse,
+  normalizeCapturedHttpExchangeSummary,
   normalizeConfigReloadResponse,
   normalizeDeleteScriptResponse,
   normalizeOtaApplyResponse,
@@ -18,8 +19,12 @@ import {
   normalizeScheduleExecutionProfile,
   normalizeScheduleTaskSummary,
   normalizeScriptRecord,
+  normalizeScriptRecordingStatus,
   normalizeScriptRunResult,
   normalizeScriptSummary,
+  normalizeStopScriptRecordingResponse,
+  parseProtocolPipelineInput,
+  validateHandIdInput,
 } from './daemon-client';
 import {
   EDITION_CATALOG,
@@ -29,6 +34,7 @@ import {
   INITIAL_DEMO_EVENTS,
   INITIAL_DEMO_HANDS,
   INITIAL_DEMO_MULTI_CURSOR_GROUP,
+  serializeProtocolPipelineToToml,
 } from '../data/demo-fixtures';
 import type {
   AuditRecordDto,
@@ -5609,5 +5615,529 @@ describe('DaemonControlClient — Wave F Zero-Browser Script Studio, Auto-OTA Po
 
     const reload = await client.reloadSystemConfig();
     expect(reload.scripts_loaded).toBe(6);
+  });
+});
+
+describe('DaemonControlClient — Wave G Zero-Browser Script Recorder & Pipeline TOML', () => {
+  test('normalizes CapturedHttpExchangeSummary, ScriptRecordingStatus, and StopScriptRecordingResponse cleanly', () => {
+    const exchange = normalizeCapturedHttpExchangeSummary({
+      seq: 3,
+      method: 'post',
+      url: 'https://api.shop.example.com/v1/cart',
+      status: 201,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 27,
+      captured_at: '2026-12-03T11:05:00Z',
+    });
+    expect(exchange).toEqual({
+      seq: 3,
+      method: 'POST',
+      url: 'https://api.shop.example.com/v1/cart',
+      status: 201,
+      content_type: 'application/json',
+      resource_type: 'fetch',
+      duration_ms: 27,
+      captured_at: '2026-12-03T11:05:00Z',
+    });
+
+    const status = normalizeScriptRecordingStatus(
+      {
+        hand_id: 'h3',
+        recording: true,
+        started_at: '2026-12-03T11:00:00Z',
+        captured_count: 1,
+        ignored_static_count: 12,
+        include_hosts: ['api.shop.example.com'],
+        ignore_static_assets: true,
+        max_entries: 150,
+        captured_requests: [exchange],
+      },
+      'h3'
+    );
+    expect(status?.recording).toBe(true);
+    expect(status?.captured_count).toBe(1);
+    expect(status?.ignored_static_count).toBe(12);
+    expect(status?.captured_requests).toHaveLength(1);
+
+    // Stop response auto-generates pipeline_toml when omitted
+    const stopWithPipelineOnly = normalizeStopScriptRecordingResponse(
+      {
+        hand_id: 'h3',
+        enclave: 'shop',
+        captured_count: 2,
+        synthesized_steps: 1,
+        extracted_variables: ['csrf_token', 'order_id'],
+        cookies_captured: 4,
+        cookies_saved_to_vault: true,
+        vault_session_key: 'vault://enclaves/shop/sessions/h3',
+        saved_script_name: 'recorded-checkout',
+        pipeline: {
+          materialize_browser_on_handoff: false,
+          steps: [
+            {
+              name: 'probe_stock',
+              method: 'GET',
+              url: 'https://api.shop.example.com/v1/stock',
+              expect_status_min: 200,
+              expect_status_max: 299,
+            },
+          ],
+        },
+        warnings: ['1 non-2xx exchange skipped'],
+      },
+      'h3'
+    );
+    expect(stopWithPipelineOnly).not.toBeNull();
+    expect(stopWithPipelineOnly?.extracted_variables).toEqual(['csrf_token', 'order_id']);
+    expect(stopWithPipelineOnly?.cookies_saved_to_vault).toBe(true);
+    expect(stopWithPipelineOnly?.pipeline_toml).toContain('[[steps]]');
+    expect(stopWithPipelineOnly?.pipeline_toml).toContain('name = "probe_stock"');
+
+    // Stop response parses pipeline from pipeline_toml if pipeline object omitted
+    const stopWithTomlOnly = normalizeStopScriptRecordingResponse(
+      {
+        hand_id: 'h1',
+        enclave: 'research',
+        captured_count: 1,
+        synthesized_steps: 1,
+        extracted_variables: { token: 'data.token' },
+        cookies_captured: 2,
+        cookies_saved_to_vault: false,
+        vault_session_key: null,
+        saved_script_name: null,
+        pipeline_toml: [
+          'materialize_browser_on_handoff = false',
+          '',
+          '[[steps]]',
+          'name = "fetch_feed"',
+          'method = "GET"',
+          'url = "https://api.github.com/repos/EazyLee30/sahasra/pulls"',
+        ].join('\n'),
+        warnings: [],
+      },
+      'h1'
+    );
+    expect(stopWithTomlOnly?.extracted_variables).toEqual(['token']);
+    expect(Array.isArray(stopWithTomlOnly?.pipeline.steps)).toBe(true);
+    expect((stopWithTomlOnly?.pipeline.steps as Array<Record<string, unknown>>)[0]?.name).toBe(
+      'fetch_feed'
+    );
+  });
+
+  test('round-trips ProtocolPipelineSpec TOML and JSON via serializeProtocolPipelineToToml and parseProtocolPipelineInput', () => {
+    const spec: Record<string, unknown> = {
+      handoff_checkout_var: 'checkout_url',
+      handoff_order_id_var: 'order_id',
+      materialize_browser_on_handoff: false,
+      vars: {
+        sku: 'KEYCAP-A1',
+        qty: '2',
+      },
+      steps: [
+        {
+          name: 'bootstrap_session',
+          method: 'GET',
+          url: 'https://api.shop.example.com/v1/session',
+          expect_status_min: 200,
+          expect_status_max: 299,
+          headers: {
+            accept: 'application/json',
+          },
+          extract_json: {
+            csrf_token: 'data.csrf_token',
+          },
+        },
+        {
+          name: 'reserve_order',
+          method: 'POST',
+          url: 'https://api.shop.example.com/v1/orders/reserve',
+          body: '{"sku":"{{sku}}","qty":"{{qty}}"}',
+          expect_status_min: 200,
+          expect_status_max: 201,
+          headers: {
+            'content-type': 'application/json',
+            'x-csrf-token': '{{csrf_token}}',
+          },
+          extract_json: {
+            order_id: 'data.order_id',
+            checkout_url: 'data.checkout_url',
+          },
+        },
+      ],
+    };
+
+    const toml = serializeProtocolPipelineToToml(spec);
+    expect(toml).toContain('handoff_checkout_var = "checkout_url"');
+    expect(toml).toContain('[vars]');
+    expect(toml).toContain('[[steps]]');
+    expect(toml).toContain('[steps.headers]');
+    expect(toml).toContain('[steps.extract_json]');
+
+    const parsedFromToml = parseProtocolPipelineInput(`# Generated comment\n${toml}`);
+    expect(parsedFromToml).toEqual(spec);
+
+    // Inline tables & literal strings in TOML
+    const customToml = [
+      'materialize_browser_on_handoff = false',
+      '[[steps]]',
+      "name = 'inline_step'",
+      'method = "POST"',
+      'url = "https://api.example.com/v1/go" # inline comment',
+      'body = \'{"ok":true}\'',
+      'headers = { "x-api-key" = "{{key}}", accept = "application/json" }',
+    ].join('\n');
+    const parsedCustom = parseProtocolPipelineInput(customToml);
+    const steps = parsedCustom.steps as Array<Record<string, unknown>>;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]?.name).toBe('inline_step');
+    expect(steps[0]?.body).toBe('{"ok":true}');
+    expect(steps[0]?.headers).toEqual({
+      'x-api-key': '{{key}}',
+      accept: 'application/json',
+    });
+
+    // JSON input also works seamlessly
+    const parsedFromJson = parseProtocolPipelineInput(JSON.stringify(spec));
+    expect(parsedFromJson).toEqual(spec);
+
+    // Malformed syntax throws cleanly
+    expect(() => parseProtocolPipelineInput('   ')).toThrow();
+    expect(() => parseProtocolPipelineInput('not a valid line')).toThrow();
+  });
+
+  test('demo mode supports Start -> Poll -> Stop & Synthesize TOML -> Auto-Save -> Zero-Browser Run', async () => {
+    const client = createDaemonClient();
+
+    // Validates dangerous hand_id and script_name inputs even in demo mode
+    expect(() => validateHandIdInput('../etc')).toThrow();
+    await expect(client.startScriptRecording('h1/bad')).rejects.toThrow();
+    await expect(client.getScriptRecordingStatus('h1?x=1')).rejects.toThrow();
+    await expect(
+      client.stopScriptRecording('h1', { script_name: '../evil' })
+    ).rejects.toThrow();
+
+    // Idle status before recording starts
+    const idle = await client.getScriptRecordingStatus('h1');
+    expect(idle.recording).toBe(false);
+    expect(idle.captured_count).toBe(0);
+
+    // Start recording with host filter and static asset ignore
+    const started = await client.startScriptRecording('h1', {
+      include_hosts: ['api.shop.example.com'],
+      ignore_static_assets: true,
+      max_entries: 100,
+    });
+    expect(started.hand_id).toBe('h1');
+    expect(started.recording).toBe(true);
+    expect(started.include_hosts).toEqual(['api.shop.example.com']);
+    expect(started.ignore_static_assets).toBe(true);
+    expect(started.captured_count).toBeGreaterThanOrEqual(2);
+    expect(started.ignored_static_count).toBeGreaterThan(0);
+
+    // Polling streams additional exchanges and increments ignored_static_count
+    const poll1 = await client.getScriptRecordingStatus('h1');
+    expect(poll1.recording).toBe(true);
+    expect(poll1.captured_count).toBeGreaterThan(started.captured_count);
+    expect(poll1.ignored_static_count).toBeGreaterThan(started.ignored_static_count);
+
+    const poll2 = await client.getScriptRecordingStatus('h1');
+    expect(poll2.captured_count).toBeGreaterThanOrEqual(poll1.captured_count);
+
+    // Stop recording, synthesize TOML, save cookies to Vault, and save script
+    const stopped = await client.stopScriptRecording('h1', {
+      script_name: 'recorded-demo-shop',
+      description: 'Recorded from h1 in demo mode',
+      save_script: true,
+      save_cookies_to_vault: true,
+    });
+    expect(stopped.hand_id).toBe('h1');
+    expect(stopped.synthesized_steps).toBeGreaterThanOrEqual(3);
+    expect(stopped.extracted_variables.length).toBeGreaterThan(0);
+    expect(stopped.cookies_captured).toBeGreaterThan(0);
+    expect(stopped.cookies_saved_to_vault).toBe(true);
+    expect(stopped.vault_session_key).toContain('vault://');
+    expect(stopped.saved_script_name).toBe('recorded-demo-shop');
+    expect(stopped.pipeline_toml).toContain('[[steps]]');
+
+    // Recording status transitions to stopped
+    const afterStop = await client.getScriptRecordingStatus('h1');
+    expect(afterStop.recording).toBe(false);
+
+    // Saved script immediately appears in Script Studio library & runs with 0 Chromium
+    const scripts = await client.listScripts();
+    const recordedSummary = scripts.find((s) => s.name === 'recorded-demo-shop');
+    expect(recordedSummary).toBeDefined();
+    expect(recordedSummary?.hot_reloaded).toBe(true);
+
+    const runResult = await client.runScriptHand({
+      script_name: 'recorded-demo-shop',
+      enclave: stopped.enclave,
+      materialize_browser_on_handoff: false,
+    });
+    expect(runResult.ok).toBe(true);
+    expect(runResult.browser_launched).toBe(false);
+    expect(runResult.steps.length).toBe(stopped.synthesized_steps);
+
+    const events = client.getRecentEvents();
+    expect(events.some((e) => e.type === 'script.recording_started' && e.category === 'script')).toBe(
+      true
+    );
+    expect(events.some((e) => e.type === 'script.recording_stopped' && e.category === 'script')).toBe(
+      true
+    );
+  });
+
+  test('live-tauri invokes start_script_recording, get_script_recording_status, and stop_script_recording', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
+      switch (cmd) {
+        case 'start_script_recording':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              hand_id: String(args?.handId),
+              recording: true,
+              started_at: '2026-12-03T11:10:00Z',
+              captured_count: 0,
+              ignored_static_count: 0,
+              include_hosts: ['api.acme.dev'],
+              ignore_static_assets: true,
+              max_entries: 120,
+              captured_requests: [],
+            },
+          };
+        case 'get_script_recording_status':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              hand_id: String(args?.handId),
+              recording: true,
+              started_at: '2026-12-03T11:10:00Z',
+              captured_count: 2,
+              ignored_static_count: 9,
+              include_hosts: ['api.acme.dev'],
+              ignore_static_assets: true,
+              max_entries: 120,
+              captured_requests: [
+                {
+                  seq: 1,
+                  method: 'GET',
+                  url: 'https://api.acme.dev/v1/me',
+                  status: 200,
+                  content_type: 'application/json',
+                  resource_type: 'fetch',
+                  duration_ms: 11,
+                  captured_at: '2026-12-03T11:10:01Z',
+                },
+                {
+                  seq: 2,
+                  method: 'POST',
+                  url: 'https://api.acme.dev/v1/items',
+                  status: 201,
+                  content_type: 'application/json',
+                  resource_type: 'xhr',
+                  duration_ms: 24,
+                  captured_at: '2026-12-03T11:10:03Z',
+                },
+              ],
+            },
+          };
+        case 'stop_script_recording':
+          return {
+            daemon_connected: true,
+            ok: true,
+            data: {
+              hand_id: String(args?.handId),
+              enclave: 'work',
+              captured_count: 2,
+              synthesized_steps: 2,
+              extracted_variables: ['session_token', 'item_id'],
+              cookies_captured: 3,
+              cookies_saved_to_vault: true,
+              vault_session_key: 'vault://enclaves/work/sessions/h3',
+              saved_script_name: 'acme-zero-browser',
+              pipeline: {
+                steps: [
+                  { name: 'get_me', method: 'GET', url: 'https://api.acme.dev/v1/me' },
+                  { name: 'create_item', method: 'POST', url: 'https://api.acme.dev/v1/items' },
+                ],
+              },
+              pipeline_toml:
+                '[[steps]]\nname = "get_me"\nmethod = "GET"\nurl = "https://api.acme.dev/v1/me"\n',
+              warnings: [],
+            },
+          };
+        default:
+          throw new Error(`Unexpected command ${cmd}`);
+      }
+    });
+
+    const startRes = await client.startScriptRecording('h3', {
+      include_hosts: ['api.acme.dev'],
+      ignore_static_assets: true,
+      max_entries: 120,
+    });
+    expect(startRes.recording).toBe(true);
+    expect(startRes.include_hosts).toEqual(['api.acme.dev']);
+
+    const statusRes = await client.getScriptRecordingStatus('h3');
+    expect(statusRes.captured_count).toBe(2);
+    expect(statusRes.ignored_static_count).toBe(9);
+    expect(statusRes.captured_requests[1]?.status).toBe(201);
+
+    const stopRes = await client.stopScriptRecording('h3', {
+      script_name: 'acme-zero-browser',
+      save_script: true,
+      save_cookies_to_vault: true,
+    });
+    expect(stopRes.synthesized_steps).toBe(2);
+    expect(stopRes.extracted_variables).toEqual(['session_token', 'item_id']);
+    expect(stopRes.saved_script_name).toBe('acme-zero-browser');
+    expect(stopRes.pipeline_toml).toContain('name = "get_me"');
+
+    expect(calls.find((c) => c.cmd === 'start_script_recording')?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      payload: {
+        include_hosts: ['api.acme.dev'],
+        ignore_static_assets: true,
+        max_entries: 120,
+      },
+    });
+    expect(calls.find((c) => c.cmd === 'get_script_recording_status')?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+    });
+    expect(calls.find((c) => c.cmd === 'stop_script_recording')?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      payload: {
+        script_name: 'acme-zero-browser',
+        save_script: true,
+        save_cookies_to_vault: true,
+      },
+    });
+  });
+
+  test('live-http calls /v1/hands/{id}/record/* endpoints and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (failNext) {
+        throw new Error('ECONNREFUSED');
+      }
+      if (url.endsWith('/v1/hands/h1/record/start') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            recording: true,
+            started_at: '2026-12-03T11:20:00Z',
+            captured_count: 0,
+            ignored_static_count: 0,
+            include_hosts: body?.include_hosts ?? [],
+            ignore_static_assets: body?.ignore_static_assets ?? true,
+            max_entries: body?.max_entries ?? 200,
+            captured_requests: [],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/h1/record/status') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            recording: true,
+            started_at: '2026-12-03T11:20:00Z',
+            captured_count: 1,
+            ignored_static_count: 5,
+            include_hosts: ['api.github.com'],
+            ignore_static_assets: true,
+            max_entries: 200,
+            captured_requests: [
+              {
+                seq: 1,
+                method: 'GET',
+                url: 'https://api.github.com/repos/EazyLee30/sahasra/pulls',
+                status: 200,
+                content_type: 'application/json',
+                resource_type: 'fetch',
+                duration_ms: 16,
+                captured_at: '2026-12-03T11:20:02Z',
+              },
+            ],
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/h1/record/stop') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            enclave: 'research',
+            captured_count: 1,
+            synthesized_steps: 1,
+            extracted_variables: ['pr_number'],
+            cookies_captured: 2,
+            cookies_saved_to_vault: Boolean(body?.save_cookies_to_vault),
+            vault_session_key: 'vault://enclaves/research/sessions/h1',
+            saved_script_name: body?.script_name ?? null,
+            pipeline: {
+              steps: [
+                {
+                  name: 'list_pulls',
+                  method: 'GET',
+                  url: 'https://api.github.com/repos/EazyLee30/sahasra/pulls',
+                },
+              ],
+            },
+            pipeline_toml:
+              '[[steps]]\nname = "list_pulls"\nmethod = "GET"\nurl = "https://api.github.com/repos/EazyLee30/sahasra/pulls"\n',
+            warnings: ['1 telemetry beacon ignored'],
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const started = await client.startScriptRecording('h1', {
+      include_hosts: ['api.github.com'],
+      ignore_static_assets: true,
+    });
+    expect(started.recording).toBe(true);
+    expect(started.include_hosts).toEqual(['api.github.com']);
+
+    const polled = await client.getScriptRecordingStatus('h1');
+    expect(polled.captured_count).toBe(1);
+    expect(polled.captured_requests[0]?.url).toContain('/pulls');
+
+    const stopped = await client.stopScriptRecording('h1', {
+      script_name: 'gh-pulls-pipeline',
+      save_script: true,
+      save_cookies_to_vault: true,
+    });
+    expect(stopped.synthesized_steps).toBe(1);
+    expect(stopped.saved_script_name).toBe('gh-pulls-pipeline');
+    expect(stopped.warnings).toEqual(['1 telemetry beacon ignored']);
+
+    expect(
+      requests.some((r) => r.method === 'POST' && r.url.endsWith('/v1/hands/h1/record/start'))
+    ).toBe(true);
+    expect(
+      requests.some((r) => r.method === 'GET' && r.url.endsWith('/v1/hands/h1/record/status'))
+    ).toBe(true);
+    expect(
+      requests.some((r) => r.method === 'POST' && r.url.endsWith('/v1/hands/h1/record/stop'))
+    ).toBe(true);
+
+    // Offline fallback returns interactive demo recording session cleanly
+    failNext = true;
+    const fallbackStart = await client.startScriptRecording('h1');
+    expect(fallbackStart.recording).toBe(true);
+    expect(fallbackStart.captured_count).toBeGreaterThanOrEqual(1);
   });
 });

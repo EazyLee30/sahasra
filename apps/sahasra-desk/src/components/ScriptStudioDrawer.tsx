@@ -1,5 +1,6 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import type { DaemonControlClient } from '../lib/daemon-client';
+import { serializeProtocolPipelineToToml } from '../data/demo-fixtures';
+import { type DaemonControlClient, parseProtocolPipelineInput } from '../lib/daemon-client';
 import type {
   ConnectionMode,
   HandSummary,
@@ -7,9 +8,11 @@ import type {
   ScriptHandoffAction,
   ScriptKind,
   ScriptRecordDto,
+  ScriptRecordingStatus,
   ScriptRunRequestDto,
   ScriptRunResultDto,
   ScriptSummaryDto,
+  StopScriptRecordingResponse,
 } from '../types/control-plane';
 
 export interface ScriptStudioDrawerProps {
@@ -195,6 +198,21 @@ export function parseKeyValueLines(raw: string): Record<string, string> {
   return vars;
 }
 
+export function parseHostFilterInput(raw: string): string[] {
+  const hosts: string[] = [];
+  for (const token of raw.split(/[,\n]+/)) {
+    const cleaned = token
+      .trim()
+      .replace(/^https?:\/\//i, '')
+      .replace(/\/.*$/, '')
+      .trim();
+    if (cleaned.length > 0 && !hosts.includes(cleaned)) {
+      hosts.push(cleaned);
+    }
+  }
+  return hosts;
+}
+
 export function ScriptStudioDrawer({
   open,
   scripts,
@@ -216,6 +234,19 @@ export function ScriptStudioDrawer({
     [hands]
   );
 
+  const fullBrowserHands = useMemo(
+    () =>
+      hands.filter(
+        (hand) =>
+          hand.kind === 'browser' &&
+          hand.engine_mode === 'full' &&
+          hand.state !== 'Closed' &&
+          hand.state !== 'Hibernated' &&
+          hand.state !== 'Failed'
+      ),
+    [hands]
+  );
+
   // Library & editor state
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [loadedRecord, setLoadedRecord] = useState<ScriptRecordDto | null>(null);
@@ -223,10 +254,24 @@ export function ScriptStudioDrawer({
 
   const [editorName, setEditorName] = useState('my-restock-pipeline');
   const [editorKind, setEditorKind] = useState<ScriptKind>('protocol_pipeline');
+  const [editorFormat, setEditorFormat] = useState<'json' | 'toml'>('json');
   const [editorDescription, setEditorDescription] = useState('');
   const [editorTags, setEditorTags] = useState('zero-browser, hot-reload');
   const [editorBody, setEditorBody] = useState<string>(NEW_SCRIPT_TEMPLATES.protocol_pipeline);
   const [editorDirty, setEditorDirty] = useState(false);
+
+  // Wave G Zero-Browser Recorder state
+  const [recorderExpanded, setRecorderExpanded] = useState(true);
+  const [recorderHandId, setRecorderHandId] = useState('');
+  const [recorderHostsInput, setRecorderHostsInput] = useState('');
+  const [recorderIgnoreStatic, setRecorderIgnoreStatic] = useState(true);
+  const [recorderSaveCookiesToVault, setRecorderSaveCookiesToVault] = useState(true);
+  const [recorderScriptName, setRecorderScriptName] = useState('');
+  const [recordingStarting, setRecordingStarting] = useState(false);
+  const [recordingStopping, setRecordingStopping] = useState(false);
+  const [activeRecorderHandId, setActiveRecorderHandId] = useState<string | null>(null);
+  const [recordingStatus, setRecordingStatus] = useState<ScriptRecordingStatus | null>(null);
+  const [lastSynthesis, setLastSynthesis] = useState<StopScriptRecordingResponse | null>(null);
 
   // Runner state
   const [runEnclave, setRunEnclave] = useState('shop');
@@ -252,6 +297,7 @@ export function ScriptStudioDrawer({
     setCreatingNew(false);
     setEditorName(record.name);
     setEditorKind(record.kind);
+    setEditorFormat('json');
     setEditorDescription(record.description);
     setEditorTags(record.tags.join(', '));
     setEditorBody(
@@ -311,6 +357,61 @@ export function ScriptStudioDrawer({
     }
   }, [open, selectedName, creatingNew, scripts, loadScriptByName]);
 
+  // Keep recorder Full Hand selector pointing at a valid live Full Hand when not recording
+  useEffect(() => {
+    if (!open || activeRecorderHandId) {
+      return;
+    }
+    if (
+      fullBrowserHands.length > 0 &&
+      (!recorderHandId || !fullBrowserHands.some((h) => h.hand_id === recorderHandId))
+    ) {
+      setRecorderHandId(fullBrowserHands[0]!.hand_id);
+    } else if (fullBrowserHands.length === 0 && recorderHandId) {
+      setRecorderHandId('');
+    }
+  }, [open, activeRecorderHandId, fullBrowserHands, recorderHandId]);
+
+  // Poll GET /v1/hands/{id}/record/status every 1.5s while a recording session is active
+  const isRecordingActive = Boolean(activeRecorderHandId && recordingStatus?.recording);
+  useEffect(() => {
+    if (!open || !isRecordingActive || !activeRecorderHandId) {
+      return;
+    }
+    let cancelled = false;
+    let inFlight = false;
+    const handToPoll = activeRecorderHandId;
+
+    const timer = window.setInterval(() => {
+      if (cancelled || inFlight) {
+        return;
+      }
+      inFlight = true;
+      void daemonClient
+        .getScriptRecordingStatus(handToPoll)
+        .then((nextStatus) => {
+          if (cancelled) {
+            return;
+          }
+          setRecordingStatus(nextStatus);
+          if (!nextStatus.recording) {
+            setActiveRecorderHandId(null);
+          }
+        })
+        .catch(() => {
+          // Preserve current UI state across transient poll errors.
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 1500);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [open, isRecordingActive, activeRecorderHandId, daemonClient]);
+
   if (!open) {
     return null;
   }
@@ -333,6 +434,7 @@ export function ScriptStudioDrawer({
     setLoadedRecord(null);
     setEditorName(`user-pipeline-${scripts.length + 1}`);
     setEditorKind('protocol_pipeline');
+    setEditorFormat('json');
     setEditorDescription('Custom zero-browser protocol pipeline');
     setEditorTags('zero-browser, custom, hot-reload');
     setEditorBody(NEW_SCRIPT_TEMPLATES.protocol_pipeline);
@@ -344,28 +446,214 @@ export function ScriptStudioDrawer({
 
   const handleEditorKindChange = (nextKind: ScriptKind) => {
     setEditorKind(nextKind);
+    if (nextKind === 'protocol_pipeline') {
+      setEditorFormat('json');
+    }
     setEditorDirty(true);
     if (creatingNew || !editorBody.trim()) {
       setEditorBody(NEW_SCRIPT_TEMPLATES[nextKind]);
     }
   };
 
-  const handleFormatPipelineJson = () => {
+  const handleFormatPipeline = () => {
     if (editorKind !== 'protocol_pipeline') {
       return;
     }
     try {
-      const parsed: unknown = JSON.parse(editorBody);
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-        setError('Protocol pipeline must be a valid JSON object (e.g. { "steps": [...] }).');
-        return;
+      const parsed = parseProtocolPipelineInput(editorBody);
+      if (editorFormat === 'toml') {
+        setEditorBody(serializeProtocolPipelineToToml(parsed));
+      } else {
+        setEditorBody(JSON.stringify(parsed, null, 2));
       }
-      setEditorBody(JSON.stringify(parsed, null, 2));
       setError(null);
     } catch (err) {
       setError(
-        `Invalid pipeline JSON: ${err instanceof Error ? err.message : 'syntax error'}`
+        `Invalid pipeline ${editorFormat.toUpperCase()}: ${
+          err instanceof Error ? err.message : 'syntax error'
+        }`
       );
+    }
+  };
+
+  const handleTogglePipelineFormat = () => {
+    if (editorKind !== 'protocol_pipeline') {
+      return;
+    }
+    try {
+      const parsed = parseProtocolPipelineInput(editorBody);
+      if (editorFormat === 'toml') {
+        setEditorBody(JSON.stringify(parsed, null, 2));
+        setEditorFormat('json');
+      } else {
+        setEditorBody(serializeProtocolPipelineToToml(parsed));
+        setEditorFormat('toml');
+      }
+      setError(null);
+    } catch (err) {
+      setError(
+        `Cannot convert pipeline format: ${err instanceof Error ? err.message : 'syntax error'}`
+      );
+    }
+  };
+
+  const handleStartRecording = async () => {
+    if (recordingStarting || isRecordingActive) {
+      return;
+    }
+    const targetHandId = recorderHandId.trim();
+    if (!targetHandId) {
+      setError('Select a live Full Browser Hand to start network recording.');
+      return;
+    }
+
+    const includeHosts = parseHostFilterInput(recorderHostsInput);
+    setRecordingStarting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const status = await daemonClient.startScriptRecording(targetHandId, {
+        ...(includeHosts.length > 0 ? { include_hosts: includeHosts } : {}),
+        ignore_static_assets: recorderIgnoreStatic,
+      });
+      setRecordingStatus(status);
+      setActiveRecorderHandId(status.hand_id);
+      setLastSynthesis(null);
+      setNotice(
+        `Recording live browser API traffic on ${status.hand_id} (polling every 1.5s${
+          includeHosts.length > 0 ? ` · hosts: ${includeHosts.join(', ')}` : ''
+        }).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start browser script recording.');
+    } finally {
+      setRecordingStarting(false);
+    }
+  };
+
+  const handleStopRecording = async () => {
+    const targetHandId = activeRecorderHandId ?? recorderHandId.trim();
+    if (recordingStopping || !targetHandId) {
+      return;
+    }
+
+    const cleanTargetScriptName = recorderScriptName.trim();
+    const shouldSave = cleanTargetScriptName.length > 0;
+    setRecordingStopping(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const synthesized = await daemonClient.stopScriptRecording(targetHandId, {
+        ...(shouldSave ? { script_name: cleanTargetScriptName } : {}),
+        description: `Zero-browser pipeline recorded from ${targetHandId}`,
+        save_script: shouldSave,
+        save_cookies_to_vault: recorderSaveCookiesToVault,
+      });
+      setActiveRecorderHandId(null);
+      setRecordingStatus((prev) => (prev ? { ...prev, recording: false } : prev));
+      setLastSynthesis(synthesized);
+
+      // Auto-load the synthesized pipeline_toml directly into the Script Studio editor
+      const generatedToml =
+        synthesized.pipeline_toml.trim().length > 0
+          ? synthesized.pipeline_toml
+          : serializeProtocolPipelineToToml(synthesized.pipeline);
+      const effectiveName =
+        synthesized.saved_script_name ??
+        (cleanTargetScriptName || `recorded-${synthesized.hand_id}-pipeline`);
+
+      setEditorKind('protocol_pipeline');
+      setEditorFormat('toml');
+      setEditorName(effectiveName);
+      setEditorDescription(
+        `Zero-browser pipeline recorded from ${synthesized.hand_id} (${synthesized.synthesized_steps} steps)`
+      );
+      setEditorTags('zero-browser, recorded, hot-reload');
+      setEditorBody(generatedToml);
+      setRunEnclave(synthesized.enclave || runEnclave);
+
+      const rawVars = synthesized.pipeline.vars;
+      if (rawVars && typeof rawVars === 'object' && !Array.isArray(rawVars)) {
+        const varLines = Object.entries(rawVars as Record<string, unknown>)
+          .filter(([, v]) => v !== null && v !== undefined)
+          .map(([k, v]) => `${k}=${String(v)}`);
+        if (varLines.length > 0) {
+          setVarsInput(varLines.join('\n'));
+        }
+      }
+
+      if (synthesized.saved_script_name) {
+        const refreshed = await daemonClient.listScripts();
+        onScriptsChanged(refreshed);
+        const savedRecord = await daemonClient.getScript(synthesized.saved_script_name);
+        setLoadedRecord(savedRecord);
+        setSelectedName(synthesized.saved_script_name);
+        setCreatingNew(false);
+        setEditorDirty(false);
+        setRunInlineBuffer(false);
+      } else {
+        setLoadedRecord(null);
+        setSelectedName(null);
+        setCreatingNew(true);
+        setEditorDirty(true);
+        setRunInlineBuffer(true);
+      }
+
+      setNotice(
+        `Synthesized ${synthesized.synthesized_steps}-step Zero-Browser Pipeline (${synthesized.extracted_variables.length} vars, ${synthesized.cookies_captured} cookies${
+          synthesized.cookies_saved_to_vault ? ' saved to Vault' : ''
+        }) and loaded TOML into Script Studio${
+          synthesized.saved_script_name ? ` (saved as "${synthesized.saved_script_name}")` : ''
+        }.`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Failed to stop recording & synthesize pipeline.'
+      );
+    } finally {
+      setRecordingStopping(false);
+    }
+  };
+
+  const handleRunSynthesizedZeroBrowser = async () => {
+    if (running || !lastSynthesis) {
+      return;
+    }
+
+    const parsedVars = parseKeyValueLines(varsInput);
+    const req: ScriptRunRequestDto = {
+      enclave: lastSynthesis.enclave || runEnclave.trim() || 'shop',
+      ...(Object.keys(parsedVars).length > 0 ? { vars: parsedVars } : {}),
+      materialize_browser_on_handoff: false,
+      notify_desktop: notifyDesktop,
+    };
+
+    if (lastSynthesis.saved_script_name && !editorDirty) {
+      req.script_name = lastSynthesis.saved_script_name;
+    } else {
+      req.kind = 'protocol_pipeline';
+      try {
+        req.pipeline = parseProtocolPipelineInput(editorBody);
+      } catch {
+        req.pipeline = lastSynthesis.pipeline;
+      }
+    }
+
+    setRunning(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const result = await daemonClient.runScriptHand(req);
+      setLastResult(result);
+      setNotice(
+        `Zero-Browser run ${result.run_id} finished in ${result.total_latency_ms}ms with 0 Chromium processes (~2–8 MiB RAM).`
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : 'Zero-browser execution of synthesized pipeline failed.'
+      );
+    } finally {
+      setRunning(false);
     }
   };
 
@@ -385,15 +673,12 @@ export function ScriptStudioDrawer({
 
     if (editorKind === 'protocol_pipeline') {
       try {
-        const parsed: unknown = JSON.parse(editorBody);
-        if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-          setError('Protocol pipeline JSON must be an object (e.g. { "steps": [...] }).');
-          return;
-        }
-        pipeline = parsed as Record<string, unknown>;
+        pipeline = parseProtocolPipelineInput(editorBody);
       } catch (err) {
         setError(
-          `Pipeline JSON parse error: ${err instanceof Error ? err.message : 'invalid JSON'}`
+          `Pipeline ${editorFormat.toUpperCase()} parse error: ${
+            err instanceof Error ? err.message : 'invalid definition'
+          }`
         );
         return;
       }
@@ -486,15 +771,12 @@ export function ScriptStudioDrawer({
       req.kind = editorKind;
       if (editorKind === 'protocol_pipeline') {
         try {
-          const parsed: unknown = JSON.parse(editorBody);
-          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
-            setError('Inline protocol pipeline must be a valid JSON object.');
-            return;
-          }
-          req.pipeline = parsed as Record<string, unknown>;
+          req.pipeline = parseProtocolPipelineInput(editorBody);
         } catch (err) {
           setError(
-            `Inline pipeline JSON error: ${err instanceof Error ? err.message : 'invalid JSON'}`
+            `Inline pipeline ${editorFormat.toUpperCase()} error: ${
+              err instanceof Error ? err.message : 'invalid definition'
+            }`
           );
           return;
         }
@@ -545,7 +827,7 @@ export function ScriptStudioDrawer({
         <div className="drawer-header">
           <div className="drawer-title-group">
             <span className="drawer-kicker">
-              WAVE F · ZERO-BROWSER SCRIPT STUDIO · HOT-RELOAD ENGINE
+              WAVE G · ZERO-BROWSER SCRIPT STUDIO · RECORDER &amp; HOT-RELOAD ENGINE
             </span>
             <h2 id="script-studio-drawer-title" className="drawer-title">
               Script Studio (0-Browser Pipeline Runner)
@@ -595,6 +877,335 @@ export function ScriptStudioDrawer({
               {notice}
             </div>
           )}
+
+          {/* Wave G — Record from Browser Hand (Zero-Browser Pipeline Synthesizer) */}
+          <section
+            className={`eco-card recorder-card ${
+              isRecordingActive ? 'recorder-card--recording' : ''
+            }`}
+            aria-label="Record from Browser Hand"
+          >
+            <div className="eco-card-header">
+              <div>
+                <div className="eco-inline-group">
+                  <h3 className="eco-card-title">Record from Browser Hand</h3>
+                  {isRecordingActive ? (
+                    <span className="recorder-rec-badge" role="status" aria-live="polite">
+                      <span className="recorder-rec-dot" aria-hidden="true" />
+                      REC · {activeRecorderHandId}
+                    </span>
+                  ) : (
+                    <span className="eco-pill eco-pill--gold">CDP → 0-BROWSER TOML</span>
+                  )}
+                </div>
+                <p className="eco-card-subtitle">
+                  Capture live API exchanges from any Full Chromium Hand, auto-extract{' '}
+                  <code>{'{{vars}}'}</code> &amp; Vault cookies, and synthesize a zero-browser{' '}
+                  <code>ProtocolPipeline</code>.
+                </p>
+              </div>
+              <div className="eco-inline-group">
+                {recordingStatus && (
+                  <span className="eco-pill eco-pill--jade">
+                    {recordingStatus.captured_count} API · {recordingStatus.ignored_static_count}{' '}
+                    static ignored
+                  </span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn--xs"
+                  aria-expanded={recorderExpanded}
+                  onClick={() => setRecorderExpanded((prev) => !prev)}
+                >
+                  {recorderExpanded ? 'Collapse' : 'Expand'}
+                </button>
+              </div>
+            </div>
+
+            {recorderExpanded && (
+              <div className="recorder-body">
+                <div className="watch-form-grid">
+                  <div className="eco-field-group">
+                    <label htmlFor="recorder-hand-select" className="eco-field-label">
+                      Live Full Browser Hand
+                    </label>
+                    <select
+                      id="recorder-hand-select"
+                      className="eco-select"
+                      value={recorderHandId}
+                      onChange={(e) => setRecorderHandId(e.target.value)}
+                      disabled={isRecordingActive || recordingStarting || recordingStopping}
+                    >
+                      {fullBrowserHands.length === 0 ? (
+                        <option value="">No live Full Hands available</option>
+                      ) : (
+                        fullBrowserHands.map((hand) => (
+                          <option key={hand.hand_id} value={hand.hand_id}>
+                            {hand.hand_id} · {hand.name} ({hand.enclave} · {hand.state})
+                          </option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+
+                  <div className="eco-field-group">
+                    <label htmlFor="recorder-script-name" className="eco-field-label">
+                      Target Script Name (optional — auto-saves if set)
+                    </label>
+                    <input
+                      id="recorder-script-name"
+                      type="text"
+                      className="eco-input"
+                      value={recorderScriptName}
+                      onChange={(e) => setRecorderScriptName(e.target.value)}
+                      placeholder="recorded-checkout-pipeline"
+                      disabled={recordingStopping}
+                    />
+                  </div>
+
+                  <div className="eco-field-group watch-form-span-2">
+                    <label htmlFor="recorder-host-filter" className="eco-field-label">
+                      Host Filter (optional comma-separated hosts, e.g.{' '}
+                      <code>api.shop.example.com, checkout.example.com</code>)
+                    </label>
+                    <input
+                      id="recorder-host-filter"
+                      type="text"
+                      className="eco-input"
+                      value={recorderHostsInput}
+                      onChange={(e) => setRecorderHostsInput(e.target.value)}
+                      placeholder="Leave blank to capture all non-static API hosts"
+                      disabled={isRecordingActive || recordingStarting || recordingStopping}
+                    />
+                  </div>
+                </div>
+
+                <div className="watch-submit-footer">
+                  <div className="eco-inline-group">
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={recorderIgnoreStatic}
+                        onChange={(e) => setRecorderIgnoreStatic(e.target.checked)}
+                        disabled={isRecordingActive || recordingStarting || recordingStopping}
+                      />
+                      <span>Ignore static assets</span>
+                    </label>
+
+                    <label className="eco-inline-check">
+                      <input
+                        type="checkbox"
+                        checked={recorderSaveCookiesToVault}
+                        onChange={(e) => setRecorderSaveCookiesToVault(e.target.checked)}
+                        disabled={recordingStopping}
+                      />
+                      <span>Save cookies to Vault</span>
+                    </label>
+                  </div>
+
+                  <div className="eco-inline-group">
+                    {!isRecordingActive ? (
+                      <button
+                        type="button"
+                        className="btn btn--crimson btn--xs recorder-start-cta"
+                        disabled={
+                          fullBrowserHands.length === 0 ||
+                          !recorderHandId ||
+                          recordingStarting ||
+                          recordingStopping
+                        }
+                        onClick={() => void handleStartRecording()}
+                      >
+                        {recordingStarting ? 'Arming Recorder…' : '● Start Recording'}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn--gold btn--xs recorder-stop-cta"
+                        disabled={recordingStopping}
+                        onClick={() => void handleStopRecording()}
+                      >
+                        {recordingStopping
+                          ? 'Synthesizing Pipeline…'
+                          : '■ Stop & Generate Zero-Browser Pipeline'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Live Recording Metrics & Captured API Exchange Table */}
+                {recordingStatus && (
+                  <div className="recorder-live-panel">
+                    <div className="watch-telemetry-grid">
+                      <div
+                        className={`watch-metric-cell ${
+                          recordingStatus.recording ? 'recorder-metric-cell--rec' : ''
+                        }`}
+                      >
+                        <span className="eco-meta-label">Recorder State</span>
+                        <span className="watch-metric-val">
+                          {recordingStatus.recording
+                            ? `LIVE · ${recordingStatus.hand_id}`
+                            : `STOPPED · ${recordingStatus.hand_id}`}
+                        </span>
+                      </div>
+                      <div className="watch-metric-cell watch-metric-cell--turbo">
+                        <span className="eco-meta-label">Captured API Calls</span>
+                        <span className="watch-metric-val">
+                          {recordingStatus.captured_count} / {recordingStatus.max_entries}
+                        </span>
+                      </div>
+                      <div className="watch-metric-cell">
+                        <span className="eco-meta-label">Ignored Static Assets</span>
+                        <span className="watch-metric-val">
+                          {recordingStatus.ignored_static_count}
+                        </span>
+                      </div>
+                      <div className="watch-metric-cell">
+                        <span className="eco-meta-label">Started At</span>
+                        <span className="watch-metric-val">
+                          {formatShortTimestamp(recordingStatus.started_at)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {recordingStatus.captured_requests.length === 0 ? (
+                      <p className="ep-empty-note">
+                        Waiting for XHR / Fetch API traffic on{' '}
+                        <code>{recordingStatus.hand_id}</code>… Interact with the Browser Hand, then
+                        click &ldquo;Stop &amp; Generate Zero-Browser Pipeline&rdquo;.
+                      </p>
+                    ) : (
+                      <div className="eco-table-wrap recorder-exchange-table-wrap">
+                        <table className="eco-table">
+                          <thead>
+                            <tr>
+                              <th>#</th>
+                              <th>Method</th>
+                              <th>Status</th>
+                              <th>URL</th>
+                              <th>Duration</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {recordingStatus.captured_requests.map((ex) => (
+                              <tr key={`${ex.seq}-${ex.url}`}>
+                                <td>
+                                  <span className="eco-sub-mono">{ex.seq}</span>
+                                </td>
+                                <td>
+                                  <span className="eco-pill eco-pill--azure">{ex.method}</span>
+                                </td>
+                                <td>
+                                  <span className={`eco-pill ${httpStatusPillClass(ex.status)}`}>
+                                    {ex.status ?? '—'}
+                                  </span>
+                                </td>
+                                <td>
+                                  <code className="eco-path-code" title={ex.url}>
+                                    {ex.url}
+                                  </code>
+                                </td>
+                                <td>
+                                  <span className="eco-sub-mono">
+                                    {ex.duration_ms !== null ? `${ex.duration_ms} ms` : '—'}
+                                  </span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Synthesis Summary Card + 1-Click Zero-Browser Run CTA */}
+                {lastSynthesis && (
+                  <div className="recorder-synthesis-panel" role="region" aria-label="Synthesis summary">
+                    <div className="recorder-synthesis-header">
+                      <div className="eco-inline-group">
+                        <span className="eco-pill eco-pill--jade">
+                          {lastSynthesis.synthesized_steps} SYNTHESIZED STEPS
+                        </span>
+                        <span
+                          className={`eco-pill ${
+                            lastSynthesis.cookies_saved_to_vault
+                              ? 'eco-pill--gold'
+                              : 'eco-pill--muted'
+                          }`}
+                        >
+                          {lastSynthesis.cookies_saved_to_vault
+                            ? `VAULT · ${lastSynthesis.cookies_captured} COOKIES SAVED`
+                            : `${lastSynthesis.cookies_captured} COOKIES CAPTURED`}
+                        </span>
+                        {lastSynthesis.saved_script_name && (
+                          <span className="eco-pill eco-pill--emerald">
+                            SAVED · {lastSynthesis.saved_script_name}
+                          </span>
+                        )}
+                      </div>
+
+                      <button
+                        type="button"
+                        className="btn btn--jade btn--xs recorder-run-zero-cta"
+                        disabled={running}
+                        onClick={() => void handleRunSynthesizedZeroBrowser()}
+                      >
+                        {running
+                          ? 'Executing (0 Chromium)…'
+                          : '▶ Run Zero-Browser Now (0 Chromium)'}
+                      </button>
+                    </div>
+
+                    {lastSynthesis.vault_session_key && (
+                      <div className="eco-inline-group">
+                        <span className="eco-meta-label">Vault Session Key:</span>
+                        <button
+                          type="button"
+                          className="eco-hash-badge"
+                          onClick={() =>
+                            void copyText(lastSynthesis.vault_session_key!, 'Vault session key')
+                          }
+                          title="Click to copy Vault session key"
+                        >
+                          {lastSynthesis.vault_session_key}
+                        </button>
+                      </div>
+                    )}
+
+                    {lastSynthesis.extracted_variables.length > 0 && (
+                      <div className="eco-subpanel">
+                        <span className="eco-sub-heading">
+                          Auto-Extracted Variables ({lastSynthesis.extracted_variables.length})
+                        </span>
+                        <div className="eco-chip-wrap">
+                          {lastSynthesis.extracted_variables.map((varName) => (
+                            <span key={varName} className="recorder-var-chip">
+                              {`{{${varName}}}`}
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {lastSynthesis.warnings.length > 0 && (
+                      <div className="recorder-warnings-box" role="note">
+                        <span className="eco-sub-heading">
+                          Synthesis Warnings ({lastSynthesis.warnings.length})
+                        </span>
+                        <ul className="recorder-warnings-list">
+                          {lastSynthesis.warnings.map((warning, idx) => (
+                            <li key={`${idx}-${warning}`}>{warning}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+          </section>
 
           {/* Top / Left Split: Script Library + Inline Hot-Reload Editor */}
           <div className="script-studio-split">
@@ -804,17 +1415,26 @@ export function ScriptStudioDrawer({
                     <div className="eco-result-header">
                       <label htmlFor="script-editor-body" className="eco-field-label">
                         {editorKind === 'protocol_pipeline'
-                          ? 'Protocol Pipeline Definition (JSON)'
+                          ? `Protocol Pipeline Definition (${editorFormat.toUpperCase()})`
                           : `${scriptKindLabel(editorKind)} Source Code`}
                       </label>
                       {editorKind === 'protocol_pipeline' && (
-                        <button
-                          type="button"
-                          className="btn btn--xs"
-                          onClick={handleFormatPipelineJson}
-                        >
-                          Format JSON
-                        </button>
+                        <div className="eco-inline-group">
+                          <button
+                            type="button"
+                            className="btn btn--xs"
+                            onClick={handleTogglePipelineFormat}
+                          >
+                            Switch to {editorFormat === 'toml' ? 'JSON' : 'TOML'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn--xs"
+                            onClick={handleFormatPipeline}
+                          >
+                            Format {editorFormat.toUpperCase()}
+                          </button>
+                        </div>
                       )}
                     </div>
                     <textarea
