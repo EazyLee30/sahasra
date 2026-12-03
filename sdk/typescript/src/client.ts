@@ -24,6 +24,7 @@ import type {
   DagRunOutcome,
   DagRunSummary,
   DeleteHandResponse,
+  DeleteScriptResponse,
   DesktopActionResult,
   EnclaveIsolationReport,
   EnclaveProxyStatus,
@@ -57,6 +58,7 @@ import type {
   CreateScheduleRequest,
   OtaApplyRequest,
   OtaApplyResponse,
+  OtaAutoPolicy,
   OtaCheckRequest,
   OtaCheckResponse,
   OtaRollbackResponse,
@@ -76,6 +78,10 @@ import type {
   RunDesktopActionRequest,
   ScheduleTaskSummary,
   ScreencastWireFrame,
+  ScriptRecord,
+  ScriptRunRequest,
+  ScriptRunResult,
+  ScriptSummary,
   ShutdownDaemonRequest,
   ShutdownDaemonResponse,
   SnapshotRequest,
@@ -85,6 +91,7 @@ import type {
   SwarmRunRequest,
   SwarmRunStatus,
   TakeoverRequest,
+  UpsertScriptRequest,
   VerifyLicenseRequest,
 } from './types.ts';
 
@@ -1103,7 +1110,7 @@ export class SahasraClient {
     );
   }
 
-  /** `POST /v1/system/reload` — Hot-reloads daemon configuration and Enclave policies without restarting running Hands. */
+  /** `POST /v1/system/reload` — Hot-reloads daemon configuration, Enclave policies, and registered scripts without restarting running Hands. */
   async reloadConfig(
     req: ConfigReloadRequest = {},
     options?: CallSignalOrOptions,
@@ -1114,6 +1121,71 @@ export class SahasraClient {
       { body: req },
       options,
     );
+  }
+
+  /** `GET /v1/system/update/policy` — Retrieves the background Auto-OTA check/stage/idle-swap policy. */
+  async getUpdatePolicy(options?: CallSignalOrOptions): Promise<OtaAutoPolicy> {
+    return this.request<OtaAutoPolicy>('GET', '/v1/system/update/policy', undefined, options);
+  }
+
+  /** `POST /v1/system/update/policy` — Updates the background Auto-OTA check/stage/idle-swap policy. */
+  async setUpdatePolicy(
+    policy: OtaAutoPolicy,
+    options?: CallSignalOrOptions,
+  ): Promise<OtaAutoPolicy> {
+    return this.request<OtaAutoPolicy>(
+      'POST',
+      '/v1/system/update/policy',
+      { body: policy },
+      options,
+    );
+  }
+
+  /** `GET /v1/scripts` — Lists registered zero-browser scripts and declarative protocol pipelines. */
+  async listScripts(options?: CallSignalOrOptions): Promise<ScriptSummary[]> {
+    const data = await this.request<ScriptSummary[] | { scripts: ScriptSummary[] }>(
+      'GET',
+      '/v1/scripts',
+      undefined,
+      options,
+    );
+    return unwrapCollection<ScriptSummary>(data, 'scripts', 'GET /v1/scripts');
+  }
+
+  /** `GET /v1/scripts/{name}` — Fetches the full script or protocol pipeline record by name. */
+  async getScript(name: string, options?: CallSignalOrOptions): Promise<ScriptRecord> {
+    const encoded = encodePathSegment(name, 'name');
+    return this.request<ScriptRecord>('GET', `/v1/scripts/${encoded}`, undefined, options);
+  }
+
+  /** `POST /v1/scripts` — Creates or updates a registered zero-browser script or protocol pipeline. */
+  async saveScript(
+    req: UpsertScriptRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ScriptRecord> {
+    return this.request<ScriptRecord>('POST', '/v1/scripts', { body: req }, options);
+  }
+
+  /** `DELETE /v1/scripts/{name}` — Deletes a registered script from the daemon script registry. */
+  async deleteScript(
+    name: string,
+    options?: CallSignalOrOptions,
+  ): Promise<DeleteScriptResponse> {
+    const encoded = encodePathSegment(name, 'name');
+    return this.request<DeleteScriptResponse>(
+      'DELETE',
+      `/v1/scripts/${encoded}`,
+      undefined,
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/script/run` — Executes a zero-browser script or multi-step ProtocolPipeline with optional on-demand browser handoff. */
+  async runScript(
+    req: ScriptRunRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ScriptRunResult> {
+    return this.request<ScriptRunResult>('POST', '/v1/hands/script/run', { body: req }, options);
   }
 
   private async request<T>(

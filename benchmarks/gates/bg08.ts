@@ -26,8 +26,10 @@ import type {
 } from '../types.ts';
 import {
   SahasraApiError,
+  type ProtocolPipelineSpec,
   type SahasraClient,
   type ScheduleTaskSummary,
+  type ScriptRunResult,
 } from '../../sdk/typescript/src/index.ts';
 
 export const BG08_DOC_REF =
@@ -96,11 +98,62 @@ function makeLatencyMetric(
   };
 }
 
-function isUnsupportedScheduleEndpoint(err: unknown): boolean {
+function isUnsupportedEndpoint(err: unknown): boolean {
   return (
     err instanceof SahasraApiError &&
     (err.httpStatus === 404 || err.httpStatus === 405 || err.httpStatus === 501)
   );
+}
+
+/**
+ * Builds the 2-step zero-browser `ProtocolPipelineSpec` exercised by BG-08
+ * (`check_stock` -> `create_order` with variable chaining and 0 Chromium RAM).
+ */
+export function buildBg08TwoStepPipeline(shopBaseUrl: string): ProtocolPipelineSpec {
+  return {
+    name: 'bg08-two-step-zero-browser-pipeline',
+    description: '2-step zero-browser stock check + order creation pipeline for BG-08 telemetry',
+    enclave: 'default',
+    vars: { sku: 'SAHASRA-BG08', qty: '1' },
+    headers: { accept: 'application/json' },
+    steps: [
+      {
+        id: 'check_stock',
+        name: 'Check stock availability',
+        method: 'GET',
+        url: `${shopBaseUrl}/api/stock?sku={{sku}}`,
+        expected_status_min: 200,
+        expected_status_max: 299,
+        match_json_path: 'status',
+        match_contains: 'available',
+        absent_contains: 'sold_out',
+        extract: {
+          sku: 'sku',
+          stock_status: 'status',
+        },
+      },
+      {
+        id: 'create_order',
+        name: 'Submit pending order and extract checkout_url',
+        method: 'POST',
+        url: `${shopBaseUrl}/api/order`,
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+        },
+        body: '{"sku":"{{sku}}","qty":{{qty}}}',
+        expected_status_min: 200,
+        expected_status_max: 299,
+        extract: {
+          order_id: 'order_id',
+          checkout_url: 'checkout_url',
+        },
+      },
+    ],
+    handoff_action: 'handoff_payment',
+    checkout_url_template: '{{checkout_url}}',
+    order_id_template: '{{order_id}}',
+  };
 }
 
 function errorMessage(err: unknown): string {
@@ -495,9 +548,66 @@ export async function runHarnessBg08(
       }
     }
 
+    // 4. Synthetic 2-step zero-browser ProtocolPipeline execution (0 Chromium RAM):
+    //    Step 1: GET /api/stock extracting `sku` & `status`
+    //    Step 2: interpolate `{{sku}}` -> POST /api/order extracting `order_id` & `checkout_url`
+    const pipelineSpec = buildBg08TwoStepPipeline(shop.url);
+    const scriptPipelineDurations: number[] = [];
+    const scriptPipelineBrowserLaunched = false;
+
+    for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
+      const tStart = performance.now();
+      const vars: Record<string, string> = { ...(pipelineSpec.vars ?? {}) };
+      const step1 = pipelineSpec.steps[0]!;
+      const step2 = pipelineSpec.steps[1]!;
+
+      const step1Url = step1.url.replace('{{sku}}', encodeURIComponent(vars['sku'] ?? 'SAHASRA-BG08'));
+      const s1Res = await fetch(step1Url, {
+        method: step1.method ?? 'GET',
+        headers: { accept: 'application/json', connection: 'keep-alive' },
+      });
+      const s1Json = (await s1Res.json()) as Bg08StockResponse;
+      if (s1Res.status < 200 || s1Res.status > 299 || s1Json.status !== 'available') {
+        throw new Error(`BG-08 2-step script pipeline step 1 failed: ${JSON.stringify(s1Json)}`);
+      }
+      vars['sku'] = s1Json.sku;
+      vars['stock_status'] = s1Json.status;
+
+      const step2Body = (step2.body ?? '{"sku":"{{sku}}","qty":{{qty}}}')
+        .replace('{{sku}}', vars['sku'])
+        .replace('{{qty}}', vars['qty'] ?? '1');
+      const s2Res = await fetch(step2.url, {
+        method: step2.method ?? 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          connection: 'keep-alive',
+        },
+        body: step2Body,
+      });
+      const s2Json = (await s2Res.json()) as Bg08OrderResponse;
+      if (
+        s2Res.status < 200 ||
+        s2Res.status > 299 ||
+        !s2Json.ok ||
+        !s2Json.order_id ||
+        !s2Json.checkout_url
+      ) {
+        throw new Error(`BG-08 2-step script pipeline step 2 failed: ${JSON.stringify(s2Json)}`);
+      }
+      vars['order_id'] = s2Json.order_id;
+      vars['checkout_url'] = s2Json.checkout_url;
+
+      const elapsedMs = performance.now() - tStart;
+      if (i >= 0) {
+        scriptPipelineDurations.push(elapsedMs);
+      }
+    }
+
     const hybridSummary = summarizeSamples(hybridDurations);
     const probeSummary = summarizeSamples(probeRtts);
     const browserSummary = summarizeSamples(browserDurations);
+    const scriptPipelineSummary = summarizeSamples(scriptPipelineDurations);
 
     const hybridP50 = Math.max(hybridSummary.p50, 0.05);
     const speedupRatio = round2(browserSummary.p50 / hybridP50);
@@ -550,12 +660,25 @@ export async function runHarnessBg08(
         p99: round2(browserSummary.p99),
         note: 'Simulated standard browser reload + AXTree snapshot + click roundtrip baseline',
       },
+      script_pipeline_latency_ms: makeLatencyMetric(
+        'script_pipeline_latency_ms',
+        scriptPipelineSummary,
+        `Harness 2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds, p50=${round2(scriptPipelineSummary.p50)} ms)`,
+      ),
+      script_pipeline_browser_launched: {
+        metric: 'script_pipeline_browser_launched',
+        value: scriptPipelineBrowserLaunched ? 1 : 0,
+        unit: 'bool',
+        samples: effectiveRounds,
+        note: 'script_pipeline_browser_launched=false (0 Chromium RAM; 2-step zero-browser ProtocolPipeline)',
+      },
     };
 
     return evaluate(metrics, {
       durationMs: round2(performance.now() - startedAt),
       notes: [
         `Synthetic harness BG-08 against local mock shop ${shop.url}: stock_reqs=${shop.stats.stockRequests}, etag_304=${shop.stats.etag304Responses}, order_reqs=${shop.stats.orderRequests}, clock_offset=${calibration.clockOffsetMs} ms.`,
+        `2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds): script_pipeline_latency_ms p50=${round2(scriptPipelineSummary.p50)} ms, p95=${round2(scriptPipelineSummary.p95)} ms, script_pipeline_browser_launched=false (0 Chromium RAM).`,
         'Strict compliance: zero CAPTCHA bypass; every triggered order stopped at pending_human_payment with checkout_url handoff.',
       ],
     });
@@ -672,7 +795,7 @@ export async function runLiveBg08(
           },
         });
       } catch (err) {
-        if (isUnsupportedScheduleEndpoint(err)) {
+        if (isUnsupportedEndpoint(err)) {
           notes.push(
             `Live BG-08 skipped: target sahasrad does not expose /v1/schedules (HTTP ${(err as SahasraApiError).httpStatus}).`,
           );
@@ -756,6 +879,48 @@ export async function runLiveBg08(
       }
     }
 
+    // 3. Run 2-step zero-browser ProtocolPipeline rounds via POST /v1/hands/script/run.
+    const scriptPipelineLatencies: number[] = [];
+    let scriptPipelineBrowserLaunched = false;
+    let scriptPipelineSupported = true;
+    const pipelineSpec = buildBg08TwoStepPipeline(shop.url);
+
+    for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
+      const wallStart = performance.now();
+      let runResult: ScriptRunResult;
+      try {
+        runResult = await client.runScript({
+          kind: 'protocol_pipeline',
+          pipeline: pipelineSpec,
+          enclave: 'default',
+          vars: { sku: 'SAHASRA-BG08', qty: '1' },
+          materialize_browser_on_handoff: false,
+          notify_desktop: false,
+        });
+      } catch (err) {
+        if (isUnsupportedEndpoint(err)) {
+          scriptPipelineSupported = false;
+          notes.push(
+            `2-step zero-browser ProtocolPipeline skipped: target sahasrad does not expose POST /v1/hands/script/run (HTTP ${(err as SahasraApiError).httpStatus}).`,
+          );
+          break;
+        }
+        throw err;
+      }
+      const wallElapsedMs = performance.now() - wallStart;
+      if (i >= 0) {
+        const reportedLatency =
+          typeof runResult.total_latency_ms === 'number' &&
+          Number.isFinite(runResult.total_latency_ms)
+            ? runResult.total_latency_ms
+            : wallElapsedMs;
+        scriptPipelineLatencies.push(reportedLatency);
+        if (runResult.browser_launched) {
+          scriptPipelineBrowserLaunched = true;
+        }
+      }
+    }
+
     const hybridSummary = summarizeSamples(hybridLatencies);
     const turboSummary = summarizeSamples(turboBrowserLatencies);
     const hybridP50 = Math.max(hybridSummary.p50, 0.05);
@@ -793,6 +958,25 @@ export async function runLiveBg08(
         'Real daemon-reported trigger_dispatch_latency_ms for turbo_browser',
       ),
     };
+
+    if (scriptPipelineSupported && scriptPipelineLatencies.length > 0) {
+      const spSummary = summarizeSamples(scriptPipelineLatencies);
+      metrics['script_pipeline_latency_ms'] = makeLatencyMetric(
+        'script_pipeline_latency_ms',
+        spSummary,
+        `Live sahasrad POST /v1/hands/script/run 2-step ProtocolPipeline (${scriptPipelineLatencies.length} rounds, p50=${round2(spSummary.p50)} ms)`,
+      );
+      metrics['script_pipeline_browser_launched'] = {
+        metric: 'script_pipeline_browser_launched',
+        value: scriptPipelineBrowserLaunched ? 1 : 0,
+        unit: 'bool',
+        samples: scriptPipelineLatencies.length,
+        note: `script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}; live 2-step ProtocolPipeline)`,
+      };
+      notes.push(
+        `Live 2-step zero-browser ProtocolPipeline (${scriptPipelineLatencies.length} rounds): script_pipeline_latency_ms p50=${round2(spSummary.p50)} ms, p95=${round2(spSummary.p95)} ms, script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}).`,
+      );
+    }
 
     if (probeRtts.length > 0) {
       metrics['probe_rtt_ms'] = makeLatencyMetric(

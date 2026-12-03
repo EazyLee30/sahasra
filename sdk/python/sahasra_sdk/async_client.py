@@ -6,6 +6,7 @@ from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import Any, Optional, Union
 
 from .client import (
+    _UNSET,
     _build_act_payload,
     _build_broadcast_multicursor_payload,
     _build_call_mcp_hand_payload,
@@ -16,7 +17,10 @@ from .client import (
     _build_plan_fleet_placement_payload,
     _build_register_fleet_node_payload,
     _build_run_desktop_action_payload,
+    _build_run_script_payload,
+    _build_save_script_payload,
     _build_start_proxy_payload,
+    _build_update_policy_payload,
     _expect_mapping,
     _merge_ws_headers,
     _resolve_ws_connection_overrides,
@@ -1002,19 +1006,26 @@ class AsyncSahasraClient:
         calibrate_server_clock: Optional[bool] = None,
         protocol_probe: Optional[Mapping[str, Any]] = None,
         protocol_action: Optional[Mapping[str, Any]] = None,
+        script_name: Optional[str] = None,
+        script_pipeline: Optional[Mapping[str, Any]] = None,
+        script_vars: Optional[Mapping[str, str]] = None,
     ) -> dict[str, Any]:
         """``POST /v1/schedules`` — Starts a scheduled countdown or restock watch-and-order task.
 
-        Accepts standard watch fields inside ``request`` and optional Wave E turbo/hybrid
-        extensions either inside ``request`` or via keyword arguments:
+        Accepts standard watch fields inside ``request`` and optional Wave E/F turbo,
+        hybrid, or script-pipeline extensions either inside ``request`` or via keyword arguments:
 
-        - ``execution_profile``: ``"standard_browser"``, ``"turbo_browser"``, or ``"hybrid_protocol"``
+        - ``execution_profile``: ``"standard_browser"``, ``"turbo_browser"``,
+          ``"hybrid_protocol"``, or ``"script_pipeline"``
         - ``calibrate_server_clock``: enable HTTP ``Date`` header clock-offset calibration
         - ``protocol_probe``: declarative HTTP probe spec (``url``, ``method``, ``headers``,
           ``match_json_path``, ``match_contains``, ``absent_contains``, ``respect_etag``)
         - ``protocol_action``: declarative pre-payment HTTP action spec (``url``, ``method``,
           ``headers``, ``body``, ``extract_checkout_url_json_path``,
           ``extract_order_id_json_path``, ``expected_status_min``, ``expected_status_max``)
+        - ``script_name``: registered script name for ``script_pipeline`` schedules
+        - ``script_pipeline``: inline ``ProtocolPipelineSpec`` for ``script_pipeline`` schedules
+        - ``script_vars``: runtime template variables passed to the script or pipeline
         """
         body = dict(request)
         if execution_profile is not None:
@@ -1025,6 +1036,12 @@ class AsyncSahasraClient:
             body["protocol_probe"] = dict(protocol_probe)
         if protocol_action is not None:
             body["protocol_action"] = dict(protocol_action)
+        if script_name is not None:
+            body["script_name"] = script_name
+        if script_pipeline is not None:
+            body["script_pipeline"] = dict(script_pipeline)
+        if script_vars is not None:
+            body["script_vars"] = dict(script_vars)
         data = await self._transport.request("POST", "/v1/schedules", body=body)
         return dict(_expect_mapping(data, "POST /v1/schedules"))
 
@@ -1151,7 +1168,7 @@ class AsyncSahasraClient:
         config_path: Optional[str] = None,
         enclaves_dir: Optional[str] = None,
     ) -> dict[str, Any]:
-        """``POST /v1/system/reload`` — Hot-reloads daemon configuration and Enclave policies."""
+        """``POST /v1/system/reload`` — Hot-reloads daemon configuration, Enclave policies, and scripts."""
         body: dict[str, Any] = {}
         if config_path is not None:
             body["config_path"] = config_path
@@ -1159,6 +1176,119 @@ class AsyncSahasraClient:
             body["enclaves_dir"] = enclaves_dir
         data = await self._transport.request("POST", "/v1/system/reload", body=body)
         return dict(_expect_mapping(data, "POST /v1/system/reload"))
+
+    async def get_update_policy(self) -> dict[str, Any]:
+        """``GET /v1/system/update/policy`` — Retrieves the background Auto-OTA policy."""
+        data = await self._transport.request("GET", "/v1/system/update/policy")
+        return dict(_expect_mapping(data, "GET /v1/system/update/policy"))
+
+    async def set_update_policy(
+        self,
+        policy: Optional[Mapping[str, Any]] = None,
+        *,
+        enabled: Optional[bool] = None,
+        check_interval_secs: Optional[int] = None,
+        auto_stage: Optional[bool] = None,
+        auto_apply_when_idle: Optional[bool] = None,
+        channel: Optional[str] = None,
+        manifest_url: Any = _UNSET,
+        require_ed25519_signature: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/system/update/policy`` — Updates the background Auto-OTA policy."""
+        body = _build_update_policy_payload(
+            policy,
+            enabled=enabled,
+            check_interval_secs=check_interval_secs,
+            auto_stage=auto_stage,
+            auto_apply_when_idle=auto_apply_when_idle,
+            channel=channel,
+            manifest_url=manifest_url,
+            require_ed25519_signature=require_ed25519_signature,
+        )
+        data = await self._transport.request(
+            "POST", "/v1/system/update/policy", body=body
+        )
+        return dict(_expect_mapping(data, "POST /v1/system/update/policy"))
+
+    # ------------------------------------------------------------------
+    # Zero-Browser Script Engine & Multi-Step Protocol Pipelines
+    # ------------------------------------------------------------------
+
+    async def list_scripts(self) -> list[dict[str, Any]]:
+        """``GET /v1/scripts`` — Lists registered zero-browser scripts and protocol pipelines."""
+        data = await self._transport.request("GET", "/v1/scripts")
+        items = _unwrap_collection(data, "scripts", "GET /v1/scripts")
+        return [dict(_expect_mapping(item, "GET /v1/scripts")) for item in items]
+
+    async def get_script(self, name: str) -> dict[str, Any]:
+        """``GET /v1/scripts/{name}`` — Fetches a registered script or protocol pipeline by name."""
+        encoded = encode_path_segment(name, "name")
+        path = f"/v1/scripts/{encoded}"
+        data = await self._transport.request("GET", path)
+        return dict(_expect_mapping(data, f"GET {path}"))
+
+    async def save_script(
+        self,
+        name: Union[str, Mapping[str, Any], None] = None,
+        *,
+        kind: Optional[str] = None,
+        description: Any = _UNSET,
+        content: Any = _UNSET,
+        pipeline: Any = _UNSET,
+        tags: Optional[Sequence[str]] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/scripts`` — Creates or updates a script or protocol pipeline in the registry."""
+        body = _build_save_script_payload(
+            name,
+            kind=kind,
+            description=description,
+            content=content,
+            pipeline=pipeline,
+            tags=tags,
+        )
+        data = await self._transport.request("POST", "/v1/scripts", body=body)
+        return dict(_expect_mapping(data, "POST /v1/scripts"))
+
+    async def delete_script(self, name: str) -> dict[str, Any]:
+        """``DELETE /v1/scripts/{name}`` — Deletes a registered script by name."""
+        encoded = encode_path_segment(name, "name")
+        path = f"/v1/scripts/{encoded}"
+        data = await self._transport.request("DELETE", path)
+        return dict(_expect_mapping(data, f"DELETE {path}"))
+
+    async def run_script(
+        self,
+        request: Optional[Mapping[str, Any]] = None,
+        *,
+        script_name: Optional[str] = None,
+        kind: Optional[str] = None,
+        content: Optional[str] = None,
+        pipeline: Optional[Mapping[str, Any]] = None,
+        enclave: Optional[str] = None,
+        source_hand_id: Optional[str] = None,
+        vars: Optional[Mapping[str, str]] = None,
+        timeout_ms: Optional[int] = None,
+        materialize_browser_on_handoff: Optional[bool] = None,
+        notify_desktop: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """``POST /v1/hands/script/run`` — Executes a zero-browser script or ProtocolPipeline."""
+        body = _build_run_script_payload(
+            request,
+            script_name=script_name,
+            kind=kind,
+            content=content,
+            pipeline=pipeline,
+            enclave=enclave,
+            source_hand_id=source_hand_id,
+            vars=vars,
+            timeout_ms=timeout_ms,
+            materialize_browser_on_handoff=materialize_browser_on_handoff,
+            notify_desktop=notify_desktop,
+        )
+        data = await self._transport.request(
+            "POST", "/v1/hands/script/run", body=body
+        )
+        return dict(_expect_mapping(data, "POST /v1/hands/script/run"))
 
     subscribe_screencast = stream_hand_screencast
 

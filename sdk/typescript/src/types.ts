@@ -1529,7 +1529,14 @@ export type WatchTaskState =
   | 'cancelled'
   | 'failed';
 
-export type ExecutionProfile = 'standard_browser' | 'turbo_browser' | 'hybrid_protocol';
+export type ExecutionProfile =
+  | 'standard_browser'
+  | 'turbo_browser'
+  | 'hybrid_protocol'
+  | 'script_pipeline';
+
+/** Alias for {@link ExecutionProfile} used across `/v1/schedules*` payloads. */
+export type ScheduleExecutionProfile = ExecutionProfile;
 
 export interface ProtocolProbeSpec {
   url: string;
@@ -1566,6 +1573,9 @@ export interface CreateScheduleRequest {
   calibrate_server_clock?: boolean;
   protocol_probe?: ProtocolProbeSpec | null;
   protocol_action?: ProtocolActionSpec | null;
+  script_name?: string | null;
+  script_pipeline?: ProtocolPipelineSpec | null;
+  script_vars?: Record<string, string>;
 }
 
 export interface CompleteScheduleRequest {
@@ -1589,12 +1599,13 @@ export interface ScheduleTaskSummary {
   last_message?: string | null;
   error?: string | null;
   notify_desktop: boolean;
-  execution_profile?: ExecutionProfile;
+  execution_profile?: ScheduleExecutionProfile;
   clock_offset_ms?: number | null;
   probe_rtt_ms?: number | null;
   trigger_dispatch_latency_ms?: number | null;
   checkout_url?: string | null;
   order_id?: string | null;
+  script_name?: string | null;
   persisted?: boolean;
   created_at: string;
   updated_at: string;
@@ -1617,14 +1628,39 @@ export type OtaState =
   | 'idle'
   | 'checking'
   | 'available'
+  | 'update_available'
   | 'staging'
   | 'staged'
   | 'deferred_busy'
+  | 'pending_idle_swap'
   | 'applying'
   | 'applied'
   | 'rolling_back'
   | 'rolled_back'
-  | 'failed';
+  | 'failed'
+  | 'error';
+
+/** Startup recovery report restored from `hot_upgrade_checkpoint.json` after a hot-upgrade swap. */
+export interface HotUpgradeRecoveryReport {
+  recovered: boolean;
+  from_version?: string | null;
+  to_version?: string | null;
+  hands_restored: number;
+  hands_failed: number;
+  schedules_restored: number;
+  recovered_at?: string | null;
+}
+
+/** Background Auto-OTA policy DTO (`GET/POST /v1/system/update/policy`). */
+export interface OtaAutoPolicy {
+  enabled: boolean;
+  check_interval_secs: number;
+  auto_stage: boolean;
+  auto_apply_when_idle: boolean;
+  channel: OtaChannel | (string & {});
+  manifest_url?: string | null;
+  require_ed25519_signature: boolean;
+}
 
 /** Per-target binary artifact descriptor inside an {@link OtaManifest}. */
 export interface OtaManifestArtifact {
@@ -1667,6 +1703,7 @@ export interface OtaStatusResponse {
   last_checked_at?: string | null;
   last_error?: string | null;
   hot_reloads_count?: number;
+  last_recovery?: HotUpgradeRecoveryReport | null;
 }
 
 /** Request DTO for `POST /v1/system/update/check`. */
@@ -1765,6 +1802,7 @@ export interface ConfigReloadResponse {
   max_ram_mb?: number;
   max_concurrent_hands?: number;
   enclaves_loaded?: number;
+  scripts_loaded?: number;
   reload_count?: number;
   active_hands_preserved?: number;
   config_path?: string | null;
@@ -1772,4 +1810,161 @@ export interface ConfigReloadResponse {
   changed_keys?: string[];
   warnings?: string[];
   reloaded_at?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Browser Script Engine & Multi-Step Protocol Pipelines (`/v1/scripts*`, `/v1/hands/script/run`)
+// ---------------------------------------------------------------------------
+
+/** Execution runtime backing a zero-browser Sahasra script. */
+export type ScriptKind =
+  | 'protocol_pipeline'
+  | 'python'
+  | 'typescript'
+  | 'javascript'
+  | 'shell';
+
+/** Provenance of a registered or ad-hoc Sahasra script. */
+export type ScriptSource = 'disk' | 'file' | 'api' | 'inline' | 'builtin' | 'registry';
+
+/** Structured handoff directive emitted by a script or protocol pipeline upon completion. */
+export type ScriptHandoffAction =
+  | 'none'
+  | 'done'
+  | 'handoff_payment'
+  | 'handoff_review'
+  | 'halt_verification';
+
+/** Single HTTP request step inside a declarative zero-browser {@link ProtocolPipelineSpec}. */
+export interface ProtocolPipelineStep {
+  id: string;
+  name?: string | null;
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string | null;
+  expected_status_min?: number;
+  expected_status_max?: number;
+  extract?: Record<string, string>;
+  extract_headers?: Record<string, string>;
+  match_json_path?: string | null;
+  match_contains?: string | null;
+  absent_contains?: string | null;
+  respect_etag?: boolean;
+  timeout_ms?: number | null;
+  delay_ms?: number | null;
+}
+
+/** Declarative multi-step zero-browser HTTP protocol pipeline specification. */
+export interface ProtocolPipelineSpec {
+  name?: string | null;
+  description?: string | null;
+  enclave?: string | null;
+  base_url?: string | null;
+  vars?: Record<string, string>;
+  headers?: Record<string, string>;
+  steps: ProtocolPipelineStep[];
+  handoff_action?: ScriptHandoffAction | (string & {}) | null;
+  checkout_url_template?: string | null;
+  order_id_template?: string | null;
+  checkout_url_var?: string | null;
+  order_id_var?: string | null;
+  captcha_guard_keywords?: string[];
+  respect_retry_after?: boolean;
+  timeout_ms?: number | null;
+}
+
+/** Compact registry metadata returned by `GET /v1/scripts`. */
+export interface ScriptSummary {
+  name: string;
+  kind: ScriptKind | (string & {});
+  description?: string | null;
+  source?: ScriptSource | (string & {});
+  tags?: string[];
+  path?: string | null;
+  sha256?: string | null;
+  step_count?: number | null;
+  updated_at?: string | null;
+}
+
+/** Full script registry record returned by `GET /v1/scripts/{name}` and `POST /v1/scripts`. */
+export interface ScriptRecord {
+  name: string;
+  kind: ScriptKind | (string & {});
+  description?: string | null;
+  source?: ScriptSource | (string & {});
+  content?: string | null;
+  pipeline?: ProtocolPipelineSpec | null;
+  tags?: string[];
+  path?: string | null;
+  sha256?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+}
+
+/** Request DTO for `POST /v1/scripts`. */
+export interface UpsertScriptRequest {
+  name: string;
+  kind: ScriptKind | (string & {});
+  description?: string | null;
+  content?: string | null;
+  pipeline?: ProtocolPipelineSpec | null;
+  tags?: string[];
+}
+
+/** Response DTO for `DELETE /v1/scripts/{name}`. */
+export interface DeleteScriptResponse {
+  name: string;
+  deleted: boolean;
+}
+
+/** Request DTO for `POST /v1/hands/script/run`. */
+export interface ScriptRunRequest {
+  script_name?: string | null;
+  kind?: ScriptKind | (string & {}) | null;
+  content?: string | null;
+  pipeline?: ProtocolPipelineSpec | null;
+  enclave?: string;
+  source_hand_id?: HandId | null;
+  vars?: Record<string, string>;
+  timeout_ms?: number | null;
+  materialize_browser_on_handoff?: boolean;
+  notify_desktop?: boolean;
+}
+
+/** Per-step telemetry recorded during execution of a {@link ProtocolPipelineSpec}. */
+export interface PipelineStepTelemetry {
+  step_id: string;
+  name?: string | null;
+  method: string;
+  url: string;
+  status_code?: number | null;
+  ok: boolean;
+  latency_ms: number;
+  extracted_keys?: string[];
+  etag_hit?: boolean;
+  halted_for_verification?: boolean;
+  error?: string | null;
+}
+
+/** Response DTO for `POST /v1/hands/script/run`. */
+export interface ScriptRunResult {
+  run_id: string;
+  script_name?: string | null;
+  kind: ScriptKind | (string & {});
+  enclave: string;
+  ok: boolean;
+  browser_launched: boolean;
+  hand_id?: HandId | null;
+  takeover_token?: string | null;
+  handoff_action?: ScriptHandoffAction | (string & {}) | null;
+  checkout_url?: string | null;
+  order_id?: string | null;
+  extracted_vars: Record<string, string>;
+  steps: PipelineStepTelemetry[];
+  stdout?: string | null;
+  stderr?: string | null;
+  exit_code?: number | null;
+  total_latency_ms: number;
+  error?: string | null;
 }

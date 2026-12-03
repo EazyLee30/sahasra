@@ -4431,20 +4431,51 @@ class FleetPlacementDecision:
 # Wave E: Turbo Scheduler Hybrid Extensions & Zero-Disruption OTA / Hot-Reload
 # ---------------------------------------------------------------------------
 
-ExecutionProfile = Literal["standard_browser", "turbo_browser", "hybrid_protocol"]
+ExecutionProfile = Literal[
+    "standard_browser",
+    "turbo_browser",
+    "hybrid_protocol",
+    "script_pipeline",
+]
+ScheduleExecutionProfile = ExecutionProfile
 OtaChannel = Literal["stable", "beta", "nightly"]
 OtaState = Literal[
     "idle",
     "checking",
     "available",
+    "update_available",
     "staging",
     "staged",
     "deferred_busy",
+    "pending_idle_swap",
     "applying",
     "applied",
     "rolling_back",
     "rolled_back",
     "failed",
+    "error",
+]
+ScriptKind = Literal[
+    "protocol_pipeline",
+    "python",
+    "typescript",
+    "javascript",
+    "shell",
+]
+ScriptSource = Literal[
+    "disk",
+    "file",
+    "api",
+    "inline",
+    "builtin",
+    "registry",
+]
+ScriptHandoffAction = Literal[
+    "none",
+    "done",
+    "handoff_payment",
+    "handoff_review",
+    "halt_verification",
 ]
 
 
@@ -4491,6 +4522,30 @@ class OtaManifest(TypedDict, total=False):
     artifacts: dict[str, OtaManifestArtifact]
 
 
+class HotUpgradeRecoveryReport(TypedDict, total=False):
+    """Startup recovery report restored from ``hot_upgrade_checkpoint.json`` after a hot-upgrade swap."""
+
+    recovered: bool
+    from_version: Optional[str]
+    to_version: Optional[str]
+    hands_restored: int
+    hands_failed: int
+    schedules_restored: int
+    recovered_at: Optional[str]
+
+
+class OtaAutoPolicy(TypedDict, total=False):
+    """Background Auto-OTA policy DTO (``GET/POST /v1/system/update/policy``)."""
+
+    enabled: bool
+    check_interval_secs: int
+    auto_stage: bool
+    auto_apply_when_idle: bool
+    channel: str
+    manifest_url: Optional[str]
+    require_ed25519_signature: bool
+
+
 class OtaStatusResponse(TypedDict, total=False):
     """Response DTO for ``GET /v1/system/update/status``."""
 
@@ -4517,6 +4572,7 @@ class OtaStatusResponse(TypedDict, total=False):
     last_checked_at: Optional[str]
     last_error: Optional[str]
     hot_reloads_count: int
+    last_recovery: Optional[HotUpgradeRecoveryReport]
 
 
 class OtaCheckRequest(TypedDict, total=False):
@@ -4624,6 +4680,7 @@ class ConfigReloadResponse(TypedDict, total=False):
     max_ram_mb: int
     max_concurrent_hands: int
     enclaves_loaded: int
+    scripts_loaded: int
     reload_count: int
     active_hands_preserved: int
     config_path: Optional[str]
@@ -4631,6 +4688,175 @@ class ConfigReloadResponse(TypedDict, total=False):
     changed_keys: list[str]
     warnings: list[str]
     reloaded_at: str
+
+
+# ---------------------------------------------------------------------------
+# Wave F: Zero-Browser Script Engine & Multi-Step Protocol Pipelines
+# ---------------------------------------------------------------------------
+
+
+class ProtocolPipelineStep(TypedDict, total=False):
+    """Single HTTP request step inside a zero-browser ``ProtocolPipelineSpec``."""
+
+    id: str
+    name: Optional[str]
+    url: str
+    method: str
+    headers: dict[str, str]
+    body: Optional[str]
+    expected_status_min: int
+    expected_status_max: int
+    extract: dict[str, str]
+    extract_headers: dict[str, str]
+    match_json_path: Optional[str]
+    match_contains: Optional[str]
+    absent_contains: Optional[str]
+    respect_etag: bool
+    timeout_ms: Optional[int]
+    delay_ms: Optional[int]
+
+
+class ProtocolPipelineSpec(TypedDict, total=False):
+    """Declarative multi-step zero-browser HTTP protocol pipeline specification."""
+
+    name: Optional[str]
+    description: Optional[str]
+    enclave: Optional[str]
+    base_url: Optional[str]
+    vars: dict[str, str]
+    headers: dict[str, str]
+    steps: list[ProtocolPipelineStep]
+    handoff_action: Optional[str]
+    checkout_url_template: Optional[str]
+    order_id_template: Optional[str]
+    checkout_url_var: Optional[str]
+    order_id_var: Optional[str]
+    captcha_guard_keywords: list[str]
+    respect_retry_after: bool
+    timeout_ms: Optional[int]
+
+
+class CreateScheduleRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/schedules`` (including Wave E & Wave F script extensions)."""
+
+    name: str
+    enclave: str
+    url: str
+    existing_hand_id: Optional[str]
+    trigger: dict[str, Any]
+    pre_payment_actions: list[dict[str, Any]]
+    handoff_mode: str
+    notify_desktop: bool
+    captcha_guard_keywords: list[str]
+    execution_profile: ScheduleExecutionProfile
+    calibrate_server_clock: bool
+    protocol_probe: Optional[ProtocolProbeSpec]
+    protocol_action: Optional[ProtocolActionSpec]
+    script_name: Optional[str]
+    script_pipeline: Optional[ProtocolPipelineSpec]
+    script_vars: dict[str, str]
+
+
+class ScriptSummary(TypedDict, total=False):
+    """Compact registry metadata entry returned by ``GET /v1/scripts``."""
+
+    name: str
+    kind: str
+    description: Optional[str]
+    source: Optional[str]
+    tags: list[str]
+    path: Optional[str]
+    sha256: Optional[str]
+    step_count: Optional[int]
+    updated_at: Optional[str]
+
+
+class ScriptRecord(TypedDict, total=False):
+    """Full script registry record returned by ``GET /v1/scripts/{name}`` and ``POST /v1/scripts``."""
+
+    name: str
+    kind: str
+    description: Optional[str]
+    source: Optional[str]
+    content: Optional[str]
+    pipeline: Optional[ProtocolPipelineSpec]
+    tags: list[str]
+    path: Optional[str]
+    sha256: Optional[str]
+    created_at: Optional[str]
+    updated_at: Optional[str]
+
+
+class UpsertScriptRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/scripts``."""
+
+    name: str
+    kind: str
+    description: Optional[str]
+    content: Optional[str]
+    pipeline: Optional[ProtocolPipelineSpec]
+    tags: list[str]
+
+
+class DeleteScriptResponse(TypedDict, total=False):
+    """Response DTO for ``DELETE /v1/scripts/{name}``."""
+
+    name: str
+    deleted: bool
+
+
+class ScriptRunRequest(TypedDict, total=False):
+    """Request DTO for ``POST /v1/hands/script/run``."""
+
+    script_name: Optional[str]
+    kind: Optional[str]
+    content: Optional[str]
+    pipeline: Optional[ProtocolPipelineSpec]
+    enclave: str
+    source_hand_id: Optional[str]
+    vars: dict[str, str]
+    timeout_ms: Optional[int]
+    materialize_browser_on_handoff: bool
+    notify_desktop: bool
+
+
+class PipelineStepTelemetry(TypedDict, total=False):
+    """Per-step execution telemetry emitted inside ``ScriptRunResult.steps``."""
+
+    step_id: str
+    name: Optional[str]
+    method: str
+    url: str
+    status_code: Optional[int]
+    ok: bool
+    latency_ms: float
+    extracted_keys: list[str]
+    etag_hit: bool
+    halted_for_verification: bool
+    error: Optional[str]
+
+
+class ScriptRunResult(TypedDict, total=False):
+    """Response DTO for ``POST /v1/hands/script/run``."""
+
+    run_id: str
+    script_name: Optional[str]
+    kind: str
+    enclave: str
+    ok: bool
+    browser_launched: bool
+    hand_id: Optional[str]
+    takeover_token: Optional[str]
+    handoff_action: Optional[str]
+    checkout_url: Optional[str]
+    order_id: Optional[str]
+    extracted_vars: dict[str, str]
+    steps: list[PipelineStepTelemetry]
+    stdout: Optional[str]
+    stderr: Optional[str]
+    exit_code: Optional[int]
+    total_latency_ms: float
+    error: Optional[str]
 
 
 __all__ = [
@@ -4772,10 +4998,14 @@ __all__ = [
     "TakeoverResponse",
     "VerifyLicenseRequest",
     "ExecutionProfile",
+    "ScheduleExecutionProfile",
     "ProtocolProbeSpec",
     "ProtocolActionSpec",
+    "CreateScheduleRequest",
     "OtaChannel",
     "OtaState",
+    "HotUpgradeRecoveryReport",
+    "OtaAutoPolicy",
     "OtaManifestArtifact",
     "OtaManifest",
     "OtaStatusResponse",
@@ -4788,6 +5018,18 @@ __all__ = [
     "OtaRollbackResponse",
     "ConfigReloadRequest",
     "ConfigReloadResponse",
+    "ScriptKind",
+    "ScriptSource",
+    "ScriptHandoffAction",
+    "ProtocolPipelineStep",
+    "ProtocolPipelineSpec",
+    "ScriptSummary",
+    "ScriptRecord",
+    "UpsertScriptRequest",
+    "DeleteScriptResponse",
+    "ScriptRunRequest",
+    "PipelineStepTelemetry",
+    "ScriptRunResult",
     "act_click",
     "act_eval",
     "act_key",

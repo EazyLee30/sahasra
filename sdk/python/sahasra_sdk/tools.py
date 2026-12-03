@@ -62,6 +62,7 @@ EXTENDED_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_config_reload",
     "sahasra_schedule_list",
     "sahasra_schedule_create",
+    "sahasra_script_run",
 )
 
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -938,8 +939,8 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "sahasra_schedule_create",
         "description": (
             "Create a scheduled countdown or restock watch-and-order task "
-            "(supports standard_browser, turbo_browser, and hybrid_protocol profiles "
-            "with mandatory human payment handoff)."
+            "(supports standard_browser, turbo_browser, hybrid_protocol, and "
+            "script_pipeline profiles with mandatory human payment handoff)."
         ),
         "inputSchema": {
             "type": "object",
@@ -955,7 +956,12 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "execution_profile": {
                     "type": "string",
-                    "enum": ["standard_browser", "turbo_browser", "hybrid_protocol"],
+                    "enum": [
+                        "standard_browser",
+                        "turbo_browser",
+                        "hybrid_protocol",
+                        "script_pipeline",
+                    ],
                     "description": "Execution profile for trigger latency optimization",
                 },
                 "calibrate_server_clock": {
@@ -970,6 +976,19 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "object",
                     "description": "Optional HTTP protocol order action spec for hybrid_protocol",
                 },
+                "script_name": {
+                    "type": "string",
+                    "description": "Optional registered script name for script_pipeline",
+                },
+                "script_pipeline": {
+                    "type": "object",
+                    "description": "Optional inline ProtocolPipelineSpec for script_pipeline",
+                },
+                "script_vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Optional runtime template variables for script_pipeline",
+                },
                 "pre_payment_actions": {
                     "type": "array",
                     "description": "Optional browser pre-payment steps",
@@ -977,6 +996,71 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "notify_desktop": {"type": "boolean"},
             },
             "required": ["name", "url", "trigger"],
+        },
+    },
+    {
+        "name": "sahasra_script_run",
+        "description": (
+            "Execute a zero-browser registered script or multi-step ProtocolPipeline "
+            "via ScriptHand (0 Chromium RAM unless handoff materializes a browser for "
+            "human verification or payment)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "script_name": {
+                    "type": "string",
+                    "description": "Name of a script registered in `/v1/scripts`",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": [
+                        "protocol_pipeline",
+                        "python",
+                        "typescript",
+                        "javascript",
+                        "shell",
+                    ],
+                    "description": "Inline script runtime kind when `script_name` is omitted",
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Inline script source code for python/typescript/javascript/shell",
+                },
+                "pipeline": {
+                    "type": "object",
+                    "description": "Inline declarative ProtocolPipelineSpec object",
+                },
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Governing Enclave for Vault secrets, cookies, and network policy",
+                },
+                "source_hand_id": {
+                    "type": "string",
+                    "description": "Optional source Browser Hand ID to bridge live session cookies from",
+                },
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "Runtime template variables injected into the pipeline or SAHASRA_VARS_JSON",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional execution timeout in milliseconds",
+                },
+                "materialize_browser_on_handoff": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Materialize Full Chromium on handoff_payment / halt_verification",
+                },
+                "notify_desktop": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Emit an OS desktop notification on human handoff",
+                },
+            },
         },
     },
 )
@@ -1711,10 +1795,15 @@ def _extract_schedule_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
         payload["handoff_mode"] = handoff_mode
     execution_profile = _opt_str(args, "execution_profile")
     if execution_profile is not None:
-        if execution_profile not in ("standard_browser", "turbo_browser", "hybrid_protocol"):
+        if execution_profile not in (
+            "standard_browser",
+            "turbo_browser",
+            "hybrid_protocol",
+            "script_pipeline",
+        ):
             raise _invalid_config(
                 f"Invalid execution_profile `{execution_profile}`; expected "
-                "standard_browser, turbo_browser, or hybrid_protocol"
+                "standard_browser, turbo_browser, hybrid_protocol, or script_pipeline"
             )
         payload["execution_profile"] = execution_profile
     calibrate_server_clock = _opt_bool(args, "calibrate_server_clock")
@@ -1728,10 +1817,92 @@ def _extract_schedule_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
         if not isinstance(args["protocol_action"], Mapping):
             raise _invalid_config("Argument `protocol_action` must be a JSON object")
         payload["protocol_action"] = dict(args["protocol_action"])
+    script_name = _opt_str(args, "script_name")
+    if script_name is not None:
+        payload["script_name"] = script_name
+    if "script_pipeline" in args and args["script_pipeline"] is not None:
+        if not isinstance(args["script_pipeline"], Mapping):
+            raise _invalid_config("Argument `script_pipeline` must be a JSON object")
+        payload["script_pipeline"] = dict(args["script_pipeline"])
+    if "script_vars" in args and args["script_vars"] is not None:
+        if not isinstance(args["script_vars"], Mapping):
+            raise _invalid_config("Argument `script_vars` must be a JSON object")
+        script_vars: dict[str, str] = {}
+        for key, value in args["script_vars"].items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise _invalid_config("All `script_vars` keys and values must be strings")
+            script_vars[key] = value
+        payload["script_vars"] = script_vars
     if "pre_payment_actions" in args and args["pre_payment_actions"] is not None:
         if not isinstance(args["pre_payment_actions"], list):
             raise _invalid_config("Argument `pre_payment_actions` must be a JSON array")
         payload["pre_payment_actions"] = list(args["pre_payment_actions"])
+    notify_desktop = _opt_bool(args, "notify_desktop")
+    if notify_desktop is not None:
+        payload["notify_desktop"] = notify_desktop
+    return payload
+
+
+def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
+    script_name = _opt_str(args, "script_name")
+    kind = _opt_str(args, "kind")
+    if kind is not None:
+        normalized_kind = kind.strip().lower()
+        if normalized_kind not in (
+            "protocol_pipeline",
+            "python",
+            "typescript",
+            "javascript",
+            "shell",
+        ):
+            raise _invalid_config(
+                f"Invalid script kind `{kind}`; expected protocol_pipeline, python, "
+                "typescript, javascript, or shell"
+            )
+        kind = normalized_kind
+    content = _opt_str(args, "content", allow_empty=True)
+    raw_pipeline = args.get("pipeline")
+    pipeline: Optional[dict[str, Any]] = None
+    if raw_pipeline is not None:
+        if not isinstance(raw_pipeline, Mapping):
+            raise _invalid_config("Argument `pipeline` must be a JSON object")
+        pipeline = dict(raw_pipeline)
+
+    if script_name is None and content is None and pipeline is None:
+        raise _invalid_config(
+            "`sahasra_script_run` requires at least one of `script_name`, `content`, or `pipeline`"
+        )
+
+    payload: dict[str, Any] = {}
+    if script_name is not None:
+        payload["script_name"] = script_name
+    if kind is not None:
+        payload["kind"] = kind
+    if content is not None:
+        payload["content"] = content
+    if pipeline is not None:
+        payload["pipeline"] = pipeline
+    enclave = _opt_str(args, "enclave")
+    if enclave is not None:
+        payload["enclave"] = enclave
+    source_hand_id = _opt_str(args, "source_hand_id")
+    if source_hand_id is not None:
+        payload["source_hand_id"] = source_hand_id
+    if "vars" in args and args["vars"] is not None:
+        if not isinstance(args["vars"], Mapping):
+            raise _invalid_config("Argument `vars` must be a JSON object")
+        resolved_vars: dict[str, str] = {}
+        for key, value in args["vars"].items():
+            if not isinstance(key, str) or not isinstance(value, str):
+                raise _invalid_config("All `vars` keys and values must be strings")
+            resolved_vars[key] = value
+        payload["vars"] = resolved_vars
+    timeout_ms = _opt_int(args, "timeout_ms", minimum=1)
+    if timeout_ms is not None:
+        payload["timeout_ms"] = timeout_ms
+    materialize = _opt_bool(args, "materialize_browser_on_handoff")
+    if materialize is not None:
+        payload["materialize_browser_on_handoff"] = materialize
     notify_desktop = _opt_bool(args, "notify_desktop")
     if notify_desktop is not None:
         payload["notify_desktop"] = notify_desktop
@@ -1992,6 +2163,10 @@ def dispatch_tool_call(
         payload = _extract_schedule_create_params(args)
         return _wrap_result(name, client.create_schedule(payload))
 
+    if name == "sahasra_script_run":
+        payload = _extract_script_run_params(args)
+        return _wrap_result(name, client.run_script(payload))
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -2242,7 +2417,123 @@ async def async_dispatch_tool_call(
         payload = _extract_schedule_create_params(args)
         return _wrap_result(name, await client.create_schedule(payload))
 
+    if name == "sahasra_script_run":
+        payload = _extract_script_run_params(args)
+        return _wrap_result(name, await client.run_script(payload))
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
+
+
+def _merge_run_script_tool_args(
+    arguments: Union[Mapping[str, Any], str, None],
+    *,
+    script_name: Optional[str],
+    kind: Optional[str],
+    content: Optional[str],
+    pipeline: Optional[Mapping[str, Any]],
+    enclave: Optional[str],
+    source_hand_id: Optional[str],
+    vars: Optional[Mapping[str, str]],
+    timeout_ms: Optional[int],
+    materialize_browser_on_handoff: Optional[bool],
+    notify_desktop: Optional[bool],
+) -> dict[str, Any]:
+    merged = _parse_arguments("sahasra_script_run", arguments)
+    if script_name is not None:
+        merged["script_name"] = script_name
+    if kind is not None:
+        merged["kind"] = kind
+    if content is not None:
+        merged["content"] = content
+    if pipeline is not None:
+        merged["pipeline"] = dict(pipeline)
+    if enclave is not None:
+        merged["enclave"] = enclave
+    if source_hand_id is not None:
+        merged["source_hand_id"] = source_hand_id
+    if vars is not None:
+        merged["vars"] = dict(vars)
+    if timeout_ms is not None:
+        merged["timeout_ms"] = timeout_ms
+    if materialize_browser_on_handoff is not None:
+        merged["materialize_browser_on_handoff"] = materialize_browser_on_handoff
+    if notify_desktop is not None:
+        merged["notify_desktop"] = notify_desktop
+    return merged
+
+
+def run_script_tool(
+    client: SahasraClient,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    script_name: Optional[str] = None,
+    kind: Optional[str] = None,
+    content: Optional[str] = None,
+    pipeline: Optional[Mapping[str, Any]] = None,
+    enclave: Optional[str] = None,
+    source_hand_id: Optional[str] = None,
+    vars: Optional[Mapping[str, str]] = None,
+    timeout_ms: Optional[int] = None,
+    materialize_browser_on_handoff: Optional[bool] = None,
+    notify_desktop: Optional[bool] = None,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Agent tool wrapper executing a zero-browser script or ProtocolPipeline synchronously.
+
+    Accepts either an agent tool JSON string / dict ``arguments`` or explicit keyword arguments
+    and returns the canonical JSON-serializable envelope ``{"tool": "sahasra_script_run", "result": ...}``.
+    """
+    merged = _merge_run_script_tool_args(
+        arguments,
+        script_name=script_name,
+        kind=kind,
+        content=content,
+        pipeline=pipeline,
+        enclave=enclave,
+        source_hand_id=source_hand_id,
+        vars=vars,
+        timeout_ms=timeout_ms,
+        materialize_browser_on_handoff=materialize_browser_on_handoff,
+        notify_desktop=notify_desktop,
+    )
+    return dispatch_tool_call(
+        client, "sahasra_script_run", merged, read_only=read_only
+    )
+
+
+async def async_run_script_tool(
+    client: AsyncSahasraClient,
+    arguments: Union[Mapping[str, Any], str, None] = None,
+    *,
+    script_name: Optional[str] = None,
+    kind: Optional[str] = None,
+    content: Optional[str] = None,
+    pipeline: Optional[Mapping[str, Any]] = None,
+    enclave: Optional[str] = None,
+    source_hand_id: Optional[str] = None,
+    vars: Optional[Mapping[str, str]] = None,
+    timeout_ms: Optional[int] = None,
+    materialize_browser_on_handoff: Optional[bool] = None,
+    notify_desktop: Optional[bool] = None,
+    read_only: bool = False,
+) -> dict[str, Any]:
+    """Async agent tool wrapper executing a zero-browser script or ProtocolPipeline."""
+    merged = _merge_run_script_tool_args(
+        arguments,
+        script_name=script_name,
+        kind=kind,
+        content=content,
+        pipeline=pipeline,
+        enclave=enclave,
+        source_hand_id=source_hand_id,
+        vars=vars,
+        timeout_ms=timeout_ms,
+        materialize_browser_on_handoff=materialize_browser_on_handoff,
+        notify_desktop=notify_desktop,
+    )
+    return await async_dispatch_tool_call(
+        client, "sahasra_script_run", merged, read_only=read_only
+    )
 
 
 __all__ = [
@@ -2254,9 +2545,11 @@ __all__ = [
     "PHASE456_TOOL_NAMES",
     "READ_ONLY_TOOL_NAMES",
     "async_dispatch_tool_call",
+    "async_run_script_tool",
     "dispatch_tool_call",
     "get_anthropic_tool_schemas",
     "get_mcp_tool_descriptors",
     "get_openai_tool_schemas",
     "normalize_action_step",
+    "run_script_tool",
 ]
