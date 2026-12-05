@@ -33,7 +33,7 @@ use sahasra_core::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{Mutex, Notify, oneshot};
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -142,19 +142,28 @@ impl MockUdsServer {
             socket.display().to_string(),
         )));
         let (tx, mut rx) = oneshot::channel::<()>();
+        let shutdown_notify = Arc::new(Notify::new());
 
         let state_clone = Arc::clone(&state);
+        let socket_clone = socket.clone();
+        let notify_loop = Arc::clone(&shutdown_notify);
         tokio::spawn(async move {
             loop {
                 tokio::select! {
                     _ = &mut rx => break,
+                    () = notify_loop.notified() => break,
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else {
                             break;
                         };
                         let st = Arc::clone(&state_clone);
+                        let sock = socket_clone.clone();
+                        let notify_conn = Arc::clone(&notify_loop);
                         tokio::spawn(async move {
-                            let _ = handle_http1_connection(stream, st).await;
+                            if let Ok(true) = handle_http1_connection(stream, st).await {
+                                let _ = std::fs::remove_file(&sock);
+                                notify_conn.notify_waiters();
+                            }
                         });
                     }
                 }
@@ -193,7 +202,7 @@ impl Drop for MockUdsServer {
 async fn handle_http1_connection(
     mut stream: UnixStream,
     state: Arc<Mutex<MockDaemonState>>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     let mut buf = Vec::with_capacity(2048);
     let mut chunk = [0_u8; 1024];
     let header_end;
@@ -201,7 +210,7 @@ async fn handle_http1_connection(
     loop {
         let n = stream.read(&mut chunk).await?;
         if n == 0 {
-            return Ok(());
+            return Ok(false);
         }
         buf.extend_from_slice(&chunk[..n]);
         if let Some(pos) = find_header_end(&buf) {
@@ -269,7 +278,9 @@ async fn handle_http1_connection(
         resp_json.len()
     );
     stream.write_all(response.as_bytes()).await?;
-    stream.flush().await
+    stream.flush().await?;
+    let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+    Ok(method == "POST" && path == "/v1/shutdown" && status_code < 400)
 }
 
 fn find_header_end(buf: &[u8]) -> Option<usize> {
@@ -305,11 +316,17 @@ fn route_mock_request(
             };
             ok_json(200, &health)
         }
-        ("POST", "/v1/daemon/shutdown") => {
+        ("POST", "/v1/shutdown") => {
             let parsed: Value = serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+            let closed_hands = state.hands.len();
+            state.hands.clear();
             ok_json(
-                202,
-                &json!({ "shutting_down": true, "force": parsed["force"] }),
+                200,
+                &json!({
+                    "shutting_down": true,
+                    "closed_hands": closed_hands,
+                    "force": parsed["force"],
+                }),
             )
         }
         ("GET", "/v1/enclaves") => {
@@ -671,6 +688,57 @@ async fn daemon_client_swarm_and_shutdown_over_real_uds() {
 
     let shutdown = client.shutdown(false).await.unwrap();
     assert_eq!(shutdown["shutting_down"], true);
+    let reqs = &server.state.lock().await.requests;
+    assert!(
+        reqs.iter()
+            .any(|r| r.method == "POST" && r.target == "/v1/shutdown")
+    );
+}
+
+#[tokio::test]
+async fn cli_stop_command_calls_v1_shutdown_and_waits_for_socket_cleanup() {
+    let server = MockUdsServer::start("stop-graceful");
+    let sock = server.socket_path().to_str().unwrap().to_owned();
+    let cli = Cli::try_parse_from(["sahasra", "--socket", &sock, "stop"]).unwrap();
+    let outcome = sahasra_cli::execute(cli, OutputConfig::new(false, false, true))
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit_code, EXIT_OK);
+    assert_eq!(outcome.stdout, "sahasrad graceful shutdown requested.");
+    assert!(
+        !server.socket_path().exists(),
+        "expected socket `{sock}` to be removed before `sahasra stop` returns"
+    );
+    {
+        let reqs = &server.state.lock().await.requests;
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].target, "/v1/shutdown");
+        let payload: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        assert_eq!(payload["force"], false);
+    }
+
+    let force_server = MockUdsServer::start("stop-force");
+    let force_sock = force_server.socket_path().to_str().unwrap().to_owned();
+    let cli_force = Cli::try_parse_from([
+        "sahasra",
+        "--socket",
+        &force_sock,
+        "--json",
+        "stop",
+        "--force",
+    ])
+    .unwrap();
+    let force_outcome = sahasra_cli::execute(cli_force, OutputConfig::new(true, false, true))
+        .await
+        .unwrap();
+    assert_eq!(force_outcome.exit_code, EXIT_OK);
+    assert!(!force_server.socket_path().exists());
+    let env: ApiEnvelope<Value> = serde_json::from_str(&force_outcome.stdout).unwrap();
+    assert!(env.ok);
+    let data = env.data.unwrap();
+    assert_eq!(data["shutting_down"], true);
+    assert_eq!(data["force"], true);
 }
 
 #[tokio::test]

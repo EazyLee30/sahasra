@@ -1457,6 +1457,79 @@ mod unix_e2e {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn uds_legacy_daemon_shutdown_alias_shuts_down_cleanly() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let vault_path = dir.path().join("uds-legacy-shutdown.db");
+        let socket_path = dir.path().join("uds-legacy-shutdown.sock");
+
+        let backend = LocalDaemonBackend::open_with_vault(
+            GlobalConfig::default(),
+            socket_path.display().to_string(),
+            &vault_path,
+        )
+        .await?;
+
+        let shutdown = CancellationToken::new();
+        let router =
+            build_router(AppState::from_local(backend).with_shutdown_token(shutdown.clone()));
+        let server_socket = socket_path.clone();
+        let server_shutdown = shutdown.clone();
+        let server_task = tokio::spawn(async move {
+            sahasrad::uds::serve(
+                ListenTarget::UnixSocket(server_socket),
+                router,
+                server_shutdown,
+            )
+            .await
+        });
+
+        let _ = wait_for_uds_health(&socket_path).await?;
+
+        let (create_status, create_env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
+            send_uds_json(
+                &socket_path,
+                Method::POST,
+                "/v1/hands",
+                &CreateHandRequest {
+                    name: "legacy-shutdown-hand".to_owned(),
+                    enclave: "default".to_owned(),
+                    url: Some("https://example.com".to_owned()),
+                    engine_mode: EngineMode::Eco,
+                    interaction_mode: InteractionMode::Headless,
+                },
+            )
+            .await?;
+        assert_eq!(create_status, StatusCode::CREATED);
+        let _ = require_ok(create_env, "create hand before legacy shutdown")?;
+
+        let (status, shut_env, _): (StatusCode, ApiEnvelope<ShutdownResponse>, String) =
+            send_uds_json(
+                &socket_path,
+                Method::POST,
+                "/v1/daemon/shutdown",
+                &ShutdownRequest {
+                    reason: Some("legacy cli shutdown".to_owned()),
+                    force: true,
+                },
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let shut = require_ok(shut_env, "UDS POST /v1/daemon/shutdown")?;
+        assert!(shut.shutting_down);
+        assert_eq!(shut.closed_hands, 1);
+        assert!(shutdown.is_cancelled());
+
+        timeout(UDS_IO_TIMEOUT, server_task).await???;
+        assert!(
+            !socket_path.exists(),
+            "expected UDS socket `{}` to be removed on legacy shutdown",
+            socket_path.display()
+        );
+
+        Ok(())
+    }
+
     async fn seed_live_eco_hand(socket_path: &Path, state_url: &str) -> TestResult<String> {
         let create_req = CreateHandRequest {
             name: "live-phase456-hand".to_owned(),

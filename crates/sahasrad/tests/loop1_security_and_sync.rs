@@ -527,6 +527,24 @@ async fn assert_operator_and_admin_matrix(
         "operator manage enclave proxy",
     )
     .await?;
+    assert_denied(
+        router,
+        Method::POST,
+        "/v1/shutdown",
+        Some(br#"{"force":false}"#.to_vec()),
+        Some(op_tok),
+        "operator shutdown daemon",
+    )
+    .await?;
+    assert_denied(
+        router,
+        Method::POST,
+        "/v1/daemon/shutdown",
+        Some(br#"{"force":false}"#.to_vec()),
+        Some(op_tok),
+        "operator legacy daemon shutdown alias",
+    )
+    .await?;
 
     // Admin succeeds on privileged routes
     let (status, _, _) =

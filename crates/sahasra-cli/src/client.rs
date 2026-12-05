@@ -32,7 +32,7 @@ const fn default_true() -> bool {
     true
 }
 
-/// Request payload for `POST /v1/daemon/shutdown`.
+/// Request payload for `POST /v1/shutdown`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShutdownRequest {
     pub force: bool,
@@ -1631,10 +1631,9 @@ impl DaemonClient {
         self.get("/v1/health").await
     }
 
-    /// `POST /v1/daemon/shutdown`
+    /// `POST /v1/shutdown`
     pub async fn shutdown(&self, force: bool) -> Result<serde_json::Value, CliError> {
-        self.post("/v1/daemon/shutdown", &ShutdownRequest { force })
-            .await
+        self.post("/v1/shutdown", &ShutdownRequest { force }).await
     }
 
     /// `GET /v1/enclaves`

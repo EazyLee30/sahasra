@@ -30,7 +30,7 @@ use crate::cli::{
     FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
     RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand,
     ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs,
-    SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
+    StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -498,19 +498,7 @@ async fn execute_daemon_command(
                 output::format_health,
             )))
         }
-        Command::Stop(args) => {
-            let resp = client.shutdown(args.force).await?;
-            let msg = if args.force {
-                "sahasrad force shutdown requested."
-            } else {
-                "sahasrad graceful shutdown requested."
-            };
-            Ok(CommandOutcome::ok(output::format_success(
-                out_cfg,
-                &resp,
-                |_| msg.to_owned(),
-            )))
-        }
+        Command::Stop(args) => execute_stop(&args, client, out_cfg).await,
         Command::Engines => {
             let matrix = client.get_engine_matrix().await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -2704,6 +2692,57 @@ async fn execute_start(
         socket: socket_path.to_path_buf(),
         message: "timed out waiting for sahasrad health check after launch".to_owned(),
     })
+}
+
+async fn execute_stop(
+    args: &StopArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let resp = client.shutdown(args.force).await?;
+    if resp
+        .get("shutting_down")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+    {
+        wait_for_daemon_shutdown(client.socket_path()).await;
+    }
+    let msg = if args.force {
+        "sahasrad force shutdown requested."
+    } else {
+        "sahasrad graceful shutdown requested."
+    };
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |_| msg.to_owned(),
+    )))
+}
+
+async fn wait_for_daemon_shutdown(socket_path: &Path) {
+    const POLL_ATTEMPTS: usize = 80;
+    const POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+    if let Some(tcp_addr) = client::resolve_tcp_endpoint(socket_path) {
+        for _ in 0..POLL_ATTEMPTS {
+            if tokio::net::TcpStream::connect(&tcp_addr).await.is_err() {
+                return;
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        for _ in 0..POLL_ATTEMPTS {
+            match tokio::fs::symlink_metadata(socket_path).await {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Ok(_) | Err(_) => {}
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
 }
 
 /// Resolves the `sahasrad` binary next to the current `sahasra` executable, falling back to `PATH`.

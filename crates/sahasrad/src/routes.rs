@@ -148,6 +148,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/system/update/rollback", post(ota_rollback))
         .route("/v1/system/reload", post(reload_system_config))
         .route("/v1/shutdown", post(shutdown_daemon))
+        .route("/v1/daemon/shutdown", post(shutdown_daemon))
         .fallback(fallback_handler)
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -258,6 +259,7 @@ fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission 
     if path == "/v1/fleet"
         || path.starts_with("/v1/fleet/")
         || path == "/v1/shutdown"
+        || path == "/v1/daemon/shutdown"
         || path.starts_with("/v1/system/")
     {
         return RbacPermission::ManageFleet;
