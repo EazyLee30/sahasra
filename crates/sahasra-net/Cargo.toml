@@ -11,13 +11,17 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+base64.workspace = true
 chrono.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
+rustls.workspace = true
 sahasra-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tower.workspace = true
 tracing.workspace = true

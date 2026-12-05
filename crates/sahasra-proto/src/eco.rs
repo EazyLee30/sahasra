@@ -747,6 +747,7 @@ impl BrowserDriver for EcoCdpDriver {
             applied,
             url,
             snapshot_rev,
+            eval_results: Vec::new(),
         })
     }
 

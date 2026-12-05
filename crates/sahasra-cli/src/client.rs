@@ -3167,6 +3167,7 @@ mod tests {
                 edition: Edition::Community,
                 socket_path: "tcp".to_owned(),
                 pid: 1234,
+                driver: None,
             });
             let body = serde_json::to_string(&envelope).unwrap();
             let resp = format!(
@@ -3892,6 +3893,7 @@ mod tests {
             edition: Edition::Team,
             socket_path: "tcp".to_owned(),
             pid: 42,
+            driver: None,
         }))
         .unwrap();
         let status_json = serde_json::to_string(&ApiEnvelope::ok(RbacStatusResponse {

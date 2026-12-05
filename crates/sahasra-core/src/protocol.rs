@@ -74,6 +74,9 @@ pub struct HealthResponse {
     pub total_rss_mb: u64,
     pub max_ram_mb: u64,
     pub socket_path: String,
+    /// Active browser execution driver (`"chromium"` or `"simulated"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
 }
 
 /// Request DTO for `POST /v1/hands` and MCP `hand_create`.
@@ -178,6 +181,9 @@ pub struct ActResponse {
     pub applied: usize,
     pub url: String,
     pub snapshot_rev: u64,
+    /// Ordered JavaScript evaluation results returned by any [`ActKind::Eval`] steps in the request.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub eval_results: Vec<serde_json::Value>,
 }
 
 /// Request DTO for `POST /v1/hands/{id}/takeover`.
@@ -310,6 +316,7 @@ mod tests {
             total_rss_mb: 480,
             max_ram_mb: 2048,
             socket_path: "/Users/dev/.sahasra/sahasrad.sock".to_owned(),
+            driver: Some("chromium".to_owned()),
         };
         let env = ApiEnvelope::ok(health.clone());
         assert!(env.ok);

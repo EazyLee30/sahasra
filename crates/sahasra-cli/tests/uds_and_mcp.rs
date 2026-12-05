@@ -313,6 +313,7 @@ fn route_mock_request(
                 total_rss_mb: state.hands.values().map(|h| h.rss_mb).sum(),
                 max_ram_mb: 2048,
                 socket_path: state.socket_label.clone(),
+                driver: None,
             };
             ok_json(200, &health)
         }
@@ -500,6 +501,7 @@ fn handle_hand_subroute(
                 applied: req.actions.len(),
                 url: hand.url.clone().unwrap_or_default(),
                 snapshot_rev: hand.snapshot_rev,
+                eval_results: Vec::new(),
             };
             ok_json(200, &act_response)
         }

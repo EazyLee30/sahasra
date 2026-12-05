@@ -854,6 +854,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             applied,
             url,
             snapshot_rev,
+            eval_results: Vec::new(),
         })
     }
 

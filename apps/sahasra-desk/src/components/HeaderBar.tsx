@@ -54,54 +54,12 @@ const GRID_LAYOUTS: readonly GridLayout[] = ['2x2', '3x2', '3x3'];
 
 function SahasraEmblem() {
   return (
-    <svg
+    <img
       className="brand-emblem"
-      viewBox="0 0 78 78"
-      fill="none"
+      src="/icon.png"
+      alt=""
       aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id="sahasra-gold" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stopColor="#f6d88b" />
-          <stop offset="100%" stopColor="#c9923d" />
-        </linearGradient>
-      </defs>
-      <rect
-        width="78"
-        height="78"
-        rx="18"
-        fill="#131720"
-        stroke="#2e3644"
-        strokeWidth="2"
-      />
-      <g stroke="url(#sahasra-gold)" strokeLinecap="round" strokeWidth="2.4" opacity="0.82">
-        <path d="M39 11v8" />
-        <path d="M39 59v8" />
-        <path d="M11 39h8" />
-        <path d="M59 39h8" />
-        <path d="M19.2 19.2l5.7 5.7" />
-        <path d="M53.1 53.1l5.7 5.7" />
-        <path d="M58.8 19.2l-5.7 5.7" />
-        <path d="M24.9 53.1l-5.7 5.7" />
-      </g>
-      <g stroke="#e8b65a" strokeLinecap="round" strokeWidth="1.4" opacity="0.45">
-        <path d="M28.3 13.1l2.4 5.9" />
-        <path d="M49.7 13.1l-2.4 5.9" />
-        <path d="M13.1 28.3l5.9 2.4" />
-        <path d="M64.9 28.3l-5.9 2.4" />
-        <path d="M13.1 49.7l5.9-2.4" />
-        <path d="M64.9 49.7l-5.9-2.4" />
-        <path d="M28.3 64.9l2.4-5.9" />
-        <path d="M49.7 64.9l-2.4-5.9" />
-      </g>
-      <circle cx="39" cy="39" r="15" fill="#0d1117" stroke="url(#sahasra-gold)" strokeWidth="2" />
-      <path
-        d="M27.5 39c3.2-5.4 7.4-8 11.5-8s8.3 2.6 11.5 8c-3.2 5.4-7.4 8-11.5 8s-8.3-2.6-11.5-8Z"
-        stroke="#f6d88b"
-        strokeWidth="1.7"
-      />
-      <circle cx="39" cy="39" r="3.6" fill="#58c7bc" />
-    </svg>
+    />
   );
 }
 

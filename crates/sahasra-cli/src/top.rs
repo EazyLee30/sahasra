@@ -805,6 +805,7 @@ mod tests {
             total_rss_mb: used_mb,
             max_ram_mb: max_mb,
             socket_path: "/tmp/sahasrad.sock".to_owned(),
+            driver: None,
         }
     }
 

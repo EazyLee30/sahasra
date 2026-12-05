@@ -3,6 +3,7 @@
 //! loopback HTTP/CONNECT proxy multiplexing for Sahasra.
 
 pub mod audit;
+pub mod env_proxy;
 pub mod l3_isolation;
 pub mod policy;
 pub mod proxy;
@@ -10,6 +11,11 @@ pub mod proxy;
 pub use audit::{
     DEFAULT_AUDIT_ACTOR, DEFAULT_AUDIT_CAPACITY, NetworkAuditDecision, NetworkAuditEvent,
     NetworkAuditLog,
+};
+pub use env_proxy::{
+    EnvProxyConfig, EnvProxyConnector, EnvProxyHttpsClient, EnvProxyProtocol, EnvProxyStream,
+    ParsedEnvProxy, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
+    build_env_proxy_https_client_with_config, host_matches_no_proxy,
 };
 pub use l3_isolation::{
     L3CapabilityProbe, L3IsolationBackend, L3IsolationPlan, LeakCheckAssertion, MacOsAdvisorySpec,

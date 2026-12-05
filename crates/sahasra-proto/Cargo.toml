@@ -19,6 +19,7 @@ hyper-rustls.workspace = true
 hyper-util.workspace = true
 rustls.workspace = true
 sahasra-core.workspace = true
+sahasra-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

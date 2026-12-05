@@ -363,6 +363,7 @@ impl BrowserDriver for MockBrowserDriver {
             applied,
             url: st.current_url.clone(),
             snapshot_rev: st.snapshots.current_rev(hand_id),
+            eval_results: Vec::new(),
         })
     }
 

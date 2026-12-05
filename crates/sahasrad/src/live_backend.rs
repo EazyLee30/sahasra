@@ -2821,6 +2821,7 @@ impl LiveChromiumBackend {
             applied,
             url: final_url,
             snapshot_rev: last_snapshot_rev,
+            eval_results: Vec::new(),
         })
     }
 
@@ -5395,6 +5396,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 total_rss_mb,
                 max_ram_mb,
                 socket_path: self.socket_path.clone(),
+                driver: Some("chromium".to_owned()),
             })
         })
     }

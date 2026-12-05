@@ -332,6 +332,7 @@ fn route_mock_request(
                 total_rss_mb: 340,
                 max_ram_mb: 2048,
                 socket_path: "/tmp/sahasrad.sock".to_owned(),
+                driver: None,
             },
         ),
         ("GET", "/v1/hands") => {

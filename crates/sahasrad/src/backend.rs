@@ -1753,6 +1753,7 @@ impl LocalDaemonBackend {
             applied,
             url,
             snapshot_rev,
+            eval_results: Vec::new(),
         })
     }
 
@@ -3429,6 +3430,7 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 total_rss_mb,
                 max_ram_mb,
                 socket_path: self.socket_path.clone(),
+                driver: Some("simulated".to_owned()),
             })
         })
     }
