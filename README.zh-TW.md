@@ -43,7 +43,7 @@ export PATH="$(pwd)/target/release:$PATH"
 
 </details>
 
-`full` 模式需要安裝 Chrome 或 Chromium。啟動本機常駐程式，再建立可即時觀察的瀏覽器工作階段來開啟測試頁面。
+`sahasra start` 預設執行真實的 Chromium CDP 驅動程式（`--driver chromium`）。`full` 模式需要安裝 Chrome 或 Chromium；若找不到瀏覽器執行檔，建立 `full` Hand 會直接失敗並回傳 `BROWSER_NOT_FOUND`（不會靜默回退至模擬模式）。`--driver simulated` 僅在明確指定時供離線測試使用。
 
 ```sh
 sahasra start
@@ -58,16 +58,18 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
+不需 Chromium 進行輕量頁面擷取時，可傳入 `--engine eco`，使用內建的純 Rust HTTP/HTML-to-AXTree 引擎（約 2 MiB，無 JS 虛擬機）或選用的外部 Eco CDP 執行檔（Moli / Obscura / Lightpanda）。所有對外 HTTP 用戶端（`sahasra api`、Eco HTTP、指令碼與 OTA）皆遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 與 `NO_PROXY`。
+
 要連接代理程式，可參考 [Claude Code 和 Codex 設定範例](examples/mcp/)，將 `sahasra mcp` 註冊為 stdio 伺服器。程式整合見 [TypeScript SDK](sdk/typescript/) 和 [Python SDK](sdk/python/)。
 
 ## 能做什麼
 
 | 功能 | Sahasra 提供的能力 |
 | --- | --- |
-| 瀏覽器自動化 | Full 模式使用 Chromium，支援互動網頁和人工接管。Eco 模式內建 Rust HTTP 引擎，適合輕量請求。用 `sahasra engines` 檢視可用引擎。 |
+| 瀏覽器自動化 | Full 模式預設使用真實 Chromium（`--driver chromium`，缺少瀏覽器時回傳 `BROWSER_NOT_FOUND` 故障關閉），支援互動網頁和人工接管。`eco` 模式使用內建純 Rust HTTP/HTML-to-AXTree 引擎（約 2 MiB，無 JS 虛擬機）或選用的外部 Eco CDP 執行檔（Moli / Obscura / Lightpanda）。用 `sahasra engines` 檢視可用引擎。 |
 | 無瀏覽器的工作流程 | 用 TOML 編排多步驟 HTTP 請求，在步驟間傳遞 Cookie 和擷取結果，或在 Enclave 中執行外部指令碼。CDP 錄製器可將瀏覽器操作轉成可重用的流程。[指令碼指南](docs/11-script-engine-and-hot-upgrade.md) |
 | 平行與混合工作流程 | 用 Swarm 控制同時執行的任務數，或在有檢查點和核准關卡的 DAG 中串接瀏覽器和 CLI 步驟。[工作流程範例](examples/) |
-| API、MCP 和桌面 Hand | 在 Enclave 政策下呼叫 API 和外部 MCP 工具。原生桌面輸入支援 macOS，需明確啟用。 |
+| API、MCP 和桌面 Hand | 在 Enclave 政策下呼叫 API 和外部 MCP 工具；對外 HTTP 用戶端（`sahasra api`、Eco HTTP、指令碼、OTA）皆遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 與 `NO_PROXY`。原生桌面輸入支援 macOS，需明確啟用。 |
 | 人工控制與本機政策 | 在 Sahasra Desk 或終端機觀察 Hand，接管支援的 Chromium 工作階段時可保留原程序。Enclave 管理工作區設定、網路規則和權限。記憶體管理與雜湊鏈稽核協助管理本機任務。 |
 
 ## 架構

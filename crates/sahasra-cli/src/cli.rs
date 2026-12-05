@@ -167,12 +167,35 @@ pub enum Command {
     Script(ScriptArgs),
 }
 
+/// Browser execution driver selected for `sahasra start`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CliDaemonDriverKind {
+    /// Real Chromium CDP browser driver (default; fails closed if Chrome/Chromium is missing).
+    Chromium,
+    /// In-memory simulated driver for offline testing only (no real browser).
+    Simulated,
+}
+
+impl CliDaemonDriverKind {
+    /// Returns the canonical driver value forwarded to `sahasrad --driver`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::Simulated => "simulated",
+        }
+    }
+}
+
 /// Arguments for `sahasra start`.
 #[derive(Args, Debug, Clone)]
 pub struct StartArgs {
     /// Run `sahasrad` in the foreground with logs streaming directly to stderr.
     #[arg(long)]
     pub foreground: bool,
+
+    /// Browser execution driver passed to `sahasrad` (`chromium` default; `simulated` for offline testing only).
+    #[arg(long, env = "SAHASRA_DRIVER", value_enum)]
+    pub driver: Option<CliDaemonDriverKind>,
 
     /// Global browser RSS budget in MiB (also accepts `2048MiB`, `4GiB`, etc.).
     #[arg(long, value_name = "MB", value_parser = parse_ram_budget_mb)]
@@ -286,13 +309,13 @@ pub struct HandMigrateArgs {
     pub reason: Option<String>,
 }
 
-/// Engine mode flag accepted by `sahasra hand create`.
+/// Engine mode flag accepted by `sahasra hand create` and `sahasra hand migrate`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CliEngineMode {
-    /// Full Chromium engine controlled via CDP (MVP default).
+    /// Full Chromium engine controlled via CDP (default).
     #[default]
     Full,
-    /// Lightweight headless engine family (planned for Phase 5; rejected in MVP).
+    /// Lightweight Eco engine (built-in pure-Rust HTTP/HTML-to-AXTree engine or optional external Eco CDP binary).
     Eco,
 }
 
@@ -335,7 +358,7 @@ pub struct HandCreateArgs {
     #[arg(long, default_value = "default", value_name = "ENCLAVE")]
     pub enclave: String,
 
-    /// Browser engine mode (`full` in MVP; `eco` is reserved for Phase 5).
+    /// Browser engine mode (`full` Chromium CDP or `eco` built-in Rust HTTP / external Eco CDP engine).
     #[arg(long, value_enum, default_value_t = CliEngineMode::Full)]
     pub engine: CliEngineMode,
 
@@ -2036,9 +2059,63 @@ mod tests {
         match cli.command {
             Command::Start(args) => {
                 assert!(args.foreground);
+                assert!(args.driver.is_none());
                 assert_eq!(args.ram_budget, Some(4096));
                 assert_eq!(args.max_hands, Some(10));
                 assert_eq!(args.config, Some(PathBuf::from("/tmp/config.toml")));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_start_driver_and_hand_create_eco_flags() {
+        let start_sim = Cli::try_parse_from(["sahasra", "start", "--driver", "simulated"]).unwrap();
+        match start_sim.command {
+            Command::Start(args) => {
+                assert_eq!(args.driver, Some(CliDaemonDriverKind::Simulated));
+                assert_eq!(
+                    args.driver.map(CliDaemonDriverKind::as_str),
+                    Some("simulated")
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let start_chr = Cli::try_parse_from(["sahasra", "start", "--driver", "chromium"]).unwrap();
+        match start_chr.command {
+            Command::Start(args) => {
+                assert_eq!(args.driver, Some(CliDaemonDriverKind::Chromium));
+                assert_eq!(
+                    args.driver.map(CliDaemonDriverKind::as_str),
+                    Some("chromium")
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        assert!(Cli::try_parse_from(["sahasra", "start", "--driver", "invalid"]).is_err());
+
+        let eco_create = Cli::try_parse_from([
+            "sahasra",
+            "hand",
+            "create",
+            "--name",
+            "fast-reader",
+            "--engine",
+            "eco",
+            "--url",
+            "https://example.com",
+        ])
+        .unwrap();
+        match eco_create.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Create(args),
+            }) => {
+                assert_eq!(args.name, "fast-reader");
+                assert_eq!(args.engine, CliEngineMode::Eco);
+                assert_eq!(EngineMode::from(args.engine), EngineMode::Eco);
+                assert_eq!(args.url.as_deref(), Some("https://example.com"));
             }
             other => panic!("unexpected command: {other:?}"),
         }

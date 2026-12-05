@@ -25,12 +25,12 @@ use sahasra_core::{
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
-    ApiArgs, AuditCommand, Cli, CliEngineMode, CliShellKind, Command, DagCommand, DagRunArgs,
-    DesktopArgs, DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand,
-    FleetPlanArgs, HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand,
-    RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand,
-    ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs,
-    StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
+    ApiArgs, AuditCommand, Cli, CliShellKind, Command, DagCommand, DagRunArgs, DesktopArgs,
+    DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand, FleetPlanArgs,
+    HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs,
+    ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs,
+    ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs,
+    SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -2479,11 +2479,8 @@ async fn execute_sync_command(
     }
 }
 
-/// Validates [`HandCreateArgs`] and builds a [`CreateHandRequest`], rejecting `eco` in MVP.
+/// Validates [`HandCreateArgs`] and builds a [`CreateHandRequest`].
 pub fn build_create_hand_request(args: &HandCreateArgs) -> Result<CreateHandRequest, CliError> {
-    if args.engine == CliEngineMode::Eco {
-        return Err(CliError::eco_engine_not_enabled());
-    }
     if args.name.trim().is_empty() {
         return Err(CliError::usage(
             "INVALID_CONFIG",
@@ -2517,9 +2514,6 @@ async fn execute_swarm(
     })?;
 
     let manifest = SwarmTaskFile::from_toml_str(&raw)?;
-    if manifest.swarm.engine_mode == EngineMode::Eco {
-        return Err(CliError::eco_engine_not_enabled());
-    }
 
     let concurrency = args.concurrency.unwrap_or(manifest.swarm.concurrency);
     if concurrency == 0 {
@@ -2625,16 +2619,7 @@ async fn execute_start(
 
     let bin_path = locate_sahasrad_binary();
     let mut cmd = TokioCommand::new(&bin_path);
-    cmd.arg("--socket").arg(socket_path);
-    if let Some(ram_mb) = args.ram_budget {
-        cmd.arg("--ram-budget").arg(ram_mb.to_string());
-    }
-    if let Some(max_hands) = args.max_hands {
-        cmd.arg("--max-hands").arg(max_hands.to_string());
-    }
-    if let Some(cfg) = &args.config {
-        cmd.arg("--config").arg(cfg);
-    }
+    cmd.args(build_sahasrad_start_args(args, socket_path));
 
     if args.foreground {
         let mut child = cmd.spawn().map_err(|err| {
@@ -2743,6 +2728,31 @@ async fn wait_for_daemon_shutdown(socket_path: &Path) {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
+}
+
+/// Builds the CLI argument vector forwarded to `sahasrad` by `sahasra start`.
+pub fn build_sahasrad_start_args(args: &StartArgs, socket_path: &Path) -> Vec<std::ffi::OsString> {
+    let mut flags = vec![
+        std::ffi::OsString::from("--socket"),
+        socket_path.as_os_str().to_os_string(),
+    ];
+    if let Some(driver) = args.driver {
+        flags.push(std::ffi::OsString::from("--driver"));
+        flags.push(std::ffi::OsString::from(driver.as_str()));
+    }
+    if let Some(ram_mb) = args.ram_budget {
+        flags.push(std::ffi::OsString::from("--ram-budget"));
+        flags.push(std::ffi::OsString::from(ram_mb.to_string()));
+    }
+    if let Some(max_hands) = args.max_hands {
+        flags.push(std::ffi::OsString::from("--max-hands"));
+        flags.push(std::ffi::OsString::from(max_hands.to_string()));
+    }
+    if let Some(cfg) = &args.config {
+        flags.push(std::ffi::OsString::from("--config"));
+        flags.push(cfg.as_os_str().to_os_string());
+    }
+    flags
 }
 
 /// Resolves the `sahasrad` binary next to the current `sahasra` executable, falling back to `PATH`.
@@ -2886,5 +2896,62 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+    }
+
+    #[test]
+    fn build_create_hand_request_accepts_eco_and_start_args_forward_driver() {
+        let create_req = build_create_hand_request(&HandCreateArgs {
+            name: "eco-reader".to_owned(),
+            enclave: "research".to_owned(),
+            engine: crate::cli::CliEngineMode::Eco,
+            interaction: crate::cli::CliInteractionMode::Headless,
+            url: Some("https://example.com".to_owned()),
+        })
+        .unwrap();
+        assert_eq!(create_req.engine_mode, EngineMode::Eco);
+        assert_eq!(create_req.name, "eco-reader");
+        assert_eq!(create_req.enclave, "research");
+
+        let start_args = StartArgs {
+            foreground: false,
+            driver: Some(crate::cli::CliDaemonDriverKind::Simulated),
+            ram_budget: Some(2048),
+            max_hands: Some(6),
+            config: Some(PathBuf::from("/tmp/sahasra.toml")),
+        };
+        let argv: Vec<String> =
+            build_sahasrad_start_args(&start_args, Path::new("/tmp/sahasrad.sock"))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            argv,
+            vec![
+                "--socket",
+                "/tmp/sahasrad.sock",
+                "--driver",
+                "simulated",
+                "--ram-budget",
+                "2048",
+                "--max-hands",
+                "6",
+                "--config",
+                "/tmp/sahasra.toml",
+            ]
+        );
+
+        let default_start_args = StartArgs {
+            foreground: false,
+            driver: None,
+            ram_budget: None,
+            max_hands: None,
+            config: None,
+        };
+        let default_argv: Vec<String> =
+            build_sahasrad_start_args(&default_start_args, Path::new("/tmp/sahasrad.sock"))
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(default_argv, vec!["--socket", "/tmp/sahasrad.sock"]);
     }
 }

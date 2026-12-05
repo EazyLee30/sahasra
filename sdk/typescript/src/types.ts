@@ -239,6 +239,8 @@ export interface HealthResponse {
   total_rss_mb: number;
   max_ram_mb: number;
   socket_path: string;
+  /** Active browser execution driver (`"chromium"` or `"simulated"`). */
+  driver?: string;
 }
 
 /** Request DTO for `POST /v1/hands` and MCP `hand_create`. */
@@ -337,6 +339,8 @@ export interface ActResponse {
   applied: number;
   url: string;
   snapshot_rev: number;
+  /** Ordered JavaScript evaluation results returned by any `eval` steps in the request. */
+  eval_results?: unknown[];
 }
 
 /** Request DTO for `POST /v1/hands/{id}/takeover`. */

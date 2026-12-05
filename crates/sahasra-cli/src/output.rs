@@ -103,18 +103,27 @@ pub fn format_health(health: &HealthResponse) -> String {
     } else {
         health.total_rss_mb.saturating_mul(100) / health.max_ram_mb
     };
-    format!(
-        "sahasrad {} (v{}, pid {})\n  edition    : {}\n  uptime     : {}\n  socket     : {}\n  hands      : {} active\n  ram_budget : {} / {} MiB ({pct}%)",
-        health.status,
-        health.version,
-        health.pid,
-        health.edition,
+    let mut out = format!(
+        "sahasrad {} (v{}, pid {})\n  edition    : {}",
+        health.status, health.version, health.pid, health.edition,
+    );
+    if let Some(driver) = health.driver.as_deref() {
+        if driver == "simulated" {
+            out.push_str("\n  driver     : simulated (NO REAL BROWSER — testing only)");
+        } else {
+            let _ = write!(out, "\n  driver     : {driver}");
+        }
+    }
+    let _ = write!(
+        out,
+        "\n  uptime     : {}\n  socket     : {}\n  hands      : {} active\n  ram_budget : {} / {} MiB ({pct}%)",
         format_uptime(health.uptime_secs),
         health.socket_path,
         health.active_hands,
         health.total_rss_mb,
         health.max_ram_mb,
-    )
+    );
+    out
 }
 
 /// Formats a list of [`EnclaveInfo`] records for `sahasra enclave list`.
@@ -218,10 +227,25 @@ pub fn format_snapshot(snapshot: &SnapshotResponse) -> String {
 
 /// Formats an [`ActResponse`] for `sahasra open` and `sahasra act`.
 pub fn format_act_response(resp: &ActResponse) -> String {
-    format!(
+    let mut out = format!(
         "applied {} action(s) on hand {}\n  url          : {}\n  snapshot_rev : {}",
         resp.applied, resp.hand_id, resp.url, resp.snapshot_rev
-    )
+    );
+    match resp.eval_results.as_slice() {
+        [] => {}
+        [single] => {
+            let rendered = serde_json::to_string(single).unwrap_or_else(|_| single.to_string());
+            let _ = write!(out, "\n  eval_result  : {rendered}");
+        }
+        many => {
+            out.push_str("\n  eval_results :");
+            for (idx, val) in many.iter().enumerate() {
+                let rendered = serde_json::to_string(val).unwrap_or_else(|_| val.to_string());
+                let _ = write!(out, "\n    [{idx}] {rendered}");
+            }
+        }
+    }
+    out
 }
 
 /// Formats a [`SwarmRunStatus`] for `sahasra swarm`.
@@ -1503,11 +1527,80 @@ mod tests {
         assert!(parsed.ok);
         assert_eq!(parsed.data.unwrap().edition, Edition::Community);
 
-        let err = CliError::eco_engine_not_enabled();
+        let err = CliError::usage("INVALID_CONFIG", "bad argument", Some("fix it".to_owned()));
         let err_json = format_error(json_cfg, &err);
         let val: serde_json::Value = serde_json::from_str(&err_json).unwrap();
         assert_eq!(val["ok"], false);
-        assert_eq!(val["error"]["code"], "ENGINE_NOT_ENABLED_IN_MVP");
+        assert_eq!(val["error"]["code"], "INVALID_CONFIG");
+    }
+
+    #[test]
+    fn formats_health_driver_and_act_eval_results() {
+        let base_health = HealthResponse {
+            status: "ok".to_owned(),
+            version: "1.3.0".to_owned(),
+            pid: 4242,
+            uptime_secs: 65,
+            edition: Edition::Community,
+            active_hands: 1,
+            total_rss_mb: 256,
+            max_ram_mb: 2048,
+            socket_path: "/tmp/sahasrad.sock".to_owned(),
+            driver: None,
+        };
+        let without_driver = format_health(&base_health);
+        assert!(!without_driver.contains("driver     :"));
+
+        let mut chromium_health = base_health.clone();
+        chromium_health.driver = Some("chromium".to_owned());
+        let rendered_chromium = format_health(&chromium_health);
+        assert!(rendered_chromium.contains("\n  driver     : chromium\n"));
+        assert!(!rendered_chromium.contains("NO REAL BROWSER"));
+
+        let mut simulated_health = base_health;
+        simulated_health.driver = Some("simulated".to_owned());
+        let rendered_simulated = format_health(&simulated_health);
+        assert!(
+            rendered_simulated
+                .contains("\n  driver     : simulated (NO REAL BROWSER — testing only)\n")
+        );
+
+        let no_eval = ActResponse {
+            hand_id: sahasra_core::HandId::new("h1"),
+            applied: 1,
+            url: "https://example.com".to_owned(),
+            snapshot_rev: 2,
+            eval_results: Vec::new(),
+        };
+        let rendered_no_eval = format_act_response(&no_eval);
+        assert!(!rendered_no_eval.contains("eval_result"));
+
+        let single_eval = ActResponse {
+            hand_id: sahasra_core::HandId::new("h1"),
+            applied: 1,
+            url: "https://example.com".to_owned(),
+            snapshot_rev: 3,
+            eval_results: vec![serde_json::json!({"title": "Example Domain", "links": 1})],
+        };
+        let rendered_single = format_act_response(&single_eval);
+        assert!(
+            rendered_single
+                .contains("\n  eval_result  : {\"links\":1,\"title\":\"Example Domain\"}")
+                || rendered_single
+                    .contains("\n  eval_result  : {\"title\":\"Example Domain\",\"links\":1}")
+        );
+
+        let multi_eval = ActResponse {
+            hand_id: sahasra_core::HandId::new("h1"),
+            applied: 2,
+            url: "https://example.com".to_owned(),
+            snapshot_rev: 4,
+            eval_results: vec![serde_json::json!("Example Domain"), serde_json::json!(42)],
+        };
+        let rendered_multi = format_act_response(&multi_eval);
+        assert!(
+            rendered_multi.contains("\n  eval_results :\n    [0] \"Example Domain\"\n    [1] 42")
+        );
     }
 
     #[test]

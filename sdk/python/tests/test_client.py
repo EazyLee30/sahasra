@@ -405,6 +405,7 @@ def _make_handler_class(
                         "total_rss_mb": 320,
                         "max_ram_mb": 2048,
                         "socket_path": "/tmp/sahasrad.sock",
+                        "driver": "chromium",
                         "extra_server_field": "ignored-safely",
                     }
                 )
@@ -864,14 +865,20 @@ def _make_handler_class(
                         return
                     if sub in ("act", "batch"):
                         actions = req.get("actions", [])
-                        self._send_ok(
-                            {
-                                "hand_id": hand_id,
-                                "applied": len(actions),
-                                "url": "https://example.org/done",
-                                "snapshot_rev": 5 if sub == "act" else 6,
-                            }
-                        )
+                        eval_results = [
+                            f"eval:{step.get('expression')}"
+                            for step in actions
+                            if isinstance(step, dict) and step.get("kind") == "eval"
+                        ]
+                        resp_payload: dict[str, Any] = {
+                            "hand_id": hand_id,
+                            "applied": len(actions),
+                            "url": "https://example.org/done",
+                            "snapshot_rev": 5 if sub == "act" else 6,
+                        }
+                        if eval_results:
+                            resp_payload["eval_results"] = eval_results
+                        self._send_ok(resp_payload)
                         return
                     if sub == "takeover":
                         self._send_ok(
@@ -2120,6 +2127,7 @@ class TestSyncClientAllRoutes(unittest.TestCase):
         self.assertEqual(health.status, "ok")
         self.assertEqual(health.edition, "community")
         self.assertEqual(health.active_hands, 2)
+        self.assertEqual(health.driver, "chromium")
         req = self.fixture.state.last_request()
         self.assertEqual(req["headers"]["authorization"], "Bearer secret-sync-token")
         self.assertEqual(req["headers"]["x-custom-client"], "py-test-sync")
@@ -2214,12 +2222,14 @@ class TestSyncClientAllRoutes(unittest.TestCase):
         act_res = self.client.act("h1", ActRequest(actions=act_steps))
         self.assertIsInstance(act_res, ActResponse)
         self.assertEqual(act_res.applied, 6)
+        self.assertEqual(act_res.eval_results, ["eval:document.title"])
         self.assertEqual(self.fixture.state.last_request()["path"], "/v1/hands/h1/act")
 
         # 11. batch
         batch_res = self.client.batch("h1", [act_click("@h1:e2"), act_wait_ms(10)])
         self.assertEqual(batch_res.applied, 2)
         self.assertEqual(batch_res.snapshot_rev, 6)
+        self.assertEqual(batch_res.eval_results, [])
         self.assertEqual(self.fixture.state.last_request()["path"], "/v1/hands/h1/batch")
 
         # 12. takeover
@@ -4508,6 +4518,54 @@ class TestWaveGScriptRecorderSyncAsync(unittest.IsolatedAsyncioTestCase):
                 await client.stop_script_recording("not-recording")
             self.assertEqual(err_409.exception.http_status, 409)
             self.assertEqual(err_409.exception.code, "INVALID_STATE_TRANSITION")
+
+
+class TestHealthDriverAndActEvalResults(unittest.TestCase):
+    """Covers optional HealthResponse.driver and ActResponse.eval_results fields."""
+
+    def test_health_response_driver_roundtrip_and_default(self) -> None:
+        base = {
+            "status": "ok",
+            "version": "1.3.0",
+            "pid": 4242,
+            "uptime_secs": 30,
+            "edition": "community",
+            "active_hands": 0,
+            "total_rss_mb": 12,
+            "max_ram_mb": 2048,
+            "socket_path": "/tmp/sahasrad.sock",
+        }
+        omitted = HealthResponse.from_dict(base)
+        self.assertIsNone(omitted.driver)
+        self.assertNotIn("driver", omitted.to_dict())
+
+        simulated = HealthResponse.from_dict({**base, "driver": "simulated"})
+        self.assertEqual(simulated.driver, "simulated")
+        self.assertEqual(simulated.to_dict()["driver"], "simulated")
+
+        chromium = HealthResponse.from_dict({**base, "driver": "chromium"})
+        self.assertEqual(chromium.driver, "chromium")
+        self.assertEqual(chromium.to_dict()["driver"], "chromium")
+
+    def test_act_response_eval_results_roundtrip_and_default(self) -> None:
+        base = {
+            "hand_id": "h1",
+            "applied": 2,
+            "url": "https://example.com",
+            "snapshot_rev": 3,
+        }
+        omitted = ActResponse.from_dict(base)
+        self.assertEqual(omitted.eval_results, [])
+        self.assertNotIn("eval_results", omitted.to_dict())
+
+        populated = ActResponse.from_dict(
+            {**base, "eval_results": ["Example Domain", 42, {"ok": True}]}
+        )
+        self.assertEqual(populated.eval_results, ["Example Domain", 42, {"ok": True}])
+        self.assertEqual(
+            populated.to_dict()["eval_results"],
+            ["Example Domain", 42, {"ok": True}],
+        )
 
 
 if __name__ == "__main__":

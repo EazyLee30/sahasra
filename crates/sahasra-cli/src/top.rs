@@ -335,20 +335,27 @@ fn render_header(frame: &mut Frame<'_>, area: Rect, state: &TopState) {
         .filter(|h| h.state == HandState::Hibernated)
         .count();
 
-    let summary_line = Line::from(vec![
-        Span::styled(
-            format!("sahasrad v{}", state.health.version),
+    let mut summary_spans = vec![Span::styled(
+        format!("sahasrad v{}", state.health.version),
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )];
+    if state.health.driver.as_deref() == Some("simulated") {
+        summary_spans.push(Span::styled(
+            " [SIMULATED]",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(format!(
-            "  |  Edition: {}  |  PID: {}  |  Up: {}",
-            state.health.edition,
-            state.health.pid,
-            format_uptime(state.health.uptime_secs)
-        )),
-    ]);
+        ));
+    }
+    summary_spans.push(Span::raw(format!(
+        "  |  Edition: {}  |  PID: {}  |  Up: {}",
+        state.health.edition,
+        state.health.pid,
+        format_uptime(state.health.uptime_secs)
+    )));
+    let summary_line = Line::from(summary_spans);
     frame.render_widget(Paragraph::new(summary_line), rows[0]);
 
     let mut counts_spans = vec![
@@ -995,5 +1002,29 @@ mod tests {
         assert!(screen.contains("Schedules: 2 active"));
         assert!(screen.contains("Scripts: 5 loaded"));
         assert!(screen.contains("OTA: v1.1.0 (staged->1.2.0, reloads=3)"));
+    }
+
+    #[test]
+    fn top_header_shows_simulated_badge_only_for_simulated_driver() {
+        let backend = TestBackend::new(110, 18);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut sim_health = sample_health(256, 2048);
+        sim_health.driver = Some("simulated".to_owned());
+        let sim_state = TopState::new(sim_health, Vec::new(), None);
+        terminal
+            .draw(|frame| render_frame(frame, &sim_state))
+            .unwrap();
+        let sim_screen = buffer_to_string(&terminal);
+        assert!(sim_screen.contains("[SIMULATED]"));
+
+        let mut chr_health = sample_health(256, 2048);
+        chr_health.driver = Some("chromium".to_owned());
+        let chr_state = TopState::new(chr_health, Vec::new(), None);
+        terminal
+            .draw(|frame| render_frame(frame, &chr_state))
+            .unwrap();
+        let chr_screen = buffer_to_string(&terminal);
+        assert!(!chr_screen.contains("[SIMULATED]"));
     }
 }
