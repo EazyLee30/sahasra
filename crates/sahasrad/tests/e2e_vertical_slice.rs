@@ -1150,6 +1150,8 @@ async fn e2e_real_daemon_binary_cli_and_mcp_stdio_roundtrip() -> TestResult {
     let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_sahasrad"));
     let child = Command::new(&daemon_bin)
         .env("SAHASRA_HOME", tmp_home.path())
+        .arg("--driver")
+        .arg("simulated")
         .arg("--socket")
         .arg(&socket_path)
         .stdin(Stdio::null())
@@ -1161,6 +1163,7 @@ async fn e2e_real_daemon_binary_cli_and_mcp_stdio_roundtrip() -> TestResult {
     let health = wait_for_child_health(&socket_path, &mut daemon_guard, &stderr_log).await?;
     assert_eq!(health.status, "ok");
     assert_eq!(health.edition, Edition::Community);
+    assert_eq!(health.driver.as_deref(), Some("simulated"));
 
     // Create hand in auto-loaded "strict" enclave and verify denied.binary.test is blocked
     let create_req = CreateHandRequest {

@@ -37,14 +37,13 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     ActKind, ActRequest, CreateHandRequest, EngineMode, HandId, HandState, InteractionMode,
     SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
     TakeoverRequest,
+};
+use sahasra_net::{
+    EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
 };
 use sahasra_proto::CookieRecord;
 use serde::{Deserialize, Serialize};
@@ -83,7 +82,7 @@ pub const DEFAULT_CAPTCHA_GUARD_KEYWORDS: [&str; 10] = [
     "安全验证",
 ];
 
-type ScheduleHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type ScheduleHttpClient = EnvProxyHttpsClient<Full<Bytes>>;
 
 const fn default_prewarm_secs() -> u64 {
     DEFAULT_PREWARM_SECS
@@ -877,17 +876,7 @@ impl ScheduleManager {
 }
 
 fn build_keepalive_http_client() -> ScheduleHttpClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(8)
-        .build(connector)
+    build_env_proxy_https_client()
 }
 
 async fn persist_schedules_to_disk(
@@ -1228,7 +1217,7 @@ async fn send_calibration_probe(
     let uri: Uri = url.parse().map_err(|err| {
         SahasraError::InvalidConfig(format!("invalid calibration URL `{url}`: {err}"))
     })?;
-    let req = Request::builder()
+    let mut req = Request::builder()
         .method(method)
         .uri(uri)
         .header("connection", "keep-alive")
@@ -1238,6 +1227,7 @@ async fn send_calibration_probe(
         )
         .body(Full::new(Bytes::new()))
         .map_err(|err| SahasraError::ProtocolError(format!("build calibration request: {err}")))?;
+    apply_http_proxy_auth_if_needed(&mut req, None);
 
     let local_before = Utc::now();
     let started = Instant::now();
@@ -1520,7 +1510,8 @@ async fn execute_protocol_http_request(
         .await?;
 
     let url = spec.url;
-    let req = build_protocol_hyper_request(&spec)?;
+    let mut req = build_protocol_hyper_request(&spec)?;
+    apply_http_proxy_auth_if_needed(&mut req, None);
 
     let resp = tokio::time::timeout(PROTOCOL_REQUEST_TIMEOUT, ctx.http_client.request(req))
         .await

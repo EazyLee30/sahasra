@@ -23,9 +23,9 @@ pub enum LogFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum DaemonDriverKind {
     /// Deterministic in-memory simulated backend (does not launch browser subprocesses).
-    #[default]
     Simulated,
     /// Live Chromium backend spawning real headless browser processes over CDP.
+    #[default]
     Chromium,
 }
 
@@ -63,9 +63,17 @@ pub struct CliArgs {
         long,
         env = "SAHASRA_DRIVER",
         value_enum,
-        default_value_t = DaemonDriverKind::Simulated
+        default_value_t = DaemonDriverKind::Chromium
     )]
     pub driver: DaemonDriverKind,
+
+    /// Maximum global RAM budget in MiB (`SAHASRA_RAM_BUDGET`, overrides `config.toml`).
+    #[arg(long, env = "SAHASRA_RAM_BUDGET", value_name = "MB")]
+    pub ram_budget: Option<u64>,
+
+    /// Maximum concurrent active Hands (`SAHASRA_MAX_HANDS`, overrides `config.toml`).
+    #[arg(long, env = "SAHASRA_MAX_HANDS", value_name = "N")]
+    pub max_hands: Option<usize>,
 
     /// Explicitly permits real OS desktop GUI mutations via `DesktopHand` (`use_mock = false`).
     #[arg(long, env = "SAHASRA_ALLOW_LIVE_DESKTOP_MUTATIONS")]
@@ -142,8 +150,10 @@ mod tests {
         assert_eq!(parsed.socket, Some(PathBuf::from("/tmp/custom.sock")));
         assert_eq!(parsed.config, Some(PathBuf::from("/tmp/sahasra.toml")));
         assert_eq!(parsed.log_format, LogFormat::Json);
-        assert_eq!(parsed.driver, DaemonDriverKind::Simulated);
-        assert_eq!(DaemonDriverKind::default(), DaemonDriverKind::Simulated);
+        assert_eq!(parsed.driver, DaemonDriverKind::Chromium);
+        assert_eq!(DaemonDriverKind::default(), DaemonDriverKind::Chromium);
+        assert_eq!(parsed.ram_budget, None);
+        assert_eq!(parsed.max_hands, None);
         assert!(!parsed.allow_live_desktop_mutations);
         assert!(!parsed.require_rbac);
 
@@ -154,6 +164,12 @@ mod tests {
         ])?;
         assert!(security_args.allow_live_desktop_mutations);
         assert!(security_args.require_rbac);
+
+        let budget_args =
+            CliArgs::try_parse_from(["sahasrad", "--ram-budget", "4096", "--max-hands", "12"])?;
+        assert_eq!(budget_args.ram_budget, Some(4096));
+        assert_eq!(budget_args.max_hands, Some(12));
+        assert_eq!(budget_args.driver, DaemonDriverKind::Chromium);
 
         let chromium_args = CliArgs::try_parse_from(["sahasrad", "--driver", "chromium"])?;
         assert_eq!(chromium_args.driver, DaemonDriverKind::Chromium);
@@ -175,7 +191,9 @@ mod tests {
                 listen_tcp: None,
                 config: None,
                 log_format: LogFormat::Pretty,
-                driver: DaemonDriverKind::Simulated,
+                driver: DaemonDriverKind::Chromium,
+                ram_budget: None,
+                max_hands: None,
                 allow_live_desktop_mutations: false,
                 require_rbac: false,
             };
@@ -203,7 +221,9 @@ mod tests {
             listen_tcp: None,
             config: None,
             log_format: LogFormat::Pretty,
-            driver: DaemonDriverKind::Simulated,
+            driver: DaemonDriverKind::Chromium,
+            ram_budget: None,
+            max_hands: None,
             allow_live_desktop_mutations: false,
             require_rbac: false,
         };
