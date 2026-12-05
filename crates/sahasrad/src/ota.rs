@@ -34,13 +34,12 @@ use flate2::read::GzDecoder;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     CreateHandRequest, EnclaveConfig, EngineMode, GlobalConfig, HandId, HandState, InteractionMode,
     SahasraError, SahasraResult, ct_eq, sha256_hex,
+};
+use sahasra_net::{
+    EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
 };
 use serde::{Deserialize, Serialize};
 use tar::Archive as TarArchive;
@@ -87,21 +86,12 @@ const fn default_check_interval_secs() -> u64 {
     DEFAULT_CHECK_INTERVAL_SECS
 }
 
-type OtaHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type OtaHttpClient = EnvProxyHttpsClient<Full<Bytes>>;
 
 const MAX_OTA_REDIRECTS: usize = 5;
 
 fn build_ota_https_client() -> OtaHttpClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(30))
-        .build(connector)
+    build_env_proxy_https_client()
 }
 
 const fn default_true() -> bool {
@@ -1747,9 +1737,10 @@ impl OtaManager {
                 if same_origin_https && let Some(token) = bearer_token.as_deref() {
                     builder = builder.header("authorization", format!("Bearer {token}"));
                 }
-                let req = builder.body(Full::new(Bytes::new())).map_err(|err| {
+                let mut req = builder.body(Full::new(Bytes::new())).map_err(|err| {
                     SahasraError::ProtocolError(format!("build OTA request: {err}"))
                 })?;
+                apply_http_proxy_auth_if_needed(&mut req, None);
 
                 let resp = tokio::time::timeout(HTTP_FETCH_TIMEOUT, self.http_client.request(req))
                     .await

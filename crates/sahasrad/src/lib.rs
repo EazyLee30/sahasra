@@ -88,7 +88,7 @@ pub use ws::WS_HEARTBEAT_INTERVAL;
 
 use std::sync::Arc;
 
-use sahasra_core::{SahasraPaths, SahasraResult};
+use sahasra_core::{GlobalConfig, SahasraPaths, SahasraResult};
 use tokio_util::sync::CancellationToken;
 
 /// Resolves runtime paths and configuration, builds the control-plane router,
@@ -97,12 +97,7 @@ use tokio_util::sync::CancellationToken;
 pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraResult<()> {
     let paths = resolve_paths(&args)?;
     let mut config = args.load_config(&paths)?;
-    if args.allow_live_desktop_mutations {
-        config.allow_live_desktop_mutations = true;
-    }
-    if args.require_rbac {
-        config.require_rbac = true;
-    }
+    apply_cli_overrides(&mut config, &args)?;
     let target = args.resolve_listen_target(paths.socket_path.clone());
     let listen_address = target.display_address();
     let enclaves = load_enclaves_from_dir(&paths.enclaves_dir)?;
@@ -124,6 +119,12 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
         require_rbac = config.require_rbac,
         "starting sahasrad control plane"
     );
+
+    if args.driver == DaemonDriverKind::Simulated {
+        tracing::warn!(
+            "sahasrad starting in SIMULATED driver mode (--driver simulated): NO real browser processes will be launched; intended for offline testing only"
+        );
+    }
 
     match args.driver {
         DaemonDriverKind::Simulated => {
@@ -207,6 +208,22 @@ async fn boot_and_serve_state(
     serve_result
 }
 
+fn apply_cli_overrides(config: &mut GlobalConfig, args: &CliArgs) -> SahasraResult<()> {
+    if let Some(ram_budget) = args.ram_budget {
+        config.max_ram_mb = ram_budget;
+    }
+    if let Some(max_hands) = args.max_hands {
+        config.max_concurrent_hands = max_hands;
+    }
+    if args.allow_live_desktop_mutations {
+        config.allow_live_desktop_mutations = true;
+    }
+    if args.require_rbac {
+        config.require_rbac = true;
+    }
+    config.validate()
+}
+
 fn resolve_paths(args: &CliArgs) -> SahasraResult<SahasraPaths> {
     match SahasraPaths::resolve_default() {
         Ok(paths) => Ok(paths),
@@ -216,5 +233,65 @@ fn resolve_paths(args: &CliArgs) -> SahasraResult<SahasraPaths> {
             ))
         }
         Err(err) => Err(err),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sahasra_core::ErrorCode;
+
+    use super::*;
+
+    fn empty_cli_args() -> CliArgs {
+        CliArgs {
+            socket: None,
+            listen_tcp: None,
+            config: None,
+            log_format: LogFormat::Pretty,
+            driver: DaemonDriverKind::Chromium,
+            ram_budget: None,
+            max_hands: None,
+            allow_live_desktop_mutations: false,
+            require_rbac: false,
+        }
+    }
+
+    #[test]
+    fn apply_cli_overrides_updates_budget_hands_and_validates()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = GlobalConfig::default();
+        let valid_args = CliArgs {
+            ram_budget: Some(4096),
+            max_hands: Some(16),
+            allow_live_desktop_mutations: true,
+            require_rbac: true,
+            ..empty_cli_args()
+        };
+        apply_cli_overrides(&mut cfg, &valid_args)?;
+        assert_eq!(cfg.max_ram_mb, 4096);
+        assert_eq!(cfg.max_concurrent_hands, 16);
+        assert!(cfg.allow_live_desktop_mutations);
+        assert!(cfg.require_rbac);
+
+        let mut bad_ram_cfg = GlobalConfig::default();
+        let bad_ram_args = CliArgs {
+            ram_budget: Some(64),
+            ..empty_cli_args()
+        };
+        let Err(ram_err) = apply_cli_overrides(&mut bad_ram_cfg, &bad_ram_args) else {
+            return Err("expected ram_budget < 128 to fail validation".into());
+        };
+        assert_eq!(ram_err.code(), ErrorCode::InvalidConfig);
+
+        let mut bad_hands_cfg = GlobalConfig::default();
+        let bad_hands_args = CliArgs {
+            max_hands: Some(0),
+            ..empty_cli_args()
+        };
+        let Err(hands_err) = apply_cli_overrides(&mut bad_hands_cfg, &bad_hands_args) else {
+            return Err("expected max_hands == 0 to fail validation".into());
+        };
+        assert_eq!(hands_err.code(), ErrorCode::InvalidConfig);
+        Ok(())
     }
 }

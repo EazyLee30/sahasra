@@ -39,13 +39,12 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     CreateHandRequest, EngineMode, HandId, HandState, InteractionMode, SahasraError, SahasraResult,
     TakeoverRequest, sha256_bytes, sha256_hex,
+};
+use sahasra_net::{
+    EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
 };
 use sahasra_proto::CookieRecord;
 use serde::{Deserialize, Serialize};
@@ -68,7 +67,7 @@ const MAX_PIPELINE_BODY_BYTES: usize = 1024 * 1024;
 const MAX_SCRIPT_OUTPUT_BYTES: usize = 256 * 1024;
 const MAX_TEMPLATE_DEPTH: usize = 16;
 
-type ScriptHttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+type ScriptHttpClient = EnvProxyHttpsClient<Full<Bytes>>;
 
 static UUID_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -1852,17 +1851,7 @@ fn non_empty_string(s: String) -> Option<String> {
 }
 
 fn build_script_http_client() -> ScriptHttpClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(8)
-        .build(connector)
+    build_env_proxy_https_client()
 }
 
 fn resolve_pipeline_step(
@@ -1974,9 +1963,10 @@ async fn send_pipeline_http_request(
         Bytes::new()
     };
 
-    let req = builder
+    let mut req = builder
         .body(Full::new(body_bytes))
         .map_err(|err| SahasraError::ProtocolError(format!("build pipeline request: {err}")))?;
+    apply_http_proxy_auth_if_needed(&mut req, None);
 
     let resp = tokio::time::timeout(step.timeout, client.request(req))
         .await

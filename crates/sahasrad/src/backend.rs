@@ -1689,23 +1689,9 @@ impl LocalDaemonBackend {
             }
         }
 
-        let mut applied = 0usize;
-        for action in &req.actions {
-            if let ActKind::WaitMs { ms } = action
-                && *ms > 0
-            {
-                tokio::time::sleep(Duration::from_millis((*ms).min(MAX_WAIT_ACTION_MS))).await;
-            }
-            let maybe_cursor = {
-                let mut store = self.store.write().await;
-                let hand = require_running_hand_mut(&mut store, &hand_id)?;
-                hand.apply_single_action(action, &auth.principal)?
-            };
-            if let Some(event) = maybe_cursor {
-                self.emit_event(event);
-            }
-            applied += 1;
-        }
+        let (applied, eval_results) = self
+            .execute_simulated_act_batch(&hand_id, &auth.principal, &req.actions)
+            .await?;
 
         let (summary, url) = {
             let mut store = self.store.write().await;
@@ -1753,8 +1739,41 @@ impl LocalDaemonBackend {
             applied,
             url,
             snapshot_rev,
-            eval_results: Vec::new(),
+            eval_results,
         })
+    }
+
+    async fn execute_simulated_act_batch(
+        &self,
+        hand_id: &HandId,
+        principal: &str,
+        actions: &[ActKind],
+    ) -> SahasraResult<(usize, Vec<serde_json::Value>)> {
+        let mut applied = 0usize;
+        let mut eval_results = Vec::new();
+        for action in actions {
+            if let ActKind::WaitMs { ms } = action
+                && *ms > 0
+            {
+                tokio::time::sleep(Duration::from_millis((*ms).min(MAX_WAIT_ACTION_MS))).await;
+            }
+            let maybe_cursor = {
+                let mut store = self.store.write().await;
+                let hand = require_running_hand_mut(&mut store, hand_id)?;
+                hand.apply_single_action(action, principal)?
+            };
+            if let ActKind::Eval { expression } = action {
+                eval_results.push(serde_json::json!({
+                    "simulated": true,
+                    "expression": expression,
+                }));
+            }
+            if let Some(event) = maybe_cursor {
+                self.emit_event(event);
+            }
+            applied += 1;
+        }
+        Ok((applied, eval_results))
     }
 
     async fn apply_takeover_transition(
@@ -4718,6 +4737,7 @@ mod tests {
         assert_eq!(health.status, "ok");
         assert_eq!(health.edition, Edition::Community);
         assert_eq!(health.active_hands, 0);
+        assert_eq!(health.driver.as_deref(), Some("simulated"));
 
         let created = backend
             .create_hand(CreateHandRequest {
@@ -4818,12 +4838,28 @@ mod tests {
                         ActKind::Eval {
                             expression: "document.title".to_owned(),
                         },
+                        ActKind::Eval {
+                            expression: "1 + 1".to_owned(),
+                        },
                     ],
                 },
             )
             .await?;
-        assert_eq!(act_res.applied, 5);
+        assert_eq!(act_res.applied, 6);
         assert_eq!(act_res.snapshot_rev, 2);
+        assert_eq!(
+            act_res.eval_results,
+            vec![
+                serde_json::json!({
+                    "simulated": true,
+                    "expression": "document.title",
+                }),
+                serde_json::json!({
+                    "simulated": true,
+                    "expression": "1 + 1",
+                }),
+            ]
+        );
 
         let stale_err = backend
             .act(

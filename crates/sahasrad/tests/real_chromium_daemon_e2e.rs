@@ -755,6 +755,7 @@ mod unix_e2e {
         assert_eq!(initial_health.status, "ok");
         assert_eq!(initial_health.pid, daemon_pid);
         assert_eq!(initial_health.active_hands, 0);
+        assert_eq!(initial_health.driver.as_deref(), Some("chromium"));
 
         // Verify strict 0o600 UDS socket permissions
         let mode = fs::metadata(&socket_path)?.permissions().mode() & 0o777;

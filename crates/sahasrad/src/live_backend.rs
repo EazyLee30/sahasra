@@ -150,6 +150,8 @@ enum LiveHandDriver {
     Chromium(Arc<ChromiumCdpDriver>),
     NativeEco(Arc<NativeHttpEcoDriver>),
     ExternalEco(Arc<EcoCdpDriver>),
+    #[cfg(test)]
+    Stub(Arc<dyn BrowserDriver>),
 }
 
 impl LiveHandDriver {
@@ -158,6 +160,8 @@ impl LiveHandDriver {
             Self::Chromium(driver) => driver.as_ref(),
             Self::NativeEco(driver) => driver.as_ref(),
             Self::ExternalEco(driver) => driver.as_ref(),
+            #[cfg(test)]
+            Self::Stub(driver) => driver.as_ref(),
         }
     }
 
@@ -288,6 +292,10 @@ enum LiveBrowserRuntime {
         pid: u32,
         profile_dir: Option<PathBuf>,
     },
+    #[cfg(test)]
+    Stub {
+        driver: Arc<dyn BrowserDriver>,
+    },
 }
 
 impl LiveBrowserRuntime {
@@ -298,6 +306,8 @@ impl LiveBrowserRuntime {
             }
             Self::NativeEco { driver } => LiveHandDriver::NativeEco(Arc::clone(driver)),
             Self::ExternalEco { driver, .. } => LiveHandDriver::ExternalEco(Arc::clone(driver)),
+            #[cfg(test)]
+            Self::Stub { driver } => LiveHandDriver::Stub(Arc::clone(driver)),
         }
     }
 
@@ -307,6 +317,8 @@ impl LiveBrowserRuntime {
             Self::PooledChromium { host, .. } => Some(host.pid),
             Self::NativeEco { .. } => None,
             Self::ExternalEco { pid, .. } => Some(*pid),
+            #[cfg(test)]
+            Self::Stub { .. } => None,
         }
     }
 
@@ -314,6 +326,8 @@ impl LiveBrowserRuntime {
         match self {
             Self::PooledChromium { host, .. } => host.active_hands.load(Ordering::SeqCst).max(1),
             Self::Chromium { .. } | Self::NativeEco { .. } | Self::ExternalEco { .. } => 1,
+            #[cfg(test)]
+            Self::Stub { .. } => 1,
         }
     }
 
@@ -322,6 +336,8 @@ impl LiveBrowserRuntime {
             Self::Chromium { .. } | Self::PooledChromium { .. } => BrowserEngine::Chromium,
             Self::NativeEco { .. } => BrowserEngine::Obscura,
             Self::ExternalEco { engine, .. } => *engine,
+            #[cfg(test)]
+            Self::Stub { .. } => BrowserEngine::Chromium,
         }
     }
 
@@ -346,6 +362,8 @@ impl LiveBrowserRuntime {
                 pid: *pid,
                 profile_dir: profile_dir.clone(),
             }),
+            #[cfg(test)]
+            Self::Stub { .. } => None,
         }
     }
 
@@ -397,6 +415,10 @@ impl LiveBrowserRuntime {
                 )
                 .await;
             }
+            #[cfg(test)]
+            Self::Stub { driver } => {
+                let _ = driver.close().await;
+            }
         }
     }
 }
@@ -438,6 +460,10 @@ impl fmt::Debug for LiveBrowserRuntime {
                 .field("engine", engine)
                 .field("pid", pid)
                 .field("profile_dir", profile_dir)
+                .finish_non_exhaustive(),
+            #[cfg(test)]
+            Self::Stub { .. } => f
+                .debug_struct("LiveBrowserRuntime::Stub")
                 .finish_non_exhaustive(),
         }
     }
@@ -2425,6 +2451,22 @@ impl LiveChromiumBackend {
                 )
                 .await
             }
+            #[cfg(test)]
+            LiveHandDriver::Stub(stub) => {
+                let result = match action {
+                    NavigateAction::Goto => {
+                        let target_url = goto_url.unwrap_or("about:blank");
+                        stub.navigate(target_url).await.map(|_| ())
+                    }
+                    NavigateAction::Reload | NavigateAction::Back | NavigateAction::Forward => {
+                        Ok(())
+                    }
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
+            }
         }
     }
 
@@ -2752,7 +2794,7 @@ impl LiveChromiumBackend {
             }
         }
 
-        let (applied, last_snapshot_rev, final_url, summary) = {
+        let (applied, last_snapshot_rev, eval_results, final_url, summary) = {
             let _op_guard = entry.op_lock.lock().await;
             let initial_rev = {
                 let meta = entry.meta.read().await;
@@ -2761,7 +2803,7 @@ impl LiveChromiumBackend {
             };
             let driver = entry.current_driver().await?;
 
-            let (applied, last_snapshot_rev) = self
+            let (applied, last_snapshot_rev, eval_results) = self
                 .execute_act_batch(
                     &driver,
                     &hand_id,
@@ -2787,7 +2829,7 @@ impl LiveChromiumBackend {
                 meta.summary.updated_at = Utc::now();
                 meta.summary.clone()
             };
-            (applied, last_snapshot_rev, final_url, summary)
+            (applied, last_snapshot_rev, eval_results, final_url, summary)
         };
 
         self.persist_hand_and_checkpoint(
@@ -2821,7 +2863,7 @@ impl LiveChromiumBackend {
             applied,
             url: final_url,
             snapshot_rev: last_snapshot_rev,
-            eval_results: Vec::new(),
+            eval_results,
         })
     }
 
@@ -2832,9 +2874,10 @@ impl LiveChromiumBackend {
         principal: &str,
         actions: &[ActKind],
         initial_rev: u64,
-    ) -> SahasraResult<(usize, u64)> {
+    ) -> SahasraResult<(usize, u64, Vec<Value>)> {
         let mut applied = 0usize;
         let mut last_snapshot_rev = initial_rev;
+        let mut eval_results = Vec::new();
 
         for (idx, action) in actions.iter().enumerate() {
             match action {
@@ -2859,6 +2902,10 @@ impl LiveChromiumBackend {
                         LiveHandDriver::ExternalEco(eco) => {
                             eco.navigate(trimmed).await?;
                         }
+                        #[cfg(test)]
+                        LiveHandDriver::Stub(stub) => {
+                            stub.navigate(trimmed).await?;
+                        }
                     }
                     applied += 1;
                 }
@@ -2880,6 +2927,7 @@ impl LiveChromiumBackend {
                         .await?;
                     applied += step_res.applied;
                     last_snapshot_rev = step_res.snapshot_rev;
+                    eval_results.extend(step_res.eval_results);
                     if let Some(cursor) = cursor_event_for_action(hand_id, principal, idx, other) {
                         self.emit_event(cursor);
                     }
@@ -2887,7 +2935,7 @@ impl LiveChromiumBackend {
             }
         }
 
-        Ok((applied, last_snapshot_rev))
+        Ok((applied, last_snapshot_rev, eval_results))
     }
 
     async fn apply_takeover_state(
@@ -3169,6 +3217,13 @@ impl LiveChromiumBackend {
                 runtime.cleanup(self.probe_os_processes).await;
                 return Err(SahasraError::Internal(
                     "pooled Chromium runtime unexpectedly yielded Eco driver".to_owned(),
+                ));
+            }
+            #[cfg(test)]
+            LiveHandDriver::Stub(_) => {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(SahasraError::Internal(
+                    "pooled Chromium runtime unexpectedly yielded test stub driver".to_owned(),
                 ));
             }
         };
@@ -4854,6 +4909,12 @@ impl LiveChromiumBackend {
                         .to_owned(),
                 ));
             }
+            #[cfg(test)]
+            LiveHandDriver::Stub(_) => {
+                return Err(SahasraError::PolicyDenied(
+                    "stub driver does not support visual screencast".to_owned(),
+                ));
+            }
         };
         let sanitized = sanitize_screencast_config(&config);
         let fps_target = every_nth_frame_to_fps(sanitized.every_nth_frame);
@@ -5370,6 +5431,13 @@ impl LiveChromiumBackend {
                 runtime.cleanup(self.probe_os_processes).await;
                 return Err(SahasraError::Internal(
                     "external Eco runtime unexpectedly yielded non-ExternalEco driver".to_owned(),
+                ));
+            }
+            #[cfg(test)]
+            LiveHandDriver::Stub(_) => {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(SahasraError::Internal(
+                    "external Eco runtime unexpectedly yielded test stub driver".to_owned(),
                 ));
             }
         };
@@ -5920,6 +5988,19 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                         0
                     }
                 }
+                #[cfg(test)]
+                Some(LiveHandDriver::Stub(driver)) => {
+                    let batch = StorageSnapshot {
+                        url: String::new(),
+                        cookies: cookies.clone(),
+                        local_storage: BTreeMap::new(),
+                    };
+                    if driver.import_storage(&batch).await.is_ok() {
+                        cookies.len()
+                    } else {
+                        0
+                    }
+                }
                 None => {
                     let mut meta = entry.meta.write().await;
                     if let Some(cp) = meta.hibernated_checkpoint.as_mut() {
@@ -6057,6 +6138,12 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 LiveHandDriver::NativeEco(_) | LiveHandDriver::ExternalEco(_) => {
                     return Err(SahasraError::ProtocolError(format!(
                         "hand `{hand_id}` is running in Eco mode; script recording requires a live Full Chromium Hand with CDP Network support"
+                    )));
+                }
+                #[cfg(test)]
+                LiveHandDriver::Stub(_) => {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "hand `{hand_id}` uses a test stub driver without CDP Network support"
                     )));
                 }
             };
@@ -6915,6 +7002,23 @@ fn should_disable_linux_sandbox() -> bool {
         || std::env::var("SAHASRA_CHROMIUM_NO_SANDBOX").ok().as_deref() == Some("1")
 }
 
+fn format_chromium_early_exit_error(
+    endpoint: &str,
+    exit_summary: &str,
+    is_linux: bool,
+    sandbox_disabled: bool,
+) -> String {
+    if is_linux && !sandbox_disabled {
+        format!(
+            "Chromium exited before CDP {endpoint} became ready: {exit_summary} \
+             (hint: on Linux hosts with AppArmor or unprivileged userns restrictions such as Ubuntu 24.04, \
+             retry with `SAHASRA_CHROMIUM_NO_SANDBOX=1`)"
+        )
+    } else {
+        format!("Chromium exited before CDP {endpoint} became ready: {exit_summary}")
+    }
+}
+
 fn append_linux_ci_chromium_args(
     extra_args: &mut Vec<String>,
     is_linux: bool,
@@ -7104,10 +7208,14 @@ async fn poll_browser_ws_url(
 
     loop {
         if let Some(exit) = process.try_check_exit().await? {
-            return Err(SahasraError::ProtocolError(format!(
-                "Chromium exited before CDP browser endpoint became ready: {}",
-                exit.summary
-            )));
+            return Err(SahasraError::ProtocolError(
+                format_chromium_early_exit_error(
+                    "browser endpoint",
+                    &exit.summary,
+                    cfg!(target_os = "linux"),
+                    should_disable_linux_sandbox(),
+                ),
+            ));
         }
 
         let now = Instant::now();
@@ -7289,10 +7397,14 @@ async fn poll_page_ws_url(
 
     loop {
         if let Some(exit) = process.try_check_exit().await? {
-            return Err(SahasraError::ProtocolError(format!(
-                "Chromium exited before CDP page target became ready: {}",
-                exit.summary
-            )));
+            return Err(SahasraError::ProtocolError(
+                format_chromium_early_exit_error(
+                    "page target",
+                    &exit.summary,
+                    cfg!(target_os = "linux"),
+                    should_disable_linux_sandbox(),
+                ),
+            ));
         }
 
         let now = Instant::now();
@@ -9902,5 +10014,437 @@ while True:
         backend.shutdown().await;
         assert!(wait_unix_pid_exit(new_moli_pid, Duration::from_secs(2)).await);
         Ok(())
+    }
+
+    #[derive(Debug)]
+    struct StubEvalBrowserDriver {
+        url: StdMutex<String>,
+        title: StdMutex<String>,
+        rev: AtomicU64,
+    }
+
+    impl StubEvalBrowserDriver {
+        fn new(url: &str, title: &str) -> Self {
+            Self {
+                url: StdMutex::new(url.to_owned()),
+                title: StdMutex::new(title.to_owned()),
+                rev: AtomicU64::new(1),
+            }
+        }
+    }
+
+    impl BrowserDriver for StubEvalBrowserDriver {
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::chromium()
+        }
+
+        fn navigate<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            url: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<sahasra_proto::NavigationResult>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let target = url.to_owned();
+            Box::pin(async move {
+                *self.url.lock().unwrap_or_else(PoisonError::into_inner) = target.clone();
+                let title = self
+                    .title
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                Ok(sahasra_proto::NavigationResult {
+                    url: target,
+                    title,
+                    ..sahasra_proto::NavigationResult::default()
+                })
+            })
+        }
+
+        fn current_url<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let url = self
+                .url
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Box::pin(async move { Ok(url) })
+        }
+
+        fn title<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            let title = self
+                .title
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Box::pin(async move { Ok(title) })
+        }
+
+        fn snapshot<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            _req: &'life2 SnapshotRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<SnapshotResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let hand_id = hand_id.clone();
+            let rev = self.rev.load(Ordering::SeqCst);
+            let url = self
+                .url
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            let title = self
+                .title
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Box::pin(async move {
+                Ok(SnapshotResponse {
+                    hand_id,
+                    mode: sahasra_core::SnapshotMode::Full,
+                    rev,
+                    changed: true,
+                    url,
+                    title,
+                    nodes: Vec::new(),
+                    removed_handles: Vec::new(),
+                    text: String::new(),
+                })
+            })
+        }
+
+        fn act<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            req: &'life2 ActRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<ActResponse>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let hand_id = hand_id.clone();
+            let actions = req.actions.clone();
+            let next_rev = self.rev.fetch_add(1, Ordering::SeqCst) + 1;
+            let url = self
+                .url
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            Box::pin(async move {
+                let mut eval_results = Vec::new();
+                for action in &actions {
+                    if let ActKind::Eval { expression } = action {
+                        let val = match expression.as_str() {
+                            "1 + 1" => json!(2),
+                            "document.title" => json!("Eval Fixture"),
+                            other => json!({ "echo": other }),
+                        };
+                        eval_results.push(val);
+                    }
+                }
+                Ok(ActResponse {
+                    hand_id,
+                    applied: actions.len(),
+                    url,
+                    snapshot_rev: next_rev,
+                    eval_results,
+                })
+            })
+        }
+
+        fn export_storage<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<StorageSnapshot>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(StorageSnapshot::default()) })
+        }
+
+        fn import_storage<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _snapshot: &'life1 StorageSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_screencast<'life0, 'async_trait>(
+            &'life0 self,
+            _cfg: ScreencastConfig,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = SahasraResult<broadcast::Receiver<ScreencastFrameData>>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(SahasraError::PolicyDenied(
+                    "stub driver does not support screencast".to_owned(),
+                ))
+            })
+        }
+
+        fn stop_screencast<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_pointer_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: PointerInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_key_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: KeyInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_backend_health_reports_chromium_and_create_hand_fails_closed_when_missing()
+    -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let missing_bin = tmp.path().join("definitely-missing-chromium-binary");
+        let cfg = GlobalConfig {
+            chromium_bin: Some(missing_bin.to_string_lossy().into_owned()),
+            ..GlobalConfig::default()
+        };
+        let backend = LiveChromiumBackend::new(cfg, "/tmp/live-fail-closed.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+
+        let health = backend.health().await?;
+        assert_eq!(health.driver.as_deref(), Some("chromium"));
+        assert_eq!(health.active_hands, 0);
+
+        // Full-mode create_hand with nonexistent chromium_bin MUST fail closed with
+        // BrowserNotFound and never silently fall back to simulation.
+        if std::env::var_os("SAHASRA_CHROMIUM_BIN").is_none() {
+            let Err(err) = backend
+                .create_hand(create_req("fail-closed", Some("https://example.com")))
+                .await
+            else {
+                return Err(
+                    "expected LiveChromiumBackend::create_hand to fail closed when chromium_bin does not exist"
+                        .into(),
+                );
+            };
+            assert_eq!(err.code(), ErrorCode::BrowserNotFound);
+            assert!(backend.store.read().await.hands.is_empty());
+            assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+            assert_eq!(backend.health().await?.active_hands, 0);
+        }
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn execute_act_batch_and_act_inner_propagate_eval_results_in_order() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-eval-prop.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub: Arc<dyn BrowserDriver> = Arc::new(StubEvalBrowserDriver::new(
+            "https://example.com/eval",
+            "Eval Fixture",
+        ));
+
+        let hand_id = HandId::new("h1");
+        let actions = vec![
+            ActKind::Eval {
+                expression: "1 + 1".to_owned(),
+            },
+            ActKind::WaitMs { ms: 1 },
+            ActKind::Key {
+                key: "Enter".to_owned(),
+            },
+            ActKind::Eval {
+                expression: "document.title".to_owned(),
+            },
+            ActKind::Eval {
+                expression: "window.foo".to_owned(),
+            },
+        ];
+
+        // 1. Direct verification of execute_act_batch propagation.
+        let batch_driver = LiveHandDriver::Stub(Arc::clone(&stub));
+        let (batch_applied, _batch_rev, batch_evals) = backend
+            .execute_act_batch(&batch_driver, &hand_id, "local-user", &actions, 1)
+            .await?;
+        assert_eq!(batch_applied, 5);
+        assert_eq!(
+            batch_evals,
+            vec![
+                json!(2),
+                json!("Eval Fixture"),
+                json!({ "echo": "window.foo" }),
+            ]
+        );
+
+        // 2. End-to-end verification through act_inner / ControlPlaneBackend::act.
+        let now = Utc::now();
+        let entry = Arc::new(LiveHandEntry {
+            hand_id: hand_id.clone(),
+            runtime: RwLock::new(Some(LiveBrowserRuntime::Stub { driver: stub })),
+            op_lock: TokioMutex::new(()),
+            meta: RwLock::new(LiveHandMeta {
+                summary: HandSummary {
+                    hand_id: hand_id.clone(),
+                    name: "eval-hand".to_owned(),
+                    enclave: "default".to_owned(),
+                    kind: HandKind::Browser,
+                    engine_mode: EngineMode::Full,
+                    engine: BrowserEngine::Chromium,
+                    interaction_mode: InteractionMode::Headless,
+                    state: HandState::Running,
+                    url: Some("https://example.com/eval".to_owned()),
+                    title: Some("Eval Fixture".to_owned()),
+                    rss_mb: 32,
+                    pid: None,
+                    snapshot_rev: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+                agent_queue_frozen: false,
+                previous_interaction_mode: InteractionMode::Headless,
+                takeover_token: None,
+                human_note: None,
+                hibernated_checkpoint: None,
+            }),
+        });
+        backend
+            .store
+            .write()
+            .await
+            .hands
+            .insert(hand_id.clone(), entry);
+
+        let resp = backend.act(&hand_id, ActRequest { actions }).await?;
+        assert_eq!(resp.applied, 5);
+        assert_eq!(resp.url, "https://example.com/eval");
+        assert_eq!(
+            resp.eval_results,
+            vec![
+                json!(2),
+                json!("Eval Fixture"),
+                json!({ "echo": "window.foo" }),
+            ]
+        );
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[test]
+    fn linux_chromium_early_exit_includes_sandbox_hint_when_sandbox_enabled() {
+        let with_hint = format_chromium_early_exit_error(
+            "browser endpoint",
+            "exited with status 1",
+            true,
+            false,
+        );
+        assert!(with_hint.contains("SAHASRA_CHROMIUM_NO_SANDBOX=1"));
+        assert!(with_hint.contains("Ubuntu 24.04"));
+        assert!(with_hint.contains("AppArmor"));
+
+        let already_disabled =
+            format_chromium_early_exit_error("page target", "exited with status 1", true, true);
+        assert!(!already_disabled.contains("SAHASRA_CHROMIUM_NO_SANDBOX=1"));
+
+        let non_linux =
+            format_chromium_early_exit_error("page target", "exited with status 1", false, false);
+        assert!(!non_linux.contains("SAHASRA_CHROMIUM_NO_SANDBOX=1"));
     }
 }
