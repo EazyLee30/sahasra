@@ -213,6 +213,17 @@ pub enum EnclaveCommand {
         /// Target Enclave name.
         name: String,
     },
+
+    /// Clone an Enclave browser profile using OS Copy-on-Write (APFS clonefile / Btrfs-XFS reflink).
+    Clone {
+        /// Source Enclave name.
+        source: String,
+        /// Destination Enclave name.
+        destination: String,
+        /// Override Sahasra home directory (defaults to SAHASRA_HOME or ~/.sahasra).
+        #[arg(long, value_name = "PATH")]
+        data_dir: Option<PathBuf>,
+    },
 }
 
 /// Arguments for `sahasra hand`.
@@ -2429,6 +2440,52 @@ mod tests {
             Command::Enclave(EnclaveArgs {
                 command: EnclaveCommand::Isolation { name },
             }) => assert_eq!(name, "staging"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let clone_default =
+            Cli::try_parse_from(["sahasra", "enclave", "clone", "src", "dst"]).unwrap();
+        match clone_default.command {
+            Command::Enclave(EnclaveArgs {
+                command:
+                    EnclaveCommand::Clone {
+                        source,
+                        destination,
+                        data_dir,
+                    },
+            }) => {
+                assert_eq!(source, "src");
+                assert_eq!(destination, "dst");
+                assert!(data_dir.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let clone_with_dir = Cli::try_parse_from([
+            "sahasra",
+            "--json",
+            "enclave",
+            "clone",
+            "alpha",
+            "beta",
+            "--data-dir",
+            "/tmp/sahasra-home",
+        ])
+        .unwrap();
+        assert!(clone_with_dir.json);
+        match clone_with_dir.command {
+            Command::Enclave(EnclaveArgs {
+                command:
+                    EnclaveCommand::Clone {
+                        source,
+                        destination,
+                        data_dir,
+                    },
+            }) => {
+                assert_eq!(source, "alpha");
+                assert_eq!(destination, "beta");
+                assert_eq!(data_dir, Some(PathBuf::from("/tmp/sahasra-home")));
+            }
             other => panic!("unexpected command: {other:?}"),
         }
     }

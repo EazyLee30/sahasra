@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod client;
+pub mod enclave_clone;
 pub mod enclave_exec;
 pub mod error;
 pub mod license;
@@ -141,6 +142,9 @@ pub async fn execute(cli: Cli, out_cfg: OutputConfig) -> Result<CommandOutcome, 
         Command::Env(env_args) => {
             execute_env(&env_args, cli.socket.as_deref(), token, out_cfg).await
         }
+        Command::Enclave(enclave_args) => {
+            execute_enclave(enclave_args.command, cli.socket.as_deref(), token, out_cfg).await
+        }
         Command::License(license_args) => {
             execute_license(license_args.command, cli.socket.as_deref(), token, out_cfg).await
         }
@@ -263,6 +267,57 @@ async fn execute_env(
     )?;
     let rendered = output::format_success(out_cfg, &export, output::format_env_export);
     Ok(CommandOutcome::ok(rendered))
+}
+
+async fn execute_enclave(
+    cmd: EnclaveCommand,
+    socket: Option<&Path>,
+    token: Option<&str>,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    match cmd {
+        EnclaveCommand::Clone {
+            source,
+            destination,
+            data_dir,
+        } => {
+            let report =
+                enclave_clone::clone_enclave_profile(&source, &destination, data_dir.as_deref())?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &report,
+                output::format_enclave_clone,
+            )))
+        }
+        EnclaveCommand::List => {
+            let socket_path = resolve_socket_path(socket)?;
+            let client = build_daemon_client(socket_path, token);
+            let enclaves = client.list_enclaves().await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &enclaves,
+                |list| output::format_enclaves(list),
+            )))
+        }
+        EnclaveCommand::Isolation { name } => {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                return Err(CliError::usage(
+                    "INVALID_CONFIG",
+                    "enclave `name` must not be empty",
+                    None,
+                ));
+            }
+            let socket_path = resolve_socket_path(socket)?;
+            let client = build_daemon_client(socket_path, token);
+            let report = client.get_enclave_isolation(trimmed).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &report,
+                output::format_enclave_isolation,
+            )))
+        }
+    }
 }
 
 async fn execute_license(
@@ -456,32 +511,6 @@ async fn execute_daemon_command(
                 |_| msg.to_owned(),
             )))
         }
-        Command::Enclave(args) => match args.command {
-            EnclaveCommand::List => {
-                let enclaves = client.list_enclaves().await?;
-                Ok(CommandOutcome::ok(output::format_success(
-                    out_cfg,
-                    &enclaves,
-                    |list| output::format_enclaves(list),
-                )))
-            }
-            EnclaveCommand::Isolation { name } => {
-                let trimmed = name.trim();
-                if trimmed.is_empty() {
-                    return Err(CliError::usage(
-                        "INVALID_CONFIG",
-                        "enclave `name` must not be empty",
-                        None,
-                    ));
-                }
-                let report = client.get_enclave_isolation(trimmed).await?;
-                Ok(CommandOutcome::ok(output::format_success(
-                    out_cfg,
-                    &report,
-                    output::format_enclave_isolation,
-                )))
-            }
-        },
         Command::Engines => {
             let matrix = client.get_engine_matrix().await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -511,6 +540,7 @@ async fn execute_daemon_command(
         | Command::Takeover(_)
         | Command::Resume(_) => execute_hand_operation(command, client, out_cfg).await,
         Command::Start(_)
+        | Command::Enclave(_)
         | Command::License(_)
         | Command::Mcp(_)
         | Command::Exec(_)
