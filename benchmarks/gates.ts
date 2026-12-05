@@ -44,7 +44,7 @@ export const ALL_GATE_IDS: readonly GateId[] = [
 ] as const;
 
 const GATES_DOC_REF =
-  'docs/04-project-plan-and-roadmap.md#42-七大基准测试计划与验收门禁';
+  'docs/04-project-plan-and-roadmap.md#42-seven-benchmark-plans--verification-gates';
 
 export const BENCHMARK_GATES: Readonly<Record<GateId, BenchmarkGateDefinition>> =
   {

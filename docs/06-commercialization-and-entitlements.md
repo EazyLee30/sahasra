@@ -1,102 +1,102 @@
-# Sahasra（千手）商业化、Open-Core 授权与混合云规格说明书
+# Sahasra Commercialization, Open-Core Licensing & Hybrid Cloud Specification
 
 > **SAHASRA — The Agent Runtime for the Web. One mind. A thousand hands. Local-first. Multi-engine. Agent-agnostic.**
 >
-> **千手 · 洁净 Open-Core 边界、离线 Ed25519 授权体系与本地优先混合云溢出架构**
+> **Sahasra · Clean Open-Core Boundaries, Offline Ed25519 Licensing & Local-First Hybrid Cloud Overflow Architecture**
 
-| 文档属性 | 内容 |
+| Document Property | Value |
 | :--- | :--- |
-| **文档编号** | `DOC-06` |
-| **上位与关联文档** | [01 项目章程](./01-project-charter-and-positioning.md) · [02 架构与领域设计](./02-architecture-and-domain-design.md) · [03 技术选型与 ADRs（含 ADR-008）](./03-tech-stack-and-adrs.md) · [04 实施计划与路线图](./04-project-plan-and-roadmap.md) · [05 MVP 工程规范](./05-mvp-specification.md) |
-| **核心契约位置** | `sahasra-core::commercial`（Edition / Feature Gate / 离线验签）与 `sahasra-core::ext`（商业扩展 Trait） |
-| **加密与协议基线** | Rust 2024 Edition、`ed25519-dalek v2`、`base64 v0.22`（`URL_SAFE_NO_PAD`）、`Apache-2.0` 公开仓 + `sahasra-ee` 私有仓组合编译 |
-| **适用阶段** | Phase 1 锁定零 IO 授权与扩展 Trait 契约；Phase 3–4 启动预售验证；Phase 7 全面落地 Pro / Team / Cloud (Hybrid) |
-| **文档状态** | Canonical Commercialization & Entitlements Spec v1.0（2026-12-01） |
+| **Document ID** | `DOC-06` |
+| **Upstream & Related Docs** | [01 Project Charter & Positioning](./01-project-charter-and-positioning.md) · [02 Architecture & Domain Design](./02-architecture-and-domain-design.md) · [03 Tech Stack & ADRs (incl. ADR-008)](./03-tech-stack-and-adrs.md) · [04 Project Plan & Roadmap](./04-project-plan-and-roadmap.md) · [05 MVP Engineering Specification](./05-mvp-specification.md) |
+| **Core Contract Locations** | `sahasra-core::commercial` (Edition / Feature Gate / Offline Signature Verification) and `sahasra-core::ext` (Commercial Extension Traits) |
+| **Cryptography & Protocol Baseline** | Rust 2024 Edition, `ed25519-dalek v2`, `base64 v0.22` (`URL_SAFE_NO_PAD`), `Apache-2.0` public repository + `sahasra-ee` private repository composed compilation |
+| **Applicable Phases** | Phase 1 locks zero-IO licensing and extension trait contracts; Phase 3–4 launches pre-sale validation; Phase 7 delivers full Pro / Team / Cloud (Hybrid) |
+| **Document Status** | Canonical Commercialization & Entitlements Spec v1.0 (2026-12-01) |
 
 > [!NOTE]
-> **商业假设与工程契约边界声明**
-> 本文档中关于**开源协议边界、Rust Trait/Enum 契约、Ed25519 离线 License 格式、双仓隔离编译与 Cloud 透明溢出协议**属于可执行的工程规格；所有**价格区间、付费转化率、云端单价系数与阶段营收预期**均明确标注为**商业假设（Hypothesis）**，将在 Phase 3–6 种子用户访谈与小规模预售数据回流后校准，不作为未经市场验证的承诺。
+> **Commercial Hypotheses vs. Engineering Contract Boundary Statement**
+> Within this specification, **open-source license boundaries, Rust Trait/Enum contracts, the Ed25519 offline license format, dual-repository isolated compilation, and the transparent Cloud overflow protocol** are executable engineering specifications. All **pricing bands, conversion rates, cloud unit-rate multipliers, and phased revenue projections** are explicitly labeled as **Commercial Hypotheses**; they will be calibrated using seed-user interviews and small-scale pre-sale data collected in Phases 3–6 and do not represent unvalidated market commitments.
 
 ---
 
-## 1. 商业化设计原则（Open-Core Red Lines）
+## 1. Commercialization Design Principles (Open-Core Red Lines)
 
-Sahasra 的定位是 Agent 时代的本地执行底座（类比 Docker）。基础设施类开源产品能否赢得开发者社区长期信任，取决于商业化边界是否**诚实、可预期、不可逆地保护社区利益**。项目全生命周期严守三条不可逾越的 Open-Core 红线：
+Sahasra is positioned as the local execution substrate for the Agent era (analogous to Docker). Whether an open-source infrastructure product earns long-term trust from the developer community depends on commercialization boundaries that are **honest, predictable, and irreversibly protective of community interests**. Across its entire lifecycle, the project strictly enforces three non-negotiable Open-Core red lines:
 
-### 1.1 Zero-crippled Community（社区版永不阉割）
+### 1.1 Zero-Crippled Community
 
-1. **核心执行链路永久完整开源（`Apache-2.0`）**：
-   - `sahasrad` 控制平面、`sahasra-cli`、`sahasra top`（Ratatui TUI）、标准 `rmcp` MCP Server、单机 Enclave 隔离、单机 `/swarm` 并发调度、基础 `petgraph` DAG 编排、Browser + CLI 统一执行（`sahasra exec` / `env`）、可插拔 `BrowserDriver`（Chromium + 开源 Eco 驱动）以及同引擎 `Zero-restart Takeover` 永久归属 **Community** 开源版。
-2. **严禁人为设置单机并发墙与时间炸弹**：
-   - 社区版**绝不对单机 `--concurrency` 或活跃 `max_hands` 数量施加人工付费软上限**。单机能并发运行多少个 Hand，仅由用户宿主机物理内存/CPU 以及用户自配的 `RAM Governor` 预算决定。
-   - 不设置“免费版 14 天后变砖”“每运行 50 次强制弹窗等待”等破坏开发者工作流的暗黑模式（Dark Patterns）。
-3. **社区版独立完整可编译与可运行**：
-   - 公开仓库 `EazyLee30/sahasra` 零依赖任何私有仓库、私有 Token 或闭源预编译库。任意外部开发者克隆公开仓并执行 `cargo build --workspace`，即可获得完整可运行的 Community 二进制，内部自动装配纯开源默认扩展实现（`LocalUidAuthProvider`、`LocalSqliteAuditSink`、`LocalEnclavePolicyHook`、`LocalOnlyOverflowScheduler`）。
-   - 商业化收费聚焦于三类真正独立的增量价值：**个人高级桌面效率与回放备份（Pro）**、**团队策略治理与安全合规审计（Team）**、**免运维弹性托管算力（Cloud Hybrid）**。
+1. **The core execution pipeline remains permanently and completely open-source (`Apache-2.0`)**:
+   - The `sahasrad` control plane, `sahasra-cli`, `sahasra top` (Ratatui TUI), standard `rmcp` MCP Server, single-host Enclave isolation, single-host `/swarm` concurrent scheduling, foundational `petgraph` DAG orchestration, unified Browser + CLI execution (`sahasra exec` / `env`), pluggable `BrowserDriver` (Chromium + open-source Eco drivers), and same-engine `Zero-restart Takeover` belong permanently to the **Community** open-source edition.
+2. **Strictly no artificial single-host concurrency walls or time bombs**:
+   - Community edition **never imposes artificial paid soft caps on single-host `--concurrency` or active `max_hands`**. How many Hands run concurrently on a single machine is governed solely by the user's host physical RAM/CPU and their self-configured `RAM Governor` budget.
+   - No dark patterns that disrupt developer workflows—such as "free edition bricks after 14 days" or "mandatory modal wait every 50 runs"—are permitted.
+3. **Community edition builds and runs standalone end-to-end**:
+   - The public repository `EazyLee30/sahasra` has zero dependency on any private repository, private token, or closed-source prebuilt library. Any external developer can clone the public repository and run `cargo build --workspace` to produce a complete, runnable Community binary automatically wired with pure open-source default extension implementations (`LocalUidAuthProvider`, `LocalSqliteAuditSink`, `LocalEnclavePolicyHook`, `LocalOnlyOverflowScheduler`).
+   - Commercial monetization focuses strictly on three distinct categories of incremental value: **advanced personal desktop productivity and replay/backup (Pro)**, **team policy governance and security/compliance auditing (Team)**, and **zero-ops elastic managed compute (Cloud Hybrid)**.
 
-### 1.2 Pro 离线买断友好（Offline-First Perpetual Licensing）
+### 1.2 Offline-First Perpetual Licensing for Pro
 
-1. **Ed25519 本地离线验签，绝不强制联网鉴权（No Phone-Home DRM）**：
-   - Pro License 采用标准 **Ed25519 非对称数字签名**，校验公钥直接静态嵌入发行二进制。
-   - 无论是飞机断网、企业内网（Air-gapped）还是极端情况下未来 Sahasra 授权站点离线，已合法激活的 Pro License 在其覆盖的大版本范围内（`major_version_cap`）**永远离线有效，零网络请求即可启动与运行**。
-2. **零默认遥测与零侵入硬件锁**：
-   - 遵循 `DOC-04` 确立的 **Zero Telemetry by Default** 原则：License 验证与激活过程不采集、不上报任何硬件指纹（MAC/主板序列号）、浏览 URL、DOM 快照或 Enclave 名称。
-   - 不采用“换一台开发机或重装系统就永久作废”的脆弱硬件绑定（HWID Lock）。Pro 授权遵循诚实开发者协议（单人名下个人主力开发机/笔记本合理多端使用）；团队多席位合规交由 Team 版组织策略与服务端审计治理。
-3. **受限特性优雅降级，永不锁死本地数据**：
-   - 当用户调用当前授权未解锁的商业能力时，控制面返回结构化错误 `SahasraError::LicenseRequired` 与清晰的本地化升级提示，**绝不崩溃、不中断正在执行的 Swarm、不静默失败**。
-   - 任何时候降级回 Community 版，用户本地 `~/.sahasra/` 中的 `enclave.toml`、Profile、SQLite WAL 状态与审计日志 **100% 保持开放可读**。
+1. **Local offline Ed25519 verification with zero mandatory online checks (No Phone-Home DRM)**:
+   - Pro licenses use standard **Ed25519 asymmetric digital signatures**, with verifying public keys statically embedded directly into distributed binaries.
+   - Whether offline on a flight, inside an air-gapped enterprise intranet, or even in the extreme event that Sahasra's licensing website goes offline permanently in the future, a legitimately activated Pro license remains **permanently valid offline** within its covered major-version range (`major_version_cap`), starting and running with zero network requests.
+2. **Zero telemetry by default and zero intrusive hardware locks**:
+   - Following the **Zero Telemetry by Default** principle established in `DOC-04`, license verification and activation never collect or transmit hardware fingerprints (MAC addresses / motherboard serials), visited URLs, DOM snapshots, or Enclave names.
+   - No brittle hardware-ID binding (HWID Lock) that permanently invalidates a license when switching dev machines or reinstalling an OS. Pro licensing follows an honest developer agreement (reasonable multi-machine usage across an individual's personal workstations/laptops); multi-seat organizational compliance is handled by Team edition policies and server-side audit governance.
+3. **Graceful degradation for gated features; never lock local user data**:
+   - When a user invokes a commercial capability not unlocked by their current entitlement, the control plane returns a structured `SahasraError::LicenseRequired` error with a clear, localized upgrade prompt—**never crashing, never interrupting running Swarms, and never failing silently**.
+   - If a user downgrades back to Community edition at any time, all `enclave.toml` files, Profiles, SQLite WAL state, and audit logs under `~/.sahasra/` remain **100% open and readable**.
 
-### 1.3 物理仓库隔离与供应链洁净（Clean Open-Core Boundary）
+### 1.3 Physical Repository Isolation & Clean Supply Chain (Clean Open-Core Boundary)
 
-1. **双仓物理隔离（Composition over Forking）**：
-   - **公开仓库 `EazyLee30/sahasra`（`Apache-2.0`）**：存放全部开源核心 Crate、零 IO 的授权与扩展 Trait 契约（`sahasra-core::commercial` / `sahasra-core::ext`）以及开源基础版 `apps/sahasra-desk`。
-   - **私有仓库 `EazyLee30/sahasra-ee`（Proprietary Commercial）**：以固定版本依赖引入公开仓 Crates，仅存放 Pro / Team / Cloud 专有 Trait 实现、高级 Desk 插件、打包签名流水线与服务端网关。
-   - **严禁在开源仓中混入闭源二进制、私有权重、商业签名私钥或未开源的条件编译闭源源码**。
-2. **依赖树零 Copyleft 传染红线**：
-   - 公开仓与私有仓共用根目录 `deny.toml` 强门禁（与 `ADR-008` 及 `DOC-03` §3.3 对齐），CI 强制运行 `cargo deny check advisories licenses bans sources`，严禁 `AGPL-3.0-only`、`GPL-*`、`LGPL-*`、`SSPL-1.0`、`BUSL-1.1` 进入任何编译依赖树。
-3. **第三方浏览器引擎分发合规红线**：
-   - **Lightpanda（`AGPL-3.0-only`）**：仅作为用户本机进程外 BYOB（Bring Your Own Binary）标准 CDP 外部引擎驱动，**严禁**打包进 Pro/Team 安装包或默认部署至 Sahasra Cloud 托管池（若 Cloud 客户确需 Lightpanda，须采购官方 Self-Hosted Commercial License）。
-   - **Chromium / Chrome for Testing（CfT）**：尊重 Google 软件服务条款，零二次捆绑打包，采用本机自动探测或客户端直连上游按需拉取（`sahasra engine install chromium`）。
-4. **对等透明的贡献者协议**：
-   - 公开仓使用轻量 **DCO（Developer Certificate of Origin，`Signed-off-by`）**，通过双仓物理分离确保 `Apache-2.0` 贡献可直接用于公开核心且不阻塞私有组合发布，避免早期引入重型 CLA 劝退社区贡献者。
+1. **Physical dual-repository isolation (Composition over Forking)**:
+   - **Public repository `EazyLee30/sahasra` (`Apache-2.0`)**: Houses all open-source core crates, zero-IO licensing and extension trait contracts (`sahasra-core::commercial` / `sahasra-core::ext`), and the open-source base edition of `apps/sahasra-desk` (`Sahasra Desk`).
+   - **Private repository `EazyLee30/sahasra-ee` (Proprietary Commercial)**: Imports public-repo crates at pinned versions and contains only proprietary Pro / Team / Cloud trait implementations, advanced Desk plugins, signing/packaging pipelines, and server gateways.
+   - **Strictly forbidden in the public repository**: closed-source binaries, proprietary weights, commercial signing private keys, or conditionally compiled closed-source code.
+2. **Zero copyleft contamination across the dependency tree**:
+   - Both the public and private repositories share a root `deny.toml` hard gate (aligned with `ADR-008` and `DOC-03` §3.3). CI enforces `cargo deny check advisories licenses bans sources` and strictly prohibits `AGPL-3.0-only`, `GPL-*`, `LGPL-*`, `SSPL-1.0`, and `BUSL-1.1` from entering any build dependency tree.
+3. **Third-party browser engine distribution compliance red lines**:
+   - **Lightpanda (`AGPL-3.0-only`)**: Supported solely as an out-of-process user-local BYOB (Bring Your Own Binary) external engine over standard CDP. It is **strictly prohibited** from being bundled into Pro/Team installers or deployed by default in the Sahasra Cloud managed pool (if a Cloud customer explicitly requires Lightpanda, an official Self-Hosted Commercial License must be procured).
+   - **Chromium / Chrome for Testing (CfT)**: Respects Google's software terms of service with zero secondary rebundling, relying instead on local auto-detection or direct client-side on-demand fetching from upstream (`sahasra engine install chromium`).
+4. **Symmetric, transparent contributor agreement**:
+   - The public repository uses a lightweight **DCO (Developer Certificate of Origin, `Signed-off-by`)**. Physical dual-repository separation ensures `Apache-2.0` contributions can be used directly in the open core without blocking private composed releases, avoiding a heavyweight early CLA that would deter community contributors.
 
-### 1.4 商业化红线速查表（Red Lines Checklist）
+### 1.4 Commercialization Red Lines Checklist
 
-| 评估维度 | 允许并鼓励（Do） | 严令禁止（Don't） |
+| Dimension | Encouraged & Permitted (Do) | Strictly Prohibited (Don't) |
 | :--- | :--- | :--- |
-| **单机核心能力** | 用 `RAM Governor` 物理预算保护宿主机不 OOM | 对社区版人为限制 `concurrency <= 3` 或屏蔽 MCP/CLI |
-| **Pro 授权校验** | 本地 Ed25519 公钥离线验签 + `major_version_cap` | 启动时强制联网 Heartbeat、暗中上报设备指纹、到期锁死旧版本 |
-| **仓库与依赖** | `sahasra` 暴露纯 Trait，`sahasra-ee` 外部组合注入 | 在开源仓提交闭源 `.a`/`.dylib`、或静态链接 AGPL/GPL Crate |
-| **Cloud 托管引擎** | 默认部署 `Apache-2.0` / `MIT` / `BSD` 系引擎（Chromium / Obscura / Moli） | 未购商业授权直接在云端多租户托管修改版 `AGPL-3.0-only` 引擎 |
-| **降级与报错** | 返回明确 `LicenseRequired`、错误码与本地化升级引导 | 静默忽略商业配置参数、崩溃 panic 或加密扣留用户本地数据 |
+| **Single-Host Core Capabilities** | Use `RAM Governor` physical budgets to protect the host against OOM | Artificially cap Community to `concurrency <= 3` or gate MCP/CLI |
+| **Pro License Verification** | Local offline Ed25519 public-key verification + `major_version_cap` | Mandatory startup online heartbeats, covert device fingerprinting, or locking out old versions on expiration |
+| **Repositories & Dependencies** | Expose pure traits in `sahasra`; inject externally via composition in `sahasra-ee` | Commit closed `.a`/`.dylib` artifacts to the OSS repo or statically link AGPL/GPL crates |
+| **Cloud Managed Engines** | Deploy permissive `Apache-2.0` / `MIT` / `BSD` engines by default (Chromium / Obscura / Moli) | Host modified `AGPL-3.0-only` engines in a multi-tenant cloud without a commercial license |
+| **Degradation & Errors** | Return explicit `LicenseRequired` errors, codes, and localized upgrade guidance | Silently ignore commercial config keys, panic/crash, or hold local user data hostage via encryption |
 
 ---
 
-## 2. 四层产品矩阵与 Feature Gate 精确映射
+## 2. Four-Tier Product Matrix & Exact Feature Gate Mapping
 
-### 2.1 四层商业矩阵（Canonical 4-Tier Commercial Matrix）
+### 2.1 Four-Tier Commercial Matrix (Canonical 4-Tier Commercial Matrix)
 
 > [!IMPORTANT]
-> 以下四层能力划分与商业模式沿用 [DOC-01 项目章程 §5.3](./01-project-charter-and-positioning.md) 的规范口径；价格与付费模式属于**商业假设（Hypothesis）**，最终定价将依据 Phase 3–6 早期种子用户验证结果确定。
+> The four-tier capability boundary and business models below follow the canonical definitions in [DOC-01 Project Charter §5.3](./01-project-charter-and-positioning.md). Pricing and billing structures are **Commercial Hypotheses**; final pricing will be finalized based on early seed-user validation in Phases 3–6.
 
 | Tier | Target Audience | Suggested Business Model (Hypothesis) | Core Capability Boundary |
 | :--- | :--- | :--- | :--- |
-| **Community** | 开源社区开发者、个人实验者 | 免费开源（Core Runtime + CLI + MCP，Apache-2.0） | `sahasrad`、`sahasra-cli`、`sahasra top`、单机 Enclave 与 Swarm、标准 MCP 接入、基础开源驱动 |
-| **Pro** | 重度 Vibe Coder、独立构建者、QA 个人 | 买断制（假设 $49–$99 一次性 + 可选大版本升级） | `sahasra-desk` 高级 Swarm Grid 多光标控制、语义多窗口同步增强、高级网络审计回放、本地加密 Vault 备份与模板库 |
-| **Team** | 研发团队、QA 团队、自动化运营小组 | 订阅制（假设 $19–$39 / 席位 / 月） | 团队级 Enclave 策略模板与审批流、集中式网络合规审计日志、RBAC 权限隔离、高敏环境安全策略强校验 |
-| **Cloud (Hybrid)** | 需要超大并发或无人值守执行的团队 | 按量付费（Usage-based） | 保持与本地完全一致的 `enclave.toml` / `swarm-dag.toml` 契约，本地算力不足时透明溢出至云端托管 Hand 池并支持远程 Live Takeover |
+| **Community** | Open-source developers, individual experimenters | Free & open-source (Core Runtime + CLI + MCP, Apache-2.0) | `sahasrad`, `sahasra-cli`, `sahasra top`, single-host Enclave & Swarm, standard MCP integration, foundational open-source drivers |
+| **Pro** | Heavy Vibe Coders, indie builders, individual QA engineers | Perpetual one-time purchase (hypothesis: $49–$99 one-time + optional major-version upgrades) | `Sahasra Desk` (`sahasra-desk`) advanced Swarm Grid multi-cursor control, enhanced semantic multi-window sync, advanced network audit replay, encrypted local Vault backups, and template library |
+| **Team** | Engineering teams, QA teams, automation operations squads | Subscription (hypothesis: $19–$39 / seat / month) | Team-level Enclave policy templates & approval workflows, centralized network compliance audit logs, RBAC permission isolation, strict security policy enforcement for high-sensitivity environments |
+| **Cloud (Hybrid)** | Teams needing massive concurrency or unattended execution | Usage-based | Preserves the exact same local `enclave.toml` / `swarm-dag.toml` contracts, transparently overflowing to a managed cloud Hand pool when local capacity is constrained, with remote Live Takeover |
 
-### 2.2 `sahasra-core::commercial` 领域契约（Zero-IO）
+### 2.2 `sahasra-core::commercial` Domain Contract (Zero-IO)
 
-`sahasra-core` 保持严格零 IO（仅依赖 `serde`、`serde_json`、`thiserror`、`chrono`、`uuid`、`ed25519-dalek`、`base64`、`async-trait`），在 `crates/sahasra-core/src/commercial.rs` 中定义版本层级、商业特性门禁与授权上下文：
+`sahasra-core` remains strictly zero-IO (depending only on `serde`, `serde_json`, `thiserror`, `chrono`, `uuid`, `ed25519-dalek`, `base64`, and `async-trait`) and defines edition tiers, commercial feature gates, and entitlement context in `crates/sahasra-core/src/commercial.rs`:
 
 ```rust
-// crates/sahasra-core/src/commercial.rs (规范契约)
+// crates/sahasra-core/src/commercial.rs (canonical contract)
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Sahasra 四层商业版本枚举，严格满足递增包含序：
+/// Sahasra four-tier commercial edition enum with strict ascending inclusion order:
 /// Community < Pro < Team < Cloud
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -118,49 +118,49 @@ impl Edition {
     }
 }
 
-/// 精确映射到四层矩阵的商业特性门禁枚举
-/// 注意：所有 Community 核心能力（sahasrad / CLI / top / MCP / 单机 Swarm / 基础驱动）
-/// 均不进入此门禁枚举，在代码层永久无条件放行。
+/// Commercial feature gate enum mapped cleanly to the four-tier matrix.
+/// Note: All Community core capabilities (sahasrad / CLI / top / MCP / single-host Swarm / base drivers)
+/// are intentionally excluded from this enum and are permanently permitted in code without checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CommercialFeature {
-    // --- Pro 个人买断特性 ---
-    /// sahasra-desk 高级 Swarm Grid 多光标控制（分组画廊、画中画聚焦、自定义视图预设）
+    // --- Pro Personal Perpetual Features ---
+    /// sahasra-desk advanced Swarm Grid multi-cursor control (grouped galleries, PiP focus, custom view presets)
     DeskAdvancedSwarmGrid,
-    /// 语义多窗口同步增强（同步组模板、批量变量编排、失步自动重对齐与回滚）
+    /// Enhanced semantic multi-window sync (sync group templates, batch variable orchestration, drift auto-realignment & rollback)
     SemanticMultiCursorSyncPro,
-    /// 高级网络审计回放（时间轴过滤、HAR/Trace 导出、域名策略离线仿真）
+    /// Advanced network audit replay (timeline filtering, HAR/Trace export, offline domain-policy simulation)
     NetworkAuditReplay,
-    /// 本地加密 Vault 备份与跨机离线迁移包（AEAD 加密导出/恢复）
+    /// Encrypted local Vault backups and cross-machine offline migration bundles (AEAD encrypted export/restore)
     EncryptedVaultBackup,
-    /// 高级 Enclave 与 Swarm DAG 商业模板库
+    /// Advanced commercial Enclave and Swarm DAG template library
     WorkflowTemplateLibrary,
 
-    // --- Team 团队订阅特性 ---
-    /// 团队级 Enclave 策略模板集中分发与版本锁
+    // --- Team Subscription Features ---
+    /// Centralized distribution and version locking of team-level Enclave policy templates
     TeamEnclavePolicyTemplates,
-    /// 团队级多人审批流（supervised / approval 路由、值班签核、审计留痕）
+    /// Multi-approver team workflows (supervised / approval routing, on-call sign-off, audit trails)
     TeamApprovalWorkflows,
-    /// 集中式网络合规审计日志（SIEM / OTel / S3 实时汇流与不可篡改归档）
+    /// Centralized network compliance audit logs (real-time SIEM / OTel / S3 streaming & tamper-evident archiving)
     CentralizedAuditLog,
-    /// RBAC 角色权限隔离与 SSO/OIDC 身份映射
+    /// RBAC role permission isolation and SSO/OIDC identity mapping
     TeamRbacIsolation,
-    /// 高敏环境安全策略强校验（防篡改签名策略、强制 L3、不可覆盖 allow_multi_cursor=false）
+    /// Strict security policy enforcement for high-sensitivity environments (tamper-proof signed policies, mandatory L3, non-overridable allow_multi_cursor=false)
     StrictHighSensitivityGuard,
 
-    // --- Cloud (Hybrid) 按量弹性特性 ---
-    /// 本地 RAM/并发受限时透明溢出至云端托管 Hand 池
+    // --- Cloud (Hybrid) Usage-Based Elastic Features ---
+    /// Transparent overflow to a managed cloud Hand pool when local RAM/concurrency is constrained
     CloudHandOverflow,
-    /// 全云端无人值守 Swarm / DAG 调度执行（overflow_mode = "cloud_only"）
+    /// Fully cloud-hosted unattended Swarm / DAG scheduling (overflow_mode = "cloud_only")
     CloudOnlyExecution,
-    /// 端到端加密（E2EE）的远程 CDP Screencast Live Takeover
+    /// End-to-end encrypted (E2EE) remote CDP Screencast Live Takeover
     RemoteLiveTakeover,
-    /// 云端用量实时计量与 Hard Budget Cap 硬预算熔断
+    /// Real-time cloud usage metering and Hard Budget Cap circuit breaking
     CloudUsageBudgetControl,
 }
 
 impl CommercialFeature {
-    /// 每个商业特性对应的最低标准版级
+    /// Minimum standard edition required for each commercial feature
     pub const fn minimum_edition(self) -> Edition {
         match self {
             Self::DeskAdvancedSwarmGrid
@@ -182,7 +182,7 @@ impl CommercialFeature {
         }
     }
 
-    /// 用于 LicenseClaims.allowed_features、审计日志与 API 错误响应的稳定特征码
+    /// Stable feature code used in LicenseClaims.allowed_features, audit logs, and API error responses
     pub const fn code(self) -> &'static str {
         match self {
             Self::DeskAdvancedSwarmGrid => "pro.desk.advanced_swarm_grid",
@@ -206,27 +206,27 @@ impl CommercialFeature {
 }
 ```
 
-> **特性放行判定规则（Deterministic Evaluation）**：
-> 1. 任何未落入 `CommercialFeature` 的社区核心能力，不经过任何授权检查，永久放行。
-> 2. 对于某个 `CommercialFeature`，当且仅当以下条件同时满足时放行：
->    - 本地处于有效授权状态（`Active` 或处于 Team 订阅的 `GracePeriod`）；
->    - 若存在 `major_version_cap`，当前二进制主版本号 `CURRENT_MAJOR <= major_version_cap`；
->    - `claims.allowed_features` 显式包含 `feature.code()` 或匹配通配符（如 `"pro.*"`、`"team.*"`、`"cloud.*"`），或者在 `allowed_features` 为空时按 `claims.edition >= feature.minimum_edition()` 兜底放行（默认签发始终显式填充 `allowed_features` 以支持精准审计与早鸟定制包）。
+> **Feature Gate Evaluation Rules (Deterministic Evaluation)**:
+> 1. Any Community core capability not listed in `CommercialFeature` bypasses all entitlement checks and is permanently allowed.
+> 2. A `CommercialFeature` is permitted if and only if all of the following hold simultaneously:
+>    - Local entitlement status is valid (`Active`, or `GracePeriod` for a Team subscription);
+>    - If `major_version_cap` is present, the running binary's major version satisfies `CURRENT_MAJOR <= major_version_cap`;
+>    - `claims.allowed_features` explicitly includes `feature.code()` or a matching tier wildcard (e.g., `"pro.*"`, `"team.*"`, `"cloud.*"`), or—when `allowed_features` is empty—falls back to checking `claims.edition >= feature.minimum_edition()` (by default, issuance always explicitly populates `allowed_features` to support precise auditing and custom early-bird bundles).
 
-### 2.3 `sahasra-core::ext` 扩展 Trait 体系
+### 2.3 `sahasra-core::ext` Extension Trait System
 
-为保证公开仓 `sahasra` 与私有仓 `sahasra-ee` 零源码耦合，所有跨层级扩展能力均抽象为 `crates/sahasra-core/src/ext.rs` 中的 4 个核心异步 Trait，并由 `sahasrad` 在启动期通过依赖注入装配：
+To keep zero source coupling between the public `sahasra` repository and the private `sahasra-ee` repository, all cross-tier extension capabilities are abstracted into four core async traits in `crates/sahasra-core/src/ext.rs`, assembled via dependency injection during `sahasrad` startup:
 
 ```rust
-// crates/sahasra-core/src/ext.rs (规范契约)
+// crates/sahasra-core/src/ext.rs (canonical contract)
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-/// 1. 身份认证与 RBAC 授权扩展点
-/// - Community 默认：LocalUidAuthProvider（基于 UDS UCred 同 UID 信任）
-/// - Team/Cloud 注入：OidcRbacAuthProvider / MtlsOrgAuthProvider
+/// 1. Authentication and RBAC authorization extension point
+/// - Community default: LocalUidAuthProvider (same-UID trust over UDS UCred)
+/// - Team/Cloud injected: OidcRbacAuthProvider / MtlsOrgAuthProvider
 #[async_trait]
 pub trait AuthProvider: Send + Sync {
     async fn authenticate(&self, credential: &AuthCredential) -> Result<Principal, ExtError>;
@@ -237,19 +237,19 @@ pub trait AuthProvider: Send + Sync {
     ) -> Result<AuthzDecision, ExtError>;
 }
 
-/// 2. 合规审计日志下沉扩展点
-/// - Community 默认：LocalSqliteAuditSink（写入 ~/.sahasra/state.db）
-/// - Pro 注入：ReplayIndexedAuditSink（附加时间轴与 HAR/Trace 索引）
-/// - Team/Cloud 注入：CentralizedSiemAuditSink（流式投递 SIEM / S3 / OTel + 防篡改哈希链）
+/// 2. Compliance audit log sink extension point
+/// - Community default: LocalSqliteAuditSink (writes to ~/.sahasra/state.db)
+/// - Pro injected: ReplayIndexedAuditSink (adds timeline and HAR/Trace indexing)
+/// - Team/Cloud injected: CentralizedSiemAuditSink (streams to SIEM / S3 / OTel + tamper-evident hash chain)
 #[async_trait]
 pub trait AuditSink: Send + Sync {
     async fn emit(&self, event: AuditEvent) -> Result<(), ExtError>;
     async fn flush(&self) -> Result<(), ExtError>;
 }
 
-/// 3. 策略强校验与审批流拦截钩子
-/// - Community 默认：LocalEnclavePolicyHook（执行本地 autonomous/supervised/human_only 与多光标锁）
-/// - Team 注入：OrgPolicyEnforcementHook（校验组织签名策略模板、高敏强制 L3、多人审批路由）
+/// 3. Policy enforcement and approval-workflow interception hook
+/// - Community default: LocalEnclavePolicyHook (enforces local autonomous/supervised/human_only & multi-cursor locks)
+/// - Team injected: OrgPolicyEnforcementHook (verifies org-signed policy templates, mandatory L3, multi-approver routing)
 #[async_trait]
 pub trait PolicyEnforcementHook: Send + Sync {
     async fn before_enclave_load(&self, enclave: &EnclavePolicyContext) -> Result<HookDecision, ExtError>;
@@ -257,9 +257,9 @@ pub trait PolicyEnforcementHook: Send + Sync {
     async fn before_sync_broadcast(&self, req: &SyncPolicyContext) -> Result<HookDecision, ExtError>;
 }
 
-/// 4. 本地与混合云透明溢出调度器
-/// - Community/Pro/Team 默认：LocalOnlyOverflowScheduler（恒返回 PlacementDecision::Local）
-/// - Cloud (Hybrid) 注入：HybridCloudOverflowScheduler（结合 RAM Governor 指标与 overflow_mode 透明路由）
+/// 4. Local and hybrid cloud transparent overflow scheduler
+/// - Community/Pro/Team default: LocalOnlyOverflowScheduler (always returns PlacementDecision::Local)
+/// - Cloud (Hybrid) injected: HybridCloudOverflowScheduler (routes transparently using RAM Governor metrics & overflow_mode)
 #[async_trait]
 pub trait OverflowScheduler: Send + Sync {
     async fn decide_placement(
@@ -294,7 +294,7 @@ pub enum PlacementDecision {
     },
 }
 
-/// sahasrad 启动期组合注入的扩展注册表
+/// Extension registry injected into sahasrad during startup composition
 pub struct ExtensionRegistry {
     pub auth: Arc<dyn AuthProvider>,
     pub audit: Arc<dyn AuditSink>,
@@ -303,55 +303,55 @@ pub struct ExtensionRegistry {
 }
 ```
 
-### 2.4 四层能力 × `Edition` × `CommercialFeature` × 扩展 Trait 精确映射总表
+### 2.4 Master Mapping Table: Tier × `Edition` × `CommercialFeature` × Extension Traits
 
-| 层级 (`Edition`) | 产品能力项 | `CommercialFeature` 枚举变体 | 稳定 Feature Code | 关联 `sahasra-core::ext` Trait | 落地模块 / 仓库 | Community 开源默认行为（Zero-crippled 对照） |
+| Tier (`Edition`) | Product Capability | `CommercialFeature` Enum Variant | Stable Feature Code | Associated `sahasra-core::ext` Trait | Delivery Module / Repo | Community OSS Default Behavior (Zero-Crippled Baseline) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Community`** | `sahasrad`、`sahasra-cli`、`sahasra top`、单机 Enclave/Swarm/DAG、标准 MCP、开源驱动、基础 Takeover | *（无门禁，永久放行）* | `oss.core.*` | 全部 4 个 Trait 的开源默认实现 | 公开仓 `sahasra` | 完整无阉割、无限单机并发（受物理 RAM 预算约束） |
-| **`Pro`** | `sahasra-desk` 高级 Swarm Grid 多光标控制 | `DeskAdvancedSwarmGrid` | `pro.desk.advanced_swarm_grid` | —（桌面扩展槽位 + Entitlement 校验） | `sahasra-ee` (`desk-pro`) | 开源 Desk 提供基础 2×2 / 3×3 / 4×4 Swarm Grid 与单卡零重启 Takeover |
-| **`Pro`** | 语义多窗口同步增强（模板/批量变量/失步自愈） | `SemanticMultiCursorSyncPro` | `pro.sync.semantic_multi_cursor` | `PolicyEnforcementHook`（校验安全锁） | `sahasra-ee` (`ee-pro`) | 开源版提供基础 `sahasra sync` 语义同步、`--jitter` 与基础变量槽位 |
-| **`Pro`** | 高级网络审计回放（时间轴/HAR/Trace/策略仿真） | `NetworkAuditReplay` | `pro.net.audit_replay` | `AuditSink`（`ReplayIndexedAuditSink`） | `sahasra-ee` (`ee-pro`) | 开源版提供本地实时域名拦截与 SQLite 元数据审计日志查询 |
-| **`Pro`** | 本地加密 Vault 跨机备份与恢复快照 | `EncryptedVaultBackup` | `pro.vault.encrypted_backup` | —（基于 `sahasra-vault` AEAD 接口扩展） | `sahasra-ee` (`ee-pro`) | 开源版完整提供本机 Keychain 托管与会话加密检查点 |
-| **`Pro`** | 高级 Enclave 与 Swarm DAG 模板库 | `WorkflowTemplateLibrary` | `pro.templates.library` | —（声明式 TOML 资产包） | `sahasra-ee` (`ee-pro`) | 开源版支持自由编写与运行任意自定义 `enclave.toml` / `swarm-dag.toml` |
-| **`Team`** | 团队级 Enclave 策略模板集中下发与锁定 | `TeamEnclavePolicyTemplates` | `team.enclave.policy_templates` | `PolicyEnforcementHook` | `sahasra-ee` (`ee-team`) | 开源版由开发者手动通过 Git 管理本地 `enclave.toml` |
-| **`Team`** | 团队级多人审批流（`supervised` / `approval` 路由） | `TeamApprovalWorkflows` | `team.policy.approval_workflows` | `PolicyEnforcementHook` + `AuthProvider` | `sahasra-ee` (`ee-team`) | 开源版提供本机单人弹窗与 CLI `approve` / `takeover` |
-| **`Team`** | 集中式网络合规审计日志（SIEM / S3 / OTel） | `CentralizedAuditLog` | `team.audit.centralized_log` | `AuditSink`（`CentralizedSiemAuditSink`） | `sahasra-ee` (`ee-team`) | 开源版提供单机 `~/.sahasra/state.db` 与 JSONL 本地导出 |
-| **`Team`** | RBAC 权限隔离与 SSO/OIDC 组织身份映射 | `TeamRbacIsolation` | `team.auth.rbac_isolation` | `AuthProvider`（`OidcRbacAuthProvider`） | `sahasra-ee` (`ee-team`) | 开源版基于 OS 单用户 UDS `UCred` (`0600`) 同 UID 隔离 |
-| **`Team`** | 高敏环境安全策略强校验（签名防篡改、强制 L3） | `StrictHighSensitivityGuard` | `team.policy.strict_high_sensitivity` | `PolicyEnforcementHook` | `sahasra-ee` (`ee-team`) | 开源版提供本地 `human_only`、`strict_isolation` 与 `allow_multi_cursor = false` |
-| **`Cloud`** | 本地算力不足时透明溢出至云端托管 Hand 池 | `CloudHandOverflow` | `cloud.overflow.hand_pool` | `OverflowScheduler`（`HybridCloudOverflowScheduler`） | `sahasra-ee` (`ee-cloud`) | 开源版使用 `LocalOnlyOverflowScheduler`，超限时按 RAM Governor 排队或休眠 |
-| **`Cloud`** | 全云端无人值守 Swarm / DAG 调度 | `CloudOnlyExecution` | `cloud.execution.cloud_only` | `OverflowScheduler` + `AuthProvider` | `sahasra-ee` (`ee-cloud`) | 开源版支持在用户自有 Linux 服务器上自托管运行 `sahasrad` |
-| **`Cloud`** | 端到端加密（E2EE）的远程 CDP Screencast Live Takeover | `RemoteLiveTakeover` | `cloud.takeover.remote_e2ee` | `OverflowScheduler` + `AuditSink` | `sahasra-ee` (`ee-cloud`) | 开源版支持本地同进程 Zero-restart Takeover |
-| **`Cloud`** | 云端用量计量与防超支 Hard Budget Cap | `CloudUsageBudgetControl` | `cloud.billing.hard_budget_cap` | `OverflowScheduler` + `AuditSink` | `sahasra-ee` (`ee-cloud`) | 本地执行零云端账单，由 `RAM Governor` 控制本机内存上限 |
+| **`Community`** | `sahasrad`, `sahasra-cli`, `sahasra top`, single-host Enclave/Swarm/DAG, standard MCP, OSS drivers, base Takeover | *(Unrestricted, permanently allowed)* | `oss.core.*` | OSS default implementations of all 4 traits | Public repo `sahasra` | Complete and uncrippled; unlimited single-host concurrency (bounded only by physical RAM budget) |
+| **`Pro`** | `Sahasra Desk` (`sahasra-desk`) advanced Swarm Grid multi-cursor control | `DeskAdvancedSwarmGrid` | `pro.desk.advanced_swarm_grid` | — (Desktop extension slot + Entitlement check) | `sahasra-ee` (`desk-pro`) | OSS Desk provides base 2×2 / 3×3 / 4×4 Swarm Grid and single-card Zero-restart Takeover |
+| **`Pro`** | Enhanced semantic multi-window sync (templates / batch variables / drift self-healing) | `SemanticMultiCursorSyncPro` | `pro.sync.semantic_multi_cursor` | `PolicyEnforcementHook` (enforces safety locks) | `sahasra-ee` (`ee-pro`) | OSS provides base `sahasra sync` semantic sync, `--jitter`, and basic variable slots |
+| **`Pro`** | Advanced network audit replay (timeline / HAR / Trace / policy simulation) | `NetworkAuditReplay` | `pro.net.audit_replay` | `AuditSink` (`ReplayIndexedAuditSink`) | `sahasra-ee` (`ee-pro`) | OSS provides live local domain interception and SQLite metadata audit log queries |
+| **`Pro`** | Encrypted local Vault cross-machine backup & restore snapshots | `EncryptedVaultBackup` | `pro.vault.encrypted_backup` | — (Extended over `sahasra-vault` AEAD interface) | `sahasra-ee` (`ee-pro`) | OSS provides complete local Keychain custody and encrypted session checkpoints |
+| **`Pro`** | Advanced Enclave & Swarm DAG template library | `WorkflowTemplateLibrary` | `pro.templates.library` | — (Declarative TOML asset pack) | `sahasra-ee` (`ee-pro`) | OSS supports authoring and running arbitrary custom `enclave.toml` / `swarm-dag.toml` files |
+| **`Team`** | Centralized team Enclave policy template distribution & version locking | `TeamEnclavePolicyTemplates` | `team.enclave.policy_templates` | `PolicyEnforcementHook` | `sahasra-ee` (`ee-team`) | OSS lets developers manage local `enclave.toml` manually via Git |
+| **`Team`** | Multi-approver team workflows (`supervised` / `approval` routing) | `TeamApprovalWorkflows` | `team.policy.approval_workflows` | `PolicyEnforcementHook` + `AuthProvider` | `sahasra-ee` (`ee-team`) | OSS provides local single-user dialogs and CLI `approve` / `takeover` |
+| **`Team`** | Centralized network compliance audit logs (SIEM / S3 / OTel) | `CentralizedAuditLog` | `team.audit.centralized_log` | `AuditSink` (`CentralizedSiemAuditSink`) | `sahasra-ee` (`ee-team`) | OSS provides single-host `~/.sahasra/state.db` and local JSONL export |
+| **`Team`** | RBAC permission isolation & SSO/OIDC organizational identity mapping | `TeamRbacIsolation` | `team.auth.rbac_isolation` | `AuthProvider` (`OidcRbacAuthProvider`) | `sahasra-ee` (`ee-team`) | OSS uses OS single-user UDS `UCred` (`0600`) same-UID isolation |
+| **`Team`** | Strict high-sensitivity security policy enforcement (signed anti-tamper, mandatory L3) | `StrictHighSensitivityGuard` | `team.policy.strict_high_sensitivity` | `PolicyEnforcementHook` | `sahasra-ee` (`ee-team`) | OSS provides local `human_only`, `strict_isolation`, and `allow_multi_cursor = false` |
+| **`Cloud`** | Transparent overflow to managed cloud Hand pool under local capacity pressure | `CloudHandOverflow` | `cloud.overflow.hand_pool` | `OverflowScheduler` (`HybridCloudOverflowScheduler`) | `sahasra-ee` (`ee-cloud`) | OSS uses `LocalOnlyOverflowScheduler`, queuing or hibernating via RAM Governor when over budget |
+| **`Cloud`** | Fully cloud-hosted unattended Swarm / DAG scheduling | `CloudOnlyExecution` | `cloud.execution.cloud_only` | `OverflowScheduler` + `AuthProvider` | `sahasra-ee` (`ee-cloud`) | OSS supports self-hosting `sahasrad` on users' own Linux servers |
+| **`Cloud`** | End-to-end encrypted (E2EE) remote CDP Screencast Live Takeover | `RemoteLiveTakeover` | `cloud.takeover.remote_e2ee` | `OverflowScheduler` + `AuditSink` | `sahasra-ee` (`ee-cloud`) | OSS supports local same-process Zero-restart Takeover |
+| **`Cloud`** | Cloud usage metering & Hard Budget Cap overspend protection | `CloudUsageBudgetControl` | `cloud.billing.hard_budget_cap` | `OverflowScheduler` + `AuditSink` | `sahasra-ee` (`ee-cloud`) | Local execution incurs zero cloud billing; `RAM Governor` enforces host memory limits |
 
 ---
 
-## 3. 离线授权与 Ed25519 License Key 工程规范
+## 3. Offline Licensing & Ed25519 License Key Engineering Specification
 
-### 3.1 便携单行 License 格式与密码学规约
+### 3.1 Portable Single-Line License Format & Cryptographic Specification
 
-Sahasra 采用极简、便携、可复制粘贴且可存入环境变量或 `.lic` 文件的单行编码格式：
+Sahasra uses a minimal, portable, copy-pasteable single-line encoding that can be passed via environment variables or stored in a `.lic` file:
 
 ```text
 SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
 ```
 
-#### 字段与密码学规范
+#### Segments & Cryptographic Constraints
 
-| 段落 | 编码与格式约束 | 说明 |
+| Segment | Encoding & Format Constraint | Description |
 | :--- | :--- | :--- |
-| **`SAHASRA-LIC-V1`** | 固定 ASCII 字面量 | 协议版本与算法族标识：`V1` 固定绑定 **Ed25519（RFC 8032）+ UTF-8 JSON Payload**；未来如需升级后量子混合签名，直接启用 `SAHASRA-LIC-V2` 而不破坏向后兼容。 |
-| **`<key_id>`** | ASCII 正则 `^[a-z0-9_-]{4,16}$`（如 `k2026a`） | 指向二进制内置受信任公钥表中的对应 Ed25519 验签公钥，支持零停机平滑轮换。 |
-| **`<payload_b64>`** | RFC 4648 **Base64url 无填充（`URL_SAFE_NO_PAD`）** | 对紧凑序列化 UTF-8 JSON 格式的 `LicenseClaims` 编码；限制最大解码长度 `<= 16 KiB` 防止恶意超长输入 DoS。 |
-| **`<sig_b64>`** | RFC 4648 **Base64url 无填充（`URL_SAFE_NO_PAD`）** | 精确 64 字节（编码后 86 字符）的原始 Ed25519 签名字节。 |
+| **`SAHASRA-LIC-V1`** | Fixed ASCII literal | Protocol version and algorithm suite identifier: `V1` binds strictly to **Ed25519 (RFC 8032) + UTF-8 JSON Payload**. Future upgrades (e.g., post-quantum hybrid signatures) can introduce `SAHASRA-LIC-V2` without breaking backward compatibility. |
+| **`<key_id>`** | ASCII regex `^[a-z0-9_-]{4,16}$` (e.g., `k2026a`) | References the corresponding Ed25519 verifying public key in the binary's embedded trusted key ring, enabling zero-downtime key rotation. |
+| **`<payload_b64>`** | RFC 4648 **Base64url without padding (`URL_SAFE_NO_PAD`)** | Compact UTF-8 JSON encoding of `LicenseClaims`; decoded size is capped at `<= 16 KiB` to prevent oversized-input DoS. |
+| **`<sig_b64>`** | RFC 4648 **Base64url without padding (`URL_SAFE_NO_PAD`)** | Exact 64-byte (86-character encoded) raw Ed25519 signature bytes. |
 
-- **域分离签名输入（Domain-Separated Signing Input）**：
-  Ed25519 签名对象严格为以下字节拼接结果（即最后一个 `.` 之前的完整 ASCII 字符串）：
+- **Domain-Separated Signing Input**:
+  The Ed25519 signature is computed strictly over the following byte concatenation (the full ASCII substring preceding the final `.`):
   ```text
   signing_input = "SAHASRA-LIC-V1." || key_id || "." || payload_b64
   ```
-  将协议版本与 `key_id` 强制纳入签名范围，可彻底防御算法降级攻击与跨密钥 ID 混淆攻击。
-- **`.lic` 文件兼容封装**：
-  发给用户的 `sahasra-pro.lic` 文件允许包含以 `#` 开头的纯文本注释头（展示持有人、版本与激活命令），解析器自动跳过空行与 `#` 注释行并读取首条有效 `SAHASRA-LIC-V1.` 单行记录：
+  Binding the protocol version and `key_id` inside the signed input prevents algorithm downgrade attacks and cross-key-ID confusion attacks.
+- **`.lic` File Compatibility Wrapper**:
+  The `sahasra-pro.lic` file delivered to users may include `#`-prefixed plain-text header comments (displaying holder details, edition, and activation command). The parser automatically skips blank lines and `#` comments and reads the first valid `SAHASRA-LIC-V1.` single-line record:
   ```text
   # Sahasra License File (Offline Ed25519 Verified)
   # Holder: Eazy Lee <eazy@example.com>
@@ -360,9 +360,9 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
   SAHASRA-LIC-V1.k2026a.eyJsaWNlbnNlX2lkIjoi...<truncated>...
   ```
 
-### 3.2 `LicenseClaims` JSON Schema 与示例载荷
+### 3.2 `LicenseClaims` JSON Schema & Sample Payloads
 
-#### `LicenseClaims` JSON Schema（Draft 2020-12）
+#### `LicenseClaims` JSON Schema (Draft 2020-12)
 
 ```json
 {
@@ -385,12 +385,12 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
     "license_id": {
       "type": "string",
       "format": "uuid",
-      "description": "全局唯一许可证 UUID（建议 UUIDv4/v7），用于台账追踪与可选 CRL 吊销索引"
+      "description": "Globally unique license UUID (UUIDv4/v7 recommended) for ledger tracking and optional CRL revocation indexing"
     },
     "edition": {
       "type": "string",
       "enum": ["pro", "team", "cloud"],
-      "description": "授权目标版本层级（Community 无需许可证）"
+      "description": "Target licensed edition tier (Community requires no license)"
     },
     "holder": {
       "type": "object",
@@ -406,17 +406,17 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
       "type": "integer",
       "minimum": 1,
       "maximum": 100000,
-      "description": "授权席位数；Pro 买断固定为 1（允许单人名下个人设备使用）；Team 为组织有效席位"
+      "description": "Licensed seat count; fixed to 1 for Pro perpetual (permits personal multi-device use by one individual); active org seats for Team"
     },
     "issued_at": {
       "type": "string",
       "format": "date-time",
-      "description": "签发时间（RFC 3339 UTC）"
+      "description": "Issuance timestamp (RFC 3339 UTC)"
     },
     "expires_at": {
       "type": ["string", "null"],
       "format": "date-time",
-      "description": "到期时间（RFC 3339 UTC）；Pro 永久买断必须为 null；Team/Cloud 订阅填写当期截止时间"
+      "description": "Expiration timestamp (RFC 3339 UTC); must be null for Pro perpetual licenses; current term end for Team/Cloud subscriptions"
     },
     "allowed_features": {
       "type": "array",
@@ -424,20 +424,20 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
         "type": "string",
         "pattern": "^(pro|team|cloud)\\.([a-z0-9_.]+|\\*)$"
       },
-      "description": "显式授权的 CommercialFeature 特征码或层级通配符（如 pro.*）"
+      "description": "Explicitly entitled CommercialFeature codes or tier wildcards (e.g., pro.*)"
     },
     "major_version_cap": {
       "type": ["integer", "null"],
       "minimum": 1,
-      "description": "Pro 买断永久有效的大版本上限（如 1 表示覆盖全部 v1.x.y）；活跃订阅可为 null"
+      "description": "Perpetual major-version ceiling for Pro licenses (e.g., 1 covers all v1.x.y releases); may be null for active subscriptions"
     }
   }
 }
 ```
 
-#### 典型载荷示例
+#### Representative Payload Examples
 
-**示例 A — Pro 一次性买断 License（永久有效，锁定 `v1.x` 大版本）**：
+**Example A — Pro One-Time Perpetual License (Permanent, Capped at Major Version `v1.x`)**:
 
 ```json
 {
@@ -462,7 +462,7 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
 }
 ```
 
-**示例 B — Team 团队订阅 License（15 席位，年付周期 + 14 天宽限期）**：
+**Example B — Team Subscription License (15 Seats, Annual Term + 14-Day Grace Period)**:
 
 ```json
 {
@@ -484,43 +484,43 @@ SAHASRA-LIC-V1.<key_id>.<payload_b64>.<sig_b64>
 }
 ```
 
-### 3.3 零 IO 本地验签流水线（`sahasra-core::commercial`）
+### 3.3 Zero-IO Local Verification Pipeline (`sahasra-core::commercial`)
 
-整个验证过程在 `sahasra-core` 内以纯函数实现（依赖 `ed25519-dalek` 与 `base64`，零文件/网络 IO），单次验签耗时微秒级：
+The entire verification pipeline is implemented as pure functions inside `sahasra-core` (relying only on `ed25519-dalek` and `base64`, with zero file or network IO), completing in microseconds:
 
-1. **格式解析与限长防御**：提取有效单行，按 `.` 精确拆分为 4 段；验证前缀等于 `SAHASRA-LIC-V1` 且 `payload_b64.len() <= 24_576`。
-2. **公钥表查表**：按 `key_id` 查找静态内置 `TRUSTED_PUBLIC_KEYS`；若不存在返回 `LicenseError::UnknownKeyId`，若公钥状态为 `Revoked` 返回 `LicenseError::KeyRevoked`。
-3. **Ed25519 密码学验签**：解码 64 字节 `<sig_b64>`，使用 `ed25519_dalek::VerifyingKey::verify_strict`（强制严格抗延展性校验）验证 `signing_input`；失败立即拒绝（`LicenseError::InvalidSignature`）。
-4. **结构化反序列化与不变量检查**：Base64url 解码 `<payload_b64>` 为 `LicenseClaims`，校验 `seats >= 1`、非空 `holder.email`、`edition == Pro` 时 `expires_at.is_none()`（或符合试用/促销约束）。
-5. **可选离线 CRL 检查**：比对 `license_id` 是否命中内置或本地签名吊销列表；命中则返回 `LicenseError::Revoked`。
-6. **大版本窗口与订阅有效期裁决**：
-   - 检查 `major_version_cap`：若 `Some(cap)` 且 `current_major > cap`，返回 `LicenseStatus::MajorVersionUpgradeRequired { licensed_major: cap, current_major }`（不破坏用户回退旧版永久使用权）。
-   - 检查 `expires_at`（相对于 `now_utc` 及 SQLite 单调时间水位 `last_seen_utc`）：
+1. **Format Parsing & Length Defense**: Extract the active single-line token and split strictly into 4 segments on `.`; verify that the prefix equals `SAHASRA-LIC-V1` and `payload_b64.len() <= 24_576`.
+2. **Public Key Ring Lookup**: Look up `key_id` in the statically embedded `TRUSTED_PUBLIC_KEYS` ring; return `LicenseError::UnknownKeyId` if absent, or `LicenseError::KeyRevoked` if the key status is `Revoked`.
+3. **Ed25519 Cryptographic Verification**: Decode the 64-byte `<sig_b64>` and verify `signing_input` using `ed25519_dalek::VerifyingKey::verify_strict` (enforcing strict malleability resistance); reject immediately with `LicenseError::InvalidSignature` on failure.
+4. **Structured Deserialization & Invariant Checks**: Base64url-decode `<payload_b64>` into `LicenseClaims`, validating `seats >= 1`, non-empty `holder.email`, and—when `edition == Pro`—confirming `expires_at.is_none()` (or conformance with trial/promotional rules).
+5. **Optional Offline CRL Check**: Check whether `license_id` matches the embedded or locally supplied signed revocation list; return `LicenseError::Revoked` on match.
+6. **Major-Version Window & Subscription Validity Adjudication**:
+   - Check `major_version_cap`: if `Some(cap)` and `current_major > cap`, return `LicenseStatus::MajorVersionUpgradeRequired { licensed_major: cap, current_major }` (preserving the user's perpetual right to run the previously licensed major version).
+   - Check `expires_at` (relative to `now_utc` and the SQLite monotonic clock watermark `last_seen_utc`):
      - `now <= expires_at` -> `LicenseStatus::Active`
-     - `expires_at < now <= expires_at + 14 days` -> `LicenseStatus::GracePeriod { remaining_days }`（Team/Cloud 仍可正常执行并持续预警）
-     - `now > expires_at + 14 days` -> `LicenseStatus::Expired`（平滑降级至 `Community`）。
+     - `expires_at < now <= expires_at + 14 days` -> `LicenseStatus::GracePeriod { remaining_days }` (Team/Cloud remains fully operational while emitting persistent renewal warnings)
+     - `now > expires_at + 14 days` -> `LicenseStatus::Expired` (gracefully degrades to `Community`).
 
-### 3.4 密钥生命周期、轮换、可选 CRL 与到期治理
+### 3.4 Key Lifecycle, Rotation, Optional CRL & Expiration Governance
 
-| 治理机制 | 具体工程设计 | 离线容错与用户体验保证 |
+| Governance Mechanism | Concrete Engineering Design | Offline Fault Tolerance & UX Guarantee |
 | :--- | :--- | :--- |
-| **多公钥表与年度轮换** | 商业发行版内嵌 `TRUSTED_PUBLIC_KEYS` 表，包含 `key_id`、`ed25519_pubkey: [u8; 32]`、`status: Active \| VerifyOnly \| Revoked`。每年轮换新签发私钥（如 `k2026a -> k2027a`），旧公钥转入 `VerifyOnly` 持续保留。 | 已售出的所有旧年 Pro 买断 Key 无需换码，永久有效；私钥泄露时仅将泄露 `key_id` 置为 `Revoked` 并向合法购买者自动补发新 Key。 |
-| **签名离线吊销列表（Optional CRL）** | 仅用于极端欺诈拒付或私钥事故。发行包可内嵌轻量 SHA-256 前缀吊销列表；Team 自托管环境允许管理员按需导入由独立 `crl-signing-key` 签名的 `sahasra-crl.json` 离线文件。 | **严格 Fail-Open**：无网络或未配置外部 CRL 时不影响离线验签；严禁因连不上吊销服务器而阻断离线客户。 |
-| **Pro 永久买断与 `major_version_cap`** | Pro 买断 `expires_at = null`，购买 `v1.x` 获得 `major_version_cap = 1`。`v1.0.0` 到 `v1.99.x` 全部补丁与次版本更新免费且永久离线有效。发布 `v2.0.0` 时老用户可自由留在 `v1.x`，或享老客折扣升级获取 `major_version_cap = 2` 新 Key。 | 真正兑现“买断制”承诺，彻底消除订阅疲劳与强制勒索升级担忧。 |
-| **Team 14 天宽限期（Grace Period）** | Team 订阅到期后自动进入 **14 天完整可用宽限期**，CLI/Desk/日志及管理员通知持续提示续约；14 天结束后自动平滑回退至 Community 核心能力集。 | 杜绝因财务审批延迟或外币信用卡过期导致线上 CI/QA 流水线半夜宕机；历史配置、Enclave 与审计库零损失。 |
-| **离线时钟回拨防护** | `sahasra-vault` 在 `state.db` 中维护单调递增的 `last_monotonic_utc` 水位（仅单向推进）。若检测到系统时钟大幅早于 `issued_at - 24h` 或明显早于历史水位超过 `48h`，记录 `ClockSkewDetected` 警告并要求校准时钟。 | 容忍正常的时区切换、休眠唤醒与 NTP 校时漂移，绝不误伤经常跨时区飞行的开发者。 |
+| **Multi-Key Ring & Annual Rotation** | Commercial builds embed `TRUSTED_PUBLIC_KEYS` containing `key_id`, `ed25519_pubkey: [u8; 32]`, and `status: Active \| VerifyOnly \| Revoked`. A new signing key is rotated annually (e.g., `k2026a -> k2027a`), while older public keys remain indefinitely as `VerifyOnly`. | Existing Pro perpetual keys issued in prior years never require replacement and remain permanently valid; if a private key is ever compromised, only its `key_id` is marked `Revoked` and legitimate buyers automatically receive replacement keys. |
+| **Signed Offline Revocation List (Optional CRL)** | Reserved strictly for extreme fraud/chargebacks or key-compromise incidents. Releases may embed a lightweight SHA-256 prefix revocation list; self-hosted Team administrators may optionally import an offline `sahasra-crl.json` signed by an independent `crl-signing-key`. | **Strictly Fail-Open**: Missing network access or an unconfigured external CRL never disrupts offline verification; offline customers are never blocked by unreachable revocation servers. |
+| **Pro Perpetual Purchase & `major_version_cap`** | Pro perpetual licenses carry `expires_at = null`; purchasing `v1.x` grants `major_version_cap = 1`. Every patch and minor update from `v1.0.0` through `v1.99.x` is free and permanently valid offline. When `v2.0.0` ships, existing holders may stay on `v1.x` forever or upgrade at a loyalty discount to receive a new `major_version_cap = 2` key. | Genuinely honors the perpetual-license promise, eliminating subscription fatigue and forced-upgrade anxiety. |
+| **Team 14-Day Grace Period** | Upon expiration, Team subscriptions automatically enter a **14-day fully functional grace period** with continuous renewal notices across CLI, Desk, logs, and admin alerts; after 14 days, the system smoothly falls back to the Community core capability set. | Prevents finance-approval delays or expired corporate cards from breaking production CI/QA pipelines overnight, with zero loss of historical configs, Enclaves, or audit databases. |
+| **Offline Clock-Rollback Protection** | `sahasra-vault` maintains a monotonically advancing `last_monotonic_utc` watermark in `state.db` (advancing forward only). If the host clock falls substantially earlier than `issued_at - 24h` or lags behind the recorded watermark by more than `48h`, a `ClockSkewDetected` warning is logged requesting clock calibration. | Tolerates normal timezone changes, sleep/wake cycles, and NTP drift without falsely penalizing developers traveling across time zones. |
 
-### 3.5 CLI 与控制面授权体验规范
+### 3.5 CLI & Control-Plane Licensing Experience Specification
 
-#### 1. License 存储与加载优先级
+#### 1. License Storage & Load Precedence
 
-按以下优先级加载授权信息（无网络依赖）：
-1. 环境变量 **`SAHASRA_LICENSE_KEY`**（直接传入单行 Key，最适合 CI/CD、Docker/Kubernetes Secret 挂载）；
-2. 环境变量 **`SAHASRA_LICENSE_FILE`**（指定 `.lic` 文件路径）；
-3. 默认本地文件 **`~/.sahasra/license.lic`**（文件权限强制 `0600`）；
-4. 以上均不存在时，默认进入 **`Edition::Community`**（零警告、零干扰）。
+License material is loaded in the following precedence order (zero network dependency):
+1. Environment variable **`SAHASRA_LICENSE_KEY`** (inline single-line key; ideal for CI/CD and Docker/Kubernetes secret mounts);
+2. Environment variable **`SAHASRA_LICENSE_FILE`** (explicit path to a `.lic` file);
+3. Default local file **`~/.sahasra/license.lic`** (permissions enforced at `0600`);
+4. When none of the above are present, defaults silently to **`Edition::Community`** (zero warnings, zero friction).
 
-#### 2. `sahasra license` CLI 子命令规范
+#### 2. `sahasra license` CLI Subcommand Specification
 
 ```sh
 sahasra license status [--json]
@@ -529,7 +529,7 @@ sahasra license activate <KEY_OR_FILE | --stdin> [--json]
 sahasra license deactivate [--json]
 ```
 
-**`sahasra license status` 标准输出示例**：
+**Standard output example for `sahasra license status`**:
 
 ```text
 Sahasra License Status (offline verified)
@@ -548,20 +548,20 @@ Sahasra License Status (offline verified)
     - pro.templates.library
 ```
 
-**`sahasra license activate` 行为约定**：
-- 先调用 `sahasra-core::commercial::verify_license_key` 完成离线验签；验签失败时原样保留既有配置并打印精确失败原因（如 `InvalidSignature` / `MajorVersionUpgradeRequired`）。
-- 验签通过后以 `0600` 权限原子写入 `~/.sahasra/license.lic`（写临时文件 + `fsync` + `rename`）。
-- 若 `sahasrad` 正在运行，通过 UDS 调用 `POST /v1/license/reload` 热刷新内存中的 `EntitlementContext`，**正在执行的 Swarm 与 Hand 零重启即刻生效**。
+**Behavioral contract for `sahasra license activate`**:
+- First invokes `sahasra-core::commercial::verify_license_key` to perform offline cryptographic verification; if verification fails, existing configuration is preserved untouched and the exact failure reason (e.g., `InvalidSignature` / `MajorVersionUpgradeRequired`) is printed.
+- On success, atomically writes `~/.sahasra/license.lic` with `0600` permissions (write temp file + `fsync` + `rename`).
+- If `sahasrad` is running, sends `POST /v1/license/reload` over UDS to hot-reload the in-memory `EntitlementContext`—**taking effect immediately with zero restarts for active Swarms and Hands**.
 
-#### 3. 受限特性错误契约（`LicenseRequired`）
+#### 3. Restricted Feature Error Contract (`LicenseRequired`)
 
-在全栈四端统一暴露结构化错误，确保人类开发者与外部 Agent 均能清晰理解并安全处理：
+A unified structured error is exposed across all four layers of the stack so both human developers and external Agents can understand and handle gated features safely:
 
-- **Rust 领域错误（`sahasra-core`）**：
+- **Rust Domain Error (`sahasra-core`)**:
   ```rust
   #[derive(Debug, thiserror::Error)]
   pub enum SahasraError {
-      // ... 既有错误变体 ...
+      // ... existing error variants ...
       #[error("feature '{feature_code}' requires Sahasra {required_edition} (current: {current_edition})")]
       LicenseRequired {
           feature: CommercialFeature,
@@ -574,17 +574,17 @@ Sahasra License Status (offline verified)
       },
   }
   ```
-- **CLI 退出码与本地化提示**：
-  - 退出码固定为 **`8`（`EXIT_LICENSE_REQUIRED`）**，顺延 `DOC-05` §2.1 定义的 `0..=7` 退出码序列，不与任何既有错误码冲突。
-  - 终端输出示例：
+- **CLI Exit Code & Localized Prompt**:
+  - Exit code is fixed at **`8` (`EXIT_LICENSE_REQUIRED`)**, extending the `0..=7` exit-code sequence defined in `DOC-05` §2.1 without colliding with any existing code.
+  - Terminal output example:
     ```text
-    error[LICENSE_REQUIRED]: 高级网络审计回放 (pro.net.audit_replay) 需要 Sahasra Pro 授权（当前版本：Community）。
-      原因     : 未检测到有效的 Pro/Team 离线许可证
-      社区替代 : 你仍可使用 `sahasra net audit list` 免费查询本地 SQLite 网络审计日志
-      升级与激活: https://sahasra.dev/pricing  |  已有许可证请运行: sahasra license activate <file.lic>
+    error[LICENSE_REQUIRED]: Advanced Network Audit Replay (pro.net.audit_replay) requires a Sahasra Pro license (current edition: Community).
+      Reason               : No valid Pro/Team offline license detected
+      Community alternative: You can still query local SQLite network audit logs for free with `sahasra net audit list`
+      Upgrade & activate   : https://sahasra.dev/pricing  |  Already licensed? Run: sahasra license activate <file.lic>
     ```
-- **REST API（UDS / HTTP `/v1`）**：
-  返回 HTTP **`402 Payment Required`** 与统一 JSON Envelope：
+- **REST API (UDS / HTTP `/v1`)**:
+  Returns HTTP **`402 Payment Required`** with the standard JSON envelope:
   ```json
   {
     "ok": false,
@@ -609,18 +609,18 @@ Sahasra License Status (offline verified)
     }
   }
   ```
-- **MCP Server（`rmcp`）**：
-  返回 `isError: true`，`code: "LICENSE_REQUIRED"`，`retryable: false`，并在 `suggested_action` 中明确指示外部 Agent **不要循环重试**，应向人类用户转达所需授权或改用社区版免费能力。
-- **Desktop Control Deck（`apps/sahasra-desk`）**：
-  对于 Pro/Team 专属面板或高级按钮，以克制标签（`Pro` / `Team`）标识；点击时弹出轻量化本地说明抽屉（含离线 `.lic` 拖拽激活区与功能对比），不中断后台任务流。
+- **MCP Server (`rmcp`)**:
+  Returns `isError: true`, `code: "LICENSE_REQUIRED"`, `retryable: false`, and explicitly instructs the external Agent via `suggested_action` **not to retry in a loop**, but instead to relay the license requirement to the human operator or fall back to the free Community capability.
+- **Desktop Control Deck (`apps/sahasra-desk`)**:
+  Pro/Team-exclusive panels and advanced controls carry restrained badges (`Pro` / `Team`). Clicking one opens a lightweight local info drawer (including an offline `.lic` drag-and-drop activation dropzone and feature comparison) without disrupting running background workloads.
 
 ---
 
-## 4. 开源 Core 与私有 `sahasra-ee` 仓库集成架构
+## 4. Open-Source Core & Private `sahasra-ee` Repository Integration Architecture
 
-### 4.1 双仓组合编译与发行流水线全景图
+### 4.1 Dual-Repository Composed Build & Release Pipeline Overview
 
-Sahasra 坚决放弃“维护一套私有 Fork 定期 Merge 上游”的高摩擦模式，改为**单向依赖的 Trait 注入组合编译架构**：
+Sahasra explicitly rejects the high-friction model of maintaining a private fork with periodic upstream merges, adopting instead a **one-way-dependency trait-injection composed build architecture**:
 
 ```mermaid
 flowchart TD
@@ -675,15 +675,15 @@ flowchart TD
     GATE -->|"Verified OSS Baseline"| REL_TEAM
 ```
 
-### 4.2 后端 Trait 注入与 `DaemonBuilder` 零 Fork 组装模式
+### 4.2 Backend Trait Injection & Zero-Fork `DaemonBuilder` Assembly Pattern
 
-为了实现开源版与商业版共享同一套控制平面内核，`crates/sahasrad` 内部划分为：
-- **`sahasrad` library (`src/lib.rs`)**：暴露 `DaemonBuilder`，接受 `ExtensionRegistry` 与 `EntitlementResolver` 注入；内部所有路由（UDS/HTTP/WS/MCP）与调度器仅面向 `Arc<dyn AuthProvider>`、`Arc<dyn AuditSink>`、`Arc<dyn PolicyEnforcementHook>`、`Arc<dyn OverflowScheduler>` 编程。
-- **公开仓 `sahasrad` binary (`src/main.rs`)**：约 30 行极薄启动入口，直接注入 4 个开源默认实现与 `Edition::Community` 上下文，零闭源代码引用。
-- **私有仓 `sahasrad-ee` binary (`sahasra-ee/crates/sahasrad-ee/src/main.rs`)**：以 Cargo 固定 tag 依赖公开 `sahasrad` library，读取离线 Ed25519 License 后，通过 `DaemonBuilder` 注入对应的 Pro / Team / Cloud 商业 Trait 实现。
+So that the open-source and commercial editions share the exact same control-plane core, `crates/sahasrad` is split internally as follows:
+- **`sahasrad` library (`src/lib.rs`)**: Exposes `DaemonBuilder`, accepting injected `ExtensionRegistry` and `EntitlementResolver` instances; every internal route (UDS/HTTP/WS/MCP) and scheduler programs strictly against `Arc<dyn AuthProvider>`, `Arc<dyn AuditSink>`, `Arc<dyn PolicyEnforcementHook>`, and `Arc<dyn OverflowScheduler>`.
+- **Public-repo `sahasrad` binary (`src/main.rs`)**: A razor-thin ~30-line entry point that wires the 4 open-source default implementations and `Edition::Community` context with zero closed-source references.
+- **Private-repo `sahasrad-ee` binary (`sahasra-ee/crates/sahasrad-ee/src/main.rs`)**: Depends on the public `sahasrad` library at a pinned Cargo tag, verifies the offline Ed25519 license, and injects the corresponding Pro / Team / Cloud commercial trait implementations into `DaemonBuilder`.
 
 ```rust
-// 公开仓 crates/sahasrad/src/main.rs（示意：纯开源默认装配）
+// Public repo crates/sahasrad/src/main.rs (illustrative: pure OSS default assembly)
 let extensions = ExtensionRegistry::community_defaults(&state_db);
 DaemonBuilder::new(config)
     .with_extensions(extensions)
@@ -691,7 +691,7 @@ DaemonBuilder::new(config)
     .run()
     .await?;
 
-// 私有仓 sahasra-ee/crates/sahasrad-ee/src/main.rs（示意：组合注入商业插件）
+// Private repo sahasra-ee/crates/sahasrad-ee/src/main.rs (illustrative: composed commercial plugin injection)
 let entitlements = load_and_verify_offline_license(&config, TRUSTED_PUBLIC_KEYS)?;
 let extensions = build_ee_extensions(&config, &state_db, &entitlements)?;
 DaemonBuilder::new(config)
@@ -701,63 +701,63 @@ DaemonBuilder::new(config)
     .await?;
 ```
 
-### 4.3 `apps/sahasra-desk` 前端插件槽位隔离策略
+### 4.3 `apps/sahasra-desk` Frontend Plugin Slot Isolation Strategy
 
-开源版与 Pro/Team 桌面端同样遵循物理隔离，避免在开源 React 代码里写满 `if (isPro)` 商业分支：
+The open-source and Pro/Team desktop applications follow the same physical isolation discipline, avoiding open-source React code cluttered with `if (isPro)` commercial branches:
 
-- 公开仓 `apps/sahasra-desk/src/extensions/slots.ts` 定义轻量只读扩展接口 `DeskExtensionModule`（含 `gridToolbarWidgets`、`auditReplayPanels`、`syncProControls`、`licenseSettingsTab`）。
-- 开源构建默认加载空模块 `emptyDeskExtensions`，编译产物不含任何商业 UI 代码或推销弹窗。
-- 私有仓 `sahasra-ee/apps/desk-pro` 通过 Vite 构建别名（`@sahasra/desk-ext`）在打包 Pro/Team 桌面端时静态挂载高级 Swarm Grid 编排组件、审计回放时间轴与团队审批抽屉。
+- The public repo defines a lightweight, read-only extension contract `DeskExtensionModule` in `apps/sahasra-desk/src/extensions/slots.ts` (containing `gridToolbarWidgets`, `auditReplayPanels`, `syncProControls`, and `licenseSettingsTab`).
+- Open-source builds load an empty module `emptyDeskExtensions` by default, so compiled OSS artifacts contain zero commercial UI code or upsell popups.
+- The private repo `sahasra-ee/apps/desk-pro` statically mounts advanced Swarm Grid orchestration widgets, audit replay timelines, and team approval drawers via a Vite build alias (`@sahasra/desk-ext`) when packaging Pro/Team desktop builds.
 
-### 4.4 三大发行物构建、代码签名与合规门禁矩阵
+### 4.4 Release Artifact Build, Code Signing & Compliance Gate Matrix
 
-| 发行通道 | 构建来源仓 | 产物形态 | 签名与公证策略 | 许可证与合规门禁 |
+| Release Channel | Source Repository | Artifact Format | Signing & Notarization Strategy | License & Compliance Gate |
 | :--- | :--- | :--- | :--- | :--- |
-| **Community（开源版）** | `EazyLee30/sahasra`（公开 CI） | `sahasra` / `sahasrad` 静态二进制、Homebrew Formula、Crates.io、OSS `sahasra-desk` | GitHub Release SHA256 校验和 + SLSA Provenance | `Apache-2.0` 全仓；`cargo-deny` 强拦截 AGPL/GPL；零内置商业公钥依赖 |
-| **Pro（桌面商业版）** | `EazyLee30/sahasra-ee`（私有 CI） | macOS 签名 `.dmg`（`arm64` / 后期 Universal）、Windows 签名 `.msi`、Linux AppImage/deb | macOS Apple Developer ID Application 签名 + Apple Notarization + Staple；Windows EV/Trusted Signing | 继承公开仓 `cargo-deny` 门禁；内嵌只读 Ed25519 公钥表；严禁打包 Lightpanda / CfT |
-| **Team / Cloud（服务端）** | `EazyLee30/sahasra-ee`（私有 CI） | `sahasra-team-server` & `sahasra-cloud-gateway` 多架构 OCI 镜像（`linux/amd64`, `linux/arm64`）+ Helm Chart | Sigstore `cosign` 无密钥/KMS 镜像签名 + SBOM（CycloneDX）随版本发布 | 仅运行宽松许可引擎（Chromium / Obscura / Moli）；支持自托管离线部署与签名 CRL |
+| **Community (Open-Source)** | `EazyLee30/sahasra` (Public CI) | `sahasra` / `sahasrad` static binaries, Homebrew Formula, Crates.io, OSS `Sahasra Desk` | GitHub Release SHA256 checksums + SLSA Provenance | Full-repo `Apache-2.0`; `cargo-deny` hard-blocks AGPL/GPL; zero embedded commercial public-key dependency |
+| **Pro (Commercial Desktop)** | `EazyLee30/sahasra-ee` (Private CI) | Signed macOS `.dmg` (`arm64` / later Universal), signed Windows `.msi`, Linux AppImage/deb | macOS Apple Developer ID Application signing + Apple Notarization + Staple; Windows EV/Trusted Signing | Inherits public-repo `cargo-deny` gate; embeds read-only Ed25519 public-key ring; never bundles Lightpanda or CfT |
+| **Team / Cloud (Server)** | `EazyLee30/sahasra-ee` (Private CI) | `sahasra-team-server` & `sahasra-cloud-gateway` multi-arch OCI images (`linux/amd64`, `linux/arm64`) + Helm Chart | Sigstore `cosign` keyless/KMS image signing + CycloneDX SBOM published per release | Runs permissive-license engines only (Chromium / Obscura / Moli); supports air-gapped self-hosted deployments and signed CRLs |
 
 ---
 
-## 5. Cloud (Hybrid) 透明溢出与远程 Live Takeover 架构设计
+## 5. Cloud (Hybrid) Transparent Overflow & Remote Live Takeover Architecture
 
-### 5.1 统一契约与三种 `overflow_mode`
+### 5.1 Unified Contract & Three `overflow_mode` Values
 
-Sahasra Cloud 的核心差异化在于**拒绝强迫用户把工作流重构成两套代码**：本地调通的 `enclave.toml` 与 `swarm-dag.toml`（`schema_version = 1`）保持 100% 向前兼容，只需按需声明 `[cloud]` 溢出策略即可从单机无缝弹性扩展至混合云。
+Sahasra Cloud's core differentiator is **refusing to force users to rewrite workflows into two separate codebases**: locally validated `enclave.toml` and `swarm-dag.toml` files (`schema_version = 1`) remain 100% forward-compatible—users simply declare an optional `[cloud]` overflow policy to scale seamlessly from a single host to a hybrid cloud.
 
-#### `enclave.toml` 与 `swarm-dag.toml` 混合云扩展段（完全兼容现有 Schema）
+#### Hybrid Cloud Extension Section for `enclave.toml` & `swarm-dag.toml` (Fully Schema-Compatible)
 
 ```toml
-# enclave.toml 或 swarm-dag.toml 中的可选 [cloud] 段
+# Optional [cloud] section in enclave.toml or swarm-dag.toml
 [cloud]
-# 溢出路由模式：
-# - "local_only"        : 仅在本机执行（所有版本默认；未配置 [cloud] 时等价于此模式）
-# - "cloud_on_pressure" : 优先本机零延迟执行；当本地 RAM Governor 触发 Pressure/Critical 或并发满槽时透明溢出至云端
-# - "cloud_only"        : 全部 Hand 直接调度至云端托管池（适合 CI/CD、无人值守或低配终端）
+# Overflow routing mode:
+# - "local_only"        : Execute strictly on the local host (default in all editions; equivalent to omitting [cloud])
+# - "cloud_on_pressure" : Prefer zero-latency local execution; transparently overflow to the cloud when local RAM Governor hits Pressure/Critical or concurrency slots are full
+# - "cloud_only"        : Schedule all Hands directly on the managed cloud pool (ideal for CI/CD, unattended jobs, or low-spec endpoints)
 overflow_mode = "cloud_on_pressure"
 
-# 目标云端区域（用于就近降低 RTT 或满足数据驻留要求）
+# Target cloud region (for lower RTT or data-residency compliance)
 region = "us-west-2"
 
-# 云端会话状态水合模式：
-# - "ephemeral"             : 每次溢出使用干净临时 Profile（最安全，默认）
-# - "portable_cookies_only" : 仅通过 E2EE 信道同步 PortableSessionState（Cookies + localStorage）
+# Cloud session-state hydration mode:
+# - "ephemeral"             : Boot a clean temporary Profile for every overflow Hand (safest, default)
+# - "portable_cookies_only" : Synchronize only PortableSessionState (Cookies + localStorage) over an E2EE channel
 sync_profile_mode = "ephemeral"
 
-# 单次 Swarm / DAG 的云端硬费用上限（美元），触及后优雅保存检查点并终止云端实例
+# Hard per-Swarm / per-DAG cloud cost cap (USD); checkpoints gracefully and terminates cloud instances once reached
 max_cost_usd = 5.00
 
-# 强制要求远程 Live Takeover 走端到端加密（默认 true，不可被远端静默降级）
+# Require end-to-end encryption for remote Live Takeover (default true; cannot be silently downgraded by the remote peer)
 require_e2ee_takeover = true
 ```
 
 > [!WARNING]
-> **高敏本地边界硬锁（Local-Only Security Invariant）**
-> 凡标记为 `policy.mode = "human_only"` 或 `network.strict_isolation = true` 且未显式声明 `allow_cloud_overflow = true` 的 Enclave，**`OverflowScheduler` 与 `PolicyEnforcementHook` 在架构层绝对禁止其溢出至任何云端节点**，防止个人银行、内网生产台或本机 Keychain 凭据在无意识状态下离开宿主机。
+> **Local-Only Security Invariant for High-Sensitivity Enclaves**
+> Any Enclave configured with `policy.mode = "human_only"` or `network.strict_isolation = true` without an explicit `allow_cloud_overflow = true` opt-in is **architecturally barred from overflowing to any cloud node by both `OverflowScheduler` and `PolicyEnforcementHook`**. This prevents personal banking sessions, internal production consoles, or host Keychain credentials from ever leaving the local machine inadvertently.
 
-### 5.2 RAM Governor 与 `OverflowScheduler` 透明溢出协同机制
+### 5.2 RAM Governor & `OverflowScheduler` Transparent Overflow Coordination
 
-当本地 `RAM Governor`（详见 `DOC-02` §4.2）监控到宿主机进入 `Pressure (70%–85%)` / `Critical (85%–95%)` 水位，或本地 Tokio `Semaphore` 并发槽位已满且任务配置了 `overflow_mode = "cloud_on_pressure"` 时，触发透明溢出流水线：
+When the local `RAM Governor` (see `DOC-02` §4.2) observes that the host has entered the `Pressure (70%–85%)` or `Critical (85%–95%)` watermark, or when local Tokio `Semaphore` concurrency slots are saturated and the workload specifies `overflow_mode = "cloud_on_pressure"`, the transparent overflow pipeline engages:
 
 ```mermaid
 sequenceDiagram
@@ -798,79 +798,79 @@ sequenceDiagram
     Daemon-->>Agent: Resumed with fresh @h7:* handles
 ```
 
-#### 协议透明性与句柄一致性契约
+#### Protocol Transparency & Handle Consistency Contract
 
-1. **统一短句柄空间（`@hN:eM` 零感知）**：
-   - 本地 `sahasrad` 始终是唯一的控制平面真相源（Single Control Plane）。远端云端 Hand 被映射为本地单调递增的逻辑短号（如 `h7`），其页面元素仍遵循完全一致的 `@h7:e14` 与 `snapshot_rev` 防陈旧机制。
-   - Claude Code、Codex、OpenClaw、`sahasra top` 与 `sahasra-desk` **零代码改动即可透明操控本地与云端混合 Hand**；仅在元信息字段新增 `placement: { kind: "local" | "cloud", region, rtt_ms }` 以便清晰观测。
-2. **远程计算前置压缩（Edge AXTree Compression）**：
-   - AXTree 裁剪、短句柄分配与 `--diff` 增量计算直接在云端 Worker 侧完成，回传给本地 `sahasrad` 的是已经极致压缩的增量语义文本而非原始 MB 级 DOM，既省带宽又保持低延迟。
-3. **云端隔离底座与引擎合规**：
-   - 每个云端 Hand 运行在强隔离的微虚机/安全容器（Firecracker / Kata Containers + 独立 Linux Network Namespace L3 策略）中，任务结束后立即销毁临时卷，杜绝跨租户 Cookie 或内存残留。
-   - 云端引擎池默认仅部署宽松开源协议的 **Chromium（`Full`）** 与 **Obscura / Moli（`Eco`）**，严格遵守 `ADR-008` 对 `AGPL-3.0-only` 的合规边界。
+1. **Unified Short-Handle Namespace (Zero-Awareness `@hN:eM`)**:
+   - Local `sahasrad` remains the single source of truth for the control plane (Single Control Plane). Remote cloud Hands are mapped to monotonically assigned local logical short IDs (such as `h7`), and their page elements obey the exact same `@h7:e14` syntax and `snapshot_rev` staleness protection.
+   - Claude Code, Codex, OpenClaw, `sahasra top`, and `Sahasra Desk` (`sahasra-desk`) **drive mixed local and cloud Hands with zero code changes**; metadata simply adds `placement: { kind: "local" | "cloud", region, rtt_ms }` for clear observability.
+2. **Edge AXTree Compression**:
+   - AXTree pruning, short-handle assignment, and `--diff` delta computation execute directly on the cloud Worker. What travels back to local `sahasrad` is ultra-compact semantic delta text rather than raw megabyte-scale DOMs, saving bandwidth while preserving low latency.
+3. **Cloud Isolation Substrate & Engine Compliance**:
+   - Every cloud Hand runs inside a strongly isolated microVM or hardened container (Firecracker / Kata Containers + dedicated Linux Network Namespace L3 policy), whose ephemeral volume is destroyed immediately upon completion to eliminate any risk of cross-tenant cookie or memory residue.
+   - The cloud engine pool deploys only permissively licensed engines by default—**Chromium (`Full`)** and **Obscura / Moli (`Eco`)**—strictly honoring `ADR-008`'s compliance boundary for `AGPL-3.0-only`.
 
-### 5.3 端到端加密（E2EE）的远程 CDP Screencast Live Takeover
+### 5.3 End-to-End Encrypted (E2EE) Remote CDP Screencast Live Takeover
 
-当云端 Hand 命中 `supervised` 规则（如登录、MFA、关键业务确认）或操作员在本地 `sahasra-desk` 中点击对应云端卡片按下 `1`–`9` 接管时：
+When a cloud Hand hits a `supervised` policy rule (such as sign-in, MFA, or high-impact confirmation) or an operator clicks its cloud card in local `Sahasra Desk` and presses `1`–`9` to take over:
 
-1. **零信任中继密钥协商**：
-   - 本地 `sahasra-desk`（经本地 `sahasrad` 签发临时会话凭证）与目标云端 Worker 直接执行 **X25519 临时椭圆曲线密钥交换（Ephemeral ECDH）**，派生会话对称密钥，使用 **XChaCha20-Poly1305（AEAD）** 对每一帧 Screencast 图像载荷及每一条人类键鼠输入指令做端到端加密。
-   - Cloud Relay Gateway 仅能看到加密外层路由信封（`remote_hand_id`, `seq`, `frame_len`），**无法解密屏幕内容，也无法窃取人类在 Takeover 期间输入的账号密码与二次验证码**。
-2. **自适应码率与弱网背压**：
-   - 复用 `DOC-05` §4.3 的 `/v1/hands/{id}/stream` 帧协议与背压确认（`screencast.ack`、`max_in_flight = 2`）。
-   - 缩略宫格态自动限频至 `2–4 FPS`（低质量 WebP/JPEG，单路控制在 ~40–80 KB/s）；进入焦点 `Takeover` 后提升至 `15–24 FPS`，遇公网抖动自动降质保流畅而非堆积延迟帧。
-3. **诚实延迟披露**：
-   - 相比本地回环（`DOC-04` `BG-05` 目标 `Input_RTT P95 <= 120ms`），远程 Live Takeover 受跨城公网 RTT 物理约束（通常额外增加 `40–150ms`）。Control Deck 卡片与顶部状态栏固定标注 `CLOUD · <region> · <rtt>ms`，让用户对本地与云端手感差异保持透明预期。
+1. **Zero-Trust Relay Key Agreement**:
+   - Local `sahasra-desk` (using an ephemeral session credential issued by local `sahasrad`) performs a direct **X25519 Ephemeral Elliptic-Curve Diffie-Hellman (Ephemeral ECDH)** key exchange with the target cloud Worker, deriving a session symmetric key to end-to-end encrypt every Screencast image frame and every human keyboard/mouse input event with **XChaCha20-Poly1305 (AEAD)**.
+   - The Cloud Relay Gateway sees only the outer routing envelope (`remote_hand_id`, `seq`, `frame_len`); it **cannot decrypt screen pixels and cannot intercept credentials or 2FA codes entered by the operator during Takeover**.
+2. **Adaptive Bitrate & Weak-Network Backpressure**:
+   - Reuses the `/v1/hands/{id}/stream` framing protocol and backpressure acknowledgements (`screencast.ack`, `max_in_flight = 2`) from `DOC-05` §4.3.
+   - Grid thumbnail mode automatically caps frame rate to `2–4 FPS` (low-quality WebP/JPEG at ~40–80 KB/s per stream); focused `Takeover` ramps up to `15–24 FPS`, automatically stepping down visual quality under public-network jitter to keep interaction responsive rather than queuing stale frames.
+3. **Honest Latency Disclosure**:
+   - Unlike local loopback (`DOC-04` `BG-05` target `Input_RTT P95 <= 120ms`), remote Live Takeover is subject to cross-region public-internet RTT physics (typically adding `40–150ms`). Control Deck cards and the top status bar permanently display `CLOUD · <region> · <rtt>ms` so users always have transparent expectations regarding local vs. cloud responsiveness.
 
-### 5.4 云端计费计量单位与防超支 Hard Budget Cap
+### 5.4 Cloud Metering Units & Hard Budget Cap Protection
 
-#### 1. 透明计量维度设计（Usage-Based Hypothesis）
+#### 1. Transparent Metering Dimensions (Usage-Based Hypothesis)
 
-| 计费维度 | 计量单位 | Engine 系数与计费口径（Hypothesis） | 透明度与成本优化机制 |
+| Billing Dimension | Metering Unit | Engine Credit Ratio & Billing Rule (Hypothesis) | Transparency & Cost-Optimization Mechanism |
 | :--- | :--- | :--- | :--- |
-| **活跃执行算力** | **`Hand-minute`**（按 10 秒粒度向上取整累加，无单次最低 1 小时消费） | **`Eco` 引擎（Obscura / Moli）= `0.3×`**；**`Full` 引擎（Chromium）= `1.0×`**；**`Hibernated` 休眠态 = `0×`**（停止计算计费） | 鼓励用户按需混合路由：信息扫描走 `eco (0.3×)`，仅复杂交互与 Takeover 升档 `full (1.0×)`，直接降低云端账单。 |
-| **网络出口流量** | **`Egress GB`** | 按实际出站字节计量，账单中明确拆分「目标网页抓取流量」与「Live Takeover 画面流流量」；若启用托管住宅/数据中心代理出口，单独透明列示附加费 | 缩略图仅在 UI 可见时按需拉流，最小化界面自动暂停 Screencast，避免无谓画面流量费。 |
-| **审计与回放留存** | **`Audit Storage GB-month`** | 含默认免费短期窗口（假设 7 天元数据审计）；长期合规归档与视频/HAR 回放按实际加密存储体积按月计量 | 支持一键配置导出至客户自有 S3 桶，导出后自动清理云端副本实现零留存溢价。 |
+| **Active Execution Compute** | **`Hand-minute`** (rounded up in 10-second increments; no 1-hour minimum charge) | **`Eco` engines (Obscura / Moli) = `0.3×`**; **`Full` engine (Chromium) = `1.0×`**; **`Hibernated` state = `0×`** (compute billing stops) | Incentivizes on-demand hybrid routing: run information scanning on `eco (0.3×)` and promote to `full (1.0×)` only for complex interactions or Takeover, directly lowering cloud bills. |
+| **Network Egress Traffic** | **`Egress GB`** | Metered by actual outbound bytes, itemized clearly into "Target Web Scraping Traffic" vs. "Live Takeover Video Stream Traffic"; managed residential/datacenter proxy surcharges, if enabled, are itemized transparently | Thumbnails stream on demand only when the UI is visible; minimizing the window automatically pauses Screencast to eliminate unnecessary video egress charges. |
+| **Audit & Replay Retention** | **`Audit Storage GB-month`** | Includes a default free short-term window (hypothesis: 7-day metadata audit); long-term compliance archiving and video/HAR replays are billed monthly by actual encrypted volume | Supports one-click export to a customer-owned S3 bucket with automatic cloud cleanup afterward for zero retention markup. |
 
-#### 2. 四级防超支硬预算熔断（Hard Budget Cap）
+#### 2. Four-Level Hard Budget Cap Circuit Breaker
 
-为了彻底消除开发者对“自主 Agent 陷入死循环一夜烧穿信用卡”的恐惧，Sahasra Cloud 将预算熔断内置在调度网关最前端：
+To eliminate developer fear of "an autonomous Agent looping overnight and burning through a credit card," Sahasra Cloud builds budget circuit breaking directly into the front edge of the scheduling gateway:
 
-1. **任务级硬帽（Task / Swarm Cap）**：通过 `swarm-dag.toml` 的 `[cloud] max_cost_usd` 或 `max_hand_minutes` 设定单次执行天花板。
-2. **账户月度硬封顶（Account Hard Cap）**：新开通 Cloud 账号默认强制开启可自定义月度硬上限（例如默认 `$25` 或 `$50` 需手动调高），默认支持预充值 Credit 模式（余额归零即停，绝不透支账单）。
-3. **三档实时水位通知**：消费达到 Hard Cap 的 `50%`、`80%`、`100%` 时，同步推送邮件、Webhook 与本地 `sahasra-desk` / `sahasra top` 告警横幅。
-4. **优雅检查点熔断与僵尸收割**：
-   - 达到 `100%` Hard Cap 时，网关立即拒绝新云端溢出请求（返回 `CLOUD_BUDGET_CAP_REACHED`）；对当前运行中的云端 Hand 启动 **15 秒优雅熔断宽限**，将其最新 `CheckpointRecord` 回传保存后强制销毁容器，保住已完成阶段成果。
-   - 云端 Worker 若连续 `5 分钟`（可配）无控制面心跳或操作指令，强制自动休眠（计费归 `0×`），彻底杜绝本地合盖断网导致云端“僵尸 Hand”空转扣费。
+1. **Task / Swarm Cap**: Configured via `[cloud] max_cost_usd` or `max_hand_minutes` in `swarm-dag.toml` to bound any individual run.
+2. **Account Hard Cap**: Newly activated Cloud accounts default to a mandatory customizable monthly ceiling (e.g., `$25` or `$50`, raised only by explicit user action) and support prepaid Credit mode by default (execution halts at zero balance with no surprise overages).
+3. **Three-Tier Real-Time Threshold Alerts**: Crossing `50%`, `80%`, and `100%` of the Hard Cap simultaneously dispatches email, Webhook, and local `sahasra-desk` / `sahasra top` warning banners.
+4. **Graceful Checkpoint Trip & Zombie Reaper**:
+   - Upon reaching `100%` of the Hard Cap, the gateway immediately rejects new cloud overflow requests (returning `CLOUD_BUDGET_CAP_REACHED`) and initiates a **15-second graceful shutdown window** for active cloud Hands, flushing their latest `CheckpointRecord` back before force-destroying containers so completed progress is preserved.
+   - Any cloud Worker that goes `5 minutes` (configurable) without a control-plane heartbeat or action command is automatically forced into hibernation (`0×` billing), completely eliminating runaway charges from "zombie Hands" left behind when a laptop lid closes.
 
 ---
 
-## 6. 支付、发码与商业化落地路线（Payment & Fulfillment Stack）
+## 6. Payment, Fulfillment & Commercialization Rollout (Payment & Fulfillment Stack)
 
-### 6.1 支付与税务合规栈对比及分阶段选型
+### 6.1 Payment & Tax Compliance Stack Comparison and Phased Selection
 
-对于从个人开发者起步、后续演进至全球 B2B Team 与 Cloud 按量计费的开源基础设施，支付底座的核心矛盾在于**早期极简全球税务合规**与**后期复杂用量计费灵活性**之间的平衡：
+For an open-source infrastructure project starting with an independent developer and evolving toward global B2B Team subscriptions and Cloud usage-based billing, the central payment-stack trade-off is **minimal global tax-compliance overhead early on** versus **complex multi-dimensional metering flexibility at scale**:
 
-| 维度 | **Polar.sh**（MoR） | **LemonSqueezy**（MoR） | **Paddle**（MoR） | **Stripe Billing + Meters**（Direct PSP） |
+| Dimension | **Polar.sh** (MoR) | **LemonSqueezy** (MoR) | **Paddle** (MoR) | **Stripe Billing + Meters** (Direct PSP) |
 | :--- | :--- | :--- | :--- | :--- |
-| **商业角色与全球税务** | Merchant-of-Record（自动代收代缴全球 VAT/GST/销售税） | Merchant-of-Record（已被 Stripe 收购，自动处理全球税） | Merchant-of-Record（B2B 税务与欧洲 VAT 极成熟） | 直接支付通道（需主体自行处理各国税号注册与申报，Stripe Tax 仅辅助计算） |
-| **费率区间（参考公开基线）** | ~`4% + $0.40`（无月费，开源友好） | ~`5% + $0.50`（国际卡/订阅有小幅附加） | ~`5% + $0.50` | ~`2.9% + $0.30`（另计 Billing / Tax / Meter 附加费） |
-| **开源生态与买断适配** | **极佳**：面向开源与开发者工具设计，原生支持 Early Supporter、License Key Benefit 与 GitHub 联动 | **佳**：成熟的一次性买断发码、折扣码与客户自助门户 | **中上**：偏重 B2B 订阅与企业采购发票 | **强但重**：需自建发码与发票税务配套 |
-| **Usage-based 按量计量** | 基础计量支持，复杂多维系数需外挂聚合 | 不适合高频按秒/多维用量计费 | 支持基础用量，定制灵活性弱于 Stripe | **行业标杆**：原生 Stripe Billing Meters、高吞吐事件流、阶梯定价、企业 PO/Wire 与预充值 Credits |
-| **Sahasra 推荐阶段** | **Phase 3–4 首选**（预售 / Pro 买断） | **Phase 3–4 备选**（若需特定区域收款渠道） | **Phase 7 B2B 备选**（纯 MoR 卖 Team 订阅） | **Phase 7 主力**（Team 席位订阅 + Cloud 按量计费） |
+| **Commercial Role & Global Tax** | Merchant-of-Record (automatically collects & remits global VAT/GST/sales tax) | Merchant-of-Record (acquired by Stripe; handles global tax automatically) | Merchant-of-Record (highly mature B2B tax & European VAT handling) | Direct PSP (company entity must handle tax registrations & filings; Stripe Tax assists calculation only) |
+| **Fee Range (Public Baseline)** | ~`4% + $0.40` (no monthly fee, OSS-friendly) | ~`5% + $0.50` (small surcharges for international cards/subscriptions) | ~`5% + $0.50` | ~`2.9% + $0.30` (plus Billing / Tax / Meter add-on fees) |
+| **OSS Ecosystem & Perpetual Fit** | **Excellent**: Built for OSS and dev tools; native Early Supporter passes, License Key Benefits, and GitHub integration | **Strong**: Mature one-time key issuance, discount codes, and self-serve customer portal | **Good**: Geared more toward B2B subscriptions and enterprise procurement invoicing | **Powerful but heavy**: Requires self-built license fulfillment and tax/invoicing plumbing |
+| **Usage-Based Metering** | Basic metering support; complex multi-multiplier aggregation requires external rollup | Poor fit for high-frequency per-second or multi-dimensional usage billing | Basic usage support; less customizable than Stripe | **Industry benchmark**: Native Stripe Billing Meters, high-throughput event streams, tiered pricing, enterprise PO/Wire, and prepaid Credits |
+| **Recommended Sahasra Stage** | **Phase 3–4 Primary** (pre-sale / Pro perpetual) | **Phase 3–4 Fallback** (if regional payout rails are needed) | **Phase 7 B2B Fallback** (pure MoR for Team subscriptions) | **Phase 7 Primary** (Team seat subscriptions + Cloud usage-based billing) |
 
-#### 分阶段支付栈演进策略
+#### Phased Payment Stack Evolution Strategy
 
-1. **Stage 1（Phase 3–4：`v0.2.0-mvp` → `v0.4.0-rc`，独立开发者期）**：
-   - 选用 **Polar**（首选）或 **LemonSqueezy** 上线 **Early Supporter Pass / Pro 预售** 与后续 **Pro 一次性买断**。
-   - **理由**：零公司实体前置阻力、零全球 VAT 税务合规负担、1 天内接通 Webhook 自动发码，把 95% 研发精力留在核心引擎与 Control Deck 上。
-2. **Stage 2（Phase 7 Track B–D：`v1.0.0` GA，商业主体成立后）**：
-   - **Pro 个人买断**可继续保留在 Polar/LemonSqueezy 保持极低运维成本（或统一迁移至单一结算门户）。
-   - **Team 席位订阅**与 **Cloud (Hybrid) 按量计费**（`Hand-minute × Engine 系数` + `Egress GB` + `Audit Storage`）正式接入 **Stripe Billing + Stripe Meters**，打通企业正式发票（Invoice / PO）、银行转账与预充值 Credit 扣减体系。
+1. **Stage 1 (Phase 3–4: `v0.2.0-mvp` → `v0.4.0-rc`, Indie Developer Stage)**:
+   - Launch the **Early Supporter Pass / Pro Pre-Sale** and subsequent **Pro One-Time Perpetual License** on **Polar** (primary) or **LemonSqueezy**.
+   - **Rationale**: Zero upfront corporate-entity friction, zero global VAT compliance burden, and automated webhook key delivery in under a day—keeping 95% of engineering focus on the core runtime and Control Deck.
+2. **Stage 2 (Phase 7 Track B–D: `v1.0.0` GA, Post-Incorporation)**:
+   - **Pro individual perpetual purchases** may stay on Polar/LemonSqueezy for minimal ops overhead (or consolidate into a unified billing portal).
+   - **Team seat subscriptions** and **Cloud (Hybrid) usage-based billing** (`Hand-minute × Engine ratio` + `Egress GB` + `Audit Storage`) integrate formally with **Stripe Billing + Stripe Meters**, unlocking enterprise formal invoicing (Invoice / PO), wire transfers, and prepaid Credit drawdown.
 
-### 6.2 全自动离线发码与售后流水线
+### 6.2 Fully Automated Offline License Issuance & Post-Sales Pipeline
 
-无论前端支付来自 Polar、LemonSqueezy 还是 Stripe，后端统一收敛到同一套轻量、无状态、隔离私钥的 **Ed25519 Signing & Fulfillment Pipeline**：
+Regardless of whether checkout originates from Polar, LemonSqueezy, or Stripe, backend fulfillment converges on a single lightweight, stateless, private-key-isolated **Ed25519 Signing & Fulfillment Pipeline**:
 
 ```mermaid
 flowchart LR
@@ -893,50 +893,50 @@ flowchart LR
     ACT -->|"Write 0600 ~/.sahasra/license.lic"| DAEMON
 ```
 
-#### 关键工程与售后保障设计
+#### Core Engineering & Post-Sales Safeguards
 
-1. **私钥物理隔离（Zero Key Exposure）**：Ed25519 签发私钥仅托管于 Cloud KMS / HSM（或严格受控的离线签名微服务的隔离密钥槽），Fulfillment Web 服务只拥有调用 `Sign` 接口的最小权限，即使业务服务器被攻破也无法导出私钥。
-2. **Webhook 幂等与防重放**：以 `(provider, event_id, order_id)` 为唯一幂等键；同一订单重复推送 Webhook 直接返回既有签发记录，绝不重复签发多份失控 License。
-3. **自助门户零工单找回**：用户通过下单邮箱验证登录 Customer Portal，随时重新下载 `.lic` 文件、开具发票、查看 `major_version_cap` 或购买 Pro 大版本升级包 / 增购 Team 席位。
-4. **退款与席位变更处理**：
-   - 正常退款：在台账标记 `refunded`，按需将异常滥用 `license_id` 纳入后续版本可选 CRL。
-   - Team 增购/减配席位或续期：Webhook 触发签发携带新 `seats` / 新 `expires_at` 的新 License Key（保留同一 `org` 归属），团队管理员执行 `sahasra license activate` 即可在线热更新。
+1. **Physical Private Key Isolation (Zero Key Exposure)**: Ed25519 signing private keys reside exclusively inside Cloud KMS / HSM (or a tightly locked-down isolated key slot in an offline signing microservice). The Fulfillment API has least-privilege access only to invoke `Sign`, ensuring private keys cannot be exfiltrated even if the web tier is compromised.
+2. **Webhook Idempotency & Replay Protection**: Uses `(provider, event_id, order_id)` as a unique idempotency key. Duplicate webhook deliveries for the same order return the existing issued record rather than minting uncontrolled duplicate licenses.
+3. **Zero-Ticket Self-Serve Recovery Portal**: Customers authenticate to the Customer Portal via their checkout email at any time to re-download `.lic` files, fetch invoices, inspect `major_version_cap`, purchase Pro major-version upgrade packs, or adjust Team seat counts.
+4. **Refunds & Seat-Count Adjustments**:
+   - Standard refunds: Marked `refunded` in the ledger; abusive cases may have their `license_id` added to the optional CRL in subsequent releases.
+   - Team seat expansions/reductions or renewals: Webhooks trigger issuance of a fresh License Key carrying updated `seats` / `expires_at` (preserving the same `org` attribution), which the team admin applies online with zero downtime via `sahasra license activate`.
 
-### 6.3 商业化验证漏斗、北极星指标与 Go/No-Go 门禁
+### 6.3 Commercialization Validation Funnel, North Star Metric & Go/No-Go Gates
 
 > [!NOTE]
-> 以下所有转化率区间与目标量级均为早期**验证假设（Hypotheses）**。客户端始终坚持 **Zero Telemetry by Default**，因此开源漏斗上游指标基于公开包管理器统计（GitHub Releases / Homebrew / Crates.io）、社区 Opt-in 调研及官网/文档转化测量，严禁偷偷埋点采集用户本机执行数据。
+> All conversion ranges and target thresholds below are early **Validation Hypotheses**. Because the client strictly upholds **Zero Telemetry by Default**, upper-funnel OSS metrics are measured exclusively via public package-manager counters (GitHub Releases / Homebrew / Crates.io), opt-in community surveys, and website/docs conversion analytics—never via covert local execution tracking.
 
-#### 五级商业漏斗与核心指标
+#### Five-Stage Commercial Funnel & Core Metrics
 
-| 漏斗阶段 | 核心定义 | 关键观测指标（Hypotheses） | 驱动杠杆与验证手段 |
+| Funnel Stage | Definition | Key Observable Metrics (Hypotheses) | Growth Levers & Validation Instruments |
 | :--- | :--- | :--- | :--- |
-| **1. 开源安装（Acquisition）** | 开发者下载并安装 `sahasra` CLI / `sahasrad` / OSS Desk | GitHub Stars `>= 1,000`；Homebrew / Release 累计独立安装量 | 60 秒 Swarm Grid 多光标与 Zero-restart Takeover 演示视频、Claude Code / Codex / OpenClaw 30 秒 MCP 接入模板 |
-| **2. 核心激活（Activation）** | 成功接入至少 1 个外部 Agent（MCP）或跑通 `sahasra swarm` 并发任务 | 首批 100 名种子用户 15 分钟内完成首次端到端闭环比例 `>= 70%` | `sahasra mcp print-config`、`examples/` 单命令复现模板、零配置 Chromium 探测 |
-| **3. 北极星留存（WASU）** | **Weekly Active Swarm Users（周活 Swarm 用户）**：每周稳定运行 `>= 3` 次多 Hand Swarm / DAG 或 Control Deck Takeover | 首批种子用户 4 周留存 `>= 30%`；周活深度开发者 `>= 200` | 真实高频痛点命中：Browser + CLI 统一 Enclave 联调、RAM Governor 稳态不 OOM、断点续跑 |
-| **4. Pro 买断转化（Conversion）** | 深度周活开发者升级购买 Pro 一次性买断授权（`$49–$99` 假设） | **深度周活 → Pro 付费转化率假设 `2% – 5%`**；首个里程碑 **100 名付费用户** | 精准解决重度用户刚需：高级 Swarm Grid 多光标控制、语义多窗口同步增强、网络审计回放、加密 Vault 跨机备份与模板库 |
-| **5. Team 扩席与 Cloud 溢出（Scale）** | 个人 Pro 用户在企业内部自底向上推荐引入 Team（`$19–$39/席位/月`），高并发场景开启 Cloud 透明溢出 | 签约 `>= 5` 家付费 Team Design Partners（平均 5–15 席位）；Cloud 溢出客户次月复购率与正向毛利（Eco `0.3×` 算力优化） | `enclave.toml` / `swarm-dag.toml` 零改造切换 `cloud_on_pressure`、SIEM 合规审计、E2EE 远程接管、Hard Budget Cap 防超支 |
+| **1. OSS Acquisition** | Developers download and install `sahasra` CLI / `sahasrad` / OSS Desk | GitHub Stars `>= 1,000`; cumulative unique installs across Homebrew / Releases | 60-second Swarm Grid multi-cursor & Zero-restart Takeover demo video; 30-second MCP onboarding templates for Claude Code / Codex / OpenClaw |
+| **2. Core Activation** | Connect at least 1 external Agent (MCP) or complete a concurrent `sahasra swarm` run | `>= 70%` of the first 100 seed users complete their first end-to-end loop within 15 minutes | `sahasra mcp print-config`, one-command reproducible `examples/` templates, zero-config Chromium auto-detection |
+| **3. North Star Retention (WASU)** | **Weekly Active Swarm Users**: consistently running `>= 3` multi-Hand Swarm / DAG or Control Deck Takeover sessions per week | `>= 30%` 4-week retention among initial seed users; `>= 200` weekly active power developers | High-frequency real pain points: unified Browser + CLI Enclave debugging, steady-state RAM Governor without OOM, checkpoint resume |
+| **4. Pro Perpetual Conversion** | Weekly active power developers upgrade to a Pro one-time perpetual license (hypothesis: `$49–$99`) | **Weekly active power devs → Pro conversion hypothesis `2% – 5%`**; first milestone: **100 paying customers** | Purpose-built for heavy users: advanced Swarm Grid multi-cursor control, enhanced semantic multi-window sync, network audit replay, encrypted cross-machine Vault backups, template library |
+| **5. Team Expansion & Cloud Overflow (Scale)** | Bottom-up adoption from individual Pro advocates into Team (`$19–$39/seat/month`), plus Cloud transparent overflow for high-concurrency workloads | Sign `>= 5` paying Team Design Partners (5–15 seats avg); positive Cloud overflow month-over-month repeat usage and positive gross margin (Eco `0.3×` compute optimization) | Zero-rewrite `cloud_on_pressure` switch in `enclave.toml` / `swarm-dag.toml`, SIEM compliance audit, E2EE remote Takeover, Hard Budget Cap protection |
 
-#### 与项目路线图对齐的商业化 Go/No-Go 门禁
+#### Roadmap-Aligned Commercialization Go/No-Go Gates
 
-1. **Gate C1（Phase 3 / `v0.2.0-mvp`，Week 6）— 需求与价值验证**：
-   - 发布开源 MVP 与 60 秒演示视频，同步开放 Pro 功能意向调研问卷（不收款），访谈至少 20 名高频种子用户，排序真实付费意愿 Top 3 特性。
-2. **Gate C2（Phase 4–5 / `v0.3.0-beta` – `v0.4.0-rc`，Weeks 8–10）— 预售支付意愿验证**：
-   - 通过 **Polar** 上线限量 **Early Supporter Pass**（验证真实掏钱意愿而非口头点赞），打通 Webhook → Ed25519 Signing Service → `sahasra license activate` 离线验签闭环。
-   - **判据**：若首批真实付费转化与留存明显低于假设，优先迭代核心产品体验或重新校准 Pro 功能包，**绝不盲目提前重投入建设云集群**。
-3. **Gate C3（Phase 6 / `v0.5.0`，Week 12+）— Pro 正式版与 Team Design Partner 签约**：
-   - 建立私有仓库 `sahasra-ee`，完成 macOS 公证 `.dmg` 签名流水线并正式发售 Pro `v1.0`；同时寻找 3–5 家研发/QA 团队签约 Team Design Partner，以真实企业合规与审计需求驱动 `sahasra-ee-team` 落地。
-4. **Gate C4（Phase 7 Months 7–9 / `v1.x`）— Hybrid Cloud 灰度上线**：
-   - 在至少 3 家 Design Partner 提出明确的百级并发或 CI/CD 无人值守溢出刚需后，接入 **Stripe Billing + Meters** 上线 Cloud (Hybrid) 公开测试，严格以 `Eco 0.3× / Full 1.0×` 成本模型与 `Hard Budget Cap` 守住正毛利与口碑底线。
+1. **Gate C1 (Phase 3 / `v0.2.0-mvp`, Week 6) — Demand & Value Validation**:
+   - Ship the open-source MVP and 60-second demo video alongside a non-transactional Pro feature-interest survey; interview at least 20 high-frequency seed users to rank the top 3 features with genuine willingness to pay.
+2. **Gate C2 (Phase 4–5 / `v0.3.0-beta` – `v0.4.0-rc`, Weeks 8–10) — Pre-Sale Willingness-to-Pay Validation**:
+   - Launch a limited **Early Supporter Pass** on **Polar** (validating actual payment rather than verbal enthusiasm) and verify the end-to-end Webhook → Ed25519 Signing Service → `sahasra license activate` offline verification loop.
+   - **Criterion**: If real early conversion and retention fall markedly below hypotheses, prioritize iterating on core product experience or recalibrating the Pro feature bundle—**never invest heavily in cloud cluster infrastructure prematurely**.
+3. **Gate C3 (Phase 6 / `v0.5.0`, Week 12+) — Pro GA Launch & Team Design Partner Signing**:
+   - Stand up the private `sahasra-ee` repository, complete the notarized macOS `.dmg` signing pipeline, and launch Pro `v1.0` GA; simultaneously sign 3–5 engineering/QA Team Design Partners so real enterprise compliance and audit requirements drive `sahasra-ee-team` delivery.
+4. **Gate C4 (Phase 7 Months 7–9 / `v1.x`) — Hybrid Cloud Phased Rollout**:
+   - Once at least 3 Design Partners confirm concrete demand for hundred-Hand concurrency or unattended CI/CD overflow, integrate **Stripe Billing + Meters** and launch the Cloud (Hybrid) public beta, strictly enforcing the `Eco 0.3× / Full 1.0×` cost model and `Hard Budget Cap` to safeguard positive gross margins and user trust.
 
 ---
 
-## 附录：商业化与授权开放决策登记表（Open Commercial Assumptions）
+## Appendix: Open Commercial & Licensing Decisions Register (Open Commercial Assumptions)
 
-在进入 Phase 4 预售与 Phase 7 正式商业化之前，以下 5 项假设需结合种子用户反馈最终定案：
+Before entering the Phase 4 pre-sale and Phase 7 full commercial launch, the following five hypotheses must be finalized using seed-user feedback:
 
-1. **Pro 定价与大版本升级折扣策略**：最终锚定 `$49`、`$69` 还是 `$99`？大版本升级（如 `v1 -> v2`）采用固定 50% 老客折扣，还是购买后 12 个月内跨大版本免费直升？*（建议：Early Supporter Pass 定 `$49` 锁定 `v1.x` 永久，正式 GA 根据功能厚度定 `$69–$79`，老客升级享 50% 永久折扣。）*
-2. **开源版 `apps/sahasra-desk` 与 Pro 桌面的精确切分体验**：保持基础 Swarm Grid（2×2/3×3/4×4、彩色虚拟光标、Zero-restart Takeover、基础暂停/急停）在 Community 完全免费；将高级多分组视图、画中画多光标编排、语义同步增强模板、审计时间轴回放与加密 Vault 导出清晰划入 Pro，确保社区版口碑极佳且 Pro 升级理由直观。
-3. **Team 版自托管与托管控制面形态**：首版 Team 优先提供单二进制/Docker Compose 自托管 `sahasra-team-server`（配合离线/季度续签 Ed25519 Team License），最大程度消除企业数据出境顾虑，待客户规模化后再补充可选托管 Team SaaS。
-4. **Cloud (Hybrid) 定价锚点与免费试用额度**：Cloud 灰度期建议为每位认证开发者提供受 Hard Cap 保护的小额一次性体验额度（如 `$5` Credit，防滥用需绑卡或 GitHub 老账号校验），让开发者零门槛验证 `overflow_mode = "cloud_on_pressure"` 体验。
-5. **非营利 / 教育与核心开源贡献者免费 Pro 计划**：对向公开仓 `EazyLee30/sahasra` 提交合并有效 PR 的核心社区贡献者，自动通过 Signing Service 免费签发个人 Pro 永久 License，正向强化开源生态飞轮。
+1. **Pro Pricing & Major-Version Upgrade Discount Policy**: Should final pricing anchor at `$49`, `$69`, or `$99`? Should major-version upgrades (e.g., `v1 -> v2`) offer a flat 50% loyalty discount, or include free major-version upgrades within 12 months of purchase? *(Recommendation: price the Early Supporter Pass at `$49` locked permanently to `v1.x`, set GA at `$69–$79` depending on feature depth, and guarantee a permanent 50% loyalty upgrade discount for existing holders.)*
+2. **Exact UX Boundary Between OSS `apps/sahasra-desk` and Pro Desktop**: Keep the foundational Swarm Grid (2×2/3×3/4×4, color-coded virtual cursors, Zero-restart Takeover, basic pause/emergency-stop) 100% free in Community, while cleanly placing multi-group views, PiP multi-cursor orchestration, enhanced semantic sync templates, audit timeline replay, and encrypted Vault export in Pro—ensuring stellar Community goodwill alongside an intuitive Pro upgrade value proposition.
+3. **Team Self-Hosted vs. Managed Control Plane Form Factor**: Prioritize shipping a single-binary / Docker Compose self-hosted `sahasra-team-server` for Team v1 (paired with offline/quarterly-renewed Ed25519 Team licenses) to eliminate enterprise data-egress concerns first, adding an optional hosted Team SaaS tier once customer volume warrants it.
+4. **Cloud (Hybrid) Pricing Anchor & Free Trial Allowance**: During the Cloud beta, consider granting each verified developer a small one-time Hard-Cap-protected trial allowance (e.g., `$5` in Credit, gated against abuse via payment-method verification or aged GitHub accounts) so developers can experience `overflow_mode = "cloud_on_pressure"` with zero friction.
+5. **Free Pro Program for Non-Profits, Education & Core OSS Contributors**: Automatically issue complimentary personal Pro perpetual licenses via the Signing Service to core community contributors with merged substantive PRs in the public `EazyLee30/sahasra` repository, reinforcing the open-source ecosystem flywheel.

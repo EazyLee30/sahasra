@@ -1,6 +1,6 @@
 # Sahasra Benchmarks (`@sahasra/benchmarks`)
 
-Zero-dependency TypeScript + Bun benchmark suite implementing the seven Verification Gates (`BG-01` through `BG-07`) specified in [docs/04-project-plan-and-roadmap.md](../docs/04-project-plan-and-roadmap.md#4-实测基准与质量门禁benchmark--verification-gates).
+Zero-dependency TypeScript + Bun benchmark suite implementing the seven Verification Gates (`BG-01` through `BG-07`) specified in [docs/04-project-plan-and-roadmap.md](../docs/04-project-plan-and-roadmap.md#4-benchmark--verification-gates).
 
 > [!CAUTION]
 > **§4.1 Iron Rule (`synthetic-harness` vs `live-daemon`)**

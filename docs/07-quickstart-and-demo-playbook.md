@@ -2,7 +2,7 @@
 
 > **SAHASRA — The Agent Runtime for the Web. One mind. A thousand hands. Local-first. Multi-engine. Agent-agnostic.**
 >
-> **快速上手与 60 秒 MVP 演示剧本（Quickstart & Demo Playbook）** — From building the Rust workspace and Control Deck to running validated `examples/`, a 6-Hand parallel Swarm, Zero-restart Takeover, MCP integration (Claude Code & Codex), and offline Ed25519 license inspection.
+> **Quickstart & 60-Second MVP Demo Playbook** — From building the Rust workspace and Control Deck to running validated `examples/`, a 6-Hand parallel Swarm, Zero-restart Takeover, MCP integration (Claude Code & Codex), and offline Ed25519 license inspection.
 
 | Document Attribute | Value |
 | :--- | :--- |
@@ -13,14 +13,14 @@
 | **Toolchain Baseline** | Rust `1.94.1+` (Rust 2024 Edition) · Bun `1.3+` / Node.js `24+` · Local Chromium / Chrome |
 
 > [!NOTE]
-> **Honest Scope & Status / 诚实边界说明**
+> **Honest Scope & Status**
 > - **Validated today on `feat/wave1-core-layers`**: All TOML & JSON templates under `examples/` are strictly parsed and tested against `sahasra-core` (`deny_unknown_fields`) and `DefaultPolicyHook`; core protocol (`sahasra-proto`), persistence (`sahasra-vault`), network policy (`sahasra-net`), and the Control Deck UI (`apps/sahasra-desk`, interactive Demo + Live bridge modes) build and pass tests locally.
 > - **Stacked MVP CLI/Daemon flow**: The end-to-end `sahasrad` / `sahasra` CLI commands below follow the frozen [05 MVP Specification](./05-mvp-specification.md) and [06 Commercialization Spec](./06-commercialization-and-entitlements.md) contracts wired by the stacked runtime, swarm, daemon, and CLI branches.
 > - **No unmeasured hardware promises**: This guide intentionally makes **zero** unmeasured claims about fixed RAM footprints, fixed cold-start milliseconds, fixed token-reduction percentages, or "0 MB" hibernation. All performance claims are gated behind reproducible Benchmark Gates (`BG-01`–`BG-07` in [DOC-04](./04-project-plan-and-roadmap.md)).
 
 ---
 
-## 1. Prerequisites & Build / 环境准备与构建
+## 1. Prerequisites & Build
 
 ### Prerequisites
 
@@ -55,7 +55,7 @@ bun run dev
 
 ---
 
-## 2. Seed `~/.sahasra/` from Validated `examples/` / 使用验证示例初始化本地目录
+## 2. Seed `~/.sahasra/` from Validated `examples/`
 
 Every file under [`examples/`](../examples/) is validated in CI against `sahasra_core::config` (`#[serde(deny_unknown_fields)]`) and `DefaultPolicyHook`:
 
@@ -90,12 +90,12 @@ cp examples/swarms/competitor-research.toml "$SAHASRA_DIR/swarms/competitor-rese
 ```
 
 > [!TIP]
-> **Plaintext Secrets Are Rejected / 禁止在 TOML 中写入明文密钥**
+> **Plaintext Secrets Are Rejected**
 > Both `network.upstream_proxy_ref` and `policy.vault_slots.*` enforce `vault://...` URI syntax in `EnclaveConfig::validate()`. Plaintext passwords or proxy URLs with embedded credentials fail fast with `InvalidConfig`.
 
 ---
 
-## 3. Start `sahasrad` & Create Your First Hand / 启动控制平面与首个 Hand
+## 3. Start `sahasrad` & Create Your First Hand
 
 ```bash
 # 1. Start the local Runtime Supervisor (creates 0600 UDS socket at ~/.sahasra/sahasrad.sock)
@@ -129,7 +129,7 @@ curl -s --unix-socket "${SAHASRA_HOME:-$HOME/.sahasra}/sahasrad.sock" \
 
 ---
 
-## 4. The 60-Second MVP Demo Playbook / 60 秒 MVP 端到端演示剧本
+## 4. The 60-Second MVP Demo Playbook
 
 This playbook mirrors the Week 6 `v0.2.0-mvp` showcase defined in [DOC-04](./04-project-plan-and-roadmap.md) and [DOC-05](./05-mvp-specification.md): **6-way parallel Swarm + live TUI / Control Deck observation + `supervised` policy pause + Zero-restart Takeover & Resume**.
 
@@ -160,7 +160,7 @@ flowchart LR
 
 ---
 
-## 5. Honest Execution, Transition & Isolation Boundaries / 诚实能力与边界对照
+## 5. Honest Execution, Transition & Isolation Boundaries
 
 Sahasra explicitly separates **Engine Mode** (`full` vs `eco`) from **Interaction Mode** (`headless` / `observe` / `takeover`) and never conflates its three state-transition mechanisms:
 
@@ -180,7 +180,7 @@ Sahasra positions network isolation for **workspace network policy, domain allow
 
 ---
 
-## 6. Connect External Agents via MCP / 接入 Claude Code 与 Codex
+## 6. Connect External Agents via MCP
 
 `sahasra mcp` is a thin, stateless JSON-RPC 2.0 `stdio` bridge to `sahasrad` over UDS: `stdout` is strictly reserved for MCP protocol frames and all diagnostic logs go to `stderr`.
 
@@ -222,7 +222,7 @@ Copy [`examples/mcp/codex.json`](../examples/mcp/codex.json) into your Codex MCP
 
 ---
 
-## 7. Open-Core Editions & Offline Ed25519 License Verification / 开源版与离线授权校验
+## 7. Open-Core Editions & Offline Ed25519 License Verification
 
 Sahasra follows a **Zero-crippled Community** model ([DOC-06](./06-commercialization-and-entitlements.md), implemented in [`crates/sahasra-core/src/commercial.rs`](../crates/sahasra-core/src/commercial.rs)):
 
