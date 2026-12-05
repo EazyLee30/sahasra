@@ -6,24 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed & Changed
-- **Fail-Closed Real Chromium Default (`--driver chromium`)**: Changed `sahasrad` to default to the real Chromium CDP driver (`--driver chromium`) rather than silent simulation; if Chrome/Chromium is missing, `full` Hand creation fails closed with `BROWSER_NOT_FOUND`. `--driver simulated` is opt-in for offline testing only.
-- **Explicit Driver Flag & Status Telemetry (`sahasra start --driver`, `HealthResponse.driver`)**: Added `--driver <chromium|simulated>` (`SAHASRA_DRIVER`) to `sahasra start`, added optional `driver` on `HealthResponse` across Rust core, CLI (`sahasra status` flags `simulated (NO REAL BROWSER — testing only)`), `sahasra top` (`[SIMULATED]` header badge), TypeScript/Python SDKs, and Sahasra Desk.
-- **`act eval` Return Values (`ActResponse.eval_results`)**: Surfaced ordered JavaScript evaluation return values via `ActResponse.eval_results`, rendered compact JSON `eval_result` / indexed `eval_results` output in `sahasra act eval`, and synced optional `eval_results` across TypeScript SDK, Python SDK, and Sahasra Desk DTOs.
-- **CLI & MCP `--engine eco` Unblocked**: Enabled `sahasra hand create --engine eco`, `sahasra swarm` manifests with `engine_mode = "eco"`, and MCP `hand_create` (`engine: "eco"`) backed by the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli / Obscura / Lightpanda).
-- **Environment Proxy Support**: Honored `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` across outbound HTTP clients (`sahasra api`, Eco HTTP, zero-browser scripts, and OTA updater).
-- **Refreshed Sahasra Desk App Icon**: Updated Sahasra Desk desktop bundle icons (`assets/icon.png`, Tauri `.icns`/`.ico`/PNG assets, and `HeaderBar` brand emblem).
+---
 
-### Added & Changed (Landed — Loop 1 Foundations, CI & Documentation)
-- **Fail-Closed Config & Vault Schema V2**: Added `allow_live_desktop_mutations = false` and `require_rbac = false` defaults to `GlobalConfig` (`crates/sahasra-core/src/config.rs`), added SQLite Vault Schema V2 persistence tables (`rbac_tokens`, `fleet_nodes` in `crates/sahasra-vault`), and aligned `deny.toml` baseline.
-- **Self-Hosted CI `cargo-deny` Gate**: Added `cargo deny check advisories licenses bans sources` to the `$0` Self-Hosted macOS ARM64 CI workflow (`.github/workflows/ci.yml`).
-- **Trilingual `v1.3.0` Documentation Sync**: Synced `README.md`, `README.zh-CN.md`, and `README.zh-TW.md` from `v1.0.0 GA` to `v1.3.0`, documenting delivered `v1.1.0`–`v1.3.0` capabilities (`ScriptHand`, `ProtocolPipeline`, `HybridProtocol` `ScheduleManager`, Zero-Browser CDP Recorder, 24-tool `rmcp` MCP bridge, opt-in native macOS CoreGraphics/Accessibility `DesktopHand`, official Ed25519 signed OTA with startup recovery, and `$0` local/Docker release tooling), recorded live `v1.2.0` `BG-01`–`BG-08` telemetry, and explicit honest boundaries.
+## [1.3.1] - 2026-12-05
 
-### In Progress (Loop 1 Hardening)
-- Global Axum HTTP/WebSocket RBAC enforcement (`require_rbac`) backed by SQLite V2 persistence for `rbac_tokens` and `fleet_nodes`, live `Sahasra Desk` `CommercialDrawer` license key verification and activation, and CLI `sahasra --token` + `sahasra rbac revoke` workflows.
+### Fixed
+- **Fail-Closed Real Chromium Default (`--driver chromium`)**: Changed `sahasrad` to default to the real Chromium CDP driver (`--driver chromium`) rather than silent simulation; when Chrome/Chromium is missing, `full` Hand creation fails closed with `BROWSER_NOT_FOUND` (and emits a Linux `SAHASRA_CHROMIUM_NO_SANDBOX=1` hint on early container sandbox exits). `--driver simulated` is strictly opt-in for offline testing only.
+- **`act eval` Return Values (`ActResponse.eval_results`)**: Populated ordered JavaScript evaluation return values across `ChromiumCdpDriver`, `EcoCdpDriver`, `MockBrowserDriver`, `NativeHttpEcoDriver` (with explicit `PROTOCOL_ERROR` guidance for unsupported JS expressions in zero-JS Eco mode), `sahasrad`, `sahasra act eval`, TypeScript/Python SDKs, and Sahasra Desk.
+- **`sahasra stop` Graceful Teardown Alignment**: Aligned `sahasra stop` with `POST /v1/shutdown` and waited for daemon socket teardown.
+- **`sahasrad` Resource Budget Flags**: Added validated `--ram-budget` and `--max-hands` flags to `sahasrad`, matching `sahasra start`.
+- **CLI & MCP `--engine eco` Unblocked**: Removed stale MVP engine guards to enable `sahasra hand create --engine eco`, `sahasra swarm` manifests with `engine_mode = "eco"`, and MCP `hand_create` (`engine: "eco"`).
+- **Environment Proxy Support (`sahasra-net::env_proxy`)**: Honored `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` (HTTP forward, HTTPS `CONNECT`, SOCKS5/5h, and Basic auth) across `sahasra api`, `NativeHttpEcoDriver`, `ScriptManager`, `ScheduleManager`, and `OtaManager`.
 
-### Planned (Loop 2 Runtime & External Verification)
-- Archive-extracting OTA updates, live L3 isolation wrappers with APFS/reflink CoW profile cloning, external BYOB Eco CDP driver integration, external Reference Machine benchmark reproductions (`BG-05` live 6-tile `Sahasra Desk` GUI CPU profiling and `BG-07` Linux NetNS kernel packet-capture harness), and upstream package repository submissions (Homebrew tap, Winget, Scoop).
+### Added & Changed
+- **Explicit Driver Flag & Telemetry (`sahasra start --driver`, `HealthResponse.driver`)**: Added `--driver <chromium|simulated>` (`SAHASRA_DRIVER`) to `sahasra start`, added optional `driver` on `HealthResponse`, flagged `simulated (NO REAL BROWSER — testing only)` in `sahasra status` and `[SIMULATED]` in `sahasra top`, and synced across SDKs and Sahasra Desk.
+- **Global RBAC, Vault Schema V2 & Live Commercial License Verification**: Enforced global Axum HTTP/WS RBAC middleware (`require_rbac`, `sahasra --token`, `sahasra rbac revoke`), SQLite Vault Schema V2 (`rbac_tokens`, `fleet_nodes`), fail-closed `allow_live_desktop_mutations = false`, live `MultiCursor` execution, and live `CommercialDrawer` license verify/activate in Sahasra Desk.
+- **Pure-Rust OTA Archive Extraction & Dual-Binary Swap**: Implemented pure-Rust `.tar.gz`/`.zip` OTA extraction after SHA-256/Ed25519 verification, Windows-safe dual-binary (`sahasrad` + `sahasra`) atomic swap/rollback, and delayed restart handoff.
+- **External Eco CDP Engines & CoW/L3 Enclaves**: Wired external Eco CDP engines (Obscura, Moli, Lightpanda) into `LiveChromiumBackend`, added APFS/reflink CoW Enclave cloning (`sahasra enclave clone`), and added fail-closed L3 Linux/container `sahasra enclave exec` wrappers with `--dry-run`.
+- **Public Open-Core Cloud CI/Release & Refreshed App Icon**: Switched to Public Cloud GitHub Actions CI (Linux + macOS + `cargo-deny`) and multi-platform Cloud Release matrix (Linux x86-64/ARM64, macOS Intel/Apple Silicon, Windows x86-64 + Sahasra Desk bundles + CycloneDX SBOM), streamlined English/Chinese documentation, and refreshed the Sahasra Desk risograph lotus icon across desktop bundles and UI.
 
 ---
 
@@ -239,7 +239,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Specifications, Examples & Supply-Chain Governance**:
   - Authored `docs/01`–`07` architecture/ADR/roadmap/MVP/commercialization/quickstart specs, validated `examples/` manifests, `Apache-2.0` `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow hardening (`.github/workflows/ci.yml`), and `cargo-deny` v2 (`deny.toml`) permissive-only license & crates.io-only source enforcement.
 
-[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/EazyLee30/sahasra/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/EazyLee30/sahasra/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/EazyLee30/sahasra/compare/v1.1.0...v1.2.0
 [1.1.0]: https://github.com/EazyLee30/sahasra/compare/v1.0.1...v1.1.0

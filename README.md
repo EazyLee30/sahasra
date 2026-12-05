@@ -25,7 +25,7 @@ Sahasra (千手) gives Claude Code, Codex, OpenClaw, and other MCP or SDK client
 
 ## Quickstart
 
-Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.0 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.0) includes CLI archives for Apple Silicon and Linux x86-64 and ARM64, plus an ad-hoc signed macOS DMG for Sahasra Desk. Use the accompanying `SHA256SUMS.txt` to verify your download.
+Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.1 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1) includes CLI archives for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64), and Windows (x86-64), plus Sahasra Desk desktop packages. Use the accompanying `checksums-sha256.txt` (`SHA256SUMS`) to verify your download.
 
 <details>
 <summary>Build the CLI and daemon from source</summary>
