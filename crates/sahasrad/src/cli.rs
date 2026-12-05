@@ -66,6 +66,14 @@ pub struct CliArgs {
         default_value_t = DaemonDriverKind::Simulated
     )]
     pub driver: DaemonDriverKind,
+
+    /// Explicitly permits real OS desktop GUI mutations via `DesktopHand` (`use_mock = false`).
+    #[arg(long, env = "SAHASRA_ALLOW_LIVE_DESKTOP_MUTATIONS")]
+    pub allow_live_desktop_mutations: bool,
+
+    /// Enforces bearer-token RBAC on `/v1/*` routes even without an `Authorization` header.
+    #[arg(long, env = "SAHASRA_REQUIRE_RBAC")]
+    pub require_rbac: bool,
 }
 
 impl CliArgs {
@@ -136,6 +144,16 @@ mod tests {
         assert_eq!(parsed.log_format, LogFormat::Json);
         assert_eq!(parsed.driver, DaemonDriverKind::Simulated);
         assert_eq!(DaemonDriverKind::default(), DaemonDriverKind::Simulated);
+        assert!(!parsed.allow_live_desktop_mutations);
+        assert!(!parsed.require_rbac);
+
+        let security_args = CliArgs::try_parse_from([
+            "sahasrad",
+            "--allow-live-desktop-mutations",
+            "--require-rbac",
+        ])?;
+        assert!(security_args.allow_live_desktop_mutations);
+        assert!(security_args.require_rbac);
 
         let chromium_args = CliArgs::try_parse_from(["sahasrad", "--driver", "chromium"])?;
         assert_eq!(chromium_args.driver, DaemonDriverKind::Chromium);
@@ -158,6 +176,8 @@ mod tests {
                 config: None,
                 log_format: LogFormat::Pretty,
                 driver: DaemonDriverKind::Simulated,
+                allow_live_desktop_mutations: false,
+                require_rbac: false,
             };
             assert_eq!(
                 defaults.resolve_listen_target(PathBuf::from("/tmp/default.sock")),
@@ -184,6 +204,8 @@ mod tests {
             config: None,
             log_format: LogFormat::Pretty,
             driver: DaemonDriverKind::Simulated,
+            allow_live_desktop_mutations: false,
+            require_rbac: false,
         };
 
         // Missing default config falls back to GlobalConfig::default()

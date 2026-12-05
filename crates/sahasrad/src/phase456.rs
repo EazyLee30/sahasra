@@ -21,15 +21,15 @@ use chrono::{DateTime, Utc};
 use sahasra_core::{
     ActKind, AuditRecord, AuditSink, AuthContext, AuthProvider, BrowserEngine, CallerSource,
     DaemonEvent, EnclaveConfig, EngineMode, HandId, HandKind, HandState, PolicyAction,
-    PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult,
+    PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SnapshotNode,
 };
 use sahasra_net::{LoopbackProxyConfig, LoopbackProxyServer, UpstreamProxyConfig};
 use sahasra_swarm::{
     BoxFuture, DEFAULT_SYNC_CHANNEL_CAPACITY, DagCheckpoint, DagNodeKind, DagNodeSpec,
-    DagNodeStatus, DagRunOutcome, DagRunState, DagRunner, FollowerDeliveryStatus, HandTaskExecutor,
-    HandTaskInput, HandTaskOutput, MultiCursorBus, MultiCursorDispatch, REDACTED_PLACEHOLDER,
-    SemanticAction, SwarmError, SwarmResult, SyncGroupConfig, TemplateRenderer, VariableContext,
-    WorkflowDag,
+    DagNodeStatus, DagRunOutcome, DagRunState, DagRunner, FollowerDeliveryStatus, FollowerReceipt,
+    HandTaskExecutor, HandTaskInput, HandTaskOutput, MultiCursorBus, MultiCursorDispatch,
+    REDACTED_PLACEHOLDER, SemanticAction, SemanticTarget, SwarmError, SwarmResult, SyncGroupConfig,
+    TemplateRenderer, VariableContext, WorkflowDag,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -1473,14 +1473,38 @@ struct StoredSyncGroup {
     broadcast_state: Arc<Mutex<GroupBroadcastState>>,
 }
 
+/// Outcome reported by [`MultiCursorActionExecutor`] after dispatching a follower action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MultiCursorFollowerOutcome {
+    /// Action was executed against a live follower Hand.
+    Executed {
+        /// Optional replacement summary (always redacted before surfacing).
+        redacted_summary: Option<String>,
+    },
+    /// Follower Hand is not an active backend Hand; bus dispatch alone counts as delivered.
+    BusOnly,
+}
+
+/// Async backend execution hook allowing [`MultiCursorService`] to drive real follower Hands.
+pub trait MultiCursorActionExecutor: Send + Sync + fmt::Debug {
+    /// Executes a resolved [`SemanticAction`] on follower `hand_id` after applying `jitter_ms`.
+    fn execute_follower_action<'a>(
+        &'a self,
+        hand_id: &'a HandId,
+        action: &'a SemanticAction,
+        jitter_ms: u64,
+    ) -> crate::backend::BoxFuture<'a, SahasraResult<MultiCursorFollowerOutcome>>;
+}
+
 /// Control-plane service wrapping [`MultiCursorBus`] with enclave policy enforcement,
-/// active broadcast subscriptions, and strict secret redaction.
+/// active broadcast subscriptions, optional real follower execution, and strict secret redaction.
 #[derive(Debug)]
 pub struct MultiCursorService {
     bus: MultiCursorBus,
     net_guard: Arc<NetPolicyGuard>,
     groups: RwLock<BTreeMap<String, StoredSyncGroup>>,
     next_group_seq: AtomicU64,
+    executor: Option<Arc<dyn MultiCursorActionExecutor>>,
 }
 
 impl MultiCursorService {
@@ -1491,7 +1515,14 @@ impl MultiCursorService {
             net_guard,
             groups: RwLock::new(BTreeMap::new()),
             next_group_seq: AtomicU64::new(0),
+            executor: None,
         }
+    }
+
+    /// Attaches a [`MultiCursorActionExecutor`] for driving real follower Hands on broadcast.
+    pub fn with_executor(mut self, executor: Arc<dyn MultiCursorActionExecutor>) -> Self {
+        self.executor = Some(executor);
+        self
     }
 
     /// Returns a reference to the underlying [`MultiCursorBus`].
@@ -1619,6 +1650,19 @@ impl MultiCursorService {
         group_id: &str,
         req: MultiCursorBroadcastRequest,
     ) -> SahasraResult<MultiCursorBroadcastSummary> {
+        self.broadcast_with_executor(group_id, req, self.executor.as_deref())
+            .await
+    }
+
+    /// Broadcasts a [`SemanticAction`] across a Multi-Cursor sync group and optionally executes
+    /// each delivered follower action via `executor` without holding group locks across `.await`.
+    pub async fn broadcast_with_executor(
+        &self,
+        group_id: &str,
+        req: MultiCursorBroadcastRequest,
+        executor: Option<&dyn MultiCursorActionExecutor>,
+    ) -> SahasraResult<MultiCursorBroadcastSummary> {
+        let effective_executor = executor.or(self.executor.as_deref());
         let (broadcast_state, broadcasts_sent) = {
             let groups = self.groups.read().await;
             let group = groups.get(group_id).ok_or_else(|| {
@@ -1630,63 +1674,74 @@ impl MultiCursorService {
             )
         };
 
-        let mut state = broadcast_state.lock().await;
-        drain_stale_dispatches(&mut state.rx);
+        let (receipt, dispatches, redact_contexts) = {
+            let mut state = broadcast_state.lock().await;
+            drain_stale_dispatches(&mut state.rx);
 
-        let has_extras = !req.extra_vars.is_empty() || !req.extra_secrets.is_empty();
-        if has_extras {
-            for (hand_id, base_ctx) in &state.base_vars {
-                let merged = merge_variable_context(base_ctx, &req.extra_vars, &req.extra_secrets);
-                if let Err(err) = self.bus.update_follower_vars(group_id, hand_id, merged) {
-                    restore_base_vars(&self.bus, group_id, &state.base_vars);
-                    return Err(map_multicursor_error(err));
+            let has_extras = !req.extra_vars.is_empty() || !req.extra_secrets.is_empty();
+            if has_extras {
+                for (hand_id, base_ctx) in &state.base_vars {
+                    let merged =
+                        merge_variable_context(base_ctx, &req.extra_vars, &req.extra_secrets);
+                    if let Err(err) = self.bus.update_follower_vars(group_id, hand_id, merged) {
+                        restore_base_vars(&self.bus, group_id, &state.base_vars);
+                        return Err(map_multicursor_error(err));
+                    }
                 }
             }
-        }
 
-        let receipt_result = self.bus.broadcast_action(group_id, &req.action);
+            let receipt_result = self.bus.broadcast_action(group_id, &req.action);
 
-        if has_extras {
-            restore_base_vars(&self.bus, group_id, &state.base_vars);
-        }
+            if has_extras {
+                restore_base_vars(&self.bus, group_id, &state.base_vars);
+            }
 
-        let receipt = receipt_result.map_err(map_multicursor_error)?;
-        let jitter_by_hand = collect_dispatched_jitter(&mut state.rx, receipt.seq);
-        broadcasts_sent.fetch_add(1, Ordering::Relaxed);
+            let receipt = receipt_result.map_err(map_multicursor_error)?;
+            let dispatches = collect_dispatches(&mut state.rx, receipt.seq);
+            broadcasts_sent.fetch_add(1, Ordering::Relaxed);
 
+            let mut redact_contexts = BTreeMap::new();
+            for follower in &receipt.followers {
+                let ctx = state.base_vars.get(&follower.hand_id).map_or_else(
+                    || build_variable_context(&BTreeMap::new(), &req.extra_secrets),
+                    |base| merge_variable_context(base, &BTreeMap::new(), &req.extra_secrets),
+                );
+                redact_contexts.insert(follower.hand_id.clone(), ctx);
+            }
+
+            (receipt, dispatches, redact_contexts)
+        };
+
+        let mut delivered = receipt.delivered;
+        let mut failed = receipt.failed;
+        let default_ctx = build_variable_context(&BTreeMap::new(), &req.extra_secrets);
         let mut deliveries = Vec::with_capacity(receipt.followers.len());
+
         for follower in receipt.followers {
-            let jitter_ms = jitter_by_hand.get(&follower.hand_id).copied().unwrap_or(0);
-            let redact_ctx = state.base_vars.get(&follower.hand_id).map_or_else(
-                || build_variable_context(&BTreeMap::new(), &req.extra_secrets),
-                |base| merge_variable_context(base, &BTreeMap::new(), &req.extra_secrets),
-            );
-            let redacted_summary = follower
-                .redacted_summary
-                .map(|summary| TemplateRenderer::redact_text(&summary, &redact_ctx));
-            let error = follower
-                .error
-                .map(|err_text| TemplateRenderer::redact_text(&err_text, &redact_ctx));
-
-            deliveries.push(MultiCursorDeliveryDto {
-                hand_id: follower.hand_id,
-                status: follower.status,
-                redacted_summary,
-                error,
-                jitter_ms,
-            });
+            let dispatch = dispatches.get(&follower.hand_id);
+            let redact_ctx = redact_contexts
+                .get(&follower.hand_id)
+                .unwrap_or(&default_ctx);
+            let dto = execute_follower_delivery(
+                effective_executor,
+                dispatch,
+                redact_ctx,
+                follower,
+                &mut delivered,
+                &mut failed,
+            )
+            .await;
+            deliveries.push(dto);
         }
-
-        drop(state);
 
         Ok(MultiCursorBroadcastSummary {
             seq: receipt.seq,
             group_id: receipt.group_id,
             leader: receipt.leader,
             total_followers: receipt.total_followers,
-            delivered: receipt.delivered,
+            delivered,
             skipped: receipt.skipped,
-            failed: receipt.failed,
+            failed,
             deliveries,
             timestamp: receipt.timestamp,
         })
@@ -1750,16 +1805,70 @@ fn drain_stale_dispatches(rx: &mut broadcast::Receiver<MultiCursorDispatch>) {
     while let Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) = rx.try_recv() {}
 }
 
-fn collect_dispatched_jitter(
+async fn execute_follower_delivery(
+    executor: Option<&dyn MultiCursorActionExecutor>,
+    dispatch: Option<&MultiCursorDispatch>,
+    redact_ctx: &VariableContext,
+    follower: FollowerReceipt,
+    delivered: &mut usize,
+    failed: &mut usize,
+) -> MultiCursorDeliveryDto {
+    let jitter_ms = dispatch.map_or(0, |d| d.jitter_ms);
+    let mut status = follower.status;
+    let mut redacted_summary = follower
+        .redacted_summary
+        .map(|summary| TemplateRenderer::redact_text(&summary, redact_ctx));
+    let mut error = follower
+        .error
+        .map(|err_text| TemplateRenderer::redact_text(&err_text, redact_ctx));
+
+    if status == FollowerDeliveryStatus::Delivered
+        && let (Some(exec), Some(disp)) = (executor, dispatch)
+    {
+        match exec
+            .execute_follower_action(&follower.hand_id, &disp.resolved.action, disp.jitter_ms)
+            .await
+        {
+            Ok(MultiCursorFollowerOutcome::Executed {
+                redacted_summary: Some(override_summary),
+            }) => {
+                redacted_summary =
+                    Some(TemplateRenderer::redact_text(&override_summary, redact_ctx));
+            }
+            Ok(
+                MultiCursorFollowerOutcome::Executed {
+                    redacted_summary: None,
+                }
+                | MultiCursorFollowerOutcome::BusOnly,
+            ) => {}
+            Err(err) => {
+                status = FollowerDeliveryStatus::TemplateError;
+                *delivered = delivered.saturating_sub(1);
+                *failed = failed.saturating_add(1);
+                error = Some(TemplateRenderer::redact_text(&err.to_string(), redact_ctx));
+            }
+        }
+    }
+
+    MultiCursorDeliveryDto {
+        hand_id: follower.hand_id,
+        status,
+        redacted_summary,
+        error,
+        jitter_ms,
+    }
+}
+
+fn collect_dispatches(
     rx: &mut broadcast::Receiver<MultiCursorDispatch>,
     expected_seq: u64,
-) -> BTreeMap<HandId, u64> {
-    let mut jitter_by_hand = BTreeMap::new();
+) -> BTreeMap<HandId, MultiCursorDispatch> {
+    let mut dispatches = BTreeMap::new();
     loop {
         match rx.try_recv() {
             Ok(dispatch) => {
                 if dispatch.seq == expected_seq {
-                    jitter_by_hand.insert(dispatch.follower, dispatch.jitter_ms);
+                    dispatches.insert(dispatch.follower.clone(), dispatch);
                 }
             }
             Err(broadcast::error::TryRecvError::Lagged(_)) => {}
@@ -1768,7 +1877,90 @@ fn collect_dispatched_jitter(
             }
         }
     }
-    jitter_by_hand
+    dispatches
+}
+
+/// Resolves a semantic target against a Hand's compact accessibility snapshot nodes.
+pub(crate) fn resolve_semantic_target_handle(
+    hand_id: &HandId,
+    nodes: &[SnapshotNode],
+    target: &SemanticTarget,
+) -> Option<String> {
+    if let Some(raw_handle) = target
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+    {
+        if let Some(node) = nodes.iter().find(|n| n.handle == raw_handle) {
+            return Some(node.handle.clone());
+        }
+        if target.role.is_none()
+            && target.name.is_none()
+            && let Some(rest) = raw_handle.strip_prefix('@')
+            && let Some((_, suffix)) = rest.split_once(':')
+        {
+            let remapped = format!("@{hand_id}:{suffix}");
+            if let Some(node) = nodes.iter().find(|n| n.handle == remapped) {
+                return Some(node.handle.clone());
+            }
+        }
+    }
+
+    let role = target
+        .role
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let name = target
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
+    match (role, name) {
+        (Some(expected_role), Some(expected_name)) => {
+            if let Some(node) = nodes.iter().find(|n| {
+                n.role.eq_ignore_ascii_case(expected_role)
+                    && n.name.eq_ignore_ascii_case(expected_name)
+            }) {
+                return Some(node.handle.clone());
+            }
+
+            let needle = expected_name.to_ascii_lowercase();
+            if let Some(node) = nodes.iter().find(|n| {
+                n.role.eq_ignore_ascii_case(expected_role)
+                    && n.name.to_ascii_lowercase().contains(&needle)
+            }) {
+                return Some(node.handle.clone());
+            }
+
+            if target.selector.is_none() {
+                let mut role_matches = nodes
+                    .iter()
+                    .filter(|n| n.role.eq_ignore_ascii_case(expected_role));
+                if let (Some(first), None) = (role_matches.next(), role_matches.next()) {
+                    return Some(first.handle.clone());
+                }
+            }
+            None
+        }
+        (Some(expected_role), None) => nodes
+            .iter()
+            .find(|n| n.role.eq_ignore_ascii_case(expected_role))
+            .map(|n| n.handle.clone()),
+        (None, Some(expected_name)) => nodes
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(expected_name))
+            .or_else(|| {
+                let needle = expected_name.to_ascii_lowercase();
+                nodes
+                    .iter()
+                    .find(|n| n.name.to_ascii_lowercase().contains(&needle))
+            })
+            .map(|n| n.handle.clone()),
+        (None, None) => None,
+    }
 }
 
 fn map_multicursor_error(err: SwarmError) -> SahasraError {
@@ -2168,6 +2360,15 @@ impl Phase456Manager {
         self
     }
 
+    /// Configures a [`MultiCursorActionExecutor`] for driving real follower Hands.
+    pub fn with_multicursor_executor(
+        mut self,
+        executor: Arc<dyn MultiCursorActionExecutor>,
+    ) -> Self {
+        self.multicursor = self.multicursor.with_executor(executor);
+        self
+    }
+
     /// Returns a reference to the [`DagService`].
     pub const fn dag(&self) -> &DagService {
         &self.dag
@@ -2242,6 +2443,18 @@ impl Phase456Manager {
         req: MultiCursorBroadcastRequest,
     ) -> SahasraResult<MultiCursorBroadcastSummary> {
         self.multicursor.broadcast(group_id, req).await
+    }
+
+    /// Broadcasts a semantic action across a Multi-Cursor group using `executor` for live followers.
+    pub async fn broadcast_multicursor_with_executor(
+        &self,
+        group_id: &str,
+        req: MultiCursorBroadcastRequest,
+        executor: Option<&dyn MultiCursorActionExecutor>,
+    ) -> SahasraResult<MultiCursorBroadcastSummary> {
+        self.multicursor
+            .broadcast_with_executor(group_id, req, executor)
+            .await
     }
 
     /// Validates `enclave`, resolves its policy from [`NetPolicyGuard`], and starts its loopback proxy.

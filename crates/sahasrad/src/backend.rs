@@ -17,7 +17,7 @@ use sahasra_core::{
     FleetSnapshot, GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse,
     InteractionMode, LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider,
     NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction,
-    PolicyEnforcementHook, SahasraError, SahasraResult, SnapshotMode, SnapshotNode,
+    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, SnapshotMode, SnapshotNode,
     SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
@@ -25,7 +25,7 @@ use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, EvictionCandidate,
     McpToolCallResult, RamGovernor,
 };
-use sahasra_swarm::SwarmSchedulerConfig;
+use sahasra_swarm::{SemanticAction, SwarmSchedulerConfig};
 use sahasra_vault::SessionCheckpoint;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{RwLock, broadcast, mpsc};
@@ -35,13 +35,14 @@ use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
     LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
-    Phase7EcosystemManager, RbacStatusResponse, RegisterFleetNodeRequest,
+    Phase7EcosystemManager, RbacStatusResponse, RegisterFleetNodeRequest, RevokeTokenResponse,
 };
 use crate::phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
     DagRunSummary, EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest,
-    MigrationReport, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
-    MultiCursorGroupInfo, Phase456Manager, ShutdownRequest, ShutdownResponse, StartProxyRequest,
+    MigrationReport, MultiCursorActionExecutor, MultiCursorBroadcastRequest,
+    MultiCursorBroadcastSummary, MultiCursorFollowerOutcome, MultiCursorGroupInfo, Phase456Manager,
+    ShutdownRequest, ShutdownResponse, StartProxyRequest, resolve_semantic_target_handle,
 };
 use crate::recorder::{
     RecordedHttpExchange, RecordingBuffer, ScriptRecordingStatus, StartScriptRecordingRequest,
@@ -307,6 +308,18 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         &self,
         req: MintTokenRequest,
     ) -> BoxFuture<'_, SahasraResult<MintTokenResponse>>;
+
+    fn revoke_rbac_token(
+        &self,
+        token_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<RevokeTokenResponse>>;
+
+    fn rbac_authorize_request(
+        &self,
+        credential: Option<&str>,
+        permission: RbacPermission,
+        target_enclave: Option<&str>,
+    ) -> SahasraResult<AuthContext>;
 
     fn list_fleet_nodes(&self) -> BoxFuture<'_, SahasraResult<FleetSnapshot>>;
 
@@ -865,7 +878,9 @@ impl LocalDaemonBackend {
             Arc::clone(&auth_provider),
             Arc::clone(&audit_sink),
         );
-        let phase7 = Phase7EcosystemManager::new(entitlement_gate.clone(), None);
+        let phase7 = Phase7EcosystemManager::new(entitlement_gate.clone(), None)
+            .with_allow_live_desktop_mutations(config.allow_live_desktop_mutations)
+            .with_require_rbac(config.require_rbac);
 
         Self {
             config: StdRwLock::new(config),
@@ -934,9 +949,18 @@ impl LocalDaemonBackend {
             net_guard.register_enclave(default_cfg).await?;
         }
 
-        Ok(Self::new(config, socket_path)
+        let persisted_tokens = vault.list_rbac_tokens().await?;
+        let persisted_fleet_nodes = vault.list_fleet_nodes().await?;
+
+        let backend = Self::new(config, socket_path)
             .with_net_guard(net_guard)
-            .with_vault(vault))
+            .with_vault(vault);
+        let _ = backend.phase7.rbac().hydrate_tokens(persisted_tokens)?;
+        let _ = backend
+            .phase7
+            .fleet()
+            .hydrate_nodes(persisted_fleet_nodes)?;
+        Ok(backend)
     }
 
     fn build_swarm_bridge(&self, gate: EntitlementGate) -> SwarmRunnerBridge {
@@ -1027,6 +1051,26 @@ impl LocalDaemonBackend {
     /// Returns a reference to the unified Phase 4–7 [`Phase7EcosystemManager`].
     pub const fn phase7(&self) -> &Phase7EcosystemManager {
         &self.phase7
+    }
+
+    /// Explicitly permits or forbids live OS desktop mutations (`use_mock = false`).
+    pub fn with_allow_live_desktop_mutations(self, allow: bool) -> Self {
+        self.config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .allow_live_desktop_mutations = allow;
+        self.phase7.set_allow_live_desktop_mutations(allow);
+        self
+    }
+
+    /// Explicitly enables or disables strict bearer-token RBAC (`require_rbac`).
+    pub fn with_require_rbac(self, require: bool) -> Self {
+        self.config
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .require_rbac = require;
+        self.phase7.set_require_rbac(require);
+        self
     }
 
     /// Overrides the [`AuthProvider`] extension hook.
@@ -2646,7 +2690,10 @@ impl LocalDaemonBackend {
         req: MintTokenRequest,
     ) -> SahasraResult<MintTokenResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
-        let minted = self.phase7.rbac().mint_token(req)?;
+        let (minted, record) = self.phase7.rbac().mint_token_with_record(req)?;
+        if let Some(vault) = &self.vault {
+            vault.upsert_rbac_token(&record).await?;
+        }
 
         let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
@@ -2665,6 +2712,37 @@ impl LocalDaemonBackend {
         Ok(minted)
     }
 
+    async fn revoke_rbac_token_inner(
+        &self,
+        token_id: String,
+    ) -> SahasraResult<RevokeTokenResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let trimmed = token_id.trim();
+        let mut revoked = self.phase7.rbac().revoke_token(trimmed);
+        if let Some(vault) = &self.vault {
+            revoked = vault.revoke_rbac_token(trimmed).await? || revoked;
+        }
+
+        let default_enclave = self.current_config_snapshot().default_enclave;
+        self.record_audit(AuditRecord::new(
+            &default_enclave,
+            None,
+            &auth.principal,
+            "rbac.token.revoke",
+            "ok",
+            serde_json::json!({
+                "token_id": trimmed,
+                "revoked": revoked,
+            }),
+        ))
+        .await?;
+
+        Ok(RevokeTokenResponse {
+            token_id: trimmed.to_owned(),
+            revoked,
+        })
+    }
+
     async fn list_fleet_nodes_inner(&self) -> SahasraResult<FleetSnapshot> {
         let _auth = self.auth_provider.authenticate(None).await?;
         let overflow_mode = self.current_config_snapshot().overflow_mode;
@@ -2677,6 +2755,9 @@ impl LocalDaemonBackend {
     ) -> SahasraResult<CloudNodeSpec> {
         let auth = self.auth_provider.authenticate(None).await?;
         let spec = self.phase7.fleet().register_node(req)?;
+        if let Some(vault) = &self.vault {
+            vault.upsert_fleet_node(&spec).await?;
+        }
         let default_enclave = self.current_config_snapshot().default_enclave;
 
         self.record_audit(AuditRecord::new(
@@ -2701,7 +2782,11 @@ impl LocalDaemonBackend {
         node_id: String,
     ) -> SahasraResult<DeleteFleetNodeResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
-        let response = self.phase7.fleet().remove_node(&node_id);
+        let mut response = self.phase7.fleet().remove_node(&node_id);
+        if let Some(vault) = &self.vault {
+            response.removed =
+                vault.delete_fleet_node(&response.node_id).await? || response.removed;
+        }
 
         let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
@@ -2770,7 +2855,10 @@ impl LocalDaemonBackend {
         req: MultiCursorBroadcastRequest,
     ) -> SahasraResult<MultiCursorBroadcastSummary> {
         let auth = self.auth_provider.authenticate(None).await?;
-        let summary = self.phase456.broadcast_multicursor(&group_id, req).await?;
+        let summary = self
+            .phase456
+            .broadcast_multicursor_with_executor(&group_id, req, Some(self))
+            .await?;
 
         let default_enclave = self.current_config_snapshot().default_enclave;
         self.record_audit(AuditRecord::new(
@@ -2790,6 +2878,120 @@ impl LocalDaemonBackend {
         ))
         .await?;
         Ok(summary)
+    }
+
+    async fn resolve_local_follower_handle(
+        &self,
+        hand_id: &HandId,
+        target: &sahasra_swarm::SemanticTarget,
+        action_label: &str,
+    ) -> SahasraResult<String> {
+        let snap =
+            <Self as ControlPlaneBackend>::snapshot(self, hand_id, SnapshotRequest::default())
+                .await?;
+        resolve_semantic_target_handle(hand_id, &snap.nodes, target).ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "multicursor follower `{hand_id}` could not resolve {action_label} target `{target:?}`"
+            ))
+        })
+    }
+
+    async fn execute_follower_action_inner(
+        &self,
+        hand_id: HandId,
+        action: SemanticAction,
+        jitter_ms: u64,
+    ) -> SahasraResult<MultiCursorFollowerOutcome> {
+        let is_live = {
+            let store = self.store.read().await;
+            store
+                .hands
+                .get(&hand_id)
+                .is_some_and(|hand| hand.summary.state.is_live())
+        };
+        if !is_live {
+            return Ok(MultiCursorFollowerOutcome::BusOnly);
+        }
+
+        if jitter_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(jitter_ms.min(5_000))).await;
+        }
+
+        match action {
+            SemanticAction::Navigate { url_template } => {
+                let _ = self
+                    .navigate_inner(
+                        hand_id,
+                        NavigateRequest {
+                            url: Some(url_template),
+                            action: NavigateAction::Goto,
+                        },
+                    )
+                    .await?;
+            }
+            SemanticAction::Click { target } => {
+                let handle = self
+                    .resolve_local_follower_handle(&hand_id, &target, "click")
+                    .await?;
+                let _ = self
+                    .act_inner(
+                        hand_id,
+                        ActRequest {
+                            actions: vec![ActKind::Click { handle }],
+                        },
+                    )
+                    .await?;
+            }
+            SemanticAction::Type {
+                target,
+                text_template,
+                submit,
+            } => {
+                let handle = self
+                    .resolve_local_follower_handle(&hand_id, &target, "type")
+                    .await?;
+                let _ = self
+                    .act_inner(
+                        hand_id,
+                        ActRequest {
+                            actions: vec![ActKind::Type {
+                                handle,
+                                text: text_template,
+                                submit,
+                            }],
+                        },
+                    )
+                    .await?;
+            }
+            SemanticAction::Scroll {
+                delta_x, delta_y, ..
+            } => {
+                let _ = self
+                    .act_inner(
+                        hand_id,
+                        ActRequest {
+                            actions: vec![ActKind::Eval {
+                                expression: format!("window.scrollBy({delta_x}, {delta_y})"),
+                            }],
+                        },
+                    )
+                    .await?;
+            }
+            SemanticAction::Key { key } => {
+                let _ = self
+                    .act_inner(
+                        hand_id,
+                        ActRequest {
+                            actions: vec![ActKind::Key { key }],
+                        },
+                    )
+                    .await?;
+            }
+        }
+
+        Ok(MultiCursorFollowerOutcome::Executed {
+            redacted_summary: None,
+        })
     }
 
     async fn start_enclave_proxy_inner(
@@ -3573,6 +3775,25 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         Box::pin(self.mint_rbac_token_inner(req))
     }
 
+    fn revoke_rbac_token(
+        &self,
+        token_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<RevokeTokenResponse>> {
+        let token_id = token_id.to_owned();
+        Box::pin(self.revoke_rbac_token_inner(token_id))
+    }
+
+    fn rbac_authorize_request(
+        &self,
+        credential: Option<&str>,
+        permission: RbacPermission,
+        target_enclave: Option<&str>,
+    ) -> SahasraResult<AuthContext> {
+        self.phase7
+            .rbac()
+            .authorize_request(credential, permission, target_enclave)
+    }
+
     fn list_fleet_nodes(&self) -> BoxFuture<'_, SahasraResult<FleetSnapshot>> {
         Box::pin(self.list_fleet_nodes_inner())
     }
@@ -3959,6 +4180,9 @@ impl ControlPlaneBackend for LocalDaemonBackend {
             }
             let loaded_count = enclaves.len();
             *self.config.write().unwrap_or_else(PoisonError::into_inner) = config.clone();
+            self.phase7
+                .set_allow_live_desktop_mutations(config.allow_live_desktop_mutations);
+            self.phase7.set_require_rbac(config.require_rbac);
             for enclave in enclaves {
                 self.register_enclave(enclave).await?;
             }
@@ -3973,6 +4197,8 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                     "max_concurrent_hands": config.max_concurrent_hands,
                     "default_enclave": config.default_enclave,
                     "overflow_mode": config.overflow_mode,
+                    "allow_live_desktop_mutations": config.allow_live_desktop_mutations,
+                    "require_rbac": config.require_rbac,
                     "enclaves_loaded": loaded_count,
                 }),
             ))
@@ -4012,6 +4238,19 @@ impl ControlPlaneBackend for LocalDaemonBackend {
 
     fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
         self.events.subscribe()
+    }
+}
+
+impl MultiCursorActionExecutor for LocalDaemonBackend {
+    fn execute_follower_action<'a>(
+        &'a self,
+        hand_id: &'a HandId,
+        action: &'a SemanticAction,
+        jitter_ms: u64,
+    ) -> BoxFuture<'a, SahasraResult<MultiCursorFollowerOutcome>> {
+        let hand_id = hand_id.clone();
+        let action = action.clone();
+        Box::pin(self.execute_follower_action_inner(hand_id, action, jitter_ms))
     }
 }
 

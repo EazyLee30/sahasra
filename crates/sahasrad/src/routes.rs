@@ -3,17 +3,19 @@
 use std::future;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
-use axum::http::HeaderMap;
+use axum::extract::{Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
+use axum::http::{HeaderMap, Method};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use sahasra_core::{
     ActRequest, ActResponse, AuditRecord, CloudNodeSpec, CreateHandRequest, EnclaveConfig,
     FleetPlacementDecision, FleetSnapshot, HandId, HandSummary, HealthResponse,
-    LicenseStatusResponse, SahasraError, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
-    SwarmRunStatus, TakeoverRequest,
+    LicenseStatusResponse, RbacPermission, SahasraError, SnapshotRequest, SnapshotResponse,
+    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, McpToolCallResult,
@@ -35,7 +37,7 @@ use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
     LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
-    RbacStatusResponse, RegisterFleetNodeRequest,
+    RbacStatusResponse, RegisterFleetNodeRequest, RevokeTokenResponse,
 };
 use crate::phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
@@ -71,6 +73,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/license/verify", post(verify_license))
         .route("/v1/rbac/status", get(rbac_status))
         .route("/v1/rbac/tokens", post(mint_rbac_token))
+        .route("/v1/rbac/tokens/{id}", delete(revoke_rbac_token))
         .route(
             "/v1/fleet/nodes",
             get(list_fleet_nodes).post(register_fleet_node),
@@ -146,7 +149,303 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/system/reload", post(reload_system_config))
         .route("/v1/shutdown", post(shutdown_daemon))
         .fallback(fallback_handler)
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            rbac_auth_middleware,
+        ))
         .with_state(state)
+}
+
+const MAX_AUTH_BODY_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+
+async fn rbac_auth_middleware(
+    State(state): State<AppState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+
+    // Public liveness probe bypasses RBAC enforcement.
+    if method == Method::GET && path == "/v1/health" {
+        return next.run(req).await;
+    }
+
+    let credential = match extract_request_credential(&req, &path) {
+        Ok(cred) => cred,
+        Err(err) => return err.into_response(),
+    };
+
+    let permission = required_permission_for_route(&method, &path);
+    let target_enclave = match resolve_target_enclave(
+        &state,
+        &method,
+        &path,
+        &mut req,
+        credential.is_some(),
+    )
+    .await
+    {
+        Ok(enclave) => enclave,
+        Err(err) => return err.into_response(),
+    };
+
+    if let Err(err) = state.backend().rbac_authorize_request(
+        credential.as_deref(),
+        permission,
+        target_enclave.as_deref(),
+    ) {
+        return ApiError(err).into_response();
+    }
+
+    next.run(req).await
+}
+
+fn extract_request_credential(req: &Request, path: &str) -> Result<Option<String>, ApiError> {
+    if let Some(raw) = req.headers().get(AUTHORIZATION) {
+        let value = raw.to_str().map_err(|_| {
+            ApiError(SahasraError::PolicyDenied(
+                "invalid non-ASCII Authorization header".to_owned(),
+            ))
+        })?;
+        return Ok(Some(value.to_owned()));
+    }
+
+    if is_websocket_route(path)
+        && let Some(query) = req.uri().query()
+        && let Some(token) = query_param_value(query, "token")
+    {
+        return Ok(Some(token));
+    }
+
+    Ok(None)
+}
+
+fn is_websocket_route(path: &str) -> bool {
+    path == "/v1/events"
+        || path
+            .strip_prefix("/v1/hands/")
+            .and_then(|rest| rest.strip_suffix("/stream"))
+            .is_some_and(|hand_id| !hand_id.is_empty() && !hand_id.contains('/'))
+}
+
+fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission {
+    if *method == Method::GET {
+        if path == "/v1/enclaves" || path.starts_with("/v1/enclaves/") {
+            return RbacPermission::ReadEnclaves;
+        }
+        if path == "/v1/audit" {
+            return RbacPermission::ReadAudit;
+        }
+        if path == "/v1/audit/export" {
+            return RbacPermission::ExportAudit;
+        }
+        if path == "/v1/fleet" || path.starts_with("/v1/fleet/") {
+            return RbacPermission::ReadFleet;
+        }
+        if path == "/v1/license" || path == "/v1/rbac/status" {
+            return RbacPermission::ReadLicense;
+        }
+        return RbacPermission::ReadHands;
+    }
+
+    if path == "/v1/rbac/tokens" || path.starts_with("/v1/rbac/tokens/") {
+        return RbacPermission::ManageTokens;
+    }
+    if path.starts_with("/v1/license/") || path == "/v1/license" {
+        return RbacPermission::ManageLicense;
+    }
+    if path == "/v1/fleet"
+        || path.starts_with("/v1/fleet/")
+        || path == "/v1/shutdown"
+        || path.starts_with("/v1/system/")
+    {
+        return RbacPermission::ManageFleet;
+    }
+    if path.starts_with("/v1/enclaves/") {
+        return RbacPermission::ManageEnclaves;
+    }
+    if path.starts_with("/v1/multicursor") {
+        return RbacPermission::MultiCursorSync;
+    }
+    if path.starts_with("/v1/dags/runs/") && path.ends_with("/approve") {
+        return RbacPermission::ApproveDag;
+    }
+    if path.starts_with("/v1/dags/") || path == "/v1/dags" {
+        return RbacPermission::RunDag;
+    }
+    if is_hand_takeover_route(path) {
+        return RbacPermission::TakeoverHand;
+    }
+    if path.starts_with("/v1/hands")
+        || path.starts_with("/v1/scripts")
+        || path.starts_with("/v1/schedules")
+        || path.starts_with("/v1/swarm")
+        || path == "/v1/governor/enforce"
+    {
+        return RbacPermission::ManageHands;
+    }
+
+    RbacPermission::ManageFleet
+}
+
+fn is_hand_takeover_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/hands/") else {
+        return false;
+    };
+    let Some((hand_id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !hand_id.is_empty() && matches!(action, "takeover" | "resume" | "input")
+}
+
+async fn resolve_target_enclave(
+    state: &AppState,
+    method: &Method,
+    path: &str,
+    req: &mut Request,
+    has_credential: bool,
+) -> Result<Option<String>, ApiError> {
+    if let Some(rest) = path.strip_prefix("/v1/enclaves/")
+        && let Some(name) = rest
+            .split('/')
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(percent_decode_query_value(name)));
+    }
+
+    if let Some(query) = req.uri().query()
+        && let Some(enclave) = query_param_value(query, "enclave")
+    {
+        let trimmed = enclave.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_owned()));
+        }
+    }
+
+    if !has_credential {
+        return Ok(None);
+    }
+
+    if let Some(hand_id) = extract_hand_id_from_path(path)
+        && let Ok(summary) = state.backend().get_hand(&HandId::new(hand_id)).await
+    {
+        return Ok(Some(summary.enclave));
+    }
+
+    if *method == Method::POST && is_enclave_body_post_route(path) {
+        return extract_enclave_from_post_body(state, path, req).await;
+    }
+
+    Ok(None)
+}
+
+fn extract_hand_id_from_path(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("/v1/hands/")?;
+    let id = rest.split('/').next()?.trim();
+    if id.is_empty() || matches!(id, "api" | "mcp" | "desktop" | "script") {
+        return None;
+    }
+    Some(id)
+}
+
+fn is_enclave_body_post_route(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/hands"
+            | "/v1/hands/api/invoke"
+            | "/v1/hands/mcp/call"
+            | "/v1/hands/desktop/action"
+            | "/v1/hands/script/run"
+            | "/v1/swarms"
+            | "/v1/swarm/runs"
+            | "/v1/dags/runs"
+            | "/v1/fleet/plan"
+    )
+}
+
+async fn extract_enclave_from_post_body(
+    state: &AppState,
+    path: &str,
+    req: &mut Request,
+) -> Result<Option<String>, ApiError> {
+    let original = std::mem::replace(req, Request::new(Body::empty()));
+    let (parts, body) = original.into_parts();
+    let bytes = to_bytes(body, MAX_AUTH_BODY_INSPECT_BYTES)
+        .await
+        .map_err(|err| {
+            ApiError(SahasraError::InvalidConfig(format!(
+                "failed to read request body: {err}"
+            )))
+        })?;
+    *req = Request::from_parts(parts, Body::from(bytes.clone()));
+
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
+    else {
+        return Ok(None);
+    };
+
+    if let Some(enclave) = map
+        .get("enclave")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(enclave.to_owned()));
+    }
+
+    let fallback = if path == "/v1/hands" {
+        "default".to_owned()
+    } else {
+        state.backend().current_config().default_enclave
+    };
+    Ok(Some(fallback))
+}
+
+fn query_param_value(query: &str, expected_key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_key, raw_val) = match pair.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (pair, ""),
+        };
+        if percent_decode_query_value(raw_key) == expected_key {
+            return Some(percent_decode_query_value(raw_val));
+        }
+    }
+    None
+}
+
+fn percent_decode_query_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut idx = 0;
+    while idx < bytes.len() {
+        if bytes[idx] == b'%'
+            && idx + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[idx + 1]), hex_nibble(bytes[idx + 2]))
+        {
+            out.push((hi << 4) | lo);
+            idx += 3;
+            continue;
+        }
+        out.push(bytes[idx]);
+        idx += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 async fn health(State(state): State<AppState>) -> ApiResult<HealthResponse> {
@@ -512,6 +811,14 @@ async fn mint_rbac_token(
     let req: MintTokenRequest = parse_json_body(&bytes)?;
     let minted = state.backend().mint_rbac_token(req).await?;
     created_json(minted)
+}
+
+async fn revoke_rbac_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<RevokeTokenResponse> {
+    let revoked = state.backend().revoke_rbac_token(&id).await?;
+    ok_json(revoked)
 }
 
 async fn list_fleet_nodes(State(state): State<AppState>) -> ApiResult<FleetSnapshot> {
