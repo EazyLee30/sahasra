@@ -28,6 +28,20 @@ import {
   type StatisticalSummary,
 } from './stats.ts';
 import {
+  aggregateProcessCpuSamples,
+  discoverDaemonPidFromProcessList,
+  discoverRunningDeskPid,
+  parsePsCpuOutput,
+  resolveDaemonPid,
+  sampleDualProcessCpuWindow,
+  sampleProcessCpuPct,
+  type DualProcessCpuWindowOptions,
+  type DualProcessCpuWindowResult,
+  type ProcessCommandRunner,
+  type ProcessCpuSampleSummary,
+  type ProcessDiscoveryOptions,
+} from './process_cpu.ts';
+import {
   SahasraApiError,
   SahasraClient,
   type ActKind,
@@ -42,6 +56,21 @@ import {
   type SnapshotNode,
 } from '../sdk/typescript/src/index.ts';
 
+export {
+  aggregateProcessCpuSamples,
+  discoverDaemonPidFromProcessList,
+  discoverRunningDeskPid,
+  parsePsCpuOutput,
+  resolveDaemonPid,
+  sampleDualProcessCpuWindow,
+  sampleProcessCpuPct,
+  type DualProcessCpuWindowOptions,
+  type DualProcessCpuWindowResult,
+  type ProcessCommandRunner,
+  type ProcessCpuSampleSummary,
+  type ProcessDiscoveryOptions,
+};
+
 export interface RunnerOptions {
   mode: 'harness' | 'daemon';
   gates: GateId[] | 'all';
@@ -53,10 +82,19 @@ export interface RunnerOptions {
   outputPath?: string;
   format?: 'json' | 'markdown' | 'both';
   help?: boolean;
+  grid6SampleWindowMs?: number;
+  grid6SampleIntervalMs?: number;
+  processCommandRunner?: ProcessCommandRunner;
+  processEnv?: Record<string, string | undefined>;
 }
 
 const DEFAULT_WARMUP_ROUNDS = 1;
 const DEFAULT_SAMPLE_ROUNDS = 5;
+const GRID6_TARGET_HANDS = 6;
+const GRID6_SCREENCAST_FPS_TARGET = 2;
+const GRID6_SCREENCAST_QUALITY = 50;
+const DEFAULT_GRID6_STREAM_WINDOW_MS = 4500;
+const DEFAULT_GRID6_SAMPLE_INTERVAL_MS = 500;
 
 export function formatCliHelp(): string {
   return [
@@ -2312,12 +2350,207 @@ async function runDaemonGates(
                 `input_rtt_p95_ms fell back to POST /v1/hands/{id}/resume RTT because ${fallbackReason}.`,
               );
             }
-
-            notes.push(
-              'grid6_desk_cpu_pct left SKIP: requires live Tauri Control Deck 6-tile renderer (never fabricated per §4.1 Iron Rule).',
-            );
           } finally {
             await deleteTrackedHand(hand.hand_id);
+          }
+
+          // Probe 6-Hand Swarm Grid concurrent WS streaming & OS CPU sampling (sahasrad + optional sahasra-desk).
+          try {
+            const daemonPid = resolveDaemonPid(initialHealth.pid, {
+              env: options.processEnv,
+              commandRunner: options.processCommandRunner,
+            });
+            const deskPid = discoverRunningDeskPid({
+              env: options.processEnv,
+              commandRunner: options.processCommandRunner,
+            });
+            const grid6WindowMs = Math.max(
+              50,
+              options.grid6SampleWindowMs ?? DEFAULT_GRID6_STREAM_WINDOW_MS,
+            );
+            const grid6IntervalMs = Math.max(
+              10,
+              options.grid6SampleIntervalMs ?? DEFAULT_GRID6_SAMPLE_INTERVAL_MS,
+            );
+
+            const gridHands: HandSummary[] = [];
+            let gridCapReason: string | null = null;
+
+            try {
+              for (let i = 0; i < GRID6_TARGET_HANDS; i += 1) {
+                const page = FIXTURE_PAGES[i % FIXTURE_PAGES.length]!;
+                const targetUrl = `${server.url}${page.path}`;
+                let created: HandSummary;
+                try {
+                  created = await createTrackedHand({
+                    name: `bench-bg05-grid-${i + 1}`,
+                    enclave: 'default',
+                    url: targetUrl,
+                    engine_mode: 'full',
+                    interaction_mode: 'headless',
+                  });
+                } catch (createErr) {
+                  if (
+                    createErr instanceof SahasraApiError &&
+                    (createErr.code === 'RAM_BUDGET_EXCEEDED' ||
+                      createErr.code === 'POLICY_DENIED' ||
+                      createErr.httpStatus === 429)
+                  ) {
+                    gridCapReason = errorMessage(createErr);
+                    break;
+                  }
+                  throw createErr;
+                }
+
+                gridHands.push(created);
+
+                if (created.url !== targetUrl) {
+                  try {
+                    await client.navigate(created.hand_id, { url: targetUrl });
+                  } catch (navErr) {
+                    if (!isUnsupportedEndpointError(navErr)) {
+                      throw navErr;
+                    }
+                  }
+                }
+              }
+
+              if (gridHands.length === 0) {
+                notes.push(
+                  `grid6_desk_cpu_pct left SKIP: 0/${GRID6_TARGET_HANDS} concurrent hands spawned${gridCapReason !== null ? ` (${gridCapReason})` : ''}.`,
+                );
+              } else {
+                const streamAbort = new AbortController();
+                const samplerAbort = new AbortController();
+                const gridStreamState = {
+                  totalFrames: 0,
+                  streamsWithFrames: 0,
+                  streamErrors: 0,
+                  firstError: null as string | null,
+                  remainingStreams: gridHands.length,
+                };
+
+                const streamTasks = gridHands.map(async (gridHand) => {
+                  let handFrames = 0;
+                  try {
+                    const stream = client.subscribeScreencast(gridHand.hand_id, {
+                      fps: GRID6_SCREENCAST_FPS_TARGET,
+                      quality: GRID6_SCREENCAST_QUALITY,
+                      signal: streamAbort.signal,
+                    });
+                    for await (const frame of stream) {
+                      if (frame.seq >= 0) {
+                        handFrames += 1;
+                        gridStreamState.totalFrames += 1;
+                      }
+                      if (streamAbort.signal.aborted) {
+                        break;
+                      }
+                    }
+                  } catch (streamErr) {
+                    if (!streamAbort.signal.aborted) {
+                      gridStreamState.streamErrors += 1;
+                      if (gridStreamState.firstError === null) {
+                        gridStreamState.firstError = errorMessage(streamErr);
+                      }
+                    }
+                  } finally {
+                    if (handFrames > 0) {
+                      gridStreamState.streamsWithFrames += 1;
+                    }
+                    gridStreamState.remainingStreams -= 1;
+                    if (gridStreamState.remainingStreams <= 0 && !streamAbort.signal.aborted) {
+                      samplerAbort.abort();
+                    }
+                  }
+                });
+
+                const cpuWindow = await sampleDualProcessCpuWindow({
+                  daemonPid,
+                  deskPid,
+                  windowMs: grid6WindowMs,
+                  intervalMs: grid6IntervalMs,
+                  signal: samplerAbort.signal,
+                  commandRunner: options.processCommandRunner,
+                });
+
+                streamAbort.abort();
+                await Promise.allSettled(streamTasks);
+
+                const hasDaemonSamples =
+                  gridStreamState.totalFrames > 0 &&
+                  cpuWindow.daemon !== null &&
+                  cpuWindow.daemon.samples.length > 0;
+                const daemonSummaryText =
+                  hasDaemonSamples && cpuWindow.daemon !== null
+                    ? `sahasrad (pid=${cpuWindow.daemon.pid}) mean CPU=${round2(cpuWindow.daemon.meanPct)}% (p95=${round2(cpuWindow.daemon.summary.p95)}%, ${cpuWindow.daemon.samples.length} samples)`
+                    : daemonPid !== null
+                      ? `sahasrad (pid=${daemonPid}) yielded 0 ps CPU samples`
+                      : 'sahasrad PID unavailable for ps CPU sampling';
+
+                if (hasDaemonSamples && cpuWindow.daemon !== null) {
+                  metrics['grid6_daemon_stream_cpu_pct'] = {
+                    metric: 'grid6_daemon_stream_cpu_pct',
+                    value: round2(cpuWindow.daemon.meanPct),
+                    unit: '%',
+                    samples: cpuWindow.daemon.samples.length,
+                    p50: round2(cpuWindow.daemon.summary.p50),
+                    p95: round2(cpuWindow.daemon.summary.p95),
+                    note: `Live sahasrad (pid=${cpuWindow.daemon.pid}) CPU% across ${gridStreamState.streamsWithFrames}/${gridHands.length} active WS streams (${gridHands.length}/${GRID6_TARGET_HANDS} hands spawned, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms at fps=${GRID6_SCREENCAST_FPS_TARGET}, quality=${GRID6_SCREENCAST_QUALITY})`,
+                  };
+                }
+
+                if (
+                  gridHands.length === GRID6_TARGET_HANDS &&
+                  gridStreamState.totalFrames > 0 &&
+                  cpuWindow.desk !== null &&
+                  cpuWindow.desk.samples.length > 0
+                ) {
+                  metrics['grid6_desk_cpu_pct'] = {
+                    metric: 'grid6_desk_cpu_pct',
+                    value: round2(cpuWindow.desk.meanPct),
+                    unit: '%',
+                    samples: cpuWindow.desk.samples.length,
+                    p50: round2(cpuWindow.desk.summary.p50),
+                    p95: round2(cpuWindow.desk.summary.p95),
+                    note: `Live sahasra-desk (pid=${cpuWindow.desk.pid}) CPU% across ${gridHands.length}/${GRID6_TARGET_HANDS} WS streams (${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms at fps=${GRID6_SCREENCAST_FPS_TARGET}, quality=${GRID6_SCREENCAST_QUALITY})`,
+                  };
+                  notes.push(
+                    `6-hand Grid probe (${gridHands.length}/${GRID6_TARGET_HANDS} hands, ${gridStreamState.streamsWithFrames} active streams, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms): sahasra-desk (pid=${cpuWindow.desk.pid}) mean CPU=${round2(cpuWindow.desk.meanPct)}% (${cpuWindow.desk.samples.length} samples); ${daemonSummaryText}.`,
+                  );
+                } else {
+                  let skipReason: string;
+                  if (gridCapReason !== null) {
+                    skipReason = `concurrent 6-hand spawn was capped at ${gridHands.length}/${GRID6_TARGET_HANDS} hands (${gridCapReason})`;
+                  } else if (gridHands.length < GRID6_TARGET_HANDS) {
+                    skipReason = `only ${gridHands.length}/${GRID6_TARGET_HANDS} concurrent hands spawned`;
+                  } else if (gridStreamState.totalFrames === 0) {
+                    const errorSuffix =
+                      gridStreamState.firstError !== null
+                        ? ` (${gridStreamState.streamErrors} stream errors: ${gridStreamState.firstError})`
+                        : '';
+                    skipReason = `live WS /v1/hands/{id}/stream yielded 0 frames across ${gridHands.length} concurrent hands${errorSuffix}`;
+                  } else if (deskPid === null) {
+                    skipReason =
+                      'live sahasra-desk GUI process was not running alongside headless sahasrad (never fabricated per §4.1 Iron Rule)';
+                  } else {
+                    skipReason = `detected sahasra-desk (pid=${deskPid}) yielded 0 ps CPU samples`;
+                  }
+
+                  notes.push(
+                    `grid6_desk_cpu_pct left SKIP: ${skipReason}. Concurrent probe (${gridHands.length}/${GRID6_TARGET_HANDS} hands, ${gridStreamState.streamsWithFrames} streams with frames, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms): ${daemonSummaryText}.`,
+                  );
+                }
+              }
+            } finally {
+              await Promise.allSettled(
+                gridHands.map((gridHand) => deleteTrackedHand(gridHand.hand_id)),
+              );
+            }
+          } catch (gridErr) {
+            notes.push(
+              `BG-05 6-hand stream CPU probe skipped due to daemon response: ${errorMessage(gridErr)}`,
+            );
           }
         } catch (err) {
           notes.push(`Live BG-05 probe skipped due to daemon response: ${errorMessage(err)}`);
