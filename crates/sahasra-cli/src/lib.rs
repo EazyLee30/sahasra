@@ -39,7 +39,7 @@ use crate::client::{
     ProtocolActionDto, ProtocolProbeDto, RegisterFleetNodeRequest, ResumeRequest, ScriptKindDto,
     ScriptRunRequest, StartScriptRecordingRequest, StopScriptRecordingRequest,
     SyncBroadcastRequest, UpsertScriptRequest, WatchActionStepDto, WatchConditionDto,
-    WatchTriggerDto, validate_hand_path_segment,
+    WatchTriggerDto, validate_hand_path_segment, validate_token_path_segment,
 };
 use crate::enclave_exec::ShellKind;
 use crate::error::{
@@ -127,22 +127,33 @@ impl CommandOutcome {
     }
 }
 
+fn build_daemon_client(socket_path: impl Into<PathBuf>, token: Option<&str>) -> DaemonClient {
+    DaemonClient::new(socket_path).with_bearer_token(token.map(ToOwned::to_owned))
+}
+
 /// Dispatches a parsed [`Cli`] command and returns its [`CommandOutcome`] or [`CliError`].
 pub async fn execute(cli: Cli, out_cfg: OutputConfig) -> Result<CommandOutcome, CliError> {
+    let token = cli.token.as_deref();
     match cli.command {
-        Command::Exec(exec_args) => execute_exec(&exec_args, cli.socket.as_deref(), out_cfg).await,
-        Command::Env(env_args) => execute_env(&env_args, cli.socket.as_deref(), out_cfg).await,
-        Command::License(license_args) => {
-            execute_license(license_args.command, cli.socket.as_deref(), out_cfg).await
+        Command::Exec(exec_args) => {
+            execute_exec(&exec_args, cli.socket.as_deref(), token, out_cfg).await
         }
-        Command::Mcp(mcp_args) => execute_mcp(mcp_args, cli.socket.as_deref(), out_cfg).await,
+        Command::Env(env_args) => {
+            execute_env(&env_args, cli.socket.as_deref(), token, out_cfg).await
+        }
+        Command::License(license_args) => {
+            execute_license(license_args.command, cli.socket.as_deref(), token, out_cfg).await
+        }
+        Command::Mcp(mcp_args) => {
+            execute_mcp(mcp_args, cli.socket.as_deref(), token, out_cfg).await
+        }
         Command::Start(start_args) => {
             let socket_path = resolve_socket_path(cli.socket.as_deref())?;
-            execute_start(&start_args, &socket_path, out_cfg).await
+            execute_start(&start_args, &socket_path, token, out_cfg).await
         }
         other => {
             let socket_path = resolve_socket_path(cli.socket.as_deref())?;
-            let client = DaemonClient::new(socket_path);
+            let client = build_daemon_client(socket_path, token);
             execute_daemon_command(other, &client, out_cfg).await
         }
     }
@@ -161,6 +172,7 @@ async fn resolve_enclave_proxy_addr(
     enclave: &str,
     explicit_proxy: Option<&str>,
     socket: Option<&Path>,
+    token: Option<&str>,
 ) -> Option<String> {
     if let Some(raw) = explicit_proxy {
         let trimmed = raw.trim();
@@ -172,7 +184,7 @@ async fn resolve_enclave_proxy_addr(
     let Ok(socket_path) = resolve_socket_path(socket) else {
         return None;
     };
-    let client = DaemonClient::new(socket_path);
+    let client = build_daemon_client(socket_path, token);
     match client.enclave_proxy_status(enclave).await {
         Ok(status) if status.running => status
             .listen_addr
@@ -187,6 +199,7 @@ async fn resolve_enclave_proxy_addr(
 async fn execute_exec(
     args: &ExecArgs,
     socket: Option<&Path>,
+    token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     let Some((program, rest_args)) = args.command.split_first() else {
@@ -211,7 +224,8 @@ async fn execute_exec(
         ));
     }
 
-    let proxy_addr = resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket).await;
+    let proxy_addr =
+        resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket, token).await;
     let result = enclave_exec::run_enclave_exec(
         &args.enclave,
         program,
@@ -237,9 +251,11 @@ async fn execute_exec(
 async fn execute_env(
     args: &EnvArgs,
     socket: Option<&Path>,
+    token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
-    let proxy_addr = resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket).await;
+    let proxy_addr =
+        resolve_enclave_proxy_addr(&args.enclave, args.proxy.as_deref(), socket, token).await;
     let export = enclave_exec::build_env_export(
         &args.enclave,
         to_exec_shell(args.shell),
@@ -252,6 +268,7 @@ async fn execute_env(
 async fn execute_license(
     cmd: LicenseCommand,
     socket: Option<&Path>,
+    token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     match cmd {
@@ -271,7 +288,7 @@ async fn execute_license(
         LicenseCommand::Activate { key } => {
             let raw_key = resolve_license_key_text(&key)?;
             let socket_path = resolve_socket_path(socket)?;
-            let client = DaemonClient::new(socket_path);
+            let client = build_daemon_client(socket_path, token);
             let status = client.activate_license(&raw_key).await?;
             let rendered = output::format_success(out_cfg, &status, output::format_license_status);
             Ok(CommandOutcome::ok(rendered))
@@ -279,10 +296,10 @@ async fn execute_license(
         LicenseCommand::Verify { key } => {
             let raw_key = resolve_license_key_text(&key)?;
             let resp = if let Some(explicit_socket) = socket {
-                let client = DaemonClient::new(explicit_socket);
+                let client = build_daemon_client(explicit_socket, token);
                 client.verify_license(&raw_key).await?
             } else if let Ok(default_socket) = resolve_socket_path(None) {
-                let client = DaemonClient::new(default_socket);
+                let client = build_daemon_client(default_socket, token);
                 match client.verify_license(&raw_key).await {
                     Ok(verified) => verified,
                     Err(CliError::DaemonUnreachable { .. }) => offline_verify_license(&key)?,
@@ -304,10 +321,10 @@ async fn execute_license(
         }
         LicenseCommand::Status => {
             let status = if let Some(explicit_socket) = socket {
-                let client = DaemonClient::new(explicit_socket);
+                let client = build_daemon_client(explicit_socket, token);
                 client.get_license_status().await?
             } else if let Ok(default_socket) = resolve_socket_path(None) {
-                let client = DaemonClient::new(default_socket);
+                let client = build_daemon_client(default_socket, token);
                 match client.get_license_status().await {
                     Ok(status) => status,
                     Err(CliError::DaemonUnreachable { .. }) => {
@@ -381,6 +398,7 @@ fn offline_verify_license(key_or_path: &str) -> Result<LicenseVerifyResponse, Cl
 async fn execute_mcp(
     args: McpArgs,
     socket: Option<&Path>,
+    token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     if let Some(McpSubcommand::PrintConfig(cfg_args)) = args.subcommand {
@@ -401,7 +419,7 @@ async fn execute_mcp(
     }
 
     let socket_path = resolve_socket_path(socket)?;
-    let client = DaemonClient::new(socket_path);
+    let client = build_daemon_client(socket_path, token);
     let mcp_cfg = McpConfig {
         enclave_allow: args.enclave_allow,
         read_only: args.read_only,
@@ -1232,6 +1250,15 @@ async fn execute_rbac_command(
             )))
         }
         RbacCommand::Mint(mint_args) => execute_rbac_mint(mint_args, client, out_cfg).await,
+        RbacCommand::Revoke { token_id } => {
+            let valid_id = validate_token_path_segment(&token_id)?;
+            let resp = client.revoke_rbac_token(valid_id).await?;
+            Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &resp,
+                output::format_revoked_token,
+            )))
+        }
     }
 }
 
@@ -2559,9 +2586,10 @@ fn is_swarm_terminal(status: &SwarmRunStatus) -> bool {
 async fn execute_start(
     args: &StartArgs,
     socket_path: &Path,
+    token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
-    let client = DaemonClient::new(socket_path);
+    let client = build_daemon_client(socket_path, token);
     if let Ok(health) = client.health().await {
         if args.foreground {
             return Err(CliError::Runtime(format!(
@@ -2664,4 +2692,130 @@ pub fn locate_sahasrad_binary() -> PathBuf {
         }
     }
     PathBuf::from(bin_name)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use clap::Parser as _;
+    use sahasra_core::ApiEnvelope;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::client::RevokeTokenResponse;
+
+    async fn read_http_req(stream: &mut tokio::net::TcpStream) -> (String, Option<String>) {
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_text.lines();
+        let request_line = lines.next().unwrap_or_default().trim_end().to_owned();
+        let mut auth = None;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':')
+                && name.trim().eq_ignore_ascii_case("authorization")
+            {
+                auth = Some(val.trim().to_owned());
+            }
+        }
+        (request_line, auth)
+    }
+
+    #[tokio::test]
+    async fn execute_rbac_revoke_with_global_token_human_and_json() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, auth) = read_http_req(&mut sock).await;
+                captured.push((req_line, auth));
+
+                let body = serde_json::to_string(&ApiEnvelope::ok(RevokeTokenResponse {
+                    token_id: "tok-7".to_owned(),
+                    revoked: true,
+                }))
+                .unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            captured
+        });
+
+        let endpoint = format!("http://{addr}");
+
+        let cli_human = Cli::try_parse_from([
+            "sahasra", "--socket", &endpoint, "--token", "shs_abc", "rbac", "revoke", "tok-7",
+        ])
+        .unwrap();
+        let outcome_human = execute(cli_human, OutputConfig::new(false, false, true))
+            .await
+            .unwrap();
+        assert_eq!(outcome_human.exit_code, EXIT_OK);
+        assert_eq!(outcome_human.stdout, "Revoked RBAC API token tok-7");
+
+        let cli_json = Cli::try_parse_from([
+            "sahasra", "--socket", &endpoint, "--token", "shs_abc", "--json", "rbac", "revoke",
+            "tok-7",
+        ])
+        .unwrap();
+        let outcome_json = execute(cli_json, OutputConfig::new(true, false, true))
+            .await
+            .unwrap();
+        assert_eq!(outcome_json.exit_code, EXIT_OK);
+        let env: ApiEnvelope<RevokeTokenResponse> =
+            serde_json::from_str(&outcome_json.stdout).unwrap();
+        assert!(env.ok);
+        assert_eq!(
+            env.data,
+            Some(RevokeTokenResponse {
+                token_id: "tok-7".to_owned(),
+                revoked: true,
+            })
+        );
+
+        let captured = server.await.unwrap();
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    "DELETE /v1/rbac/tokens/tok-7 HTTP/1.1".to_owned(),
+                    Some("Bearer shs_abc".to_owned()),
+                ),
+                (
+                    "DELETE /v1/rbac/tokens/tok-7 HTTP/1.1".to_owned(),
+                    Some("Bearer shs_abc".to_owned()),
+                ),
+            ]
+        );
+
+        let client = DaemonClient::new(endpoint);
+        let err = execute_rbac_command(
+            RbacCommand::Revoke {
+                token_id: "   ".to_owned(),
+            },
+            &client,
+            OutputConfig::new(false, false, true),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+    }
 }

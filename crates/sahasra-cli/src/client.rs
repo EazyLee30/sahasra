@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
-use hyper::header::{ACCEPT, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
+use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use sahasra_core::{
@@ -651,6 +651,13 @@ pub struct MintTokenResponse {
     pub created_at: String,
     #[serde(default)]
     pub expires_at: Option<String>,
+}
+
+/// Response payload returned by `DELETE /v1/rbac/tokens/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeTokenResponse {
+    pub token_id: String,
+    pub revoked: bool,
 }
 
 /// Request payload for `POST /v1/fleet/nodes`.
@@ -1553,11 +1560,26 @@ pub struct FleetPlanRequest {
 }
 
 /// Async HTTP/1.1 client talking to `sahasrad` over a local Unix Domain Socket.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     client_name: Option<String>,
     caller_source: Option<String>,
+    bearer_token: Option<String>,
+}
+
+impl fmt::Debug for DaemonClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonClient")
+            .field("socket_path", &self.socket_path)
+            .field("client_name", &self.client_name)
+            .field("caller_source", &self.caller_source)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl DaemonClient {
@@ -1567,6 +1589,7 @@ impl DaemonClient {
             socket_path: socket_path.into(),
             client_name: None,
             caller_source: None,
+            bearer_token: None,
         }
     }
 
@@ -1585,6 +1608,16 @@ impl DaemonClient {
         if !source.trim().is_empty() {
             self.caller_source = Some(source);
         }
+        self
+    }
+
+    /// Returns a cloned client configured with an optional RBAC Bearer API token.
+    ///
+    /// Blank or whitespace-only values are normalized to `None`. Any accidental leading
+    /// `Bearer ` prefix (case-insensitive) is stripped so the outgoing header is always
+    /// `Authorization: Bearer <secret>`.
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = normalize_optional_bearer_token(token);
         self
     }
 
@@ -1886,6 +1919,14 @@ impl DaemonClient {
         self.post("/v1/rbac/tokens", req).await
     }
 
+    /// `DELETE /v1/rbac/tokens/{id}`
+    pub async fn revoke_rbac_token(&self, token_id: &str) -> Result<RevokeTokenResponse, CliError> {
+        let valid_id = validate_token_path_segment(token_id)?;
+        let path = format!("/v1/rbac/tokens/{}", encode_uri_component(valid_id));
+        self.request::<(), RevokeTokenResponse>(Method::DELETE, &path, None)
+            .await
+    }
+
     /// `GET /v1/fleet/nodes`
     pub async fn get_fleet_nodes(&self) -> Result<FleetSnapshot, CliError> {
         self.get("/v1/fleet/nodes").await
@@ -2114,6 +2155,10 @@ impl DaemonClient {
         {
             builder = builder.header(HEADER_SAHASRA_CALLER, val);
         }
+        if let Some(token) = &self.bearer_token {
+            let auth_val = build_authorization_header(token)?;
+            builder = builder.header(AUTHORIZATION, auth_val);
+        }
 
         let request = builder
             .body(Full::new(Bytes::from(payload_bytes)))
@@ -2326,26 +2371,74 @@ fn audit_export_path(format: &str, enclave: Option<&str>, limit: Option<usize>) 
     path
 }
 
-/// Validates a Hand identifier used inside `/v1/hands/{id}/...` URL path segments.
-///
-/// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
-/// and control characters before percent-encoding into the daemon request path.
-pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError> {
-    if hand_id.chars().any(char::is_control) {
+fn normalize_optional_bearer_token(token: Option<String>) -> Option<String> {
+    let raw = token?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    // Preserve CR/LF/control characters on non-blank tokens so header validation rejects them cleanly.
+    let start_trimmed = raw.trim_start_matches([' ', '\t']);
+    let bytes = start_trimmed.as_bytes();
+    let without_prefix = if bytes.len() > 6
+        && bytes[..6].eq_ignore_ascii_case(b"bearer")
+        && matches!(bytes[6], b' ' | b'\t')
+    {
+        &start_trimmed[6..]
+    } else {
+        start_trimmed
+    };
+    let normalized = without_prefix.trim_matches([' ', '\t']);
+    if normalized.trim().is_empty() {
+        None
+    } else {
+        Some(normalized.to_owned())
+    }
+}
+
+fn build_authorization_header(token: &str) -> Result<HeaderValue, CliError> {
+    if token.chars().any(char::is_control) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "invalid Bearer token: must not contain control characters or newlines",
+            Some(
+                "Check `--token` or `SAHASRA_TOKEN` and remove any newline or control characters."
+                    .to_owned(),
+            ),
+        ));
+    }
+    let header_str = format!("Bearer {token}");
+    let mut value = HeaderValue::from_str(&header_str).map_err(|err| {
+        CliError::usage(
+            "INVALID_CONFIG",
+            format!("invalid Bearer token for HTTP Authorization header: {err}"),
+            Some("Provide an ASCII Bearer token via `--token` or `SAHASRA_TOKEN`.".to_owned()),
+        )
+    })?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn validate_path_segment<'a>(
+    raw: &'a str,
+    kind_label: &str,
+    empty_hint: Option<&str>,
+    invalid_hint: &str,
+) -> Result<&'a str, CliError> {
+    if raw.chars().any(char::is_control) {
         return Err(CliError::usage(
             "INVALID_CONFIG",
             format!(
-                "invalid hand identifier `{hand_id}`: must not contain path separators, traversal segments, or control characters"
+                "invalid {kind_label} `{raw}`: must not contain path separators, traversal segments, or control characters"
             ),
-            Some("Provide a valid Hand ID (e.g. `h1`) or unique Hand name.".to_owned()),
+            Some(invalid_hint.to_owned()),
         ));
     }
-    let trimmed = hand_id.trim();
+    let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(CliError::usage(
             "INVALID_CONFIG",
-            "hand identifier must not be empty",
-            None,
+            format!("{kind_label} must not be empty"),
+            empty_hint.map(ToOwned::to_owned),
         ));
     }
     if trimmed == "."
@@ -2357,12 +2450,38 @@ pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError
         return Err(CliError::usage(
             "INVALID_CONFIG",
             format!(
-                "invalid hand identifier `{hand_id}`: must not contain path separators, traversal segments, or control characters"
+                "invalid {kind_label} `{raw}`: must not contain path separators, traversal segments, or control characters"
             ),
-            Some("Provide a valid Hand ID (e.g. `h1`) or unique Hand name.".to_owned()),
+            Some(invalid_hint.to_owned()),
         ));
     }
     Ok(trimmed)
+}
+
+/// Validates a Hand identifier used inside `/v1/hands/{id}/...` URL path segments.
+///
+/// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
+/// and control characters before percent-encoding into the daemon request path.
+pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError> {
+    validate_path_segment(
+        hand_id,
+        "hand identifier",
+        None,
+        "Provide a valid Hand ID (e.g. `h1`) or unique Hand name.",
+    )
+}
+
+/// Validates an RBAC token identifier used inside `/v1/rbac/tokens/{id}` URL path segments.
+///
+/// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
+/// and control characters before percent-encoding into the daemon request path.
+pub(crate) fn validate_token_path_segment(token_id: &str) -> Result<&str, CliError> {
+    validate_path_segment(
+        token_id,
+        "RBAC token identifier",
+        Some("Provide a valid token ID returned by `sahasra rbac mint` (e.g. `tok-1`)."),
+        "Provide a valid token ID returned by `sahasra rbac mint` (e.g. `tok-1`).",
+    )
 }
 
 /// Percent-encodes a URI path segment or query parameter value (RFC 3986 unreserved set).
@@ -2946,6 +3065,18 @@ mod tests {
             serde_json::from_str::<MintTokenResponse>(&serde_json::to_string(&mint_resp).unwrap())
                 .unwrap(),
             mint_resp
+        );
+
+        let revoke_resp = RevokeTokenResponse {
+            token_id: "tok_01".to_owned(),
+            revoked: true,
+        };
+        assert_eq!(
+            serde_json::from_str::<RevokeTokenResponse>(
+                &serde_json::to_string(&revoke_resp).unwrap()
+            )
+            .unwrap(),
+            revoke_resp
         );
     }
 
@@ -3664,5 +3795,243 @@ mod tests {
             let err = validate_hand_path_segment(bad).unwrap_err();
             assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG, "failed on `{bad:?}`");
         }
+    }
+
+    #[test]
+    fn validate_token_path_segment_accepts_valid_and_rejects_invalid() {
+        assert_eq!(validate_token_path_segment("tok-7").unwrap(), "tok-7");
+        assert_eq!(
+            validate_token_path_segment(" tok_01.prod ").unwrap(),
+            "tok_01.prod"
+        );
+        for bad in [
+            "", "   ", ".", "..", "../tok", "a/b", "a\\b", "tok\n1", "tok\0",
+        ] {
+            let err = validate_token_path_segment(bad).unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG, "failed on `{bad:?}`");
+        }
+    }
+
+    #[test]
+    fn daemon_client_debug_redacts_bearer_token_and_normalizes_blank() {
+        let client = DaemonClient::new("/tmp/sahasrad.sock")
+            .with_bearer_token(Some("shs_secret_value".to_owned()));
+        let rendered = format!("{client:?}");
+        assert!(rendered.contains("<redacted>"));
+        assert!(!rendered.contains("shs_secret_value"));
+
+        let cloned = client.clone();
+        let cloned_rendered = format!("{cloned:?}");
+        assert!(cloned_rendered.contains("<redacted>"));
+        assert!(!cloned_rendered.contains("shs_secret_value"));
+
+        for blank in [
+            None,
+            Some(String::new()),
+            Some("   \t ".to_owned()),
+            Some("Bearer   ".to_owned()),
+            Some("bearer\t ".to_owned()),
+        ] {
+            let clean_client = DaemonClient::new("/tmp/sahasrad.sock").with_bearer_token(blank);
+            let clean_rendered = format!("{clean_client:?}");
+            assert!(
+                clean_rendered.contains("bearer_token: None"),
+                "expected None in `{clean_rendered}`"
+            );
+        }
+    }
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Option<String>) {
+        use tokio::io::AsyncReadExt as _;
+
+        let mut buf = Vec::with_capacity(2048);
+        let mut chunk = [0_u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+
+        let header_text = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+        let mut lines = header_text.lines();
+        let request_line = lines.next().unwrap_or_default().trim_end().to_owned();
+        let mut auth_header = None;
+        let mut content_length = 0usize;
+        for line in lines {
+            if let Some((name, val)) = line.split_once(':') {
+                let name_lower = name.trim().to_ascii_lowercase();
+                if name_lower == "authorization" {
+                    auth_header = Some(val.trim().to_owned());
+                } else if name_lower == "content-length" {
+                    content_length = val.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+
+        let already_read_body = buf.len().saturating_sub(header_end);
+        let mut remaining = content_length.saturating_sub(already_read_body);
+        while remaining > 0 {
+            let n = stream.read(&mut chunk).await.unwrap();
+            assert!(n > 0, "unexpected EOF while reading HTTP body");
+            remaining = remaining.saturating_sub(n);
+        }
+
+        (request_line, auth_header)
+    }
+
+    fn mock_bearer_bodies() -> Vec<String> {
+        let health_json = serde_json::to_string(&ApiEnvelope::ok(HealthResponse {
+            status: "ok".to_owned(),
+            version: "1.3.0".to_owned(),
+            uptime_secs: 10,
+            active_hands: 0,
+            total_rss_mb: 0,
+            max_ram_mb: 2048,
+            edition: Edition::Team,
+            socket_path: "tcp".to_owned(),
+            pid: 42,
+        }))
+        .unwrap();
+        let status_json = serde_json::to_string(&ApiEnvelope::ok(RbacStatusResponse {
+            enabled: true,
+            mode: "enforced".to_owned(),
+            token_count: 1,
+            current_principal: "ci-bot".to_owned(),
+            current_roles: vec!["admin".to_owned()],
+        }))
+        .unwrap();
+        let mint_json = serde_json::to_string(&ApiEnvelope::ok(MintTokenResponse {
+            token_id: "tok-7".to_owned(),
+            principal: "ci-bot".to_owned(),
+            role: RbacRole::Admin,
+            token: "shs_minted".to_owned(),
+            created_at: "2026-12-05T00:00:00Z".to_owned(),
+            expires_at: None,
+        }))
+        .unwrap();
+        let revoke_json = serde_json::to_string(&ApiEnvelope::ok(RevokeTokenResponse {
+            token_id: "tok-7".to_owned(),
+            revoked: true,
+        }))
+        .unwrap();
+        vec![
+            health_json.clone(),
+            status_json,
+            mint_json,
+            revoke_json,
+            health_json,
+        ]
+    }
+
+    async fn spawn_mock_bearer_server() -> (
+        SocketAddr,
+        tokio::task::JoinHandle<Vec<(String, Option<String>)>>,
+    ) {
+        use tokio::io::AsyncWriteExt as _;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut recorded = Vec::new();
+            for body in mock_bearer_bodies() {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (req_line, auth) = read_http_request(&mut sock).await;
+                recorded.push((req_line, auth));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.shutdown().await.unwrap();
+            }
+            recorded
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn bearer_token_auth_headers_and_revoke_token_over_tcp() {
+        let (addr, server) = spawn_mock_bearer_server().await;
+        let endpoint = PathBuf::from(format!("http://{addr}"));
+
+        // 1. GET /v1/health with raw token
+        let c1 = DaemonClient::new(&endpoint).with_bearer_token(Some("shs_tok_123".to_owned()));
+        let health = c1.health().await.unwrap();
+        assert_eq!(health.status, "ok");
+
+        // 2. GET /v1/rbac/status with accidental leading "Bearer " prefix
+        let c2 =
+            DaemonClient::new(&endpoint).with_bearer_token(Some("Bearer shs_tok_123".to_owned()));
+        let rbac = c2.get_rbac_status().await.unwrap();
+        assert_eq!(rbac.current_principal, "ci-bot");
+
+        // 3. POST /v1/rbac/tokens with lowercase "bearer  " prefix
+        let c3 =
+            DaemonClient::new(&endpoint).with_bearer_token(Some("bearer  shs_tok_123".to_owned()));
+        let minted = c3
+            .mint_rbac_token(&MintTokenRequest {
+                principal: "ci-bot".to_owned(),
+                role: RbacRole::Admin,
+                allowed_enclaves: Vec::new(),
+                ttl_secs: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(minted.token_id, "tok-7");
+
+        // 4. DELETE /v1/rbac/tokens/tok-7
+        let revoked = c1.revoke_rbac_token("tok-7").await.unwrap();
+        assert_eq!(
+            revoked,
+            RevokeTokenResponse {
+                token_id: "tok-7".to_owned(),
+                revoked: true,
+            }
+        );
+
+        // 5. Blank token sends no Authorization header
+        let c5 = DaemonClient::new(&endpoint).with_bearer_token(Some("   \t ".to_owned()));
+        let _ = c5.health().await.unwrap();
+
+        let captured = server.await.unwrap();
+        assert_eq!(
+            captured,
+            vec![
+                (
+                    "GET /v1/health HTTP/1.1".to_owned(),
+                    Some("Bearer shs_tok_123".to_owned()),
+                ),
+                (
+                    "GET /v1/rbac/status HTTP/1.1".to_owned(),
+                    Some("Bearer shs_tok_123".to_owned()),
+                ),
+                (
+                    "POST /v1/rbac/tokens HTTP/1.1".to_owned(),
+                    Some("Bearer shs_tok_123".to_owned()),
+                ),
+                (
+                    "DELETE /v1/rbac/tokens/tok-7 HTTP/1.1".to_owned(),
+                    Some("Bearer shs_tok_123".to_owned()),
+                ),
+                ("GET /v1/health HTTP/1.1".to_owned(), None),
+            ]
+        );
+
+        // Control characters / newlines in token fail cleanly without panicking.
+        for bad_tok in ["shs_bad\r\nX-Injected: 1", "shs_bad\n"] {
+            let bad_client =
+                DaemonClient::new(&endpoint).with_bearer_token(Some(bad_tok.to_owned()));
+            let err = bad_client.health().await.unwrap_err();
+            assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+        }
+
+        // Invalid token_id path segment fails cleanly before HTTP I/O.
+        let bad_revoke = c1.revoke_rbac_token("../tok-7").await.unwrap_err();
+        assert_eq!(bad_revoke.exit_code(), EXIT_USAGE_OR_CONFIG);
     }
 }

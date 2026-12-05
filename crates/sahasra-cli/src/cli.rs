@@ -1,5 +1,6 @@
 //! `clap` derive CLI specification for `sahasra` (`docs/05-mvp-specification.md` §2).
 
+use std::fmt;
 use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
@@ -8,12 +9,15 @@ use sahasra_core::{
     RbacRole,
 };
 
-use crate::client::{ApiHttpMethod, OtaChannelDto, ScheduleExecutionProfileDto, ScriptKindDto};
+use crate::client::{
+    ApiHttpMethod, OtaChannelDto, ScheduleExecutionProfileDto, ScriptKindDto,
+    validate_token_path_segment,
+};
 
 /// Sahasra — The Agent Runtime for the Web.
 ///
 /// One mind. A thousand hands. Local-first. Multi-engine. Agent-agnostic.
-#[derive(Parser, Debug, Clone)]
+#[derive(Parser, Clone)]
 #[command(
     name = "sahasra",
     version,
@@ -25,6 +29,16 @@ pub struct Cli {
     /// Path to the `sahasrad` Unix Domain Socket (overrides default `~/.sahasra/sahasrad.sock`).
     #[arg(long, global = true, env = "SAHASRA_SOCKET", value_name = "PATH")]
     pub socket: Option<PathBuf>,
+
+    /// Optional RBAC Bearer API token sent as `Authorization: Bearer <TOKEN>` (`SAHASRA_TOKEN`).
+    #[arg(
+        long,
+        global = true,
+        env = "SAHASRA_TOKEN",
+        value_name = "TOKEN",
+        hide_env_values = true
+    )]
+    pub token: Option<String>,
 
     /// Emit machine-readable JSON envelopes on stdout.
     #[arg(long, global = true)]
@@ -45,6 +59,20 @@ pub struct Cli {
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("socket", &self.socket)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("json", &self.json)
+            .field("quiet", &self.quiet)
+            .field("verbose", &self.verbose)
+            .field("no_color", &self.no_color)
+            .field("command", &self.command)
+            .finish()
+    }
 }
 
 /// Top-level `sahasra` subcommands (MVP + Phase 4–7 workflow, enclave, API/Desktop, audit, fleet, and RBAC commands).
@@ -120,7 +148,7 @@ pub enum Command {
     /// Inspect and manage Cloud Hybrid fleet nodes and overflow placement plans.
     Fleet(FleetArgs),
 
-    /// Inspect RBAC enforcement status and mint scoped Bearer API tokens.
+    /// Inspect RBAC enforcement status, mint, and revoke scoped Bearer API tokens.
     Rbac(RbacArgs),
 
     /// Start a scheduled countdown or restock watch-and-order task pausing for human payment.
@@ -1226,6 +1254,13 @@ pub enum RbacCommand {
 
     /// Mint a new scoped Bearer API token for a principal and role.
     Mint(RbacMintArgs),
+
+    /// Revoke an existing minted Bearer API token by ID.
+    Revoke {
+        /// ID of the minted token to revoke (e.g. `tok-1`).
+        #[arg(value_name = "TOKEN_ID", value_parser = parse_rbac_token_id)]
+        token_id: String,
+    },
 }
 
 /// Arguments for `sahasra rbac mint`.
@@ -1246,6 +1281,13 @@ pub struct RbacMintArgs {
     /// Optional token lifetime in seconds.
     #[arg(long)]
     pub ttl_secs: Option<u64>,
+}
+
+/// Parses and validates an RBAC token ID path segment for `sahasra rbac revoke`.
+pub fn parse_rbac_token_id(raw: &str) -> Result<String, String> {
+    validate_token_path_segment(raw)
+        .map(ToOwned::to_owned)
+        .map_err(|err| err.to_string())
 }
 
 /// Parses `--ram-budget` values specified as raw MiB (`2048`) or unit-suffixed (`2048MiB`, `4GiB`).
@@ -3585,6 +3627,61 @@ mod tests {
                 assert_eq!(args.out, Some(PathBuf::from("/tmp/my-checkout-flow.toml")));
             }
             other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_global_token_and_rbac_revoke_with_validation() {
+        Cli::command().debug_assert();
+
+        let cmd = Cli::command();
+        let token_arg = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "token")
+            .expect("global `--token` arg must be registered");
+        assert_eq!(
+            token_arg.get_env(),
+            Some(std::ffi::OsStr::new("SAHASRA_TOKEN"))
+        );
+        assert!(token_arg.is_global_set());
+        assert!(token_arg.is_hide_env_values_set());
+
+        let cli = Cli::try_parse_from(["sahasra", "--token", "shs_abc", "rbac", "revoke", "tok-7"])
+            .unwrap();
+        assert_eq!(cli.token.as_deref(), Some("shs_abc"));
+        match &cli.command {
+            Command::Rbac(RbacArgs {
+                command: RbacCommand::Revoke { token_id },
+            }) => assert_eq!(token_id, "tok-7"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let debug_rendered = format!("{cli:?}");
+        assert!(debug_rendered.contains("<redacted>"));
+        assert!(!debug_rendered.contains("shs_abc"));
+
+        let post_cli = Cli::try_parse_from([
+            "sahasra",
+            "rbac",
+            "revoke",
+            "  tok-9  ",
+            "--token",
+            "shs_post",
+        ])
+        .unwrap();
+        assert_eq!(post_cli.token.as_deref(), Some("shs_post"));
+        match post_cli.command {
+            Command::Rbac(RbacArgs {
+                command: RbacCommand::Revoke { token_id },
+            }) => assert_eq!(token_id, "tok-9"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        for bad in ["", "   ", ".", "..", "../tok-1", "a/b", "a\\b", "tok\n1"] {
+            assert!(
+                Cli::try_parse_from(["sahasra", "rbac", "revoke", bad]).is_err(),
+                "expected parse failure for `{bad:?}`"
+            );
         }
     }
 }
