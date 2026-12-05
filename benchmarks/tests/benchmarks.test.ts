@@ -31,7 +31,19 @@ import {
   formatReportMarkdown,
   IRON_RULE_DISCLAIMERS,
 } from '../reporter.ts';
-import { formatCliHelp, parseCliArgs, runBenchmarks } from '../runner.ts';
+import {
+  aggregateProcessCpuSamples,
+  discoverDaemonPidFromProcessList,
+  discoverRunningDeskPid,
+  formatCliHelp,
+  parseCliArgs,
+  parsePsCpuOutput,
+  resolveDaemonPid,
+  runBenchmarks,
+  sampleDualProcessCpuWindow,
+  sampleProcessCpuPct,
+  type ProcessCommandRunner,
+} from '../runner.ts';
 import {
   estimateTokens,
   OFFLINE_TOKENIZER_LABEL,
@@ -1955,6 +1967,15 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         bearerToken: daemonToken,
         warmupRounds: 1,
         sampleRounds: 2,
+        grid6SampleWindowMs: 400,
+        grid6SampleIntervalMs: 100,
+        processEnv: {},
+        processCommandRunner: (command, args) => {
+          if (command === 'ps' && args.includes('9999')) {
+            return '  8.4\n';
+          }
+          return null;
+        },
       });
 
       expect(report.mode).toBe('live-daemon');
@@ -2001,22 +2022,39 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg05?.metrics['input_rtt_p95_ms']?.note).not.toContain('/resume');
       expect(bg05?.checks.find((c) => c.metric === 'input_rtt_p95_ms')?.status).toBe('PASS');
 
-      // grid6_desk_cpu_pct remains honestly SKIP per §4.1 Iron Rule
+      // grid6_desk_cpu_pct remains honestly SKIP per §4.1 Iron Rule while 6-stream sahasrad CPU% is recorded
       expect(bg05?.metrics['grid6_desk_cpu_pct']).toBeUndefined();
       expect(bg05?.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05?.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(8.4);
+      expect(bg05?.metrics['grid6_daemon_stream_cpu_pct']?.unit).toBe('%');
+      expect(bg05?.metrics['grid6_daemon_stream_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
+      expect(bg05?.metrics['grid6_daemon_stream_cpu_pct']?.note).toContain('pid=9999');
+      expect(
+        bg05?.notes.some(
+          (n) =>
+            n.includes('grid6_desk_cpu_pct left SKIP') &&
+            n.includes('sahasra-desk') &&
+            n.includes('sahasrad (pid=9999)'),
+        ),
+      ).toBe(true);
 
-      // Verify WS query params, Bearer auth, input payload variety, and cleanup
-      expect(observedStreams).toHaveLength(1);
+      // Verify WS query params (1 Focus stream + 6 Grid thumbnail streams), Bearer auth, input payload variety, and cleanup
+      expect(observedStreams).toHaveLength(7);
       expect(observedStreams[0]?.fps).toBe('24');
       expect(observedStreams[0]?.quality).toBe('70');
       expect(observedStreams[0]?.auth).toBe(`Bearer ${daemonToken}`);
+      for (const gridStream of observedStreams.slice(1)) {
+        expect(gridStream.fps).toBe('2');
+        expect(gridStream.quality).toBe('50');
+        expect(gridStream.auth).toBe(`Bearer ${daemonToken}`);
+      }
       expect(observedInputs.length).toBe(3);
       expect(observedInputs.some((i) => i.kind === 'pointer')).toBe(true);
       expect(observedInputs.some((i) => i.kind === 'key')).toBe(true);
       expect(activeHands.size).toBe(0);
 
       await Bun.sleep(30);
-      expect(streamClosedCount).toBeGreaterThanOrEqual(1);
+      expect(streamClosedCount).toBeGreaterThanOrEqual(7);
     } finally {
       for (const timer of openTimers) {
         clearInterval(timer);
@@ -2236,6 +2274,8 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         warmupRounds: 1,
         sampleRounds: 2,
+        processEnv: {},
+        processCommandRunner: () => null,
       });
 
       const bg02 = report404.gates.find((g) => g.gateId === 'BG-02');
@@ -2268,15 +2308,510 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         warmupRounds: 0,
         sampleRounds: 1,
+        grid6SampleWindowMs: 250,
+        grid6SampleIntervalMs: 80,
+        processEnv: {},
+        processCommandRunner: () => null,
       });
 
       const bg05Zero = reportZeroFrames.gates.find((g) => g.gateId === 'BG-05');
       expect(bg05Zero?.status).toBe('PASS');
       expect(bg05Zero?.metrics['focus_measured_fps']).toBeUndefined();
       expect(bg05Zero?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
+      expect(bg05Zero?.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05Zero?.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05Zero?.metrics['grid6_daemon_stream_cpu_pct']).toBeUndefined();
       expect(bg05Zero?.notes.some((n) => n.includes('yielded 0 frames'))).toBe(true);
       expect(activeHands.size).toBe(0);
     } finally {
+      mockDaemon.stop(true);
+    }
+  });
+});
+
+describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
+  test('parsePsCpuOutput and sampleProcessCpuPct handle macOS/Linux formats and invalid inputs cleanly', () => {
+    expect(parsePsCpuOutput(' 0.0\n')).toBe(0);
+    expect(parsePsCpuOutput(' 12.4\n')).toBe(12.4);
+    expect(parsePsCpuOutput(' 42.7 \n')).toBe(42.7);
+    expect(parsePsCpuOutput('118.5\n')).toBe(118.5);
+    expect(parsePsCpuOutput('%CPU\n 15.2\n')).toBe(15.2);
+    expect(parsePsCpuOutput('  CPU \r\n  3.25 \r\n')).toBe(3.25);
+    expect(parsePsCpuOutput('14,5\n')).toBe(14.5);
+
+    expect(parsePsCpuOutput('')).toBeNull();
+    expect(parsePsCpuOutput('   \n\t ')).toBeNull();
+    expect(parsePsCpuOutput('%CPU\n')).toBeNull();
+    expect(parsePsCpuOutput('NaN')).toBeNull();
+    expect(parsePsCpuOutput('Infinity')).toBeNull();
+    expect(parsePsCpuOutput('-4.2\n')).toBeNull();
+    expect(parsePsCpuOutput('ps: illegal option\n')).toBeNull();
+
+    const calls: Array<{ command: string; args: readonly string[] }> = [];
+    const runner: ProcessCommandRunner = (command, args) => {
+      calls.push({ command, args });
+      return ' 19.8 \n';
+    };
+    expect(sampleProcessCpuPct(4321, runner)).toBe(19.8);
+    expect(calls).toEqual([{ command: 'ps', args: ['-o', '%cpu=', '-p', '4321'] }]);
+
+    expect(sampleProcessCpuPct(0, runner)).toBeNull();
+    expect(sampleProcessCpuPct(-7, runner)).toBeNull();
+    expect(sampleProcessCpuPct(1.5, runner)).toBeNull();
+    expect(sampleProcessCpuPct(Number.NaN, runner)).toBeNull();
+    expect(sampleProcessCpuPct(4321, () => null)).toBeNull();
+  });
+
+  test('discoverRunningDeskPid, discoverDaemonPidFromProcessList, and resolveDaemonPid obey precedence rules', () => {
+    const pgrepCalls: string[] = [];
+    const deskRunner: ProcessCommandRunner = (command, args) => {
+      pgrepCalls.push(`${command} ${args.join(' ')}`);
+      if (command === 'pgrep' && args[0] === '-x' && args[1] === 'sahasra-desk') {
+        return ' 8123 \n 8124 \n';
+      }
+      if (command === 'pgrep' && args[0] === '-x' && args[1] === 'sahasrad') {
+        return '9001\n';
+      }
+      return null;
+    };
+
+    // SAHASRA_BENCH_DESK_PID short-circuits without calling pgrep
+    expect(
+      discoverRunningDeskPid({
+        env: { SAHASRA_BENCH_DESK_PID: ' 55123 ' },
+        commandRunner: deskRunner,
+      }),
+    ).toBe(55123);
+    expect(pgrepCalls).toHaveLength(0);
+
+    // Invalid env falls back to pgrep -x sahasra-desk
+    expect(
+      discoverRunningDeskPid({
+        env: { SAHASRA_BENCH_DESK_PID: 'not-a-pid' },
+        commandRunner: deskRunner,
+      }),
+    ).toBe(8123);
+    expect(pgrepCalls).toEqual(['pgrep -x sahasra-desk']);
+
+    // Falls back to "Sahasra Desk" on macOS bundle binary name if sahasra-desk misses
+    const bundleCalls: string[] = [];
+    const bundleRunner: ProcessCommandRunner = (command, args) => {
+      bundleCalls.push(`${command} ${args.join(' ')}`);
+      if (command === 'pgrep' && args[0] === '-x' && args[1] === 'Sahasra Desk') {
+        return '6042\n';
+      }
+      return null;
+    };
+    expect(discoverRunningDeskPid({ env: {}, commandRunner: bundleRunner })).toBe(6042);
+    expect(bundleCalls).toEqual(['pgrep -x sahasra-desk', 'pgrep -x Sahasra Desk']);
+    expect(discoverRunningDeskPid({ env: {}, commandRunner: () => null })).toBeNull();
+
+    // Daemon PID discovery & resolution order: SAHASRA_BENCH_DAEMON_PID > healthPid > pgrep sahasrad
+    expect(discoverDaemonPidFromProcessList(deskRunner)).toBe(9001);
+    expect(
+      resolveDaemonPid(4200, {
+        env: { SAHASRA_BENCH_DAEMON_PID: '7771' },
+        commandRunner: deskRunner,
+      }),
+    ).toBe(7771);
+    expect(resolveDaemonPid(4200, { env: {}, commandRunner: deskRunner })).toBe(4200);
+    expect(resolveDaemonPid(0, { env: {}, commandRunner: deskRunner })).toBe(9001);
+    expect(resolveDaemonPid(null, { env: {}, commandRunner: () => null })).toBeNull();
+  });
+
+  test('sampleDualProcessCpuWindow aggregates CPU samples and evaluateGate(BG-05) yields 0 FAIL whether desk is sampled or SKIP', async () => {
+    const daemonOutputs = [' 12.0\n', ' 18.0\n', ' 24.0\n'];
+    const deskOutputs = [' 10.5\n', ' 14.5\n', ' 20.0\n'];
+    let daemonIdx = 0;
+    let deskIdx = 0;
+
+    const runner: ProcessCommandRunner = (command, args) => {
+      if (command !== 'ps') {
+        return null;
+      }
+      const pidArg = args[args.length - 1];
+      if (pidArg === '9001') {
+        const out = daemonOutputs[daemonIdx] ?? null;
+        daemonIdx += 1;
+        return out;
+      }
+      if (pidArg === '9002') {
+        const out = deskOutputs[deskIdx] ?? null;
+        deskIdx += 1;
+        return out;
+      }
+      return null;
+    };
+
+    const cpuWindow = await sampleDualProcessCpuWindow({
+      daemonPid: 9001,
+      deskPid: 9002,
+      windowMs: 300,
+      intervalMs: 100,
+      commandRunner: runner,
+      sleep: async () => {},
+    });
+
+    expect(cpuWindow.ticks).toBe(3);
+    expect(cpuWindow.daemon?.pid).toBe(9001);
+    expect(cpuWindow.daemon?.samples).toEqual([12, 18, 24]);
+    expect(cpuWindow.daemon?.meanPct).toBe(18);
+    expect(cpuWindow.desk?.pid).toBe(9002);
+    expect(cpuWindow.desk?.samples).toEqual([10.5, 14.5, 20]);
+    expect(cpuWindow.desk?.meanPct).toBe(15);
+    expect(cpuWindow.desk?.summary.p50).toBe(14.5);
+    expect(cpuWindow.desk?.summary.p95).toBeCloseTo(19.45, 6);
+
+    expect(aggregateProcessCpuSamples(9001, [])).toBeNull();
+
+    const baseMetrics = {
+      takeover_ttff_p95_ms: { metric: 'takeover_ttff_p95_ms', value: 120, unit: 'ms' },
+      focus_measured_fps: { metric: 'focus_measured_fps', value: 24, unit: 'fps' },
+      input_rtt_p95_ms: { metric: 'input_rtt_p95_ms', value: 25, unit: 'ms' },
+      grid6_daemon_stream_cpu_pct: {
+        metric: 'grid6_daemon_stream_cpu_pct',
+        value: Number(cpuWindow.daemon!.meanPct.toFixed(2)),
+        unit: '%',
+        samples: cpuWindow.daemon!.samples.length,
+      },
+    };
+
+    // Case 1: grid6_desk_cpu_pct sampled and present alongside extra daemon CPU metric -> PASS, 0 FAIL
+    const withDesk = evaluateGate('BG-05', {
+      ...baseMetrics,
+      grid6_desk_cpu_pct: {
+        metric: 'grid6_desk_cpu_pct',
+        value: Number(cpuWindow.desk!.meanPct.toFixed(2)),
+        unit: '%',
+        samples: cpuWindow.desk!.samples.length,
+      },
+    });
+    expect(withDesk.status).toBe('PASS');
+    expect(withDesk.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
+    expect(withDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('PASS');
+    expect(withDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(18);
+
+    // Case 2: grid6_desk_cpu_pct honestly SKIP while daemon CPU metric is present -> PASS, 0 FAIL
+    const withoutDesk = evaluateGate('BG-05', baseMetrics);
+    expect(withoutDesk.status).toBe('PASS');
+    expect(withoutDesk.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
+    expect(withoutDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+    expect(withoutDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(18);
+  });
+
+  test('BG-05 daemon probe samples sahasra-desk + sahasrad across 6 WS streams and cleans up under max_concurrent_hands caps', async () => {
+    interface MockGridHand {
+      handId: string;
+      name: string;
+      url: string;
+    }
+    interface GridWsData {
+      handId: string;
+      fpsTarget: number;
+      seq: number;
+      timer?: ReturnType<typeof setInterval>;
+    }
+
+    let maxConcurrentHands = 8;
+    const activeHands = new Map<string, MockGridHand>();
+    const openTimers = new Set<ReturnType<typeof setInterval>>();
+    const streamSubscriptions: Array<{ handId: string; fps: string | null; quality: string | null }> =
+      [];
+    let handSeq = 0;
+
+    const mockDaemon = Bun.serve<GridWsData>({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req, srv) {
+        const url = new URL(req.url);
+        const wrap = <T>(data: T, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_mock_grid6' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (
+          req.method === 'GET' &&
+          url.pathname.startsWith('/v1/hands/') &&
+          url.pathname.endsWith('/stream')
+        ) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/stream'.length),
+          );
+          const fpsParam = url.searchParams.get('fps');
+          const qualityParam = url.searchParams.get('quality');
+          streamSubscriptions.push({ handId, fps: fpsParam, quality: qualityParam });
+          const fpsNum = Number(fpsParam ?? '2');
+          const upgraded = srv.upgrade<GridWsData>(req, {
+            data: {
+              handId,
+              fpsTarget: Number.isFinite(fpsNum) ? fpsNum : 2,
+              seq: 0,
+            },
+          });
+          if (upgraded) {
+            return undefined;
+          }
+          return new Response('upgrade failed', { status: 400 });
+        }
+
+        if (req.method === 'GET' && url.pathname === '/v1/health') {
+          return wrap({
+            status: 'ok',
+            version: '1.3.0-mock',
+            pid: 9999,
+            uptime_secs: 90,
+            edition: 'community',
+            active_hands: activeHands.size,
+            total_rss_mb: 120 + activeHands.size * 120,
+            max_ram_mb: 4096,
+            socket_path: '/tmp/mock-grid6.sock',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname === '/v1/hands') {
+          if (activeHands.size >= maxConcurrentHands) {
+            return new Response(
+              JSON.stringify({
+                ok: false,
+                data: null,
+                error: {
+                  code: 'RAM_BUDGET_EXCEEDED',
+                  message: `max_concurrent_hands (${maxConcurrentHands}) reached`,
+                  retryable: true,
+                },
+              }),
+              { status: 429, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          const body = (await req.json()) as { name: string; url?: string };
+          handSeq += 1;
+          const handId = `hg${handSeq}`;
+          const hand: MockGridHand = {
+            handId,
+            name: body.name,
+            url: body.url ?? 'about:blank',
+          };
+          activeHands.set(handId, hand);
+          return wrap(
+            {
+              hand_id: handId,
+              name: hand.name,
+              enclave: 'default',
+              kind: 'browser',
+              engine_mode: 'full',
+              engine: 'chromium',
+              interaction_mode: 'headless',
+              state: 'running',
+              url: hand.url,
+              title: 'Fixture Page',
+              rss_mb: 120,
+              pid: 50000 + handSeq,
+              snapshot_rev: 1,
+              created_at: '2026-12-05T10:00:00.000Z',
+              updated_at: '2026-12-05T10:00:00.000Z',
+            },
+            201,
+          );
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/navigate')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/navigate'.length);
+          const body = (await req.json()) as { url: string };
+          const hand = activeHands.get(handId);
+          if (hand) {
+            hand.url = body.url;
+          }
+          return wrap({
+            hand_id: handId,
+            applied: 1,
+            url: body.url,
+            snapshot_rev: 2,
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/takeover')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/takeover'.length);
+          return wrap({
+            hand_id: handId,
+            name: handId,
+            enclave: 'default',
+            kind: 'browser',
+            engine_mode: 'full',
+            engine: 'chromium',
+            interaction_mode: 'takeover',
+            state: 'paused',
+            url: activeHands.get(handId)?.url ?? null,
+            title: 'Takeover',
+            rss_mb: 120,
+            pid: 50001,
+            snapshot_rev: 1,
+            created_at: '2026-12-05T10:00:00.000Z',
+            updated_at: '2026-12-05T10:00:00.000Z',
+          });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/input')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/input'.length);
+          const body = (await req.json()) as { kind: 'pointer' | 'key' };
+          return wrap({ hand_id: handId, accepted: true, kind: body.kind, rtt_ms: 2.1 });
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/resume')) {
+          const handId = url.pathname.slice('/v1/hands/'.length, -'/resume'.length);
+          return wrap({
+            hand_id: handId,
+            name: handId,
+            enclave: 'default',
+            kind: 'browser',
+            engine_mode: 'full',
+            engine: 'chromium',
+            interaction_mode: 'headless',
+            state: 'running',
+            url: activeHands.get(handId)?.url ?? null,
+            title: 'Resumed',
+            rss_mb: 120,
+            pid: 50001,
+            snapshot_rev: 2,
+            created_at: '2026-12-05T10:00:00.000Z',
+            updated_at: '2026-12-05T10:00:00.000Z',
+          });
+        }
+
+        if (req.method === 'DELETE' && url.pathname.startsWith('/v1/hands/')) {
+          const handId = url.pathname.slice('/v1/hands/'.length);
+          activeHands.delete(handId);
+          return wrap({ hand_id: handId, state: 'closed', closed: true, freed_rss_mb: 120 });
+        }
+
+        return new Response(
+          JSON.stringify({
+            ok: false,
+            data: null,
+            error: { code: 'HAND_NOT_FOUND', message: `not found: ${url.pathname}`, retryable: false },
+          }),
+          { status: 404, headers: { 'content-type': 'application/json' } },
+        );
+      },
+      websocket: {
+        open(ws) {
+          const emitFrame = () => {
+            ws.data.seq += 1;
+            ws.send(
+              JSON.stringify({
+                hand_id: ws.data.handId,
+                seq: ws.data.seq,
+                format: 'jpeg',
+                data_base64: btoa(`grid-frame-${ws.data.seq}`),
+                width: 640,
+                height: 360,
+                timestamp_ms: Date.now(),
+                fps_target: ws.data.fpsTarget,
+              }),
+            );
+          };
+          emitFrame();
+          const timer = setInterval(emitFrame, 20);
+          ws.data.timer = timer;
+          openTimers.add(timer);
+        },
+        close(ws) {
+          if (ws.data.timer !== undefined) {
+            clearInterval(ws.data.timer);
+            openTimers.delete(ws.data.timer);
+            ws.data.timer = undefined;
+          }
+        },
+      },
+    });
+
+    const mockRunner: ProcessCommandRunner = (command, args) => {
+      if (command === 'pgrep' && args[0] === '-x' && args[1] === 'sahasra-desk') {
+        return '7777\n';
+      }
+      if (command === 'ps' && args[args.length - 1] === '9999') {
+        return ' 11.2\n';
+      }
+      if (command === 'ps' && args[args.length - 1] === '7777') {
+        return ' 16.4\n';
+      }
+      return null;
+    };
+
+    try {
+      // Sub-case A: Full 6-hand concurrent stream probe with live sahasra-desk PID detected
+      const reportWithDesk = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-05'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+        grid6SampleWindowMs: 350,
+        grid6SampleIntervalMs: 80,
+        processEnv: {},
+        processCommandRunner: mockRunner,
+      });
+
+      const bg05WithDesk = reportWithDesk.gates[0]!;
+      expect(bg05WithDesk.status).toBe('PASS');
+      expect(bg05WithDesk.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.value).toBe(16.4);
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.unit).toBe('%');
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('pid=7777');
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('6/6');
+      expect(bg05WithDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe(
+        'PASS',
+      );
+      expect(bg05WithDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(11.2);
+      expect(activeHands.size).toBe(0);
+
+      const gridStreams = streamSubscriptions.slice(1);
+      expect(gridStreams).toHaveLength(6);
+      expect(new Set(gridStreams.map((s) => s.handId)).size).toBe(6);
+      for (const s of gridStreams) {
+        expect(s.fps).toBe('2');
+        expect(s.quality).toBe('50');
+      }
+
+      // Sub-case B: Daemon caps concurrent hands at 3 -> cleans up all 3 and honestly SKIPs grid6_desk_cpu_pct
+      streamSubscriptions.length = 0;
+      maxConcurrentHands = 3;
+      const reportCapped = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-05'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+        grid6SampleWindowMs: 300,
+        grid6SampleIntervalMs: 80,
+        processEnv: {},
+        processCommandRunner: mockRunner,
+      });
+
+      const bg05Capped = reportCapped.gates[0]!;
+      expect(bg05Capped.status).toBe('PASS');
+      expect(bg05Capped.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
+      expect(bg05Capped.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05Capped.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05Capped.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(11.2);
+      expect(bg05Capped.metrics['grid6_daemon_stream_cpu_pct']?.note).toContain('3/6 hands');
+      expect(
+        bg05Capped.notes.some(
+          (n) => n.includes('grid6_desk_cpu_pct left SKIP') && n.includes('3/6'),
+        ),
+      ).toBe(true);
+      expect(activeHands.size).toBe(0);
+    } finally {
+      for (const timer of openTimers) {
+        clearInterval(timer);
+      }
+      openTimers.clear();
       mockDaemon.stop(true);
     }
   });
