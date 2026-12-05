@@ -161,6 +161,7 @@ const CG_EVENT_FLAG_MASK_SHIFT: u64 = 0x0002_0000;
 const CG_EVENT_FLAG_MASK_CONTROL: u64 = 0x0004_0000;
 const CG_EVENT_FLAG_MASK_ALTERNATE: u64 = 0x0008_0000;
 const CG_EVENT_FLAG_MASK_COMMAND: u64 = 0x0010_0000;
+#[cfg(target_os = "macos")]
 const MACOS_UTF16_CHUNK_UNITS: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,6 +209,7 @@ fn parse_macos_mouse_button(button: &str) -> SahasraResult<MacosMouseButton> {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_click_coordinates(x: f64, y: f64) -> SahasraResult<(f64, f64)> {
     if !x.is_finite() || !y.is_finite() {
         return Err(SahasraError::InvalidConfig(format!(
@@ -217,6 +219,7 @@ fn validate_click_coordinates(x: f64, y: f64) -> SahasraResult<(f64, f64)> {
     Ok((x, y))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn split_utf16_chunks(text: &str, max_units: usize) -> Vec<Vec<u16>> {
     let limit = max_units.max(2);
     let mut chunks = Vec::new();
