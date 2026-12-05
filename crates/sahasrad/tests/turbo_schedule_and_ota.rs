@@ -970,6 +970,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
                 defer_while_busy: true,
                 force: false,
                 dry_run: false,
+                restart_after_apply: false,
             })
             .unwrap(),
         ),

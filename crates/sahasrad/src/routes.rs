@@ -1056,6 +1056,13 @@ async fn ota_apply(
     let bytes = extract_body(body)?;
     let req: OtaApplyRequest = parse_optional_json_body(&bytes)?;
     let response = state.ota().apply(req).await?;
+    if response.restart_scheduled {
+        let shutdown_state = state.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            shutdown_state.trigger_shutdown();
+        });
+    }
     ok_json(response)
 }
 
