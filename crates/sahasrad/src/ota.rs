@@ -20,8 +20,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::io::{Cursor, Read as _, Write as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -30,6 +30,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use ed25519_dalek::{Signature, VerifyingKey};
+use flate2::read::GzDecoder;
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, Uri};
@@ -42,8 +43,10 @@ use sahasra_core::{
     SahasraError, SahasraResult, ct_eq, sha256_hex,
 };
 use serde::{Deserialize, Serialize};
+use tar::Archive as TarArchive;
 use tokio::sync::{Notify, RwLock};
 use tokio_util::sync::CancellationToken;
+use zip::ZipArchive;
 
 use crate::backend::{ControlPlaneBackend, HandListFilter};
 use crate::scheduler::{ScheduleManager, ScheduleTaskSummary};
@@ -70,6 +73,8 @@ pub const OTA_TARGET_BINARY_ENV: &str = "SAHASRA_OTA_TARGET_BINARY";
 
 const MAX_MANIFEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARTIFACT_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ARTIFACT_BYTES_U64: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_STREAM_BYTES: u64 = MAX_ARTIFACT_BYTES_U64 * 3;
 const HTTP_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const IDLE_WATCHER_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const DEFAULT_CHECK_INTERVAL_SECS: u64 = 3_600;
@@ -283,6 +288,7 @@ pub struct OtaStageResponse {
 
 /// Request payload for `POST /v1/system/update/apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct OtaApplyRequest {
     #[serde(default = "default_true")]
     pub defer_while_busy: bool,
@@ -290,6 +296,8 @@ pub struct OtaApplyRequest {
     pub force: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub restart_after_apply: bool,
 }
 
 impl Default for OtaApplyRequest {
@@ -298,16 +306,20 @@ impl Default for OtaApplyRequest {
             defer_while_busy: true,
             force: false,
             dry_run: false,
+            restart_after_apply: false,
         }
     }
 }
 
 /// Response payload for `POST /v1/system/update/apply`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct OtaApplyResponse {
     pub applied: bool,
     pub deferred: bool,
     pub dry_run: bool,
+    #[serde(default)]
+    pub restart_scheduled: bool,
     pub active_version: String,
     pub target_version: String,
     pub busy_sessions: usize,
@@ -383,10 +395,14 @@ struct OtaInnerState {
     staged_version: Option<String>,
     staged_path: Option<PathBuf>,
     staged_sha256: Option<String>,
+    staged_binary_sha256: Option<String>,
+    staged_cli_path: Option<PathBuf>,
+    staged_cli_sha256: Option<String>,
     signature_verified: bool,
     deferred_apply: bool,
     rollback_available: bool,
     previous_binary_path: Option<PathBuf>,
+    previous_cli_binary_path: Option<PathBuf>,
     last_checked_at: Option<DateTime<Utc>>,
     last_error: Option<String>,
     last_recovery: Option<HotUpgradeRecoveryReport>,
@@ -404,10 +420,14 @@ impl Default for OtaInnerState {
             staged_version: None,
             staged_path: None,
             staged_sha256: None,
+            staged_binary_sha256: None,
+            staged_cli_path: None,
+            staged_cli_sha256: None,
             signature_verified: false,
             deferred_apply: false,
             rollback_available: false,
             previous_binary_path: None,
+            previous_cli_binary_path: None,
             last_checked_at: None,
             last_error: None,
             last_recovery: None,
@@ -687,6 +707,7 @@ impl OtaManager {
                     defer_while_busy: true,
                     force: false,
                     dry_run: false,
+                    restart_after_apply: false,
                 })
                 .await?;
         }
@@ -1016,7 +1037,8 @@ impl OtaManager {
         })
     }
 
-    /// Downloads, verifies (SHA-256 + Ed25519 fail-closed), and atomically stages an update binary.
+    /// Downloads, verifies (SHA-256 + Ed25519 fail-closed), unpacks `.tar.gz`/`.zip` release
+    /// archives (or stages raw executable binaries directly), and atomically stages the update.
     pub async fn stage(&self, req: OtaStageRequest) -> SahasraResult<OtaStageResponse> {
         let input = self.resolve_stage_inputs(req).await?;
 
@@ -1027,18 +1049,28 @@ impl OtaManager {
         }
 
         let staged_dir = self.ota_dir.join("staged").join(&input.version);
-        let final_path = staged_dir.join("sahasrad");
+        let final_daemon_path = staged_dir.join("sahasrad");
+        let final_cli_path = staged_dir.join("sahasra");
         let seq = self.temp_seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let tmp_path = staged_dir.join(format!("sahasrad.tmp.{seq}"));
+        let tmp_daemon_path = staged_dir.join(format!("sahasrad.tmp.{seq}"));
+        let tmp_cli_path = staged_dir.join(format!("sahasra.tmp.{seq}"));
 
         let stage_res = self
-            .download_verify_and_stage(&input, &staged_dir, &tmp_path, &final_path)
+            .download_verify_and_stage(
+                &input,
+                &staged_dir,
+                &tmp_daemon_path,
+                &final_daemon_path,
+                &tmp_cli_path,
+                &final_cli_path,
+            )
             .await;
 
-        let (computed_sha256, bytes_written, signature_verified) = match stage_res {
+        let staged = match stage_res {
             Ok(ok) => ok,
             Err(err) => {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = fs::remove_file(&tmp_daemon_path);
+                let _ = fs::remove_file(&tmp_cli_path);
                 let mut inner = self.inner.write().await;
                 inner.state = OtaState::Error;
                 inner.last_error = Some(err.to_string());
@@ -1050,9 +1082,12 @@ impl OtaManager {
             let mut inner = self.inner.write().await;
             inner.state = OtaState::Staged;
             inner.staged_version = Some(input.version.clone());
-            inner.staged_path = Some(final_path.clone());
-            inner.staged_sha256 = Some(computed_sha256.clone());
-            inner.signature_verified = signature_verified;
+            inner.staged_path = Some(final_daemon_path.clone());
+            inner.staged_sha256 = Some(staged.artifact_sha256.clone());
+            inner.staged_binary_sha256 = Some(staged.daemon_sha256);
+            inner.staged_cli_path = staged.cli_path;
+            inner.staged_cli_sha256 = staged.cli_sha256;
+            inner.signature_verified = staged.signature_verified;
             inner.deferred_apply = false;
             inner.last_error = None;
         }
@@ -1060,10 +1095,10 @@ impl OtaManager {
         let status = self.status().await?;
         Ok(OtaStageResponse {
             staged_version: input.version,
-            staged_path: final_path.display().to_string(),
-            sha256: computed_sha256,
-            bytes_written,
-            signature_verified,
+            staged_path: final_daemon_path.display().to_string(),
+            sha256: staged.artifact_sha256,
+            bytes_written: staged.bytes_written,
+            signature_verified: staged.signature_verified,
             status,
         })
     }
@@ -1072,9 +1107,11 @@ impl OtaManager {
         &self,
         input: &ResolvedStageInput,
         staged_dir: &Path,
-        tmp_path: &Path,
-        final_path: &Path,
-    ) -> SahasraResult<(String, u64, bool)> {
+        tmp_daemon_path: &Path,
+        final_daemon_path: &Path,
+        tmp_cli_path: &Path,
+        final_cli_path: &Path,
+    ) -> SahasraResult<StagedReleaseOutcome> {
         let bytes = self
             .fetch_bytes(&input.artifact_url, MAX_ARTIFACT_BYTES)
             .await?;
@@ -1084,45 +1121,12 @@ impl OtaManager {
             ));
         }
 
-        let staged_dir_buf = staged_dir.to_path_buf();
-        let tmp_path_buf = tmp_path.to_path_buf();
-        let write_bytes = bytes.clone();
-        tokio::task::spawn_blocking(move || -> SahasraResult<()> {
-            fs::create_dir_all(&staged_dir_buf).map_err(|err| {
-                SahasraError::Internal(format!(
-                    "failed to create OTA staging dir `{}`: {err}",
-                    staged_dir_buf.display()
-                ))
-            })?;
-            let mut file = fs::File::create(&tmp_path_buf).map_err(|err| {
-                SahasraError::Internal(format!(
-                    "failed to create OTA temp file `{}`: {err}",
-                    tmp_path_buf.display()
-                ))
-            })?;
-            file.write_all(&write_bytes).map_err(|err| {
-                SahasraError::Internal(format!(
-                    "failed to write OTA temp file `{}`: {err}",
-                    tmp_path_buf.display()
-                ))
-            })?;
-            file.sync_all().map_err(|err| {
-                SahasraError::Internal(format!(
-                    "failed to sync OTA temp file `{}`: {err}",
-                    tmp_path_buf.display()
-                ))
-            })?;
-            Ok(())
-        })
-        .await
-        .map_err(|err| SahasraError::Internal(format!("OTA write join error: {err}")))??;
-
-        let computed_sha256 = sha256_hex(&bytes);
+        let artifact_sha256 = sha256_hex(&bytes);
         if let Some(expected) = input.expected_sha256.as_deref()
-            && !ct_eq(computed_sha256.as_bytes(), expected.as_bytes())
+            && !ct_eq(artifact_sha256.as_bytes(), expected.as_bytes())
         {
             return Err(SahasraError::InvalidConfig(format!(
-                "OTA artifact SHA-256 mismatch: expected `{expected}`, computed `{computed_sha256}`"
+                "OTA artifact SHA-256 mismatch: expected `{expected}`, computed `{artifact_sha256}`"
             )));
         }
 
@@ -1132,7 +1136,7 @@ impl OtaManager {
             input.signature_b64.as_deref(),
         ) {
             (_, Some(pubkey), Some(sig)) => {
-                verify_ota_ed25519_signature(&input.version, &computed_sha256, sig, pubkey)?;
+                verify_ota_ed25519_signature(&input.version, &artifact_sha256, sig, pubkey)?;
                 true
             }
             (_, None, Some(_)) => {
@@ -1150,24 +1154,24 @@ impl OtaManager {
             (None, _, None) => false,
         };
 
-        let tmp_move = tmp_path.to_path_buf();
-        let final_move = final_path.to_path_buf();
-        tokio::task::spawn_blocking(move || -> SahasraResult<()> {
-            set_executable_permissions(&tmp_move)?;
-            fs::rename(&tmp_move, &final_move).map_err(|err| {
-                SahasraError::Internal(format!(
-                    "failed to atomically promote staged binary `{}` to `{}`: {err}",
-                    tmp_move.display(),
-                    final_move.display()
-                ))
-            })?;
-            Ok(())
-        })
-        .await
-        .map_err(|err| SahasraError::Internal(format!("OTA promote join error: {err}")))??;
+        let (daemon_sha256, cli_path, cli_sha256, bytes_written) = stage_verified_artifact(
+            bytes,
+            staged_dir.to_path_buf(),
+            tmp_daemon_path.to_path_buf(),
+            final_daemon_path.to_path_buf(),
+            tmp_cli_path.to_path_buf(),
+            final_cli_path.to_path_buf(),
+        )
+        .await?;
 
-        let bytes_written = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        Ok((computed_sha256, bytes_written, signature_verified))
+        Ok(StagedReleaseOutcome {
+            artifact_sha256,
+            daemon_sha256,
+            cli_path,
+            cli_sha256,
+            bytes_written,
+            signature_verified,
+        })
     }
 
     /// Applies a staged update, deferring into `pending_idle_swap` with a background idle watcher
@@ -1205,6 +1209,7 @@ impl OtaManager {
                 applied: false,
                 deferred: true,
                 dry_run: req.dry_run,
+                restart_scheduled: false,
                 active_version,
                 target_version,
                 busy_sessions,
@@ -1215,8 +1220,13 @@ impl OtaManager {
             });
         }
 
-        self.execute_atomic_swap(req.dry_run, busy_sessions, busy_reason)
-            .await
+        let mut resp = self
+            .execute_atomic_swap(req.dry_run, busy_sessions, busy_reason)
+            .await?;
+        if req.restart_after_apply && resp.applied && !req.dry_run {
+            resp.restart_scheduled = true;
+        }
+        Ok(resp)
     }
 
     fn spawn_idle_swap_watcher(self: &Arc<Self>) {
@@ -1259,43 +1269,57 @@ impl OtaManager {
         });
     }
 
+    async fn prepare_atomic_swap(&self, dry_run: bool) -> SahasraResult<PreparedAtomicSwap> {
+        let mut inner = self.inner.write().await;
+        let Some(target_version) = inner.staged_version.clone() else {
+            return Err(SahasraError::InvalidConfig(
+                "no staged OTA version available for apply".to_owned(),
+            ));
+        };
+        let Some(staged_path) = inner.staged_path.clone() else {
+            return Err(SahasraError::InvalidConfig(
+                "staged OTA binary path missing".to_owned(),
+            ));
+        };
+        let expected_daemon_sha256 = inner
+            .staged_binary_sha256
+            .clone()
+            .or_else(|| inner.staged_sha256.clone());
+        let staged_cli_path = inner.staged_cli_path.clone();
+        let expected_cli_sha256 = inner.staged_cli_sha256.clone();
+        if !dry_run {
+            inner.state = OtaState::Applying;
+            inner.deferred_apply = false;
+            inner.last_error = None;
+        }
+        Ok(PreparedAtomicSwap {
+            from_version: inner.current_version.clone(),
+            target_version,
+            staged_path,
+            expected_daemon_sha256,
+            staged_cli_path,
+            expected_cli_sha256,
+        })
+    }
+
     async fn execute_atomic_swap(
         &self,
         dry_run: bool,
         busy_sessions: usize,
         busy_reason: Option<String>,
     ) -> SahasraResult<OtaApplyResponse> {
-        let (from_version, target_version, staged_path, expected_sha256) = {
-            let mut inner = self.inner.write().await;
-            let Some(staged_ver) = inner.staged_version.clone() else {
-                return Err(SahasraError::InvalidConfig(
-                    "no staged OTA version available for apply".to_owned(),
-                ));
-            };
-            let Some(staged_path) = inner.staged_path.clone() else {
-                return Err(SahasraError::InvalidConfig(
-                    "staged OTA binary path missing".to_owned(),
-                ));
-            };
-            let expected_sha = inner.staged_sha256.clone();
-            if !dry_run {
-                inner.state = OtaState::Applying;
-                inner.deferred_apply = false;
-                inner.last_error = None;
-            }
-            (
-                inner.current_version.clone(),
-                staged_ver,
-                staged_path,
-                expected_sha,
-            )
-        };
+        let prep = self.prepare_atomic_swap(dry_run).await?;
 
-        recheck_staged_binary_integrity(&staged_path, expected_sha256.as_deref()).await?;
+        recheck_staged_binary_integrity(&prep.staged_path, prep.expected_daemon_sha256.as_deref())
+            .await?;
+        if let Some(ref cli_staged) = prep.staged_cli_path {
+            recheck_staged_binary_integrity(cli_staged, prep.expected_cli_sha256.as_deref())
+                .await?;
+        }
 
         // Write atomic Hot-Upgrade Checkpoint & flush schedules state to disk.
         let checkpoint_path = self
-            .write_hot_upgrade_checkpoint(&from_version, &target_version)
+            .write_hot_upgrade_checkpoint(&prep.from_version, &prep.target_version)
             .await?;
         self.scheduler.persist_state().await?;
 
@@ -1305,8 +1329,9 @@ impl OtaManager {
                 applied: false,
                 deferred: false,
                 dry_run: true,
-                active_version: from_version,
-                target_version,
+                restart_scheduled: false,
+                active_version: prep.from_version,
+                target_version: prep.target_version,
                 busy_sessions,
                 busy_reason,
                 checkpoint_path: Some(checkpoint_path.display().to_string()),
@@ -1317,25 +1342,42 @@ impl OtaManager {
 
         let target_binary = self.resolve_target_binary_path()?;
         let backup_path = backup_path_for(&target_binary);
-        let staged_copy = staged_path.clone();
-        let target_copy = target_binary.clone();
-        let backup_copy = backup_path.clone();
+        let cli_swap_plan = prep.staged_cli_path.and_then(|cli_staged| {
+            sibling_cli_target_path(&target_binary).map(|cli_target| {
+                let cli_backup = backup_path_for(&cli_target);
+                (cli_staged, cli_target, cli_backup)
+            })
+        });
 
-        tokio::task::spawn_blocking(move || {
-            atomic_backup_and_swap(&target_copy, &staged_copy, &backup_copy)
-        })
+        let cli_backup_created = match swap_daemon_and_optional_cli(
+            prep.staged_path,
+            target_binary.clone(),
+            backup_path.clone(),
+            cli_swap_plan,
+        )
         .await
-        .map_err(|err| SahasraError::Internal(format!("OTA swap join error: {err}")))??;
+        {
+            Ok(cli_backup) => cli_backup,
+            Err(err) => {
+                let mut inner = self.inner.write().await;
+                inner.state = OtaState::Error;
+                inner.last_error = Some(err.to_string());
+                return Err(err);
+            }
+        };
 
         {
             let mut inner = self.inner.write().await;
-            inner.previous_version = Some(from_version.clone());
-            inner.current_version.clone_from(&target_version);
+            inner.previous_version = Some(prep.from_version.clone());
+            inner.current_version.clone_from(&prep.target_version);
             inner.state = OtaState::Idle;
             inner.available_version = None;
             inner.deferred_apply = false;
             inner.rollback_available = true;
             inner.previous_binary_path = Some(backup_path.clone());
+            inner
+                .previous_cli_binary_path
+                .clone_from(&cli_backup_created);
             inner.last_error = None;
         }
 
@@ -1346,10 +1388,11 @@ impl OtaManager {
                 "system.ota.apply".to_owned(),
                 default_enclave,
                 serde_json::json!({
-                    "from_version": from_version,
-                    "to_version": target_version,
+                    "from_version": prep.from_version,
+                    "to_version": prep.target_version,
                     "target_binary": target_binary.display().to_string(),
                     "backup_path": backup_path.display().to_string(),
+                    "cli_backup_path": cli_backup_created.as_ref().map(|p| p.display().to_string()),
                     "checkpoint_path": checkpoint_path.display().to_string(),
                 }),
             )
@@ -1360,8 +1403,9 @@ impl OtaManager {
             applied: true,
             deferred: false,
             dry_run: false,
-            active_version: target_version.clone(),
-            target_version,
+            restart_scheduled: false,
+            active_version: prep.target_version.clone(),
+            target_version: prep.target_version,
             busy_sessions,
             busy_reason: None,
             checkpoint_path: Some(checkpoint_path.display().to_string()),
@@ -1370,9 +1414,10 @@ impl OtaManager {
         })
     }
 
-    /// Atomically restores `<target>.prev` back to `<target>` and records a rollback audit event.
+    /// Atomically restores `<target>.prev` (and sibling CLI `.prev` when backed up) back to `<target>`
+    /// and records a rollback audit event.
     pub async fn rollback(&self) -> SahasraResult<OtaRollbackResponse> {
-        let (backup_path, restored_version, active_version) = {
+        let (backup_path, cli_backup_path, restored_version, active_version) = {
             let inner = self.inner.read().await;
             let Some(backup) = inner.previous_binary_path.clone() else {
                 return Err(SahasraError::InvalidConfig(
@@ -1383,7 +1428,12 @@ impl OtaManager {
                 .previous_version
                 .clone()
                 .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned());
-            (backup, restored, inner.current_version.clone())
+            (
+                backup,
+                inner.previous_cli_binary_path.clone(),
+                restored,
+                inner.current_version.clone(),
+            )
         };
 
         if !backup_path.is_file() {
@@ -1392,14 +1442,33 @@ impl OtaManager {
                 backup_path.display()
             )));
         }
+        if let Some(ref cli_backup) = cli_backup_path
+            && !cli_backup.is_file()
+        {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA CLI rollback backup `{}` does not exist",
+                cli_backup.display()
+            )));
+        }
 
         let target_binary = self.resolve_target_binary_path()?;
+        let cli_restore_plan = cli_backup_path.as_ref().and_then(|cli_backup| {
+            sibling_cli_target_path(&target_binary)
+                .map(|cli_target| (cli_backup.clone(), cli_target))
+        });
+
         let target_copy = target_binary.clone();
         let backup_copy = backup_path.clone();
 
-        tokio::task::spawn_blocking(move || atomic_install_binary(&backup_copy, &target_copy))
-            .await
-            .map_err(|err| SahasraError::Internal(format!("OTA rollback join error: {err}")))??;
+        tokio::task::spawn_blocking(move || -> SahasraResult<()> {
+            atomic_install_binary(&backup_copy, &target_copy)?;
+            if let Some((cli_backup, cli_target)) = cli_restore_plan {
+                atomic_install_binary(&cli_backup, &cli_target)?;
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("OTA rollback join error: {err}")))??;
 
         {
             let mut inner = self.inner.write().await;
@@ -1419,6 +1488,7 @@ impl OtaManager {
                     "from_version": active_version,
                     "restored_version": restored_version,
                     "backup_path": backup_path.display().to_string(),
+                    "cli_backup_path": cli_backup_path.as_ref().map(|p| p.display().to_string()),
                 }),
             )
             .await;
@@ -1771,6 +1841,483 @@ impl OtaManager {
             "unsupported OTA URL scheme `{trimmed}`; expected http://, https://, or file://"
         )))
     }
+}
+
+async fn stage_verified_artifact(
+    bytes: Vec<u8>,
+    staged_dir: PathBuf,
+    tmp_daemon_path: PathBuf,
+    final_daemon_path: PathBuf,
+    tmp_cli_path: PathBuf,
+    final_cli_path: PathBuf,
+) -> SahasraResult<(String, Option<PathBuf>, Option<String>, u64)> {
+    tokio::task::spawn_blocking(move || -> SahasraResult<_> {
+        let extracted = match detect_artifact_format(&bytes) {
+            ArtifactFormat::TarGz => extract_tar_gz_binaries(&bytes)?,
+            ArtifactFormat::Zip => extract_zip_binaries(&bytes)?,
+            ArtifactFormat::RawBinary => ExtractedReleaseBinaries {
+                daemon_bytes: bytes,
+                cli_bytes: None,
+            },
+        };
+
+        let daemon_sha = sha256_hex(&extracted.daemon_bytes);
+        let cli_sha = extracted.cli_bytes.as_deref().map(sha256_hex);
+
+        fs::create_dir_all(&staged_dir).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create OTA staging dir `{}`: {err}",
+                staged_dir.display()
+            ))
+        })?;
+
+        atomic_write_executable(
+            &tmp_daemon_path,
+            &final_daemon_path,
+            &extracted.daemon_bytes,
+        )?;
+
+        let staged_cli = if let Some(ref cli_bytes) = extracted.cli_bytes {
+            if let Err(err) = atomic_write_executable(&tmp_cli_path, &final_cli_path, cli_bytes) {
+                let _ = fs::remove_file(&final_daemon_path);
+                return Err(err);
+            }
+            Some(final_cli_path)
+        } else {
+            if final_cli_path.exists() {
+                let _ = fs::remove_file(&final_cli_path);
+            }
+            None
+        };
+
+        let total_bytes = extracted
+            .daemon_bytes
+            .len()
+            .saturating_add(extracted.cli_bytes.as_ref().map_or(0, Vec::len));
+        let written = u64::try_from(total_bytes).unwrap_or(u64::MAX);
+        Ok((daemon_sha, staged_cli, cli_sha, written))
+    })
+    .await
+    .map_err(|err| SahasraError::Internal(format!("OTA extract/stage join error: {err}")))?
+}
+
+async fn swap_daemon_and_optional_cli(
+    staged_daemon: PathBuf,
+    target_daemon: PathBuf,
+    backup_daemon: PathBuf,
+    cli_swap_plan: Option<(PathBuf, PathBuf, PathBuf)>,
+) -> SahasraResult<Option<PathBuf>> {
+    tokio::task::spawn_blocking(move || -> SahasraResult<Option<PathBuf>> {
+        let daemon_existed = target_daemon.exists();
+        atomic_backup_and_swap(&target_daemon, &staged_daemon, &backup_daemon)?;
+
+        let Some((cli_staged, cli_target, cli_backup)) = cli_swap_plan else {
+            return Ok(None);
+        };
+        let cli_existed = cli_target.exists();
+        if let Err(cli_err) = atomic_backup_and_swap(&cli_target, &cli_staged, &cli_backup) {
+            // Roll back daemon binary automatically so dual-binary swap stays all-or-nothing.
+            if daemon_existed && backup_daemon.is_file() {
+                let _ = atomic_install_binary(&backup_daemon, &target_daemon);
+            } else if !daemon_existed {
+                let _ = fs::remove_file(&target_daemon);
+            }
+            return Err(cli_err);
+        }
+        Ok(if cli_existed && cli_backup.is_file() {
+            Some(cli_backup)
+        } else {
+            None
+        })
+    })
+    .await
+    .map_err(|err| SahasraError::Internal(format!("OTA swap join error: {err}")))?
+}
+
+struct PreparedAtomicSwap {
+    from_version: String,
+    target_version: String,
+    staged_path: PathBuf,
+    expected_daemon_sha256: Option<String>,
+    staged_cli_path: Option<PathBuf>,
+    expected_cli_sha256: Option<String>,
+}
+
+struct StagedReleaseOutcome {
+    artifact_sha256: String,
+    daemon_sha256: String,
+    cli_path: Option<PathBuf>,
+    cli_sha256: Option<String>,
+    bytes_written: u64,
+    signature_verified: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactFormat {
+    TarGz,
+    Zip,
+    RawBinary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveTargetBinary {
+    Daemon,
+    Cli,
+}
+
+struct ExtractedReleaseBinaries {
+    daemon_bytes: Vec<u8>,
+    cli_bytes: Option<Vec<u8>>,
+}
+
+const fn detect_artifact_format(bytes: &[u8]) -> ArtifactFormat {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        ArtifactFormat::TarGz
+    } else if bytes.len() >= 4
+        && bytes[0] == b'P'
+        && bytes[1] == b'K'
+        && bytes[2] == 3
+        && bytes[3] == 4
+    {
+        ArtifactFormat::Zip
+    } else {
+        ArtifactFormat::RawBinary
+    }
+}
+
+fn validate_and_classify_archive_path(
+    raw_path: &str,
+) -> SahasraResult<Option<ArchiveTargetBinary>> {
+    if raw_path.contains('\0') {
+        return Err(SahasraError::InvalidConfig(
+            "OTA archive entry path contains NUL byte".to_owned(),
+        ));
+    }
+    if raw_path.starts_with('/') || raw_path.starts_with('\\') {
+        return Err(SahasraError::InvalidConfig(format!(
+            "OTA archive entry path must not be absolute: `{raw_path}`"
+        )));
+    }
+    let raw_bytes = raw_path.as_bytes();
+    if raw_bytes.len() >= 2 && raw_bytes[0].is_ascii_alphabetic() && raw_bytes[1] == b':' {
+        return Err(SahasraError::InvalidConfig(format!(
+            "OTA archive entry path must not contain drive prefix: `{raw_path}`"
+        )));
+    }
+    for component in Path::new(raw_path).components() {
+        if matches!(
+            component,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA archive entry path contains forbidden traversal component: `{raw_path}`"
+            )));
+        }
+    }
+
+    let mut segments = Vec::new();
+    for segment in raw_path.split(['/', '\\']) {
+        if segment == ".." {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA archive entry path contains `..` traversal segment: `{raw_path}`"
+            )));
+        }
+        if !segment.is_empty() && segment != "." {
+            segments.push(segment);
+        }
+    }
+
+    if raw_path.ends_with('/') || raw_path.ends_with('\\') {
+        return Ok(None);
+    }
+
+    let file_name = match segments.as_slice() {
+        [name] => *name,
+        [top_dir, name] if *top_dir != "__MACOSX" => *name,
+        _ => return Ok(None),
+    };
+
+    if file_name.eq_ignore_ascii_case("sahasrad") || file_name.eq_ignore_ascii_case("sahasrad.exe")
+    {
+        Ok(Some(ArchiveTargetBinary::Daemon))
+    } else if file_name.eq_ignore_ascii_case("sahasra")
+        || file_name.eq_ignore_ascii_case("sahasra.exe")
+    {
+        Ok(Some(ArchiveTargetBinary::Cli))
+    } else {
+        Ok(None)
+    }
+}
+
+fn read_bounded_entry<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+    entry_name: &str,
+) -> SahasraResult<Vec<u8>> {
+    let limit = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut buf = Vec::new();
+    reader.take(limit).read_to_end(&mut buf).map_err(|err| {
+        SahasraError::InvalidConfig(format!(
+            "failed reading OTA archive entry `{entry_name}`: {err}"
+        ))
+    })?;
+    if buf.len() > max_bytes {
+        return Err(SahasraError::InvalidConfig(format!(
+            "OTA archive entry `{entry_name}` exceeds maximum allowed size of {max_bytes} bytes"
+        )));
+    }
+    if buf.is_empty() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "OTA archive binary `{entry_name}` is empty"
+        )));
+    }
+    Ok(buf)
+}
+
+fn extract_tar_gz_binaries(archive_bytes: &[u8]) -> SahasraResult<ExtractedReleaseBinaries> {
+    let gz = GzDecoder::new(Cursor::new(archive_bytes)).take(MAX_ARCHIVE_STREAM_BYTES);
+    let mut archive = TarArchive::new(gz);
+    let entries = archive.entries().map_err(|err| {
+        SahasraError::InvalidConfig(format!("failed to read OTA .tar.gz entries: {err}"))
+    })?;
+
+    let mut daemon_bytes: Option<Vec<u8>> = None;
+    let mut cli_bytes: Option<Vec<u8>> = None;
+
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            SahasraError::InvalidConfig(format!("corrupt entry in OTA .tar.gz archive: {err}"))
+        })?;
+        let raw_path = {
+            let path_bytes = entry.path_bytes();
+            if path_bytes.contains(&0) {
+                return Err(SahasraError::InvalidConfig(
+                    "OTA .tar.gz entry path contains NUL byte".to_owned(),
+                ));
+            }
+            std::str::from_utf8(&path_bytes)
+                .map_err(|err| {
+                    SahasraError::InvalidConfig(format!(
+                        "OTA .tar.gz entry path is not valid UTF-8: {err}"
+                    ))
+                })?
+                .to_owned()
+        };
+
+        let target = validate_and_classify_archive_path(&raw_path)?;
+        let entry_type = entry.header().entry_type();
+        if entry_type.is_symlink()
+            || entry_type.is_hard_link()
+            || entry_type.is_fifo()
+            || entry_type.is_character_special()
+            || entry_type.is_block_special()
+        {
+            return Err(SahasraError::InvalidConfig(format!(
+                "refusing unsafe non-regular tar entry `{raw_path}` ({entry_type:?})"
+            )));
+        }
+        if entry_type.is_dir()
+            || entry_type.is_pax_global_extensions()
+            || entry_type.is_pax_local_extensions()
+        {
+            continue;
+        }
+        if !entry_type.is_file() {
+            return Err(SahasraError::InvalidConfig(format!(
+                "refusing unsupported tar entry type `{raw_path}` ({entry_type:?})"
+            )));
+        }
+
+        let Some(target_kind) = target else {
+            continue;
+        };
+
+        let declared_size = entry.header().size().map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "OTA .tar.gz entry `{raw_path}` has invalid size header: {err}"
+            ))
+        })?;
+        if declared_size > MAX_ARTIFACT_BYTES_U64 {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA .tar.gz entry `{raw_path}` exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
+            )));
+        }
+
+        let extracted = read_bounded_entry(entry, MAX_ARTIFACT_BYTES, &raw_path)?;
+        match target_kind {
+            ArchiveTargetBinary::Daemon => {
+                if daemon_bytes.is_some() {
+                    return Err(SahasraError::InvalidConfig(
+                        "OTA .tar.gz archive contains duplicate `sahasrad` binaries".to_owned(),
+                    ));
+                }
+                daemon_bytes = Some(extracted);
+            }
+            ArchiveTargetBinary::Cli => {
+                if cli_bytes.is_some() {
+                    return Err(SahasraError::InvalidConfig(
+                        "OTA .tar.gz archive contains duplicate `sahasra` binaries".to_owned(),
+                    ));
+                }
+                cli_bytes = Some(extracted);
+            }
+        }
+    }
+
+    let daemon_bytes = daemon_bytes.ok_or_else(|| {
+        SahasraError::InvalidConfig(
+            "OTA .tar.gz archive does not contain a `sahasrad` executable".to_owned(),
+        )
+    })?;
+    Ok(ExtractedReleaseBinaries {
+        daemon_bytes,
+        cli_bytes,
+    })
+}
+
+fn extract_zip_binaries(archive_bytes: &[u8]) -> SahasraResult<ExtractedReleaseBinaries> {
+    let mut archive = ZipArchive::new(Cursor::new(archive_bytes)).map_err(|err| {
+        SahasraError::InvalidConfig(format!("failed to open OTA .zip archive: {err}"))
+    })?;
+    archive.validate_header_consistency().map_err(|err| {
+        SahasraError::InvalidConfig(format!(
+            "OTA .zip archive failed header consistency verification: {err}"
+        ))
+    })?;
+
+    let mut daemon_bytes: Option<Vec<u8>> = None;
+    let mut cli_bytes: Option<Vec<u8>> = None;
+
+    for idx in 0..archive.len() {
+        let entry = archive.by_index(idx).map_err(|err| {
+            SahasraError::InvalidConfig(format!("failed reading OTA .zip entry #{idx}: {err}"))
+        })?;
+        if entry.name_raw().contains(&0) {
+            return Err(SahasraError::InvalidConfig(
+                "OTA .zip entry path contains NUL byte".to_owned(),
+            ));
+        }
+        let raw_path = entry
+            .name()
+            .map_err(|err| {
+                SahasraError::InvalidConfig(format!(
+                    "OTA .zip entry #{idx} has invalid filename: {err}"
+                ))
+            })?
+            .into_owned();
+
+        let target = validate_and_classify_archive_path(&raw_path)?;
+        if entry.is_symlink() {
+            return Err(SahasraError::InvalidConfig(format!(
+                "refusing unsafe symlink entry `{raw_path}` in OTA .zip archive"
+            )));
+        }
+        if let Some(mode) = entry.unix_mode() {
+            let file_type = mode & 0o170_000;
+            if file_type != 0 && file_type != 0o100_000 && file_type != 0o040_000 {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "refusing unsafe special file mode {file_type:#o} for `{raw_path}` in OTA .zip archive"
+                )));
+            }
+        }
+        if entry.is_dir() {
+            continue;
+        }
+        if !entry.is_file() {
+            return Err(SahasraError::InvalidConfig(format!(
+                "refusing non-regular entry `{raw_path}` in OTA .zip archive"
+            )));
+        }
+
+        let Some(target_kind) = target else {
+            continue;
+        };
+
+        if entry.size() > MAX_ARTIFACT_BYTES_U64 {
+            return Err(SahasraError::InvalidConfig(format!(
+                "OTA .zip entry `{raw_path}` exceeds maximum size of {MAX_ARTIFACT_BYTES} bytes"
+            )));
+        }
+
+        let extracted = read_bounded_entry(entry, MAX_ARTIFACT_BYTES, &raw_path)?;
+        match target_kind {
+            ArchiveTargetBinary::Daemon => {
+                if daemon_bytes.is_some() {
+                    return Err(SahasraError::InvalidConfig(
+                        "OTA .zip archive contains duplicate `sahasrad` binaries".to_owned(),
+                    ));
+                }
+                daemon_bytes = Some(extracted);
+            }
+            ArchiveTargetBinary::Cli => {
+                if cli_bytes.is_some() {
+                    return Err(SahasraError::InvalidConfig(
+                        "OTA .zip archive contains duplicate `sahasra` binaries".to_owned(),
+                    ));
+                }
+                cli_bytes = Some(extracted);
+            }
+        }
+    }
+
+    let daemon_bytes = daemon_bytes.ok_or_else(|| {
+        SahasraError::InvalidConfig(
+            "OTA .zip archive does not contain a `sahasrad` executable".to_owned(),
+        )
+    })?;
+    Ok(ExtractedReleaseBinaries {
+        daemon_bytes,
+        cli_bytes,
+    })
+}
+
+fn atomic_write_executable(tmp_path: &Path, final_path: &Path, bytes: &[u8]) -> SahasraResult<()> {
+    if let Some(parent) = final_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create OTA staging dir `{}`: {err}",
+                parent.display()
+            ))
+        })?;
+    }
+    let write_res = (|| -> SahasraResult<()> {
+        let mut file = fs::File::create(tmp_path).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create OTA temp file `{}`: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.write_all(bytes).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to write OTA temp file `{}`: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        file.sync_all().map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to sync OTA temp file `{}`: {err}",
+                tmp_path.display()
+            ))
+        })?;
+        drop(file);
+        set_executable_permissions(tmp_path)?;
+        fs::rename(tmp_path, final_path).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to atomically promote staged binary `{}` to `{}`: {err}",
+                tmp_path.display(),
+                final_path.display()
+            ))
+        })?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(tmp_path);
+    }
+    write_res
 }
 
 struct ResolvedStageInput {
@@ -2184,15 +2731,119 @@ fn backup_path_for(target_binary: &Path) -> PathBuf {
     PathBuf::from(format!("{}.prev", target_binary.display()))
 }
 
+fn sibling_cli_target_path(target_binary: &Path) -> Option<PathBuf> {
+    let parent = target_binary.parent()?;
+    let uses_exe = target_binary
+        .extension()
+        .and_then(OsStr::to_str)
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        || cfg!(windows);
+    let cli_name = if uses_exe { "sahasra.exe" } else { "sahasra" };
+    let candidate = parent.join(cli_name);
+    if candidate == target_binary {
+        None
+    } else {
+        Some(candidate)
+    }
+}
+
+fn is_replace_in_use_error(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        if matches!(err.raw_os_error(), Some(5 | 32 | 183)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn next_old_displace_path(dst: &Path) -> PathBuf {
+    let primary = PathBuf::from(format!("{}.old.tmp", dst.display()));
+    if !primary.exists() || fs::remove_file(&primary).is_ok() {
+        return primary;
+    }
+    let pid = std::process::id();
+    let nanos = Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    PathBuf::from(format!("{}.old.{pid}.{nanos}.tmp", dst.display()))
+}
+
+fn replace_file_windows_safe(tmp_path: &Path, dst: &Path) -> SahasraResult<()> {
+    match fs::rename(tmp_path, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if dst.exists() && is_replace_in_use_error(&rename_err) {
+                let old_tmp = next_old_displace_path(dst);
+                if let Err(displace_err) = fs::rename(dst, &old_tmp) {
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(SahasraError::Internal(format!(
+                        "failed to displace `{}` to `{}` before atomic replace: {displace_err} (initial rename error: {rename_err})",
+                        dst.display(),
+                        old_tmp.display()
+                    )));
+                }
+                if let Err(promote_err) = fs::rename(tmp_path, dst) {
+                    let _ = fs::rename(&old_tmp, dst);
+                    let _ = fs::remove_file(tmp_path);
+                    return Err(SahasraError::Internal(format!(
+                        "failed to replace `{}` with `{}` after displacement: {promote_err}",
+                        dst.display(),
+                        tmp_path.display()
+                    )));
+                }
+                // Best-effort cleanup; on Windows a running `.exe` stays locked until exit.
+                let _ = fs::remove_file(&old_tmp);
+                return Ok(());
+            }
+            let _ = fs::remove_file(tmp_path);
+            Err(SahasraError::Internal(format!(
+                "failed to atomically replace `{}` with `{}`: {rename_err}",
+                dst.display(),
+                tmp_path.display()
+            )))
+        }
+    }
+}
+
 fn atomic_backup_and_swap(
     target_binary: &Path,
     staged_binary: &Path,
     backup_path: &Path,
 ) -> SahasraResult<()> {
-    if target_binary.exists() {
-        atomic_install_binary(target_binary, backup_path)?;
+    if let Some(parent) = target_binary.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create directory `{}`: {err}",
+                parent.display()
+            ))
+        })?;
     }
-    atomic_install_binary(staged_binary, target_binary)
+    let swap_tmp = PathBuf::from(format!("{}.swap.tmp", target_binary.display()));
+    fs::copy(staged_binary, &swap_tmp).map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to copy `{}` to `{}`: {err}",
+            staged_binary.display(),
+            swap_tmp.display()
+        ))
+    })?;
+    if let Err(err) = set_executable_permissions(&swap_tmp) {
+        let _ = fs::remove_file(&swap_tmp);
+        return Err(err);
+    }
+    if target_binary.exists()
+        && let Err(err) = atomic_install_binary(target_binary, backup_path)
+    {
+        let _ = fs::remove_file(&swap_tmp);
+        return Err(err);
+    }
+    replace_file_windows_safe(&swap_tmp, target_binary)
 }
 
 fn atomic_install_binary(src: &Path, dst: &Path) -> SahasraResult<()> {
@@ -2214,16 +2865,11 @@ fn atomic_install_binary(src: &Path, dst: &Path) -> SahasraResult<()> {
             tmp_path.display()
         ))
     })?;
-    set_executable_permissions(&tmp_path)?;
-    fs::rename(&tmp_path, dst).map_err(|err| {
+    if let Err(err) = set_executable_permissions(&tmp_path) {
         let _ = fs::remove_file(&tmp_path);
-        SahasraError::Internal(format!(
-            "failed to atomically replace `{}` with `{}`: {err}",
-            dst.display(),
-            tmp_path.display()
-        ))
-    })?;
-    Ok(())
+        return Err(err);
+    }
+    replace_file_windows_safe(&tmp_path, dst)
 }
 
 fn atomic_write_file(path: &Path, bytes: &[u8]) -> SahasraResult<()> {
@@ -2511,6 +3157,54 @@ mod tests {
         assert_eq!(
             parse_trusted_public_key_env(Some(OFFICIAL_OTA_PUBLIC_KEY_B64)),
             (Some(OFFICIAL_OTA_PUBLIC_KEY_B64.to_owned()), false)
+        );
+    }
+
+    #[test]
+    fn archive_path_validator_and_sibling_cli_resolution() {
+        assert_eq!(
+            validate_and_classify_archive_path("sahasrad").expect("root daemon"),
+            Some(ArchiveTargetBinary::Daemon)
+        );
+        assert_eq!(
+            validate_and_classify_archive_path("./sahasra").expect("dot-slash cli"),
+            Some(ArchiveTargetBinary::Cli)
+        );
+        assert_eq!(
+            validate_and_classify_archive_path("sahasra-v1.3.0/sahasrad.exe")
+                .expect("prefixed exe daemon"),
+            Some(ArchiveTargetBinary::Daemon)
+        );
+        assert_eq!(
+            validate_and_classify_archive_path("sahasra-v1.3.0/sahasra.exe")
+                .expect("prefixed exe cli"),
+            Some(ArchiveTargetBinary::Cli)
+        );
+        assert_eq!(
+            validate_and_classify_archive_path("__MACOSX/sahasrad").expect("macosx resource fork"),
+            None
+        );
+        assert_eq!(
+            validate_and_classify_archive_path("a/b/sahasrad").expect("deep nested ignored"),
+            None
+        );
+
+        assert!(validate_and_classify_archive_path("../../evil").is_err());
+        assert!(validate_and_classify_archive_path("top/../../evil").is_err());
+        assert!(validate_and_classify_archive_path("/etc/passwd").is_err());
+        assert!(validate_and_classify_archive_path("\\Windows\\System32\\sahasrad.exe").is_err());
+        assert!(validate_and_classify_archive_path("C:\\sahasrad.exe").is_err());
+        assert!(validate_and_classify_archive_path("bad\0name").is_err());
+
+        if !cfg!(windows) {
+            assert_eq!(
+                sibling_cli_target_path(Path::new("/tmp/bin/sahasrad")),
+                Some(PathBuf::from("/tmp/bin/sahasra"))
+            );
+        }
+        assert_eq!(
+            sibling_cli_target_path(Path::new("/tmp/bin/sahasrad.exe")),
+            Some(PathBuf::from("/tmp/bin/sahasra.exe"))
         );
     }
 }

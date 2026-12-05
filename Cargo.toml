@@ -79,3 +79,6 @@ uuid = { version = "1", features = ["v4", "serde"] }
 async-trait = "0.1"
 dirs = "6"
 tempfile = "3"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tar = "0.4"
+zip = { version = "9", default-features = false, features = ["deflate"] }
