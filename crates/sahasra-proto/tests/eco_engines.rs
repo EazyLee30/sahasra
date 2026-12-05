@@ -507,6 +507,7 @@ async fn obscura_driver_navigate_snapshot_diff_and_js_act() -> TestResult {
         )
         .await?;
     assert_eq!(act_res.applied, 5);
+    assert_eq!(act_res.eval_results, vec![json!(2)]);
 
     let diff = obscura
         .snapshot(

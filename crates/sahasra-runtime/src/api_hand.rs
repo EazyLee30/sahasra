@@ -14,11 +14,12 @@ use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Body as _, Bytes};
 use hyper::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
-use hyper_rustls::HttpsConnectorBuilder;
-use hyper_util::client::legacy::Client;
-use hyper_util::rt::TokioExecutor;
 use sahasra_core::{EnclaveConfig, HandId, NetworkSection, SahasraError, SahasraResult};
-use sahasra_net::{NetworkDecision, NetworkPolicyEvaluator};
+use sahasra_net::{
+    EnvProxyConfig, EnvProxyHttpsClient, NetworkDecision, NetworkPolicyEvaluator,
+    apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
+    build_env_proxy_https_client_with_config,
+};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 use tracing::debug;
@@ -249,6 +250,7 @@ pub struct ApiHand {
     domain_filter: DomainFilter,
     default_timeout: Duration,
     max_body_bytes: usize,
+    proxy_config: Option<EnvProxyConfig>,
 }
 
 impl ApiHand {
@@ -284,7 +286,20 @@ impl ApiHand {
             domain_filter,
             default_timeout: clamped_timeout,
             max_body_bytes: clamped_max_body,
+            proxy_config: None,
         }
+    }
+
+    /// Configures an explicit [`EnvProxyConfig`] for outbound HTTP/HTTPS requests made by this
+    /// [`ApiHand`] instead of reading process proxy environment variables dynamically.
+    pub fn with_proxy_config(mut self, proxy_config: EnvProxyConfig) -> Self {
+        self.proxy_config = Some(proxy_config);
+        self
+    }
+
+    /// Returns any explicit [`EnvProxyConfig`] configured on this [`ApiHand`].
+    pub const fn proxy_config(&self) -> Option<&EnvProxyConfig> {
+        self.proxy_config.as_ref()
     }
 
     /// Returns the identifier of this [`ApiHand`].
@@ -369,9 +384,23 @@ impl ApiHand {
         );
 
         let target_url = parsed.url;
-        let (status_code, headers, collected, truncated) =
-            execute_http_request(request, &target_url, deadline, timeout_ms, response_limit)
-                .await?;
+        let (status_code, headers, collected, truncated) = match self.proxy_config.as_ref() {
+            Some(proxy_cfg) => {
+                execute_http_request_with_proxy(
+                    request,
+                    &target_url,
+                    deadline,
+                    timeout_ms,
+                    response_limit,
+                    proxy_cfg,
+                )
+                .await?
+            }
+            None => {
+                execute_http_request(request, &target_url, deadline, timeout_ms, response_limit)
+                    .await?
+            }
+        };
 
         let body_json = parse_best_effort_json(&headers, &collected, truncated);
         let body_text = String::from_utf8_lossy(&collected).into_owned();
@@ -393,21 +422,54 @@ impl ApiHand {
 }
 
 async fn execute_http_request(
+    mut request: Request<Full<Bytes>>,
+    target_url: &str,
+    deadline: Instant,
+    timeout_ms: u64,
+    response_limit: usize,
+) -> SahasraResult<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
+    let client = build_env_proxy_https_client::<Full<Bytes>>();
+    apply_http_proxy_auth_if_needed(&mut request, None);
+    send_http_request(
+        &client,
+        request,
+        target_url,
+        deadline,
+        timeout_ms,
+        response_limit,
+    )
+    .await
+}
+
+async fn execute_http_request_with_proxy(
+    mut request: Request<Full<Bytes>>,
+    target_url: &str,
+    deadline: Instant,
+    timeout_ms: u64,
+    response_limit: usize,
+    proxy_config: &EnvProxyConfig,
+) -> SahasraResult<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
+    let client = build_env_proxy_https_client_with_config::<Full<Bytes>>(proxy_config.clone());
+    apply_http_proxy_auth_if_needed(&mut request, Some(proxy_config));
+    send_http_request(
+        &client,
+        request,
+        target_url,
+        deadline,
+        timeout_ms,
+        response_limit,
+    )
+    .await
+}
+
+async fn send_http_request(
+    client: &EnvProxyHttpsClient<Full<Bytes>>,
     request: Request<Full<Bytes>>,
     target_url: &str,
     deadline: Instant,
     timeout_ms: u64,
     response_limit: usize,
 ) -> SahasraResult<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
-    let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
-
     tokio::time::timeout_at(deadline, async {
         let response = client.request(request).await.map_err(|err| {
             SahasraError::ProtocolError(format!("HTTP request to `{target_url}` failed: {err}"))
@@ -1138,5 +1200,113 @@ mod tests {
         let raw_result = serde_json::to_string(&result).unwrap();
         let parsed_result: ApiResponseResult = serde_json::from_str(&raw_result).unwrap();
         assert_eq!(parsed_result, result);
+    }
+
+    #[tokio::test]
+    async fn http_proxy_routing_auth_and_no_proxy_bypass() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Mutex;
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hits = Arc::new(AtomicUsize::new(0));
+        let proxy_hits_srv = Arc::clone(&proxy_hits);
+        let captured_proxy_reqs = Arc::new(Mutex::new(Vec::new()));
+        let captured_proxy_reqs_srv = Arc::clone(&captured_proxy_reqs);
+
+        let proxy_server = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = proxy_listener.accept().await {
+                proxy_hits_srv.fetch_add(1, Ordering::SeqCst);
+                let req = read_http_request(&mut stream).await;
+                captured_proxy_reqs_srv.lock().await.push(req);
+                let resp = http_response(
+                    "200 OK",
+                    "application/json",
+                    br#"{"via":"proxy","ok":true}"#,
+                );
+                let _ = stream.write_all(&resp).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            }
+        });
+
+        let mut enclave = EnclaveConfig::default_for("proxy-api");
+        enclave.network.allow_domains = vec![
+            "api.example.invalid".to_owned(),
+            "127.0.0.1".to_owned(),
+            "localhost".to_owned(),
+        ];
+
+        let proxy_cfg = EnvProxyConfig {
+            http_proxy: Some(format!("http://agent:tok@{proxy_addr}")),
+            https_proxy: None,
+            all_proxy: None,
+            no_proxy: Some("127.0.0.1,localhost".to_owned()),
+        };
+
+        let hand = ApiHand::new(HandId::new("api-proxy-route"), enclave)
+            .with_proxy_config(proxy_cfg.clone());
+        assert_eq!(hand.proxy_config(), Some(&proxy_cfg));
+
+        // 1. Target not in NO_PROXY routes through the local HTTP proxy with absolute-form URI
+        //    and Proxy-Authorization header.
+        let proxied_spec = ApiRequestSpec::get("http://api.example.invalid/v1/proxied?mode=env")
+            .with_header("X-Client", "api-hand");
+        let proxied_resp = hand.execute(&proxied_spec).await.unwrap();
+        assert_eq!(proxied_resp.status_code, 200);
+        assert_eq!(
+            proxied_resp.body_json,
+            Some(json!({"via": "proxy", "ok": true}))
+        );
+        assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+        {
+            let captured = captured_proxy_reqs.lock().await;
+            assert_eq!(captured.len(), 1);
+            assert_eq!(captured[0].method, "GET");
+            assert_eq!(
+                captured[0].target,
+                "http://api.example.invalid/v1/proxied?mode=env"
+            );
+            assert_eq!(
+                captured[0].headers.get("x-client").map(String::as_str),
+                Some("api-hand")
+            );
+            assert_eq!(
+                captured[0]
+                    .headers
+                    .get("proxy-authorization")
+                    .map(String::as_str),
+                Some("Basic YWdlbnQ6dG9r")
+            );
+        }
+
+        // 2. Target matching NO_PROXY (127.0.0.1) connects directly and bypasses the proxy.
+        let (direct_addr, direct_server) = spawn_single_response_server(|req| {
+            assert_eq!(req.method, "GET");
+            assert_eq!(req.target, "/v1/direct");
+            assert!(
+                !req.headers.contains_key("proxy-authorization"),
+                "direct NO_PROXY request must not send Proxy-Authorization: {:?}",
+                req.headers
+            );
+            http_response("200 OK", "application/json", br#"{"via":"direct"}"#)
+        })
+        .await;
+
+        let direct_spec = ApiRequestSpec::get(format!("http://{direct_addr}/v1/direct"));
+        let direct_resp = hand.execute(&direct_spec).await.unwrap();
+        direct_server.await.unwrap();
+
+        assert_eq!(direct_resp.status_code, 200);
+        assert_eq!(direct_resp.body_json, Some(json!({"via": "direct"})));
+        assert_eq!(
+            proxy_hits.load(Ordering::SeqCst),
+            1,
+            "NO_PROXY target must bypass the HTTP proxy"
+        );
+
+        proxy_server.abort();
     }
 }

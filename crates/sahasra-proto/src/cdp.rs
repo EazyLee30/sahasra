@@ -770,6 +770,7 @@ impl BrowserDriver for ChromiumCdpDriver {
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
         self.ensure_open()?;
         let mut applied = 0usize;
+        let mut eval_results = Vec::new();
 
         for action in &req.actions {
             match action {
@@ -837,7 +838,8 @@ impl BrowserDriver for ChromiumCdpDriver {
                     }
                 }
                 ActKind::Eval { expression } => {
-                    self.evaluate_js(expression).await?;
+                    let val = self.evaluate_js(expression).await?;
+                    eval_results.push(val);
                 }
             }
             applied += 1;
@@ -854,7 +856,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             applied,
             url,
             snapshot_rev,
-            eval_results: Vec::new(),
+            eval_results,
         })
     }
 
@@ -1253,6 +1255,8 @@ mod tests {
             json!({ "id": id, "result": { "result": { "value": st.url } } })
         } else if expr == "document.title" {
             json!({ "id": id, "result": { "result": { "value": st.title } } })
+        } else if expr == "1 + 1" {
+            json!({ "id": id, "result": { "result": { "value": 2 } } })
         } else if expr.contains("window.localStorage.setItem") {
             if let Some(prefix_idx) = expr.find("const entries = ") {
                 let after = &expr[prefix_idx + "const entries = ".len()..];
@@ -1544,13 +1548,23 @@ mod tests {
                         ActKind::Eval {
                             expression: "1 + 1".to_owned(),
                         },
+                        ActKind::Eval {
+                            expression: "document.title".to_owned(),
+                        },
                     ],
                 },
             )
             .await
             .unwrap();
-        assert_eq!(act_res.applied, 4);
+        assert_eq!(act_res.applied, 5);
         assert_eq!(act_res.snapshot_rev, 1);
+        assert_eq!(
+            act_res.eval_results,
+            vec![
+                json!(2),
+                json!("Title for https://shop.example.com/checkout")
+            ]
+        );
 
         let diff = driver
             .snapshot(
@@ -1853,6 +1867,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.applied, 1);
+        assert!(res.eval_results.is_empty());
 
         // Batch stops on Eval exception before reaching the subsequent Click.
         let mouse_before = state.lock().await.mouse_events.len();
