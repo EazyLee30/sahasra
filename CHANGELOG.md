@@ -6,7 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- Ongoing post-GA maintenance, external Reference Machine benchmark reproductions (`BG-05` Tauri 6-tile CPU profiler and `BG-07` Linux NetNS packet-capture harness), and upstream package repository submissions (Homebrew tap, Winget, Scoop).
+### Added & Changed (Landed — Loop 1 Foundations, CI & Documentation)
+- **Fail-Closed Config & Vault Schema V2**: Added `allow_live_desktop_mutations = false` and `require_rbac = false` defaults to `GlobalConfig` (`crates/sahasra-core/src/config.rs`), added SQLite Vault Schema V2 persistence tables (`rbac_tokens`, `fleet_nodes` in `crates/sahasra-vault`), and aligned `deny.toml` baseline.
+- **Self-Hosted CI `cargo-deny` Gate**: Added `cargo deny check advisories licenses bans sources` to the `$0` Self-Hosted macOS ARM64 CI workflow (`.github/workflows/ci.yml`).
+- **Trilingual `v1.3.0` Documentation Sync**: Synced `README.md`, `README.zh-CN.md`, and `README.zh-TW.md` from `v1.0.0 GA` to `v1.3.0`, documenting delivered `v1.1.0`–`v1.3.0` capabilities (`ScriptHand`, `ProtocolPipeline`, `HybridProtocol` `ScheduleManager`, Zero-Browser CDP Recorder, 24-tool `rmcp` MCP bridge, opt-in native macOS CoreGraphics/Accessibility `DesktopHand`, official Ed25519 signed OTA with startup recovery, and `$0` local/Docker release tooling), recorded live `v1.2.0` `BG-01`–`BG-08` telemetry, and explicit honest boundaries.
+
+### In Progress (Loop 1 Hardening)
+- Global Axum HTTP/WebSocket RBAC enforcement (`require_rbac`) backed by SQLite V2 persistence for `rbac_tokens` and `fleet_nodes`, live `Sahasra Desk` `CommercialDrawer` license key verification and activation, and CLI `sahasra --token` + `sahasra rbac revoke` workflows.
+
+### Planned (Loop 2 Runtime & External Verification)
+- Archive-extracting OTA updates, live L3 isolation wrappers with APFS/reflink CoW profile cloning, external BYOB Eco CDP driver integration, external Reference Machine benchmark reproductions (`BG-05` live 6-tile `Sahasra Desk` GUI CPU profiling and `BG-07` Linux NetNS kernel packet-capture harness), and upstream package repository submissions (Homebrew tap, Winget, Scoop).
 
 ---
 
@@ -222,7 +231,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Specifications, Examples & Supply-Chain Governance**:
   - Authored `docs/01`–`07` architecture/ADR/roadmap/MVP/commercialization/quickstart specs, validated `examples/` manifests, `Apache-2.0` `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow hardening (`.github/workflows/ci.yml`), and `cargo-deny` v2 (`deny.toml`) permissive-only license & crates.io-only source enforcement.
 
-[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/EazyLee30/sahasra/compare/v1.2.0...v1.3.0
+[1.2.0]: https://github.com/EazyLee30/sahasra/compare/v1.1.0...v1.2.0
+[1.1.0]: https://github.com/EazyLee30/sahasra/compare/v1.0.1...v1.1.0
+[1.0.1]: https://github.com/EazyLee30/sahasra/compare/v1.0.0...v1.0.1
 [1.0.0]: https://github.com/EazyLee30/sahasra/compare/v0.5.0...v1.0.0
 [0.5.0]: https://github.com/EazyLee30/sahasra/compare/v0.4.0-rc...v0.5.0
 [0.4.0-rc]: https://github.com/EazyLee30/sahasra/compare/v0.3.0-beta...v0.4.0-rc
