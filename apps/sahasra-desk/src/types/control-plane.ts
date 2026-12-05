@@ -80,6 +80,15 @@ export interface HealthResponse {
   max_hands: number;
   ram_budget: RamBudgetSummary;
   edition: Edition;
+  driver?: string;
+}
+
+export interface ActResponse {
+  hand_id: string;
+  applied: number;
+  url: string;
+  snapshot_rev: number;
+  eval_results?: unknown[];
 }
 
 export interface VirtualCursorState {

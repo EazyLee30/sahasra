@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed & Changed
+- **Fail-Closed Real Chromium Default (`--driver chromium`)**: Changed `sahasrad` to default to the real Chromium CDP driver (`--driver chromium`) rather than silent simulation; if Chrome/Chromium is missing, `full` Hand creation fails closed with `BROWSER_NOT_FOUND`. `--driver simulated` is opt-in for offline testing only.
+- **Explicit Driver Flag & Status Telemetry (`sahasra start --driver`, `HealthResponse.driver`)**: Added `--driver <chromium|simulated>` (`SAHASRA_DRIVER`) to `sahasra start`, added optional `driver` on `HealthResponse` across Rust core, CLI (`sahasra status` flags `simulated (NO REAL BROWSER — testing only)`), `sahasra top` (`[SIMULATED]` header badge), TypeScript/Python SDKs, and Sahasra Desk.
+- **`act eval` Return Values (`ActResponse.eval_results`)**: Surfaced ordered JavaScript evaluation return values via `ActResponse.eval_results`, rendered compact JSON `eval_result` / indexed `eval_results` output in `sahasra act eval`, and synced optional `eval_results` across TypeScript SDK, Python SDK, and Sahasra Desk DTOs.
+- **CLI & MCP `--engine eco` Unblocked**: Enabled `sahasra hand create --engine eco`, `sahasra swarm` manifests with `engine_mode = "eco"`, and MCP `hand_create` (`engine: "eco"`) backed by the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli / Obscura / Lightpanda).
+- **Environment Proxy Support**: Honored `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` across outbound HTTP clients (`sahasra api`, Eco HTTP, zero-browser scripts, and OTA updater).
+- **Refreshed Sahasra Desk App Icon**: Updated Sahasra Desk desktop bundle icons (`assets/icon.png`, Tauri `.icns`/`.ico`/PNG assets, and `HeaderBar` brand emblem).
+
 ### Added & Changed (Landed — Loop 1 Foundations, CI & Documentation)
 - **Fail-Closed Config & Vault Schema V2**: Added `allow_live_desktop_mutations = false` and `require_rbac = false` defaults to `GlobalConfig` (`crates/sahasra-core/src/config.rs`), added SQLite Vault Schema V2 persistence tables (`rbac_tokens`, `fleet_nodes` in `crates/sahasra-vault`), and aligned `deny.toml` baseline.
 - **Self-Hosted CI `cargo-deny` Gate**: Added `cargo deny check advisories licenses bans sources` to the `$0` Self-Hosted macOS ARM64 CI workflow (`.github/workflows/ci.yml`).

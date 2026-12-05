@@ -598,6 +598,7 @@ export function computeDemoHealth(hands: HandSummary[], edition: Edition): Healt
       last_eviction_hand_id: 'h8',
     },
     edition,
+    driver: 'simulated',
   };
 }
 

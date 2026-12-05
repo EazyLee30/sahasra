@@ -107,18 +107,6 @@ impl CliError {
         }
     }
 
-    /// Creates a [`CliError::UsageOrConfig`] error rejecting `--engine eco` in MVP.
-    pub fn eco_engine_not_enabled() -> Self {
-        Self::UsageOrConfig {
-            code: "ENGINE_NOT_ENABLED_IN_MVP".to_owned(),
-            message: "engine mode `eco` is planned for Phase 5 and is not enabled in MVP; use `--engine full`."
-                .to_owned(),
-            hint: Some(
-                "Re-run with `--engine full` (Chromium CDP, default in MVP).".to_owned(),
-            ),
-        }
-    }
-
     /// Maps this error to its canonical Sahasra CLI process exit code.
     pub const fn exit_code(&self) -> i32 {
         match self {

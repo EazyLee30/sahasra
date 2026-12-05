@@ -171,7 +171,10 @@ function makeHandSummary(overrides: Partial<HandSummary> = {}): HandSummary {
   };
 }
 
-function makeHealthResponse(socketPath = '/tmp/sahasrad.sock'): HealthResponse {
+function makeHealthResponse(
+  socketPath = '/tmp/sahasrad.sock',
+  overrides: Partial<HealthResponse> = {},
+): HealthResponse {
   return {
     status: 'ok',
     version: '0.1.0',
@@ -182,6 +185,8 @@ function makeHealthResponse(socketPath = '/tmp/sahasrad.sock'): HealthResponse {
     total_rss_mb: 312,
     max_ram_mb: 2048,
     socket_path: socketPath,
+    driver: 'chromium',
+    ...overrides,
   };
 }
 
@@ -1571,11 +1576,15 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
         if (req.method === 'POST' && url.pathname.endsWith('/act')) {
           const handId = decodeURIComponent(url.pathname.slice('/v1/hands/'.length, -'/act'.length));
           const actBody = body as { actions: ActKind[] };
+          const evalResults = actBody.actions
+            .filter((step): step is Extract<ActKind, { kind: 'eval' }> => step.kind === 'eval')
+            .map((step) => `eval:${step.expression}`);
           const res: ActResponse = {
             hand_id: handId,
             applied: actBody.actions.length,
             url: 'https://example.com/checkout',
             snapshot_rev: 6,
+            ...(evalResults.length > 0 ? { eval_results: evalResults } : {}),
           };
           return jsonEnvelope(res);
         }
@@ -2341,6 +2350,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(health.edition).toBe('community');
     expect(health.active_hands).toBe(2);
     expect(health.max_ram_mb).toBe(2048);
+    expect(health.driver).toBe('chromium');
 
     const license = await client.license({ headers: { 'X-Call-Tag': 'lic-check' } });
     expect(license.edition).toBe('pro');
@@ -2471,6 +2481,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     ];
     const actRes = await client.act('h1', { actions: allActions });
     expect(actRes.applied).toBe(6);
+    expect(actRes.eval_results).toEqual(['eval:document.title']);
     expect(recordedRequests[3]?.pathname).toBe('/v1/hands/h1/act');
     expect(recordedRequests[3]?.body).toEqual({ actions: allActions });
 
@@ -2482,6 +2493,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     });
     expect(batchRes.applied).toBe(2);
     expect(batchRes.snapshot_rev).toBe(7);
+    expect(batchRes.eval_results).toBeUndefined();
     expect(recordedRequests[4]?.pathname).toBe('/v1/hands/h1/batch');
 
     const paused = await client.takeover('h1', { reason: 'solve 2FA challenge' });
@@ -6511,5 +6523,69 @@ describe('SahasraClient Wave G Zero-Browser Script Recorder', () => {
       min_status: 200,
       max_status: 299,
     });
+  });
+});
+
+describe('HealthResponse.driver and ActResponse.eval_results DTO parity', () => {
+  test('decodes optional driver (chromium / simulated / omitted) and eval_results payloads', async () => {
+    let driverMode: 'chromium' | 'simulated' | 'omitted' = 'simulated';
+    const srv = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (req.method === 'GET' && url.pathname === '/v1/health') {
+          const base = makeHealthResponse();
+          if (driverMode === 'omitted') {
+            const { driver: _unused, ...withoutDriver } = base;
+            return Response.json({ ok: true, data: withoutDriver, error: null });
+          }
+          return Response.json({
+            ok: true,
+            data: { ...base, driver: driverMode },
+            error: null,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/h1/act') {
+          const payload: ActResponse = {
+            hand_id: 'h1',
+            applied: 2,
+            url: 'https://example.com',
+            snapshot_rev: 9,
+            eval_results: ['Example Domain', { links: 1 }],
+          };
+          return Response.json({ ok: true, data: payload, error: null });
+        }
+        return Response.json(
+          { ok: false, data: null, error: { code: 'HAND_NOT_FOUND', message: 'nope', retryable: false } },
+          { status: 404 },
+        );
+      },
+    });
+
+    try {
+      const client = createSahasraClient({ baseUrl: `http://127.0.0.1:${srv.port}` });
+
+      const simHealth = await client.health();
+      expect(simHealth.driver).toBe('simulated');
+
+      driverMode = 'chromium';
+      const chrHealth = await client.health();
+      expect(chrHealth.driver).toBe('chromium');
+
+      driverMode = 'omitted';
+      const omittedHealth = await client.health();
+      expect(omittedHealth.driver).toBeUndefined();
+
+      const actRes = await client.act('h1', {
+        actions: [
+          { kind: 'eval', expression: 'document.title' },
+          { kind: 'eval', expression: '({ links: document.links.length })' },
+        ],
+      });
+      expect(actRes.eval_results).toEqual(['Example Domain', { links: 1 }]);
+    } finally {
+      srv.stop(true);
+    }
   });
 });

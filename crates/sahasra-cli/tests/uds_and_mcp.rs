@@ -808,27 +808,64 @@ async fn daemon_client_maps_error_envelopes_and_unreachable_socket_exit_codes() 
 }
 
 #[tokio::test]
-async fn cli_execute_handles_eco_rejection_and_live_commands() {
+async fn cli_execute_accepts_eco_engine_and_rejects_empty_name() {
     let out_json = OutputConfig::new(true, false, true);
 
-    // `--engine eco` rejected with exit code 2 without contacting daemon
-    let server = MockUdsServer::start("cliexec");
+    // Invalid empty hand name still returns exit code 2 with JSON error envelope without contacting daemon
+    let server = MockUdsServer::start("clieco");
     let sock = server.socket_path().to_string_lossy().into_owned();
-    let eco_cli = Cli::try_parse_from([
-        "sahasra", "--socket", &sock, "--json", "hand", "create", "--name", "eco-test", "--engine",
-        "eco",
+    let bad_cli = Cli::try_parse_from([
+        "sahasra", "--socket", &sock, "--json", "hand", "create", "--name", "   ",
     ])
     .unwrap();
-    let eco_err = sahasra_cli::execute(eco_cli, out_json).await.unwrap_err();
-    assert_eq!(eco_err.exit_code(), EXIT_USAGE_OR_CONFIG);
-    assert_eq!(eco_err.to_error_body().code, "ENGINE_NOT_ENABLED_IN_MVP");
-    let eco_rendered = format_error(out_json, &eco_err);
-    let eco_parsed: Value = serde_json::from_str(&eco_rendered).unwrap();
-    assert_eq!(eco_parsed["ok"], false);
-    assert_eq!(eco_parsed["error"]["code"], "ENGINE_NOT_ENABLED_IN_MVP");
+    let bad_err = sahasra_cli::execute(bad_cli, out_json).await.unwrap_err();
+    assert_eq!(bad_err.exit_code(), EXIT_USAGE_OR_CONFIG);
+    assert_eq!(bad_err.to_error_body().code, "INVALID_CONFIG");
+    let bad_rendered = format_error(out_json, &bad_err);
+    let bad_parsed: Value = serde_json::from_str(&bad_rendered).unwrap();
+    assert_eq!(bad_parsed["ok"], false);
+    assert_eq!(bad_parsed["error"]["code"], "INVALID_CONFIG");
     assert!(server.state.lock().await.requests.is_empty());
 
-    // Live `start` (idempotent when daemon already running), `hand create`, `top --json`, `swarm`, `mcp print-config`
+    // `--engine eco` is accepted and transmitted cleanly to `POST /v1/hands`
+    let eco_cli = Cli::try_parse_from([
+        "sahasra",
+        "--socket",
+        &sock,
+        "--json",
+        "hand",
+        "create",
+        "--name",
+        "eco-test",
+        "--engine",
+        "eco",
+        "--url",
+        "https://example.com",
+    ])
+    .unwrap();
+    let eco_res = sahasra_cli::execute(eco_cli, out_json).await.unwrap();
+    assert_eq!(eco_res.exit_code, EXIT_OK);
+    let eco_env: ApiEnvelope<HandSummary> = serde_json::from_str(&eco_res.stdout).unwrap();
+    assert!(eco_env.ok);
+    let eco_hand = eco_env.data.unwrap();
+    assert_eq!(eco_hand.name, "eco-test");
+    assert_eq!(eco_hand.engine_mode, EngineMode::Eco);
+
+    let reqs = &server.state.lock().await.requests;
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].target, "/v1/hands");
+    let sent_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+    assert_eq!(sent_body["engine_mode"], "eco");
+}
+
+#[tokio::test]
+async fn cli_execute_handles_live_commands_and_eco_swarm() {
+    let out_json = OutputConfig::new(true, false, true);
+    let server = MockUdsServer::start("cliexec");
+    let sock = server.socket_path().to_string_lossy().into_owned();
+
+    // Live `start` (idempotent when daemon already running), `hand create`, `top --json`, `swarm` (eco manifest), `mcp print-config`
     let start_cli = Cli::try_parse_from(["sahasra", "--socket", &sock, "--json", "start"]).unwrap();
     let start_res = sahasra_cli::execute(start_cli, out_json).await.unwrap();
     assert_eq!(start_res.exit_code, EXIT_OK);
@@ -866,7 +903,7 @@ async fn cli_execute_handles_eco_rejection_and_live_commands() {
     let swarm_out = server.dir_path().join("swarm-out.json");
     std::fs::write(
         &tasks_toml,
-        "[swarm]\nname = \"smoke-swarm\"\ndefault_enclave = \"default\"\nconcurrency = 2\n\n[[tasks]]\nid = \"t1\"\nurl = \"https://example.com\"\n",
+        "[swarm]\nname = \"smoke-swarm\"\ndefault_enclave = \"default\"\nengine_mode = \"eco\"\nconcurrency = 2\n\n[[tasks]]\nid = \"t1\"\nurl = \"https://example.com\"\n",
     )
     .unwrap();
     let swarm_cli = Cli::try_parse_from([
@@ -1214,4 +1251,69 @@ async fn mcp_bridge_handles_malformed_frames_unknown_methods_and_unreachable_dae
     let err_payload: Value =
         serde_json::from_str(lines[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(err_payload["code"], "DAEMON_UNREACHABLE");
+}
+
+#[tokio::test]
+async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
+    let server = MockUdsServer::start("mcpeco");
+    let client = server.client();
+
+    let resps = run_mcp_session(
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            mcp_call(
+                2,
+                "hand_create",
+                &json!({
+                    "name": "eco-mcp",
+                    "enclave": "research",
+                    "engine": "eco",
+                    "url": "https://example.com"
+                }),
+            ),
+            mcp_call(
+                3,
+                "hand_create",
+                &json!({
+                    "name": "bad-engine",
+                    "engine": "bogus"
+                }),
+            ),
+        ],
+        McpConfig::default(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(resps.len(), 3);
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    let hand_create = tools.iter().find(|t| t["name"] == "hand_create").unwrap();
+    assert_eq!(
+        hand_create["inputSchema"]["properties"]["engine"]["enum"],
+        json!(["full", "eco"])
+    );
+
+    assert_eq!(resps[1]["result"]["isError"], false);
+    let created: HandSummary =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(created.name, "eco-mcp");
+    assert_eq!(created.engine_mode, EngineMode::Eco);
+
+    assert_eq!(resps[2]["result"]["isError"], true);
+    let err_payload: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(err_payload["code"], "INVALID_PARAMS");
+    assert!(
+        err_payload["message"]
+            .as_str()
+            .unwrap()
+            .contains("expected `full` or `eco`")
+    );
+
+    let recorded = server.state.lock().await;
+    assert_eq!(recorded.requests.len(), 1);
+    assert_eq!(recorded.requests[0].method, "POST");
+    assert_eq!(recorded.requests[0].target, "/v1/hands");
+    let sent_body: Value = serde_json::from_str(&recorded.requests[0].body).unwrap();
+    assert_eq!(sent_body["engine_mode"], "eco");
 }

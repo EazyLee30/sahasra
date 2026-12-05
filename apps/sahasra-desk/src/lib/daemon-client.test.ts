@@ -37,6 +37,7 @@ import {
   serializeProtocolPipelineToToml,
 } from '../data/demo-fixtures';
 import type {
+  ActResponse,
   AuditRecordDto,
   DaemonEvent,
   DaemonEventDto,
@@ -6283,5 +6284,92 @@ describe('DaemonControlClient — Wave G Zero-Browser Script Recorder & Pipeline
     const fallbackStart = await client.startScriptRecording('h1');
     expect(fallbackStart.recording).toBe(true);
     expect(fallbackStart.captured_count).toBeGreaterThanOrEqual(1);
+  });
+});
+
+describe('HealthResponse.driver & ActResponse.eval_results parity', () => {
+  test('demo health sets driver=simulated and live normalizeHealthPayload preserves raw.driver', async () => {
+    const demoClient = createDaemonClient();
+    const demoSnap = await demoClient.fetchSnapshot(false);
+    expect(demoSnap.health.driver).toBe('simulated');
+
+    // Live HTTP with explicit driver
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/health')) {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            status: 'ok',
+            version: '1.3.0',
+            pid: 9001,
+            uptime_secs: 45,
+            total_rss_mb: 128,
+            max_ram_mb: 2048,
+            active_hands: 1,
+            edition: 'community',
+            driver: 'chromium',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands')) {
+        return makeJsonResponse({ ok: true, data: [], error: null });
+      }
+      if (url.endsWith('/v1/license')) {
+        return makeJsonResponse({ ok: true, data: { edition: 'community' }, error: null });
+      }
+      if (url.includes('/v1/audit')) {
+        return makeJsonResponse({ ok: true, data: [], error: null });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    }) as unknown as typeof fetch;
+
+    const httpClient = createDaemonClient({ baseUrl: 'http://127.0.0.1:47821', bearerToken: '' });
+    const httpSnap = await httpClient.fetchSnapshot(true);
+    expect(httpSnap.health.driver).toBe('chromium');
+
+    // Live Tauri with driver omitted leaves health.driver undefined
+    setMockTauriInvoke(async (cmd) => {
+      if (cmd === 'daemon_health') {
+        return {
+          daemon_connected: true,
+          status: 'ok',
+          daemon_version: '1.3.0',
+          pid: 9002,
+          uptime_sec: 20,
+          socket_path: '~/.sahasra/sahasrad.sock',
+          available_engines: ['full', 'eco'],
+          active_hands: 0,
+          max_hands: 12,
+          ram_budget: { used_mb: 0, limit_mb: 2048, ratio: 0, watermark: 'normal' },
+          edition: 'community',
+        };
+      }
+      if (cmd === 'list_hands') return { daemon_connected: true, hands: [] };
+      if (cmd === 'license_status') return { daemon_connected: true, edition: 'community' };
+      if (cmd === 'list_audit_events') return { daemon_connected: true, events: [] };
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const tauriClient = createDaemonClient();
+    const tauriSnap = await tauriClient.fetchSnapshot(true);
+    expect(tauriSnap.health.driver).toBeUndefined();
+
+    const actWithEval: ActResponse = {
+      hand_id: 'h1',
+      applied: 1,
+      url: 'https://example.com',
+      snapshot_rev: 2,
+      eval_results: ['Example Domain'],
+    };
+    const actWithoutEval: ActResponse = {
+      hand_id: 'h1',
+      applied: 1,
+      url: 'https://example.com',
+      snapshot_rev: 3,
+    };
+    expect(actWithEval.eval_results).toEqual(['Example Domain']);
+    expect(actWithoutEval.eval_results).toBeUndefined();
   });
 });

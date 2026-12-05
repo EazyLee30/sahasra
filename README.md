@@ -43,7 +43,7 @@ See the [packaging guide](packaging/README.md) for desktop builds, containers, a
 
 </details>
 
-Install Chrome or Chromium for `full` mode. The following commands start the local daemon and open a test page in an observable browser session.
+`sahasra start` runs the real Chromium CDP driver by default (`--driver chromium`). Install Chrome or Chromium for `full` mode; if no browser binary is found, `full` Hand creation fails closed with `BROWSER_NOT_FOUND` (no silent simulation). Pass `--driver simulated` explicitly for offline testing only.
 
 ```sh
 sahasra start
@@ -58,16 +58,18 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
+For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`.
+
 To connect an agent, register `sahasra mcp` as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
 
 ## What you can run
 
 | Capability | What Sahasra provides |
 | --- | --- |
-| Browser automation | Full Chromium for interactive pages and live takeover. Eco mode includes a built-in Rust HTTP engine for lightweight requests. Inspect available engines with `sahasra engines`. |
+| Browser automation | Full Chromium for interactive pages and live takeover (`--driver chromium` default; fails closed with `BROWSER_NOT_FOUND` if missing). `eco` mode uses the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli / Obscura / Lightpanda). Inspect available engines with `sahasra engines`. |
 | Browser-free pipelines | Chain HTTP requests in TOML, pass cookies and extracted values between steps, or run external scripts inside an Enclave. The CDP recorder can turn a browser flow into a reusable pipeline. [Script guide](docs/11-script-engine-and-hot-upgrade.md) |
 | Parallel and mixed workflows | Run a bounded Swarm or combine browser and CLI steps in a DAG with checkpoints and approval gates. [Workflow examples](examples/) |
-| API, MCP, and desktop Hands | Call APIs and external MCP tools under Enclave policy. Native desktop input is available on macOS with explicit opt-in. |
+| API, MCP, and desktop Hands | Call APIs and external MCP tools under Enclave policy. Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. Native desktop input is available on macOS with explicit opt-in. |
 | Human control and local policy | Watch Hands in Sahasra Desk or the terminal. Take over a supported Chromium session without restarting it. Enclaves scope profiles, network rules, and permissions. A RAM governor and hash-chained audit logs help manage local runs. |
 
 ## Architecture

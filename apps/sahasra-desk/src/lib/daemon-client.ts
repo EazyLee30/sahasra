@@ -671,6 +671,8 @@ function normalizeHealthPayload(raw: Record<string, unknown>, latencyMs: number)
     typeof raw.daemon_connected === 'boolean'
       ? raw.daemon_connected
       : String(raw.status ?? 'ok').toLowerCase() !== 'offline';
+  const driver =
+    typeof raw.driver === 'string' && raw.driver.trim().length > 0 ? raw.driver.trim() : undefined;
 
   return {
     status: raw.status === 'degraded' || !daemonConnected ? 'degraded' : 'ok',
@@ -699,6 +701,7 @@ function normalizeHealthPayload(raw: Record<string, unknown>, latencyMs: number)
           : null,
     },
     edition,
+    ...(driver !== undefined ? { driver } : {}),
   };
 }
 

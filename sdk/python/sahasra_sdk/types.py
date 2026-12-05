@@ -410,12 +410,15 @@ class HealthResponse:
     total_rss_mb: int
     max_ram_mb: int
     socket_path: str
+    driver: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> HealthResponse:
         if isinstance(data, cls):
             return data
         m = _require_mapping(data, cls.__name__)
+        raw_driver = m.get("driver")
+        driver = raw_driver if isinstance(raw_driver, str) and raw_driver else None
         return cls(
             status=str(m.get("status", "")),
             version=str(m.get("version", "")),
@@ -426,10 +429,11 @@ class HealthResponse:
             total_rss_mb=int(m.get("total_rss_mb", 0)),
             max_ram_mb=int(m.get("max_ram_mb", 0)),
             socket_path=str(m.get("socket_path", "")),
+            driver=driver,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "status": self.status,
             "version": self.version,
             "pid": self.pid,
@@ -440,6 +444,9 @@ class HealthResponse:
             "max_ram_mb": self.max_ram_mb,
             "socket_path": self.socket_path,
         }
+        if self.driver is not None:
+            out["driver"] = self.driver
+        return out
 
 
 @dataclass
@@ -1038,26 +1045,33 @@ class ActResponse:
     applied: int
     url: str
     snapshot_rev: int
+    eval_results: list[Any] = field(default_factory=list)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ActResponse:
         if isinstance(data, cls):
             return data
         m = _require_mapping(data, cls.__name__)
+        raw_eval_results = m.get("eval_results")
+        eval_results = list(raw_eval_results) if isinstance(raw_eval_results, list) else []
         return cls(
             hand_id=str(m.get("hand_id", "")),
             applied=int(m.get("applied", 0)),
             url=str(m.get("url", "")),
             snapshot_rev=int(m.get("snapshot_rev", 0)),
+            eval_results=eval_results,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "hand_id": self.hand_id,
             "applied": self.applied,
             "url": self.url,
             "snapshot_rev": self.snapshot_rev,
         }
+        if self.eval_results:
+            out["eval_results"] = list(self.eval_results)
+        return out
 
 
 @dataclass

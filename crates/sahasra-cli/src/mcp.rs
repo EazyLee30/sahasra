@@ -428,18 +428,10 @@ async fn call_hand_create(
         .unwrap_or("full");
     let engine_mode = match engine_str {
         "full" => EngineMode::Full,
-        "eco" => {
-            return Err(McpToolErrorPayload {
-                code: "ENGINE_NOT_ENABLED_IN_MVP".to_owned(),
-                message: "engine `eco` is planned for Phase 5 and not enabled in MVP".to_owned(),
-                hand_id: None,
-                snapshot_rev: None,
-                suggested_action: "Pass `engine: \"full\"` (or omit `engine`).".to_owned(),
-            });
-        }
+        "eco" => EngineMode::Eco,
         other => {
             return Err(invalid_arg_error(
-                &format!("invalid `engine` value `{other}`; expected `full`"),
+                &format!("invalid `engine` value `{other}`; expected `full` or `eco`"),
                 None,
             ));
         }
@@ -3002,13 +2994,18 @@ fn hand_core_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_create",
-            "description": "Create and launch a new managed Browser Hand (MVP supports full Chromium CDP engine).",
+            "description": "Create and launch a new managed Browser Hand (`full` Chromium CDP engine or `eco` built-in Rust HTTP / external Eco CDP engine).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Human-readable Hand name" },
                     "enclave": { "type": "string", "default": "default", "description": "Isolated Enclave name" },
-                    "engine": { "type": "string", "enum": ["full"], "default": "full" },
+                    "engine": {
+                        "type": "string",
+                        "enum": ["full", "eco"],
+                        "default": "full",
+                        "description": "Browser engine mode (`full` Chromium CDP or `eco` built-in Rust HTTP / external Eco CDP engine)"
+                    },
                     "interaction": { "type": "string", "enum": ["headless", "observe"], "default": "headless" },
                     "url": { "type": "string", "description": "Optional initial URL to open" }
                 },
