@@ -44,16 +44,17 @@ pub use phase7_control::{
     DesktopHandActionRequest, EnclaveIsolationReport, FleetManager, FleetPlanRequest,
     L3HostCapabilities, LicenseKeyRequest, LicenseManager, LicenseVerifyResponse,
     McpHandCallRequest, MintTokenRequest, MintTokenResponse, Phase7EcosystemManager, RbacManager,
-    RbacStatusResponse, RegisterFleetNodeRequest, RemoveFleetNodeResponse,
+    RbacStatusResponse, RegisterFleetNodeRequest, RemoveFleetNodeResponse, RevokeTokenResponse,
     TRUSTED_LICENSE_KEYS_ENV,
 };
 pub use phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagNodeSpecDto, DagNodeStatusDto,
     DagResumeRequest, DagRunRequest, DagRunSummary, DagService, EnclaveProxyManager,
     EnclaveProxyStatus, HibernateRequest, HibernateResponse, MigrateRequest, MigrationReport,
-    MultiCursorBroadcastRequest, MultiCursorBroadcastSummary, MultiCursorDeliveryDto,
-    MultiCursorFollowerSpec, MultiCursorGroupInfo, MultiCursorService, Phase456Manager,
-    ShutdownRequest, ShutdownResponse, StartProxyRequest,
+    MultiCursorActionExecutor, MultiCursorBroadcastRequest, MultiCursorBroadcastSummary,
+    MultiCursorDeliveryDto, MultiCursorFollowerOutcome, MultiCursorFollowerSpec,
+    MultiCursorGroupInfo, MultiCursorService, Phase456Manager, ShutdownRequest, ShutdownResponse,
+    StartProxyRequest,
 };
 pub use recorder::{
     DEFAULT_MAX_RECORDED_ENTRIES, MAX_RECORDED_ENTRIES_CAP, MAX_RECORDED_RESPONSE_BODY_BYTES,
@@ -95,7 +96,13 @@ use tokio_util::sync::CancellationToken;
 /// requests until `shutdown` is cancelled.
 pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraResult<()> {
     let paths = resolve_paths(&args)?;
-    let config = args.load_config(&paths)?;
+    let mut config = args.load_config(&paths)?;
+    if args.allow_live_desktop_mutations {
+        config.allow_live_desktop_mutations = true;
+    }
+    if args.require_rbac {
+        config.require_rbac = true;
+    }
     let target = args.resolve_listen_target(paths.socket_path.clone());
     let listen_address = target.display_address();
     let enclaves = load_enclaves_from_dir(&paths.enclaves_dir)?;
@@ -113,6 +120,8 @@ pub async fn run_daemon(args: CliArgs, shutdown: CancellationToken) -> SahasraRe
         max_concurrent_hands = config.max_concurrent_hands,
         default_enclave = %config.default_enclave,
         overflow_mode = ?config.overflow_mode,
+        allow_live_desktop_mutations = config.allow_live_desktop_mutations,
+        require_rbac = config.require_rbac,
         "starting sahasrad control plane"
     );
 

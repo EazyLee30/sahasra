@@ -20,7 +20,7 @@ use std::fmt;
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +30,8 @@ use sahasra_core::{
     CloudNodeHealth, CloudNodeSpec, CloudOverflowScheduler, CommercialFeature, Edition,
     EnclaveConfig, EnclavePolicyMode, EntitlementGate, FleetPlacementDecision, FleetSnapshot,
     HandId, IsolationLevel, LicenseKeyRing, LicenseStatusResponse, OverflowMode, PlacementRequest,
-    RbacRole, SahasraError, SahasraResult, SignedLicense, save_license_file, sha256_hex,
+    RbacPermission, RbacRole, SahasraError, SahasraResult, SignedLicense, save_license_file,
+    sha256_hex,
 };
 use sahasra_net::{L3IsolationPlan, PreflightCheckReport};
 use sahasra_runtime::{
@@ -415,11 +416,18 @@ impl fmt::Debug for MintTokenResponse {
     }
 }
 
+/// Response DTO for revoking a bearer API token (`DELETE /v1/rbac/tokens/{id}`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokeTokenResponse {
+    pub token_id: String,
+    pub revoked: bool,
+}
+
 /// Thread-safe bearer-token RBAC manager storing only SHA-256 digests of minted tokens.
 #[derive(Debug)]
 pub struct RbacManager {
     provider: RwLock<BearerTokenAuthProvider>,
-    strict_mode: bool,
+    strict_mode: AtomicBool,
     next_token_seq: AtomicU64,
 }
 
@@ -439,15 +447,25 @@ impl RbacManager {
     pub const fn with_provider(provider: BearerTokenAuthProvider, strict_mode: bool) -> Self {
         Self {
             provider: RwLock::new(provider),
-            strict_mode,
+            strict_mode: AtomicBool::new(strict_mode),
             next_token_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Enables or disables strict RBAC enforcement (`require_rbac`) at runtime.
+    pub fn set_strict_mode(&self, strict: bool) {
+        self.strict_mode.store(strict, Ordering::Release);
+    }
+
+    /// Returns whether strict RBAC enforcement (`require_rbac`) is currently enabled.
+    pub fn is_strict_mode(&self) -> bool {
+        self.strict_mode.load(Ordering::Acquire)
     }
 
     /// Returns the current RBAC operational mode, token count, and caller identity summary.
     pub fn status(&self, auth: &AuthContext) -> RbacStatusResponse {
         let token_count = self.read_provider().list_tokens().len();
-        let enabled = self.strict_mode || token_count > 0;
+        let enabled = self.is_strict_mode() || token_count > 0;
         let mode = if enabled { "bearer_rbac" } else { "local_uid" }.to_owned();
 
         RbacStatusResponse {
@@ -462,6 +480,16 @@ impl RbacManager {
     /// Mints a new `shs_<hex>` bearer API token, stores only its SHA-256 hash, and returns
     /// the one-time plaintext token inside [`MintTokenResponse`].
     pub fn mint_token(&self, req: MintTokenRequest) -> SahasraResult<MintTokenResponse> {
+        self.mint_token_with_record(req)
+            .map(|(response, _record)| response)
+    }
+
+    /// Mints a new `shs_<hex>` bearer API token and returns both the one-time [`MintTokenResponse`]
+    /// and its hashed [`ApiTokenRecord`] for durable persistence.
+    pub fn mint_token_with_record(
+        &self,
+        req: MintTokenRequest,
+    ) -> SahasraResult<(MintTokenResponse, ApiTokenRecord)> {
         let principal = req.principal.trim();
         if principal.is_empty() {
             return Err(SahasraError::InvalidConfig(
@@ -532,22 +560,94 @@ impl RbacManager {
             created_at,
             expires_at,
         );
-        provider.add_token(record)?;
+        provider.add_token(record.clone())?;
         drop(provider);
 
-        Ok(MintTokenResponse {
+        let response = MintTokenResponse {
             token_id,
             principal: principal_owned,
             role: req.role,
             token: plaintext_token,
             created_at,
             expires_at,
-        })
+        };
+        Ok((response, record))
+    }
+
+    /// Hydrates persisted [`ApiTokenRecord`] entries into the provider and advances the token ID
+    /// sequence counter past any restored `tok-<n>` identifiers.
+    pub fn hydrate_tokens(&self, records: Vec<ApiTokenRecord>) -> SahasraResult<usize> {
+        let count = records.len();
+        let provider = self.write_provider();
+        for record in records {
+            if let Some(suffix) = record.token_id.strip_prefix("tok-")
+                && let Ok(seq) = suffix.parse::<u64>()
+            {
+                self.next_token_seq
+                    .fetch_max(seq.saturating_add(1), Ordering::Relaxed);
+            }
+            provider.upsert_token(record)?;
+        }
+        Ok(count)
     }
 
     /// Authenticates an optional `Authorization` / bearer credential at the current UTC time.
     pub fn authenticate(&self, credential: Option<&str>) -> SahasraResult<AuthContext> {
         self.read_provider().authenticate_at(credential, Utc::now())
+    }
+
+    /// Authenticates an optional `Authorization` / bearer credential and returns the matched
+    /// [`ApiTokenRecord`] when authenticated by bearer token.
+    pub fn authenticate_with_record(
+        &self,
+        credential: Option<&str>,
+    ) -> SahasraResult<(AuthContext, Option<ApiTokenRecord>)> {
+        self.read_provider()
+            .authenticate_record_at(credential, Utc::now())
+    }
+
+    /// Authorizes an HTTP/WebSocket request against [`RbacPermission`] and optional `target_enclave`.
+    ///
+    /// - When `credential` is `Some(_)`, always verifies the bearer credential (even when
+    ///   `strict_mode` is `false` or zero tokens exist), enforces `role.grants(permission)`, and
+    ///   checks `record.allows_enclave(enclave)` when `target_enclave` is provided.
+    /// - When `credential` is `None` and `strict_mode` is `true`, rejects with `PolicyDenied`.
+    /// - When `credential` is `None` and `strict_mode` is `false`, falls back to local Community auth.
+    pub fn authorize_request(
+        &self,
+        credential: Option<&str>,
+        permission: RbacPermission,
+        target_enclave: Option<&str>,
+    ) -> SahasraResult<AuthContext> {
+        let Some(raw_cred) = credential else {
+            if self.is_strict_mode() {
+                return Err(SahasraError::PolicyDenied(
+                    "bearer token required when require_rbac is enabled".to_owned(),
+                ));
+            }
+            return Ok(AuthContext::local_community("local-user"));
+        };
+
+        let (auth, record) = self.authenticate_with_record(Some(raw_cred))?;
+        let role = auth.highest_role();
+        if !role.grants(permission) {
+            return Err(SahasraError::PolicyDenied(format!(
+                "principal `{}` with role `{role}` lacks permission `{permission}` (requires `{}`)",
+                auth.principal,
+                permission.minimum_role()
+            )));
+        }
+
+        if let (Some(enclave), Some(rec)) = (target_enclave, record)
+            && !rec.allows_enclave(enclave)
+        {
+            return Err(SahasraError::PolicyDenied(format!(
+                "API token `{}` (principal `{}`) is not permitted to access enclave `{enclave}`",
+                rec.token_id, rec.principal
+            )));
+        }
+
+        Ok(auth)
     }
 
     /// Lists all stored [`ApiTokenRecord`] entries (hashes and metadata only; never plaintext).
@@ -557,7 +657,7 @@ impl RbacManager {
 
     /// Marks the token matching `token_id` as revoked, returning `true` if a token was found.
     pub fn revoke_token(&self, token_id: &str) -> bool {
-        self.write_provider().revoke_token(token_id)
+        self.write_provider().revoke_token(token_id.trim())
     }
 
     fn read_provider(&self) -> RwLockReadGuard<'_, BearerTokenAuthProvider> {
@@ -723,6 +823,15 @@ impl FleetManager {
         Ok(spec)
     }
 
+    /// Hydrates persisted [`CloudNodeSpec`] records into the fleet scheduler.
+    pub fn hydrate_nodes(&self, nodes: Vec<CloudNodeSpec>) -> SahasraResult<usize> {
+        let count = nodes.len();
+        for node in nodes {
+            self.scheduler.register_node(node)?;
+        }
+        Ok(count)
+    }
+
     /// Removes the node identified by `node_id` from the fleet registry.
     pub fn remove_node(&self, node_id: &str) -> DeleteFleetNodeResponse {
         let trimmed = node_id.trim();
@@ -774,6 +883,7 @@ pub struct Phase7EcosystemManager {
     rbac: RbacManager,
     fleet: FleetManager,
     mock_desktop: Arc<MockDesktopBackend>,
+    allow_live_desktop_mutations: AtomicBool,
     next_hand_seq: AtomicU64,
 }
 
@@ -793,8 +903,42 @@ impl Phase7EcosystemManager {
             rbac: RbacManager::new(),
             fleet: FleetManager::new(),
             mock_desktop: Arc::new(default_mock_desktop_backend()),
+            allow_live_desktop_mutations: AtomicBool::new(false),
             next_hand_seq: AtomicU64::new(1),
         }
+    }
+
+    /// Configures whether live OS desktop mutations (`use_mock = false`) are permitted.
+    pub fn with_allow_live_desktop_mutations(self, allow: bool) -> Self {
+        self.set_allow_live_desktop_mutations(allow);
+        self
+    }
+
+    /// Updates whether live OS desktop mutations (`use_mock = false`) are permitted at runtime.
+    pub fn set_allow_live_desktop_mutations(&self, allow: bool) {
+        self.allow_live_desktop_mutations
+            .store(allow, Ordering::Release);
+    }
+
+    /// Returns whether live OS desktop mutations (`use_mock = false`) are currently permitted.
+    pub fn allow_live_desktop_mutations(&self) -> bool {
+        self.allow_live_desktop_mutations.load(Ordering::Acquire)
+    }
+
+    /// Configures strict bearer-token RBAC enforcement (`require_rbac`).
+    pub fn with_require_rbac(self, require: bool) -> Self {
+        self.set_require_rbac(require);
+        self
+    }
+
+    /// Updates strict bearer-token RBAC enforcement (`require_rbac`) at runtime.
+    pub fn set_require_rbac(&self, require: bool) {
+        self.rbac.set_strict_mode(require);
+    }
+
+    /// Returns whether strict bearer-token RBAC enforcement (`require_rbac`) is currently enabled.
+    pub fn require_rbac(&self) -> bool {
+        self.rbac.is_strict_mode()
     }
 
     /// Returns a reference to the offline Ed25519 [`LicenseManager`].
@@ -1014,7 +1158,9 @@ impl Phase7EcosystemManager {
         let backend: Arc<dyn DesktopBackend> = if req.use_mock {
             Arc::clone(&self.mock_desktop) as Arc<dyn DesktopBackend>
         } else {
-            Arc::new(OsDesktopBackend::new()) as Arc<dyn DesktopBackend>
+            Arc::new(OsDesktopBackend::with_live_os_mutations(
+                self.allow_live_desktop_mutations(),
+            )) as Arc<dyn DesktopBackend>
         };
         let hand = DesktopHand::new(hand_id, enclave_cfg, backend);
         hand.execute(CallerSource::HumanLocal, &req.action, req.approved)

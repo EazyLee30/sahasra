@@ -11,9 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use sahasra_core::{
-    ActKind, AuditRecord, AuditSink, AuthContext, AuthProvider, CallerSource, DaemonEvent, Edition,
-    EnclaveConfig, EntitlementGate, HandId, HandSummary, PolicyAction, PolicyEnforcementHook,
-    RoutingMode, SahasraError, SahasraResult, SwarmRunRequest, SwarmRunStatus,
+    ActKind, ApiTokenRecord, AuditRecord, AuditSink, AuthContext, AuthProvider, CallerSource,
+    CloudNodeSpec, DaemonEvent, Edition, EnclaveConfig, EntitlementGate, HandId, HandSummary,
+    PolicyAction, PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SwarmRunRequest,
+    SwarmRunStatus,
 };
 use sahasra_net::{NetworkAuditEvent, NetworkAuditLog, NetworkDecision, NetworkPolicyEvaluator};
 use sahasra_swarm::{
@@ -146,6 +147,36 @@ impl VaultPersistence {
         limit: usize,
     ) -> SahasraResult<Vec<AuditRecord>> {
         self.store.list_audit_records(enclave, limit).await
+    }
+
+    /// Inserts or updates a hashed RBAC [`ApiTokenRecord`] (never stores plaintext secrets).
+    pub async fn upsert_rbac_token(&self, record: &ApiTokenRecord) -> SahasraResult<()> {
+        self.store.upsert_rbac_token(record).await
+    }
+
+    /// Lists all persisted RBAC [`ApiTokenRecord`] entries.
+    pub async fn list_rbac_tokens(&self) -> SahasraResult<Vec<ApiTokenRecord>> {
+        self.store.list_rbac_tokens().await
+    }
+
+    /// Marks an RBAC token `token_id` as revoked in SQLite storage.
+    pub async fn revoke_rbac_token(&self, token_id: &str) -> SahasraResult<bool> {
+        self.store.revoke_rbac_token(token_id).await
+    }
+
+    /// Inserts or updates a Cloud Hybrid [`CloudNodeSpec`] in SQLite storage.
+    pub async fn upsert_fleet_node(&self, node: &CloudNodeSpec) -> SahasraResult<()> {
+        self.store.upsert_fleet_node(node).await
+    }
+
+    /// Lists all persisted Cloud Hybrid [`CloudNodeSpec`] records.
+    pub async fn list_fleet_nodes(&self) -> SahasraResult<Vec<CloudNodeSpec>> {
+        self.store.list_fleet_nodes().await
+    }
+
+    /// Deletes a persisted Cloud Hybrid fleet node by `node_id`.
+    pub async fn delete_fleet_node(&self, node_id: &str) -> SahasraResult<bool> {
+        self.store.delete_fleet_node(node_id).await
     }
 }
 
