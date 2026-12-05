@@ -292,6 +292,7 @@ impl BrowserDriver for MockBrowserDriver {
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
         let mut applied = 0usize;
+        let mut eval_results = Vec::new();
 
         for action in &req.actions {
             if let ActKind::WaitMs { ms } = action {
@@ -350,6 +351,7 @@ impl BrowserDriver for MockBrowserDriver {
                             "mock JS evaluation error: {expression}"
                         )));
                     }
+                    eval_results.push(serde_json::json!({ "mock_eval": expression }));
                 }
                 ActKind::WaitMs { .. } => {}
             }
@@ -363,7 +365,7 @@ impl BrowserDriver for MockBrowserDriver {
             applied,
             url: st.current_url.clone(),
             snapshot_rev: st.snapshots.current_rev(hand_id),
-            eval_results: Vec::new(),
+            eval_results,
         })
     }
 
@@ -578,6 +580,10 @@ mod tests {
             .unwrap();
         assert_eq!(act_resp.applied, 4);
         assert_eq!(act_resp.snapshot_rev, 1);
+        assert_eq!(
+            act_resp.eval_results,
+            vec![serde_json::json!({ "mock_eval": "document.title" })]
+        );
         assert_eq!(driver.recorded_clicks().await, vec!["@h1:e3"]);
         assert_eq!(driver.recorded_evals().await, vec!["document.title"]);
 

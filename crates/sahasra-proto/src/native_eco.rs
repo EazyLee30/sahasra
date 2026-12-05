@@ -13,15 +13,16 @@ use async_trait::async_trait;
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, header};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
-use hyper_util::client::legacy::Client;
-use hyper_util::client::legacy::connect::HttpConnector;
-use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, BrowserEngine, HandId, SahasraError, SahasraResult,
     SnapshotRequest, SnapshotResponse,
 };
+use sahasra_net::{
+    EnvProxyConfig, EnvProxyHttpsClient, apply_http_proxy_auth_if_needed,
+    build_env_proxy_https_client, build_env_proxy_https_client_with_config,
+};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 use tracing::debug;
 
@@ -36,21 +37,6 @@ const DEFAULT_MAX_REDIRECTS: usize = 5;
 const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = concat!("Sahasra-NativeHttpEco/", env!("CARGO_PKG_VERSION"));
 const NATIVE_ECO_ESTIMATED_RSS_MB: u64 = 2;
-
-type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
-
-fn build_eco_https_client() -> HttpClient {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let connector = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .build();
-    Client::builder(TokioExecutor::new())
-        .pool_idle_timeout(Duration::from_secs(60))
-        .build(connector)
-}
 
 /// Configuration for [`NativeHttpEcoDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,7 +71,8 @@ impl Default for NativeHttpEcoConfig {
 /// submission, and compact AXTree snapshot generation via [`SnapshotEngine`].
 pub struct NativeHttpEcoDriver {
     config: NativeHttpEcoConfig,
-    http_client: HttpClient,
+    proxy_config: Option<EnvProxyConfig>,
+    http_client: EnvProxyHttpsClient<Full<Bytes>>,
     state: Mutex<NativeDriverState>,
 }
 
@@ -110,11 +97,26 @@ impl NativeHttpEcoDriver {
         Self::with_config(NativeHttpEcoConfig::default())
     }
 
-    /// Creates a new [`NativeHttpEcoDriver`] with explicit `config`.
+    /// Creates a new [`NativeHttpEcoDriver`] with explicit `config` and dynamic
+    /// environment proxy discovery (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY`).
     pub fn with_config(config: NativeHttpEcoConfig) -> Self {
-        let http_client = build_eco_https_client();
+        let http_client = build_env_proxy_https_client::<Full<Bytes>>();
         Self {
             config,
+            proxy_config: None,
+            http_client,
+            state: Mutex::new(NativeDriverState::new()),
+        }
+    }
+
+    /// Creates a new [`NativeHttpEcoDriver`] with explicit `config` and an explicit
+    /// [`EnvProxyConfig`] (useful for deterministic tests and explicit proxy enclaves).
+    pub fn with_proxy_config(config: NativeHttpEcoConfig, proxy_config: EnvProxyConfig) -> Self {
+        let http_client =
+            build_env_proxy_https_client_with_config::<Full<Bytes>>(proxy_config.clone());
+        Self {
+            config,
+            proxy_config: Some(proxy_config),
             http_client,
             state: Mutex::new(NativeDriverState::new()),
         }
@@ -412,7 +414,8 @@ impl NativeHttpEcoDriver {
             st.ensure_open()?;
             st.cookies.cookie_header_for(parsed)
         };
-        let req = self.build_http_request(method, uri, cookie_header, body)?;
+        let mut req = self.build_http_request(method, uri, cookie_header, body)?;
+        apply_http_proxy_auth_if_needed(&mut req, self.proxy_config.as_ref());
         tokio::time::timeout(self.config.request_timeout, self.http_client.request(req))
             .await
             .map_err(|_| {
@@ -608,6 +611,7 @@ impl BrowserDriver for NativeHttpEcoDriver {
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
         let mut applied = 0usize;
+        let mut eval_results = Vec::new();
 
         for action in &req.actions {
             match action {
@@ -661,9 +665,12 @@ impl BrowserDriver for NativeHttpEcoDriver {
                     }
                 }
                 ActKind::Eval { expression } => {
-                    let mut st = self.state.lock().await;
-                    st.ensure_open()?;
-                    st.apply_eval_action(expression)?;
+                    let val = {
+                        let mut st = self.state.lock().await;
+                        st.ensure_open()?;
+                        st.apply_eval_action(expression)?
+                    };
+                    eval_results.push(val);
                 }
             }
             applied += 1;
@@ -676,7 +683,7 @@ impl BrowserDriver for NativeHttpEcoDriver {
             applied,
             url: st.current_url.clone(),
             snapshot_rev: st.snapshots.current_rev(hand_id),
-            eval_results: Vec::new(),
+            eval_results,
         })
     }
 
@@ -1229,8 +1236,11 @@ impl NativeDriverState {
         Ok(None)
     }
 
-    fn apply_eval_action(&mut self, expression: &str) -> SahasraResult<()> {
+    fn apply_eval_action(&mut self, expression: &str) -> SahasraResult<Value> {
         let trimmed = expression.trim();
+        if trimmed.is_empty() {
+            return Ok(Value::Null);
+        }
         if trimmed.starts_with("throw ") || trimmed.starts_with("throw(") {
             return Err(SahasraError::ProtocolError(format!(
                 "NativeHttpEcoDriver eval error: {trimmed}"
@@ -1238,6 +1248,7 @@ impl NativeDriverState {
         }
 
         let origin = origin_of(&self.current_url);
+        let mut last_value = Value::Null;
         for stmt in split_js_statements(trimmed) {
             let s = stmt.trim();
             if s.is_empty() {
@@ -1248,28 +1259,107 @@ impl NativeDriverState {
                     "NativeHttpEcoDriver eval error: {s}"
                 )));
             }
-            let normalized = s.strip_prefix("window.").unwrap_or(s);
-            if let Some(rest) = normalized.strip_prefix("localStorage.") {
-                apply_storage_eval(self.local_storage.entry(origin.clone()).or_default(), rest)?;
-            } else if let Some(rest) = normalized.strip_prefix("sessionStorage.") {
-                apply_storage_eval(
-                    self.session_storage.entry(origin.clone()).or_default(),
-                    rest,
-                )?;
-            } else if let Some(rest) = normalized.strip_prefix("document.cookie")
-                && let Some(rhs) = rest.trim_start().strip_prefix('=')
-            {
-                let args = parse_js_string_args(rhs.trim())?;
-                if let Some(cookie_line) = args.first()
-                    && let Some(parsed) = parse_url(&self.current_url)
-                {
-                    self.cookies
-                        .ingest_set_cookies(&parsed, std::slice::from_ref(cookie_line));
-                }
-            }
+            last_value = self.eval_single_statement(s, &origin)?;
         }
-        Ok(())
+        Ok(last_value)
     }
+
+    fn eval_single_statement(&mut self, stmt: &str, origin: &str) -> SahasraResult<Value> {
+        let normalized = stmt.strip_prefix("window.").unwrap_or(stmt);
+        if let Some(rest) = normalized.strip_prefix("localStorage.") {
+            return apply_storage_eval(
+                self.local_storage.entry(origin.to_owned()).or_default(),
+                rest,
+                stmt,
+            );
+        }
+        if let Some(rest) = normalized.strip_prefix("sessionStorage.") {
+            return apply_storage_eval(
+                self.session_storage.entry(origin.to_owned()).or_default(),
+                rest,
+                stmt,
+            );
+        }
+
+        match normalized {
+            "document.title" => return Ok(Value::String(self.current_title.clone())),
+            "location.href" | "document.location.href" | "document.URL" => {
+                return Ok(Value::String(self.current_url.clone()));
+            }
+            "location.origin" | "document.location.origin" => {
+                return Ok(Value::String(origin.to_owned()));
+            }
+            "location.pathname" | "document.location.pathname" => {
+                let pathname = parse_url(&self.current_url)
+                    .map(|u| u.path)
+                    .unwrap_or_default();
+                return Ok(Value::String(pathname));
+            }
+            "location.hostname" | "document.location.hostname" => {
+                let hostname = parse_url(&self.current_url)
+                    .map(|u| u.host)
+                    .unwrap_or_default();
+                return Ok(Value::String(hostname));
+            }
+            "location.host" | "document.location.host" => {
+                let host = parse_url(&self.current_url)
+                    .map(|u| u.authority())
+                    .unwrap_or_default();
+                return Ok(Value::String(host));
+            }
+            "location.protocol" | "document.location.protocol" => {
+                let protocol = parse_url(&self.current_url)
+                    .map(|u| format!("{}:", u.scheme))
+                    .unwrap_or_default();
+                return Ok(Value::String(protocol));
+            }
+            "location.search" | "document.location.search" => {
+                let search = parse_url(&self.current_url)
+                    .and_then(|u| u.query)
+                    .map_or_else(String::new, |q| format!("?{q}"));
+                return Ok(Value::String(search));
+            }
+            "location.hash" | "document.location.hash" => {
+                let hash = parse_url(&self.current_url)
+                    .and_then(|u| u.fragment)
+                    .map_or_else(String::new, |f| format!("#{f}"));
+                return Ok(Value::String(hash));
+            }
+            "document.readyState" => return Ok(Value::String("complete".to_owned())),
+            "document.cookie" => {
+                let cookie_str = parse_url(&self.current_url)
+                    .map(|parsed| self.cookies.document_cookie_for(&parsed))
+                    .unwrap_or_default();
+                return Ok(Value::String(cookie_str));
+            }
+            _ => {}
+        }
+
+        if let Some(rest) = normalized.strip_prefix("document.cookie")
+            && (rest.starts_with('=') || rest.starts_with(char::is_whitespace))
+            && let Some(rhs) = rest.trim_start().strip_prefix('=')
+        {
+            let cookie_line =
+                try_parse_js_string_literal(rhs).ok_or_else(|| unsupported_js_eval_error(stmt))?;
+            if let Some(parsed) = parse_url(&self.current_url) {
+                self.cookies
+                    .ingest_set_cookies(&parsed, std::slice::from_ref(&cookie_line));
+            }
+            return Ok(Value::String(cookie_line));
+        }
+
+        if let Some(literal) = try_parse_js_string_literal(stmt) {
+            return Ok(Value::String(literal));
+        }
+
+        Err(unsupported_js_eval_error(stmt))
+    }
+}
+
+fn unsupported_js_eval_error(expression: &str) -> SahasraError {
+    SahasraError::ProtocolError(format!(
+        "NativeHttpEcoDriver (built-in Eco HTTP mode) has no JavaScript runtime and cannot evaluate `{expression}`; only basic document/location/cookie/storage expressions are supported — use `--engine full` or connect an external Eco CDP engine (Obscura, Moli, or Lightpanda) for arbitrary JavaScript evaluation"
+    ))
 }
 
 fn match_select_option(options: &[SelectOption], input: &str) -> String {
@@ -1288,8 +1378,28 @@ fn match_select_option(options: &[SelectOption], input: &str) -> String {
     input.to_owned()
 }
 
-fn apply_storage_eval(store: &mut BTreeMap<String, String>, call: &str) -> SahasraResult<()> {
+fn apply_storage_eval(
+    store: &mut BTreeMap<String, String>,
+    call: &str,
+    full_stmt: &str,
+) -> SahasraResult<Value> {
     let call = call.trim();
+    if let Some(inner) = call
+        .strip_prefix("getItem(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        let args = parse_js_string_args(inner)?;
+        if args.len() != 1 {
+            return Err(SahasraError::ProtocolError(format!(
+                "storage.getItem expects 1 string argument, got {}",
+                args.len()
+            )));
+        }
+        return Ok(store
+            .get(&args[0])
+            .cloned()
+            .map_or(Value::Null, Value::String));
+    }
     if let Some(inner) = call
         .strip_prefix("setItem(")
         .and_then(|s| s.strip_suffix(')'))
@@ -1302,7 +1412,7 @@ fn apply_storage_eval(store: &mut BTreeMap<String, String>, call: &str) -> Sahas
             )));
         }
         store.insert(args[0].clone(), args[1].clone());
-        return Ok(());
+        return Ok(Value::Null);
     }
     if let Some(inner) = call
         .strip_prefix("removeItem(")
@@ -1316,12 +1426,52 @@ fn apply_storage_eval(store: &mut BTreeMap<String, String>, call: &str) -> Sahas
             )));
         }
         store.remove(&args[0]);
-        return Ok(());
+        return Ok(Value::Null);
     }
     if call == "clear()" {
         store.clear();
+        return Ok(Value::Null);
     }
-    Ok(())
+    if call == "length" {
+        return Ok(serde_json::json!(store.len()));
+    }
+    Err(unsupported_js_eval_error(full_stmt))
+}
+
+fn try_parse_js_string_literal(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let bytes = trimmed.as_bytes();
+    let &quote = bytes.first()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut val = String::new();
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\\' && pos + 1 < bytes.len() {
+            pos += 1;
+            match bytes[pos] {
+                b'n' => val.push('\n'),
+                b'r' => val.push('\r'),
+                b't' => val.push('\t'),
+                b'\\' => val.push('\\'),
+                b'\'' => val.push('\''),
+                b'"' => val.push('"'),
+                other => val.push(char::from(other)),
+            }
+            pos += 1;
+        } else if b == quote {
+            pos += 1;
+            return (pos == bytes.len()).then_some(val);
+        } else if let Some(ch) = trimmed[pos..].chars().next() {
+            val.push(ch);
+            pos += ch.len_utf8();
+        } else {
+            return None;
+        }
+    }
+    None
 }
 
 fn split_js_statements(input: &str) -> Vec<&str> {
@@ -1976,6 +2126,19 @@ impl CookieJar {
     }
 
     fn cookie_header_for(&mut self, request_url: &ParsedUrl) -> Option<String> {
+        self.cookie_header_filtered(request_url, true)
+    }
+
+    fn document_cookie_for(&mut self, request_url: &ParsedUrl) -> String {
+        self.cookie_header_filtered(request_url, false)
+            .unwrap_or_default()
+    }
+
+    fn cookie_header_filtered(
+        &mut self,
+        request_url: &ParsedUrl,
+        include_http_only: bool,
+    ) -> Option<String> {
         let now = now_unix_secs();
         self.prune_expired(now);
         let is_https = request_url.scheme == "https";
@@ -1984,6 +2147,9 @@ impl CookieJar {
             .entries
             .values()
             .filter(|rec| {
+                if !include_http_only && rec.http_only {
+                    return false;
+                }
                 if rec.secure && !is_https {
                     return false;
                 }
@@ -4419,5 +4585,220 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(find_value_by_handle(&snap2, &mode_h), Some("full"));
+    }
+
+    #[tokio::test]
+    async fn native_http_eco_eval_results_for_dom_and_storage() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h-eval");
+
+        driver
+            .navigate("data:text/html,<title>Eco Eval Page</title><h1>Hello</h1>")
+            .await
+            .unwrap();
+
+        let res = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Eval {
+                            expression: "document.title".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "window.location.href".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "location.href".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "document.readyState".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression:
+                                "localStorage.setItem('alpha', 'one'); localStorage.getItem('alpha')"
+                                    .to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "window.localStorage.getItem('missing')".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression:
+                                "sessionStorage.setItem('s1', 'two'); sessionStorage.getItem('s1')"
+                                    .to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "localStorage.length".to_owned(),
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.applied, 8);
+        assert_eq!(
+            res.eval_results,
+            vec![
+                serde_json::json!("Eco Eval Page"),
+                serde_json::json!("data:text/html,<title>Eco Eval Page</title><h1>Hello</h1>"),
+                serde_json::json!("data:text/html,<title>Eco Eval Page</title><h1>Hello</h1>"),
+                serde_json::json!("complete"),
+                serde_json::json!("one"),
+                Value::Null,
+                serde_json::json!("two"),
+                serde_json::json!(1),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn native_http_eco_eval_cookies_location_and_unsupported_js_error() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h-eval-url");
+
+        // Multi-statement cookie + storage seed ending in a string literal (used by control-plane migration tests).
+        driver
+            .import_storage(&StorageSnapshot {
+                url: "https://eval.example.com/app/page?k=1#sec".to_owned(),
+                cookies: Vec::new(),
+                local_storage: BTreeMap::new(),
+            })
+            .await
+            .unwrap();
+        let seed_res = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Eval {
+                            expression: "document.cookie = 'tok=abc; path=/'; window.localStorage.setItem('ls', 'ok'); 'seeded'"
+                                .to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "document.cookie".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "location.origin".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "location.pathname".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "location.search".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "location.hash".to_owned(),
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            seed_res.eval_results,
+            vec![
+                serde_json::json!("seeded"),
+                serde_json::json!("tok=abc"),
+                serde_json::json!("https://eval.example.com"),
+                serde_json::json!("/app/page"),
+                serde_json::json!("?k=1"),
+                serde_json::json!("#sec"),
+            ]
+        );
+
+        // Arbitrary unsupported JS fails loudly with actionable guidance.
+        for unsupported in [
+            "1 + 1",
+            "document.querySelector('h1').textContent",
+            "(() => 42)()",
+        ] {
+            let err = driver
+                .act(
+                    &hand,
+                    &ActRequest {
+                        actions: vec![ActKind::Eval {
+                            expression: unsupported.to_owned(),
+                        }],
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, SahasraError::ProtocolError(_)),
+                "expected ProtocolError for `{unsupported}`, got {err:?}"
+            );
+            let msg = err.to_string();
+            assert!(
+                msg.contains("no JavaScript runtime")
+                    && msg.contains("--engine full")
+                    && msg.contains("external Eco CDP"),
+                "unexpected error guidance for `{unsupported}`: {msg}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn native_http_eco_routes_through_http_proxy_with_absolute_uri_and_parses_title() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = listener.local_addr().unwrap();
+
+        let proxy_task = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut raw = Vec::new();
+            let mut buf = [0_u8; 4096];
+            while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).await.unwrap();
+                assert!(n > 0, "proxy peer closed before sending request headers");
+                raw.extend_from_slice(&buf[..n]);
+            }
+            let captured = String::from_utf8_lossy(&raw).into_owned();
+
+            let html = "<!doctype html><html><head><title>Proxied Eco Title</title></head>\
+                        <body><h1>Reached via HTTP Proxy</h1></body></html>";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{html}",
+                html.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            sock.shutdown().await.unwrap();
+            captured
+        });
+
+        let proxy_cfg = EnvProxyConfig {
+            http_proxy: Some(format!("http://eco:pass@{proxy_addr}")),
+            https_proxy: None,
+            all_proxy: None,
+            no_proxy: Some("127.0.0.1,localhost".to_owned()),
+        };
+        let driver =
+            NativeHttpEcoDriver::with_proxy_config(NativeHttpEcoConfig::default(), proxy_cfg);
+
+        let nav = driver
+            .navigate("http://example.invalid/eco-proxy")
+            .await
+            .unwrap();
+        assert_eq!(nav.url, "http://example.invalid/eco-proxy");
+        assert_eq!(nav.title, "Proxied Eco Title");
+        assert_eq!(nav.http_status, Some(200));
+        assert_eq!(driver.title().await.unwrap(), "Proxied Eco Title");
+
+        let hand = HandId::new("h-proxy");
+        let snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert!(snap.text.contains("Reached via HTTP Proxy"));
+
+        let captured = proxy_task.await.unwrap();
+        assert!(
+            captured.starts_with("GET http://example.invalid/eco-proxy HTTP/1.1\r\n"),
+            "expected absolute-form HTTP proxy request line, got:\n{captured}"
+        );
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains("proxy-authorization: basic zwnvonbhc3m="),
+            "expected Proxy-Authorization header (`eco:pass`) in:\n{captured}"
+        );
     }
 }

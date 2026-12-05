@@ -695,6 +695,7 @@ impl BrowserDriver for EcoCdpDriver {
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
         self.ensure_open()?;
         let mut applied = 0usize;
+        let mut eval_results = Vec::new();
 
         for action in &req.actions {
             match action {
@@ -730,7 +731,8 @@ impl BrowserDriver for EcoCdpDriver {
                     }
                 }
                 ActKind::Eval { expression } => {
-                    self.evaluate_js(expression).await?;
+                    let val = self.evaluate_js(expression).await?;
+                    eval_results.push(val);
                 }
             }
             applied += 1;
@@ -747,7 +749,7 @@ impl BrowserDriver for EcoCdpDriver {
             applied,
             url,
             snapshot_rev,
-            eval_results: Vec::new(),
+            eval_results,
         })
     }
 
@@ -1811,5 +1813,120 @@ mod tests {
             InteractionMode::Headless,
             &no_signals,
         ));
+    }
+
+    #[tokio::test]
+    async fn eco_cdp_driver_act_populates_eval_results() -> Result<(), Box<dyn std::error::Error>> {
+        use futures_util::{SinkExt as _, StreamExt as _};
+        use sahasra_core::{ActKind, ActRequest, BrowserEngine, HandId};
+        use serde_json::{Value, json};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::Message;
+
+        use crate::driver::{BrowserDriver as _, DriverCapabilities};
+
+        use super::EcoCdpDriver;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let ws_url = format!("ws://{addr}/devtools/page/eco-eval");
+
+        let server = tokio::spawn(async move {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                return;
+            };
+            let (mut sink, mut reader) = ws.split();
+            let mut current_url = "about:blank".to_owned();
+            let mut current_title = "Eco Eval Title".to_owned();
+
+            while let Some(Ok(msg)) = reader.next().await {
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let Ok(req) = serde_json::from_str::<Value>(text.as_str()) else {
+                    continue;
+                };
+                let Some(id) = req.get("id").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let method = req
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+                let response = match method {
+                    "Page.navigate" => {
+                        if let Some(url) = params.get("url").and_then(Value::as_str) {
+                            url.clone_into(&mut current_url);
+                            current_title = "Eco Eval Title".to_owned();
+                        }
+                        json!({ "id": id, "result": { "frameId": "E1", "loaderId": "L1" } })
+                    }
+                    "Runtime.evaluate" => {
+                        let expr = params
+                            .get("expression")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let value = match expr {
+                            "window.location.href" => json!(current_url),
+                            "document.title" => json!(current_title),
+                            "21 * 2" => json!(42),
+                            _ => json!({ "evaluated": expr }),
+                        };
+                        json!({ "id": id, "result": { "result": { "value": value } } })
+                    }
+                    _ => json!({ "id": id, "result": {} }),
+                };
+
+                if sink
+                    .send(Message::Text(response.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let driver = EcoCdpDriver::connect(
+            &ws_url,
+            DriverCapabilities::for_engine(BrowserEngine::Obscura),
+        )
+        .await?;
+        let hand = HandId::new("eco-eval");
+        driver.navigate("https://eco.example.com/eval").await?;
+
+        let act_res = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Eval {
+                            expression: "21 * 2".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "document.title".to_owned(),
+                        },
+                    ],
+                },
+            )
+            .await?;
+
+        assert_eq!(act_res.applied, 2);
+        assert_eq!(
+            act_res.eval_results,
+            vec![json!(42), json!("Eco Eval Title")]
+        );
+
+        driver.close().await?;
+        server.abort();
+        Ok(())
     }
 }
