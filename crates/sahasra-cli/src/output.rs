@@ -15,8 +15,8 @@ use crate::client::{
     DagRunSummary, DeleteScriptResponse, DesktopActionResult, EnclaveInfo, EnclaveIsolationReport,
     EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse,
     OtaApplyResponse, OtaAutoPolicy, OtaCheckResponse, OtaRollbackResponse, OtaStageResponse,
-    OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse, ScheduleTaskSummaryDto,
-    ScriptRecord, ScriptRecordingStatus, ScriptRunResult, ScriptSummary,
+    OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse, RevokeTokenResponse,
+    ScheduleTaskSummaryDto, ScriptRecord, ScriptRecordingStatus, ScriptRunResult, ScriptSummary,
     StopScriptRecordingResponse, SyncBroadcastResponse, SyncGroupSummary,
 };
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
@@ -797,6 +797,18 @@ pub fn format_minted_token(minted: &MintTokenResponse) -> String {
     }
     let _ = write!(out, "\n  token      : {}", minted.token);
     out
+}
+
+/// Formats a [`RevokeTokenResponse`] for `sahasra rbac revoke`.
+pub fn format_revoked_token(resp: &RevokeTokenResponse) -> String {
+    if resp.revoked {
+        format!("Revoked RBAC API token {}", resp.token_id)
+    } else {
+        format!(
+            "RBAC API token {} was not active or not found",
+            resp.token_id
+        )
+    }
 }
 
 /// Formats a [`FleetSnapshot`] for `sahasra fleet list`.
@@ -2243,5 +2255,35 @@ mod tests {
         let saved_out = format_script_recording_stop(&stop_resp, Some(out_file));
         assert!(saved_out.contains("written_toml           : /tmp/my-checkout-flow.toml"));
         assert!(!saved_out.contains("pipeline_toml          :"));
+    }
+
+    #[test]
+    fn formats_revoked_token_human_and_json_envelope() {
+        let ok_resp = RevokeTokenResponse {
+            token_id: "tok-7".to_owned(),
+            revoked: true,
+        };
+        assert_eq!(
+            format_revoked_token(&ok_resp),
+            "Revoked RBAC API token tok-7"
+        );
+
+        let missing_resp = RevokeTokenResponse {
+            token_id: "tok-missing".to_owned(),
+            revoked: false,
+        };
+        assert_eq!(
+            format_revoked_token(&missing_resp),
+            "RBAC API token tok-missing was not active or not found"
+        );
+
+        let json_rendered = format_success(
+            OutputConfig::new(true, false, true),
+            &ok_resp,
+            format_revoked_token,
+        );
+        let env: ApiEnvelope<RevokeTokenResponse> = serde_json::from_str(&json_rendered).unwrap();
+        assert!(env.ok);
+        assert_eq!(env.data, Some(ok_resp));
     }
 }
