@@ -3549,17 +3549,20 @@ describe('DaemonControlClient — Wave D verifyLicenseKey & activateLicenseKey',
     expect(events[1]?.level).toBe('info');
   });
 
-  test('live-tauri invokes verify_license_key & activate_license_key for valid/rejected keys and falls back when offline', async () => {
-    let returnOffline = false;
+  test('live-tauri invokes verify_license_key & activate_license_key and surfaces daemon errors without demo fallback', async () => {
+    let mode: 'normal' | 'reject_string' | 'offline' = 'normal';
     const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
       if (cmd === 'verify_license_key' || cmd === 'activate_license_key') {
-        if (returnOffline) {
+        if (mode === 'offline') {
           return {
             daemon_connected: false,
             ok: false,
             data: null,
             error_message: 'UDS socket offline',
           };
+        }
+        if (mode === 'reject_string') {
+          throw 'HTTP 401 Unauthorized: INVALID_LICENSE: invalid Ed25519 signature';
         }
         const key = String(args?.licenseKey ?? '');
         if (key === 'BAD-KEY') {
@@ -3602,6 +3605,7 @@ describe('DaemonControlClient — Wave D verifyLicenseKey & activateLicenseKey',
     const rejected = await client.verifyLicenseKey('BAD-KEY');
     expect(rejected.valid).toBe(false);
     expect(rejected.activated).toBe(false);
+    expect(rejected.offline_verified).toBe(true);
     expect(rejected.message).toContain('Ed25519 signature verification failed');
 
     expect(calls.find((c) => c.cmd === 'verify_license_key')?.args).toEqual({
@@ -3611,21 +3615,95 @@ describe('DaemonControlClient — Wave D verifyLicenseKey & activateLicenseKey',
       licenseKey: sampleTeamKey,
     });
 
-    returnOffline = true;
-    const fallback = await client.verifyLicenseKey(sampleTeamKey);
-    expect(fallback.valid).toBe(true);
-    expect(fallback.edition).toBe('team');
+    // Tauri v2 rejects invoke() with a plain JS string when Rust returns Err(String)
+    mode = 'reject_string';
+    const stringRejectVerify = await client.verifyLicenseKey(sampleTeamKey);
+    expect(stringRejectVerify.valid).toBe(false);
+    expect(stringRejectVerify.activated).toBe(false);
+    expect(stringRejectVerify.edition).toBe('community');
+    expect(stringRejectVerify.offline_verified).toBe(true);
+    expect(stringRejectVerify.message).toBe(
+      'HTTP 401 Unauthorized: INVALID_LICENSE: invalid Ed25519 signature'
+    );
+
+    const stringRejectActivate = await client.activateLicenseKey(sampleTeamKey);
+    expect(stringRejectActivate.valid).toBe(false);
+    expect(stringRejectActivate.activated).toBe(false);
+    expect(stringRejectActivate.edition).toBe('community');
+    expect(stringRejectActivate.offline_verified).toBe(true);
+    expect(stringRejectActivate.message).toBe(
+      'HTTP 401 Unauthorized: INVALID_LICENSE: invalid Ed25519 signature'
+    );
+
+    // Offline bridge error in live-tauri never silently downgrades to demo simulation
+    mode = 'offline';
+    const offlineVerify = await client.verifyLicenseKey(sampleTeamKey);
+    expect(offlineVerify.valid).toBe(false);
+    expect(offlineVerify.activated).toBe(false);
+    expect(offlineVerify.offline_verified).toBe(false);
+    expect(offlineVerify.message).toContain('UDS socket offline');
+
+    const offlineActivate = await client.activateLicenseKey(sampleTeamKey);
+    expect(offlineActivate.valid).toBe(false);
+    expect(offlineActivate.activated).toBe(false);
+    expect(offlineActivate.offline_verified).toBe(false);
+    expect(offlineActivate.message).toContain('UDS socket offline');
   });
 
-  test('live-http calls POST /v1/license/verify and /v1/license/activate and falls back on error', async () => {
-    let failNext = false;
+  test('live-http calls POST /v1/license/{verify,activate} and surfaces real rejections without demo fallback', async () => {
+    let httpMode: 'normal' | 'canonical_status' | 'http_401' | 'http_400' | 'network_err' = 'normal';
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
       if (
         (url.endsWith('/v1/license/verify') || url.endsWith('/v1/license/activate')) &&
         method === 'POST'
       ) {
-        if (failNext) {
+        if (httpMode === 'network_err') {
           throw new Error('ECONNREFUSED');
+        }
+        if (httpMode === 'http_401') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              data: null,
+              error: {
+                code: 'INVALID_LICENSE',
+                message: 'ed25519 signature verification failed for key_id prod-2026',
+                retryable: false,
+              },
+            },
+            401
+          );
+        }
+        if (httpMode === 'http_400') {
+          return makeJsonResponse(
+            {
+              ok: false,
+              data: null,
+              error: {
+                code: 'INVALID_LICENSE',
+                message: 'malformed license token format',
+                retryable: false,
+              },
+            },
+            400
+          );
+        }
+        if (httpMode === 'canonical_status' && url.endsWith('/activate')) {
+          // Canonical Rust LicenseStatusResponse has no `activated` or `message` fields
+          return makeJsonResponse({
+            ok: true,
+            data: {
+              valid: true,
+              edition: 'team',
+              license_id: 'LIC-CANON-TEAM',
+              holder: 'Canonical Org',
+              seats: 15,
+              expires_at: '2028-01-01T00:00:00Z',
+              license_path: '/tmp/license.key',
+              enabled_features: ['rbac_isolation'],
+            },
+            error: null,
+          });
         }
         const key = String(body?.license_key ?? '');
         const valid = key.startsWith('SHSR-');
@@ -3652,21 +3730,87 @@ describe('DaemonControlClient — Wave D verifyLicenseKey & activateLicenseKey',
     expect(verified.activated).toBe(false);
     expect(verified.seats).toBe(15);
 
-    const activated = await client.activateLicenseKey(sampleTeamKey);
-    expect(activated.valid).toBe(true);
-    expect(activated.activated).toBe(true);
-    expect(activated.license_id).toBe('LIC-HTTP-TEAM');
+    httpMode = 'canonical_status';
+    const canonicalActivated = await client.activateLicenseKey(sampleTeamKey);
+    expect(canonicalActivated.valid).toBe(true);
+    expect(canonicalActivated.activated).toBe(true);
+    expect(canonicalActivated.edition).toBe('team');
+    expect(canonicalActivated.seats).toBe(15);
+    expect(canonicalActivated.expires_at).toBe('2028-01-01T00:00:00Z');
+    expect(canonicalActivated.license_path).toBe('/tmp/license.key');
 
+    httpMode = 'normal';
     const invalid = await client.verifyLicenseKey('garbage');
     expect(invalid.valid).toBe(false);
     expect(invalid.message).toBe('Invalid signature');
 
+    // HTTP 400 on /v1/license/verify surfaces real daemon rejection
+    httpMode = 'http_400';
+    const badVerify = await client.verifyLicenseKey(sampleTeamKey);
+    expect(badVerify.valid).toBe(false);
+    expect(badVerify.activated).toBe(false);
+    expect(badVerify.offline_verified).toBe(true);
+    expect(badVerify.message).toBe('malformed license token format');
+
+    // Network error in live-http never falls back to demo even for demo-valid sampleTeamKey
+    httpMode = 'network_err';
+    const netVerify = await client.verifyLicenseKey(sampleTeamKey);
+    expect(netVerify.valid).toBe(false);
+    expect(netVerify.activated).toBe(false);
+    expect(netVerify.edition).toBe('community');
+    expect(netVerify.offline_verified).toBe(false);
+    expect(netVerify.message).toContain('ECONNREFUSED');
+
+    const netActivate = await client.activateLicenseKey(sampleTeamKey);
+    expect(netActivate.valid).toBe(false);
+    expect(netActivate.activated).toBe(false);
+    expect(netActivate.offline_verified).toBe(false);
+    expect(netActivate.message).toContain('ECONNREFUSED');
+
     expect(requests.some((r) => r.url.endsWith('/v1/license/verify'))).toBe(true);
     expect(requests.some((r) => r.url.endsWith('/v1/license/activate'))).toBe(true);
+  });
 
-    failNext = true;
-    const fallback = await client.verifyLicenseKey('garbage');
-    expect(fallback.valid).toBe(false);
+  test('live-http HTTP 401 InvalidLicense on activate does not fall back to demo or mutate RBAC', async () => {
+    const { client } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/license/activate') && method === 'POST') {
+        return makeJsonResponse(
+          {
+            ok: false,
+            data: null,
+            error: {
+              code: 'INVALID_LICENSE',
+              message: 'ed25519 signature verification failed for key_id prod-2026',
+              retryable: false,
+            },
+          },
+          401
+        );
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const events: DaemonEventDto[] = [];
+    client.subscribeEvents((ev) => events.push(ev));
+
+    // Even with a demo-valid sampleTeamKey, live-http must surface the 401 rejection
+    const rejected = await client.activateLicenseKey(sampleTeamKey);
+    expect(rejected.valid).toBe(false);
+    expect(rejected.activated).toBe(false);
+    expect(rejected.edition).toBe('community');
+    expect(rejected.offline_verified).toBe(true);
+    expect(rejected.message).toContain('ed25519 signature verification failed for key_id prod-2026');
+
+    expect(events.length).toBe(1);
+    expect(events[0]?.type).toBe('license.activated');
+    expect(events[0]?.level).toBe('warn');
+    expect(events[0]?.payload.valid).toBe(false);
+    expect(events[0]?.payload.activated).toBe(false);
+
+    await client.fetchSnapshot(false);
+    const rbac = await client.getRbacStatus();
+    expect(rbac.edition).toBe('community');
+    expect(rbac.enabled).toBe(false);
   });
 });
 

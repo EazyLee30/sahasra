@@ -247,6 +247,56 @@ function buildHeaders(token: string): Record<string, string> {
   return headers;
 }
 
+class DaemonHttpError extends Error {
+  public readonly status: number;
+  public readonly code: string | null;
+  public readonly hint: string | null;
+  public readonly payload: unknown;
+
+  constructor(
+    message: string,
+    options: {
+      status: number;
+      code?: string | null;
+      hint?: string | null;
+      payload?: unknown;
+    }
+  ) {
+    super(message);
+    this.name = 'DaemonHttpError';
+    this.status = options.status;
+    this.code = options.code ?? null;
+    this.hint = options.hint ?? null;
+    this.payload = options.payload ?? null;
+  }
+}
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof Error) {
+    const msg = err.message.trim();
+    if (msg.length > 0) {
+      return msg;
+    }
+  }
+  if (typeof err === 'string') {
+    const msg = err.trim();
+    if (msg.length > 0) {
+      return msg;
+    }
+  }
+  if (isRecord(err)) {
+    const nested = isRecord(err.error)
+      ? nonEmptyStringOrNull(err.error.message)
+      : nonEmptyStringOrNull(err.error);
+    const extracted =
+      nested ?? nonEmptyStringOrNull(err.error_message) ?? nonEmptyStringOrNull(err.message);
+    if (extracted) {
+      return extracted;
+    }
+  }
+  return fallback;
+}
+
 async function fetchJson<T>(
   url: string,
   config: DaemonClientConfig,
@@ -265,7 +315,28 @@ async function fetchJson<T>(
     });
 
     if (!response.ok) {
-      throw new Error(`HTTP ${response.status} ${response.statusText}`);
+      const rawText = await response.text().catch(() => '');
+      let parsed: unknown = null;
+      if (rawText.trim().length > 0) {
+        try {
+          parsed = JSON.parse(rawText) as unknown;
+        } catch {
+          parsed = null;
+        }
+      }
+      const code =
+        isRecord(parsed) && isRecord(parsed.error) ? nonEmptyStringOrNull(parsed.error.code) : null;
+      const hint =
+        isRecord(parsed) && isRecord(parsed.error) ? nonEmptyStringOrNull(parsed.error.hint) : null;
+      const bodyMessage = isRecord(parsed) ? extractErrorMessage(parsed, '') : '';
+      const fallbackStatus = `HTTP ${response.status} ${response.statusText}`.trim();
+      const message = bodyMessage || rawText.trim() || fallbackStatus;
+      throw new DaemonHttpError(message, {
+        status: response.status,
+        code,
+        hint,
+        payload: parsed ?? (rawText || null),
+      });
     }
 
     const raw = (await response.json()) as ApiEnvelope<T> | T;
@@ -278,7 +349,12 @@ async function fetchJson<T>(
     ) {
       const env = raw as ApiEnvelope<T>;
       if (!env.ok || env.data === null) {
-        throw new Error(env.error?.message || 'Daemon returned error envelope');
+        throw new DaemonHttpError(env.error?.message || 'Daemon returned error envelope', {
+          status: response.status,
+          code: env.error?.code ?? null,
+          hint: env.error?.hint ?? null,
+          payload: raw,
+        });
       }
       return env.data;
     }
@@ -3021,6 +3097,27 @@ function decodeBase64UrlToUtf8(input: string): string | null {
   }
 }
 
+function buildLicenseRejectionResponse(
+  message: string,
+  offlineVerified = true
+): LicenseVerifyResponseDto {
+  return {
+    valid: false,
+    activated: false,
+    edition: 'community',
+    license_id: null,
+    holder: null,
+    seats: 1,
+    issued_at: null,
+    expires_at: null,
+    major_version_cap: null,
+    enabled_features: editionEnabledFeatures('community'),
+    license_path: null,
+    message,
+    offline_verified: offlineVerified,
+  };
+}
+
 function normalizeLicenseVerifyResponse(
   raw: unknown,
   defaultActivated: boolean
@@ -3057,7 +3154,9 @@ function normalizeLicenseVerifyResponse(
       nonEmptyStringOrNull(raw.message) ??
       nonEmptyStringOrNull(raw.error) ??
       (valid
-        ? `License verified for ${editionDisplayName(edition)}.`
+        ? activated
+          ? `License activated for ${editionDisplayName(edition)}.`
+          : `License verified for ${editionDisplayName(edition)}.`
         : 'License key verification failed.'),
     offline_verified:
       typeof raw.offline_verified === 'boolean' ? raw.offline_verified : true,
@@ -8051,119 +8150,97 @@ export class DaemonControlClient {
     return result;
   }
 
-  public async verifyLicenseKey(licenseKey: string): Promise<LicenseVerifyResponseDto> {
+  private async executeLicenseRequest(
+    licenseKey: string,
+    activate: boolean
+  ): Promise<LicenseVerifyResponseDto> {
     const trimmed = licenseKey.trim();
+    const isLive =
+      this._daemonConnected &&
+      (this._connectionMode === 'live-tauri' || this._connectionMode === 'live-http');
 
-    if (this._daemonConnected && trimmed.length > 0) {
+    if (trimmed.length === 0) {
+      return isLive
+        ? buildLicenseRejectionResponse(
+            'License key must not be empty. Paste a signed SAHASRA-LIC-V1... offline key.',
+            true
+          )
+        : verifyDemoLicenseKey(trimmed, activate);
+    }
+
+    if (!isLive) {
+      return verifyDemoLicenseKey(trimmed, activate);
+    }
+
+    const rejectedFallback = activate
+      ? 'License activation rejected by daemon.'
+      : 'License verification rejected by daemon.';
+
+    if (this._connectionMode === 'live-tauri') {
       const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('verify_license_key', {
-            licenseKey: trimmed,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected) {
-            if (unwrapped.ok && isRecord(unwrapped.data)) {
-              const normalized = normalizeLicenseVerifyResponse(unwrapped.data, false);
-              if (normalized) {
-                return normalized;
-              }
-            } else if (!unwrapped.ok && isRecord(resp)) {
-              const errMsg = offlineReasonFromPayload(resp, 'License verification rejected by daemon.');
-              return {
-                valid: false,
-                activated: false,
-                edition: 'community',
-                license_id: null,
-                holder: null,
-                seats: 1,
-                issued_at: null,
-                expires_at: null,
-                major_version_cap: null,
-                enabled_features: editionEnabledFeatures('community'),
-                license_path: null,
-                message: errMsg,
-                offline_verified: true,
-              };
-            }
-          }
-        } catch {
-          // Fall back to offline demo verification below.
+      if (!tauri) {
+        return buildLicenseRejectionResponse('Live daemon transport unavailable.', false);
+      }
+      const cmd = activate ? 'activate_license_key' : 'verify_license_key';
+      try {
+        const resp = await tauri.invoke<unknown>(cmd, {
+          licenseKey: trimmed,
+        });
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected) {
+          return buildLicenseRejectionResponse(
+            extractErrorMessage(resp, 'Local sahasrad daemon is unreachable.'),
+            false
+          );
         }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(`${base}/v1/license/verify`, this.config, {
-            method: 'POST',
-            body: JSON.stringify({ license_key: trimmed }),
-          });
-          const normalized = normalizeLicenseVerifyResponse(resp, false);
-          if (normalized) {
-            return normalized;
-          }
-        } catch {
-          // Fall back to offline demo verification below.
+        if (unwrapped.ok && isRecord(unwrapped.data)) {
+          return (
+            normalizeLicenseVerifyResponse(unwrapped.data, activate) ??
+            buildLicenseRejectionResponse('Daemon returned malformed license payload.', true)
+          );
         }
+        return buildLicenseRejectionResponse(
+          extractErrorMessage(resp, rejectedFallback),
+          true
+        );
+      } catch (err) {
+        return buildLicenseRejectionResponse(
+          extractErrorMessage(err, rejectedFallback),
+          true
+        );
       }
     }
 
-    return verifyDemoLicenseKey(trimmed, false);
+    if (this._connectionMode === 'live-http') {
+      const path = activate ? '/v1/license/activate' : '/v1/license/verify';
+      try {
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const resp = await fetchJson<unknown>(`${base}${path}`, this.config, {
+          method: 'POST',
+          body: JSON.stringify({ license_key: trimmed }),
+        });
+        return (
+          normalizeLicenseVerifyResponse(resp, activate) ??
+          buildLicenseRejectionResponse('Daemon returned malformed license payload.', true)
+        );
+      } catch (err) {
+        const isDaemonResponse = err instanceof DaemonHttpError;
+        return buildLicenseRejectionResponse(
+          extractErrorMessage(err, rejectedFallback),
+          isDaemonResponse
+        );
+      }
+    }
+
+    return buildLicenseRejectionResponse('Live daemon transport unavailable.', false);
+  }
+
+  public async verifyLicenseKey(licenseKey: string): Promise<LicenseVerifyResponseDto> {
+    return this.executeLicenseRequest(licenseKey, false);
   }
 
   public async activateLicenseKey(licenseKey: string): Promise<LicenseVerifyResponseDto> {
-    const trimmed = licenseKey.trim();
-    let result: LicenseVerifyResponseDto | null = null;
-
-    if (this._daemonConnected && trimmed.length > 0) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('activate_license_key', {
-            licenseKey: trimmed,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected) {
-            if (unwrapped.ok && isRecord(unwrapped.data)) {
-              result = normalizeLicenseVerifyResponse(unwrapped.data, true);
-            } else if (!unwrapped.ok && isRecord(resp)) {
-              const errMsg = offlineReasonFromPayload(resp, 'License activation rejected by daemon.');
-              result = {
-                valid: false,
-                activated: false,
-                edition: 'community',
-                license_id: null,
-                holder: null,
-                seats: 1,
-                issued_at: null,
-                expires_at: null,
-                major_version_cap: null,
-                enabled_features: editionEnabledFeatures('community'),
-                license_path: null,
-                message: errMsg,
-                offline_verified: true,
-              };
-            }
-          }
-        } catch {
-          result = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(`${base}/v1/license/activate`, this.config, {
-            method: 'POST',
-            body: JSON.stringify({ license_key: trimmed }),
-          });
-          result = normalizeLicenseVerifyResponse(resp, true);
-        } catch {
-          result = null;
-        }
-      }
-    }
-
-    if (!result) {
-      result = verifyDemoLicenseKey(trimmed, true);
-    }
+    const result = await this.executeLicenseRequest(licenseKey, true);
 
     if (result.valid && result.activated) {
       this.demoRbacStatus = buildDemoRbacStatus(result.edition);

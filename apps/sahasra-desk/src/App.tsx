@@ -842,18 +842,31 @@ export function App() {
     []
   );
 
-  const handleLicenseActivated = useCallback((result: LicenseVerifyResponseDto) => {
-    if (!result.valid || !result.activated) {
-      return;
-    }
-    setLicenseStatus(
-      buildLicenseStatus(result.edition, {
+  const handleLicenseActivated = useCallback(
+    (result: LicenseVerifyResponseDto) => {
+      if (!result.valid || !result.activated) {
+        return;
+      }
+      const next = buildLicenseStatus(result.edition, {
         licenseId: result.license_id,
         holder: result.holder,
         note: result.message,
-      })
-    );
-  }, []);
+      });
+      setLicenseStatus({
+        ...next,
+        seats: result.seats > 0 ? result.seats : next.seats,
+        expires_at: result.expires_at,
+        offline_verified: result.offline_verified,
+        issuer:
+          result.edition === 'community'
+            ? next.issuer
+            : connectionMode !== 'demo-simulation'
+              ? 'Sahasra Offline Ed25519'
+              : next.issuer,
+      });
+    },
+    [connectionMode]
+  );
 
   const handleHibernateHand = useCallback(
     async (handId: string, reason?: string) => {
@@ -1665,9 +1678,12 @@ export function App() {
 
       <CommercialDrawer
         open={commercialDrawerOpen}
+        connectionMode={connectionMode}
+        daemonClient={daemonClient}
         licenseStatus={licenseStatus}
         onClose={() => setCommercialDrawerOpen(false)}
         onPreviewEdition={handlePreviewEdition}
+        onLicenseActivated={handleLicenseActivated}
       />
 
       <DagWorkflowDrawer
