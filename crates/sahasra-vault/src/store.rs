@@ -9,8 +9,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
 use sahasra_core::{
-    AuditRecord, AuditSink, BrowserEngine, EnclaveConfig, EngineMode, HandId, HandKind, HandState,
-    HandSummary, InteractionMode, SahasraError, SahasraResult, SwarmRunStatus,
+    ApiTokenRecord, AuditRecord, AuditSink, BrowserEngine, CloudNodeSpec, EnclaveConfig,
+    EngineMode, HandId, HandKind, HandState, HandSummary, InteractionMode, RbacRole, SahasraError,
+    SahasraResult, SwarmRunStatus,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{
@@ -659,6 +660,181 @@ LIMIT ?2",
 
         rows.iter().map(decode_audit_row).collect()
     }
+
+    // -------------------------------------------------------------------------
+    // RBAC bearer token metadata & digest persistence (never plaintext)
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates an [`ApiTokenRecord`] (storing SHA-256 hash and metadata only).
+    pub async fn upsert_rbac_token(&self, record: &ApiTokenRecord) -> SahasraResult<()> {
+        if record.token_id.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "API token_id must not be empty".to_owned(),
+            ));
+        }
+        if record.principal.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "API token principal must not be empty".to_owned(),
+            ));
+        }
+        let sha_norm = record.token_sha256_hex.trim().to_ascii_lowercase();
+        if sha_norm.len() != 64 || !sha_norm.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(SahasraError::InvalidConfig(
+                "API token_sha256_hex must be a 64-character hex digest".to_owned(),
+            ));
+        }
+
+        let allowed_json = serde_json::to_string(&record.allowed_enclaves).map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to serialize allowed_enclaves for RBAC token `{}`: {err}",
+                record.token_id
+            ))
+        })?;
+        let issued_at = format_timestamp(record.created_at);
+        let expires_at = record.expires_at.map(format_timestamp);
+        let revoked_i64 = i64::from(record.revoked);
+
+        sqlx::query(
+            "\
+INSERT INTO rbac_tokens (
+    token_id, principal, role, allowed_enclaves_json, token_sha256_hex, issued_at, expires_at, revoked
+)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+ON CONFLICT(token_id) DO UPDATE SET
+    principal = excluded.principal,
+    role = excluded.role,
+    allowed_enclaves_json = excluded.allowed_enclaves_json,
+    token_sha256_hex = excluded.token_sha256_hex,
+    issued_at = excluded.issued_at,
+    expires_at = excluded.expires_at,
+    revoked = excluded.revoked",
+        )
+        .bind(&record.token_id)
+        .bind(&record.principal)
+        .bind(record.role.as_str())
+        .bind(&allowed_json)
+        .bind(&sha_norm)
+        .bind(&issued_at)
+        .bind(expires_at)
+        .bind(revoked_i64)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to upsert RBAC token `{}`: {err}",
+                record.token_id
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    /// Lists all persisted [`ApiTokenRecord`] entries ordered by `issued_at ASC, token_id ASC`.
+    pub async fn list_rbac_tokens(&self) -> SahasraResult<Vec<ApiTokenRecord>> {
+        let rows = sqlx::query(
+            "\
+SELECT token_id, principal, role, allowed_enclaves_json, token_sha256_hex, issued_at, expires_at, revoked
+FROM rbac_tokens
+ORDER BY issued_at ASC, token_id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| SahasraError::VaultError(format!("failed to list RBAC tokens: {err}")))?;
+
+        rows.iter().map(decode_rbac_token_row).collect()
+    }
+
+    /// Marks an RBAC token `token_id` as revoked, returning `true` if a row existed.
+    pub async fn revoke_rbac_token(&self, token_id: &str) -> SahasraResult<bool> {
+        let result = sqlx::query("UPDATE rbac_tokens SET revoked = 1 WHERE token_id = ?1")
+            .bind(token_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| {
+                SahasraError::VaultError(format!("failed to revoke RBAC token `{token_id}`: {err}"))
+            })?;
+
+        Ok(result.rows_affected() > 0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Cloud Hybrid fleet node persistence
+    // -------------------------------------------------------------------------
+
+    /// Inserts or updates a [`CloudNodeSpec`] in `fleet_nodes`.
+    pub async fn upsert_fleet_node(&self, node: &CloudNodeSpec) -> SahasraResult<()> {
+        if node.node_id.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "fleet `node_id` must not be empty".to_owned(),
+            ));
+        }
+
+        let spec_json = serde_json::to_string(node).map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to serialize fleet node `{}`: {err}",
+                node.node_id
+            ))
+        })?;
+        let now = format_timestamp(Utc::now());
+
+        sqlx::query(
+            "\
+INSERT INTO fleet_nodes (node_id, spec_json, updated_at)
+VALUES (?1, ?2, ?3)
+ON CONFLICT(node_id) DO UPDATE SET
+    spec_json = excluded.spec_json,
+    updated_at = excluded.updated_at",
+        )
+        .bind(&node.node_id)
+        .bind(&spec_json)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to upsert fleet node `{}`: {err}",
+                node.node_id
+            ))
+        })?;
+
+        Ok(())
+    }
+
+    /// Lists all persisted [`CloudNodeSpec`] records ordered by `node_id ASC`.
+    pub async fn list_fleet_nodes(&self) -> SahasraResult<Vec<CloudNodeSpec>> {
+        let rows = sqlx::query("SELECT node_id, spec_json FROM fleet_nodes ORDER BY node_id ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|err| {
+                SahasraError::VaultError(format!("failed to list fleet nodes: {err}"))
+            })?;
+
+        let mut nodes = Vec::with_capacity(rows.len());
+        for row in rows {
+            let node_id: String = row_get(&row, "node_id")?;
+            let spec_json: String = row_get(&row, "spec_json")?;
+            let parsed: CloudNodeSpec = serde_json::from_str(&spec_json).map_err(|err| {
+                SahasraError::VaultError(format!(
+                    "stored fleet node `{node_id}` spec_json is invalid: {err}"
+                ))
+            })?;
+            nodes.push(parsed);
+        }
+        Ok(nodes)
+    }
+
+    /// Removes a persisted fleet node by `node_id`, returning `true` if removed.
+    pub async fn delete_fleet_node(&self, node_id: &str) -> SahasraResult<bool> {
+        let result = sqlx::query("DELETE FROM fleet_nodes WHERE node_id = ?1")
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| {
+                SahasraError::VaultError(format!("failed to delete fleet node `{node_id}`: {err}"))
+            })?;
+
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 /// [`AuditSink`] implementation persisting structured audit events into [`VaultStore`].
@@ -790,6 +966,40 @@ fn decode_audit_row(row: &SqliteRow) -> SahasraResult<AuditRecord> {
         action,
         outcome,
         metadata,
+    })
+}
+
+fn decode_rbac_token_row(row: &SqliteRow) -> SahasraResult<ApiTokenRecord> {
+    let token_id: String = row_get(row, "token_id")?;
+    let principal: String = row_get(row, "principal")?;
+    let role_raw: String = row_get(row, "role")?;
+    let allowed_json: String = row_get(row, "allowed_enclaves_json")?;
+    let token_sha256_hex: String = row_get(row, "token_sha256_hex")?;
+    let issued_at_raw: String = row_get(row, "issued_at")?;
+    let expires_at_raw: Option<String> = row_get(row, "expires_at")?;
+    let revoked_raw: i64 = row_get(row, "revoked")?;
+
+    let role = role_raw.parse::<RbacRole>()?;
+    let allowed_enclaves: Vec<String> = serde_json::from_str(&allowed_json).map_err(|err| {
+        SahasraError::VaultError(format!(
+            "failed to parse allowed_enclaves_json for RBAC token `{token_id}`: {err}"
+        ))
+    })?;
+    let created_at = parse_timestamp("issued_at", &issued_at_raw)?;
+    let expires_at = expires_at_raw
+        .as_deref()
+        .map(|raw| parse_timestamp("expires_at", raw))
+        .transpose()?;
+
+    Ok(ApiTokenRecord {
+        token_id,
+        principal,
+        role,
+        token_sha256_hex,
+        allowed_enclaves,
+        created_at,
+        expires_at,
+        revoked: revoked_raw != 0,
     })
 }
 
@@ -1462,5 +1672,70 @@ mod tests {
                 .len(),
             12
         );
+    }
+
+    #[tokio::test]
+    async fn rbac_tokens_and_fleet_nodes_persist_across_reopen_without_plaintext_secrets() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("phase7-persist.db");
+
+        let plaintext = "shs_super_secret_vault_test_token_value";
+        let now = Utc::now();
+        let rec = ApiTokenRecord::from_plaintext_token(
+            "tok-persist-1",
+            "ops-ci@sahasra.dev",
+            RbacRole::Operator,
+            plaintext,
+            vec!["prod".to_owned()],
+            now,
+            None,
+        );
+        let node = CloudNodeSpec {
+            node_id: "node-iad-1".to_owned(),
+            region: "us-east".to_owned(),
+            endpoint_url: "https://node-iad-1.internal:8443".to_owned(),
+            total_ram_mb: 16_384,
+            used_ram_mb: 2_048,
+            active_hands: 2,
+            max_hands: 32,
+            supported_engines: vec![BrowserEngine::Chromium, BrowserEngine::Obscura],
+            health: sahasra_core::CloudNodeHealth::Healthy,
+            labels: std::collections::BTreeMap::from([("tier".to_owned(), "gpu".to_owned())]),
+            last_heartbeat_at: now,
+        };
+
+        {
+            let store = VaultStore::open(&db_path).await.unwrap();
+            store.upsert_rbac_token(&rec).await.unwrap();
+            store.upsert_fleet_node(&node).await.unwrap();
+
+            // Verify raw database file contains SHA-256 hash and NEVER plaintext secret.
+            let raw_dump: String = sqlx::query_scalar(
+                "SELECT token_sha256_hex FROM rbac_tokens WHERE token_id = 'tok-persist-1'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(raw_dump, rec.token_sha256_hex);
+            assert_ne!(raw_dump, plaintext);
+            store.close().await;
+        }
+
+        let reopened = VaultStore::open(&db_path).await.unwrap();
+        let loaded_tokens = reopened.list_rbac_tokens().await.unwrap();
+        assert_eq!(loaded_tokens.len(), 1);
+        assert_eq!(loaded_tokens[0], rec);
+        assert!(loaded_tokens[0].matches_plaintext(plaintext));
+
+        assert!(reopened.revoke_rbac_token("tok-persist-1").await.unwrap());
+        assert!(!reopened.revoke_rbac_token("missing-tok").await.unwrap());
+        let after_revoke = reopened.list_rbac_tokens().await.unwrap();
+        assert!(after_revoke[0].revoked);
+
+        let loaded_nodes = reopened.list_fleet_nodes().await.unwrap();
+        assert_eq!(loaded_nodes, vec![node]);
+        assert!(reopened.delete_fleet_node("node-iad-1").await.unwrap());
+        assert!(!reopened.delete_fleet_node("node-iad-1").await.unwrap());
+        assert!(reopened.list_fleet_nodes().await.unwrap().is_empty());
     }
 }

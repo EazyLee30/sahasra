@@ -151,6 +151,12 @@ pub struct GlobalConfig {
     #[serde(default = "default_enclave_name")]
     pub default_enclave: String,
     pub overflow_mode: OverflowMode,
+    /// Explicitly permits real OS desktop GUI mutations via `DesktopHand` (`use_mock = false`).
+    #[serde(default)]
+    pub allow_live_desktop_mutations: bool,
+    /// Enforces bearer-token RBAC on `/v1/*` routes even without an `Authorization` header.
+    #[serde(default)]
+    pub require_rbac: bool,
 }
 
 impl Default for GlobalConfig {
@@ -162,6 +168,8 @@ impl Default for GlobalConfig {
             chromium_bin: None,
             default_enclave: default_enclave_name(),
             overflow_mode: OverflowMode::LocalOnly,
+            allow_live_desktop_mutations: false,
+            require_rbac: false,
         }
     }
 }
@@ -733,11 +741,29 @@ mod tests {
         assert_eq!(cfg.chromium_bin, None);
         assert_eq!(cfg.default_enclave, "default");
         assert_eq!(cfg.overflow_mode, OverflowMode::LocalOnly);
+        assert!(!cfg.allow_live_desktop_mutations);
+        assert!(!cfg.require_rbac);
         cfg.validate().unwrap();
 
         let encoded = cfg.to_toml_string().unwrap();
         let decoded = GlobalConfig::from_toml_str(&encoded).unwrap();
         assert_eq!(decoded, cfg);
+
+        // Legacy TOML omitting newly added security flags deserializes with false defaults
+        let legacy = GlobalConfig::from_toml_str(
+            "schema_version = 1\nmax_ram_mb = 1024\nmax_concurrent_hands = 4\ndefault_enclave = \"default\"\noverflow_mode = \"local_only\"\n",
+        )
+        .unwrap();
+        assert!(!legacy.allow_live_desktop_mutations);
+        assert!(!legacy.require_rbac);
+
+        // Explicit opt-in security flags roundtrip cleanly
+        let opted_in = GlobalConfig::from_toml_str(
+            "allow_live_desktop_mutations = true\nrequire_rbac = true\n",
+        )
+        .unwrap();
+        assert!(opted_in.allow_live_desktop_mutations);
+        assert!(opted_in.require_rbac);
 
         // Unknown fields are rejected
         let bad = GlobalConfig::from_toml_str("unknown_key = 123\n");

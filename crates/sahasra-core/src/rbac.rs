@@ -517,26 +517,8 @@ impl BearerTokenAuthProvider {
     }
 
     /// Validates and registers a new [`ApiTokenRecord`].
-    pub fn add_token(&self, mut record: ApiTokenRecord) -> Result<(), SahasraError> {
-        if record.token_id.trim().is_empty() {
-            return Err(SahasraError::InvalidConfig(
-                "API token_id must not be empty".to_owned(),
-            ));
-        }
-        if record.principal.trim().is_empty() {
-            return Err(SahasraError::InvalidConfig(
-                "API token principal must not be empty".to_owned(),
-            ));
-        }
-
-        let normalized_hash = record.token_sha256_hex.trim().to_ascii_lowercase();
-        if normalized_hash.len() != 64 || !normalized_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(SahasraError::InvalidConfig(
-                "API token_sha256_hex must be a 64-character hexadecimal SHA-256 digest".to_owned(),
-            ));
-        }
-        record.token_sha256_hex = normalized_hash;
-
+    pub fn add_token(&self, record: ApiTokenRecord) -> Result<(), SahasraError> {
+        let record = normalize_token_record(record)?;
         let mut tokens = self.write_tokens();
         if tokens
             .iter()
@@ -549,6 +531,21 @@ impl BearerTokenAuthProvider {
         }
 
         tokens.push(record);
+        Ok(())
+    }
+
+    /// Inserts or updates a persisted [`ApiTokenRecord`] during startup hydration or rotation.
+    pub fn upsert_token(&self, record: ApiTokenRecord) -> Result<(), SahasraError> {
+        let record = normalize_token_record(record)?;
+        let mut tokens = self.write_tokens();
+        if let Some(existing) = tokens
+            .iter_mut()
+            .find(|existing| existing.token_id == record.token_id)
+        {
+            *existing = record;
+        } else {
+            tokens.push(record);
+        }
         Ok(())
     }
 
@@ -570,16 +567,17 @@ impl BearerTokenAuthProvider {
         self.read_tokens().clone()
     }
 
-    /// Authenticates `credential` at the specified `now` timestamp.
-    pub fn authenticate_at(
+    /// Authenticates `credential` at `now` and returns both [`AuthContext`] and the matched
+    /// [`ApiTokenRecord`] (if authenticated via bearer token rather than local Community fallback).
+    pub fn authenticate_record_at(
         &self,
         credential: Option<&str>,
         now: DateTime<Utc>,
-    ) -> Result<AuthContext, SahasraError> {
+    ) -> Result<(AuthContext, Option<ApiTokenRecord>), SahasraError> {
         let Some(raw_credential) = credential else {
             let tokens = self.read_tokens();
             if self.fallback_local_community && tokens.is_empty() {
-                return Ok(AuthContext::local_community("local-user"));
+                return Ok((AuthContext::local_community("local-user"), None));
             }
             return Err(SahasraError::PolicyDenied(
                 "missing bearer token credential".to_owned(),
@@ -625,11 +623,24 @@ impl BearerTokenAuthProvider {
             )));
         }
 
-        Ok(AuthContext {
-            principal: record.principal.clone(),
-            roles: vec![record.role.as_str().to_owned()],
-            edition: Edition::Team,
-        })
+        Ok((
+            AuthContext {
+                principal: record.principal.clone(),
+                roles: vec![record.role.as_str().to_owned()],
+                edition: Edition::Team,
+            },
+            Some(record.clone()),
+        ))
+    }
+
+    /// Authenticates `credential` at the specified `now` timestamp.
+    pub fn authenticate_at(
+        &self,
+        credential: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> Result<AuthContext, SahasraError> {
+        self.authenticate_record_at(credential, now)
+            .map(|(auth, _)| auth)
     }
 
     fn read_tokens(&self) -> RwLockReadGuard<'_, Vec<ApiTokenRecord>> {
@@ -646,6 +657,28 @@ impl AuthProvider for BearerTokenAuthProvider {
     async fn authenticate(&self, credential: Option<&str>) -> Result<AuthContext, SahasraError> {
         self.authenticate_at(credential, Utc::now())
     }
+}
+
+fn normalize_token_record(mut record: ApiTokenRecord) -> Result<ApiTokenRecord, SahasraError> {
+    if record.token_id.trim().is_empty() {
+        return Err(SahasraError::InvalidConfig(
+            "API token_id must not be empty".to_owned(),
+        ));
+    }
+    if record.principal.trim().is_empty() {
+        return Err(SahasraError::InvalidConfig(
+            "API token principal must not be empty".to_owned(),
+        ));
+    }
+
+    let normalized_hash = record.token_sha256_hex.trim().to_ascii_lowercase();
+    if normalized_hash.len() != 64 || !normalized_hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(SahasraError::InvalidConfig(
+            "API token_sha256_hex must be a 64-character hexadecimal SHA-256 digest".to_owned(),
+        ));
+    }
+    record.token_sha256_hex = normalized_hash;
+    Ok(record)
 }
 
 fn extract_bearer_secret(raw: &str) -> Option<&str> {

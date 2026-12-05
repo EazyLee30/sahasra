@@ -6,7 +6,7 @@ use sqlx::{Row, SqlitePool};
 use tracing::debug;
 
 /// Current embedded schema version for `sahasra-vault`.
-pub const VAULT_SCHEMA_VERSION: u32 = 1;
+pub const VAULT_SCHEMA_VERSION: u32 = 2;
 
 /// SQLite connection and database PRAGMAs applied on every vault connection.
 pub const PRAGMA_STATEMENTS: &[&str] = &[
@@ -98,12 +98,40 @@ CREATE TABLE IF NOT EXISTS swarm_runs (
     "CREATE INDEX IF NOT EXISTS idx_swarm_runs_updated_at ON swarm_runs (updated_at DESC);",
 ];
 
+const V2_STATEMENTS: &[&str] = &[
+    "\
+CREATE TABLE IF NOT EXISTS rbac_tokens (
+    token_id TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    role TEXT NOT NULL,
+    allowed_enclaves_json TEXT NOT NULL,
+    token_sha256_hex TEXT NOT NULL UNIQUE,
+    issued_at TEXT NOT NULL,
+    expires_at TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0
+);",
+    "CREATE INDEX IF NOT EXISTS idx_rbac_tokens_sha256 ON rbac_tokens (token_sha256_hex);",
+    "\
+CREATE TABLE IF NOT EXISTS fleet_nodes (
+    node_id TEXT PRIMARY KEY,
+    spec_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);",
+];
+
 /// Ordered list of embedded SQLite schema migrations applied by [`run_migrations`].
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_vault_schema",
-    statements: V1_STATEMENTS,
-}];
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_vault_schema",
+        statements: V1_STATEMENTS,
+    },
+    Migration {
+        version: 2,
+        name: "rbac_tokens_and_fleet_nodes",
+        statements: V2_STATEMENTS,
+    },
+];
 
 /// Applies the canonical SQLite WAL, synchronous, foreign key, and busy timeout PRAGMAs.
 pub async fn apply_pragmas(pool: &SqlitePool) -> SahasraResult<()> {
@@ -273,7 +301,9 @@ mod tests {
         for expected in [
             "audit_events",
             "enclaves",
+            "fleet_nodes",
             "hands",
+            "rbac_tokens",
             "schema_migrations",
             "session_checkpoints",
             "swarm_runs",
@@ -290,5 +320,41 @@ mod tests {
             current_schema_version(pool).await.unwrap(),
             VAULT_SCHEMA_VERSION
         );
+    }
+
+    #[tokio::test]
+    async fn existing_v1_database_upgrades_cleanly_to_v2() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("v1-upgrade.db");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&db_path)
+            .create_if_missing(true);
+        let pool = sqlx::SqlitePool::connect_with(options).await.unwrap();
+        sqlx::query(CREATE_MIGRATIONS_TABLE_SQL)
+            .execute(&pool)
+            .await
+            .unwrap();
+        for stmt in V1_STATEMENTS {
+            sqlx::query(stmt).execute(&pool).await.unwrap();
+        }
+        sqlx::query("INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'initial_vault_schema', '2026-01-01T00:00:00Z')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(current_schema_version(&pool).await.unwrap(), 1);
+        pool.close().await;
+
+        let upgraded = VaultStore::open(&db_path).await.unwrap();
+        assert_eq!(current_schema_version(upgraded.pool()).await.unwrap(), 2);
+        let tables: Vec<String> =
+            sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
+                .fetch_all(upgraded.pool())
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| row.try_get::<String, _>("name").unwrap())
+                .collect();
+        assert!(tables.contains(&"rbac_tokens".to_owned()));
+        assert!(tables.contains(&"fleet_nodes".to_owned()));
     }
 }

@@ -15,6 +15,9 @@ ignore = [
     # Sahasra builds on stable Rust 1.94.1 and verifies offline licenses against static embedded keys.
     # Pinned by `ed25519-dalek 2.2.0` (`curve25519-dalek ^4`); tracked for upstream dalek patch.
     { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend bug affects 4.0.0-4.1.3 on nightly only; Sahasra builds on stable Rust 1.94.1 and uses static embedded keys, pinned by ed25519-dalek 2.2.0 (tracked for dalek upgrade)" },
+    # paste 1.0.15 (via ratatui 0.29.0 -> sahasra-cli) — unmaintained compile-time proc-macro crate.
+    # No runtime vulnerability; pinned by ratatui 0.29.0 (tracked for ratatui 0.30 upgrade).
+    { id = "RUSTSEC-2024-0436", reason = "Unmaintained compile-time proc-macro crate pulled transitively by ratatui 0.29.0 (no runtime risk; tracked for ratatui 0.30 upgrade)" },
 ]
 
 [licenses]
