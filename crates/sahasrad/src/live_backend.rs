@@ -20,7 +20,6 @@ use std::fmt;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError, RwLock as StdRwLock};
@@ -40,14 +39,15 @@ use sahasra_core::{
 };
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
-    DEFAULT_LITE_BLOCKED_URL_PATTERNS, KeyInputEvent, LITE_CHROMIUM_ARGS,
-    LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver, PointerInputEvent, ScreencastConfig,
-    ScreencastFrameData, StorageSnapshot,
+    DEFAULT_LITE_BLOCKED_URL_PATTERNS, DriverCapabilities, EcoCdpDriver, KeyInputEvent,
+    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver, PointerInputEvent,
+    ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
     ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, EngineMatrixReport,
     EvictionCandidate, ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher,
     RamGovernor, SysinfoMemorySampler, TokioProcessLauncher, discover_chromium,
+    discover_eco_binary, discover_eco_binary_with,
 };
 use sahasra_swarm::{SemanticAction, SwarmSchedulerConfig};
 use sahasra_vault::SessionCheckpoint;
@@ -105,6 +105,14 @@ const PAGE_READY_FALLBACK_DELAY: Duration = Duration::from_millis(150);
 const BROWSER_CLOSE_RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const GRACE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Environment variable disabling external Eco CDP engine binary discovery and spawning
+/// when set to `"1"` or `"true"`.
+pub const SAHASRA_ECO_DISABLE_EXTERNAL_ENV: &str = "SAHASRA_ECO_DISABLE_EXTERNAL";
+const EXTERNAL_ECO_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const EXTERNAL_ECO_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const EXTERNAL_ECO_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1_500);
+const EXTERNAL_ECO_GRACE_TERM_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Standard headless hygiene flags preventing unnecessary background component extensions
 /// and OS keychain prompts on automated Chromium sessions.
 const HEADLESS_HYGIENE_ARGS: [&str; 6] = [
@@ -124,7 +132,7 @@ const LOCAL_CDP_PORT_SPAN: u16 = 12_000;
 #[derive(Debug, Clone)]
 struct CleanupEntry {
     pid: u32,
-    profile_dir: PathBuf,
+    profile_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -141,6 +149,7 @@ struct LiveHandMeta {
 enum LiveHandDriver {
     Chromium(Arc<ChromiumCdpDriver>),
     NativeEco(Arc<NativeHttpEcoDriver>),
+    ExternalEco(Arc<EcoCdpDriver>),
 }
 
 impl LiveHandDriver {
@@ -148,6 +157,7 @@ impl LiveHandDriver {
         match self {
             Self::Chromium(driver) => driver.as_ref(),
             Self::NativeEco(driver) => driver.as_ref(),
+            Self::ExternalEco(driver) => driver.as_ref(),
         }
     }
 
@@ -271,6 +281,13 @@ enum LiveBrowserRuntime {
     NativeEco {
         driver: Arc<NativeHttpEcoDriver>,
     },
+    ExternalEco {
+        engine: BrowserEngine,
+        driver: Arc<EcoCdpDriver>,
+        child: Arc<TokioMutex<Option<tokio::process::Child>>>,
+        pid: u32,
+        profile_dir: Option<PathBuf>,
+    },
 }
 
 impl LiveBrowserRuntime {
@@ -280,6 +297,7 @@ impl LiveBrowserRuntime {
                 LiveHandDriver::Chromium(Arc::clone(driver))
             }
             Self::NativeEco { driver } => LiveHandDriver::NativeEco(Arc::clone(driver)),
+            Self::ExternalEco { driver, .. } => LiveHandDriver::ExternalEco(Arc::clone(driver)),
         }
     }
 
@@ -288,13 +306,14 @@ impl LiveBrowserRuntime {
             Self::Chromium { process, .. } => Some(process.pid()),
             Self::PooledChromium { host, .. } => Some(host.pid),
             Self::NativeEco { .. } => None,
+            Self::ExternalEco { pid, .. } => Some(*pid),
         }
     }
 
     fn shared_host_active_hands(&self) -> usize {
         match self {
             Self::PooledChromium { host, .. } => host.active_hands.load(Ordering::SeqCst).max(1),
-            Self::Chromium { .. } | Self::NativeEco { .. } => 1,
+            Self::Chromium { .. } | Self::NativeEco { .. } | Self::ExternalEco { .. } => 1,
         }
     }
 
@@ -302,6 +321,7 @@ impl LiveBrowserRuntime {
         match self {
             Self::Chromium { .. } | Self::PooledChromium { .. } => BrowserEngine::Chromium,
             Self::NativeEco { .. } => BrowserEngine::Obscura,
+            Self::ExternalEco { engine, .. } => *engine,
         }
     }
 
@@ -313,13 +333,19 @@ impl LiveBrowserRuntime {
                 ..
             } => Some(CleanupEntry {
                 pid: process.pid(),
-                profile_dir: profile_dir.clone(),
+                profile_dir: Some(profile_dir.clone()),
             }),
             Self::PooledChromium { host, .. } => Some(CleanupEntry {
                 pid: host.pid,
-                profile_dir: host.profile_dir.clone(),
+                profile_dir: Some(host.profile_dir.clone()),
             }),
             Self::NativeEco { .. } => None,
+            Self::ExternalEco {
+                pid, profile_dir, ..
+            } => Some(CleanupEntry {
+                pid: *pid,
+                profile_dir: profile_dir.clone(),
+            }),
         }
     }
 
@@ -355,6 +381,22 @@ impl LiveBrowserRuntime {
             Self::NativeEco { driver } => {
                 let _ = driver.close().await;
             }
+            Self::ExternalEco {
+                driver,
+                child,
+                pid,
+                profile_dir,
+                ..
+            } => {
+                cleanup_external_eco_runtime(
+                    &driver,
+                    &child,
+                    pid,
+                    profile_dir.as_deref(),
+                    probe_os_processes,
+                )
+                .await;
+            }
         }
     }
 }
@@ -385,6 +427,17 @@ impl fmt::Debug for LiveBrowserRuntime {
             Self::NativeEco { .. } => f
                 .debug_struct("LiveBrowserRuntime::NativeEco")
                 .field("engine", &BrowserEngine::Obscura)
+                .finish_non_exhaustive(),
+            Self::ExternalEco {
+                engine,
+                pid,
+                profile_dir,
+                ..
+            } => f
+                .debug_struct("LiveBrowserRuntime::ExternalEco")
+                .field("engine", engine)
+                .field("pid", pid)
+                .field("profile_dir", profile_dir)
                 .finish_non_exhaustive(),
         }
     }
@@ -656,6 +709,8 @@ pub struct LiveChromiumBackend {
     phase456: Phase456Manager,
     phase7: Phase7EcosystemManager,
     dag_checkpoint_dir: Option<PathBuf>,
+    eco_binary_overrides: HashMap<BrowserEngine, PathBuf>,
+    disable_external_eco: Option<bool>,
 }
 
 impl fmt::Debug for LiveChromiumBackend {
@@ -693,8 +748,10 @@ impl Drop for LiveChromiumBackend {
             if self.probe_os_processes && killed_pids.insert(entry.pid) {
                 terminate_pid_best_effort(entry.pid);
             }
-            if removed_dirs.insert(entry.profile_dir.clone()) {
-                let _ = fs::remove_dir_all(&entry.profile_dir);
+            if let Some(dir) = entry.profile_dir
+                && removed_dirs.insert(dir.clone())
+            {
+                let _ = fs::remove_dir_all(&dir);
             }
         }
     }
@@ -760,6 +817,8 @@ impl LiveChromiumBackend {
             phase456,
             phase7,
             dag_checkpoint_dir: None,
+            eco_binary_overrides: HashMap::new(),
+            disable_external_eco: None,
         }
     }
 
@@ -1004,6 +1063,21 @@ impl LiveChromiumBackend {
         self
     }
 
+    /// Registers an explicit external Eco CDP executable override for `engine`
+    /// (`Obscura`, `Moli`, or `Lightpanda`), bypassing ambient `PATH`/env lookup.
+    pub fn with_eco_binary_override(mut self, engine: BrowserEngine, path: PathBuf) -> Self {
+        if engine.engine_mode() == EngineMode::Eco {
+            self.eco_binary_overrides.insert(engine, path);
+        }
+        self
+    }
+
+    /// Explicitly disables or enables external Eco CDP subprocess launching on this backend.
+    pub const fn with_disable_external_eco(mut self, disable: bool) -> Self {
+        self.disable_external_eco = Some(disable);
+        self
+    }
+
     #[cfg(test)]
     fn with_launcher(mut self, launcher: Arc<dyn ProcessLauncher>) -> Self {
         self.launcher = launcher;
@@ -1111,8 +1185,10 @@ impl LiveChromiumBackend {
             if self.probe_os_processes && killed_pids.insert(entry.pid) {
                 terminate_pid_best_effort(entry.pid);
             }
-            if removed_dirs.insert(entry.profile_dir.clone()) {
-                let _ = tokio::fs::remove_dir_all(&entry.profile_dir).await;
+            if let Some(dir) = entry.profile_dir
+                && removed_dirs.insert(dir.clone())
+            {
+                let _ = tokio::fs::remove_dir_all(&dir).await;
             }
         }
 
@@ -1791,24 +1867,19 @@ impl LiveChromiumBackend {
         validated: &ValidatedCreateHand,
         spawn_guard: &mut InFlightSpawnGuard,
     ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
-        if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
-            let driver = Arc::new(NativeHttpEcoDriver::new());
-            if let Some(url) = validated.url.as_deref() {
-                driver.navigate(url).await?;
+        if validated.engine_mode == EngineMode::Eco {
+            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
+            let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
+                .then_some(enclave_cfg.engine.driver);
+            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, false) {
+                return self
+                    .launch_initial_external_eco(hand_id, validated, engine, binary, spawn_guard)
+                    .await;
             }
-            let live_driver = LiveHandDriver::NativeEco(Arc::clone(&driver));
-            let (summary_url, summary_title) =
-                resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
-            let rss_mb = driver
-                .memory_rss_mb()
-                .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
-                .max(1);
-            return Ok((
-                LiveBrowserRuntime::NativeEco { driver },
-                summary_url,
-                summary_title,
-                rss_mb,
-            ));
+        }
+
+        if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
+            return launch_initial_native_eco(validated.url.as_deref()).await;
         }
 
         if self.probe_os_processes {
@@ -1824,6 +1895,16 @@ impl LiveChromiumBackend {
             }
         }
 
+        self.launch_initial_dedicated_chromium(hand_id, validated, spawn_guard)
+            .await
+    }
+
+    async fn launch_initial_dedicated_chromium(
+        &self,
+        hand_id: &HandId,
+        validated: &ValidatedCreateHand,
+        spawn_guard: &mut InFlightSpawnGuard,
+    ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
         let chromium_bin = self.current_config_snapshot().chromium_bin;
         let discovered = discover_chromium(chromium_bin.as_deref())?;
         let profile_dir = self.allocate_profile_dir(&validated.enclave, hand_id);
@@ -2081,7 +2162,7 @@ impl LiveChromiumBackend {
             &effective_url,
             json!({
                 "event": "create",
-                "driver": "chromium",
+                "driver": summary.engine.as_str(),
                 "pid": pid,
                 "state": summary.state,
                 "snapshot_rev": summary.snapshot_rev,
@@ -2321,74 +2402,131 @@ impl LiveChromiumBackend {
                     net_audit: None,
                 }
             }
-            LiveHandDriver::Chromium(cdp) => match action {
-                NavigateAction::Goto => {
-                    let target_url = goto_url.unwrap_or("about:blank");
-                    let mut events = cdp.client().subscribe_events();
-                    let result = match cdp.navigate(target_url).await {
-                        Ok(_) => {
-                            wait_for_page_ready(
-                                cdp,
-                                &mut events,
-                                Some(previous_url),
-                                Some(target_url),
-                            )
+            LiveHandDriver::ExternalEco(eco) => {
+                self.execute_external_eco_navigation(
+                    hand_id,
+                    eco,
+                    enclave_name,
+                    principal,
+                    action,
+                    goto_url,
+                )
+                .await
+            }
+            LiveHandDriver::Chromium(cdp) => {
+                self.execute_chromium_navigation(
+                    hand_id,
+                    cdp,
+                    enclave_name,
+                    principal,
+                    action,
+                    goto_url,
+                    previous_url,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn execute_external_eco_navigation(
+        &self,
+        hand_id: &HandId,
+        eco: &EcoCdpDriver,
+        enclave_name: &str,
+        principal: &str,
+        action: NavigateAction,
+        goto_url: Option<&str>,
+    ) -> BrowserNavOutcome {
+        match action {
+            NavigateAction::Goto => {
+                let target_url = goto_url.unwrap_or("about:blank");
+                let result = eco.navigate(target_url).await.map(|_| ());
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
+            }
+            NavigateAction::Reload => {
+                let result = eco
+                    .client()
+                    .call("Page.reload", json!({}))
+                    .await
+                    .map(|_| ());
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
+                }
+            }
+            NavigateAction::Back => {
+                self.navigate_eco_history_step(hand_id, eco, enclave_name, principal, -1)
+                    .await
+            }
+            NavigateAction::Forward => {
+                self.navigate_eco_history_step(hand_id, eco, enclave_name, principal, 1)
+                    .await
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_chromium_navigation(
+        &self,
+        hand_id: &HandId,
+        cdp: &ChromiumCdpDriver,
+        enclave_name: &str,
+        principal: &str,
+        action: NavigateAction,
+        goto_url: Option<&str>,
+        previous_url: &str,
+    ) -> BrowserNavOutcome {
+        match action {
+            NavigateAction::Goto => {
+                let target_url = goto_url.unwrap_or("about:blank");
+                let mut events = cdp.client().subscribe_events();
+                let result = match cdp.navigate(target_url).await {
+                    Ok(_) => {
+                        wait_for_page_ready(cdp, &mut events, Some(previous_url), Some(target_url))
                             .await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    BrowserNavOutcome {
-                        result,
-                        net_audit: None,
                     }
+                    Err(err) => Err(err),
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
                 }
-                NavigateAction::Reload => {
-                    let mut events = cdp.client().subscribe_events();
-                    let result = match cdp.client().call("Page.reload", json!({})).await {
-                        Ok(_) => {
-                            cdp.invalidate_snapshots().await;
-                            wait_for_page_ready(cdp, &mut events, Some(previous_url), None).await
-                        }
-                        Err(err) => Err(err),
-                    };
-                    BrowserNavOutcome {
-                        result,
-                        net_audit: None,
-                    }
-                }
-                NavigateAction::Back => {
-                    let outcome = self
-                        .navigate_history_step(
-                            hand_id,
-                            cdp,
-                            enclave_name,
-                            principal,
-                            previous_url,
-                            -1,
-                        )
-                        .await;
-                    if outcome.result.is_ok() {
+            }
+            NavigateAction::Reload => {
+                let mut events = cdp.client().subscribe_events();
+                let result = match cdp.client().call("Page.reload", json!({})).await {
+                    Ok(_) => {
                         cdp.invalidate_snapshots().await;
+                        wait_for_page_ready(cdp, &mut events, Some(previous_url), None).await
                     }
-                    outcome
+                    Err(err) => Err(err),
+                };
+                BrowserNavOutcome {
+                    result,
+                    net_audit: None,
                 }
-                NavigateAction::Forward => {
-                    let outcome = self
-                        .navigate_history_step(
-                            hand_id,
-                            cdp,
-                            enclave_name,
-                            principal,
-                            previous_url,
-                            1,
-                        )
-                        .await;
-                    if outcome.result.is_ok() {
-                        cdp.invalidate_snapshots().await;
-                    }
-                    outcome
+            }
+            NavigateAction::Back => {
+                let outcome = self
+                    .navigate_history_step(hand_id, cdp, enclave_name, principal, previous_url, -1)
+                    .await;
+                if outcome.result.is_ok() {
+                    cdp.invalidate_snapshots().await;
                 }
-            },
+                outcome
+            }
+            NavigateAction::Forward => {
+                let outcome = self
+                    .navigate_history_step(hand_id, cdp, enclave_name, principal, previous_url, 1)
+                    .await;
+                if outcome.result.is_ok() {
+                    cdp.invalidate_snapshots().await;
+                }
+                outcome
+            }
         }
     }
 
@@ -2401,83 +2539,25 @@ impl LiveChromiumBackend {
         previous_url: &str,
         delta: isize,
     ) -> BrowserNavOutcome {
-        let history = match driver
-            .client()
-            .call("Page.getNavigationHistory", json!({}))
+        let (entry_id, target_url, net_audit) = match self
+            .prepare_history_navigation_step(
+                hand_id,
+                driver.client(),
+                enclave_name,
+                principal,
+                delta,
+            )
             .await
         {
-            Ok(history) => history,
-            Err(err) => {
+            Ok(Some(step)) => step,
+            Ok(None) => {
                 return BrowserNavOutcome {
-                    result: Err(err),
+                    result: Ok(()),
                     net_audit: None,
                 };
             }
+            Err(early) => return early,
         };
-
-        let Some(current_idx) = history.get("currentIndex").and_then(Value::as_i64) else {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        };
-        let Some(entries) = history.get("entries").and_then(Value::as_array) else {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        };
-
-        let target_idx = current_idx + (delta as i64);
-        if target_idx < 0 {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        }
-        let Ok(idx) = usize::try_from(target_idx) else {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        };
-        let Some(target_entry) = entries.get(idx) else {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        };
-
-        let Some(entry_id) = target_entry.get("id").and_then(Value::as_i64) else {
-            return BrowserNavOutcome {
-                result: Ok(()),
-                net_audit: None,
-            };
-        };
-        let target_url = target_entry
-            .get("url")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|u| !u.is_empty());
-
-        let mut net_audit = None;
-        if let Some(url) = target_url {
-            match self
-                .net_guard
-                .check_url(enclave_name, url, Some(hand_id.clone()), principal)
-                .await
-            {
-                Ok((_, audit_record)) => {
-                    net_audit = Some(audit_record);
-                }
-                Err((blocked, audit_record)) => {
-                    return BrowserNavOutcome {
-                        result: Err(blocked),
-                        net_audit: Some(audit_record),
-                    };
-                }
-            }
-        }
 
         let mut events = driver.client().subscribe_events();
         let result = match driver
@@ -2490,11 +2570,122 @@ impl LiveChromiumBackend {
         {
             Ok(_) => {
                 driver.invalidate_snapshots().await;
-                wait_for_page_ready(driver, &mut events, Some(previous_url), target_url).await
+                wait_for_page_ready(
+                    driver,
+                    &mut events,
+                    Some(previous_url),
+                    target_url.as_deref(),
+                )
+                .await
             }
             Err(err) => Err(err),
         };
         BrowserNavOutcome { result, net_audit }
+    }
+
+    async fn navigate_eco_history_step(
+        &self,
+        hand_id: &HandId,
+        driver: &EcoCdpDriver,
+        enclave_name: &str,
+        principal: &str,
+        delta: isize,
+    ) -> BrowserNavOutcome {
+        let (entry_id, _target_url, net_audit) = match self
+            .prepare_history_navigation_step(
+                hand_id,
+                driver.client(),
+                enclave_name,
+                principal,
+                delta,
+            )
+            .await
+        {
+            Ok(Some(step)) => step,
+            Ok(None) => {
+                return BrowserNavOutcome {
+                    result: Ok(()),
+                    net_audit: None,
+                };
+            }
+            Err(early) => return early,
+        };
+
+        let result = driver
+            .client()
+            .call(
+                "Page.navigateToHistoryEntry",
+                json!({ "entryId": entry_id }),
+            )
+            .await
+            .map(|_| ());
+        BrowserNavOutcome { result, net_audit }
+    }
+
+    async fn prepare_history_navigation_step(
+        &self,
+        hand_id: &HandId,
+        client: &CdpClient,
+        enclave_name: &str,
+        principal: &str,
+        delta: isize,
+    ) -> Result<Option<(i64, Option<String>, Option<AuditRecord>)>, BrowserNavOutcome> {
+        let history = client
+            .call("Page.getNavigationHistory", json!({}))
+            .await
+            .map_err(|err| BrowserNavOutcome {
+                result: Err(err),
+                net_audit: None,
+            })?;
+
+        let Some(current_idx) = history.get("currentIndex").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let Some(entries) = history.get("entries").and_then(Value::as_array) else {
+            return Ok(None);
+        };
+
+        let target_idx = current_idx + (delta as i64);
+        if target_idx < 0 {
+            return Ok(None);
+        }
+        let Ok(idx) = usize::try_from(target_idx) else {
+            return Ok(None);
+        };
+        let Some(target_entry) = entries.get(idx) else {
+            return Ok(None);
+        };
+
+        let Some(entry_id) = target_entry.get("id").and_then(Value::as_i64) else {
+            return Ok(None);
+        };
+        let target_url = target_entry
+            .get("url")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToOwned::to_owned);
+
+        let mut net_audit = None;
+        if let Some(url) = target_url.as_deref() {
+            match self
+                .net_guard
+                .check_url(enclave_name, url, Some(hand_id.clone()), principal)
+                .await
+            {
+                Ok((_, audit_record)) => {
+                    net_audit = Some(audit_record);
+                }
+                Err((blocked, audit_record)) => {
+                    return Err(BrowserNavOutcome {
+                        result: Err(blocked),
+                        net_audit: Some(audit_record),
+                    });
+                }
+            }
+        }
+
+        Ok(Some((entry_id, target_url, net_audit)))
     }
 
     async fn snapshot_inner(
@@ -2662,6 +2853,9 @@ impl LiveChromiumBackend {
                             .await?;
                         }
                         LiveHandDriver::NativeEco(eco) => {
+                            eco.navigate(trimmed).await?;
+                        }
+                        LiveHandDriver::ExternalEco(eco) => {
                             eco.navigate(trimmed).await?;
                         }
                     }
@@ -2970,10 +3164,10 @@ impl LiveChromiumBackend {
                     }
                 }
             }
-            LiveHandDriver::NativeEco(_) => {
+            LiveHandDriver::NativeEco(_) | LiveHandDriver::ExternalEco(_) => {
                 runtime.cleanup(self.probe_os_processes).await;
                 return Err(SahasraError::Internal(
-                    "pooled Chromium runtime unexpectedly yielded NativeEco driver".to_owned(),
+                    "pooled Chromium runtime unexpectedly yielded Eco driver".to_owned(),
                 ));
             }
         };
@@ -2994,6 +3188,26 @@ impl LiveChromiumBackend {
         storage: &StorageSnapshot,
         guard: &mut G,
     ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
+        if engine_mode == EngineMode::Eco && target_engine != Some(BrowserEngine::Chromium) {
+            let (preferred, strict) = if let Some(explicit) =
+                target_engine.filter(|e| e.engine_mode() == EngineMode::Eco)
+            {
+                (Some(explicit), true)
+            } else {
+                let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+                let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
+                    .then_some(enclave_cfg.engine.driver);
+                (preferred, false)
+            };
+            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, strict) {
+                return self
+                    .spawn_external_eco_with_storage(
+                        hand_id, enclave, engine, binary, storage, guard,
+                    )
+                    .await;
+            }
+        }
+
         if should_use_native_eco(engine_mode, Some(&storage.url), target_engine) {
             let driver = Arc::new(NativeHttpEcoDriver::new());
             let restored = restore_storage_to_native_eco(&driver, storage).await?;
@@ -3160,13 +3374,14 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         req: &ResumeRequest,
     ) -> SahasraResult<(HandSummary, StorageSnapshot, RestoredStorageCounts)> {
-        let (enclave_name, engine_mode, fallback_url, mem_checkpoint) = {
+        let (enclave_name, engine_mode, previous_engine, fallback_url, mem_checkpoint) = {
             let meta = entry.meta.read().await;
             let starting = meta.summary.state.transition_to(HandState::Starting)?;
             let _ = starting.transition_to(HandState::Running)?;
             (
                 meta.summary.enclave.clone(),
                 meta.summary.engine_mode,
+                meta.summary.engine,
                 meta.summary
                     .url
                     .clone()
@@ -3180,12 +3395,16 @@ impl LiveChromiumBackend {
             .load_hibernated_storage(hand_id, &fallback_url, mem_checkpoint)
             .await?;
 
+        let resume_target_engine = (engine_mode == EngineMode::Eco
+            && previous_engine.engine_mode() == EngineMode::Eco)
+            .then_some(previous_engine);
+
         let (runtime, restored, rss_mb) = match self
             .spawn_runtime_with_storage(
                 hand_id,
                 &enclave_name,
                 engine_mode,
-                None,
+                resume_target_engine,
                 &storage,
                 &mut spawn_guard,
             )
@@ -4628,6 +4847,12 @@ impl LiveChromiumBackend {
                         .to_owned(),
                 ));
             }
+            LiveHandDriver::ExternalEco(_) => {
+                return Err(SahasraError::PolicyDenied(
+                    "external Eco engine hands do not support visual screencast; migrate hand to `full` mode first"
+                        .to_owned(),
+                ));
+            }
         };
         let sanitized = sanitize_screencast_config(&config);
         let fps_target = every_nth_frame_to_fps(sanitized.every_nth_frame);
@@ -4887,6 +5112,269 @@ impl LiveChromiumBackend {
             enforcement_ms,
             dry_run: false,
         })
+    }
+
+    fn is_external_eco_disabled(&self) -> bool {
+        self.disable_external_eco
+            .unwrap_or_else(external_eco_disabled)
+    }
+
+    fn probe_external_eco_override(
+        &self,
+        engine: BrowserEngine,
+    ) -> Option<(BrowserEngine, PathBuf)> {
+        let path = self.eco_binary_overrides.get(&engine)?;
+        match discover_eco_binary_with(engine, Some(path.as_os_str()), None) {
+            Ok(discovered) => Some((engine, discovered.path)),
+            Err(err) => {
+                tracing::warn!(
+                    engine = %engine,
+                    path = %path.display(),
+                    error = %err,
+                    "configured external Eco binary override is invalid or non-executable"
+                );
+                None
+            }
+        }
+    }
+
+    fn probe_external_eco_env_or_path(
+        &self,
+        engine: BrowserEngine,
+    ) -> Option<(BrowserEngine, PathBuf)> {
+        if !self.probe_os_processes {
+            return None;
+        }
+        discover_eco_binary(engine)
+            .ok()
+            .map(|discovered| (engine, discovered.path))
+    }
+
+    fn resolve_external_eco_binary(
+        &self,
+        preferred: Option<BrowserEngine>,
+        strict_preferred: bool,
+    ) -> Option<(BrowserEngine, PathBuf)> {
+        const CANDIDATES: [BrowserEngine; 3] = [
+            BrowserEngine::Moli,
+            BrowserEngine::Obscura,
+            BrowserEngine::Lightpanda,
+        ];
+
+        if self.is_external_eco_disabled() {
+            return None;
+        }
+        if let Some(eng) = preferred
+            && eng.engine_mode() != EngineMode::Eco
+        {
+            return None;
+        }
+
+        if let Some(eng) = preferred {
+            if let Some(found) = self
+                .probe_external_eco_override(eng)
+                .or_else(|| self.probe_external_eco_env_or_path(eng))
+            {
+                return Some(found);
+            }
+            if strict_preferred {
+                return None;
+            }
+        }
+
+        for engine in CANDIDATES {
+            if preferred == Some(engine) {
+                continue;
+            }
+            if let Some(found) = self.probe_external_eco_override(engine) {
+                return Some(found);
+            }
+        }
+
+        for engine in CANDIDATES {
+            if preferred == Some(engine) {
+                continue;
+            }
+            if let Some(found) = self.probe_external_eco_env_or_path(engine) {
+                return Some(found);
+            }
+        }
+
+        None
+    }
+
+    async fn sample_external_eco_rss_mb(&self, pid: u32) -> u64 {
+        let sampled = self.sample_rss_for_pids(&[pid]).await;
+        sampled
+            .get(&pid)
+            .copied()
+            .filter(|&mb| mb > 0)
+            .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+            .max(1)
+    }
+
+    async fn spawn_external_eco_runtime<G: SpawnGuardHooks>(
+        &self,
+        hand_id: &HandId,
+        enclave: &str,
+        engine: BrowserEngine,
+        binary: PathBuf,
+        guard: &mut G,
+    ) -> SahasraResult<(LiveBrowserRuntime, u32)> {
+        let debug_port = allocate_ephemeral_port()?;
+        let profile_dir = if engine == BrowserEngine::Lightpanda {
+            None
+        } else {
+            let dir = self.allocate_profile_dir(enclave, hand_id);
+            tokio::fs::create_dir_all(&dir).await.map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to create external Eco profile directory `{}`: {err}",
+                    dir.display()
+                ))
+            })?;
+            guard.record_profile_dir(dir.clone());
+            Some(dir)
+        };
+
+        let args = build_external_eco_launch_args(
+            hand_id,
+            engine,
+            binary.clone(),
+            profile_dir.as_deref(),
+            debug_port,
+        );
+
+        let mut child = tokio::process::Command::new(&binary)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    SahasraError::BrowserNotFound(format!(
+                        "external Eco binary `{}` not found while launching `{engine}` for hand `{hand_id}`: {err}",
+                        binary.display()
+                    ))
+                } else {
+                    SahasraError::Internal(format!(
+                        "failed to spawn `{}` ({engine}) for hand `{hand_id}`: {err}",
+                        binary.display()
+                    ))
+                }
+            })?;
+
+        let Some(pid) = child.id() else {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            remove_optional_profile_dir(profile_dir.as_deref()).await;
+            return Err(SahasraError::Internal(format!(
+                "spawned external Eco process `{}` ({engine}) exited before PID could be recorded",
+                binary.display()
+            )));
+        };
+        guard.record_pid(pid);
+
+        let driver = match poll_and_connect_external_eco_driver(
+            engine,
+            debug_port,
+            &mut child,
+            EXTERNAL_ECO_CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(driver) => driver,
+            Err(err) => {
+                kill_and_reap_child(&mut child, pid).await;
+                remove_optional_profile_dir(profile_dir.as_deref()).await;
+                return Err(err);
+            }
+        };
+
+        Ok((
+            LiveBrowserRuntime::ExternalEco {
+                engine,
+                driver,
+                child: Arc::new(TokioMutex::new(Some(child))),
+                pid,
+                profile_dir,
+            },
+            pid,
+        ))
+    }
+
+    async fn launch_initial_external_eco(
+        &self,
+        hand_id: &HandId,
+        validated: &ValidatedCreateHand,
+        engine: BrowserEngine,
+        binary: PathBuf,
+        spawn_guard: &mut InFlightSpawnGuard,
+    ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
+        let (runtime, pid) = match self
+            .spawn_external_eco_runtime(hand_id, &validated.enclave, engine, binary, spawn_guard)
+            .await
+        {
+            Ok(launched) => launched,
+            Err(err) => {
+                spawn_guard.disarm();
+                return Err(err);
+            }
+        };
+
+        let live_driver = runtime.driver();
+        if let Some(url) = validated
+            .url
+            .as_deref()
+            .filter(|raw| !raw.eq_ignore_ascii_case("about:blank"))
+            && let LiveHandDriver::ExternalEco(ref eco_driver) = live_driver
+            && let Err(err) = eco_driver.navigate(url).await
+        {
+            runtime.cleanup(self.probe_os_processes).await;
+            spawn_guard.disarm();
+            return Err(err);
+        }
+
+        let (summary_url, summary_title) =
+            resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
+        let rss_mb = self.sample_external_eco_rss_mb(pid).await;
+        Ok((runtime, summary_url, summary_title, rss_mb))
+    }
+
+    async fn spawn_external_eco_with_storage<G: SpawnGuardHooks>(
+        &self,
+        hand_id: &HandId,
+        enclave: &str,
+        engine: BrowserEngine,
+        binary: PathBuf,
+        storage: &StorageSnapshot,
+        guard: &mut G,
+    ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
+        let (runtime, pid) = self
+            .spawn_external_eco_runtime(hand_id, enclave, engine, binary, guard)
+            .await?;
+
+        let restored = match runtime.driver() {
+            LiveHandDriver::ExternalEco(ref eco_driver) => {
+                match restore_storage_to_external_eco(eco_driver, storage).await {
+                    Ok(counts) => counts,
+                    Err(err) => {
+                        runtime.cleanup(self.probe_os_processes).await;
+                        return Err(err);
+                    }
+                }
+            }
+            LiveHandDriver::Chromium(_) | LiveHandDriver::NativeEco(_) => {
+                runtime.cleanup(self.probe_os_processes).await;
+                return Err(SahasraError::Internal(
+                    "external Eco runtime unexpectedly yielded non-ExternalEco driver".to_owned(),
+                ));
+            }
+        };
+
+        let rss_mb = self.sample_external_eco_rss_mb(pid).await;
+        Ok((runtime, restored, rss_mb))
     }
 }
 
@@ -5413,7 +5901,10 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             let runtime = entry.runtime.read().await;
             let injected = match runtime.as_ref().map(LiveBrowserRuntime::driver) {
                 Some(LiveHandDriver::Chromium(driver)) => {
-                    restore_cookies_to_driver(&driver, &cookies).await
+                    restore_cookies_to_driver(driver.as_ref(), &cookies).await
+                }
+                Some(LiveHandDriver::ExternalEco(driver)) => {
+                    restore_cookies_to_driver(driver.as_ref(), &cookies).await
                 }
                 Some(LiveHandDriver::NativeEco(driver)) => {
                     let batch = StorageSnapshot {
@@ -5561,7 +6052,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             let enclave = entry.meta.read().await.summary.enclave.clone();
             let driver = match entry.current_driver().await? {
                 LiveHandDriver::Chromium(driver) => driver,
-                LiveHandDriver::NativeEco(_) => {
+                LiveHandDriver::NativeEco(_) | LiveHandDriver::ExternalEco(_) => {
                     return Err(SahasraError::ProtocolError(format!(
                         "hand `{hand_id}` is running in Eco mode; script recording requires a live Full Chromium Hand with CDP Network support"
                     )));
@@ -6044,7 +6535,7 @@ async fn export_storage_best_effort(
     storage
 }
 
-async fn restore_cookies_to_driver(driver: &ChromiumCdpDriver, cookies: &[CookieRecord]) -> usize {
+async fn restore_cookies_to_driver(driver: &dyn BrowserDriver, cookies: &[CookieRecord]) -> usize {
     if cookies.is_empty() {
         return 0;
     }
@@ -6071,6 +6562,28 @@ async fn restore_cookies_to_driver(driver: &ChromiumCdpDriver, cookies: &[Cookie
     restored
 }
 
+async fn restore_local_storage_to_driver(
+    driver: &dyn BrowserDriver,
+    local_storage: &BTreeMap<String, String>,
+    has_target_url: bool,
+) -> usize {
+    if local_storage.is_empty() || !has_target_url {
+        return 0;
+    }
+    let ls_snapshot = StorageSnapshot {
+        url: String::new(),
+        cookies: Vec::new(),
+        local_storage: local_storage.clone(),
+    };
+    match driver.import_storage(&ls_snapshot).await {
+        Ok(()) => local_storage.len(),
+        Err(err) => {
+            tracing::debug!(error = %err, "failed to restore localStorage entries via CDP");
+            0
+        }
+    }
+}
+
 async fn restore_storage_to_driver(
     driver: &ChromiumCdpDriver,
     storage: &StorageSnapshot,
@@ -6092,28 +6605,219 @@ async fn restore_storage_to_driver(
         true
     };
 
-    let mut local_storage_restored = 0usize;
-    if !storage.local_storage.is_empty() && has_target_url {
-        let ls_snapshot = StorageSnapshot {
-            url: String::new(),
-            cookies: Vec::new(),
-            local_storage: storage.local_storage.clone(),
-        };
-        match driver.import_storage(&ls_snapshot).await {
-            Ok(()) => {
-                local_storage_restored = storage.local_storage.len();
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "failed to restore localStorage entries via CDP");
-            }
-        }
-    }
+    let local_storage_restored =
+        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
 
     Ok(RestoredStorageCounts {
         url_preserved,
         cookies_restored,
         local_storage_restored,
     })
+}
+
+async fn restore_storage_to_external_eco(
+    driver: &EcoCdpDriver,
+    storage: &StorageSnapshot,
+) -> SahasraResult<RestoredStorageCounts> {
+    let cookies_restored = restore_cookies_to_driver(driver, &storage.cookies).await;
+
+    let target_url = storage.url.trim();
+    let has_target_url = !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank");
+    let url_preserved = if has_target_url {
+        driver.navigate(target_url).await?;
+        driver
+            .current_url()
+            .await
+            .ok()
+            .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+    } else {
+        true
+    };
+
+    let local_storage_restored =
+        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
+
+    Ok(RestoredStorageCounts {
+        url_preserved,
+        cookies_restored,
+        local_storage_restored,
+    })
+}
+
+async fn launch_initial_native_eco(
+    initial_url: Option<&str>,
+) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
+    let driver = Arc::new(NativeHttpEcoDriver::new());
+    if let Some(url) = initial_url {
+        driver.navigate(url).await?;
+    }
+    let live_driver = LiveHandDriver::NativeEco(Arc::clone(&driver));
+    let (summary_url, summary_title) =
+        resolve_initial_page_metadata(&live_driver, initial_url).await;
+    let rss_mb = driver
+        .memory_rss_mb()
+        .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+        .max(1);
+    Ok((
+        LiveBrowserRuntime::NativeEco { driver },
+        summary_url,
+        summary_title,
+        rss_mb,
+    ))
+}
+
+fn external_eco_disabled() -> bool {
+    std::env::var(SAHASRA_ECO_DISABLE_EXTERNAL_ENV)
+        .ok()
+        .is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+        })
+}
+
+fn build_external_eco_launch_args(
+    hand_id: &HandId,
+    engine: BrowserEngine,
+    binary: PathBuf,
+    profile_dir: Option<&Path>,
+    debug_port: u16,
+) -> Vec<String> {
+    let mut spec = BrowserLaunchSpec::new(
+        hand_id.clone(),
+        binary,
+        profile_dir.map_or_else(PathBuf::new, Path::to_path_buf),
+    )
+    .with_engine(engine, false);
+    spec.headless = true;
+    spec.remote_debugging_port = debug_port;
+    spec.build_args_for_engine()
+}
+
+async fn poll_and_connect_external_eco_driver(
+    engine: BrowserEngine,
+    port: u16,
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> SahasraResult<Arc<EcoCdpDriver>> {
+    let endpoint = format!("http://127.0.0.1:{port}");
+    let deadline = Instant::now() + timeout;
+    let mut last_error = "no response yet".to_owned();
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return Err(SahasraError::ProtocolError(format!(
+                    "external Eco engine `{engine}` exited before CDP endpoint became ready ({status})"
+                )));
+            }
+            Ok(None) => {}
+            Err(err) => {
+                return Err(SahasraError::Internal(format!(
+                    "failed polling external Eco engine `{engine}` child process: {err}"
+                )));
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let attempt_timeout = remaining.min(EXTERNAL_ECO_ATTEMPT_TIMEOUT);
+        if !attempt_timeout.is_zero() {
+            match tokio::time::timeout(
+                attempt_timeout,
+                EcoCdpDriver::connect_http(&endpoint, DriverCapabilities::for_engine(engine)),
+            )
+            .await
+            {
+                Ok(Ok(driver)) => return Ok(Arc::new(driver)),
+                Ok(Err(err)) => {
+                    last_error = err.to_string();
+                }
+                Err(_) => {
+                    last_error = format!("timed out probing {endpoint}");
+                }
+            }
+        }
+
+        let remaining_after = deadline.saturating_duration_since(Instant::now());
+        if remaining_after.is_zero() {
+            return Err(SahasraError::ProtocolError(format!(
+                "timed out after {}ms waiting for external Eco `{engine}` CDP endpoint at `{endpoint}`: {last_error}",
+                timeout.as_millis()
+            )));
+        }
+        tokio::time::sleep(remaining_after.min(EXTERNAL_ECO_POLL_INTERVAL)).await;
+    }
+}
+
+async fn kill_and_reap_child(child: &mut tokio::process::Child, pid: u32) {
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        terminate_pid_best_effort(pid);
+        if matches!(
+            tokio::time::timeout(EXTERNAL_ECO_GRACE_TERM_TIMEOUT, child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            return;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+
+    let _ = child.kill().await;
+    if tokio::time::timeout(GRACE_SHUTDOWN_TIMEOUT, child.wait())
+        .await
+        .is_err()
+    {
+        #[cfg(unix)]
+        force_kill_pid_best_effort(pid);
+        let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    }
+}
+
+async fn remove_optional_profile_dir(profile_dir: Option<&Path>) {
+    if let Some(dir) = profile_dir
+        && let Err(err) = tokio::fs::remove_dir_all(dir).await
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(
+            path = %dir.display(),
+            error = %err,
+            "failed to remove external Eco profile directory"
+        );
+    }
+}
+
+async fn cleanup_external_eco_runtime(
+    driver: &EcoCdpDriver,
+    child: &Arc<TokioMutex<Option<tokio::process::Child>>>,
+    pid: u32,
+    profile_dir: Option<&Path>,
+    probe_os_processes: bool,
+) {
+    if !driver.client().is_closed() {
+        let _ = driver
+            .client()
+            .call_with_timeout("Browser.close", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
+            .await;
+    }
+    if let Err(err) = driver.close().await {
+        tracing::debug!(error = %err, "ignoring external Eco CDP close error during teardown");
+    }
+
+    let taken_child = child.lock().await.take();
+    if let Some(mut proc_child) = taken_child {
+        kill_and_reap_child(&mut proc_child, pid).await;
+    }
+
+    if let Some(dir) = profile_dir {
+        if probe_os_processes {
+            sweep_profile_helper_processes(dir).await;
+        }
+        remove_optional_profile_dir(Some(dir)).await;
+    }
 }
 
 async fn save_storage_checkpoint_to_vault(
@@ -8905,6 +9609,296 @@ Shared_Clean:     140000 kB
         release_pooled_browser_context(&pool, &host, "ctx-extra", "tgt-extra", false).await;
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
 
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    const MINIMAL_MOLI_CDP_SCRIPT: &str = r#"#!/usr/bin/env python3
+import base64
+import hashlib
+import json
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+import threading
+
+signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
+signal.signal(signal.SIGINT, lambda *_: os._exit(0))
+
+port = 0
+for arg in sys.argv[1:]:
+    if arg.startswith("--remote-debugging-port="):
+        port = int(arg.split("=", 1)[1])
+
+state = {
+    "url": "about:blank",
+    "title": "Blank",
+    "cookies": [],
+    "local_storage": {},
+}
+lock = threading.Lock()
+
+def recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError()
+        buf.extend(chunk)
+    return bytes(buf)
+
+def send_ws_text(conn, write_lock, text):
+    data = text.encode("utf-8")
+    n = len(data)
+    if n < 126:
+        hdr = bytes([0x81, n])
+    elif n < 65536:
+        hdr = struct.pack("!BBH", 0x81, 126, n)
+    else:
+        hdr = struct.pack("!BBQ", 0x81, 127, n)
+    with write_lock:
+        conn.sendall(hdr + data)
+
+def handle_rpc(method, params):
+    with lock:
+        if method in ("Page.enable", "DOM.enable", "Accessibility.enable", "Runtime.enable", "Network.enable", "Browser.close"):
+            return {}
+        if method == "Page.navigate":
+            url = params.get("url", "about:blank")
+            state["url"] = url
+            state["title"] = f"Title for {url}"
+            return {"frameId": "F1", "loaderId": "L1"}
+        if method == "Network.getCookies":
+            return {"cookies": state["cookies"]}
+        if method == "Network.setCookies":
+            for c in params.get("cookies", []):
+                state["cookies"].append(c)
+            return {}
+        if method == "Runtime.evaluate":
+            expr = params.get("expression", "")
+            if expr == "window.location.href":
+                return {"result": {"value": state["url"]}}
+            if expr == "document.title":
+                return {"result": {"value": state["title"]}}
+            if "Object.entries(window.localStorage)" in expr:
+                return {"result": {"value": json.dumps(state["local_storage"])}}
+            m = re.match(r"^\(\(\) => \{ const entries = (.+); for \(", expr)
+            if m:
+                state["local_storage"].update(json.loads(m.group(1)))
+                return {"result": {"value": True}}
+            return {"result": {"value": "ok"}}
+        return {}
+
+def serve_conn(conn):
+    try:
+        raw = b""
+        while b"\r\n\r\n" not in raw:
+            chunk = conn.recv(4096)
+            if not chunk:
+                return
+            raw += chunk
+        head = raw.split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+        lines = head.split("\r\n")
+        path = lines[0].split(" ")[1] if len(lines[0].split(" ")) >= 2 else "/"
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        if headers.get("upgrade", "").lower() == "websocket":
+            key = headers.get("sec-websocket-key", "")
+            acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+            conn.sendall(
+                f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {acc}\r\n\r\n".encode()
+            )
+            wlock = threading.Lock()
+            while True:
+                b1, b2 = recv_exact(conn, 2)
+                opcode = b1 & 0x0F
+                masked = (b2 & 0x80) != 0
+                length = b2 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", recv_exact(conn, 2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", recv_exact(conn, 8))[0]
+                mask = recv_exact(conn, 4) if masked else b""
+                payload = bytearray(recv_exact(conn, length))
+                if masked:
+                    for i in range(length):
+                        payload[i] ^= mask[i % 4]
+                if opcode == 0x8:
+                    break
+                if opcode == 0x9:
+                    with wlock:
+                        conn.sendall(bytes([0x8A, 0]))
+                    continue
+                if opcode == 0x1:
+                    req = json.loads(payload.decode("utf-8"))
+                    if "id" in req:
+                        res = handle_rpc(req.get("method", ""), req.get("params", {}))
+                        send_ws_text(conn, wlock, json.dumps({"id": req["id"], "result": res}))
+        else:
+            ws_url = f"ws://127.0.0.1:{port}/devtools/page/1"
+            if path.startswith("/json/version"):
+                body = json.dumps({"Browser": "MockMoli/1.0", "webSocketDebuggerUrl": ws_url}).encode()
+            else:
+                body = json.dumps([{"id": "1", "type": "page", "url": state["url"], "webSocketDebuggerUrl": ws_url}]).encode()
+            conn.sendall(
+                f"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode() + body
+            )
+    except Exception:
+        pass
+    finally:
+        conn.close()
+
+srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", port))
+srv.listen(16)
+while True:
+    c, _ = srv.accept()
+    threading.Thread(target=serve_conn, args=(c,), daemon=True).start()
+"#;
+
+    #[cfg(unix)]
+    fn write_minimal_moli_cdp_script(dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let script_path = dir.join("mock-moli-cdp");
+        std::fs::write(&script_path, MINIMAL_MOLI_CDP_SCRIPT)?;
+        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))?;
+        Ok(script_path)
+    }
+
+    #[cfg(unix)]
+    fn unix_pid_alive(pid: u32) -> bool {
+        std::process::Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    #[cfg(unix)]
+    async fn wait_unix_pid_exit(pid: u32, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !unix_pid_alive(pid) {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_eco_moli_migrates_to_and_from_full_chromium_with_storage_and_exit()
+    -> TestResult {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err_and(|_| true)
+        {
+            return Ok(());
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let moli_bin = write_minimal_moli_cdp_script(tmp.path())?;
+        let cfg = test_config_with_stub_chromium(4, 4096)?;
+        let launcher = Arc::new(MockCdpLauncher::new());
+        let backend = LiveChromiumBackend::in_memory_with_vault(cfg, "/tmp/live-ext-mig.sock")
+            .await?
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>)
+            .with_eco_binary_override(BrowserEngine::Moli, moli_bin);
+
+        let mut eco_enclave = EnclaveConfig::default_for("eco-moli");
+        eco_enclave.engine.engine_mode = EngineMode::Eco;
+        eco_enclave.engine.driver = BrowserEngine::Moli;
+        backend.register_enclave(eco_enclave).await?;
+
+        let created = backend
+            .create_hand(CreateHandRequest {
+                name: "ext-moli".to_owned(),
+                enclave: "eco-moli".to_owned(),
+                url: Some("https://example.com/start".to_owned()),
+                engine_mode: EngineMode::Eco,
+                interaction_mode: InteractionMode::Headless,
+            })
+            .await?;
+        let hand_id = created.hand_id.clone();
+        assert_eq!(created.engine_mode, EngineMode::Eco);
+        assert_eq!(created.engine, BrowserEngine::Moli);
+        let initial_pid = created.pid.ok_or("expected external Moli PID")?;
+        assert!(unix_pid_alive(initial_pid));
+        assert_eq!(launcher.launch_count(), 0);
+
+        seed_mock_hand_storage(&backend, &hand_id).await?;
+
+        let to_full = backend
+            .migrate_hand(
+                &hand_id,
+                MigrateRequest {
+                    target_mode: EngineMode::Full,
+                    target_engine: Some(BrowserEngine::Chromium),
+                    reason: Some("upgrade to full".to_owned()),
+                },
+            )
+            .await?;
+        assert_eq!(to_full.from_mode, EngineMode::Eco);
+        assert_eq!(to_full.from_engine, BrowserEngine::Moli);
+        assert_eq!(to_full.to_mode, EngineMode::Full);
+        assert_eq!(to_full.to_engine, BrowserEngine::Chromium);
+        assert!(to_full.url_preserved);
+        assert_eq!(to_full.cookies_migrated, 1);
+        assert_eq!(to_full.local_storage_migrated, 1);
+        assert_eq!(launcher.launch_count(), 1);
+        assert!(wait_unix_pid_exit(initial_pid, Duration::from_secs(2)).await);
+
+        let to_eco = backend
+            .migrate_hand(
+                &hand_id,
+                MigrateRequest {
+                    target_mode: EngineMode::Eco,
+                    target_engine: Some(BrowserEngine::Moli),
+                    reason: Some("downgrade back to moli".to_owned()),
+                },
+            )
+            .await?;
+        assert_eq!(to_eco.from_mode, EngineMode::Full);
+        assert_eq!(to_eco.from_engine, BrowserEngine::Chromium);
+        assert_eq!(to_eco.to_mode, EngineMode::Eco);
+        assert_eq!(to_eco.to_engine, BrowserEngine::Moli);
+        assert!(to_eco.url_preserved);
+        assert_eq!(to_eco.cookies_migrated, 1);
+        assert_eq!(to_eco.local_storage_migrated, 1);
+        assert_eq!(launcher.terminate_count(), 1);
+
+        let migrated_hand = backend.get_hand(&hand_id).await?;
+        let new_moli_pid = migrated_hand.pid.ok_or("expected new Moli PID")?;
+        assert_ne!(new_moli_pid, initial_pid);
+        assert!(unix_pid_alive(new_moli_pid));
+
+        let exported_cookies = backend.export_hand_cookies(&hand_id).await?;
+        assert!(
+            exported_cookies
+                .iter()
+                .any(|c| c.name == "auth" && c.value == "v1")
+        );
+
+        backend.shutdown().await;
+        assert!(wait_unix_pid_exit(new_moli_pid, Duration::from_secs(2)).await);
         Ok(())
     }
 }
