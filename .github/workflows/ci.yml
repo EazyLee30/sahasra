@@ -60,6 +60,8 @@ jobs:
         run: cargo test -p sahasra-proto --test w2_token_compression_gate -- --nocapture
       - name: Check rustdoc
         run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+      - name: Supply-chain, advisory & license audit (cargo-deny)
+        run: cargo deny check advisories licenses bans sources
       - name: Control Deck frontend build & tests
         working-directory: apps/sahasra-desk
         run: |
