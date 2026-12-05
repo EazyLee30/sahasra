@@ -21,19 +21,19 @@ on:
         default: true
         type: boolean
       build_linux:
-        description: "Build Linux CLI (x86_64 + aarch64) and Sahasra Desk (deb + AppImage) artifacts (1x Actions billing)"
+        description: "Build Linux CLI (x86_64 + aarch64) and Sahasra Desk (deb + AppImage) artifacts on free Public GitHub Actions runners (optional local build via scripts/local-release.sh)"
         required: false
         default: true
         type: boolean
       build_windows:
-        description: "Build Windows CLI (x86_64) and Sahasra Desk (MSI + NSIS) artifacts (2x Actions billing)"
+        description: "Build Windows CLI (x86_64) and Sahasra Desk (MSI + NSIS) artifacts on free Public GitHub Actions runners"
         required: false
         default: true
         type: boolean
       build_macos:
-        description: "Build macOS CLI & Desk artifacts on GitHub Actions (10x billing; leave false to build locally for $0 via scripts/local-release.sh)"
+        description: "Build macOS CLI & Desk artifacts on free Public GitHub Actions runners (optional local build via scripts/local-release.sh)"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -155,10 +155,10 @@ jobs:
               BUILD_WINDOWS="true"
             fi
 
-            if [ "${INPUT_BUILD_MACOS}" = "true" ]; then
-              BUILD_MACOS="true"
-            else
+            if [ "${INPUT_BUILD_MACOS}" = "false" ]; then
               BUILD_MACOS="false"
+            else
+              BUILD_MACOS="true"
             fi
           fi
 

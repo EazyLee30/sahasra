@@ -155,7 +155,7 @@ sahasra start [--foreground] [--ram-budget <SIZE>] [--max-hands <N>] [--config <
 - **标准输出示例**：
   ```text
   sahasrad started (pid 48210)
-    socket     : /Users/eazylee/.sahasra/sahasrad.sock (0600)
+    socket     : /Users/alice/.sahasra/sahasrad.sock (0600)
     ram_budget : 4096 MiB (soft 70% / hard 85%)
     max_hands  : 12
     engine     : full (Chromium 131.0.6778.85)
@@ -166,7 +166,7 @@ sahasra start [--foreground] [--ram-budget <SIZE>] [--max-hands <N>] [--config <
     "ok": true,
     "data": {
       "pid": 48210,
-      "socket": "/Users/eazylee/.sahasra/sahasrad.sock",
+      "socket": "/Users/alice/.sahasra/sahasrad.sock",
       "ram_budget_mb": 4096,
       "max_hands": 12,
       "available_engines": ["full"]

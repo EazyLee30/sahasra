@@ -17,15 +17,10 @@ on:
       - "LICENSE"
   workflow_dispatch:
     inputs:
-      use_cloud_runners:
-        description: "Run CI jobs on GitHub-hosted cloud runners (ubuntu-latest / macos-latest) instead of the $0 self-hosted macOS ARM64 runner"
-        required: false
-        default: false
-        type: boolean
       include_macos:
-        description: "Run opt-in GitHub-hosted macOS verification job (10x GitHub Actions billing multiplier; requires use_cloud_runners=true)"
+        description: "Run macOS workspace & Tauri Rust verification job on GitHub-hosted macos-latest"
         required: false
-        default: false
+        default: true
         type: boolean
 
 permissions:
@@ -39,59 +34,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  self-hosted-ci:
-    name: Self-Hosted Full CI ($0 macOS ARM64)
-    if: github.event_name != 'workflow_dispatch' || inputs.use_cloud_runners != true
-    runs-on: [self-hosted, macOS, ARM64]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Configure local toolchain PATH
-        run: |
-          echo "${HOME}/.cargo/bin" >> "${GITHUB_PATH}"
-          echo "${HOME}/.bun/bin" >> "${GITHUB_PATH}"
-          echo "/opt/homebrew/bin" >> "${GITHUB_PATH}"
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-      - name: Clippy workspace
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & integration tests
-        run: cargo test --workspace
-      - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
-        run: cargo test -p sahasra-proto --test w2_token_compression_gate -- --nocapture
-      - name: Check rustdoc
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
-      - name: Supply-chain, advisory & license audit (cargo-deny)
-        run: cargo deny check advisories licenses bans sources
-      - name: Control Deck frontend build & tests
-        working-directory: apps/sahasra-desk
-        run: |
-          bun install --frozen-lockfile || bun install
-          bun run build
-          bun test
-      - name: Control Deck Tauri Rust formatting, Clippy & tests
-        run: |
-          cargo fmt --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml -- --check
-          cargo clippy --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/sahasra-desk/src-tauri/Cargo.toml --lib
-      - name: TypeScript SDK typecheck & unit tests
-        working-directory: sdk/typescript
-        run: |
-          bun x tsc --noEmit
-          bun test
-      - name: Python SDK compile & unit tests
-        run: |
-          python3 -m compileall -q sdk/python/sahasra_sdk sdk/python/tests
-          python3 -m unittest discover -s sdk/python/tests -v
-      - name: Benchmark Gate tests & harness smoke run (BG-01..BG-08)
-        run: |
-          bun test benchmarks/tests/benchmarks.test.ts
-          bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
-      - name: Packaging & release scripts verification
-        run: bash scripts/tests/test_packaging.sh
-
   rust-check:
     name: Rust Check, Clippy & Tests (Linux Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -114,7 +58,6 @@ jobs:
 
   license-audit:
     name: License & Supply Chain Audit (cargo-deny, Linux Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -125,7 +68,6 @@ jobs:
 
   desk-frontend:
     name: Control Deck Frontend Build & Tests (Linux Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -142,7 +84,6 @@ jobs:
 
   desk-tauri-rust:
     name: Control Deck Tauri Rust Check, Clippy & Tests (Linux Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -173,7 +114,6 @@ jobs:
 
   sdk-benchmarks-packaging:
     name: SDKs, Benchmarks & Packaging Tests (Linux Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -190,8 +130,8 @@ jobs:
         run: bash scripts/tests/test_packaging.sh
 
   macos-check:
-    name: Opt-In macOS Workspace & Tauri Rust Verification (macOS Cloud)
-    if: github.event_name == 'workflow_dispatch' && inputs.use_cloud_runners == true && inputs.include_macos == true
+    name: macOS Workspace & Tauri Rust Verification (macOS Cloud)
+    if: github.event_name != 'workflow_dispatch' || inputs.include_macos == true
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4

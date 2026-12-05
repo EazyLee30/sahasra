@@ -2084,6 +2084,10 @@ import sys
 
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
     data = json.load(fh)
+with open(sys.argv[2], "r", encoding="utf-8") as fh:
+    raw = fh.read()
+
+assert "self-hosted" not in raw, "ci.yml must not reference self-hosted runners on a public repository"
 
 on_cfg = data.get("on") or data.get("true")
 assert isinstance(on_cfg, dict), "ci.yml missing top-level on: mapping"
@@ -2100,51 +2104,25 @@ wd = on_cfg.get("workflow_dispatch")
 assert isinstance(wd, dict), "ci.yml must support workflow_dispatch"
 wd_inputs = wd.get("inputs") or {}
 
-use_cloud = wd_inputs.get("use_cloud_runners")
-assert isinstance(use_cloud, dict), "ci.yml workflow_dispatch missing use_cloud_runners input"
-assert use_cloud.get("type") == "boolean", "use_cloud_runners must be boolean, got %r" % (use_cloud,)
-assert use_cloud.get("default") is False, "use_cloud_runners must default to false, got %r" % (use_cloud,)
+assert "use_cloud_runners" not in wd_inputs, "ci.yml workflow_dispatch must not define use_cloud_runners"
 
 inc_mac = wd_inputs.get("include_macos")
 assert isinstance(inc_mac, dict), "ci.yml workflow_dispatch missing include_macos input"
 assert inc_mac.get("type") == "boolean", "include_macos must be boolean, got %r" % (inc_mac,)
-assert inc_mac.get("default") is False, "include_macos must default to false, got %r" % (inc_mac,)
+assert inc_mac.get("default") is True, "include_macos must default to true, got %r" % (inc_mac,)
 
 jobs = data.get("jobs") or {}
-
-sh_job = jobs.get("self-hosted-ci")
-assert isinstance(sh_job, dict), "ci.yml missing self-hosted-ci job"
-assert sh_job.get("runs-on") == ["self-hosted", "macOS", "ARM64"], (
-    "self-hosted-ci must target [self-hosted, macOS, ARM64], got %r" % (sh_job.get("runs-on"),)
-)
-sh_if = str(sh_job.get("if") or "")
-assert "use_cloud_runners" in sh_if, (
-    "self-hosted-ci must gate off when use_cloud_runners is true, got %r" % (sh_if,)
-)
-sh_steps_str = json.dumps(sh_job.get("steps") or [])
-for required_cmd in (
-    "cargo fmt",
-    "cargo clippy --workspace --all-targets -- -D warnings",
-    "cargo test --workspace",
-    "cargo doc --workspace --no-deps",
-    "apps/sahasra-desk",
-    "apps/sahasra-desk/src-tauri/Cargo.toml",
-    "sdk/typescript",
-    "sdk/python",
-    "benchmarks",
-    "scripts/tests/test_packaging.sh",
-):
-    assert required_cmd in sh_steps_str, "self-hosted-ci missing step for %r" % (required_cmd,)
+assert "self-hosted-ci" not in jobs, "ci.yml must not contain self-hosted-ci job"
 
 for linux_job in ("rust-check", "desk-tauri-rust", "license-audit", "desk-frontend", "sdk-benchmarks-packaging"):
     assert linux_job in jobs, "ci.yml missing job %r" % (linux_job,)
     assert jobs[linux_job].get("runs-on") == "ubuntu-latest", (
-        "job %s must run on ubuntu-latest (1x cloud fallback), got %r"
+        "job %s must run on ubuntu-latest, got %r"
         % (linux_job, jobs[linux_job].get("runs-on"))
     )
     job_if = str(jobs[linux_job].get("if") or "")
-    assert "workflow_dispatch" in job_if and "use_cloud_runners" in job_if, (
-        "cloud job %s must be gated on workflow_dispatch && use_cloud_runners, got %r"
+    assert "workflow_dispatch" not in job_if and "use_cloud_runners" not in job_if, (
+        "linux job %s must not be gated behind workflow_dispatch or use_cloud_runners, got %r"
         % (linux_job, job_if)
     )
     strat = jobs[linux_job].get("strategy") or {}
@@ -2154,16 +2132,16 @@ for linux_job in ("rust-check", "desk-tauri-rust", "license-audit", "desk-fronte
     )
 
 mac_job = jobs.get("macos-check")
-assert isinstance(mac_job, dict), "ci.yml missing opt-in macos-check job"
+assert isinstance(mac_job, dict), "ci.yml missing macos-check job"
 assert mac_job.get("runs-on") == "macos-latest", "macos-check must run on macos-latest"
 mac_if = str(mac_job.get("if") or "")
-assert "workflow_dispatch" in mac_if and "use_cloud_runners" in mac_if and "include_macos" in mac_if, (
-    "macos-check must be gated on workflow_dispatch + use_cloud_runners + include_macos, got %r" % (mac_if,)
+assert "include_macos" in mac_if and "workflow_dispatch" in mac_if, (
+    "macos-check must check workflow_dispatch / include_macos so pushes/PRs run by default, got %r" % (mac_if,)
 )
-' "${ci_json}"; then
-        pass "ci.yml self-hosted \$0 CI & cloud fallback checks (self-hosted-ci macOS ARM64, use_cloud_runners=false, ubuntu-latest/macos-latest dispatch-gated)"
+' "${ci_json}" "${ci_wf}"; then
+        pass "ci.yml public cloud CI checks (zero self-hosted runners, all 5 ubuntu-latest jobs un-gated, macos-check enabled by default)"
       else
-        fail "ci.yml self-hosted & cloud fallback assertions failed"
+        fail "ci.yml public cloud CI assertions failed"
       fi
     elif [ "${rc}" -eq 2 ]; then
       skip "ci.yml YAML parse" "neither ruby nor python3 PyYAML is available"
@@ -2191,7 +2169,7 @@ wd = on_cfg.get("workflow_dispatch") or {}
 inputs = wd.get("inputs") or {}
 
 assert "tag" in inputs, "release.yml workflow_dispatch missing tag input"
-for name, expected_default in (("build_linux", True), ("build_windows", True), ("build_macos", False)):
+for name, expected_default in (("build_linux", True), ("build_windows", True), ("build_macos", True)):
     spec = inputs.get(name)
     assert isinstance(spec, dict), "release.yml workflow_dispatch missing %s input" % (name,)
     assert spec.get("type") == "boolean", "%s must be boolean, got %r" % (name, spec)
@@ -2202,7 +2180,7 @@ for name, expected_default in (("build_linux", True), ("build_windows", True), (
 assert "libc6-dev-arm64-cross" in raw, "release.yml missing libc6-dev-arm64-cross fix"
 assert "linux-libc-dev-arm64-cross" in raw, "release.yml missing linux-libc-dev-arm64-cross fix"
 ' "${rel_json}" "${rel_wf}"; then
-        pass "release.yml quota rescue checks (build_linux/build_windows/build_macos=false dispatch inputs & arm64 cross-dev fix)"
+        pass "release.yml public cloud release checks (build_linux/build_windows/build_macos=true dispatch inputs & arm64 cross-dev fix)"
       else
         fail "release.yml quota rescue assertions failed"
       fi
