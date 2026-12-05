@@ -7,11 +7,13 @@
 //! concurrent `stdout`/`stderr` capture and timeout enforcement.
 
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
-use sahasra_core::{EnclaveConfig, RoutingMode, SahasraPaths};
+use sahasra_core::{EnclaveConfig, IsolationLevel, RoutingMode, SahasraPaths};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio::process::Command;
@@ -21,6 +23,20 @@ use crate::error::{CliError, EXIT_ENGINE_TIMEOUT, EXIT_OK, EXIT_RUNTIME_ERR};
 
 /// Default loopback exclusions applied to `NO_PROXY` when proxy variables are exported.
 pub const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
+
+/// Environment variable overriding the `unshare` executable path for `l3_linux` isolation.
+pub const SAHASRA_L3_UNSHARE_BIN_ENV: &str = "SAHASRA_L3_UNSHARE_BIN";
+
+/// Environment variable overriding the container runtime binary (`orb`, `colima`, `docker`, `podman`) for `l3_container`.
+pub const SAHASRA_L3_CONTAINER_RUNTIME_ENV: &str = "SAHASRA_L3_CONTAINER_RUNTIME";
+
+/// Environment variable overriding the container image used by `l3_container` isolation.
+pub const SAHASRA_L3_CONTAINER_IMAGE_ENV: &str = "SAHASRA_L3_CONTAINER_IMAGE";
+
+/// Default minimal OCI image used when `l3_container` spawns an isolated container without an explicit override.
+pub const DEFAULT_L3_CONTAINER_IMAGE: &str = "alpine:3.20";
+
+const CONTAINER_RUNTIME_CANDIDATES: [&str; 4] = ["orb", "colima", "docker", "podman"];
 
 /// Grace window granted to pipe reader tasks after killing a timed-out child process so
 /// already-buffered output can flush without hanging if a grandchild inherited descriptors.
@@ -100,6 +116,46 @@ pub struct ExecResult {
     pub elapsed_ms: u64,
     /// Deterministic Enclave environment variables injected into the child process.
     pub env: BTreeMap<String, String>,
+    /// Isolation wrapper used for L3 execution (`l3_linux_unshare` or `l3_container:<runtime>`), if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation_wrapper: Option<String>,
+    /// Full effective argv executed or previewed after applying any L3 isolation wrapper.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effective_command: Vec<String>,
+}
+
+/// Injectable host OS and environment snapshot for deterministic L3 wrapper resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L3ExecEnv {
+    pub host_os: String,
+    pub unshare_bin: Option<OsString>,
+    pub container_runtime: Option<OsString>,
+    pub container_image: Option<String>,
+    pub path_env: Option<OsString>,
+}
+
+impl L3ExecEnv {
+    /// Captures the live host OS and L3 wrapper environment overrides from the current process.
+    pub fn from_process() -> Self {
+        Self {
+            host_os: std::env::consts::OS.to_owned(),
+            unshare_bin: std::env::var_os(SAHASRA_L3_UNSHARE_BIN_ENV),
+            container_runtime: std::env::var_os(SAHASRA_L3_CONTAINER_RUNTIME_ENV),
+            container_image: std::env::var(SAHASRA_L3_CONTAINER_IMAGE_ENV).ok(),
+            path_env: std::env::var_os("PATH"),
+        }
+    }
+}
+
+/// Grouped execution parameters for [`run_enclave_exec_with_env`].
+#[derive(Debug, Clone)]
+pub struct EnclaveExecRequest<'a> {
+    pub enclave: &'a str,
+    pub command: &'a str,
+    pub args: &'a [String],
+    pub proxy_addr: Option<&'a str>,
+    pub timeout: Option<Duration>,
+    pub dry_run: bool,
 }
 
 /// Loads and validates an Enclave's configuration from the default [`SahasraPaths`] home.
@@ -237,16 +293,37 @@ pub async fn run_enclave_exec_with_paths(
     timeout: Option<Duration>,
     dry_run: bool,
 ) -> Result<ExecResult, CliError> {
-    validate_exec_inputs(command, timeout)?;
+    let request = EnclaveExecRequest {
+        enclave,
+        command,
+        args,
+        proxy_addr,
+        timeout,
+        dry_run,
+    };
+    let exec_env = L3ExecEnv::from_process();
+    run_enclave_exec_with_env(paths, &request, &exec_env).await
+}
 
-    let config = load_enclave_config_from_paths(paths, enclave)?;
-    let env = compute_enclave_env(&config, proxy_addr);
+/// Executes (or previews via `dry_run`) a CLI Hand subprocess using explicit [`SahasraPaths`]
+/// and an injectable [`L3ExecEnv`] snapshot.
+pub async fn run_enclave_exec_with_env(
+    paths: &SahasraPaths,
+    request: &EnclaveExecRequest<'_>,
+    exec_env: &L3ExecEnv,
+) -> Result<ExecResult, CliError> {
+    validate_exec_inputs(request.command, request.timeout)?;
 
-    if dry_run {
+    let config = load_enclave_config_from_paths(paths, request.enclave)?;
+    let env = compute_enclave_env(&config, request.proxy_addr);
+    let invocation =
+        resolve_exec_invocation(&config, request.command, request.args, &env, exec_env)?;
+
+    if request.dry_run {
         return Ok(ExecResult {
             enclave: config.enclave.name,
-            command: command.to_owned(),
-            args: args.to_vec(),
+            command: request.command.to_owned(),
+            args: request.args.to_vec(),
             dry_run: true,
             timed_out: false,
             exit_code: EXIT_OK,
@@ -254,24 +331,33 @@ pub async fn run_enclave_exec_with_paths(
             stderr: String::new(),
             elapsed_ms: 0,
             env,
+            isolation_wrapper: invocation.isolation_wrapper,
+            effective_command: invocation.effective_command,
         });
     }
 
     let start = Instant::now();
-    let mut child = Command::new(command)
-        .args(args)
-        .envs(&env)
+    let mut cmd = Command::new(&invocation.program);
+    cmd.args(&invocation.args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|err| CliError::Runtime(format!("failed to spawn command `{command}`: {err}")))?;
+        .kill_on_drop(true);
+    if invocation.inherit_enclave_env {
+        cmd.envs(&env);
+    }
+
+    let mut child = cmd.spawn().map_err(|err| {
+        CliError::Runtime(format!(
+            "failed to spawn command `{}`: {err}",
+            invocation.program.display()
+        ))
+    })?;
 
     let stdout_task = tokio::spawn(read_stream(child.stdout.take()));
     let stderr_task = tokio::spawn(read_stream(child.stderr.take()));
 
-    let outcome = wait_child(&mut child, command, timeout).await?;
+    let outcome = wait_child(&mut child, request.command, request.timeout).await?;
     let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let (timed_out, exit_code, stdout, stderr) = match outcome {
@@ -292,7 +378,8 @@ pub async fn run_enclave_exec_with_paths(
             let stdout_text = String::from_utf8_lossy(&stdout_bytes).into_owned();
             let stderr_text = String::from_utf8_lossy(&stderr_bytes).into_owned();
             let notice = format!(
-                "command `{command}` timed out after {}ms",
+                "command `{}` timed out after {}ms",
+                request.command,
                 limit.as_millis()
             );
             let combined_stderr = append_notice(&stderr_text, &notice);
@@ -302,8 +389,8 @@ pub async fn run_enclave_exec_with_paths(
 
     Ok(ExecResult {
         enclave: config.enclave.name,
-        command: command.to_owned(),
-        args: args.to_vec(),
+        command: request.command.to_owned(),
+        args: request.args.to_vec(),
         dry_run: false,
         timed_out,
         exit_code,
@@ -311,7 +398,247 @@ pub async fn run_enclave_exec_with_paths(
         stderr,
         elapsed_ms,
         env,
+        isolation_wrapper: invocation.isolation_wrapper,
+        effective_command: invocation.effective_command,
     })
+}
+
+struct ResolvedInvocation {
+    program: PathBuf,
+    args: Vec<String>,
+    inherit_enclave_env: bool,
+    isolation_wrapper: Option<String>,
+    effective_command: Vec<String>,
+}
+
+fn resolve_exec_invocation(
+    config: &EnclaveConfig,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    exec_env: &L3ExecEnv,
+) -> Result<ResolvedInvocation, CliError> {
+    match config.network.isolation_level {
+        IsolationLevel::L1 | IsolationLevel::L2 => {
+            let mut effective_command = Vec::with_capacity(1 + args.len());
+            effective_command.push(command.to_owned());
+            effective_command.extend(args.iter().cloned());
+            Ok(ResolvedInvocation {
+                program: PathBuf::from(command),
+                args: args.to_vec(),
+                inherit_enclave_env: true,
+                isolation_wrapper: None,
+                effective_command,
+            })
+        }
+        IsolationLevel::L3Linux => resolve_l3_linux_invocation(config, command, args, exec_env),
+        IsolationLevel::L3Container => {
+            resolve_l3_container_invocation(config, command, args, env, exec_env)
+        }
+    }
+}
+
+fn resolve_l3_linux_invocation(
+    config: &EnclaveConfig,
+    command: &str,
+    args: &[String],
+    exec_env: &L3ExecEnv,
+) -> Result<ResolvedInvocation, CliError> {
+    if exec_env.host_os != "linux" {
+        return Err(CliError::usage(
+            "L3_ISOLATION_UNAVAILABLE",
+            format!(
+                "l3_linux isolation requested for enclave `{}`, but host OS is `{}`: l3_linux requires a Linux host with `unshare --user --net`",
+                config.enclave.name, exec_env.host_os
+            ),
+            Some(
+                "Switch `network.isolation_level` to `l3_container` on non-Linux hosts or explicitly run at `l2`."
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    let Some(unshare_path) = resolve_unshare_binary(exec_env) else {
+        return Err(CliError::usage(
+            "L3_ISOLATION_UNAVAILABLE",
+            format!(
+                "l3_linux isolation requested for enclave `{}`, but `unshare` binary was not found on PATH: l3_linux requires a Linux host with `unshare --user --net`",
+                config.enclave.name
+            ),
+            Some(
+                "Install `util-linux` (`unshare`) or set `SAHASRA_L3_UNSHARE_BIN`, or switch to `l3_container`."
+                    .to_owned(),
+            ),
+        ));
+    };
+
+    let mut wrapper_args = Vec::with_capacity(5 + args.len());
+    wrapper_args.push("--user".to_owned());
+    wrapper_args.push("--map-root-user".to_owned());
+    wrapper_args.push("--net".to_owned());
+    wrapper_args.push("--".to_owned());
+    wrapper_args.push(command.to_owned());
+    wrapper_args.extend(args.iter().cloned());
+
+    let mut effective_command = Vec::with_capacity(1 + wrapper_args.len());
+    effective_command.push(unshare_path.to_string_lossy().into_owned());
+    effective_command.extend(wrapper_args.iter().cloned());
+
+    Ok(ResolvedInvocation {
+        program: unshare_path,
+        args: wrapper_args,
+        inherit_enclave_env: true,
+        isolation_wrapper: Some("l3_linux_unshare".to_owned()),
+        effective_command,
+    })
+}
+
+fn resolve_l3_container_invocation(
+    config: &EnclaveConfig,
+    command: &str,
+    args: &[String],
+    env: &BTreeMap<String, String>,
+    exec_env: &L3ExecEnv,
+) -> Result<ResolvedInvocation, CliError> {
+    let Some((runtime_name, runtime_path)) = resolve_container_runtime(exec_env) else {
+        return Err(CliError::usage(
+            "L3_ISOLATION_UNAVAILABLE",
+            format!(
+                "l3_container isolation requested for enclave `{}`, but no container runtime (orb/colima/docker/podman) was found on PATH",
+                config.enclave.name
+            ),
+            Some(
+                "Install a container runtime (`orb`, `colima`, `docker`, or `podman`) or set `SAHASRA_L3_CONTAINER_RUNTIME`."
+                    .to_owned(),
+            ),
+        ));
+    };
+
+    let image = exec_env
+        .container_image
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(DEFAULT_L3_CONTAINER_IMAGE);
+
+    let mut wrapper_args = Vec::with_capacity(5 + env.len() * 2 + args.len());
+    wrapper_args.push("run".to_owned());
+    wrapper_args.push("--rm".to_owned());
+    wrapper_args.push("--network=none".to_owned());
+    for (key, value) in env {
+        wrapper_args.push("-e".to_owned());
+        wrapper_args.push(format!("{key}={value}"));
+    }
+    wrapper_args.push(image.to_owned());
+    wrapper_args.push(command.to_owned());
+    wrapper_args.extend(args.iter().cloned());
+
+    let mut effective_command = Vec::with_capacity(1 + wrapper_args.len());
+    effective_command.push(runtime_path.to_string_lossy().into_owned());
+    effective_command.extend(wrapper_args.iter().cloned());
+
+    Ok(ResolvedInvocation {
+        program: runtime_path,
+        args: wrapper_args,
+        inherit_enclave_env: false,
+        isolation_wrapper: Some(format!("l3_container:{runtime_name}")),
+        effective_command,
+    })
+}
+
+fn resolve_unshare_binary(exec_env: &L3ExecEnv) -> Option<PathBuf> {
+    if let Some(override_raw) = &exec_env.unshare_bin {
+        let lossy = override_raw.to_string_lossy();
+        let trimmed = lossy.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return resolve_explicit_or_path_binary(trimmed, exec_env.path_env.as_deref());
+    }
+    find_executable_path_in_env("unshare", exec_env.path_env.as_deref())
+}
+
+fn resolve_container_runtime(exec_env: &L3ExecEnv) -> Option<(String, PathBuf)> {
+    if let Some(override_raw) = &exec_env.container_runtime {
+        let lossy = override_raw.to_string_lossy();
+        let trimmed = lossy.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        let path = resolve_explicit_or_path_binary(trimmed, exec_env.path_env.as_deref())?;
+        let candidate_path = Path::new(trimmed);
+        let runtime_name = if has_path_separator(candidate_path) {
+            candidate_path
+                .file_stem()
+                .or_else(|| candidate_path.file_name())
+                .and_then(OsStr::to_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("container")
+                .to_owned()
+        } else {
+            trimmed.to_owned()
+        };
+        return Some((runtime_name, path));
+    }
+
+    for candidate in CONTAINER_RUNTIME_CANDIDATES {
+        if let Some(path) = find_executable_path_in_env(candidate, exec_env.path_env.as_deref()) {
+            return Some((candidate.to_owned(), path));
+        }
+    }
+    None
+}
+
+fn has_path_separator(path: &Path) -> bool {
+    path.is_absolute()
+        || path
+            .parent()
+            .is_some_and(|parent| !parent.as_os_str().is_empty())
+}
+
+fn resolve_explicit_or_path_binary(raw: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let candidate = Path::new(raw);
+    if has_path_separator(candidate) {
+        is_executable_file(candidate).then(|| candidate.to_path_buf())
+    } else {
+        find_executable_path_in_env(raw, path_env)
+    }
+}
+
+fn find_executable_path_in_env(binary: &str, path_env: Option<&OsStr>) -> Option<PathBuf> {
+    let path_var = path_env?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join(binary);
+        if is_executable_file(&candidate) {
+            return Some(candidate);
+        }
+        #[cfg(windows)]
+        if !binary.to_ascii_lowercase().ends_with(".exe") {
+            let exe_candidate = dir.join(format!("{binary}.exe"));
+            if is_executable_file(&exe_candidate) {
+                return Some(exe_candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 enum ChildWaitOutcome {
@@ -827,5 +1154,268 @@ mod tests {
             .unwrap();
         assert!(output.status.success());
         assert_eq!(String::from_utf8_lossy(&output.stdout), tricky);
+    }
+
+    fn write_l3_enclave_config(paths: &SahasraPaths, name: &str, level: IsolationLevel) {
+        let mut cfg = EnclaveConfig::default_for(name);
+        cfg.network.isolation_level = level;
+        let cfg_path = paths.enclave_config_path(name);
+        std::fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+        std::fs::write(&cfg_path, cfg.to_toml_string().unwrap()).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn l3_linux_fails_closed_on_non_linux_hosts() {
+        let home = TempHome::new("l3-linux-host");
+        let paths = home.paths();
+        write_l3_enclave_config(&paths, "sec-linux", IsolationLevel::L3Linux);
+
+        for host_os in ["macos", "windows"] {
+            for dry_run in [true, false] {
+                let exec_env = L3ExecEnv {
+                    host_os: host_os.to_owned(),
+                    unshare_bin: Some(OsString::from("/usr/bin/unshare")),
+                    container_runtime: None,
+                    container_image: None,
+                    path_env: None,
+                };
+                let args = vec!["hello".to_owned()];
+                let req = EnclaveExecRequest {
+                    enclave: "sec-linux",
+                    command: "echo",
+                    args: &args,
+                    proxy_addr: None,
+                    timeout: None,
+                    dry_run,
+                };
+                let err = run_enclave_exec_with_env(&paths, &req, &exec_env)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+                let body = err.to_error_body();
+                assert_eq!(body.code, "L3_ISOLATION_UNAVAILABLE");
+                assert!(body.message.contains("l3_linux requires a Linux host"));
+            }
+        }
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let err = run_enclave_exec_with_paths(
+                &paths,
+                "sec-linux",
+                "echo",
+                &[String::from("hi")],
+                None,
+                None,
+                false,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err.to_error_body().code, "L3_ISOLATION_UNAVAILABLE");
+        }
+    }
+
+    #[tokio::test]
+    async fn l3_linux_requires_unshare_binary_and_wraps_on_linux() {
+        let home = TempHome::new("l3-linux-unshare");
+        let paths = home.paths();
+        write_l3_enclave_config(&paths, "linux-box", IsolationLevel::L3Linux);
+
+        let missing_env = L3ExecEnv {
+            host_os: "linux".to_owned(),
+            unshare_bin: None,
+            container_runtime: None,
+            container_image: None,
+            path_env: Some(OsString::new()),
+        };
+        let args = vec!["--version".to_owned()];
+        let missing_req = EnclaveExecRequest {
+            enclave: "linux-box",
+            command: "curl",
+            args: &args,
+            proxy_addr: None,
+            timeout: None,
+            dry_run: true,
+        };
+        let missing_err = run_enclave_exec_with_env(&paths, &missing_req, &missing_env)
+            .await
+            .unwrap_err();
+        assert_eq!(missing_err.to_error_body().code, "L3_ISOLATION_UNAVAILABLE");
+        assert!(missing_err.to_error_body().message.contains("unshare"));
+
+        #[cfg(unix)]
+        {
+            let bin_dir = home.dir.join("bin");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            let mock_unshare = write_executable_script(&bin_dir, "unshare", "#!/bin/sh\nexit 0\n");
+
+            let ready_env = L3ExecEnv {
+                host_os: "linux".to_owned(),
+                unshare_bin: None,
+                container_runtime: None,
+                container_image: None,
+                path_env: Some(bin_dir.as_os_str().to_os_string()),
+            };
+            let preview = run_enclave_exec_with_env(&paths, &missing_req, &ready_env)
+                .await
+                .unwrap();
+            assert!(preview.dry_run);
+            assert_eq!(
+                preview.isolation_wrapper.as_deref(),
+                Some("l3_linux_unshare")
+            );
+            assert_eq!(
+                preview.effective_command,
+                vec![
+                    mock_unshare.to_string_lossy().into_owned(),
+                    "--user".to_owned(),
+                    "--map-root-user".to_owned(),
+                    "--net".to_owned(),
+                    "--".to_owned(),
+                    "curl".to_owned(),
+                    "--version".to_owned(),
+                ]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn l3_container_fails_closed_when_no_runtime_present() {
+        let home = TempHome::new("l3-container-missing");
+        let paths = home.paths();
+        write_l3_enclave_config(&paths, "vault-box", IsolationLevel::L3Container);
+
+        for runtime_override in [None, Some(OsString::new()), Some(OsString::from("none"))] {
+            for dry_run in [true, false] {
+                let exec_env = L3ExecEnv {
+                    host_os: std::env::consts::OS.to_owned(),
+                    unshare_bin: None,
+                    container_runtime: runtime_override.clone(),
+                    container_image: None,
+                    path_env: Some(OsString::new()),
+                };
+                let args = vec!["https://example.com".to_owned()];
+                let req = EnclaveExecRequest {
+                    enclave: "vault-box",
+                    command: "curl",
+                    args: &args,
+                    proxy_addr: None,
+                    timeout: None,
+                    dry_run,
+                };
+                let err = run_enclave_exec_with_env(&paths, &req, &exec_env)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.exit_code(), EXIT_USAGE_OR_CONFIG);
+                let body = err.to_error_body();
+                assert_eq!(body.code, "L3_ISOLATION_UNAVAILABLE");
+                assert!(body.message.contains("l3_container"));
+                assert!(body.message.contains("orb/colima/docker/podman"));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn l3_container_dry_run_and_spawn_with_mock_runtime() {
+        let home = TempHome::new("l3-container-mock");
+        let paths = home.paths();
+        write_l3_enclave_config(&paths, "isolated-c", IsolationLevel::L3Container);
+
+        let bin_dir = home.dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let mock_docker =
+            write_executable_script(&bin_dir, "docker", "#!/bin/sh\nprintf '%s\n' \"$@\"\n");
+
+        let dry_env = L3ExecEnv {
+            host_os: std::env::consts::OS.to_owned(),
+            unshare_bin: None,
+            container_runtime: None,
+            container_image: None,
+            path_env: Some(bin_dir.as_os_str().to_os_string()),
+        };
+        let args = vec!["-s".to_owned(), "https://example.com".to_owned()];
+        let dry_req = EnclaveExecRequest {
+            enclave: "isolated-c",
+            command: "curl",
+            args: &args,
+            proxy_addr: Some("127.0.0.1:18080"),
+            timeout: Some(Duration::from_secs(5)),
+            dry_run: true,
+        };
+        let preview = run_enclave_exec_with_env(&paths, &dry_req, &dry_env)
+            .await
+            .unwrap();
+        assert!(preview.dry_run);
+        assert_eq!(
+            preview.isolation_wrapper.as_deref(),
+            Some("l3_container:docker")
+        );
+        assert_eq!(
+            preview.effective_command.first().map(String::as_str),
+            Some(mock_docker.to_string_lossy().as_ref())
+        );
+        assert!(
+            preview
+                .effective_command
+                .windows(3)
+                .any(|w| w == ["run", "--rm", "--network=none"])
+        );
+        assert!(
+            preview
+                .effective_command
+                .windows(2)
+                .any(|w| w == ["-e", "SAHASRA_ENCLAVE=isolated-c"])
+        );
+        assert!(
+            preview
+                .effective_command
+                .windows(2)
+                .any(|w| w == ["-e", "HTTP_PROXY=http://127.0.0.1:18080"])
+        );
+        assert!(preview.effective_command.ends_with(&[
+            DEFAULT_L3_CONTAINER_IMAGE.to_owned(),
+            "curl".to_owned(),
+            "-s".to_owned(),
+            "https://example.com".to_owned(),
+        ]));
+
+        let custom_env = L3ExecEnv {
+            host_os: std::env::consts::OS.to_owned(),
+            unshare_bin: None,
+            container_runtime: Some(mock_docker.as_os_str().to_os_string()),
+            container_image: Some("ghcr.io/sahasra/runner:latest".to_owned()),
+            path_env: Some(OsString::new()),
+        };
+        let live_req = EnclaveExecRequest {
+            enclave: "isolated-c",
+            command: "curl",
+            args: &args,
+            proxy_addr: None,
+            timeout: Some(Duration::from_secs(5)),
+            dry_run: false,
+        };
+        let live = run_enclave_exec_with_env(&paths, &live_req, &custom_env)
+            .await
+            .unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.exit_code, 0);
+        assert_eq!(
+            live.isolation_wrapper.as_deref(),
+            Some("l3_container:docker")
+        );
+        assert!(live.stdout.contains("--network=none"));
+        assert!(live.stdout.contains("SAHASRA_ENCLAVE=isolated-c"));
+        assert!(live.stdout.contains("ghcr.io/sahasra/runner:latest"));
     }
 }

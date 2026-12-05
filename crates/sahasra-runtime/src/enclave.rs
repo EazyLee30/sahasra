@@ -4,10 +4,23 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::{Command, Stdio};
 
 use sahasra_core::{EnclaveConfig, SahasraError, SahasraPaths, SahasraResult};
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 use uuid::Uuid;
+
+/// Result summary returned after cloning an Enclave browser profile via Copy-on-Write.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneProfileReport {
+    pub source: String,
+    pub destination: String,
+    pub strategy: String,
+    pub files_copied: usize,
+    pub destination_dir: PathBuf,
+}
 
 /// Materialized filesystem layout and validated configuration for a named Enclave.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -337,6 +350,325 @@ impl EnclaveManager {
     pub fn chromium_user_data_dir_arg(layout: &EnclaveLayout) -> String {
         format!("--user-data-dir={}", layout.profile_dir.display())
     }
+
+    /// Clones `source`'s isolated browser profile directory into `destination` using OS Copy-on-Write
+    /// (`clonefile(2)` via `cp -c -R` on macOS, `cp --reflink=auto` on Linux, or safe recursive copy fallback).
+    pub fn clone_profile_cow(
+        &self,
+        source: &str,
+        destination: &str,
+    ) -> SahasraResult<CloneProfileReport> {
+        validate_enclave_name(source)?;
+        validate_enclave_name(destination)?;
+        if source == destination {
+            return Err(SahasraError::InvalidConfig(format!(
+                "cannot clone enclave `{source}` onto itself"
+            )));
+        }
+
+        let src_layout = self.load_enclave(source)?;
+        verify_existing_profile_dir(&self.paths.enclaves_dir, &src_layout.profile_dir, source)?;
+        let entry_count = scan_profile_reject_symlinks(&src_layout.profile_dir, source)?;
+
+        let mut dst_layout = self.ensure_enclave(destination)?;
+        ensure_dir_empty(&dst_layout.profile_dir)?;
+
+        let strategy = clone_profile_contents(
+            &src_layout.profile_dir,
+            &dst_layout.profile_dir,
+            entry_count,
+        )?;
+
+        set_dir_permissions_private(&dst_layout.profile_dir).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to set private permissions on {}: {err}",
+                dst_layout.profile_dir.display()
+            ))
+        })?;
+
+        dst_layout.config.enclave.cow_clone_from = Some(source.to_owned());
+        let dst_layout = self.save_enclave_config(&dst_layout.config)?;
+        let files_copied =
+            count_regular_files_reject_symlinks(&dst_layout.profile_dir, destination)?;
+
+        Ok(CloneProfileReport {
+            source: source.to_owned(),
+            destination: destination.to_owned(),
+            strategy,
+            files_copied,
+            destination_dir: dst_layout.profile_dir,
+        })
+    }
+}
+
+fn verify_existing_profile_dir(
+    enclaves_dir: &Path,
+    profile_dir: &Path,
+    name: &str,
+) -> SahasraResult<()> {
+    let meta = match fs::symlink_metadata(profile_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(SahasraError::EnclaveNotFound(format!(
+                "enclave `{name}` profile directory {} does not exist",
+                profile_dir.display()
+            )));
+        }
+        Err(err) => {
+            return Err(SahasraError::Internal(format!(
+                "failed to inspect profile directory {}: {err}",
+                profile_dir.display()
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(SahasraError::PolicyDenied(format!(
+            "enclave `{name}` profile directory {} must not be a symlink",
+            profile_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "enclave `{name}` profile path {} is not a directory",
+            profile_dir.display()
+        )));
+    }
+    verify_path_within_enclaves(enclaves_dir, profile_dir, name)
+}
+
+fn scan_profile_reject_symlinks(profile_dir: &Path, enclave_name: &str) -> SahasraResult<usize> {
+    let mut entries_seen = 0usize;
+    let mut stack = vec![profile_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to read profile directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to inspect entry in {}: {err}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                SahasraError::Internal(format!("failed to inspect {}: {err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "enclave `{enclave_name}` profile contains disallowed symlink {}",
+                    path.display()
+                )));
+            }
+            entries_seen += 1;
+            if meta.is_dir() {
+                stack.push(path);
+            } else if !meta.is_file() {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "enclave `{enclave_name}` profile contains unsupported non-regular entry {}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(entries_seen)
+}
+
+fn count_regular_files_reject_symlinks(
+    profile_dir: &Path,
+    enclave_name: &str,
+) -> SahasraResult<usize> {
+    let mut files = 0usize;
+    let mut stack = vec![profile_dir.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to read profile directory {}: {err}",
+                dir.display()
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to inspect entry in {}: {err}",
+                    dir.display()
+                ))
+            })?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(|err| {
+                SahasraError::Internal(format!("failed to inspect {}: {err}", path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "enclave `{enclave_name}` profile contains disallowed symlink {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                files += 1;
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn ensure_dir_empty(dir: &Path) -> SahasraResult<()> {
+    let mut entries = fs::read_dir(dir).map_err(|err| {
+        SahasraError::Internal(format!(
+            "failed to read destination profile directory {}: {err}",
+            dir.display()
+        ))
+    })?;
+    if entries.next().is_some() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "destination enclave profile directory is not empty: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
+fn clone_profile_contents(
+    src_profile: &Path,
+    dst_profile: &Path,
+    entry_count: usize,
+) -> SahasraResult<String> {
+    if entry_count == 0 {
+        return Ok("empty_profile".to_owned());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let src_dot = src_profile.join(".");
+        let status = Command::new("cp")
+            .args(["-c", "-R", "--"])
+            .arg(&src_dot)
+            .arg(dst_profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(exit) = status
+            && exit.success()
+        {
+            return Ok("apfs_clonefile".to_owned());
+        }
+        clear_directory_contents(dst_profile)?;
+        copy_dir_recursive_safe(src_profile, dst_profile)?;
+        Ok("recursive_copy".to_owned())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let src_dot = src_profile.join(".");
+        let status = Command::new("cp")
+            .args(["--reflink=auto", "-R", "-P", "--"])
+            .arg(&src_dot)
+            .arg(dst_profile)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if let Ok(exit) = status
+            && exit.success()
+        {
+            return Ok("linux_reflink".to_owned());
+        }
+        clear_directory_contents(dst_profile)?;
+        copy_dir_recursive_safe(src_profile, dst_profile)?;
+        Ok("recursive_copy".to_owned())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        copy_dir_recursive_safe(src_profile, dst_profile)?;
+        Ok("recursive_copy".to_owned())
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn clear_directory_contents(dir: &Path) -> SahasraResult<()> {
+    let entries = fs::read_dir(dir).map_err(|err| {
+        SahasraError::Internal(format!("failed to read {}: {err}", dir.display()))
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to inspect entry in {}: {err}",
+                dir.display()
+            ))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|err| {
+            SahasraError::Internal(format!("failed to inspect {}: {err}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            fs::remove_file(&path).map_err(|err| {
+                SahasraError::Internal(format!("failed to remove {}: {err}", path.display()))
+            })?;
+        } else {
+            fs::remove_dir_all(&path).map_err(|err| {
+                SahasraError::Internal(format!("failed to remove {}: {err}", path.display()))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_recursive_safe(src_root: &Path, dst_root: &Path) -> SahasraResult<()> {
+    let mut stack = vec![(src_root.to_path_buf(), dst_root.to_path_buf())];
+    while let Some((src_dir, dst_dir)) = stack.pop() {
+        fs::create_dir_all(&dst_dir).map_err(|err| {
+            SahasraError::Internal(format!(
+                "failed to create directory {}: {err}",
+                dst_dir.display()
+            ))
+        })?;
+        let entries = fs::read_dir(&src_dir).map_err(|err| {
+            SahasraError::Internal(format!("failed to read {}: {err}", src_dir.display()))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                SahasraError::Internal(format!(
+                    "failed to inspect entry in {}: {err}",
+                    src_dir.display()
+                ))
+            })?;
+            let src_path = entry.path();
+            let dst_path = dst_dir.join(entry.file_name());
+            let meta = fs::symlink_metadata(&src_path).map_err(|err| {
+                SahasraError::Internal(format!("failed to inspect {}: {err}", src_path.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "cannot copy disallowed symlink {}",
+                    src_path.display()
+                )));
+            }
+            if meta.is_dir() {
+                stack.push((src_path, dst_path));
+            } else if meta.is_file() {
+                fs::copy(&src_path, &dst_path).map_err(|err| {
+                    SahasraError::Internal(format!(
+                        "failed copying {} to {}: {err}",
+                        src_path.display(),
+                        dst_path.display()
+                    ))
+                })?;
+            } else {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "cannot copy unsupported non-regular entry {}",
+                    src_path.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn validate_enclave_name(name: &str) -> SahasraResult<()> {
@@ -635,6 +967,141 @@ mod tests {
             panic!("expected PolicyDenied for symlink enclave root");
         };
         assert_eq!(root_err.code(), ErrorCode::PolicyDenied);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_profile_cow_copies_bytes_and_preserves_copy_on_write_isolation() -> TestResult {
+        let tmp = tempdir()?;
+        let paths = SahasraPaths::from_home(tmp.path().join(".sahasra"));
+        let manager = EnclaveManager::new(paths);
+
+        let src = manager.ensure_enclave("src-cow")?;
+        let nested_dir = src.profile_dir.join("Default").join("Local Storage");
+        fs::create_dir_all(&nested_dir)?;
+        let cookies_path = src.profile_dir.join("Default").join("Cookies");
+        let prefs_path = nested_dir.join("prefs.json");
+        let dot_path = src.profile_dir.join(".lockfile");
+
+        let cookies_bytes = b"cookie-payload-v1-0123456789";
+        let prefs_bytes = br#"{"theme":"dark","session":true}"#;
+        let dot_bytes = b"lock-marker";
+        fs::write(&cookies_path, cookies_bytes)?;
+        fs::write(&prefs_path, prefs_bytes)?;
+        fs::write(&dot_path, dot_bytes)?;
+
+        let report = manager.clone_profile_cow("src-cow", "dst-cow")?;
+        assert_eq!(report.source, "src-cow");
+        assert_eq!(report.destination, "dst-cow");
+        assert_eq!(report.files_copied, 3);
+        #[cfg(target_os = "macos")]
+        assert_eq!(report.strategy, "apfs_clonefile");
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            report.strategy.as_str(),
+            "linux_reflink" | "recursive_copy"
+        ));
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        assert_eq!(report.strategy, "recursive_copy");
+
+        let dst_layout = manager.load_enclave("dst-cow")?;
+        assert_eq!(report.destination_dir, dst_layout.profile_dir);
+        assert_eq!(
+            dst_layout.config.enclave.cow_clone_from.as_deref(),
+            Some("src-cow")
+        );
+        manager.verify_profile_permissions(&dst_layout)?;
+
+        let dst_cookies = dst_layout.profile_dir.join("Default").join("Cookies");
+        let dst_prefs = dst_layout
+            .profile_dir
+            .join("Default")
+            .join("Local Storage")
+            .join("prefs.json");
+        let dst_dot = dst_layout.profile_dir.join(".lockfile");
+
+        assert_eq!(fs::read(&dst_cookies)?, cookies_bytes);
+        assert_eq!(fs::read(&dst_prefs)?, prefs_bytes);
+        assert_eq!(fs::read(&dst_dot)?, dot_bytes);
+
+        // Mutating the cloned file must never alter the source file.
+        fs::write(&dst_cookies, b"mutated-destination-cookie")?;
+        assert_eq!(fs::read(&cookies_path)?, cookies_bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn clone_profile_cow_handles_empty_profile() -> TestResult {
+        let tmp = tempdir()?;
+        let manager = EnclaveManager::new(SahasraPaths::from_home(tmp.path().join(".sahasra")));
+        manager.ensure_enclave("empty-src")?;
+
+        let report = manager.clone_profile_cow("empty-src", "empty-dst")?;
+        assert_eq!(report.files_copied, 0);
+        assert_eq!(report.strategy, "empty_profile");
+
+        let dst_layout = manager.load_enclave("empty-dst")?;
+        assert_eq!(
+            dst_layout.config.enclave.cow_clone_from.as_deref(),
+            Some("empty-src")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn clone_profile_cow_rejects_self_clone_missing_source_and_non_empty_destination() -> TestResult
+    {
+        let tmp = tempdir()?;
+        let manager = EnclaveManager::new(SahasraPaths::from_home(tmp.path().join(".sahasra")));
+
+        let Err(self_err) = manager.clone_profile_cow("same", "same") else {
+            panic!("expected InvalidConfig for self clone");
+        };
+        assert_eq!(self_err.code(), ErrorCode::InvalidConfig);
+
+        let Err(missing_err) = manager.clone_profile_cow("missing-src", "dst") else {
+            panic!("expected EnclaveNotFound for missing source");
+        };
+        assert_eq!(missing_err.code(), ErrorCode::EnclaveNotFound);
+
+        let src = manager.ensure_enclave("valid-src")?;
+        fs::write(src.profile_dir.join("data.txt"), b"src")?;
+
+        let dst = manager.ensure_enclave("non-empty-dst")?;
+        let existing_file = dst.profile_dir.join("existing.txt");
+        fs::write(&existing_file, b"keep-me")?;
+
+        let Err(non_empty_err) = manager.clone_profile_cow("valid-src", "non-empty-dst") else {
+            panic!("expected InvalidConfig for non-empty destination");
+        };
+        assert_eq!(non_empty_err.code(), ErrorCode::InvalidConfig);
+        assert!(
+            non_empty_err
+                .to_string()
+                .contains("destination enclave profile directory is not empty")
+        );
+        assert_eq!(fs::read(&existing_file)?, b"keep-me");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clone_profile_cow_rejects_symlinks_inside_source_profile() -> TestResult {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempdir()?;
+        let outside_secret = tmp.path().join("outside-secret.txt");
+        fs::write(&outside_secret, b"top-secret")?;
+
+        let manager = EnclaveManager::new(SahasraPaths::from_home(tmp.path().join(".sahasra")));
+        let src = manager.ensure_enclave("symlink-src")?;
+        symlink(&outside_secret, src.profile_dir.join("exfiltrate.txt"))?;
+
+        let Err(err) = manager.clone_profile_cow("symlink-src", "symlink-dst") else {
+            panic!("expected PolicyDenied for symlink inside source profile");
+        };
+        assert_eq!(err.code(), ErrorCode::PolicyDenied);
+        assert!(!manager.paths().enclave_dir("symlink-dst").exists());
         Ok(())
     }
 }

@@ -19,6 +19,7 @@ use crate::client::{
     ScheduleTaskSummaryDto, ScriptRecord, ScriptRecordingStatus, ScriptRunResult, ScriptSummary,
     StopScriptRecordingResponse, SyncBroadcastResponse, SyncGroupSummary,
 };
+use crate::enclave_clone::CloneProfileReport;
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
 use crate::error::{CliError, CliErrorBody};
 use crate::license::IssuedDevLicense;
@@ -133,6 +134,18 @@ pub fn format_enclaves(enclaves: &[EnclaveInfo]) -> String {
         );
     }
     out.trim_end().to_owned()
+}
+
+/// Formats a [`CloneProfileReport`] for `sahasra enclave clone`.
+pub fn format_enclave_clone(report: &CloneProfileReport) -> String {
+    format!(
+        "cloned enclave profile {} -> {}\n  strategy     : {}\n  files_copied : {}\n  destination  : {}",
+        report.source,
+        report.destination,
+        report.strategy,
+        report.files_copied,
+        report.destination_dir.display(),
+    )
 }
 
 /// Formats a single [`HandSummary`] for `hand create`, `hand inspect`, `takeover`, `resume`, etc.
@@ -461,6 +474,16 @@ pub fn format_exec_result(result: &ExecResult) -> String {
             format!("{} {}", result.command, result.args.join(" "))
         };
         let mut out = format!("[dry-run] enclave={} command={full_cmd}", result.enclave);
+        if let Some(wrapper) = &result.isolation_wrapper {
+            let _ = write!(out, "\nwrapper: {wrapper}");
+        }
+        if !result.effective_command.is_empty() {
+            let _ = write!(
+                out,
+                "\neffective_command: {}",
+                result.effective_command.join(" ")
+            );
+        }
         if !result.env.is_empty() {
             out.push_str("\nenv:");
             for (key, value) in &result.env {
@@ -1589,9 +1612,24 @@ mod tests {
             stderr: String::new(),
             elapsed_ms: 0,
             env: env.clone(),
+            isolation_wrapper: Some("l3_container:docker".to_owned()),
+            effective_command: vec![
+                "/usr/local/bin/docker".to_owned(),
+                "run".to_owned(),
+                "--rm".to_owned(),
+                "--network=none".to_owned(),
+                "alpine:3.20".to_owned(),
+                "curl".to_owned(),
+                "-I".to_owned(),
+                "https://example.com".to_owned(),
+            ],
         };
         let dry_out = format_exec_result(&dry);
         assert!(dry_out.contains("[dry-run] enclave=dev command=curl -I https://example.com"));
+        assert!(dry_out.contains("wrapper: l3_container:docker"));
+        assert!(
+            dry_out.contains("effective_command: /usr/local/bin/docker run --rm --network=none")
+        );
         assert!(dry_out.contains("SAHASRA_ENCLAVE=dev"));
         assert!(dry_out.contains("HTTP_PROXY=http://127.0.0.1:8888"));
 
@@ -1606,6 +1644,8 @@ mod tests {
             stderr: "killed\n".to_owned(),
             elapsed_ms: 1005,
             env: env.clone(),
+            isolation_wrapper: None,
+            effective_command: Vec::new(),
         };
         let timed_out_str = format_exec_result(&timed);
         assert!(timed_out_str.contains("partial"));
@@ -2285,5 +2325,21 @@ mod tests {
         let env: ApiEnvelope<RevokeTokenResponse> = serde_json::from_str(&json_rendered).unwrap();
         assert!(env.ok);
         assert_eq!(env.data, Some(ok_resp));
+    }
+
+    #[test]
+    fn formats_enclave_clone_report() {
+        let report = CloneProfileReport {
+            source: "alpha".to_owned(),
+            destination: "beta".to_owned(),
+            strategy: "apfs_clonefile".to_owned(),
+            files_copied: 12,
+            destination_dir: Path::new("/tmp/sahasra/enclaves/beta/profile").to_path_buf(),
+        };
+        let rendered = format_enclave_clone(&report);
+        assert!(rendered.contains("cloned enclave profile alpha -> beta"));
+        assert!(rendered.contains("strategy     : apfs_clonefile"));
+        assert!(rendered.contains("files_copied : 12"));
+        assert!(rendered.contains("/tmp/sahasra/enclaves/beta/profile"));
     }
 }
