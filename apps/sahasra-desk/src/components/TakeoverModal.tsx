@@ -7,17 +7,27 @@ import {
   type KeyboardEvent,
   type MouseEvent,
 } from 'react';
+import { createDaemonClient, type DaemonControlClient } from '../lib/daemon-client';
 import type {
   ConnectionMode,
+  ConsoleLogResponse,
+  ConsoleQuery,
   CursorColorToken,
   EnclavePolicy,
   HandSummary,
   HumanInputRequestDto,
   HumanInputResponseDto,
+  NetworkLogResponse,
+  NetworkQuery,
+  PdfExportRequest,
+  PdfExportResponse,
   ScreencastQualityPreset,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
+  ScreenshotRequest,
+  ScreenshotResponse,
 } from '../types/control-plane';
+import { DevToolsInspectorPanel } from './DevToolsInspectorPanel';
 
 export interface TakeoverModalProps {
   hand: HandSummary | null;
@@ -34,6 +44,11 @@ export interface TakeoverModalProps {
     handId: string,
     input: HumanInputRequestDto
   ) => Promise<HumanInputResponseDto>;
+  daemonClient?: DaemonControlClient;
+  onGetConsoleLogs?: (handId: string, query?: ConsoleQuery) => Promise<ConsoleLogResponse>;
+  onGetNetworkLogs?: (handId: string, query?: NetworkQuery) => Promise<NetworkLogResponse>;
+  onCaptureScreenshot?: (handId: string, req?: ScreenshotRequest) => Promise<ScreenshotResponse>;
+  onCapturePdf?: (handId: string, req?: PdfExportRequest) => Promise<PdfExportResponse>;
 }
 
 interface StageClickBurst {
@@ -254,6 +269,11 @@ export function TakeoverModal({
   onSendInputEvent,
   subscribeScreencast,
   onSendHandInput,
+  daemonClient,
+  onGetConsoleLogs,
+  onGetNetworkLogs,
+  onCaptureScreenshot,
+  onCapturePdf,
 }: TakeoverModalProps) {
   const [humanNote, setHumanNote] = useState('');
   const [refreshSnapshot, setRefreshSnapshot] = useState(true);
@@ -277,6 +297,57 @@ export function TakeoverModal({
   const frameImgRef = useRef<HTMLImageElement | null>(null);
   const lastMoveSentAtRef = useRef(0);
   const lastWheelSentAtRef = useRef(0);
+  const fallbackClientRef = useRef<DaemonControlClient | null>(null);
+
+  const resolveClient = useCallback((): DaemonControlClient => {
+    if (daemonClient) {
+      return daemonClient;
+    }
+    if (!fallbackClientRef.current) {
+      fallbackClientRef.current = createDaemonClient();
+    }
+    return fallbackClientRef.current;
+  }, [daemonClient]);
+
+  const handleGetConsoleLogs = useCallback(
+    (targetHandId: string, query?: ConsoleQuery): Promise<ConsoleLogResponse> => {
+      if (onGetConsoleLogs) {
+        return onGetConsoleLogs(targetHandId, query);
+      }
+      return resolveClient().getConsoleLogs(targetHandId, query);
+    },
+    [onGetConsoleLogs, resolveClient]
+  );
+
+  const handleGetNetworkLogs = useCallback(
+    (targetHandId: string, query?: NetworkQuery): Promise<NetworkLogResponse> => {
+      if (onGetNetworkLogs) {
+        return onGetNetworkLogs(targetHandId, query);
+      }
+      return resolveClient().getNetworkLogs(targetHandId, query);
+    },
+    [onGetNetworkLogs, resolveClient]
+  );
+
+  const handleCaptureScreenshot = useCallback(
+    (targetHandId: string, req?: ScreenshotRequest): Promise<ScreenshotResponse> => {
+      if (onCaptureScreenshot) {
+        return onCaptureScreenshot(targetHandId, req);
+      }
+      return resolveClient().captureScreenshot(targetHandId, req);
+    },
+    [onCaptureScreenshot, resolveClient]
+  );
+
+  const handleCapturePdf = useCallback(
+    (targetHandId: string, req?: PdfExportRequest): Promise<PdfExportResponse> => {
+      if (onCapturePdf) {
+        return onCapturePdf(targetHandId, req);
+      }
+      return resolveClient().capturePdf(targetHandId, req);
+    },
+    [onCapturePdf, resolveClient]
+  );
 
   const handId = hand?.hand_id ?? null;
   const takeoverToken = hand?.takeover_token ?? 'tk_live';
@@ -935,6 +1006,16 @@ export function TakeoverModal({
                 />
               </div>
             </div>
+
+            <DevToolsInspectorPanel
+              handId={hand.hand_id}
+              connectionMode={connectionMode}
+              onGetConsoleLogs={handleGetConsoleLogs}
+              onGetNetworkLogs={handleGetNetworkLogs}
+              onCaptureScreenshot={handleCaptureScreenshot}
+              onCapturePdf={handleCapturePdf}
+              onTelemetry={(entry) => appendTelemetry(hand.hand_id, entry, false)}
+            />
 
             <div className="screencast-quickbar">
               <span className="screencast-quickbar-hint" title={hand.takeover_reason ?? undefined}>

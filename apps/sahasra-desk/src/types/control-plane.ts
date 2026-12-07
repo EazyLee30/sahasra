@@ -1382,3 +1382,88 @@ export interface StopScriptRecordingResponse {
   pipeline_toml: string;
   warnings: string[];
 }
+
+// ---------------------------------------------------------------------------
+// Wave M Live DevTools Inspection & Export DTOs (`/v1/hands/{id}/console|network|screenshot|pdf`)
+// ---------------------------------------------------------------------------
+
+export interface ConsoleEntry {
+  level: string;
+  text: string;
+  timestamp_ms: number;
+  url?: string | null;
+  line?: number | null;
+}
+
+export interface ConsoleQuery {
+  level?: string;
+  limit?: number;
+  clear?: boolean;
+}
+
+export interface ConsoleLogResponse {
+  hand_id: string;
+  entries: ConsoleEntry[];
+  total_captured: number;
+}
+
+export interface NetworkEntry {
+  request_id: string;
+  method: string;
+  url: string;
+  status?: number | null;
+  mime_type?: string | null;
+  resource_type?: string | null;
+  duration_ms?: number | null;
+  failed: boolean;
+  error_text?: string | null;
+  timestamp_ms: number;
+}
+
+export interface NetworkQuery {
+  status_min?: number;
+  url_contains?: string;
+  failed_only?: boolean;
+  limit?: number;
+  clear?: boolean;
+}
+
+export interface NetworkLogResponse {
+  hand_id: string;
+  entries: NetworkEntry[];
+  total_captured: number;
+}
+
+export type ScreenshotImageFormat = 'png' | 'jpeg' | 'webp';
+
+export interface ScreenshotRequest {
+  full_page?: boolean;
+  format?: ScreenshotImageFormat | (string & {});
+  quality?: number;
+  selector?: string;
+}
+
+export interface ScreenshotResponse {
+  hand_id: string;
+  format: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  byte_len: number;
+  data_b64: string;
+}
+
+export interface PdfExportRequest {
+  landscape?: boolean;
+  print_background?: boolean;
+  scale?: number;
+  page_ranges?: string;
+  prefer_css_page_size?: boolean;
+}
+
+export interface PdfExportResponse {
+  hand_id: string;
+  mime_type: string;
+  byte_len: number;
+  data_b64: string;
+}
