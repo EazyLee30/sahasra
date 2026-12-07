@@ -26,7 +26,7 @@ Sahasra（千手）為 Claude Code、Codex、OpenClaw 及其他 MCP 或 SDK 用�
 
 ## 快速開始
 
-下載適用於平台的壓縮檔，解壓縮後將 `sahasra` 和 `sahasrad` 放在 `PATH` 上的同一目錄。[v1.3.1 版本](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1)提供 macOS（Apple Silicon / Intel）、Linux（x86-64 / ARM64）和 Windows（x86-64）的 CLI 壓縮檔，以及各平台的 Sahasra Desk 桌面端安裝包。若只下載單一平台壓縮檔，請加上 `--ignore-missing` 進行驗證（Linux：`sha256sum --ignore-missing -c checksums-sha256.txt`；macOS：`shasum -a 256 --ignore-missing -c checksums-sha256.txt`）。
+下載適用於平台的壓縮檔，解壓縮後將 `sahasra` 和 `sahasrad` 放在 `PATH` 上的同一目錄。[v1.3.2 版本](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.2)提供 macOS（Apple Silicon / Intel）、Linux（x86-64 / ARM64）和 Windows（x86-64）的 CLI 壓縮檔，以及各平台的 Sahasra Desk 桌面端安裝包。若只下載單一平台壓縮檔，請加上 `--ignore-missing` 進行驗證（Linux：`sha256sum --ignore-missing -c checksums-sha256.txt`；macOS：`shasum -a 256 --ignore-missing -c checksums-sha256.txt`）。
 
 <details>
 <summary>從原始碼建置 CLI 和常駐程式</summary>

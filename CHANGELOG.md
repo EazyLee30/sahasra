@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+---
+
+## [1.3.2] - 2026-12-07
+
 ### Added
 - **MCP Tool Annotations & `2025-03-26` Negotiation**: Declared explicit `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 `sahasra mcp` tools aligned with `McpConfig::is_read_only_tool`, added `2025-03-26` protocol version negotiation alongside the `2024-11-05` default, and added the verified M8ven badge to the trilingual READMEs.
 - **Opt-In Snapshot Text Capture (`--include-text` / `SnapshotRequest.include_text`)**: Kept default compact AXTree pruning (~90% token reduction) while adding `--include-text` on `sahasra snapshot` and `include_text` on MCP `hand_snapshot` / SDKs to include visible `<p>` / `blockquote` / non-redundant `StaticText` nodes and track text mutations in diffs.
@@ -250,7 +254,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Specifications, Examples & Supply-Chain Governance**:
   - Authored `docs/01`–`07` architecture/ADR/roadmap/MVP/commercialization/quickstart specs, validated `examples/` manifests, `Apache-2.0` `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow hardening (`.github/workflows/ci.yml`), and `cargo-deny` v2 (`deny.toml`) permissive-only license & crates.io-only source enforcement.
 
-[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/EazyLee30/sahasra/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/EazyLee30/sahasra/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/EazyLee30/sahasra/compare/v1.2.0...v1.3.0
 [1.2.0]: https://github.com/EazyLee30/sahasra/compare/v1.1.0...v1.2.0

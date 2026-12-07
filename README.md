@@ -26,7 +26,7 @@ Sahasra (千手) gives Claude Code, Codex, OpenClaw, and other MCP or SDK client
 
 ## Quickstart
 
-Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.1 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1) includes CLI archives for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64), and Windows (x86-64), plus Sahasra Desk desktop packages. To verify a single downloaded archive against `checksums-sha256.txt` (`SHA256SUMS`), pass `--ignore-missing` (e.g. `sha256sum --ignore-missing -c checksums-sha256.txt` on Linux, or `shasum -a 256 --ignore-missing -c checksums-sha256.txt` on macOS).
+Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.2 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.2) includes CLI archives for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64), and Windows (x86-64), plus Sahasra Desk desktop packages. To verify a single downloaded archive against `checksums-sha256.txt` (`SHA256SUMS`), pass `--ignore-missing` (e.g. `sha256sum --ignore-missing -c checksums-sha256.txt` on Linux, or `shasum -a 256 --ignore-missing -c checksums-sha256.txt` on macOS).
 
 <details>
 <summary>Build the CLI and daemon from source</summary>
