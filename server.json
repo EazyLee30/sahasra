@@ -1,6 +1,6 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-  "name": "io.github.eazylee30/sahasra",
+  "name": "io.github.EazyLee30/sahasra",
   "title": "Sahasra (千手)",
   "description": "Local-first Agent Browser Runtime & Control Plane with Chromium CDP, Eco mode, and DevTools MCP.",
   "version": "1.3.3",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "sahasra-mcp",
-      "version": "1.3.3",
+      "version": "1.3.4",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -60,44 +60,6 @@
           "format": "filepath",
           "isRequired": false,
           "isSecret": false
-        }
-      ]
-    },
-    {
-      "registryType": "oci",
-      "identifier": "ghcr.io/eazylee30/sahasra:1.3.3",
-      "runtimeHint": "docker",
-      "transport": {
-        "type": "stdio"
-      },
-      "runtimeArguments": [
-        {
-          "type": "named",
-          "name": "--entrypoint",
-          "value": "/usr/local/bin/sahasra"
-        }
-      ],
-      "packageArguments": [
-        {
-          "type": "positional",
-          "value": "mcp"
-        }
-      ],
-      "environmentVariables": [
-        {
-          "name": "SAHASRA_SOCKET",
-          "description": "Path to the mounted sahasrad Unix Domain Socket inside the container",
-          "default": "/run/sahasra/sahasrad.sock",
-          "format": "filepath",
-          "isRequired": false,
-          "isSecret": false
-        },
-        {
-          "name": "SAHASRA_TOKEN",
-          "description": "Optional bearer token when sahasrad enforces RBAC",
-          "format": "string",
-          "isRequired": false,
-          "isSecret": true
         }
       ]
     }

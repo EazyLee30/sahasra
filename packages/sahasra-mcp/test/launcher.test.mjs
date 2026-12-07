@@ -176,7 +176,8 @@ test('server.json and package.json versions & mcpName stay strictly aligned', ()
   const pkg = JSON.parse(readFileSync(join(pkgRoot, 'package.json'), 'utf8'));
   const serverJson = JSON.parse(readFileSync(join(repoRoot, 'server.json'), 'utf8'));
   assert.equal(serverJson.name, pkg.mcpName);
-  assert.equal(serverJson.version, pkg.version);
+  assert.equal(serverJson.name, 'io.github.EazyLee30/sahasra');
+  assert.equal(serverJson.version, pkg.sahasraVersion || pkg.version);
   const npmPkg = serverJson.packages.find((p) => p.registryType === 'npm');
   assert.ok(npmPkg, 'server.json must declare npm package');
   assert.equal(npmPkg.identifier, pkg.name);

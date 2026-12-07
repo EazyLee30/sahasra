@@ -20,10 +20,12 @@ const pkg = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
 
 const userArgs = process.argv.slice(2);
 
+const binaryVersion = pkg.sahasraVersion || pkg.version;
+
 if (userArgs.includes('--help') || userArgs.includes('-h')) {
   process.stderr.write(
     [
-      `sahasra-mcp v${pkg.version} — stdio MCP launcher for Sahasra`,
+      `sahasra-mcp v${pkg.version} (Sahasra binary v${binaryVersion}) — stdio MCP launcher for Sahasra`,
       '',
       'Usage:',
       '  npx -y sahasra-mcp [options]',
@@ -46,13 +48,13 @@ if (userArgs.includes('--help') || userArgs.includes('-h')) {
 }
 
 if (userArgs.includes('--version') || userArgs.includes('-V')) {
-  process.stdout.write(`sahasra-mcp ${pkg.version}\n`);
+  process.stdout.write(`sahasra-mcp ${pkg.version} (sahasra ${binaryVersion})\n`);
   process.exit(0);
 }
 
 try {
   const binaryPath = await ensureSahasraBinary({
-    version: pkg.version,
+    version: binaryVersion,
     packageRoot,
   });
   const args = buildSahasraMcpArgs(userArgs);

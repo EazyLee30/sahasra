@@ -2230,7 +2230,7 @@ with open(pkg_path, "r", encoding="utf-8") as fh:
 assert srv.get("$schema") == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json", (
     "unexpected server.json $schema: %r" % (srv.get("$schema"),)
 )
-assert srv.get("name") == "io.github.eazylee30/sahasra", "unexpected server.json name: %r" % (srv.get("name"),)
+assert srv.get("name") == "io.github.EazyLee30/sahasra", "unexpected server.json name: %r" % (srv.get("name"),)
 assert srv.get("version") == expected_ver, (
     "server.json version mismatch: expected %r, got %r" % (expected_ver, srv.get("version"))
 )
@@ -2239,33 +2239,27 @@ assert 1 <= len(desc) <= 100, "server.json description must be 1..100 chars, got
 
 packages = srv.get("packages") or []
 npm_pkgs = [p for p in packages if p.get("registryType") == "npm"]
-oci_pkgs = [p for p in packages if p.get("registryType") == "oci"]
 assert len(npm_pkgs) == 1, "server.json must declare 1 npm package, got %d" % (len(npm_pkgs),)
-assert len(oci_pkgs) == 1, "server.json must declare 1 oci package, got %d" % (len(oci_pkgs),)
 
 npm_pkg = npm_pkgs[0]
 assert npm_pkg.get("identifier") == "sahasra-mcp", "unexpected npm identifier: %r" % (npm_pkg.get("identifier"),)
-assert npm_pkg.get("version") == expected_ver, "npm package version mismatch: %r" % (npm_pkg.get("version"),)
+assert npm_pkg.get("version") == pkg.get("version"), (
+    "npm package version mismatch: server.json=%r package.json=%r"
+    % (npm_pkg.get("version"), pkg.get("version"))
+)
 assert npm_pkg.get("runtimeHint") == "npx", "npm package runtimeHint must be npx"
 assert (npm_pkg.get("transport") or {}).get("type") == "stdio", "npm package transport must be stdio"
 
-oci_pkg = oci_pkgs[0]
-expected_oci = "ghcr.io/eazylee30/sahasra:%s" % (expected_ver,)
-assert oci_pkg.get("identifier") == expected_oci, (
-    "oci identifier mismatch: expected %r, got %r" % (expected_oci, oci_pkg.get("identifier"))
-)
-assert oci_pkg.get("runtimeHint") == "docker", "oci package runtimeHint must be docker"
-assert (oci_pkg.get("transport") or {}).get("type") == "stdio", "oci package transport must be stdio"
-
 assert pkg.get("name") == "sahasra-mcp", "unexpected package.json name: %r" % (pkg.get("name"),)
-assert pkg.get("version") == expected_ver, (
-    "packages/sahasra-mcp/package.json version mismatch: expected %r, got %r" % (expected_ver, pkg.get("version"))
+assert (pkg.get("sahasraVersion") or pkg.get("version")) == expected_ver, (
+    "packages/sahasra-mcp/package.json sahasraVersion mismatch: expected %r, got %r"
+    % (expected_ver, pkg.get("sahasraVersion") or pkg.get("version"))
 )
 assert pkg.get("mcpName") == srv.get("name"), "package.json mcpName must match server.json name"
 assert (pkg.get("bin") or {}).get("sahasra-mcp") == "bin/sahasra-mcp.mjs", "unexpected package.json bin"
 assert not pkg.get("dependencies"), "packages/sahasra-mcp must have zero runtime dependencies"
 ' "${REPO_ROOT}/server.json" "${REPO_ROOT}/packages/sahasra-mcp/package.json" "${expected_ver}"; then
-    pass "server.json & packages/sahasra-mcp/package.json align on v${expected_ver}, schema, mcpName, npm/oci stdio, and zero runtime deps"
+    pass "server.json & packages/sahasra-mcp/package.json align on Sahasra v${expected_ver}, schema, case-exact mcpName, npm stdio, and zero runtime deps"
   else
     fail "server.json / packages/sahasra-mcp/package.json validation failed"
   fi
