@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
@@ -33,8 +33,10 @@ use crate::driver::{
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
+const PIPELINE_CHUNK_SIZE: usize = 64;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const SCREENCAST_BROADCAST_CAPACITY: usize = 32;
+const URL_AND_TITLE_EXPR: &str = "({u:window.location.href,t:document.title})";
 
 /// Unsolicited CDP protocol event broadcast by [`CdpClient`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -90,7 +92,7 @@ impl CdpClient {
         default_timeout: Duration,
     ) -> SahasraResult<Self> {
         let ws_url = ws_url.into();
-        let (ws_stream, _) = tokio_tungstenite::connect_async(&ws_url)
+        let (ws_stream, _) = tokio_tungstenite::connect_async_with_config(&ws_url, None, true)
             .await
             .map_err(|err| {
                 SahasraError::ProtocolError(format!("failed to connect CDP `{ws_url}`: {err}"))
@@ -201,6 +203,132 @@ impl CdpClient {
         }
     }
 
+    /// Sends a sequence of CDP JSON-RPC 2.0 requests in strict FIFO wire order
+    /// without waiting for intermediate round-trips, then awaits all responses.
+    ///
+    /// Large sequences are chunked to stay well below [`OUTBOUND_CHANNEL_CAPACITY`]
+    /// so outbound backpressure cannot deadlock with inbound response reading.
+    async fn call_pipelined(&self, calls: &[(&str, Value)]) -> SahasraResult<Vec<Value>> {
+        self.call_pipelined_with_timeout(calls, self.default_timeout)
+            .await
+    }
+
+    async fn call_pipelined_with_timeout(
+        &self,
+        calls: &[(&str, Value)],
+        timeout: Duration,
+    ) -> SahasraResult<Vec<Value>> {
+        if calls.is_empty() {
+            return Ok(Vec::new());
+        }
+        if self.is_closed() {
+            return Err(SahasraError::ProtocolError(format!(
+                "CDP client is closed (cannot call `{}`)",
+                calls[0].0
+            )));
+        }
+
+        let mut results = Vec::with_capacity(calls.len());
+        for chunk in calls.chunks(PIPELINE_CHUNK_SIZE) {
+            self.send_pipelined_chunk(chunk, timeout, &mut results)
+                .await?;
+        }
+        Ok(results)
+    }
+
+    async fn send_pipelined_chunk(
+        &self,
+        chunk: &[(&str, Value)],
+        timeout: Duration,
+        results: &mut Vec<Value>,
+    ) -> SahasraResult<()> {
+        let mut prepared: Vec<(u64, &str, String)> = Vec::with_capacity(chunk.len());
+        let mut receivers: Vec<(u64, &str, oneshot::Receiver<SahasraResult<Value>>)> =
+            Vec::with_capacity(chunk.len());
+
+        for (method, params) in chunk {
+            let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+            let payload = serde_json::to_string(&json!({
+                "id": id,
+                "method": method,
+                "params": params,
+            }))
+            .map_err(|err| {
+                SahasraError::ProtocolError(format!(
+                    "failed to serialize CDP call `{method}`: {err}"
+                ))
+            })?;
+            prepared.push((id, *method, payload));
+        }
+
+        {
+            let mut guard = self.pending.lock().await;
+            if self.is_closed() {
+                return Err(SahasraError::ProtocolError(format!(
+                    "CDP client closed before dispatching `{}`",
+                    chunk[0].0
+                )));
+            }
+            for (id, method, _) in &prepared {
+                let (tx, rx) = oneshot::channel();
+                guard.insert(*id, tx);
+                receivers.push((*id, *method, rx));
+            }
+        }
+
+        for (_, method, payload) in prepared {
+            if let Err(err) = self.outbound_tx.send(payload).await {
+                let mut guard = self.pending.lock().await;
+                for (pending_id, _, _) in &receivers {
+                    guard.remove(pending_id);
+                }
+                return Err(SahasraError::ProtocolError(format!(
+                    "CDP transport closed while sending `{method}`: {err}"
+                )));
+            }
+        }
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut first_err: Option<SahasraError> = None;
+        let mut receivers_iter = receivers.into_iter();
+        while let Some((id, method, rx)) = receivers_iter.next() {
+            let outcome = match tokio::time::timeout_at(deadline, rx).await {
+                Ok(Ok(res)) => res,
+                Ok(Err(_)) => Err(SahasraError::ProtocolError(format!(
+                    "CDP response channel dropped for `{method}`"
+                ))),
+                Err(_) => {
+                    let mut guard = self.pending.lock().await;
+                    guard.remove(&id);
+                    for (rem_id, _, _) in receivers_iter {
+                        guard.remove(&rem_id);
+                    }
+                    return Err(SahasraError::ProtocolError(format!(
+                        "CDP method `{method}` timed out after {}ms",
+                        timeout.as_millis()
+                    )));
+                }
+            };
+            match outcome {
+                Ok(val) => {
+                    if first_err.is_none() {
+                        results.push(val);
+                    }
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        match first_err {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
     /// Gracefully shuts down the WebSocket transport and fails any in-flight requests.
     pub async fn close(&self) -> SahasraResult<()> {
         self.closed.store(true, Ordering::SeqCst);
@@ -248,7 +376,7 @@ async fn run_cdp_io_loop(
                     let _ = ws_sink.send(Message::Close(None)).await;
                     break;
                 };
-                if let Err(err) = ws_sink.send(Message::Text(payload.into())).await {
+                if let Err(err) = flush_outbound_batch(&mut ws_sink, payload, &mut outbound_rx).await {
                     exit_reason = format!("CDP WebSocket send error: {err}");
                     warn!("{exit_reason}");
                     break;
@@ -278,6 +406,26 @@ async fn run_cdp_io_loop(
 
     closed.store(true, Ordering::SeqCst);
     fail_all_pending(&pending, &exit_reason).await;
+}
+
+async fn flush_outbound_batch<S>(
+    ws_sink: &mut S,
+    first_payload: String,
+    outbound_rx: &mut mpsc::Receiver<String>,
+) -> Result<(), tokio_tungstenite::tungstenite::Error>
+where
+    S: Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+{
+    ws_sink.feed(Message::Text(first_payload.into())).await?;
+    for _ in 0..(PIPELINE_CHUNK_SIZE - 1) {
+        match outbound_rx.try_recv() {
+            Ok(next_payload) => {
+                ws_sink.feed(Message::Text(next_payload.into())).await?;
+            }
+            Err(_) => break,
+        }
+    }
+    ws_sink.flush().await
 }
 
 async fn handle_cdp_text_frame(
@@ -540,17 +688,105 @@ impl ChromiumCdpDriver {
     }
 
     async fn enable_core_domains(&self) {
-        for method in [
-            "Page.enable",
-            "DOM.enable",
-            "Accessibility.enable",
-            "Runtime.enable",
-            "Network.enable",
+        let (page, dom, accessibility, runtime, network) = tokio::join!(
+            self.client.call("Page.enable", json!({})),
+            self.client.call("DOM.enable", json!({})),
+            self.client.call("Accessibility.enable", json!({})),
+            self.client.call("Runtime.enable", json!({})),
+            self.client.call("Network.enable", json!({})),
+        );
+        for (method, res) in [
+            ("Page.enable", page),
+            ("DOM.enable", dom),
+            ("Accessibility.enable", accessibility),
+            ("Runtime.enable", runtime),
+            ("Network.enable", network),
         ] {
-            if let Err(err) = self.client.call(method, json!({})).await {
+            if let Err(err) = res {
                 debug!("optional CDP domain `{method}` unavailable: {err}");
             }
         }
+    }
+
+    async fn fetch_url_and_title(&self) -> (String, String) {
+        match self.evaluate_js(URL_AND_TITLE_EXPR).await {
+            Ok(Value::Object(ref map))
+                if map.get("u").is_some_and(Value::is_string)
+                    && map.get("t").is_some_and(Value::is_string) =>
+            {
+                let resolved_url = map
+                    .get("u")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty());
+                let resolved_title = map.get("t").and_then(Value::as_str).unwrap_or_default();
+
+                let url = if let Some(u) = resolved_url {
+                    let mut guard = self.last_url.lock().await;
+                    u.clone_into(&mut guard);
+                    u.to_owned()
+                } else {
+                    self.last_url.lock().await.clone()
+                };
+                let title = {
+                    let mut guard = self.last_title.lock().await;
+                    resolved_title.clone_into(&mut guard);
+                    resolved_title.to_owned()
+                };
+                (url, title)
+            }
+            Ok(_) => {
+                // Compatibility fallback for stub CDP endpoints that only recognize
+                // literal `window.location.href` / `document.title` expressions.
+                let (url_res, title_res) = tokio::join!(self.current_url(), self.title());
+                let url = match url_res {
+                    Ok(u) => u,
+                    Err(_) => self.last_url.lock().await.clone(),
+                };
+                let title = match title_res {
+                    Ok(t) => t,
+                    Err(_) => self.last_title.lock().await.clone(),
+                };
+                (url, title)
+            }
+            Err(_) => {
+                let url = self.last_url.lock().await.clone();
+                let title = self.last_title.lock().await.clone();
+                (url, title)
+            }
+        }
+    }
+
+    async fn navigate_raw(&self, url: &str) -> SahasraResult<(Option<String>, Option<String>)> {
+        let res = self
+            .client
+            .call("Page.navigate", json!({ "url": url }))
+            .await?;
+
+        if let Some(err_text) = res
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(SahasraError::ProtocolError(format!(
+                "Page.navigate to `{url}` failed: {err_text}"
+            )));
+        }
+
+        self.snapshots.lock().await.invalidate_all();
+        {
+            *self.last_url.lock().await = url.to_owned();
+            self.last_title.lock().await.clear();
+        }
+
+        let frame_id = res
+            .get("frameId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let loader_id = res
+            .get("loaderId")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        Ok((frame_id, loader_id))
     }
 
     fn ensure_open(&self) -> SahasraResult<()> {
@@ -638,31 +874,68 @@ impl ChromiumCdpDriver {
         )))
     }
 
-    async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
-        self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
-            .await?;
-        self.dispatch_pointer_input(PointerInputEvent::down(x, y, MouseButton::Left))
-            .await?;
-        self.dispatch_pointer_input(PointerInputEvent::up(x, y, MouseButton::Left))
-            .await?;
+    async fn dispatch_pointer_batch(&self, events: &[PointerInputEvent]) -> SahasraResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ensure_open()?;
+        if !self.capabilities.supports_input_dispatch {
+            return Err(SahasraError::ProtocolError(format!(
+                "pointer input dispatch is not supported by engine `{}`",
+                self.capabilities.engine
+            )));
+        }
+        let calls: Vec<(&str, Value)> = events
+            .iter()
+            .map(|ev| ("Input.dispatchMouseEvent", pointer_event_to_cdp_params(ev)))
+            .collect();
+        self.client.call_pipelined(&calls).await?;
         Ok(())
     }
 
+    async fn dispatch_key_batch(&self, events: &[KeyInputEvent]) -> SahasraResult<()> {
+        if events.is_empty() {
+            return Ok(());
+        }
+        self.ensure_open()?;
+        if !self.capabilities.supports_input_dispatch {
+            return Err(SahasraError::ProtocolError(format!(
+                "keyboard input dispatch is not supported by engine `{}`",
+                self.capabilities.engine
+            )));
+        }
+        let calls: Vec<(&str, Value)> = events
+            .iter()
+            .map(|ev| ("Input.dispatchKeyEvent", key_event_to_cdp_params(ev)))
+            .collect();
+        self.client.call_pipelined(&calls).await?;
+        Ok(())
+    }
+
+    async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
+        let events = [
+            PointerInputEvent::move_to(x, y),
+            PointerInputEvent::down(x, y, MouseButton::Left),
+            PointerInputEvent::up(x, y, MouseButton::Left),
+        ];
+        self.dispatch_pointer_batch(&events).await
+    }
+
     async fn type_text(&self, text: &str, submit: bool) -> SahasraResult<()> {
+        let extra = usize::from(submit) * 2;
+        let mut events = Vec::with_capacity(text.chars().count() * 2 + extra);
         for ch in text.chars() {
             let s = ch.to_string();
             let mut down = KeyInputEvent::key_down(&s);
             down.text = Some(s.clone());
-            self.dispatch_key_input(down).await?;
-            self.dispatch_key_input(KeyInputEvent::key_up(&s)).await?;
+            events.push(down);
+            events.push(KeyInputEvent::key_up(&s));
         }
         if submit {
-            self.dispatch_key_input(KeyInputEvent::key_down("Enter"))
-                .await?;
-            self.dispatch_key_input(KeyInputEvent::key_up("Enter"))
-                .await?;
+            events.push(KeyInputEvent::key_down("Enter"));
+            events.push(KeyInputEvent::key_up("Enter"));
         }
-        Ok(())
+        self.dispatch_key_batch(&events).await
     }
 }
 
@@ -674,40 +947,8 @@ impl BrowserDriver for ChromiumCdpDriver {
 
     async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
         self.ensure_open()?;
-        let res = self
-            .client
-            .call("Page.navigate", json!({ "url": url }))
-            .await?;
-
-        if let Some(err_text) = res
-            .get("errorText")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-        {
-            return Err(SahasraError::ProtocolError(format!(
-                "Page.navigate to `{url}` failed: {err_text}"
-            )));
-        }
-
-        self.snapshots.lock().await.invalidate_all();
-
-        let frame_id = res
-            .get("frameId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-        let loader_id = res
-            .get("loaderId")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned);
-
-        let actual_url = match self.current_url().await {
-            Ok(resolved) if !resolved.is_empty() => resolved,
-            _ => {
-                *self.last_url.lock().await = url.to_owned();
-                url.to_owned()
-            }
-        };
-        let title = self.title().await.unwrap_or_default();
+        let (frame_id, loader_id) = self.navigate_raw(url).await?;
+        let (actual_url, title) = self.fetch_url_and_title().await;
 
         Ok(NavigationResult {
             url: actual_url,
@@ -744,19 +985,11 @@ impl BrowserDriver for ChromiumCdpDriver {
         req: &SnapshotRequest,
     ) -> SahasraResult<SnapshotResponse> {
         self.ensure_open()?;
-        let url = match self.current_url().await {
-            Ok(u) => u,
-            Err(_) => self.last_url.lock().await.clone(),
-        };
-        let title = match self.title().await {
-            Ok(t) => t,
-            Err(_) => self.last_title.lock().await.clone(),
-        };
-
-        let ax_payload = self
-            .client
-            .call("Accessibility.getFullAXTree", json!({}))
-            .await?;
+        let ((url, title), ax_res) = tokio::join!(
+            self.fetch_url_and_title(),
+            self.client.call("Accessibility.getFullAXTree", json!({})),
+        );
+        let ax_payload = ax_res?;
         let raw_nodes = parse_cdp_ax_tree(&ax_payload);
 
         let response = self
@@ -775,7 +1008,7 @@ impl BrowserDriver for ChromiumCdpDriver {
         for action in &req.actions {
             match action {
                 ActKind::Navigate { url } => {
-                    self.navigate(url).await?;
+                    self.navigate_raw(url).await?;
                 }
                 ActKind::Click { handle } => {
                     let resolved = self
@@ -828,9 +1061,8 @@ impl BrowserDriver for ChromiumCdpDriver {
                     self.type_text(text, *submit).await?;
                 }
                 ActKind::Key { key } => {
-                    self.dispatch_key_input(KeyInputEvent::key_down(key))
-                        .await?;
-                    self.dispatch_key_input(KeyInputEvent::key_up(key)).await?;
+                    let events = [KeyInputEvent::key_down(key), KeyInputEvent::key_up(key)];
+                    self.dispatch_key_batch(&events).await?;
                 }
                 ActKind::WaitMs { ms } => {
                     if *ms > 0 {
@@ -862,20 +1094,20 @@ impl BrowserDriver for ChromiumCdpDriver {
 
     async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
         self.ensure_open()?;
-        let url = match self.current_url().await {
+        let (url_res, cookie_res, ls_res) = tokio::join!(
+            self.current_url(),
+            self.client.call("Network.getCookies", json!({})),
+            self.evaluate_js(
+                "(() => { try { return JSON.stringify(Object.fromEntries(Object.entries(window.localStorage))); } catch (_) { return '{}'; } })()",
+            ),
+        );
+
+        let url = match url_res {
             Ok(u) => u,
             Err(_) => self.last_url.lock().await.clone(),
         };
-
-        let cookie_res = self.client.call("Network.getCookies", json!({})).await?;
-        let cookies = parse_cdp_cookies(&cookie_res);
-
-        let local_storage = match self
-            .evaluate_js(
-                "(() => { try { return JSON.stringify(Object.fromEntries(Object.entries(window.localStorage))); } catch (_) { return '{}'; } })()",
-            )
-            .await
-        {
+        let cookies = parse_cdp_cookies(&cookie_res?);
+        let local_storage = match ls_res {
             Ok(Value::String(raw_json)) => {
                 serde_json::from_str::<BTreeMap<String, String>>(&raw_json).unwrap_or_default()
             }
@@ -892,19 +1124,34 @@ impl BrowserDriver for ChromiumCdpDriver {
     async fn import_storage(&self, snapshot: &StorageSnapshot) -> SahasraResult<()> {
         self.ensure_open()?;
 
-        if !snapshot.cookies.is_empty() {
-            let cdp_cookies: Vec<Value> =
-                snapshot.cookies.iter().map(cookie_to_cdp_param).collect();
-            self.client
-                .call("Network.setCookies", json!({ "cookies": cdp_cookies }))
-                .await?;
-        }
-
-        if !snapshot.url.is_empty() {
-            let current = self.current_url().await.unwrap_or_default();
-            if current != snapshot.url {
-                self.navigate(&snapshot.url).await?;
+        let current_url = match (!snapshot.cookies.is_empty(), !snapshot.url.is_empty()) {
+            (true, true) => {
+                let cdp_cookies: Vec<Value> =
+                    snapshot.cookies.iter().map(cookie_to_cdp_param).collect();
+                let (cookie_res, url_res) = tokio::join!(
+                    self.client
+                        .call("Network.setCookies", json!({ "cookies": cdp_cookies })),
+                    self.current_url(),
+                );
+                cookie_res?;
+                Some(url_res.unwrap_or_default())
             }
+            (true, false) => {
+                let cdp_cookies: Vec<Value> =
+                    snapshot.cookies.iter().map(cookie_to_cdp_param).collect();
+                self.client
+                    .call("Network.setCookies", json!({ "cookies": cdp_cookies }))
+                    .await?;
+                None
+            }
+            (false, true) => Some(self.current_url().await.unwrap_or_default()),
+            (false, false) => None,
+        };
+
+        if let Some(current) = current_url
+            && current != snapshot.url
+        {
+            self.navigate(&snapshot.url).await?;
         }
 
         if !snapshot.local_storage.is_empty() {
@@ -1025,20 +1272,11 @@ impl BrowserDriver for ChromiumCdpDriver {
             )));
         }
 
-        let mut params = Map::new();
-        params.insert("type".to_owned(), json!(event.kind.as_cdp_type()));
-        params.insert("x".to_owned(), json!(event.x));
-        params.insert("y".to_owned(), json!(event.y));
-        params.insert("button".to_owned(), json!(event.button.as_cdp_button()));
-        params.insert("clickCount".to_owned(), json!(event.click_count));
-        params.insert("modifiers".to_owned(), json!(event.modifiers));
-        if event.kind == PointerEventKind::Wheel {
-            params.insert("deltaX".to_owned(), json!(event.delta_x));
-            params.insert("deltaY".to_owned(), json!(event.delta_y));
-        }
-
         self.client
-            .call("Input.dispatchMouseEvent", Value::Object(params))
+            .call(
+                "Input.dispatchMouseEvent",
+                pointer_event_to_cdp_params(&event),
+            )
             .await?;
         Ok(())
     }
@@ -1052,22 +1290,8 @@ impl BrowserDriver for ChromiumCdpDriver {
             )));
         }
 
-        let mut params = Map::new();
-        params.insert("type".to_owned(), json!(event.kind.as_cdp_type()));
-        params.insert("key".to_owned(), json!(event.key));
-        params.insert("modifiers".to_owned(), json!(event.modifiers));
-        if let Some(code) = event.code {
-            params.insert("code".to_owned(), json!(code));
-        }
-        if let Some(text) = event.text {
-            params.insert("text".to_owned(), json!(text));
-        }
-        if let Some(vk) = event.windows_virtual_key_code {
-            params.insert("windowsVirtualKeyCode".to_owned(), json!(vk));
-        }
-
         self.client
-            .call("Input.dispatchKeyEvent", Value::Object(params))
+            .call("Input.dispatchKeyEvent", key_event_to_cdp_params(&event))
             .await?;
         Ok(())
     }
@@ -1079,6 +1303,38 @@ impl BrowserDriver for ChromiumCdpDriver {
         self.closed.store(true, Ordering::SeqCst);
         self.client.close().await
     }
+}
+
+fn pointer_event_to_cdp_params(event: &PointerInputEvent) -> Value {
+    let mut params = Map::new();
+    params.insert("type".to_owned(), json!(event.kind.as_cdp_type()));
+    params.insert("x".to_owned(), json!(event.x));
+    params.insert("y".to_owned(), json!(event.y));
+    params.insert("button".to_owned(), json!(event.button.as_cdp_button()));
+    params.insert("clickCount".to_owned(), json!(event.click_count));
+    params.insert("modifiers".to_owned(), json!(event.modifiers));
+    if event.kind == PointerEventKind::Wheel {
+        params.insert("deltaX".to_owned(), json!(event.delta_x));
+        params.insert("deltaY".to_owned(), json!(event.delta_y));
+    }
+    Value::Object(params)
+}
+
+fn key_event_to_cdp_params(event: &KeyInputEvent) -> Value {
+    let mut params = Map::new();
+    params.insert("type".to_owned(), json!(event.kind.as_cdp_type()));
+    params.insert("key".to_owned(), json!(event.key));
+    params.insert("modifiers".to_owned(), json!(event.modifiers));
+    if let Some(code) = &event.code {
+        params.insert("code".to_owned(), json!(code));
+    }
+    if let Some(text) = &event.text {
+        params.insert("text".to_owned(), json!(text));
+    }
+    if let Some(vk) = event.windows_virtual_key_code {
+        params.insert("windowsVirtualKeyCode".to_owned(), json!(vk));
+    }
+    Value::Object(params)
 }
 
 fn extract_box_model_center(val: &Value) -> Option<(f64, f64)> {
@@ -1245,13 +1501,17 @@ mod tests {
         cookies: Vec<Value>,
         local_storage: BTreeMap<String, String>,
         recorded_methods: Vec<String>,
+        eval_expressions: Vec<String>,
         mouse_events: Vec<Value>,
         key_events: Vec<Value>,
         screencast_acks: Vec<i64>,
     }
 
     fn handle_mock_cdp_eval(st: &mut MockCdpServerState, id: u64, expr: &str) -> Value {
-        if expr == "window.location.href" {
+        st.eval_expressions.push(expr.to_owned());
+        if expr == URL_AND_TITLE_EXPR {
+            json!({ "id": id, "result": { "result": { "value": { "u": st.url, "t": st.title } } } })
+        } else if expr == "window.location.href" {
             json!({ "id": id, "result": { "result": { "value": st.url } } })
         } else if expr == "document.title" {
             json!({ "id": id, "result": { "result": { "value": st.title } } })
@@ -2040,6 +2300,586 @@ mod tests {
             assert!(st.key_events.len() > keys_before);
             assert_eq!(st.promo_value, "FRESH");
         }
+
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn enable_core_domains_pipelines_all_five_domains_concurrently() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/barrier-enable");
+
+        let received_methods = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&received_methods);
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut sink, mut reader) = ws.split();
+
+            // Hold all 5 core domain enables until EVERY one has arrived before
+            // replying to any; a sequential implementation would deadlock here.
+            let mut buffered = Vec::with_capacity(5);
+            while buffered.len() < 5 {
+                let Some(Ok(Message::Text(text))) = reader.next().await else {
+                    panic!("client closed before sending all 5 core domain enables");
+                };
+                let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                recorded.lock().await.push(method.clone());
+                buffered.push((id, method));
+            }
+
+            for (id, method) in buffered {
+                let resp = if method == "Accessibility.enable" {
+                    // Simulate an unavailable optional domain; connect() must still succeed.
+                    json!({
+                        "id": id,
+                        "error": { "code": -32601, "message": "optional domain unavailable" }
+                    })
+                } else {
+                    json!({ "id": id, "result": {} })
+                };
+                sink.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+
+            // Keep connection alive until client closes cleanly.
+            while let Some(Ok(msg)) = reader.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+        });
+
+        let driver =
+            tokio::time::timeout(Duration::from_secs(2), ChromiumCdpDriver::connect(&ws_url))
+                .await
+                .expect("enable_core_domains must pipeline all 5 domain enables concurrently")
+                .unwrap();
+
+        let methods = received_methods.lock().await.clone();
+        assert_eq!(methods.len(), 5);
+        for expected in [
+            "Page.enable",
+            "DOM.enable",
+            "Accessibility.enable",
+            "Runtime.enable",
+            "Network.enable",
+        ] {
+            assert!(
+                methods.iter().any(|m| m == expected),
+                "missing core domain `{expected}` in {methods:?}"
+            );
+        }
+
+        driver.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[derive(Debug, Default)]
+    struct BarrierSnapshotState {
+        url: String,
+        title: String,
+        fail_eval: bool,
+        fail_ax_tree: bool,
+        legacy_stub_mode: bool,
+        eval_expressions: Vec<String>,
+    }
+
+    fn build_barrier_snapshot_response(
+        st: &mut BarrierSnapshotState,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Value {
+        match method {
+            "Page.navigate" => {
+                let url = params["url"].as_str().unwrap().to_owned();
+                st.url.clone_from(&url);
+                st.title = format!("Title for {url}");
+                json!({ "id": id, "result": { "frameId": "F1", "loaderId": "L1" } })
+            }
+            "Runtime.evaluate" => {
+                let expr = params["expression"].as_str().unwrap_or_default();
+                st.eval_expressions.push(expr.to_owned());
+                if st.fail_eval {
+                    return json!({
+                        "id": id,
+                        "result": { "exceptionDetails": { "text": "Eval temporarily unavailable" } }
+                    });
+                }
+                if expr == URL_AND_TITLE_EXPR {
+                    if st.legacy_stub_mode {
+                        json!({ "id": id, "result": { "result": { "value": "ok" } } })
+                    } else {
+                        json!({
+                            "id": id,
+                            "result": { "result": { "value": { "u": st.url, "t": st.title } } }
+                        })
+                    }
+                } else if expr == "window.location.href" {
+                    json!({ "id": id, "result": { "result": { "value": st.url } } })
+                } else if expr == "document.title" {
+                    json!({ "id": id, "result": { "result": { "value": st.title } } })
+                } else {
+                    json!({ "id": id, "result": { "result": { "value": "ok" } } })
+                }
+            }
+            "Accessibility.getFullAXTree" => {
+                if st.fail_ax_tree {
+                    json!({
+                        "id": id,
+                        "error": { "code": -32000, "message": "AXTree unavailable" }
+                    })
+                } else {
+                    json!({
+                        "id": id,
+                        "result": {
+                            "nodes": [
+                                {
+                                    "nodeId": "1",
+                                    "ignored": false,
+                                    "role": { "type": "role", "value": "RootWebArea" },
+                                    "name": { "type": "computedString", "value": st.title }
+                                },
+                                {
+                                    "nodeId": "2",
+                                    "ignored": false,
+                                    "role": { "type": "role", "value": "paragraph" },
+                                    "name": { "type": "computedString", "value": "Live events: 1" },
+                                    "backendDOMNodeId": 201
+                                },
+                                {
+                                    "nodeId": "3",
+                                    "ignored": false,
+                                    "role": { "type": "role", "value": "button" },
+                                    "name": { "type": "computedString", "value": "Submit" },
+                                    "backendDOMNodeId": 202,
+                                    "properties": [
+                                        { "name": "focusable", "value": { "type": "boolean", "value": true } }
+                                    ]
+                                }
+                            ]
+                        }
+                    })
+                }
+            }
+            _ => json!({ "id": id, "result": {} }),
+        }
+    }
+
+    async fn spawn_barrier_snapshot_server(
+        server_state: Arc<Mutex<BarrierSnapshotState>>,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/barrier-snapshot");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut sink, mut reader) = ws.split();
+
+            let mut held_snapshot: Vec<(u64, String, Value)> = Vec::new();
+            let mut barrier_armed = false;
+
+            while let Some(Ok(msg)) = reader.next().await {
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+
+                if method == "Test.armSnapshotBarrier" {
+                    barrier_armed = true;
+                    sink.send(Message::Text(
+                        json!({ "id": id, "result": { "armed": true } })
+                            .to_string()
+                            .into(),
+                    ))
+                    .await
+                    .unwrap();
+                    continue;
+                }
+
+                if barrier_armed
+                    && (method == "Runtime.evaluate" || method == "Accessibility.getFullAXTree")
+                {
+                    held_snapshot.push((id, method, params));
+                    if held_snapshot.len() < 2 {
+                        continue;
+                    }
+                    barrier_armed = false;
+                    let batch = std::mem::take(&mut held_snapshot);
+                    let mut st = server_state.lock().await;
+                    let methods_seen: Vec<&str> =
+                        batch.iter().map(|(_, m, _)| m.as_str()).collect();
+                    assert!(
+                        methods_seen.contains(&"Runtime.evaluate")
+                            && methods_seen.contains(&"Accessibility.getFullAXTree"),
+                        "expected concurrent Runtime.evaluate + Accessibility.getFullAXTree, got {methods_seen:?}"
+                    );
+                    for (req_id, req_method, req_params) in batch {
+                        let resp = build_barrier_snapshot_response(
+                            &mut st,
+                            req_id,
+                            &req_method,
+                            &req_params,
+                        );
+                        sink.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    continue;
+                }
+
+                let resp = {
+                    let mut st = server_state.lock().await;
+                    build_barrier_snapshot_response(&mut st, id, &method, &params)
+                };
+                sink.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        (ws_url, server)
+    }
+
+    #[tokio::test]
+    async fn fetch_url_and_title_coalesces_navigate_and_parallelizes_snapshot() {
+        let state = Arc::new(Mutex::new(BarrierSnapshotState::default()));
+        let (ws_url, server) = spawn_barrier_snapshot_server(Arc::clone(&state)).await;
+
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h9");
+
+        // 1. navigate() coalesces URL + title into 1 Runtime.evaluate call.
+        let nav = driver
+            .navigate("https://fast.example.com/spa")
+            .await
+            .unwrap();
+        assert_eq!(nav.url, "https://fast.example.com/spa");
+        assert_eq!(nav.title, "Title for https://fast.example.com/spa");
+        assert_eq!(
+            state.lock().await.eval_expressions,
+            vec![URL_AND_TITLE_EXPR.to_owned()]
+        );
+
+        // 2. snapshot() pipelines fetch_url_and_title() + Accessibility.getFullAXTree concurrently.
+        driver
+            .client()
+            .call("Test.armSnapshotBarrier", json!({}))
+            .await
+            .unwrap();
+        let snap = tokio::time::timeout(
+            Duration::from_secs(2),
+            driver.snapshot(
+                &hand,
+                &SnapshotRequest {
+                    mode: SnapshotMode::Full,
+                    since_rev: None,
+                    max_nodes: None,
+                    include_text: true,
+                },
+            ),
+        )
+        .await
+        .expect("snapshot must run fetch_url_and_title and getFullAXTree concurrently")
+        .unwrap();
+        assert_eq!(snap.url, "https://fast.example.com/spa");
+        assert_eq!(snap.title, "Title for https://fast.example.com/spa");
+        assert!(
+            snap.text.contains("Live events: 1"),
+            "include_text=true must preserve paragraph text, got:\n{}",
+            snap.text
+        );
+        assert_eq!(
+            state.lock().await.eval_expressions,
+            vec![URL_AND_TITLE_EXPR.to_owned(), URL_AND_TITLE_EXPR.to_owned()]
+        );
+
+        // 3. Eval failure falls back to cached last_url/last_title without failing snapshot.
+        state.lock().await.fail_eval = true;
+        let cached_snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(cached_snap.url, "https://fast.example.com/spa");
+        assert_eq!(cached_snap.title, "Title for https://fast.example.com/spa");
+
+        // 4. getFullAXTree failure still propagates ProtocolError.
+        {
+            let mut st = state.lock().await;
+            st.fail_eval = false;
+            st.fail_ax_tree = true;
+        }
+        let ax_err = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap_err();
+        assert!(ax_err.to_string().contains("AXTree unavailable"));
+
+        // 5. Legacy stub endpoint fallback resolves URL/title when coalesced eval returns `"ok"`.
+        {
+            let mut st = state.lock().await;
+            st.fail_ax_tree = false;
+            st.legacy_stub_mode = true;
+            st.url = "https://legacy.example.com/page".to_owned();
+            st.title = "Legacy Mock Title".to_owned();
+        }
+        let legacy_snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(legacy_snap.url, "https://legacy.example.com/page");
+        assert_eq!(legacy_snap.title, "Legacy Mock Title");
+
+        driver.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    async fn spawn_burst_barrier_server(
+        server_state: Arc<Mutex<MockCdpServerState>>,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ws_url = format!("ws://{addr}/devtools/page/barrier-act");
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let (mut sink, mut reader) = ws.split();
+
+            let mut expected_burst: Option<(String, usize)> = None;
+            let mut held_burst: Vec<(u64, String, Value)> = Vec::new();
+
+            while let Some(Ok(msg)) = reader.next().await {
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
+                let req: Value = serde_json::from_str(text.as_str()).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap().to_owned();
+                let params = req["params"].clone();
+
+                if method == "Test.armBurstBarrier" {
+                    let target_method = params["method"].as_str().unwrap().to_owned();
+                    let count = usize::try_from(params["count"].as_u64().unwrap()).unwrap();
+                    expected_burst = Some((target_method, count));
+                    sink.send(Message::Text(
+                        json!({ "id": id, "result": {} }).to_string().into(),
+                    ))
+                    .await
+                    .unwrap();
+                    continue;
+                }
+
+                if let Some((ref target_method, count)) = expected_burst
+                    && &method == target_method
+                {
+                    held_burst.push((id, method, params));
+                    if held_burst.len() < count {
+                        continue;
+                    }
+                    expected_burst = None;
+                    let batch = std::mem::take(&mut held_burst);
+                    for (req_id, req_method, req_params) in batch {
+                        let (resp, _) = {
+                            let mut st = server_state.lock().await;
+                            handle_mock_cdp_method(&mut st, req_id, &req_method, req_params)
+                        };
+                        sink.send(Message::Text(resp.to_string().into()))
+                            .await
+                            .unwrap();
+                    }
+                    continue;
+                }
+
+                let (resp, _) = {
+                    let mut st = server_state.lock().await;
+                    handle_mock_cdp_method(&mut st, id, &method, params)
+                };
+                sink.send(Message::Text(resp.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        (ws_url, server)
+    }
+
+    async fn arm_burst_barrier(driver: &ChromiumCdpDriver, method: &str, count: usize) {
+        driver
+            .client()
+            .call(
+                "Test.armBurstBarrier",
+                json!({ "method": method, "count": count }),
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn act_pipelines_type_click_and_key_in_fifo_bursts() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_burst_barrier_server(Arc::clone(&state)).await;
+
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h10");
+        driver
+            .navigate("https://shop.example.com/checkout")
+            .await
+            .unwrap();
+        let _ = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+
+        // 1. Type("SAVE10", submit=true) pipelines all 14 key events in 1 FIFO burst.
+        arm_burst_barrier(&driver, "Input.dispatchKeyEvent", 14).await;
+        let type_req = ActRequest {
+            actions: vec![ActKind::Type {
+                handle: "@h10:e2".to_owned(),
+                text: "SAVE10".to_owned(),
+                submit: true,
+            }],
+        };
+        let type_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &type_req))
+            .await
+            .expect("type_text must pipeline all key events concurrently")
+            .unwrap();
+        assert_eq!(type_out.applied, 1);
+        {
+            let st = state.lock().await;
+            assert_eq!(st.promo_value, "SAVE10");
+            assert_eq!(st.key_events.len(), 14);
+            assert_eq!(st.key_events[12]["type"], "keyDown");
+            assert_eq!(st.key_events[12]["key"], "Enter");
+            assert_eq!(st.key_events[13]["type"], "keyUp");
+            assert_eq!(st.key_events[13]["key"], "Enter");
+        }
+
+        // 2. Click pipelines all 3 mouse events (move, down, up) in 1 FIFO burst.
+        arm_burst_barrier(&driver, "Input.dispatchMouseEvent", 3).await;
+        let click_req = ActRequest {
+            actions: vec![ActKind::Click {
+                handle: "@h10:e3".to_owned(),
+            }],
+        };
+        let click_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &click_req))
+            .await
+            .expect("click_at must pipeline mouseMoved/mousePressed/mouseReleased concurrently")
+            .unwrap();
+        assert_eq!(click_out.applied, 1);
+        {
+            let st = state.lock().await;
+            let types: Vec<&str> = st
+                .mouse_events
+                .iter()
+                .filter_map(|e| e["type"].as_str())
+                .collect();
+            assert_eq!(types, vec!["mouseMoved", "mousePressed", "mouseReleased"]);
+        }
+
+        // 3. Key pipelines keyDown + keyUp in 1 FIFO burst.
+        arm_burst_barrier(&driver, "Input.dispatchKeyEvent", 2).await;
+        let key_req = ActRequest {
+            actions: vec![ActKind::Key {
+                key: "Tab".to_owned(),
+            }],
+        };
+        let key_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &key_req))
+            .await
+            .expect("ActKind::Key must pipeline keyDown + keyUp concurrently")
+            .unwrap();
+        assert_eq!(key_out.applied, 1);
+
+        driver.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn act_batch_fetches_url_once_preserves_eval_results_and_chunks_long_type() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h11");
+
+        // Multi-step batch with Navigate + Eval fetches final URL only ONCE at end of act()
+        // and preserves eval_results accurately.
+        state.lock().await.eval_expressions.clear();
+        let batch_res = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![
+                        ActKind::Navigate {
+                            url: "https://shop.example.com/step-2".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "1 + 1".to_owned(),
+                        },
+                        ActKind::Eval {
+                            expression: "document.title".to_owned(),
+                        },
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_res.applied, 3);
+        assert_eq!(batch_res.url, "https://shop.example.com/step-2");
+        assert_eq!(
+            batch_res.eval_results,
+            vec![json!(2), json!("Title for https://shop.example.com/step-2")]
+        );
+        assert_eq!(
+            state.lock().await.eval_expressions,
+            vec![
+                "1 + 1".to_owned(),
+                "document.title".to_owned(),
+                "window.location.href".to_owned(),
+            ],
+            "mid-batch Navigate must not perform extra URL/title evals; final URL fetched once at end"
+        );
+
+        // Long Type (> PIPELINE_CHUNK_SIZE events) chunks cleanly in strict character order.
+        let _ = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        state.lock().await.promo_value.clear();
+        let long_text = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd"; // 40 chars = 80 events > 64
+        let long_res = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Type {
+                        handle: "@h11:e2".to_owned(),
+                        text: long_text.to_owned(),
+                        submit: false,
+                    }],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(long_res.applied, 1);
+        assert_eq!(state.lock().await.promo_value, long_text);
 
         driver.close().await.unwrap();
         server.abort();
