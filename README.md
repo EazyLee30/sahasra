@@ -63,7 +63,7 @@ By default, `sahasra snapshot` keeps interactive controls and semantic landmarks
 
 For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and system / `SSL_CERT_FILE` CA certificates.
 
-To connect an agent, register `sahasra mcp` (full toolset) or `sahasra mcp --profile core` (lean 11-tool browser profile) as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
+To connect an agent, register `sahasra mcp` (full toolset), `sahasra mcp --profile core` (lean 11-tool browser profile), or the zero-dependency `npx -y @sahasra/mcp --profile core` launcher ([`packages/sahasra-mcp/`](packages/sahasra-mcp/), described by [`server.json`](server.json)) as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
 
 ```sh
 # Lean 11-tool MCP profile

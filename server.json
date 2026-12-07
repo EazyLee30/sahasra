@@ -1,0 +1,105 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.eazylee30/sahasra",
+  "title": "Sahasra (千手)",
+  "description": "Local-first Agent Browser Runtime & Control Plane with Chromium CDP, Eco mode, and DevTools MCP.",
+  "version": "1.3.3",
+  "websiteUrl": "https://github.com/EazyLee30/sahasra",
+  "repository": {
+    "url": "https://github.com/EazyLee30/sahasra",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@sahasra/mcp",
+      "version": "1.3.3",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--profile",
+          "description": "MCP toolset profile: 'full' (25 tools) or 'core' (11 browser-Hand tools, 5.6 KB schema)",
+          "choices": [
+            "full",
+            "core"
+          ],
+          "default": "full",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--enclave-allow",
+          "description": "Optional comma-separated allowlist of Sahasra Enclaves accessible to this MCP session",
+          "placeholder": "default,research",
+          "isRequired": false
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SAHASRA_SOCKET",
+          "description": "Optional path to a running sahasrad Unix Domain Socket",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "SAHASRA_TOKEN",
+          "description": "Optional bearer token when sahasrad runs with --require-rbac",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "SAHASRA_BIN",
+          "description": "Optional explicit path to a pre-installed sahasra CLI executable",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        }
+      ]
+    },
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/eazylee30/sahasra:1.3.3",
+      "runtimeHint": "docker",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--entrypoint",
+          "value": "/usr/local/bin/sahasra"
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "SAHASRA_SOCKET",
+          "description": "Path to the mounted sahasrad Unix Domain Socket inside the container",
+          "default": "/run/sahasra/sahasrad.sock",
+          "format": "filepath",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "SAHASRA_TOKEN",
+          "description": "Optional bearer token when sahasrad enforces RBAC",
+          "format": "string",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

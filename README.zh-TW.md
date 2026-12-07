@@ -63,7 +63,7 @@ sahasra hand close h1
 
 不需 Chromium 進行輕量頁面擷取時，可傳入 `--engine eco`，使用內建的純 Rust HTTP/HTML-to-AXTree 引擎（約 2 MiB，無 JS 虛擬機）或選用的外部 Eco CDP 執行檔（Moli / Obscura / Lightpanda）。所有對外 HTTP 用戶端（`sahasra api`、Eco HTTP、指令碼與 OTA）皆遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 以及系統 / `SSL_CERT_FILE` CA 憑證。
 
-要連接代理程式，可參考 [Claude Code 和 Codex 設定範例](examples/mcp/)，將 `sahasra mcp`（完整工具集）或 `sahasra mcp --profile core`（精簡 11 工具核心瀏覽器設定）註冊為 stdio 伺服器。程式整合見 [TypeScript SDK](sdk/typescript/) 和 [Python SDK](sdk/python/)。
+要連接代理程式，可參考 [Claude Code 和 Codex 設定範例](examples/mcp/)，將 `sahasra mcp`（完整工具集）、`sahasra mcp --profile core`（精簡 11 工具核心瀏覽器設定）或零相依的 `npx -y @sahasra/mcp --profile core` 啟動器（[`packages/sahasra-mcp/`](packages/sahasra-mcp/)，配套官方清單 [`server.json`](server.json)）註冊為 stdio 伺服器。程式整合見 [TypeScript SDK](sdk/typescript/) 和 [Python SDK](sdk/python/)。
 
 ```sh
 # 精簡 11 工具 MCP 核心設定

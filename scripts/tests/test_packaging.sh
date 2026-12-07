@@ -2194,6 +2194,93 @@ assert "--uid 0 --gid 0" in raw, "release.yml must normalize BSD tar archive own
   fi
 }
 
+# ---------------------------------------------------------------------------
+# 16. Official MCP Registry manifest (server.json) & @sahasra/mcp launcher
+# ---------------------------------------------------------------------------
+test_mcp_registry_and_launcher() {
+  printf '\n=== 16. MCP Registry Manifest (server.json) & @sahasra/mcp Launcher ===\n'
+
+  local expected_ver
+  expected_ver="$(read_workspace_version)"
+
+  assert_file_nonempty "MCP Registry manifest" "server.json"
+  assert_file_nonempty "@sahasra/mcp package.json" "packages/sahasra-mcp/package.json"
+  assert_file_nonempty "@sahasra/mcp bin entrypoint" "packages/sahasra-mcp/bin/sahasra-mcp.mjs"
+  assert_file_nonempty "@sahasra/mcp launcher lib" "packages/sahasra-mcp/lib/launcher.mjs"
+  assert_file_nonempty "@sahasra/mcp README" "packages/sahasra-mcp/README.md"
+  assert_file_nonempty "@sahasra/mcp test suite" "packages/sahasra-mcp/test/launcher.test.mjs"
+
+  local bin_path="${REPO_ROOT}/packages/sahasra-mcp/bin/sahasra-mcp.mjs"
+  if [ -x "${bin_path}" ]; then
+    pass "packages/sahasra-mcp/bin/sahasra-mcp.mjs has executable permission"
+  else
+    fail "packages/sahasra-mcp/bin/sahasra-mcp.mjs is not executable"
+  fi
+
+  if python3 -c '
+import json
+import sys
+
+server_path, pkg_path, expected_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(server_path, "r", encoding="utf-8") as fh:
+    srv = json.load(fh)
+with open(pkg_path, "r", encoding="utf-8") as fh:
+    pkg = json.load(fh)
+
+assert srv.get("$schema") == "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json", (
+    "unexpected server.json $schema: %r" % (srv.get("$schema"),)
+)
+assert srv.get("name") == "io.github.eazylee30/sahasra", "unexpected server.json name: %r" % (srv.get("name"),)
+assert srv.get("version") == expected_ver, (
+    "server.json version mismatch: expected %r, got %r" % (expected_ver, srv.get("version"))
+)
+desc = srv.get("description") or ""
+assert 1 <= len(desc) <= 100, "server.json description must be 1..100 chars, got %d" % (len(desc),)
+
+packages = srv.get("packages") or []
+npm_pkgs = [p for p in packages if p.get("registryType") == "npm"]
+oci_pkgs = [p for p in packages if p.get("registryType") == "oci"]
+assert len(npm_pkgs) == 1, "server.json must declare 1 npm package, got %d" % (len(npm_pkgs),)
+assert len(oci_pkgs) == 1, "server.json must declare 1 oci package, got %d" % (len(oci_pkgs),)
+
+npm_pkg = npm_pkgs[0]
+assert npm_pkg.get("identifier") == "@sahasra/mcp", "unexpected npm identifier: %r" % (npm_pkg.get("identifier"),)
+assert npm_pkg.get("version") == expected_ver, "npm package version mismatch: %r" % (npm_pkg.get("version"),)
+assert npm_pkg.get("runtimeHint") == "npx", "npm package runtimeHint must be npx"
+assert (npm_pkg.get("transport") or {}).get("type") == "stdio", "npm package transport must be stdio"
+
+oci_pkg = oci_pkgs[0]
+expected_oci = "ghcr.io/eazylee30/sahasra:%s" % (expected_ver,)
+assert oci_pkg.get("identifier") == expected_oci, (
+    "oci identifier mismatch: expected %r, got %r" % (expected_oci, oci_pkg.get("identifier"))
+)
+assert oci_pkg.get("runtimeHint") == "docker", "oci package runtimeHint must be docker"
+assert (oci_pkg.get("transport") or {}).get("type") == "stdio", "oci package transport must be stdio"
+
+assert pkg.get("name") == "@sahasra/mcp", "unexpected package.json name: %r" % (pkg.get("name"),)
+assert pkg.get("version") == expected_ver, (
+    "packages/sahasra-mcp/package.json version mismatch: expected %r, got %r" % (expected_ver, pkg.get("version"))
+)
+assert pkg.get("mcpName") == srv.get("name"), "package.json mcpName must match server.json name"
+assert (pkg.get("bin") or {}).get("sahasra-mcp") == "./bin/sahasra-mcp.mjs", "unexpected package.json bin"
+assert not pkg.get("dependencies"), "packages/sahasra-mcp must have zero runtime dependencies"
+' "${REPO_ROOT}/server.json" "${REPO_ROOT}/packages/sahasra-mcp/package.json" "${expected_ver}"; then
+    pass "server.json & packages/sahasra-mcp/package.json align on v${expected_ver}, schema, mcpName, npm/oci stdio, and zero runtime deps"
+  else
+    fail "server.json / packages/sahasra-mcp/package.json validation failed"
+  fi
+
+  if command -v node >/dev/null 2>&1; then
+    if node --test "${REPO_ROOT}/packages/sahasra-mcp/test/launcher.test.mjs" >/dev/null 2>&1; then
+      pass "packages/sahasra-mcp Node.js launcher test suite passes"
+    else
+      fail "packages/sahasra-mcp Node.js launcher test suite failed"
+    fi
+  else
+    skip "packages/sahasra-mcp Node.js launcher tests" "node not installed in PATH"
+  fi
+}
+
 main() {
   printf 'Sahasra Packaging & Release Verification Suite\n'
   printf '  Repo root: %s\n\n' "${REPO_ROOT}"
@@ -2213,6 +2300,7 @@ main() {
   test_macos_notarization
   test_release_workflow
   test_local_release_and_ci_quota
+  test_mcp_registry_and_launcher
 
   printf '\n============================================================\n'
   printf 'Packaging Test Summary\n'
