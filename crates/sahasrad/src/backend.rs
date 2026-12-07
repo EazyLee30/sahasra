@@ -9,15 +9,18 @@ use std::pin::Pin;
 use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
-    BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, CreateHandRequest, DaemonEvent,
-    DefaultPolicyHook, EnclaveConfig, EngineMode, EntitlementGate, FleetPlacementDecision,
-    FleetSnapshot, GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse,
-    InteractionMode, LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider,
-    NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction,
-    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, SnapshotMode, SnapshotNode,
+    BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleEntry,
+    ConsoleLogResponse, ConsoleQuery, CreateHandRequest, DaemonEvent, DefaultPolicyHook,
+    EnclaveConfig, EngineMode, EntitlementGate, FleetPlacementDecision, FleetSnapshot,
+    GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse, InteractionMode,
+    LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkEntry,
+    NetworkLogResponse, NetworkQuery, NoopAuditSink, OverflowMode, OverflowScheduler,
+    OverflowTarget, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
+    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
     SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
@@ -61,6 +64,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_SNAPSHOT_HISTORY: usize = 64;
+const MAX_SIMULATED_DEVTOOLS_ENTRIES: usize = 500;
 const MAX_WAIT_ACTION_MS: u64 = 2_000;
 const FULL_ENGINE_ESTIMATED_RAM_MB: u64 = 160;
 const ECO_ENGINE_ESTIMATED_RAM_MB: u64 = 48;
@@ -68,6 +72,25 @@ const RAM_PRESSURE_SOFT_PCT: u64 = 70;
 const RAM_PRESSURE_HARD_PCT: u64 = 90;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
+
+/// Deterministic valid 1x1 RGB PNG returned by simulated `capture_screenshot`.
+const SIMULATED_PNG_1X1_BASE64: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPgF9cCAACJAFEcS6mRAAAAAElFTkSuQmCC";
+
+/// Deterministic valid 1x1 baseline JFIF JPEG returned by simulated `capture_screenshot` when `"jpeg"` is requested.
+const SIMULATED_JPEG_1X1_BASE64: &str = concat!(
+    "/9j/4AAQSkZJRgABAQAASABIAAD/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAEC",
+    "AwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk",
+    "M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJ",
+    "ipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3",
+    "+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEE",
+    "BSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RV",
+    "VldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbH",
+    "yMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIEAgIEBgQEBAYIBgYGBggKCAgICAgK",
+    "DAoKCgoKCgwMDAwMDAwMDg4ODg4OEBAQEBASEhISEhISEhIS/9sAQwEDAwMFBAUIBAQIEw0LDRMTExMTExMT",
+    "ExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMT/90ABAAB/9oADAMBAAIRAxEAPwD8",
+    "W6KKK9088//Z"
+);
 
 const fn default_resume_snapshot() -> bool {
     true
@@ -210,6 +233,24 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         hand_id: &HandId,
         req: SnapshotRequest,
     ) -> BoxFuture<'_, SahasraResult<SnapshotResponse>>;
+
+    fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: ConsoleQuery,
+    ) -> BoxFuture<'_, SahasraResult<ConsoleLogResponse>>;
+
+    fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: NetworkQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkLogResponse>>;
+
+    fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: ScreenshotRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>>;
 
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>>;
 
@@ -492,6 +533,9 @@ struct HandRecord {
     cookies: Vec<CookieRecord>,
     local_storage: BTreeMap<String, String>,
     hibernated_checkpoint: Option<StorageSnapshot>,
+    console_logs: VecDeque<ConsoleEntry>,
+    network_logs: VecDeque<NetworkEntry>,
+    next_network_req_seq: u64,
 }
 
 impl HandRecord {
@@ -530,7 +574,7 @@ impl HandRecord {
             engine,
             interaction_mode: params.interaction_mode,
             state,
-            url: params.url,
+            url: params.url.clone(),
             title: summary_title,
             rss_mb,
             pid: Some(params.pid),
@@ -539,7 +583,7 @@ impl HandRecord {
             updated_at: now,
         };
 
-        Self {
+        let mut record = Self {
             summary,
             url_history: vec![effective_url],
             history_index: 0,
@@ -554,7 +598,51 @@ impl HandRecord {
             cookies: Vec::new(),
             local_storage: BTreeMap::new(),
             hibernated_checkpoint: None,
+            console_logs: VecDeque::new(),
+            network_logs: VecDeque::new(),
+            next_network_req_seq: 0,
+        };
+        if let Some(initial_url) = params.url.as_deref()
+            && !initial_url.eq_ignore_ascii_case("about:blank")
+        {
+            record.record_simulated_navigation_network(initial_url);
         }
+        record
+    }
+
+    fn allocate_network_request_id(&mut self) -> String {
+        self.next_network_req_seq = self.next_network_req_seq.saturating_add(1);
+        format!("req-{}", self.next_network_req_seq)
+    }
+
+    fn push_console_entry(&mut self, entry: ConsoleEntry) {
+        while self.console_logs.len() >= MAX_SIMULATED_DEVTOOLS_ENTRIES {
+            self.console_logs.pop_front();
+        }
+        self.console_logs.push_back(entry);
+    }
+
+    fn push_network_entry(&mut self, entry: NetworkEntry) {
+        while self.network_logs.len() >= MAX_SIMULATED_DEVTOOLS_ENTRIES {
+            self.network_logs.pop_front();
+        }
+        self.network_logs.push_back(entry);
+    }
+
+    fn record_simulated_navigation_network(&mut self, url: &str) {
+        let request_id = self.allocate_network_request_id();
+        self.push_network_entry(NetworkEntry {
+            request_id,
+            method: "GET".to_owned(),
+            url: url.to_owned(),
+            status: Some(200),
+            mime_type: Some("text/html".to_owned()),
+            resource_type: Some("Document".to_owned()),
+            duration_ms: Some(12),
+            failed: false,
+            error_text: None,
+            timestamp_ms: current_timestamp_ms(),
+        });
     }
 
     fn effective_url(&self) -> String {
@@ -662,7 +750,58 @@ impl HandRecord {
         self.summary.url = Some(target_url.clone());
         self.summary.title = Some(title.clone());
         self.refresh_page_nodes(&target_url, &title);
+        self.record_simulated_navigation_network(&target_url);
         (target_url, title)
+    }
+
+    fn apply_eval_action(&mut self, expression: &str) -> SahasraResult<Option<DaemonEvent>> {
+        let trimmed = expression.trim();
+        if trimmed.is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "eval action requires a non-empty expression".to_owned(),
+            ));
+        }
+        let result = match trimmed {
+            "document.title" => self.effective_title(),
+            "window.location.href" | "location.href" => self.effective_url(),
+            other => format!("eval:{other}"),
+        };
+        let (level, text) = parse_simulated_eval_console(trimmed, &result);
+        self.push_console_entry(ConsoleEntry {
+            level,
+            text,
+            timestamp_ms: current_timestamp_ms(),
+            url: Some(self.effective_url()),
+            line: Some(1),
+        });
+        self.upsert_status_node(result);
+        Ok(None)
+    }
+
+    fn apply_handle_cursor_action(
+        &mut self,
+        handle: &str,
+        status: String,
+        new_value: Option<String>,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> SahasraResult<Option<DaemonEvent>> {
+        let idx = self.find_node_index_or_log_error(handle)?;
+        let label = self.nodes[idx].name.clone();
+        if let Some(val) = new_value {
+            self.nodes[idx].value = Some(val);
+        }
+        if !status.is_empty() {
+            self.upsert_status_node(status);
+        }
+        Ok(Some(cursor_event(
+            &self.summary.hand_id,
+            actor,
+            idx,
+            Some(handle.to_owned()),
+            Some(label),
+            now,
+        )))
     }
 
     fn apply_single_action(
@@ -683,37 +822,19 @@ impl HandRecord {
                 Ok(None)
             }
             ActKind::Click { handle } => {
-                let idx = self.find_node_index(handle)?;
-                let label = self.nodes[idx].name.clone();
-                self.upsert_status_node(format!("click:{handle}"));
-                Ok(Some(cursor_event(
-                    &self.summary.hand_id,
-                    actor,
-                    idx,
-                    Some(handle.clone()),
-                    Some(label),
-                    now,
-                )))
+                self.apply_handle_cursor_action(handle, format!("click:{handle}"), None, actor, now)
             }
             ActKind::Type {
                 handle,
                 text,
                 submit,
             } => {
-                let idx = self.find_node_index(handle)?;
-                let label = self.nodes[idx].name.clone();
-                self.nodes[idx].value = Some(text.clone());
-                if *submit {
-                    self.upsert_status_node(format!("type+submit:{handle}"));
-                }
-                Ok(Some(cursor_event(
-                    &self.summary.hand_id,
-                    actor,
-                    idx,
-                    Some(handle.clone()),
-                    Some(label),
-                    now,
-                )))
+                let status = if *submit {
+                    format!("type+submit:{handle}")
+                } else {
+                    String::new()
+                };
+                self.apply_handle_cursor_action(handle, status, Some(text.clone()), actor, now)
             }
             ActKind::Key { key } => {
                 let trimmed = key.trim();
@@ -722,13 +843,14 @@ impl HandRecord {
                         "key action requires a non-empty key name".to_owned(),
                     ));
                 }
-                self.upsert_status_node(format!("key:{trimmed}"));
+                let label = format!("key:{trimmed}");
+                self.upsert_status_node(label.clone());
                 Ok(Some(cursor_event(
                     &self.summary.hand_id,
                     actor,
                     0,
                     None,
-                    Some(format!("key:{trimmed}")),
+                    Some(label),
                     now,
                 )))
             }
@@ -736,46 +858,65 @@ impl HandRecord {
                 self.upsert_status_node(format!("wait:{ms}ms"));
                 Ok(None)
             }
-            ActKind::Eval { expression } => {
-                let trimmed = expression.trim();
-                if trimmed.is_empty() {
-                    return Err(SahasraError::InvalidConfig(
-                        "eval action requires a non-empty expression".to_owned(),
-                    ));
-                }
-                let result = match trimmed {
-                    "document.title" => self.effective_title(),
-                    "window.location.href" | "location.href" => self.effective_url(),
-                    other => format!("eval:{other}"),
-                };
-                self.upsert_status_node(result);
-                Ok(None)
-            }
+            ActKind::Eval { expression } => self.apply_eval_action(expression),
             ActKind::Hover { handle } => {
-                self.upsert_status_node(format!("hover:{handle}"));
-                Ok(None)
+                self.apply_handle_cursor_action(handle, format!("hover:{handle}"), None, actor, now)
             }
-            ActKind::Select { handle, value } => {
-                self.upsert_status_node(format!("select:{handle}={value}"));
-                Ok(None)
-            }
+            ActKind::Select { handle, value } => self.apply_handle_cursor_action(
+                handle,
+                format!("select:{handle}={value}"),
+                Some(value.clone()),
+                actor,
+                now,
+            ),
             ActKind::Scroll {
-                delta_x, delta_y, ..
+                handle,
+                delta_x,
+                delta_y,
             } => {
-                self.upsert_status_node(format!("scroll:{delta_x},{delta_y}"));
-                Ok(None)
+                let (idx, target_handle) = if let Some(h) = handle {
+                    (self.find_node_index_or_log_error(h)?, Some(h.clone()))
+                } else {
+                    (0, None)
+                };
+                let label = format!("scroll:{delta_x},{delta_y}");
+                self.upsert_status_node(label.clone());
+                Ok(Some(cursor_event(
+                    &self.summary.hand_id,
+                    actor,
+                    idx,
+                    target_handle,
+                    Some(label),
+                    now,
+                )))
             }
             ActKind::WaitForText { text, .. } => {
-                self.upsert_status_node(format!("wait_for_text:{text}"));
+                self.upsert_status_node(format!("wait_for_text:{}", text.trim()));
                 Ok(None)
             }
             ActKind::WaitForUrl { pattern, .. } => {
-                self.upsert_status_node(format!("wait_for_url:{pattern}"));
+                self.upsert_status_node(format!("wait_for_url:{}", pattern.trim()));
                 Ok(None)
             }
             ActKind::WaitForSelector { selector, .. } => {
-                self.upsert_status_node(format!("wait_for_selector:{selector}"));
+                self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
                 Ok(None)
+            }
+        }
+    }
+
+    fn find_node_index_or_log_error(&mut self, handle: &str) -> SahasraResult<usize> {
+        match self.find_node_index(handle) {
+            Ok(idx) => Ok(idx),
+            Err(err) => {
+                self.push_console_entry(ConsoleEntry {
+                    level: "error".to_owned(),
+                    text: err.to_string(),
+                    timestamp_ms: current_timestamp_ms(),
+                    url: Some(self.effective_url()),
+                    line: None,
+                });
+                Err(err)
             }
         }
     }
@@ -1602,15 +1743,293 @@ impl LocalDaemonBackend {
         exchange: RecordedHttpExchange,
     ) -> SahasraResult<bool> {
         let mut store = self.store.write().await;
-        if !store.hands.contains_key(hand_id) {
-            return Err(SahasraError::HandNotFound(hand_id.to_string()));
-        }
-        let Some(recording) = store.recordings.get_mut(hand_id) else {
+        let canonical_id = resolve_hand_id_in_store(&store, hand_id)?;
+        let Some(recording) = store.recordings.get_mut(&canonical_id) else {
             return Err(SahasraError::InvalidConfig(format!(
-                "hand `{hand_id}` is not currently recording"
+                "hand `{canonical_id}` is not currently recording"
             )));
         };
         Ok(recording.push_exchange(exchange))
+    }
+
+    /// Appends a deterministic simulated [`ConsoleEntry`] to `hand_id` for testing or diagnostics.
+    pub async fn push_simulated_console_entry(
+        &self,
+        hand_id: &HandId,
+        entry: ConsoleEntry,
+    ) -> SahasraResult<()> {
+        let mut store = self.store.write().await;
+        let canonical_id = resolve_hand_id_in_store(&store, hand_id)?;
+        let hand = store
+            .hands
+            .get_mut(&canonical_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+        hand.push_console_entry(entry);
+        Ok(())
+    }
+
+    /// Appends a deterministic simulated [`NetworkEntry`] to `hand_id` for testing or diagnostics.
+    pub async fn push_simulated_network_entry(
+        &self,
+        hand_id: &HandId,
+        entry: NetworkEntry,
+    ) -> SahasraResult<()> {
+        let mut store = self.store.write().await;
+        let canonical_id = resolve_hand_id_in_store(&store, hand_id)?;
+        let hand = store
+            .hands
+            .get_mut(&canonical_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+        hand.push_network_entry(entry);
+        Ok(())
+    }
+
+    async fn record_blocked_simulated_network(
+        &self,
+        hand_id: &HandId,
+        url: &str,
+        err_text: String,
+    ) {
+        let mut store = self.store.write().await;
+        if let Some(hand) = store.hands.get_mut(hand_id) {
+            let request_id = hand.allocate_network_request_id();
+            hand.push_network_entry(NetworkEntry {
+                request_id,
+                method: "GET".to_owned(),
+                url: url.to_owned(),
+                status: None,
+                mime_type: None,
+                resource_type: Some("Document".to_owned()),
+                duration_ms: Some(1),
+                failed: true,
+                error_text: Some(err_text),
+                timestamp_ms: current_timestamp_ms(),
+            });
+        }
+    }
+
+    async fn console_logs_inner(
+        &self,
+        hand_id: HandId,
+        query: ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let mut store = self.store.write().await;
+        let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+        let hand = store
+            .hands
+            .get_mut(&canonical_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+        require_inspectable_state(hand.summary.state)?;
+
+        let total_captured = hand.console_logs.len();
+        let wanted_level = query
+            .level
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(normalize_console_level);
+        let mut entries: Vec<ConsoleEntry> = hand
+            .console_logs
+            .iter()
+            .filter(|entry| {
+                wanted_level.as_deref().is_none_or(|expected| {
+                    normalize_console_level(&entry.level).as_str() == expected
+                })
+            })
+            .cloned()
+            .collect();
+        if let Some(limit) = query.limit
+            && entries.len() > limit
+        {
+            let drop_count = entries.len() - limit;
+            entries.drain(..drop_count);
+        }
+        if query.clear {
+            hand.console_logs.clear();
+        }
+        let enclave = hand.summary.enclave.clone();
+        drop(store);
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave,
+            actor = %auth.principal,
+            returned = entries.len(),
+            total_captured,
+            clear = query.clear,
+            "read simulated hand console logs"
+        );
+        Ok(ConsoleLogResponse {
+            hand_id: canonical_id,
+            entries,
+            total_captured,
+        })
+    }
+
+    async fn network_logs_inner(
+        &self,
+        hand_id: HandId,
+        query: NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let mut store = self.store.write().await;
+        let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+        let hand = store
+            .hands
+            .get_mut(&canonical_id)
+            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+        require_inspectable_state(hand.summary.state)?;
+
+        let total_captured = hand.network_logs.len();
+        let url_needle = query.url_contains.as_deref().filter(|s| !s.is_empty());
+        let mut entries: Vec<NetworkEntry> = hand
+            .network_logs
+            .iter()
+            .filter(|entry| {
+                if query.failed_only && !entry.failed {
+                    return false;
+                }
+                if let Some(min_status) = query.status_min
+                    && entry.status.is_none_or(|status| status < min_status)
+                {
+                    return false;
+                }
+                if let Some(needle) = url_needle
+                    && !entry.url.contains(needle)
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        if let Some(limit) = query.limit
+            && entries.len() > limit
+        {
+            let drop_count = entries.len() - limit;
+            entries.drain(..drop_count);
+        }
+        if query.clear {
+            hand.network_logs.clear();
+        }
+        let enclave = hand.summary.enclave.clone();
+        drop(store);
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave,
+            actor = %auth.principal,
+            returned = entries.len(),
+            total_captured,
+            clear = query.clear,
+            "read simulated hand network logs"
+        );
+        Ok(NetworkLogResponse {
+            hand_id: canonical_id,
+            entries,
+            total_captured,
+        })
+    }
+
+    async fn capture_screenshot_inner(
+        &self,
+        hand_id: HandId,
+        req: ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let normalized = normalize_simulated_screenshot_request(req)?;
+        let (canonical_id, enclave_name) = {
+            let store = self.store.read().await;
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+            let hand = store
+                .hands
+                .get(&canonical_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            require_inspectable_state(hand.summary.state)?;
+            (canonical_id, hand.summary.enclave.clone())
+        };
+
+        let (format, mime_type, data_b64) = if normalized.format == "jpeg" {
+            ("jpeg", "image/jpeg", SIMULATED_JPEG_1X1_BASE64)
+        } else {
+            ("png", "image/png", SIMULATED_PNG_1X1_BASE64)
+        };
+        let byte_len = base64::engine::general_purpose::STANDARD
+            .decode(data_b64)
+            .map_or(0, |bytes| bytes.len());
+
+        let response = ScreenshotResponse {
+            hand_id: canonical_id.clone(),
+            format: format.to_owned(),
+            mime_type: mime_type.to_owned(),
+            width: 1,
+            height: 1,
+            byte_len,
+            data_b64: data_b64.to_owned(),
+        };
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(canonical_id.clone()),
+            &auth.principal,
+            "hand.screenshot",
+            "ok",
+            serde_json::json!({
+                "format": response.format,
+                "mime_type": response.mime_type,
+                "width": response.width,
+                "height": response.height,
+                "byte_len": response.byte_len,
+                "full_page": normalized.full_page,
+                "selector": normalized.selector,
+            }),
+        ))
+        .await?;
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            format = %response.format,
+            byte_len = response.byte_len,
+            "captured simulated hand screenshot"
+        );
+        Ok(response)
+    }
+
+    async fn enforce_navigate_url_policy(
+        &self,
+        auth: &AuthContext,
+        enclave_name: &str,
+        canonical_id: &HandId,
+        url: &str,
+    ) -> SahasraResult<()> {
+        let enclave_cfg = self.net_guard.resolve_enclave(enclave_name).await;
+        let _ = self
+            .policy_hook
+            .enforce(
+                auth,
+                CallerSource::HumanLocal,
+                &enclave_cfg,
+                &PolicyAction::Navigate {
+                    url: url.to_owned(),
+                },
+            )
+            .await?;
+        if let Err(err) = self
+            .enforce_network_url(
+                enclave_name,
+                url,
+                Some(canonical_id.clone()),
+                &auth.principal,
+            )
+            .await
+        {
+            self.record_blocked_simulated_network(canonical_id, url, err.to_string())
+                .await;
+            return Err(err);
+        }
+        Ok(())
     }
 
     async fn navigate_inner(
@@ -1620,32 +2039,27 @@ impl LocalDaemonBackend {
     ) -> SahasraResult<NavigateResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
         let goto_url = resolve_goto_url(&req)?;
-        let enclave_name = self.require_running_hand_enclave(&hand_id).await?;
+        let (canonical_id, enclave_name) = {
+            let store = self.store.read().await;
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+            let hand = require_running_hand(&store, &canonical_id)?;
+            (canonical_id, hand.summary.enclave.clone())
+        };
 
         if let Some(ref url) = goto_url {
-            let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
-            let _ = self
-                .policy_hook
-                .enforce(
-                    &auth,
-                    CallerSource::HumanLocal,
-                    &enclave_cfg,
-                    &PolicyAction::Navigate { url: url.clone() },
-                )
-                .await?;
-            self.enforce_network_url(&enclave_name, url, Some(hand_id.clone()), &auth.principal)
+            self.enforce_navigate_url_policy(&auth, &enclave_name, &canonical_id, url)
                 .await?;
         }
 
         let (summary, url, title) = {
             let mut store = self.store.write().await;
-            let hand = require_running_hand_mut(&mut store, &hand_id)?;
+            let hand = require_running_hand_mut(&mut store, &canonical_id)?;
             let (url, title) = hand.apply_navigation(req.action, goto_url);
             hand.summary.snapshot_rev = hand.summary.snapshot_rev.saturating_add(1);
             hand.summary.updated_at = Utc::now();
             hand.push_snapshot_revision(url.clone(), title.clone());
             let summary = hand.summary.clone();
-            if let Some(recording) = store.recordings.get_mut(&hand_id) {
+            if let Some(recording) = store.recordings.get_mut(&canonical_id) {
                 let _ = recording.push_exchange(RecordedHttpExchange {
                     seq: 0,
                     method: "GET".to_owned(),
@@ -1666,7 +2080,7 @@ impl LocalDaemonBackend {
         let snapshot_rev = summary.snapshot_rev;
 
         self.emit_event(DaemonEvent::HandStateChanged {
-            hand_id: hand_id.clone(),
+            hand_id: canonical_id.clone(),
             from: HandState::Running,
             to: HandState::Running,
             interaction_mode: summary.interaction_mode,
@@ -1690,7 +2104,7 @@ impl LocalDaemonBackend {
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
-            Some(hand_id.clone()),
+            Some(canonical_id.clone()),
             &auth.principal,
             "hand.navigate",
             "ok",
@@ -1704,7 +2118,7 @@ impl LocalDaemonBackend {
         .await?;
 
         Ok(NavigateResponse {
-            hand_id,
+            hand_id: canonical_id,
             url,
             title,
             snapshot_rev,
@@ -1713,10 +2127,15 @@ impl LocalDaemonBackend {
 
     async fn act_inner(&self, hand_id: HandId, req: ActRequest) -> SahasraResult<ActResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
-        let (enclave_name, current_url) = {
+        let (canonical_id, enclave_name, current_url) = {
             let store = self.store.read().await;
-            let hand = require_running_hand(&store, &hand_id)?;
-            (hand.summary.enclave.clone(), hand.summary.url.clone())
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+            let hand = require_running_hand(&store, &canonical_id)?;
+            (
+                canonical_id,
+                hand.summary.enclave.clone(),
+                hand.summary.url.clone(),
+            )
         };
 
         if req.actions.is_empty() {
@@ -1724,6 +2143,7 @@ impl LocalDaemonBackend {
                 "act request must contain at least one action".to_owned(),
             ));
         }
+        validate_act_actions(&req.actions)?;
 
         let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         self.enforce_action_policies(&auth, &enclave_cfg, current_url, &req.actions)
@@ -1732,30 +2152,31 @@ impl LocalDaemonBackend {
         for action in &req.actions {
             if let ActKind::Navigate { url } = action {
                 let trimmed = url.trim();
-                if trimmed.is_empty() {
-                    return Err(SahasraError::InvalidConfig(
-                        "navigate action requires a non-empty url".to_owned(),
-                    ));
+                if let Err(err) = self
+                    .enforce_network_url(
+                        &enclave_name,
+                        trimmed,
+                        Some(canonical_id.clone()),
+                        &auth.principal,
+                    )
+                    .await
+                {
+                    self.record_blocked_simulated_network(&canonical_id, trimmed, err.to_string())
+                        .await;
+                    return Err(err);
                 }
-                self.enforce_network_url(
-                    &enclave_name,
-                    trimmed,
-                    Some(hand_id.clone()),
-                    &auth.principal,
-                )
-                .await?;
             }
         }
 
         let (applied, eval_results) = self
-            .execute_simulated_act_batch(&hand_id, &auth.principal, &req.actions)
+            .execute_simulated_act_batch(&canonical_id, &auth.principal, &req.actions)
             .await?;
 
         let (summary, url) = {
             let mut store = self.store.write().await;
             let hand = store
                 .hands
-                .get_mut(&hand_id)
+                .get_mut(&canonical_id)
                 .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
             hand.summary.snapshot_rev = hand.summary.snapshot_rev.saturating_add(1);
             hand.summary.updated_at = Utc::now();
@@ -1780,7 +2201,7 @@ impl LocalDaemonBackend {
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
-            Some(hand_id.clone()),
+            Some(canonical_id.clone()),
             &auth.principal,
             "hand.act",
             "ok",
@@ -1793,7 +2214,7 @@ impl LocalDaemonBackend {
         .await?;
 
         Ok(ActResponse {
-            hand_id,
+            hand_id: canonical_id,
             applied,
             url,
             snapshot_rev,
@@ -3480,12 +3901,6 @@ impl LocalDaemonBackend {
             dry_run: false,
         })
     }
-
-    async fn require_running_hand_enclave(&self, hand_id: &HandId) -> SahasraResult<String> {
-        let store = self.store.read().await;
-        let hand = require_running_hand(&store, hand_id)?;
-        Ok(hand.summary.enclave.clone())
-    }
 }
 
 impl ControlPlaneBackend for LocalDaemonBackend {
@@ -3562,9 +3977,10 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         let hand_id = hand_id.clone();
         Box::pin(async move {
             let store = self.store.read().await;
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
             store
                 .hands
-                .get(&hand_id)
+                .get(&canonical_id)
                 .map(|hand| hand.summary.clone())
                 .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))
         })
@@ -3645,10 +4061,15 @@ impl ControlPlaneBackend for LocalDaemonBackend {
     ) -> BoxFuture<'_, SahasraResult<SnapshotResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
+            let selector = normalize_optional_selector(req.selector.as_deref(), "snapshot")?;
+            let mut normalized_req = req;
+            normalized_req.selector = selector;
+
             let mut store = self.store.write().await;
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
             let hand = store
                 .hands
-                .get_mut(&hand_id)
+                .get_mut(&canonical_id)
                 .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
             if !hand.summary.state.is_live() {
                 return Err(SahasraError::InvalidStateTransition {
@@ -3657,8 +4078,35 @@ impl ControlPlaneBackend for LocalDaemonBackend {
                 });
             }
 
-            Ok(build_snapshot_response(hand, &req))
+            Ok(build_snapshot_response(hand, &normalized_req))
         })
+    }
+
+    fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: ConsoleQuery,
+    ) -> BoxFuture<'_, SahasraResult<ConsoleLogResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.console_logs_inner(hand_id, query))
+    }
+
+    fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: NetworkQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkLogResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.network_logs_inner(hand_id, query))
+    }
+
+    fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: ScreenshotRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.capture_screenshot_inner(hand_id, req))
     }
 
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>> {
@@ -4418,6 +4866,191 @@ fn resolve_goto_url(req: &NavigateRequest) -> SahasraResult<Option<String>> {
     }
 }
 
+fn resolve_hand_id_in_store(store: &DaemonStore, raw_id: &HandId) -> SahasraResult<HandId> {
+    if store.hands.contains_key(raw_id) {
+        return Ok(raw_id.clone());
+    }
+    let needle = raw_id.as_str().trim();
+    if needle.is_empty() {
+        return Err(SahasraError::HandNotFound(raw_id.to_string()));
+    }
+    let mut matches = store
+        .hands
+        .values()
+        .filter(|hand| hand.summary.state != HandState::Closed && hand.summary.name == needle);
+    if let Some(first) = matches.next() {
+        if matches.next().is_none() {
+            return Ok(first.summary.hand_id.clone());
+        }
+        return Err(SahasraError::InvalidConfig(format!(
+            "ambiguous hand name `{needle}`; specify exact hand_id"
+        )));
+    }
+    Err(SahasraError::HandNotFound(raw_id.to_string()))
+}
+
+fn require_inspectable_state(state: HandState) -> SahasraResult<()> {
+    if !matches!(state, HandState::Running | HandState::Paused) {
+        return Err(SahasraError::InvalidStateTransition {
+            from: state,
+            to: HandState::Running,
+        });
+    }
+    Ok(())
+}
+
+fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
+    for action in actions {
+        match action {
+            ActKind::Navigate { url } if url.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "navigate action requires a non-empty url".to_owned(),
+                ));
+            }
+            ActKind::Key { key } if key.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "key action requires a non-empty key name".to_owned(),
+                ));
+            }
+            ActKind::Eval { expression } if expression.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "eval action requires a non-empty expression".to_owned(),
+                ));
+            }
+            ActKind::Hover { handle } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "hover action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Select { handle, .. } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "select action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Select { value, .. } if value.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "select action requires a non-empty value".to_owned(),
+                ));
+            }
+            ActKind::Scroll {
+                handle: Some(handle),
+                ..
+            } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "scroll action handle must not be empty when provided".to_owned(),
+                ));
+            }
+            ActKind::WaitForText { text, .. } if text.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_text action requires non-empty text".to_owned(),
+                ));
+            }
+            ActKind::WaitForUrl { pattern, .. } if pattern.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_url action requires a non-empty pattern".to_owned(),
+                ));
+            }
+            ActKind::WaitForSelector { selector, .. } if selector.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_selector action requires a non-empty selector".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn normalize_optional_selector(
+    selector: Option<&str>,
+    context: &str,
+) -> SahasraResult<Option<String>> {
+    let Some(raw) = selector else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "{context} selector must not be empty when provided"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_simulated_screenshot_request(
+    mut req: ScreenshotRequest,
+) -> SahasraResult<ScreenshotRequest> {
+    let fmt = req.format.trim().to_ascii_lowercase();
+    req.format = match fmt.as_str() {
+        "" | "png" => "png".to_owned(),
+        "jpeg" | "jpg" => "jpeg".to_owned(),
+        other => {
+            return Err(SahasraError::InvalidConfig(format!(
+                "unsupported screenshot format `{other}`; expected `png` or `jpeg`"
+            )));
+        }
+    };
+    if let Some(quality) = req.quality
+        && quality > 100
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "screenshot quality must be within 0..=100 (got {quality})"
+        )));
+    }
+    req.selector = normalize_optional_selector(req.selector.as_deref(), "screenshot")?;
+    Ok(req)
+}
+
+fn normalize_console_level(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "warn" | "warning" => "warning".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn strip_console_call_arg(trimmed: &str, prefix: &str) -> Option<String> {
+    let rest = trimmed.strip_prefix(prefix)?.trim();
+    let inner = rest
+        .strip_suffix(");")
+        .or_else(|| rest.strip_suffix(')'))?
+        .trim();
+    let unquoted = inner
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .or_else(|| inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+        .unwrap_or(inner);
+    Some(unquoted.to_owned())
+}
+
+fn parse_simulated_eval_console(trimmed: &str, fallback_result: &str) -> (String, String) {
+    if let Some(msg) = strip_console_call_arg(trimmed, "console.error(") {
+        return ("error".to_owned(), msg);
+    }
+    if let Some(msg) = strip_console_call_arg(trimmed, "console.warn(") {
+        return ("warning".to_owned(), msg);
+    }
+    if let Some(msg) = strip_console_call_arg(trimmed, "console.info(") {
+        return ("info".to_owned(), msg);
+    }
+    if let Some(msg) = strip_console_call_arg(trimmed, "console.debug(") {
+        return ("debug".to_owned(), msg);
+    }
+    if let Some(msg) = strip_console_call_arg(trimmed, "console.log(") {
+        return ("log".to_owned(), msg);
+    }
+    if trimmed.starts_with("throw ") {
+        return ("error".to_owned(), trimmed.to_owned());
+    }
+    (
+        "log".to_owned(),
+        format!("eval:{trimmed} => {fallback_result}"),
+    )
+}
+
+fn current_timestamp_ms() -> u64 {
+    u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
+}
+
 fn require_running_hand<'a>(
     store: &'a DaemonStore,
     hand_id: &HandId,
@@ -4551,24 +5184,66 @@ fn format_snapshot_node(node: &SnapshotNode) -> String {
     out
 }
 
+fn node_matches_simulated_selector(node: &SnapshotNode, selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.starts_with('@') {
+        return node.handle == trimmed;
+    }
+    let needle = trimmed.trim_start_matches(['#', '.']).to_ascii_lowercase();
+    let role = node.role.to_ascii_lowercase();
+    let name = node.name.to_ascii_lowercase();
+    let tag_match = match needle.as_str() {
+        "button" => role == "button",
+        "input" | "textarea" => role == "textbox" || role == "searchbox",
+        "a" => role == "link",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => role == "heading",
+        _ => false,
+    };
+    tag_match || role.contains(&needle) || name.contains(&needle)
+}
+
+fn filter_simulated_nodes(nodes: &[SnapshotNode], selector: Option<&str>) -> Vec<SnapshotNode> {
+    let Some(sel) = selector.map(str::trim).filter(|s| !s.is_empty()) else {
+        return nodes.to_vec();
+    };
+    nodes
+        .iter()
+        .filter(|node| node_matches_simulated_selector(node, sel))
+        .cloned()
+        .collect()
+}
+
 fn build_snapshot_response(hand: &mut HandRecord, req: &SnapshotRequest) -> SnapshotResponse {
     match req.mode {
-        SnapshotMode::Full => build_full_snapshot(hand, req.max_nodes),
-        SnapshotMode::Diff => build_diff_snapshot(hand, req.since_rev, req.max_nodes),
+        SnapshotMode::Full => build_full_snapshot(hand, req.max_nodes, req.selector.as_deref()),
+        SnapshotMode::Diff => {
+            build_diff_snapshot(hand, req.since_rev, req.max_nodes, req.selector.as_deref())
+        }
     }
 }
 
-fn build_full_snapshot(hand: &mut HandRecord, max_nodes: Option<usize>) -> SnapshotResponse {
+fn build_full_snapshot(
+    hand: &mut HandRecord,
+    max_nodes: Option<usize>,
+    selector: Option<&str>,
+) -> SnapshotResponse {
     let hand_id = hand.summary.hand_id.clone();
     let rev = hand.summary.snapshot_rev;
     let url = hand.effective_url();
     let title = hand.effective_title();
 
-    let mut nodes = hand.nodes.clone();
+    let mut nodes = filter_simulated_nodes(&hand.nodes, selector);
     if let Some(limit) = max_nodes {
         nodes.truncate(limit);
     }
-    let mut text = format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]");
+    let mut text = if let Some(sel) = selector {
+        format!("[hand={hand_id} rev={rev} url={url:?} title={title:?} selector={sel:?}]")
+    } else {
+        format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]")
+    };
     for node in &nodes {
         text.push('\n');
         text.push_str(&format_snapshot_node(node));
@@ -4592,6 +5267,7 @@ fn build_diff_snapshot(
     hand: &mut HandRecord,
     since_rev: Option<u64>,
     max_nodes: Option<usize>,
+    selector: Option<&str>,
 ) -> SnapshotResponse {
     let hand_id = hand.summary.hand_id.clone();
     let rev = hand.summary.snapshot_rev;
@@ -4623,14 +5299,20 @@ fn build_diff_snapshot(
     });
     hand.last_observed_rev = Some(rev);
 
-    if let Some(prev) = maybe_prev {
-        diff_against_revision(&hand_id, rev, url, title, &hand.nodes, &prev, max_nodes)
+    let scoped_current = filter_simulated_nodes(&hand.nodes, selector);
+    if let Some(mut prev) = maybe_prev {
+        prev.nodes = filter_simulated_nodes(&prev.nodes, selector);
+        diff_against_revision(&hand_id, rev, url, title, &scoped_current, &prev, max_nodes)
     } else {
-        let mut nodes = hand.nodes.clone();
+        let mut nodes = scoped_current;
         if let Some(limit) = max_nodes {
             nodes.truncate(limit);
         }
-        let mut text = format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]");
+        let mut text = if let Some(sel) = selector {
+            format!("[hand={hand_id} rev={rev} url={url:?} title={title:?} selector={sel:?}]")
+        } else {
+            format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]")
+        };
         for node in &nodes {
             let _ = write!(text, "\n+ {}", format_snapshot_node(node));
         }

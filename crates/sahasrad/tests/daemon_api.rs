@@ -4,23 +4,28 @@
 //! 3. Live RFC 6455 WebSocket `/v1/events` stream over loopback TCP
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::http::{Method, Request, StatusCode, header};
+use base64::Engine as _;
 use chrono::Utc;
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::TokioIo;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, AuditRecord, CommercialFeature,
-    CreateHandRequest, DaemonEvent, Edition, EngineMode, EntitlementGate, ErrorCode, GlobalConfig,
-    HandId, HandState, HandSummary, HealthResponse, InteractionMode, LicenseClaims,
-    LicenseStatusResponse, OverflowMode, SnapshotMode, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
+    ConsoleLogResponse, CreateHandRequest, DaemonEvent, Edition, EnclaveConfig, EngineMode,
+    EntitlementGate, ErrorCode, GlobalConfig, HandId, HandState, HandSummary, HealthResponse,
+    InteractionMode, LicenseClaims, LicenseStatusResponse, NetworkEntry, NetworkLogResponse,
+    OverflowMode, RbacRole, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotRequest,
+    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskSpec, SwarmTaskState,
+    TakeoverRequest,
 };
 use sahasrad::{
-    AppState, LocalDaemonBackend, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
+    AppState, ControlPlaneBackend, HibernateRequest, HibernateResponse, LocalDaemonBackend,
+    MintTokenRequest, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
     ResumeResponse, TakeoverResponse, build_router,
 };
 use serde::Serialize;
@@ -1324,5 +1329,696 @@ async fn create_hand_rejects_duplicate_active_name_and_allows_reuse_after_close(
     let reused = unwrap_ok_data(reuse_env, "reused POST /v1/hands")?;
     assert_ne!(reused.hand_id, first.hand_id);
     assert_eq!(reused.name, "unique-worker");
+    Ok(())
+}
+
+async fn send_authed<Resp: DeserializeOwned>(
+    router: &Router,
+    method: Method,
+    uri: &str,
+    json_body: Option<&str>,
+    token: Option<&str>,
+) -> TestResult<(StatusCode, ApiEnvelope<Resp>)> {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let body = if let Some(text) = json_body {
+        builder = builder.header(header::CONTENT_TYPE, "application/json");
+        Body::from(text.to_owned())
+    } else {
+        Body::empty()
+    };
+    let response = router.clone().oneshot(builder.body(body)?).await?;
+    let status = response.status();
+    let bytes = response.into_body().collect().await?.to_bytes();
+    let envelope: ApiEnvelope<Resp> = serde_json::from_slice(&bytes)?;
+    Ok((status, envelope))
+}
+
+async fn seed_devtools_fixture() -> TestResult<(Router, HandSummary)> {
+    let backend = Arc::new(LocalDaemonBackend::new(
+        GlobalConfig::default(),
+        "/tmp/sahasrad-devtools.sock",
+    ));
+    let router = build_router(AppState::new(
+        Arc::clone(&backend) as Arc<dyn ControlPlaneBackend>
+    ));
+
+    let (status, created_env) = create_hand(
+        &router,
+        "inspector",
+        "default",
+        Some("https://example.com/start"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let hand = unwrap_ok_data(created_env, "create inspector hand")?;
+
+    let _ = navigate_hand(
+        &router,
+        "h1",
+        NavigateAction::Goto,
+        Some("https://api.example.com/v1/items"),
+    )
+    .await?;
+
+    let eval_batch = ActRequest {
+        actions: vec![
+            ActKind::Eval {
+                expression: "console.log('boot complete')".to_owned(),
+            },
+            ActKind::Eval {
+                expression: "console.warn('deprecated flag')".to_owned(),
+            },
+            ActKind::Eval {
+                expression: "console.error('unhandled failure')".to_owned(),
+            },
+        ],
+    };
+    let (status, act_env): (StatusCode, ApiEnvelope<ActResponse>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&eval_batch)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unwrap_ok_data(act_env, "eval console batch")?.applied, 3);
+
+    backend
+        .push_simulated_network_entry(
+            &hand.hand_id,
+            NetworkEntry {
+                request_id: "req-500".to_owned(),
+                method: "POST".to_owned(),
+                url: "https://api.example.com/v1/checkout".to_owned(),
+                status: Some(500),
+                mime_type: Some("application/json".to_owned()),
+                resource_type: Some("Fetch".to_owned()),
+                duration_ms: Some(42),
+                failed: false,
+                error_text: None,
+                timestamp_ms: 1_700_000_000_001,
+            },
+        )
+        .await?;
+    backend
+        .push_simulated_network_entry(
+            &hand.hand_id,
+            NetworkEntry {
+                request_id: "req-err".to_owned(),
+                method: "GET".to_owned(),
+                url: "https://cdn.example.com/broken.js".to_owned(),
+                status: None,
+                mime_type: None,
+                resource_type: Some("Script".to_owned()),
+                duration_ms: Some(5),
+                failed: true,
+                error_text: Some("net::ERR_CONNECTION_REFUSED".to_owned()),
+                timestamp_ms: 1_700_000_000_002,
+            },
+        )
+        .await?;
+
+    Ok((router, hand))
+}
+
+#[tokio::test]
+async fn rest_console_logs_filters_and_clear() -> TestResult {
+    let (router, _) = seed_devtools_fixture().await?;
+
+    let (status, err_env): (StatusCode, ApiEnvelope<ConsoleLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/inspector/console?level=error",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let err_logs = unwrap_ok_data(err_env, "GET /console?level=error")?;
+    assert_eq!(err_logs.hand_id, HandId::new("h1"));
+    assert_eq!(err_logs.total_captured, 3);
+    assert_eq!(err_logs.entries.len(), 1);
+    assert_eq!(err_logs.entries[0].text, "unhandled failure");
+
+    let (status, warn_env): (StatusCode, ApiEnvelope<ConsoleLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/h1/console?level=warn&limit=1",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let warn_logs = unwrap_ok_data(warn_env, "GET /console?level=warn")?;
+    assert_eq!(warn_logs.entries.len(), 1);
+    assert_eq!(warn_logs.entries[0].level, "warning");
+
+    let (status, clear_env): (StatusCode, ApiEnvelope<ConsoleLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/h1/console?clear=true",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        unwrap_ok_data(clear_env, "GET /console?clear=true")?
+            .entries
+            .len(),
+        3
+    );
+
+    let (status, after_clear_env): (StatusCode, ApiEnvelope<ConsoleLogResponse>) =
+        send_raw(&router, Method::GET, "/v1/hands/h1/console", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let after_clear = unwrap_ok_data(after_clear_env, "GET /console after clear")?;
+    assert!(after_clear.entries.is_empty());
+    assert_eq!(after_clear.total_captured, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_network_logs_filters_takeover_and_hibernate_guards() -> TestResult {
+    let (router, _) = seed_devtools_fixture().await?;
+
+    let (status, api_env): (StatusCode, ApiEnvelope<NetworkLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/h1/network?url_contains=api.example.com&status_min=400",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let api_logs = unwrap_ok_data(api_env, "GET /network status_min=400")?;
+    assert_eq!(api_logs.entries.len(), 1);
+    assert_eq!(api_logs.entries[0].status, Some(500));
+
+    let (status, failed_env): (StatusCode, ApiEnvelope<NetworkLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/inspector/network?failed_only=true&limit=1",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let failed_logs = unwrap_ok_data(failed_env, "GET /network failed_only")?;
+    assert_eq!(failed_logs.hand_id, HandId::new("h1"));
+    assert_eq!(failed_logs.entries.len(), 1);
+    assert!(failed_logs.entries[0].failed);
+
+    let (status, takeover_env): (StatusCode, ApiEnvelope<TakeoverResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/takeover",
+        Some(&TakeoverRequest {
+            reason: Some("inspect logs".to_owned()),
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(takeover_env, "takeover before inspect")?;
+
+    let (status, paused_net): (StatusCode, ApiEnvelope<NetworkLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/h1/network?clear=true",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(unwrap_ok_data(paused_net, "paused GET /network")?.total_captured >= 3);
+
+    let (status, hib_env): (StatusCode, ApiEnvelope<HibernateResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/hibernate",
+        Some(&HibernateRequest {
+            reason: Some("sleep".to_owned()),
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(hib_env, "hibernate hand")?;
+
+    for (method, uri) in [
+        (Method::GET, "/v1/hands/h1/console"),
+        (Method::GET, "/v1/hands/h1/network"),
+        (Method::POST, "/v1/hands/h1/screenshot"),
+    ] {
+        let (status, err_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_raw(&router, method, uri, None).await?;
+        assert_eq!(status, StatusCode::CONFLICT, "hibernated {uri}");
+        assert_eq!(
+            unwrap_err_code(err_env, uri)?.0,
+            ErrorCode::InvalidStateTransition
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_capture_screenshot_defaults_formats_audit_and_validation() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) =
+        create_hand(&router, "shot-hand", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for screenshot")?;
+
+    let (status, png_env): (StatusCode, ApiEnvelope<ScreenshotResponse>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/screenshot", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let png = unwrap_ok_data(png_env, "POST /screenshot default")?;
+    assert_eq!(png.hand_id, HandId::new("h1"));
+    assert_eq!(png.format, "png");
+    assert_eq!(png.mime_type, "image/png");
+    assert_eq!(png.width, 1);
+    assert_eq!(png.height, 1);
+    let decoded_png = base64::engine::general_purpose::STANDARD.decode(&png.data_b64)?;
+    assert_eq!(decoded_png.len(), png.byte_len);
+    assert!(decoded_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    let jpeg_req = ScreenshotRequest {
+        full_page: true,
+        format: "jpeg".to_owned(),
+        quality: Some(80),
+        selector: Some("#main".to_owned()),
+    };
+    let (status, jpg_env): (StatusCode, ApiEnvelope<ScreenshotResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/shot-hand/screenshot",
+        Some(&jpeg_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let jpg = unwrap_ok_data(jpg_env, "POST /screenshot jpeg")?;
+    assert_eq!(jpg.hand_id, HandId::new("h1"));
+    assert_eq!(jpg.format, "jpeg");
+    assert_eq!(jpg.mime_type, "image/jpeg");
+    let decoded_jpg = base64::engine::general_purpose::STANDARD.decode(&jpg.data_b64)?;
+    assert_eq!(decoded_jpg.len(), jpg.byte_len);
+    assert!(decoded_jpg.starts_with(&[0xFF, 0xD8]));
+
+    let (status, audit_env): (StatusCode, ApiEnvelope<Vec<AuditRecord>>) =
+        send_raw(&router, Method::GET, "/v1/audit?hand_id=h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let records = unwrap_ok_data(audit_env, "GET /audit after screenshot")?;
+    assert!(records.iter().any(|rec| rec.action == "hand.screenshot"));
+
+    for bad_body in [
+        r#"{"format":"bmp"}"#,
+        r#"{"format":"png","quality":101}"#,
+        r#"{"format":"png","selector":"   "}"#,
+    ] {
+        let (status, err_env): (StatusCode, ApiEnvelope<serde_json::Value>) = send_raw(
+            &router,
+            Method::POST,
+            "/v1/hands/h1/screenshot",
+            Some(bad_body),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad screenshot {bad_body}");
+        assert_eq!(
+            unwrap_err_code(err_env, bad_body)?.0,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_scoped_snapshot_selector_and_validation() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) = create_hand(
+        &router,
+        "scope-hand",
+        "default",
+        Some("https://example.com"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for scoped snapshot")?;
+
+    let btn_snap = snapshot_hand(
+        &router,
+        "h1",
+        &SnapshotRequest {
+            mode: SnapshotMode::Full,
+            since_rev: None,
+            max_nodes: None,
+            include_text: false,
+            selector: Some("button".to_owned()),
+        },
+    )
+    .await?;
+    assert_eq!(btn_snap.nodes.len(), 1);
+    assert_eq!(btn_snap.nodes[0].role, "button");
+    assert_eq!(btn_snap.nodes[0].name, "Submit");
+    assert!(btn_snap.text.contains("selector=\"button\""));
+
+    let search_snap = snapshot_hand(
+        &router,
+        "scope-hand",
+        &SnapshotRequest {
+            mode: SnapshotMode::Full,
+            since_rev: None,
+            max_nodes: None,
+            include_text: false,
+            selector: Some("#search".to_owned()),
+        },
+    )
+    .await?;
+    assert_eq!(search_snap.hand_id, HandId::new("h1"));
+    assert_eq!(search_snap.nodes.len(), 1);
+    assert_eq!(search_snap.nodes[0].role, "textbox");
+
+    let (status, bad_sel_env): (StatusCode, ApiEnvelope<serde_json::Value>) = send_raw(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/snapshot",
+        Some(r#"{"selector":"   "}"#),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unwrap_err_code(bad_sel_env, "empty snapshot selector")?.0,
+        ErrorCode::InvalidConfig
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_new_act_kinds_execution_and_validation() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) =
+        create_hand(&router, "rich-act", "default", Some("https://example.com")).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for rich act")?;
+
+    let valid_batch = ActRequest {
+        actions: vec![
+            ActKind::Hover {
+                handle: "@h1:e3".to_owned(),
+            },
+            ActKind::Select {
+                handle: "@h1:e2".to_owned(),
+                value: "pro-plan".to_owned(),
+            },
+            ActKind::Scroll {
+                handle: None,
+                delta_x: 0,
+                delta_y: 400,
+            },
+            ActKind::Scroll {
+                handle: Some("@h1:e2".to_owned()),
+                delta_x: 10,
+                delta_y: -50,
+            },
+            ActKind::WaitForText {
+                text: "Confirmed".to_owned(),
+                absent: false,
+                timeout_ms: 5_000,
+            },
+            ActKind::WaitForUrl {
+                pattern: "example.com".to_owned(),
+                timeout_ms: 5_000,
+            },
+            ActKind::WaitForSelector {
+                selector: "#checkout-ready".to_owned(),
+                timeout_ms: 5_000,
+            },
+        ],
+    };
+    let (status, ok_env): (StatusCode, ApiEnvelope<ActResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/act",
+        Some(&valid_batch),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unwrap_ok_data(ok_env, "rich act batch")?.applied, 7);
+
+    let invalid_actions = [
+        ActKind::Hover {
+            handle: "   ".to_owned(),
+        },
+        ActKind::Select {
+            handle: String::new(),
+            value: "opt".to_owned(),
+        },
+        ActKind::Select {
+            handle: "@h1:e2".to_owned(),
+            value: "   ".to_owned(),
+        },
+        ActKind::Scroll {
+            handle: Some(" ".to_owned()),
+            delta_x: 0,
+            delta_y: 10,
+        },
+        ActKind::WaitForText {
+            text: " ".to_owned(),
+            absent: false,
+            timeout_ms: 1_000,
+        },
+        ActKind::WaitForUrl {
+            pattern: String::new(),
+            timeout_ms: 1_000,
+        },
+        ActKind::WaitForSelector {
+            selector: "\n\t".to_owned(),
+            timeout_ms: 1_000,
+        },
+    ];
+    for action in invalid_actions {
+        let req = ActRequest {
+            actions: vec![action],
+        };
+        let (status, err_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&req)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unwrap_err_code(err_env, "invalid ActKind")?.0,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    Ok(())
+}
+
+struct DevToolsRbacFixture {
+    router: Router,
+    viewer_tok: String,
+    work_viewer_tok: String,
+    work_hand: HandSummary,
+    personal_hand: HandSummary,
+}
+
+async fn setup_devtools_rbac_fixture() -> TestResult<DevToolsRbacFixture> {
+    let backend = Arc::new(LocalDaemonBackend::new(
+        GlobalConfig::default(),
+        "/tmp/sahasrad-devtools-rbac.sock",
+    ));
+    backend
+        .register_enclave(EnclaveConfig::default_for("work"))
+        .await?;
+    backend
+        .register_enclave(EnclaveConfig::default_for("personal"))
+        .await?;
+
+    let admin_tok = backend
+        .mint_rbac_token(MintTokenRequest {
+            principal: "admin@test".to_owned(),
+            role: RbacRole::Admin,
+            allowed_enclaves: Vec::new(),
+            ttl_secs: None,
+        })
+        .await?
+        .token;
+    let viewer_tok = backend
+        .mint_rbac_token(MintTokenRequest {
+            principal: "viewer@test".to_owned(),
+            role: RbacRole::Viewer,
+            allowed_enclaves: Vec::new(),
+            ttl_secs: None,
+        })
+        .await?
+        .token;
+    let work_viewer_tok = backend
+        .mint_rbac_token(MintTokenRequest {
+            principal: "work-viewer@test".to_owned(),
+            role: RbacRole::Viewer,
+            allowed_enclaves: vec!["work".to_owned()],
+            ttl_secs: None,
+        })
+        .await?
+        .token;
+
+    backend.phase7().set_require_rbac(true);
+    let router = build_router(AppState::new(
+        Arc::clone(&backend) as Arc<dyn ControlPlaneBackend>
+    ));
+
+    let work_body = serde_json::to_string(&CreateHandRequest {
+        name: "work-inspector".to_owned(),
+        enclave: "work".to_owned(),
+        url: Some("https://work.example.com".to_owned()),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    })?;
+    let (status, work_env): (StatusCode, ApiEnvelope<HandSummary>) = send_authed(
+        &router,
+        Method::POST,
+        "/v1/hands",
+        Some(&work_body),
+        Some(&admin_tok),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let work_hand = unwrap_ok_data(work_env, "create work hand")?;
+
+    let personal_body = serde_json::to_string(&CreateHandRequest {
+        name: "personal-inspector".to_owned(),
+        enclave: "personal".to_owned(),
+        url: Some("https://personal.example.com".to_owned()),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    })?;
+    let (status, personal_env): (StatusCode, ApiEnvelope<HandSummary>) = send_authed(
+        &router,
+        Method::POST,
+        "/v1/hands",
+        Some(&personal_body),
+        Some(&admin_tok),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let personal_hand = unwrap_ok_data(personal_env, "create personal hand")?;
+
+    Ok(DevToolsRbacFixture {
+        router,
+        viewer_tok,
+        work_viewer_tok,
+        work_hand,
+        personal_hand,
+    })
+}
+
+#[tokio::test]
+async fn rest_devtools_routes_enforce_rbac_and_enclave_scope() -> TestResult {
+    let fx = setup_devtools_rbac_fixture().await?;
+
+    for (method, uri) in [
+        (
+            Method::GET,
+            format!("/v1/hands/{}/console", fx.work_hand.hand_id),
+        ),
+        (
+            Method::GET,
+            format!("/v1/hands/{}/network", fx.work_hand.hand_id),
+        ),
+        (
+            Method::POST,
+            format!("/v1/hands/{}/screenshot", fx.work_hand.hand_id),
+        ),
+    ] {
+        let (status, env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_authed(&fx.router, method, &uri, None, None).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "unauth {uri}");
+        assert_eq!(unwrap_err_code(env, &uri)?.0, ErrorCode::PolicyDenied);
+    }
+
+    for (method, uri) in [
+        (
+            Method::GET,
+            format!("/v1/hands/{}/console", fx.work_hand.hand_id),
+        ),
+        (
+            Method::GET,
+            format!("/v1/hands/{}/network", fx.work_hand.hand_id),
+        ),
+        (
+            Method::POST,
+            format!("/v1/hands/{}/screenshot", fx.work_hand.hand_id),
+        ),
+        (
+            Method::POST,
+            format!("/v1/hands/{}/snapshot", fx.work_hand.hand_id),
+        ),
+    ] {
+        let (status, env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_authed(&fx.router, method, &uri, None, Some(&fx.viewer_tok)).await?;
+        assert_eq!(status, StatusCode::OK, "viewer {uri}");
+        let _ = unwrap_ok_data(env, &uri)?;
+    }
+
+    let act_body = serde_json::to_string(&ActRequest {
+        actions: vec![ActKind::Key {
+            key: "Enter".to_owned(),
+        }],
+    })?;
+    let (status, denied_act): (StatusCode, ApiEnvelope<serde_json::Value>) = send_authed(
+        &fx.router,
+        Method::POST,
+        &format!("/v1/hands/{}/act", fx.work_hand.hand_id),
+        Some(&act_body),
+        Some(&fx.viewer_tok),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        unwrap_err_code(denied_act, "viewer act denied")?.0,
+        ErrorCode::PolicyDenied
+    );
+
+    assert_devtools_enclave_isolation(&fx).await?;
+    Ok(())
+}
+
+async fn assert_devtools_enclave_isolation(fx: &DevToolsRbacFixture) -> TestResult {
+    for (method, uri) in [
+        (
+            Method::GET,
+            format!("/v1/hands/{}/console", fx.work_hand.hand_id),
+        ),
+        (Method::GET, "/v1/hands/work-inspector/console".to_owned()),
+        (Method::GET, "/v1/hands/work-inspector/network".to_owned()),
+        (
+            Method::POST,
+            "/v1/hands/work-inspector/screenshot".to_owned(),
+        ),
+    ] {
+        let (status, _): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_authed(&fx.router, method, &uri, None, Some(&fx.work_viewer_tok)).await?;
+        assert_eq!(status, StatusCode::OK, "work viewer {uri}");
+    }
+
+    for (method, uri) in [
+        (
+            Method::GET,
+            format!("/v1/hands/{}/console", fx.personal_hand.hand_id),
+        ),
+        (
+            Method::GET,
+            "/v1/hands/personal-inspector/console".to_owned(),
+        ),
+        (
+            Method::GET,
+            "/v1/hands/personal-inspector/network".to_owned(),
+        ),
+        (
+            Method::POST,
+            format!("/v1/hands/{}/screenshot", fx.personal_hand.hand_id),
+        ),
+        (
+            Method::POST,
+            "/v1/hands/personal-inspector/screenshot".to_owned(),
+        ),
+    ] {
+        let (status, env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_authed(&fx.router, method, &uri, None, Some(&fx.work_viewer_tok)).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "cross-enclave denied {uri}");
+        assert_eq!(unwrap_err_code(env, &uri)?.0, ErrorCode::PolicyDenied);
+    }
+
     Ok(())
 }

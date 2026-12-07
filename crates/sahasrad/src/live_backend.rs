@@ -29,13 +29,15 @@ use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
-    BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, CreateHandRequest, DaemonEvent,
-    DefaultPolicyHook, EnclaveConfig, EngineMode, EntitlementGate, FleetPlacementDecision,
-    FleetSnapshot, GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse,
-    InteractionMode, LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider,
+    BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleLogResponse,
+    ConsoleQuery, CreateHandRequest, DaemonEvent, DefaultPolicyHook, EnclaveConfig, EngineMode,
+    EntitlementGate, FleetPlacementDecision, FleetSnapshot, GlobalConfig, HandId, HandKind,
+    HandState, HandSummary, HealthResponse, InteractionMode, LicenseStatusResponse,
+    LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkLogResponse, NetworkQuery,
     NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction,
-    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    TakeoverRequest,
 };
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
@@ -88,6 +90,7 @@ use crate::v02_controls::{
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_WAIT_ACTION_MS: u64 = 2_000;
+const MAX_WAIT_CONDITION_MS: u64 = 30_000;
 const FULL_ENGINE_ESTIMATED_RAM_MB: u64 = 160;
 const ECO_ENGINE_ESTIMATED_RAM_MB: u64 = 2;
 const RAM_PRESSURE_SOFT_PCT: u64 = 70;
@@ -194,6 +197,32 @@ impl LiveHandDriver {
         req: &SnapshotRequest,
     ) -> SahasraResult<SnapshotResponse> {
         self.as_browser_driver().snapshot(hand_id, req).await
+    }
+
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        self.as_browser_driver().console_logs(hand_id, query).await
+    }
+
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        self.as_browser_driver().network_logs(hand_id, query).await
+    }
+
+    async fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        self.as_browser_driver()
+            .capture_screenshot(hand_id, req)
+            .await
     }
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
@@ -1465,12 +1494,32 @@ impl LiveChromiumBackend {
     }
 
     async fn get_hand_entry(&self, hand_id: &HandId) -> SahasraResult<Arc<LiveHandEntry>> {
-        let store = self.store.read().await;
-        store
-            .hands
-            .get(hand_id)
-            .cloned()
-            .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))
+        let entries: Vec<Arc<LiveHandEntry>> = {
+            let store = self.store.read().await;
+            if let Some(exact) = store.hands.get(hand_id) {
+                return Ok(Arc::clone(exact));
+            }
+            store.hands.values().cloned().collect()
+        };
+
+        let needle = hand_id.as_str().trim();
+        if needle.is_empty() {
+            return Err(SahasraError::HandNotFound(hand_id.to_string()));
+        }
+
+        let mut matched: Option<Arc<LiveHandEntry>> = None;
+        for entry in entries {
+            let meta = entry.meta.read().await;
+            if meta.summary.state != HandState::Closed && meta.summary.name == needle {
+                if matched.is_some() {
+                    return Err(SahasraError::InvalidConfig(format!(
+                        "ambiguous hand name `{needle}`; specify exact hand_id"
+                    )));
+                }
+                matched = Some(Arc::clone(&entry));
+            }
+        }
+        matched.ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))
     }
 
     async fn refresh_entries_rss(&self, entries: &[Arc<LiveHandEntry>]) -> (usize, u64) {
@@ -2859,9 +2908,11 @@ impl LiveChromiumBackend {
     async fn snapshot_inner(
         &self,
         hand_id: HandId,
-        req: SnapshotRequest,
+        mut req: SnapshotRequest,
     ) -> SahasraResult<SnapshotResponse> {
+        req.selector = normalize_optional_selector(req.selector.as_deref(), "snapshot")?;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
         {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
@@ -2874,7 +2925,7 @@ impl LiveChromiumBackend {
         }
 
         let driver = entry.current_driver().await?;
-        let response = driver.snapshot(&hand_id, &req).await?;
+        let response = driver.snapshot(&canonical_id, &req).await?;
         {
             let mut meta = entry.meta.write().await;
             meta.summary.snapshot_rev = response.rev;
@@ -2887,9 +2938,122 @@ impl LiveChromiumBackend {
         Ok(response)
     }
 
+    async fn console_logs_inner(
+        &self,
+        hand_id: HandId,
+        query: ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
+        let enclave_name = {
+            let meta = entry.meta.read().await;
+            require_inspectable_state(meta.summary.state)?;
+            meta.summary.enclave.clone()
+        };
+
+        let driver = entry.current_driver().await?;
+        let response = driver.console_logs(&canonical_id, &query).await?;
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            actor = %auth.principal,
+            returned = response.entries.len(),
+            total_captured = response.total_captured,
+            clear = query.clear,
+            "read live hand console logs"
+        );
+        Ok(response)
+    }
+
+    async fn network_logs_inner(
+        &self,
+        hand_id: HandId,
+        query: NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
+        let enclave_name = {
+            let meta = entry.meta.read().await;
+            require_inspectable_state(meta.summary.state)?;
+            meta.summary.enclave.clone()
+        };
+
+        let driver = entry.current_driver().await?;
+        let response = driver.network_logs(&canonical_id, &query).await?;
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            actor = %auth.principal,
+            returned = response.entries.len(),
+            total_captured = response.total_captured,
+            clear = query.clear,
+            "read live hand network logs"
+        );
+        Ok(response)
+    }
+
+    async fn capture_screenshot_inner(
+        &self,
+        hand_id: HandId,
+        req: ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let normalized = normalize_live_screenshot_request(req)?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
+        let enclave_name = {
+            let meta = entry.meta.read().await;
+            require_inspectable_state(meta.summary.state)?;
+            meta.summary.enclave.clone()
+        };
+
+        let response = {
+            let _op_guard = entry.op_lock.lock().await;
+            {
+                let meta = entry.meta.read().await;
+                require_inspectable_state(meta.summary.state)?;
+            }
+            let driver = entry.current_driver().await?;
+            driver
+                .capture_screenshot(&canonical_id, &normalized)
+                .await?
+        };
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(canonical_id.clone()),
+            &auth.principal,
+            "hand.screenshot",
+            "ok",
+            json!({
+                "format": response.format,
+                "mime_type": response.mime_type,
+                "width": response.width,
+                "height": response.height,
+                "byte_len": response.byte_len,
+                "full_page": normalized.full_page,
+                "selector": normalized.selector,
+            }),
+        ))
+        .await?;
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            actor = %auth.principal,
+            format = %response.format,
+            byte_len = response.byte_len,
+            "captured live hand screenshot"
+        );
+        Ok(response)
+    }
+
     async fn act_inner(&self, hand_id: HandId, req: ActRequest) -> SahasraResult<ActResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
 
         let (enclave_name, current_url) = {
             let meta = entry.meta.read().await;
@@ -2913,7 +3077,7 @@ impl LiveChromiumBackend {
                 self.enforce_network_url(
                     &enclave_name,
                     url.trim(),
-                    Some(hand_id.clone()),
+                    Some(canonical_id.clone()),
                     &auth.principal,
                 )
                 .await?;
@@ -2932,7 +3096,7 @@ impl LiveChromiumBackend {
             let (applied, last_snapshot_rev, eval_results) = self
                 .execute_act_batch(
                     &driver,
-                    &hand_id,
+                    &canonical_id,
                     &auth.principal,
                     &req.actions,
                     initial_rev,
@@ -2972,7 +3136,7 @@ impl LiveChromiumBackend {
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
-            Some(hand_id.clone()),
+            Some(canonical_id.clone()),
             &auth.principal,
             "hand.act",
             "ok",
@@ -2985,7 +3149,7 @@ impl LiveChromiumBackend {
         .await?;
 
         Ok(ActResponse {
-            hand_id,
+            hand_id: canonical_id,
             applied,
             url: final_url,
             snapshot_rev: last_snapshot_rev,
@@ -3043,11 +3207,12 @@ impl LiveChromiumBackend {
                     applied += 1;
                 }
                 other => {
+                    let sanitized = sanitize_act_action(other);
                     let step_res = driver
                         .act(
                             hand_id,
                             &ActRequest {
-                                actions: vec![other.clone()],
+                                actions: vec![sanitized],
                             },
                         )
                         .await?;
@@ -5672,6 +5837,33 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<SnapshotResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.snapshot_inner(hand_id, req))
+    }
+
+    fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: ConsoleQuery,
+    ) -> BoxFuture<'_, SahasraResult<ConsoleLogResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.console_logs_inner(hand_id, query))
+    }
+
+    fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: NetworkQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkLogResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.network_logs_inner(hand_id, query))
+    }
+
+    fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: ScreenshotRequest,
+    ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.capture_screenshot_inner(hand_id, req))
     }
 
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>> {
@@ -8331,14 +8523,132 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                     "eval action requires a non-empty expression".to_owned(),
                 ));
             }
+            ActKind::Hover { handle } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "hover action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Select { handle, .. } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "select action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Select { value, .. } if value.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "select action requires a non-empty value".to_owned(),
+                ));
+            }
+            ActKind::Scroll {
+                handle: Some(handle),
+                ..
+            } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "scroll action handle must not be empty when provided".to_owned(),
+                ));
+            }
+            ActKind::WaitForText { text, .. } if text.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_text action requires non-empty text".to_owned(),
+                ));
+            }
+            ActKind::WaitForUrl { pattern, .. } if pattern.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_url action requires a non-empty pattern".to_owned(),
+                ));
+            }
+            ActKind::WaitForSelector { selector, .. } if selector.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "wait_for_selector action requires a non-empty selector".to_owned(),
+                ));
+            }
             _ => {}
         }
     }
     Ok(())
 }
 
+fn sanitize_act_action(action: &ActKind) -> ActKind {
+    match action {
+        ActKind::WaitForText {
+            text,
+            absent,
+            timeout_ms,
+        } => ActKind::WaitForText {
+            text: text.clone(),
+            absent: *absent,
+            timeout_ms: (*timeout_ms).min(MAX_WAIT_CONDITION_MS),
+        },
+        ActKind::WaitForUrl {
+            pattern,
+            timeout_ms,
+        } => ActKind::WaitForUrl {
+            pattern: pattern.clone(),
+            timeout_ms: (*timeout_ms).min(MAX_WAIT_CONDITION_MS),
+        },
+        ActKind::WaitForSelector {
+            selector,
+            timeout_ms,
+        } => ActKind::WaitForSelector {
+            selector: selector.clone(),
+            timeout_ms: (*timeout_ms).min(MAX_WAIT_CONDITION_MS),
+        },
+        other => other.clone(),
+    }
+}
+
+fn normalize_optional_selector(
+    selector: Option<&str>,
+    context: &str,
+) -> SahasraResult<Option<String>> {
+    let Some(raw) = selector else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(SahasraError::InvalidConfig(format!(
+            "{context} selector must not be empty when provided"
+        )));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn normalize_live_screenshot_request(
+    mut req: ScreenshotRequest,
+) -> SahasraResult<ScreenshotRequest> {
+    let fmt = req.format.trim().to_ascii_lowercase();
+    req.format = match fmt.as_str() {
+        "" | "png" => "png".to_owned(),
+        "jpeg" | "jpg" => "jpeg".to_owned(),
+        "webp" => "webp".to_owned(),
+        other => {
+            return Err(SahasraError::InvalidConfig(format!(
+                "unsupported screenshot format `{other}`; expected `png`, `jpeg`, or `webp`"
+            )));
+        }
+    };
+    if let Some(quality) = req.quality
+        && quality > 100
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "screenshot quality must be within 0..=100 (got {quality})"
+        )));
+    }
+    req.selector = normalize_optional_selector(req.selector.as_deref(), "screenshot")?;
+    Ok(req)
+}
+
 fn require_running_state(state: HandState) -> SahasraResult<()> {
     if state != HandState::Running {
+        return Err(SahasraError::InvalidStateTransition {
+            from: state,
+            to: HandState::Running,
+        });
+    }
+    Ok(())
+}
+
+fn require_inspectable_state(state: HandState) -> SahasraResult<()> {
+    if !matches!(state, HandState::Running | HandState::Paused) {
         return Err(SahasraError::InvalidStateTransition {
             from: state,
             to: HandState::Running,
@@ -10765,5 +11075,652 @@ while True:
         let non_linux =
             format_chromium_early_exit_error("page target", "exited with status 1", false, false);
         assert!(!non_linux.contains("SAHASRA_CHROMIUM_NO_SANDBOX=1"));
+    }
+
+    #[derive(Debug)]
+    struct StubDevToolsBrowserDriver {
+        recorded_actions: StdMutex<Vec<ActKind>>,
+        recorded_console_queries: StdMutex<Vec<ConsoleQuery>>,
+        recorded_network_queries: StdMutex<Vec<NetworkQuery>>,
+        recorded_screenshots: StdMutex<Vec<ScreenshotRequest>>,
+        rev: AtomicU64,
+    }
+
+    impl StubDevToolsBrowserDriver {
+        fn new() -> Self {
+            Self {
+                recorded_actions: StdMutex::new(Vec::new()),
+                recorded_console_queries: StdMutex::new(Vec::new()),
+                recorded_network_queries: StdMutex::new(Vec::new()),
+                recorded_screenshots: StdMutex::new(Vec::new()),
+                rev: AtomicU64::new(1),
+            }
+        }
+    }
+
+    impl BrowserDriver for StubDevToolsBrowserDriver {
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::chromium()
+        }
+
+        fn navigate<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            url: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<NavigationResult>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let target = url.to_owned();
+            Box::pin(async move {
+                Ok(NavigationResult {
+                    url: target,
+                    title: "Stub DevTools".to_owned(),
+                    ..NavigationResult::default()
+                })
+            })
+        }
+
+        fn current_url<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok("https://example.com/devtools".to_owned()) })
+        }
+
+        fn title<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok("Stub DevTools".to_owned()) })
+        }
+
+        fn snapshot<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            _req: &'life2 SnapshotRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<SnapshotResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let hand_id = hand_id.clone();
+            let rev = self.rev.load(Ordering::SeqCst);
+            Box::pin(async move {
+                Ok(SnapshotResponse {
+                    hand_id,
+                    mode: sahasra_core::SnapshotMode::Full,
+                    rev,
+                    changed: true,
+                    url: "https://example.com/devtools".to_owned(),
+                    title: "Stub DevTools".to_owned(),
+                    nodes: Vec::new(),
+                    removed_handles: Vec::new(),
+                    text: String::new(),
+                })
+            })
+        }
+
+        fn act<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            req: &'life2 ActRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<ActResponse>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded_actions
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(req.actions.iter().cloned());
+            let hand_id = hand_id.clone();
+            let applied = req.actions.len();
+            let next_rev = self.rev.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                Ok(ActResponse {
+                    hand_id,
+                    applied,
+                    url: "https://example.com/devtools".to_owned(),
+                    snapshot_rev: next_rev,
+                    eval_results: Vec::new(),
+                })
+            })
+        }
+
+        fn export_storage<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<StorageSnapshot>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(StorageSnapshot::default()) })
+        }
+
+        fn import_storage<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _snapshot: &'life1 StorageSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_screencast<'life0, 'async_trait>(
+            &'life0 self,
+            _cfg: ScreencastConfig,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = SahasraResult<broadcast::Receiver<ScreencastFrameData>>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(SahasraError::PolicyDenied(
+                    "stub driver does not support screencast".to_owned(),
+                ))
+            })
+        }
+
+        fn stop_screencast<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_pointer_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: PointerInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_key_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: KeyInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn capture_screenshot<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            req: &'life2 ScreenshotRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<ScreenshotResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded_screenshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req.clone());
+            let hand_id = hand_id.clone();
+            let format = req.format.clone();
+            let mime_type = format!("image/{format}");
+            Box::pin(async move {
+                Ok(ScreenshotResponse {
+                    hand_id,
+                    format,
+                    mime_type,
+                    width: 1280,
+                    height: 800,
+                    byte_len: 4,
+                    data_b64: "iVBORw==".to_owned(),
+                })
+            })
+        }
+
+        fn console_logs<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            query: &'life2 ConsoleQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<ConsoleLogResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded_console_queries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(query.clone());
+            let hand_id = hand_id.clone();
+            Box::pin(async move {
+                Ok(ConsoleLogResponse {
+                    hand_id,
+                    entries: vec![sahasra_core::ConsoleEntry {
+                        level: "error".to_owned(),
+                        text: "boom".to_owned(),
+                        timestamp_ms: 1_700_000_000_000,
+                        url: Some("https://example.com/devtools".to_owned()),
+                        line: Some(42),
+                    }],
+                    total_captured: 1,
+                })
+            })
+        }
+
+        fn network_logs<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            query: &'life2 NetworkQuery,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<NetworkLogResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded_network_queries
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(query.clone());
+            let hand_id = hand_id.clone();
+            Box::pin(async move {
+                Ok(NetworkLogResponse {
+                    hand_id,
+                    entries: vec![sahasra_core::NetworkEntry {
+                        request_id: "req-1".to_owned(),
+                        method: "GET".to_owned(),
+                        url: "https://example.com/api".to_owned(),
+                        status: Some(500),
+                        mime_type: Some("application/json".to_owned()),
+                        resource_type: Some("Fetch".to_owned()),
+                        duration_ms: Some(25),
+                        failed: false,
+                        error_text: None,
+                        timestamp_ms: 1_700_000_000_100,
+                    }],
+                    total_captured: 1,
+                })
+            })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    async fn insert_stub_devtools_hand(
+        backend: &LiveChromiumBackend,
+        hand_id: &HandId,
+        name: &str,
+        stub: &Arc<StubDevToolsBrowserDriver>,
+    ) -> Arc<LiveHandEntry> {
+        let now = Utc::now();
+        let entry = Arc::new(LiveHandEntry {
+            hand_id: hand_id.clone(),
+            runtime: RwLock::new(Some(LiveBrowserRuntime::Stub {
+                driver: Arc::clone(stub) as Arc<dyn BrowserDriver>,
+            })),
+            op_lock: TokioMutex::new(()),
+            meta: RwLock::new(LiveHandMeta {
+                summary: HandSummary {
+                    hand_id: hand_id.clone(),
+                    name: name.to_owned(),
+                    enclave: "default".to_owned(),
+                    kind: HandKind::Browser,
+                    engine_mode: EngineMode::Full,
+                    engine: BrowserEngine::Chromium,
+                    interaction_mode: InteractionMode::Headless,
+                    state: HandState::Running,
+                    url: Some("https://example.com/devtools".to_owned()),
+                    title: Some("Stub DevTools".to_owned()),
+                    rss_mb: 32,
+                    pid: None,
+                    snapshot_rev: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+                agent_queue_frozen: false,
+                previous_interaction_mode: InteractionMode::Headless,
+                takeover_token: None,
+                human_note: None,
+                hibernated_checkpoint: None,
+            }),
+        });
+        backend
+            .store
+            .write()
+            .await
+            .hands
+            .insert(hand_id.clone(), Arc::clone(&entry));
+        entry
+    }
+
+    #[tokio::test]
+    async fn live_backend_devtools_delegation_states_name_lookup_and_audit() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-devtools.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let hand_id = HandId::new("h1");
+        let entry = insert_stub_devtools_hand(&backend, &hand_id, "devtools-hand", &stub).await;
+
+        let by_name = HandId::new("devtools-hand");
+        let console = backend
+            .console_logs(
+                &by_name,
+                ConsoleQuery {
+                    level: Some("error".to_owned()),
+                    limit: Some(10),
+                    clear: true,
+                },
+            )
+            .await?;
+        assert_eq!(console.hand_id, hand_id);
+        assert_eq!(console.entries.len(), 1);
+
+        let network = backend
+            .network_logs(
+                &by_name,
+                NetworkQuery {
+                    status_min: Some(400),
+                    url_contains: Some("/api".to_owned()),
+                    failed_only: false,
+                    limit: Some(5),
+                    clear: false,
+                },
+            )
+            .await?;
+        assert_eq!(network.hand_id, hand_id);
+        assert_eq!(network.entries.len(), 1);
+
+        let shot = backend
+            .capture_screenshot(
+                &by_name,
+                ScreenshotRequest {
+                    full_page: true,
+                    format: "JPG".to_owned(),
+                    quality: Some(85),
+                    selector: Some(" #main ".to_owned()),
+                },
+            )
+            .await?;
+        assert_eq!(shot.hand_id, hand_id);
+        assert_eq!(shot.format, "jpeg");
+        assert_eq!(shot.mime_type, "image/jpeg");
+        let audits = backend.list_audit_records(AuditQuery::default()).await?;
+        assert!(audits.iter().any(|rec| rec.action == "hand.screenshot"));
+
+        // Paused (Takeover) MUST allow DevTools inspection & screenshot
+        entry.meta.write().await.summary.state = HandState::Paused;
+        assert_eq!(
+            backend
+                .console_logs(&hand_id, ConsoleQuery::default())
+                .await?
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            backend
+                .network_logs(&hand_id, NetworkQuery::default())
+                .await?
+                .entries
+                .len(),
+            1
+        );
+        assert_eq!(
+            backend
+                .capture_screenshot(&hand_id, ScreenshotRequest::default())
+                .await?
+                .format,
+            "png"
+        );
+
+        // Hibernated & Closed MUST reject with InvalidStateTransition
+        for blocked_state in [HandState::Hibernated, HandState::Closed] {
+            entry.meta.write().await.summary.state = blocked_state;
+            for err in [
+                backend
+                    .console_logs(&hand_id, ConsoleQuery::default())
+                    .await
+                    .err(),
+                backend
+                    .network_logs(&hand_id, NetworkQuery::default())
+                    .await
+                    .err(),
+                backend
+                    .capture_screenshot(&hand_id, ScreenshotRequest::default())
+                    .await
+                    .err(),
+            ] {
+                let Some(err) = err else {
+                    return Err("expected InvalidStateTransition".into());
+                };
+                assert_eq!(err.code(), ErrorCode::InvalidStateTransition);
+            }
+        }
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_backend_act_validates_and_clamps_wait_condition_timeouts() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-act-clamp.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let hand_id = HandId::new("h1");
+        let _entry = insert_stub_devtools_hand(&backend, &hand_id, "clamp-hand", &stub).await;
+
+        let act_resp = backend
+            .act(
+                &HandId::new("clamp-hand"),
+                ActRequest {
+                    actions: vec![
+                        ActKind::Hover {
+                            handle: "@h1:e1".to_owned(),
+                        },
+                        ActKind::Select {
+                            handle: "@h1:e2".to_owned(),
+                            value: "opt-a".to_owned(),
+                        },
+                        ActKind::Scroll {
+                            handle: None,
+                            delta_x: 0,
+                            delta_y: 250,
+                        },
+                        ActKind::WaitForText {
+                            text: "Ready".to_owned(),
+                            absent: false,
+                            timeout_ms: 999_999,
+                        },
+                        ActKind::WaitForUrl {
+                            pattern: "/dashboard".to_owned(),
+                            timeout_ms: 120_000,
+                        },
+                        ActKind::WaitForSelector {
+                            selector: "#done".to_owned(),
+                            timeout_ms: 60_000,
+                        },
+                    ],
+                },
+            )
+            .await?;
+        assert_eq!(act_resp.hand_id, hand_id);
+        assert_eq!(act_resp.applied, 6);
+
+        let recorded = stub
+            .recorded_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded.len(), 6);
+        assert_eq!(
+            recorded[3],
+            ActKind::WaitForText {
+                text: "Ready".to_owned(),
+                absent: false,
+                timeout_ms: MAX_WAIT_CONDITION_MS,
+            }
+        );
+        assert_eq!(
+            recorded[4],
+            ActKind::WaitForUrl {
+                pattern: "/dashboard".to_owned(),
+                timeout_ms: MAX_WAIT_CONDITION_MS,
+            }
+        );
+        assert_eq!(
+            recorded[5],
+            ActKind::WaitForSelector {
+                selector: "#done".to_owned(),
+                timeout_ms: MAX_WAIT_CONDITION_MS,
+            }
+        );
+
+        assert_invalid_act_kinds_rejected(&backend, &hand_id).await?;
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    async fn assert_invalid_act_kinds_rejected(
+        backend: &LiveChromiumBackend,
+        hand_id: &HandId,
+    ) -> TestResult {
+        for invalid in [
+            ActKind::Hover {
+                handle: "   ".to_owned(),
+            },
+            ActKind::Select {
+                handle: String::new(),
+                value: "v".to_owned(),
+            },
+            ActKind::Select {
+                handle: "@h1:e2".to_owned(),
+                value: "  ".to_owned(),
+            },
+            ActKind::Scroll {
+                handle: Some(" ".to_owned()),
+                delta_x: 0,
+                delta_y: 10,
+            },
+            ActKind::WaitForText {
+                text: " ".to_owned(),
+                absent: false,
+                timeout_ms: 500,
+            },
+            ActKind::WaitForUrl {
+                pattern: String::new(),
+                timeout_ms: 500,
+            },
+            ActKind::WaitForSelector {
+                selector: "\t".to_owned(),
+                timeout_ms: 500,
+            },
+        ] {
+            let Err(err) = backend
+                .act(
+                    hand_id,
+                    ActRequest {
+                        actions: vec![invalid],
+                    },
+                )
+                .await
+            else {
+                return Err("expected InvalidConfig for invalid ActKind".into());
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidConfig);
+        }
+        Ok(())
     }
 }
