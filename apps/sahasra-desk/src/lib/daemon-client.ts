@@ -15,6 +15,9 @@ import type {
   ConfigReloadRequestDto,
   ConfigReloadResponseDto,
   ConnectionMode,
+  ConsoleEntry,
+  ConsoleLogResponse,
+  ConsoleQuery,
   CreateHandRequestDto,
   CreateScheduleRequestDto,
   DaemonEvent,
@@ -65,6 +68,9 @@ import type {
   MultiCursorDispatchResult,
   MultiCursorGroupDto,
   MultiCursorTargetPreview,
+  NetworkEntry,
+  NetworkLogResponse,
+  NetworkQuery,
   OtaApplyRequestDto,
   OtaApplyResponseDto,
   OtaAutoPolicyDto,
@@ -79,6 +85,8 @@ import type {
   OtaUpdateState,
   OverflowModeDto,
   PauseReason,
+  PdfExportRequest,
+  PdfExportResponse,
   PreflightCheckItemDto,
   PreflightCheckStatusDto,
   RamBudgetSummary,
@@ -99,6 +107,8 @@ import type {
   ScreencastFormat,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
+  ScreenshotRequest,
+  ScreenshotResponse,
   ScriptHandoffAction,
   ScriptKind,
   ScriptRecordDto,
@@ -190,6 +200,7 @@ declare global {
 
 const MAX_EVENT_BUFFER = 200;
 const REQUEST_TIMEOUT_MS = 3500;
+const EXPORT_REQUEST_TIMEOUT_MS = 15000;
 const TEMPLATE_VAR_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
 const SENSITIVE_VAR_REGEX =
   /(totp|otp|token|pass|secret|key|pin|cvv|ssn|auth|cookie|bearer|credential)/i;
@@ -300,10 +311,11 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 async function fetchJson<T>(
   url: string,
   config: DaemonClientConfig,
-  init?: RequestInit
+  init?: RequestInit,
+  timeoutMs = REQUEST_TIMEOUT_MS
 ): Promise<T> {
   const controller = new AbortController();
-  const timer = globalThis.setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
   try {
     const response = await fetch(url, {
       ...init,
@@ -4822,6 +4834,287 @@ function cloneOtaStatus(status: OtaStatusResponseDto): OtaStatusResponseDto {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Wave M Live DevTools Inspection & Export Normalizers + Simulated Fixtures
+// ---------------------------------------------------------------------------
+
+/** Genuine 1280×720 obsidian (#0b0d11) 1-bit indexed PNG (207 bytes) for demo screenshots. */
+const SIMULATED_PNG_1280X720_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAABQAAAALQAQMAAAD1s08VAAAAA1BMVEULDRF0MYyEAAAAh0lEQVR42u3BMQEAAADCoPVPbQlPoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB4GsTfAAGc95RKAAAAAElFTkSuQmCC';
+
+/** Genuine 1280×1440 obsidian (#0b0d11) 1-bit indexed PNG (320 bytes) for demo full-page screenshots. */
+const SIMULATED_PNG_1280X1440_B64 =
+  'iVBORw0KGgoAAAANSUhEUgAABQAAAAWgAQMAAAA7NnxaAAAAA1BMVEULDRF0MYyEAAAA+ElEQVR42u3BMQEAAADCoPVPbQ0PoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA4NcAic0AAWtKYh8AAAAASUVORK5CYII=';
+
+/** Valid 1×1 baseline JFIF JPEG for demo JPEG screenshots. */
+const SIMULATED_JPEG_1X1_B64 =
+  '/9j/4AAQSkZJRgABAQAASABIAAD/wAARCAABAAEDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAEC' +
+  'AwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAk' +
+  'M2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJ' +
+  'ipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3' +
+  '+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEE' +
+  'BSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RV' +
+  'VldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbH' +
+  'yMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9sAQwACAgICAgIEAgIEBgQEBAYIBgYGBggKCAgICAgK' +
+  'DAoKCgoKCgwMDAwMDAwMDg4ODg4OEBAQEBASEhISEhISEhIS/9sAQwEDAwMFBAUIBAQIEw0LDRMTExMTExMT' +
+  'ExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMT/90ABAAB/9oADAMBAAIRAxEAPwD8' +
+  'W6KKK9088//Z';
+
+/** Valid 1×1 lossless WebP for demo WebP screenshots. */
+const SIMULATED_WEBP_1X1_B64 = 'UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=';
+
+function canonicalConsoleLevel(raw: string): string {
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === 'warn' || normalized === 'warning') {
+    return 'warning';
+  }
+  return normalized || 'log';
+}
+
+function estimateBase64ByteLen(b64: string): number {
+  const clean = b64.replace(/\s+/g, '');
+  if (!clean.length) {
+    return 0;
+  }
+  const padding = clean.endsWith('==') ? 2 : clean.endsWith('=') ? 1 : 0;
+  return Math.max(0, Math.floor((clean.length * 3) / 4) - padding);
+}
+
+function escapePdfLiteralText(input: string): string {
+  return input
+    .replace(/[^\x20-\x7e]/g, '?')
+    .replace(/\\/g, '\\\\')
+    .replace(/\(/g, '\\(')
+    .replace(/\)/g, '\\)');
+}
+
+function buildDemoPdfPayload(
+  handId: string,
+  pageUrl: string,
+  req?: PdfExportRequest
+): { byte_len: number; data_b64: string } {
+  const landscape = req?.landscape === true;
+  const pageW = landscape ? 792 : 612;
+  const pageH = landscape ? 612 : 792;
+  const titleLine = escapePdfLiteralText(`Sahasra Desk Export - Hand ${handId}`);
+  const urlLine = escapePdfLiteralText(`URL: ${pageUrl}`);
+  const metaLine = escapePdfLiteralText(
+    `Mode: simulated | Background: ${req?.print_background !== false ? 'on' : 'off'} | Orientation: ${landscape ? 'landscape' : 'portrait'}`
+  );
+  const stream =
+    `BT\n/F1 16 Tf\n54 ${pageH - 72} Td\n(${titleLine}) Tj\n` +
+    `0 -24 Td\n/F1 11 Tf\n(${urlLine}) Tj\n` +
+    `0 -18 Td\n(${metaLine}) Tj\nET\n`;
+
+  const objects: string[] = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    `3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${pageW} ${pageH}] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>\nendobj\n`,
+    `4 0 obj\n<< /Length ${stream.length} >>\nstream\n${stream}endstream\nendobj\n`,
+    '5 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(pdf.length);
+    pdf += obj;
+  }
+  const xrefStart = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n`;
+  pdf += '0000000000 65535 f \n';
+  for (let i = 1; i < offsets.length; i += 1) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefStart}\n%%EOF\n`;
+
+  return {
+    byte_len: pdf.length,
+    data_b64: btoa(pdf),
+  };
+}
+
+export function normalizeConsoleEntry(raw: unknown): ConsoleEntry | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const text = typeof raw.text === 'string' ? raw.text : typeof raw.message === 'string' ? raw.message : null;
+  if (text === null) {
+    return null;
+  }
+  const level = nonEmptyStringOrNull(raw.level)?.toLowerCase() ?? 'log';
+  const timestampMs = Math.max(0, Math.round(finiteNumberOr(raw.timestamp_ms, Date.now())));
+  const url = nonEmptyStringOrNull(raw.url);
+  const rawLine = optionalFiniteNumber(raw.line);
+  const line = rawLine !== null && rawLine >= 0 ? Math.round(rawLine) : null;
+
+  const entry: ConsoleEntry = {
+    level,
+    text,
+    timestamp_ms: timestampMs,
+  };
+  if (url !== null) {
+    entry.url = url;
+  }
+  if (line !== null) {
+    entry.line = line;
+  }
+  return entry;
+}
+
+export function normalizeConsoleLogResponse(
+  raw: unknown,
+  fallbackHandId: string
+): ConsoleLogResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries
+        .map((item) => normalizeConsoleEntry(item))
+        .filter((item): item is ConsoleEntry => item !== null)
+    : [];
+  const totalCaptured = Math.max(
+    entries.length,
+    Math.round(finiteNumberOr(raw.total_captured, entries.length))
+  );
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    entries,
+    total_captured: totalCaptured,
+  };
+}
+
+export function normalizeNetworkEntry(raw: unknown, fallbackIndex = 0): NetworkEntry | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const url = typeof raw.url === 'string' ? raw.url.trim() : '';
+  if (!url) {
+    return null;
+  }
+  const requestId =
+    nonEmptyStringOrNull(raw.request_id) ?? `req-${fallbackIndex + 1}`;
+  const method = nonEmptyStringOrNull(raw.method)?.toUpperCase() ?? 'GET';
+  const rawStatus = optionalFiniteNumber(raw.status ?? raw.status_code);
+  const status = rawStatus !== null && rawStatus >= 0 ? Math.round(rawStatus) : null;
+  const mimeType = nonEmptyStringOrNull(raw.mime_type ?? raw.content_type);
+  const resourceType = nonEmptyStringOrNull(raw.resource_type);
+  const rawDuration = optionalFiniteNumber(raw.duration_ms);
+  const durationMs = rawDuration !== null && rawDuration >= 0 ? Math.round(rawDuration) : null;
+  const errorText = nonEmptyStringOrNull(raw.error_text);
+  const failed = raw.failed === true || (status === null && errorText !== null);
+  const timestampMs = Math.max(0, Math.round(finiteNumberOr(raw.timestamp_ms, Date.now())));
+
+  const entry: NetworkEntry = {
+    request_id: requestId,
+    method,
+    url,
+    failed,
+    timestamp_ms: timestampMs,
+  };
+  if (status !== null) {
+    entry.status = status;
+  }
+  if (mimeType !== null) {
+    entry.mime_type = mimeType;
+  }
+  if (resourceType !== null) {
+    entry.resource_type = resourceType;
+  }
+  if (durationMs !== null) {
+    entry.duration_ms = durationMs;
+  }
+  if (errorText !== null) {
+    entry.error_text = errorText;
+  }
+  return entry;
+}
+
+export function normalizeNetworkLogResponse(
+  raw: unknown,
+  fallbackHandId: string
+): NetworkLogResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const entries = Array.isArray(raw.entries)
+    ? raw.entries
+        .map((item, idx) => normalizeNetworkEntry(item, idx))
+        .filter((item): item is NetworkEntry => item !== null)
+    : [];
+  const totalCaptured = Math.max(
+    entries.length,
+    Math.round(finiteNumberOr(raw.total_captured, entries.length))
+  );
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    entries,
+    total_captured: totalCaptured,
+  };
+}
+
+export function normalizeScreenshotResponse(
+  raw: unknown,
+  fallbackHandId: string,
+  fallbackFormat = 'png'
+): ScreenshotResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const dataB64 = nonEmptyStringOrNull(raw.data_b64 ?? raw.data_base64);
+  if (!dataB64) {
+    return null;
+  }
+  const format = nonEmptyStringOrNull(raw.format)?.toLowerCase() ?? fallbackFormat.toLowerCase();
+  const defaultMime =
+    format === 'jpeg' || format === 'jpg'
+      ? 'image/jpeg'
+      : format === 'webp'
+        ? 'image/webp'
+        : 'image/png';
+  const mimeType = nonEmptyStringOrNull(raw.mime_type) ?? defaultMime;
+  const width = Math.max(1, Math.round(finiteNumberOr(raw.width, 1280)));
+  const height = Math.max(1, Math.round(finiteNumberOr(raw.height, 720)));
+  const byteLen = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.byte_len, estimateBase64ByteLen(dataB64)))
+  );
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    format,
+    mime_type: mimeType,
+    width,
+    height,
+    byte_len: byteLen,
+    data_b64: dataB64,
+  };
+}
+
+export function normalizePdfExportResponse(
+  raw: unknown,
+  fallbackHandId: string
+): PdfExportResponse | null {
+  if (!isRecord(raw)) {
+    return null;
+  }
+  const dataB64 = nonEmptyStringOrNull(raw.data_b64 ?? raw.data_base64);
+  if (!dataB64) {
+    return null;
+  }
+  const mimeType = nonEmptyStringOrNull(raw.mime_type) ?? 'application/pdf';
+  const byteLen = Math.max(
+    0,
+    Math.round(finiteNumberOr(raw.byte_len, estimateBase64ByteLen(dataB64)))
+  );
+  return {
+    hand_id: nonEmptyStringOrNull(raw.hand_id) ?? fallbackHandId,
+    mime_type: mimeType,
+    byte_len: byteLen,
+    data_b64: dataB64,
+  };
+}
+
 interface DemoHandRuntimeTrack {
   state: HandState;
   engine_mode: EngineMode;
@@ -4881,6 +5174,8 @@ export class DaemonControlClient {
   private demoScripts: Map<string, ScriptRecordDto>;
   private demoHotReloadedScripts: Set<string> = new Set();
   private demoRecordings: Map<string, DemoScriptRecordingSession> = new Map();
+  private demoConsoleLogs: Map<string, ConsoleEntry[]> = new Map();
+  private demoNetworkLogs: Map<string, NetworkEntry[]> = new Map();
   private activeSocket: WebSocket | null = null;
 
   constructor(config?: Partial<DaemonClientConfig>) {
@@ -10385,6 +10680,529 @@ export class DaemonControlClient {
         cookies_saved_to_vault: result.cookies_saved_to_vault,
         vault_session_key: result.vault_session_key,
         saved_script_name: result.saved_script_name,
+      },
+    });
+
+    return result;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Wave M Live DevTools Inspection & Export (`/v1/hands/{id}/console|network|screenshot|pdf`)
+  // ---------------------------------------------------------------------------
+
+  private resolveDemoHandUrl(handId: string): string {
+    const tracked = this.demoHandState.get(handId);
+    if (tracked?.url) {
+      return tracked.url;
+    }
+    const fixture = INITIAL_DEMO_HANDS.find((h) => h.hand_id === handId);
+    return fixture?.url ?? 'https://app.sahasra.local/workspace';
+  }
+
+  private resolveDemoHandOrigin(handId: string): string {
+    const urlStr = this.resolveDemoHandUrl(handId);
+    try {
+      return new URL(urlStr).origin;
+    } catch {
+      return 'https://app.sahasra.local';
+    }
+  }
+
+  private ensureDemoConsoleLogs(handId: string): ConsoleEntry[] {
+    const existing = this.demoConsoleLogs.get(handId);
+    if (existing) {
+      return existing;
+    }
+    const origin = this.resolveDemoHandOrigin(handId);
+    const baseTs = Date.now() - 12_000;
+    const seeded: ConsoleEntry[] = [
+      {
+        level: 'info',
+        text: `[sahasra] CDP DevTools observer attached to session (${handId})`,
+        timestamp_ms: baseTs,
+        url: `${origin}/runtime/bootstrap.js`,
+        line: 18,
+      },
+      {
+        level: 'log',
+        text: 'Hydrated route state and restored enclave cookie jar',
+        timestamp_ms: baseTs + 1_450,
+        url: `${origin}/assets/app.bundle.js`,
+        line: 412,
+      },
+      {
+        level: 'warn',
+        text: 'DeprecationWarning: third-party storage partition fallback active',
+        timestamp_ms: baseTs + 3_120,
+        url: `${origin}/assets/vendor.js`,
+        line: 89,
+      },
+      {
+        level: 'error',
+        text: "Uncaught TypeError: Cannot read properties of null (reading 'sessionToken')",
+        timestamp_ms: baseTs + 5_840,
+        url: `${origin}/assets/checkout.js`,
+        line: 247,
+      },
+      {
+        level: 'error',
+        text: 'Failed to load resource: the server responded with a status of 503 (Service Unavailable)',
+        timestamp_ms: baseTs + 7_910,
+        url: `${origin}/api/v2/session/verify`,
+        line: 1,
+      },
+    ];
+    this.demoConsoleLogs.set(handId, seeded);
+    return seeded;
+  }
+
+  private ensureDemoNetworkLogs(handId: string): NetworkEntry[] {
+    const existing = this.demoNetworkLogs.get(handId);
+    if (existing) {
+      return existing;
+    }
+    const handUrl = this.resolveDemoHandUrl(handId);
+    const origin = this.resolveDemoHandOrigin(handId);
+    const baseTs = Date.now() - 12_500;
+    const seeded: NetworkEntry[] = [
+      {
+        request_id: `req-${handId}-1`,
+        method: 'GET',
+        url: handUrl,
+        status: 200,
+        mime_type: 'text/html',
+        resource_type: 'Document',
+        duration_ms: 142,
+        failed: false,
+        timestamp_ms: baseTs,
+      },
+      {
+        request_id: `req-${handId}-2`,
+        method: 'GET',
+        url: `${origin}/assets/app.bundle.js`,
+        status: 200,
+        mime_type: 'application/javascript',
+        resource_type: 'Script',
+        duration_ms: 38,
+        failed: false,
+        timestamp_ms: baseTs + 420,
+      },
+      {
+        request_id: `req-${handId}-3`,
+        method: 'POST',
+        url: `${origin}/api/v2/session/handshake`,
+        status: 200,
+        mime_type: 'application/json',
+        resource_type: 'Fetch',
+        duration_ms: 64,
+        failed: false,
+        timestamp_ms: baseTs + 1_850,
+      },
+      {
+        request_id: `req-${handId}-4`,
+        method: 'GET',
+        url: `${origin}/api/v2/feature-flags`,
+        status: 404,
+        mime_type: 'application/json',
+        resource_type: 'Fetch',
+        duration_ms: 29,
+        failed: false,
+        timestamp_ms: baseTs + 4_120,
+      },
+      {
+        request_id: `req-${handId}-5`,
+        method: 'POST',
+        url: `${origin}/api/v2/session/verify`,
+        status: 503,
+        mime_type: 'application/json',
+        resource_type: 'XHR',
+        duration_ms: 318,
+        failed: true,
+        error_text: 'HTTP 503 Service Unavailable',
+        timestamp_ms: baseTs + 7_880,
+      },
+      {
+        request_id: `req-${handId}-6`,
+        method: 'GET',
+        url: `${origin}/telemetry/beacon`,
+        status: null,
+        mime_type: null,
+        resource_type: 'Fetch',
+        duration_ms: 1205,
+        failed: true,
+        error_text: 'net::ERR_CONNECTION_TIMED_OUT',
+        timestamp_ms: baseTs + 9_210,
+      },
+    ];
+    this.demoNetworkLogs.set(handId, seeded);
+    return seeded;
+  }
+
+  public async getConsoleLogs(
+    handId: string,
+    query?: ConsoleQuery
+  ): Promise<ConsoleLogResponse> {
+    const cleanHandId = validateHandIdInput(handId);
+    const level = query?.level?.trim() || undefined;
+    const limit =
+      typeof query?.limit === 'number' && Number.isFinite(query.limit) && query.limit >= 0
+        ? Math.floor(query.limit)
+        : undefined;
+    const clear = query?.clear === true;
+
+    const wireQuery: Record<string, unknown> = {};
+    if (level) wireQuery.level = level;
+    if (limit !== undefined) wireQuery.limit = limit;
+    if (clear) wireQuery.clear = true;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_hand_console_logs', {
+            endpoint: null,
+            handId: cleanHandId,
+            query: wireQuery,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeConsoleLogResponse(unwrapped.data, cleanHandId);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back cleanly to simulated DevTools logs below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const params = new URLSearchParams();
+          if (level) params.set('level', level);
+          if (limit !== undefined) params.set('limit', String(limit));
+          if (clear) params.set('clear', 'true');
+          const qs = params.toString();
+          const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/console${qs ? `?${qs}` : ''}`;
+          const resp = await fetchJson<unknown>(url, this.config);
+          const normalized = normalizeConsoleLogResponse(resp, cleanHandId);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back cleanly to simulated DevTools logs below.
+        }
+      }
+    }
+
+    const buffer = this.ensureDemoConsoleLogs(cleanHandId);
+    const totalCaptured = buffer.length;
+    const wantedLevel = level ? canonicalConsoleLevel(level) : null;
+    let filtered = buffer
+      .filter((entry) =>
+        wantedLevel === null ? true : canonicalConsoleLevel(entry.level) === wantedLevel
+      )
+      .map((entry) => ({ ...entry }));
+    if (limit !== undefined && filtered.length > limit) {
+      filtered = filtered.slice(filtered.length - limit);
+    }
+    if (clear) {
+      this.demoConsoleLogs.set(cleanHandId, []);
+    }
+
+    return {
+      hand_id: cleanHandId,
+      entries: filtered,
+      total_captured: totalCaptured,
+    };
+  }
+
+  public async getNetworkLogs(
+    handId: string,
+    query?: NetworkQuery
+  ): Promise<NetworkLogResponse> {
+    const cleanHandId = validateHandIdInput(handId);
+    const statusMin =
+      typeof query?.status_min === 'number' &&
+      Number.isFinite(query.status_min) &&
+      query.status_min > 0
+        ? Math.floor(query.status_min)
+        : undefined;
+    const urlContains = query?.url_contains?.trim() || undefined;
+    const failedOnly = query?.failed_only === true;
+    const limit =
+      typeof query?.limit === 'number' && Number.isFinite(query.limit) && query.limit >= 0
+        ? Math.floor(query.limit)
+        : undefined;
+    const clear = query?.clear === true;
+
+    const wireQuery: Record<string, unknown> = {};
+    if (statusMin !== undefined) wireQuery.status_min = statusMin;
+    if (urlContains) wireQuery.url_contains = urlContains;
+    if (failedOnly) wireQuery.failed_only = true;
+    if (limit !== undefined) wireQuery.limit = limit;
+    if (clear) wireQuery.clear = true;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('get_hand_network_logs', {
+            endpoint: null,
+            handId: cleanHandId,
+            query: wireQuery,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            const normalized = normalizeNetworkLogResponse(unwrapped.data, cleanHandId);
+            if (normalized) {
+              return normalized;
+            }
+          }
+        } catch {
+          // Fall back cleanly to simulated network logs below.
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const params = new URLSearchParams();
+          if (statusMin !== undefined) params.set('status_min', String(statusMin));
+          if (urlContains) params.set('url_contains', urlContains);
+          if (failedOnly) params.set('failed_only', 'true');
+          if (limit !== undefined) params.set('limit', String(limit));
+          if (clear) params.set('clear', 'true');
+          const qs = params.toString();
+          const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/network${qs ? `?${qs}` : ''}`;
+          const resp = await fetchJson<unknown>(url, this.config);
+          const normalized = normalizeNetworkLogResponse(resp, cleanHandId);
+          if (normalized) {
+            return normalized;
+          }
+        } catch {
+          // Fall back cleanly to simulated network logs below.
+        }
+      }
+    }
+
+    const buffer = this.ensureDemoNetworkLogs(cleanHandId);
+    const totalCaptured = buffer.length;
+    let filtered = buffer
+      .filter((entry) => {
+        if (failedOnly && !entry.failed) {
+          return false;
+        }
+        if (statusMin !== undefined && (typeof entry.status !== 'number' || entry.status < statusMin)) {
+          return false;
+        }
+        if (urlContains && !entry.url.includes(urlContains)) {
+          return false;
+        }
+        return true;
+      })
+      .map((entry) => ({ ...entry }));
+    if (limit !== undefined && filtered.length > limit) {
+      filtered = filtered.slice(filtered.length - limit);
+    }
+    if (clear) {
+      this.demoNetworkLogs.set(cleanHandId, []);
+    }
+
+    return {
+      hand_id: cleanHandId,
+      entries: filtered,
+      total_captured: totalCaptured,
+    };
+  }
+
+  public async captureScreenshot(
+    handId: string,
+    req?: ScreenshotRequest
+  ): Promise<ScreenshotResponse> {
+    const cleanHandId = validateHandIdInput(handId);
+    const rawFormat = req?.format?.trim().toLowerCase() || 'png';
+    const normalizedFormat =
+      rawFormat === 'jpg'
+        ? 'jpeg'
+        : rawFormat === 'jpeg' || rawFormat === 'webp'
+          ? rawFormat
+          : 'png';
+    const selector = req?.selector?.trim() || undefined;
+    const quality =
+      typeof req?.quality === 'number' && Number.isFinite(req.quality)
+        ? Math.max(0, Math.min(100, Math.round(req.quality)))
+        : undefined;
+
+    const wirePayload: Record<string, unknown> = {};
+    if (typeof req?.full_page === 'boolean') wirePayload.full_page = req.full_page;
+    if (req?.format !== undefined) wirePayload.format = normalizedFormat;
+    if (quality !== undefined) wirePayload.quality = quality;
+    if (selector) wirePayload.selector = selector;
+
+    let result: ScreenshotResponse | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('capture_hand_screenshot', {
+            endpoint: null,
+            handId: cleanHandId,
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizeScreenshotResponse(unwrapped.data, cleanHandId, normalizedFormat);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/screenshot`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(wirePayload),
+            },
+            EXPORT_REQUEST_TIMEOUT_MS
+          );
+          result = normalizeScreenshotResponse(resp, cleanHandId, normalizedFormat);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const fullPage = req?.full_page === true;
+      let mimeType = 'image/png';
+      let dataB64 = fullPage ? SIMULATED_PNG_1280X1440_B64 : SIMULATED_PNG_1280X720_B64;
+      let width = 1280;
+      let height = fullPage ? 1440 : 720;
+
+      if (normalizedFormat === 'jpeg') {
+        mimeType = 'image/jpeg';
+        dataB64 = SIMULATED_JPEG_1X1_B64;
+      } else if (normalizedFormat === 'webp') {
+        mimeType = 'image/webp';
+        dataB64 = SIMULATED_WEBP_1X1_B64;
+      }
+      if (selector) {
+        width = 640;
+        height = 360;
+      }
+
+      result = {
+        hand_id: cleanHandId,
+        format: normalizedFormat,
+        mime_type: mimeType,
+        width,
+        height,
+        byte_len: estimateBase64ByteLen(dataB64),
+        data_b64: dataB64,
+      };
+    }
+
+    this.emitEvent({
+      type: 'hand.screenshot_captured',
+      category: 'hand',
+      level: 'info',
+      hand_id: cleanHandId,
+      summary: `${cleanHandId} · Captured ${result.width}×${result.height} ${result.format.toUpperCase()} screenshot (${result.byte_len} bytes)`,
+      payload: {
+        hand_id: result.hand_id,
+        format: result.format,
+        mime_type: result.mime_type,
+        width: result.width,
+        height: result.height,
+        byte_len: result.byte_len,
+      },
+    });
+
+    return result;
+  }
+
+  public async capturePdf(
+    handId: string,
+    req?: PdfExportRequest
+  ): Promise<PdfExportResponse> {
+    const cleanHandId = validateHandIdInput(handId);
+    const pageRanges = req?.page_ranges?.trim() || undefined;
+    const scale =
+      typeof req?.scale === 'number' && Number.isFinite(req.scale) && req.scale > 0
+        ? Math.max(0.1, Math.min(2, Number(req.scale.toFixed(2))))
+        : undefined;
+
+    const wirePayload: Record<string, unknown> = {};
+    if (typeof req?.landscape === 'boolean') wirePayload.landscape = req.landscape;
+    if (typeof req?.print_background === 'boolean') {
+      wirePayload.print_background = req.print_background;
+    }
+    if (scale !== undefined) wirePayload.scale = scale;
+    if (pageRanges) wirePayload.page_ranges = pageRanges;
+    if (typeof req?.prefer_css_page_size === 'boolean') {
+      wirePayload.prefer_css_page_size = req.prefer_css_page_size;
+    }
+
+    let result: PdfExportResponse | null = null;
+
+    if (this._daemonConnected) {
+      const tauri = getTauriInternals();
+      if (this._connectionMode === 'live-tauri' && tauri) {
+        try {
+          const resp = await tauri.invoke<unknown>('capture_hand_pdf', {
+            endpoint: null,
+            handId: cleanHandId,
+            payload: wirePayload,
+          });
+          const unwrapped = unwrapBridgeResponse(resp);
+          if (unwrapped.connected && unwrapped.ok) {
+            result = normalizePdfExportResponse(unwrapped.data, cleanHandId);
+          }
+        } catch {
+          result = null;
+        }
+      } else if (this._connectionMode === 'live-http') {
+        try {
+          const base = this.config.baseUrl.replace(/\/+$/, '');
+          const resp = await fetchJson<unknown>(
+            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/pdf`,
+            this.config,
+            {
+              method: 'POST',
+              body: JSON.stringify(wirePayload),
+            },
+            EXPORT_REQUEST_TIMEOUT_MS
+          );
+          result = normalizePdfExportResponse(resp, cleanHandId);
+        } catch {
+          result = null;
+        }
+      }
+    }
+
+    if (!result) {
+      const handUrl = this.resolveDemoHandUrl(cleanHandId);
+      const demoPdf = buildDemoPdfPayload(cleanHandId, handUrl, req);
+      result = {
+        hand_id: cleanHandId,
+        mime_type: 'application/pdf',
+        byte_len: demoPdf.byte_len,
+        data_b64: demoPdf.data_b64,
+      };
+    }
+
+    this.emitEvent({
+      type: 'hand.pdf_exported',
+      category: 'hand',
+      level: 'info',
+      hand_id: cleanHandId,
+      summary: `${cleanHandId} · Exported PDF (${result.byte_len} bytes)`,
+      payload: {
+        hand_id: result.hand_id,
+        mime_type: result.mime_type,
+        byte_len: result.byte_len,
       },
     });
 

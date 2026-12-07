@@ -9,15 +9,21 @@ import {
   normalizeCancelScheduleResponse,
   normalizeCapturedHttpExchangeSummary,
   normalizeConfigReloadResponse,
+  normalizeConsoleEntry,
+  normalizeConsoleLogResponse,
   normalizeDeleteScriptResponse,
+  normalizeNetworkEntry,
+  normalizeNetworkLogResponse,
   normalizeOtaApplyResponse,
   normalizeOtaAutoPolicy,
   normalizeOtaCheckResponse,
   normalizeOtaRollbackResponse,
   normalizeOtaStageResponse,
   normalizeOtaStatusResponse,
+  normalizePdfExportResponse,
   normalizeScheduleExecutionProfile,
   normalizeScheduleTaskSummary,
+  normalizeScreenshotResponse,
   normalizeScriptRecord,
   normalizeScriptRecordingStatus,
   normalizeScriptRunResult,
@@ -6371,5 +6377,473 @@ describe('HealthResponse.driver & ActResponse.eval_results parity', () => {
     };
     expect(actWithEval.eval_results).toEqual(['Example Domain']);
     expect(actWithoutEval.eval_results).toBeUndefined();
+  });
+});
+
+describe('DaemonControlClient — Wave M Live DevTools & Export', () => {
+  test('normalizers validate Console, Network, Screenshot, and PDF DTOs cleanly', () => {
+    expect(normalizeConsoleEntry(null)).toBeNull();
+    expect(normalizeConsoleEntry({ level: 'error' })).toBeNull();
+    expect(
+      normalizeConsoleEntry({
+        level: 'WARN',
+        text: 'Storage quota near limit',
+        timestamp_ms: 1700000000123,
+        url: 'https://shop.example.com/app.js',
+        line: 42,
+      })
+    ).toEqual({
+      level: 'warn',
+      text: 'Storage quota near limit',
+      timestamp_ms: 1700000000123,
+      url: 'https://shop.example.com/app.js',
+      line: 42,
+    });
+
+    const consoleResp = normalizeConsoleLogResponse(
+      {
+        hand_id: 'h9',
+        entries: [
+          { level: 'error', text: 'Boom', timestamp_ms: 100 },
+          { broken: true },
+        ],
+        total_captured: 5,
+      },
+      'fallback'
+    );
+    expect(consoleResp?.hand_id).toBe('h9');
+    expect(consoleResp?.entries).toHaveLength(1);
+    expect(consoleResp?.total_captured).toBe(5);
+
+    expect(normalizeNetworkEntry({ method: 'GET' })).toBeNull();
+    const netEntry = normalizeNetworkEntry({
+      request_id: 'req-42',
+      method: 'post',
+      url: 'https://api.example.com/v1/checkout',
+      status: 503,
+      mime_type: 'application/json',
+      resource_type: 'Fetch',
+      duration_ms: 215,
+      failed: true,
+      error_text: 'Service Unavailable',
+      timestamp_ms: 1700000001000,
+    });
+    expect(netEntry).toEqual({
+      request_id: 'req-42',
+      method: 'POST',
+      url: 'https://api.example.com/v1/checkout',
+      status: 503,
+      mime_type: 'application/json',
+      resource_type: 'Fetch',
+      duration_ms: 215,
+      failed: true,
+      error_text: 'Service Unavailable',
+      timestamp_ms: 1700000001000,
+    });
+
+    const netResp = normalizeNetworkLogResponse(
+      {
+        entries: [netEntry],
+        total_captured: 1,
+      },
+      'h4'
+    );
+    expect(netResp?.hand_id).toBe('h4');
+    expect(netResp?.entries).toHaveLength(1);
+
+    expect(normalizeScreenshotResponse({ format: 'png' }, 'h1')).toBeNull();
+    const shotResp = normalizeScreenshotResponse(
+      {
+        hand_id: 'h1',
+        format: 'PNG',
+        width: 1280,
+        height: 720,
+        data_b64: 'iVBORw0KGgo=',
+      },
+      'h1'
+    );
+    expect(shotResp).toEqual({
+      hand_id: 'h1',
+      format: 'png',
+      mime_type: 'image/png',
+      width: 1280,
+      height: 720,
+      byte_len: 8,
+      data_b64: 'iVBORw0KGgo=',
+    });
+
+    expect(normalizePdfExportResponse({ mime_type: 'application/pdf' }, 'h1')).toBeNull();
+    const pdfResp = normalizePdfExportResponse(
+      {
+        data_b64: btoa('%PDF-1.4\n%%EOF\n'),
+      },
+      'h2'
+    );
+    expect(pdfResp?.hand_id).toBe('h2');
+    expect(pdfResp?.mime_type).toBe('application/pdf');
+    expect(pdfResp?.byte_len).toBe(15);
+  });
+
+  test('simulated mode supports console/network filtering, clearing, PNG/JPEG/WebP screenshots, and PDF exports', async () => {
+    const client = createDaemonClient();
+    const events: DaemonEventDto[] = [];
+    const unsubscribe = client.subscribeEvents((ev) => events.push(ev));
+
+    // Console: full list + level filters + limit + clear
+    const allConsole = await client.getConsoleLogs('h1');
+    expect(allConsole.hand_id).toBe('h1');
+    expect(allConsole.total_captured).toBe(5);
+    expect(allConsole.entries).toHaveLength(5);
+
+    const errConsole = await client.getConsoleLogs('h1', { level: 'error' });
+    expect(errConsole.entries.length).toBe(2);
+    expect(errConsole.entries.every((e) => e.level === 'error')).toBe(true);
+
+    const warnConsole = await client.getConsoleLogs('h1', { level: 'warning' });
+    expect(warnConsole.entries.length).toBe(1);
+    expect(warnConsole.entries[0]?.level).toBe('warn');
+
+    const limitedConsole = await client.getConsoleLogs('h1', { limit: 2 });
+    expect(limitedConsole.entries).toHaveLength(2);
+    expect(limitedConsole.total_captured).toBe(5);
+
+    const clearedConsole = await client.getConsoleLogs('h1', { clear: true });
+    expect(clearedConsole.entries).toHaveLength(5);
+    const afterClearConsole = await client.getConsoleLogs('h1');
+    expect(afterClearConsole.entries).toHaveLength(0);
+    expect(afterClearConsole.total_captured).toBe(0);
+
+    // Network: full list + status_min + url_contains + failed_only + limit + clear
+    const allNet = await client.getNetworkLogs('h1');
+    expect(allNet.hand_id).toBe('h1');
+    expect(allNet.total_captured).toBe(6);
+    expect(allNet.entries).toHaveLength(6);
+
+    const statusMinNet = await client.getNetworkLogs('h1', { status_min: 400 });
+    expect(statusMinNet.entries.length).toBe(2);
+    expect(statusMinNet.entries.every((e) => (e.status ?? 0) >= 400)).toBe(true);
+
+    const failedOnlyNet = await client.getNetworkLogs('h1', { failed_only: true });
+    expect(failedOnlyNet.entries.length).toBe(2);
+    expect(failedOnlyNet.entries.every((e) => e.failed)).toBe(true);
+
+    const urlFilteredNet = await client.getNetworkLogs('h1', { url_contains: '/api/v2/session' });
+    expect(urlFilteredNet.entries.length).toBe(2);
+    expect(urlFilteredNet.entries.every((e) => e.url.includes('/api/v2/session'))).toBe(true);
+
+    const limitedNet = await client.getNetworkLogs('h1', { limit: 3 });
+    expect(limitedNet.entries).toHaveLength(3);
+
+    await client.getNetworkLogs('h1', { clear: true });
+    const afterClearNet = await client.getNetworkLogs('h1');
+    expect(afterClearNet.entries).toHaveLength(0);
+    expect(afterClearNet.total_captured).toBe(0);
+
+    // Screenshot: PNG (1280x720 valid PNG magic bytes), full_page PNG, JPEG, WebP
+    const pngShot = await client.captureScreenshot('h1', { format: 'png' });
+    expect(pngShot.hand_id).toBe('h1');
+    expect(pngShot.format).toBe('png');
+    expect(pngShot.mime_type).toBe('image/png');
+    expect(pngShot.width).toBe(1280);
+    expect(pngShot.height).toBe(720);
+    expect(pngShot.byte_len).toBeGreaterThan(100);
+    const pngBinary = atob(pngShot.data_b64);
+    expect(pngBinary.charCodeAt(0)).toBe(0x89);
+    expect(pngBinary.slice(1, 4)).toBe('PNG');
+
+    const fullPageShot = await client.captureScreenshot('h1', { full_page: true, format: 'png' });
+    expect(fullPageShot.height).toBe(1440);
+
+    const jpegShot = await client.captureScreenshot('h1', { format: 'jpeg', quality: 80 });
+    expect(jpegShot.format).toBe('jpeg');
+    expect(jpegShot.mime_type).toBe('image/jpeg');
+    expect(jpegShot.byte_len).toBeGreaterThan(0);
+
+    const webpShot = await client.captureScreenshot('h1', { format: 'webp', selector: '#main' });
+    expect(webpShot.format).toBe('webp');
+    expect(webpShot.mime_type).toBe('image/webp');
+    expect(webpShot.width).toBe(640);
+    expect(webpShot.height).toBe(360);
+
+    // PDF export: valid %PDF-1.4 payload with portrait & landscape MediaBox
+    const pdfRes = await client.capturePdf('h1', { print_background: true });
+    expect(pdfRes.hand_id).toBe('h1');
+    expect(pdfRes.mime_type).toBe('application/pdf');
+    expect(pdfRes.byte_len).toBeGreaterThan(200);
+    const decodedPdf = atob(pdfRes.data_b64);
+    expect(decodedPdf.startsWith('%PDF-1.4')).toBe(true);
+    expect(decodedPdf.trimEnd().endsWith('%%EOF')).toBe(true);
+    expect(decodedPdf).toContain('MediaBox [0 0 612 792]');
+
+    const landscapePdf = await client.capturePdf('h1', { landscape: true });
+    expect(atob(landscapePdf.data_b64)).toContain('MediaBox [0 0 792 612]');
+
+    unsubscribe();
+    expect(events.some((ev) => ev.type === 'hand.screenshot_captured')).toBe(true);
+    expect(events.some((ev) => ev.type === 'hand.pdf_exported')).toBe(true);
+
+    // Reject invalid hand_id traversal attempts
+    let badIdErr: Error | null = null;
+    try {
+      await client.getConsoleLogs('../escape');
+    } catch (err) {
+      badIdErr = err instanceof Error ? err : new Error(String(err));
+    }
+    expect(badIdErr).not.toBeNull();
+  });
+
+  test('live-http calls /v1/hands/{id}/console|network|screenshot|pdf with query params/bodies and falls back cleanly on error', async () => {
+    let failNext = false;
+    const { client, requests } = await connectClientToMockHttp((url, method, body) => {
+      if (failNext) {
+        throw new Error('ECONNREFUSED');
+      }
+      if (url.includes('/v1/hands/h7/console') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h7',
+            entries: [
+              {
+                level: 'error',
+                text: 'Live ReferenceError: token is not defined',
+                timestamp_ms: 1700001000000,
+                url: 'https://live.example.com/main.js',
+                line: 91,
+              },
+            ],
+            total_captured: 3,
+          },
+          error: null,
+        });
+      }
+      if (url.includes('/v1/hands/h7/network') && method === 'GET') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h7',
+            entries: [
+              {
+                request_id: 'live-req-1',
+                method: 'POST',
+                url: 'https://live.example.com/api/orders',
+                status: 502,
+                mime_type: 'application/json',
+                resource_type: 'Fetch',
+                duration_ms: 412,
+                failed: true,
+                error_text: 'Bad Gateway',
+                timestamp_ms: 1700001000500,
+              },
+            ],
+            total_captured: 9,
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/h7/screenshot') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h7',
+            format: String(body?.format ?? 'png'),
+            mime_type: 'image/png',
+            width: 1440,
+            height: 900,
+            byte_len: 12,
+            data_b64: btoa('fake-png-bin'),
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/h7/pdf') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h7',
+            mime_type: 'application/pdf',
+            byte_len: 16,
+            data_b64: btoa('%PDF-1.4\n%%EOF\n!'),
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const consoleRes = await client.getConsoleLogs('h7', {
+      level: 'error',
+      limit: 25,
+      clear: true,
+    });
+    expect(consoleRes.hand_id).toBe('h7');
+    expect(consoleRes.total_captured).toBe(3);
+    expect(consoleRes.entries[0]?.text).toBe('Live ReferenceError: token is not defined');
+
+    const netRes = await client.getNetworkLogs('h7', {
+      status_min: 400,
+      url_contains: '/api/orders',
+      failed_only: true,
+      limit: 50,
+      clear: true,
+    });
+    expect(netRes.hand_id).toBe('h7');
+    expect(netRes.total_captured).toBe(9);
+    expect(netRes.entries[0]?.status).toBe(502);
+    expect(netRes.entries[0]?.failed).toBe(true);
+
+    const shotRes = await client.captureScreenshot('h7', {
+      full_page: true,
+      format: 'png',
+      quality: 90,
+      selector: '#checkout',
+    });
+    expect(shotRes.width).toBe(1440);
+    expect(shotRes.height).toBe(900);
+    expect(shotRes.data_b64).toBe(btoa('fake-png-bin'));
+
+    const pdfRes = await client.capturePdf('h7', {
+      landscape: true,
+      print_background: true,
+      scale: 0.85,
+      page_ranges: '1-2',
+      prefer_css_page_size: false,
+    });
+    expect(pdfRes.mime_type).toBe('application/pdf');
+    expect(pdfRes.byte_len).toBe(16);
+
+    const consoleReq = requests.find((r) => r.url.includes('/v1/hands/h7/console'));
+    expect(consoleReq?.method).toBe('GET');
+    expect(consoleReq?.url).toContain('level=error');
+    expect(consoleReq?.url).toContain('limit=25');
+    expect(consoleReq?.url).toContain('clear=true');
+
+    const netReq = requests.find((r) => r.url.includes('/v1/hands/h7/network'));
+    expect(netReq?.method).toBe('GET');
+    expect(netReq?.url).toContain('status_min=400');
+    expect(netReq?.url).toContain('url_contains=%2Fapi%2Forders');
+    expect(netReq?.url).toContain('failed_only=true');
+    expect(netReq?.url).toContain('limit=50');
+    expect(netReq?.url).toContain('clear=true');
+
+    const shotReq = requests.find((r) => r.url.endsWith('/v1/hands/h7/screenshot'));
+    expect(shotReq?.method).toBe('POST');
+    expect(shotReq?.body).toEqual({
+      full_page: true,
+      format: 'png',
+      quality: 90,
+      selector: '#checkout',
+    });
+
+    const pdfReq = requests.find((r) => r.url.endsWith('/v1/hands/h7/pdf'));
+    expect(pdfReq?.method).toBe('POST');
+    expect(pdfReq?.body).toEqual({
+      landscape: true,
+      print_background: true,
+      scale: 0.85,
+      page_ranges: '1-2',
+      prefer_css_page_size: false,
+    });
+
+    // Live HTTP failure falls back seamlessly to simulated DevTools & export payloads
+    failNext = true;
+    const fallbackConsole = await client.getConsoleLogs('h7');
+    expect(fallbackConsole.entries.length).toBeGreaterThan(0);
+    const fallbackNet = await client.getNetworkLogs('h7');
+    expect(fallbackNet.entries.length).toBeGreaterThan(0);
+    const fallbackShot = await client.captureScreenshot('h7', { format: 'png' });
+    expect(fallbackShot.width).toBe(1280);
+    expect(fallbackShot.height).toBe(720);
+    const fallbackPdf = await client.capturePdf('h7', { print_background: true });
+    expect(atob(fallbackPdf.data_b64).startsWith('%PDF-1.4')).toBe(true);
+  });
+
+  test('live-tauri invokes DevTools & Export commands and falls back cleanly if bridge command is unavailable', async () => {
+    let failBridge = false;
+    const { client, calls } = await connectClientToMockTauri(async (cmd) => {
+      if (failBridge) {
+        throw new Error(`Command ${cmd} not registered`);
+      }
+      if (cmd === 'get_hand_console_logs') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h3',
+            entries: [{ level: 'warn', text: 'UDS warning', timestamp_ms: 1700002000000 }],
+            total_captured: 1,
+          },
+        };
+      }
+      if (cmd === 'get_hand_network_logs') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h3',
+            entries: [
+              {
+                request_id: 'uds-req-1',
+                method: 'GET',
+                url: 'https://uds.example.com/status',
+                status: 200,
+                duration_ms: 19,
+                failed: false,
+                timestamp_ms: 1700002000100,
+              },
+            ],
+            total_captured: 1,
+          },
+        };
+      }
+      if (cmd === 'capture_hand_screenshot') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h3',
+            format: 'png',
+            mime_type: 'image/png',
+            width: 1280,
+            height: 720,
+            byte_len: 7,
+            data_b64: btoa('uds-png'),
+          },
+        };
+      }
+      if (cmd === 'capture_hand_pdf') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: {
+            hand_id: 'h3',
+            mime_type: 'application/pdf',
+            byte_len: 14,
+            data_b64: btoa('%PDF-1.4\n%%EOF'),
+          },
+        };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const c = await client.getConsoleLogs('h3', { level: 'warn' });
+    expect(c.entries[0]?.text).toBe('UDS warning');
+    const n = await client.getNetworkLogs('h3', { limit: 10 });
+    expect(n.entries[0]?.request_id).toBe('uds-req-1');
+    const s = await client.captureScreenshot('h3', { format: 'png' });
+    expect(s.data_b64).toBe(btoa('uds-png'));
+    const p = await client.capturePdf('h3', { print_background: true });
+    expect(p.byte_len).toBe(14);
+
+    expect(calls.some((call) => call.cmd === 'get_hand_console_logs')).toBe(true);
+    expect(calls.some((call) => call.cmd === 'get_hand_network_logs')).toBe(true);
+    expect(calls.some((call) => call.cmd === 'capture_hand_screenshot')).toBe(true);
+    expect(calls.some((call) => call.cmd === 'capture_hand_pdf')).toBe(true);
+
+    failBridge = true;
+    const fallbackShot = await client.captureScreenshot('h3', { format: 'png' });
+    expect(fallbackShot.width).toBe(1280);
+    const fallbackPdf = await client.capturePdf('h3');
+    expect(atob(fallbackPdf.data_b64).startsWith('%PDF-1.4')).toBe(true);
   });
 });

@@ -1650,6 +1650,7 @@ export function App() {
       <TakeoverModal
         hand={focusedTakeoverHand}
         connectionMode={connectionMode}
+        daemonClient={daemonClient}
         onResume={handleResume}
         onDismiss={() => setFocusedTakeoverHandId(null)}
         onSendInputEvent={handleTakeoverInputEvent}
