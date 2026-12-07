@@ -234,6 +234,10 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Optional CSS selector scoping the snapshot subtree",
                 },
+                "include_iframes": {
+                    "type": "boolean",
+                    "description": "Pierce child iframes and inline their interactive elements",
+                },
             },
             "required": ["hand_id"],
         },
@@ -243,7 +247,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "description": (
             "Execute a single atomic interaction on a compact element handle "
             "(click, type, fill, key, press, wait, eval, navigate, hover, select, "
-            "scroll, wait_for_text, wait_for_url, wait_for_selector)."
+            "scroll, upload, wait_for_text, wait_for_url, wait_for_selector)."
         ),
         "inputSchema": {
             "type": "object",
@@ -268,6 +272,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "hover",
                         "select",
                         "scroll",
+                        "upload",
                         "wait_for_text",
                         "wait_for_url",
                         "wait_for_selector",
@@ -281,6 +286,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "handle": {
                     "type": "string",
                     "description": "Alias for `ref`",
+                },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Local file paths to attach for `upload`",
                 },
                 "text": {
                     "type": "string",
@@ -1503,6 +1513,32 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         if delta_y is not None:
             out["delta_y"] = delta_y
         return out
+    if verb == "upload":
+        handle = _require_one_of_str(step, ("ref", "handle"))
+        raw_files = step.get("files")
+        file_list: list[str]
+        if isinstance(raw_files, str):
+            if not raw_files.strip():
+                raise _invalid_config("`upload` `files` must not be empty")
+            file_list = [raw_files]
+        elif isinstance(raw_files, Sequence) and not isinstance(raw_files, (bytes, bytearray)):
+            file_list = []
+            for item in raw_files:
+                if not isinstance(item, str) or not item.strip():
+                    raise _invalid_config("`upload` `files` entries must be non-empty strings")
+                file_list.append(item)
+            if not file_list:
+                raise _invalid_config("`upload` `files` must contain at least one file path")
+        elif raw_files is None:
+            single = _opt_str(step, "file") or _opt_str(step, "path")
+            if not single:
+                raise _invalid_config(
+                    "`upload` requires non-empty `files` array or `file`/`path` string"
+                )
+            file_list = [single]
+        else:
+            raise _invalid_config("`upload` `files` must be a list of file path strings")
+        return {"kind": "upload", "handle": handle, "files": file_list}
     if verb in ("wait_for_text", "wait-text"):
         out = {
             "kind": "wait_for_text",
@@ -1535,7 +1571,7 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         return out
     raise _invalid_config(
         f"Unsupported action `{raw_verb}`; expected click, type, fill, key, "
-        "press, wait, wait_ms, eval, navigate, hover, select, scroll, "
+        "press, wait, wait_ms, eval, navigate, hover, select, scroll, upload, "
         "wait_for_text, wait_for_url, or wait_for_selector"
     )
 
@@ -1747,6 +1783,7 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
     max_nodes = _opt_int(args, "max_nodes", minimum=1)
     include_text = _opt_bool(args, "include_text")
     selector = _opt_str(args, "selector")
+    include_iframes = _opt_bool(args, "include_iframes")
     return {
         "hand_id": hand_id,
         "mode": mode,
@@ -1754,6 +1791,7 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
         "max_nodes": max_nodes,
         "include_text": include_text,
         "selector": selector,
+        "include_iframes": include_iframes,
     }
 
 
@@ -2240,6 +2278,7 @@ def dispatch_tool_call(
                 max_nodes=params["max_nodes"],
                 include_text=params["include_text"],
                 selector=params["selector"],
+                include_iframes=params["include_iframes"],
             ),
         )
 
@@ -2528,6 +2567,7 @@ async def async_dispatch_tool_call(
                 max_nodes=params["max_nodes"],
                 include_text=params["include_text"],
                 selector=params["selector"],
+                include_iframes=params["include_iframes"],
             ),
         )
 

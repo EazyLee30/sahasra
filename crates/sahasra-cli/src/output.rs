@@ -6,8 +6,8 @@ use std::path::Path;
 use sahasra_core::{
     ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, ConsoleLogResponse,
     FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse, LicenseStatusResponse,
-    NetworkLogResponse, OverflowMode, OverflowTarget, RoutingMode, ScreenshotResponse,
-    SnapshotResponse, SwarmRunStatus,
+    NetworkLogResponse, OverflowMode, OverflowTarget, PdfExportResponse, RoutingMode,
+    ScreenshotResponse, SnapshotResponse, SwarmRunStatus,
 };
 use serde::Serialize;
 
@@ -413,6 +413,20 @@ pub fn format_screenshot_response(resp: &ScreenshotResponse, out_path: Option<&P
         resp.mime_type,
         resp.width,
         resp.height,
+        resp.byte_len,
+        resp.data_b64.len()
+    )
+}
+
+/// Formats a [`PdfExportResponse`] for `sahasra hand pdf` / `sahasra pdf`.
+pub fn format_pdf_response(resp: &PdfExportResponse, out_path: Option<&Path>) -> String {
+    if let Some(path) = out_path {
+        return format!("Saved PDF to {} ({} bytes)", path.display(), resp.byte_len);
+    }
+    format!(
+        "pdf for hand {}\n  mime_type : {}\n  bytes     : {}\n  data_b64  : {} chars (pass --out <PATH> to write PDF file)",
+        resp.hand_id,
+        resp.mime_type,
         resp.byte_len,
         resp.data_b64.len()
     )
@@ -2703,5 +2717,25 @@ mod tests {
         assert!(summary.contains("png (image/png)"));
         assert!(summary.contains("1280x720"));
         assert!(summary.contains("1234"));
+    }
+
+    #[test]
+    fn formats_pdf_output_with_and_without_out_path() {
+        use sahasra_core::HandId;
+
+        let pdf = PdfExportResponse {
+            hand_id: HandId::new("h1"),
+            mime_type: "application/pdf".to_owned(),
+            byte_len: 4096,
+            data_b64: "JVBERi0xLjQK".to_owned(),
+        };
+        assert_eq!(
+            format_pdf_response(&pdf, Some(Path::new("/tmp/out.pdf"))),
+            "Saved PDF to /tmp/out.pdf (4096 bytes)"
+        );
+        let pdf_summary = format_pdf_response(&pdf, None);
+        assert!(pdf_summary.contains("pdf for hand h1"));
+        assert!(pdf_summary.contains("application/pdf"));
+        assert!(pdf_summary.contains("4096"));
     }
 }

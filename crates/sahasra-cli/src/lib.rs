@@ -19,16 +19,16 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use sahasra_core::{
-    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery, SahasraError,
-    SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest, SwarmRunRequest,
-    SwarmRunStatus, SwarmTaskFile, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery,
+    PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest,
+    SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState, TakeoverRequest,
 };
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliShellKind, Command, DagCommand, DagRunArgs, DesktopArgs,
     DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand, FleetPlanArgs,
-    HandCommand, HandConsoleArgs, HandCreateArgs, HandNetworkArgs, HandScreenshotArgs,
+    HandCommand, HandConsoleArgs, HandCreateArgs, HandNetworkArgs, HandPdfArgs, HandScreenshotArgs,
     LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand,
     ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs,
     ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs,
@@ -525,6 +525,7 @@ async fn execute_daemon_command(
         Command::Console(args) => execute_hand_console(args, client, out_cfg).await,
         Command::Network(args) => execute_hand_network(args, client, out_cfg).await,
         Command::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
+        Command::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
         Command::Sync(args) => execute_sync_command(args.command, client, out_cfg).await,
@@ -592,7 +593,7 @@ async fn execute_hand_operation(
                 max_nodes: args.max_nodes,
                 include_text: args.include_text,
                 selector,
-                include_iframes: false,
+                include_iframes: args.include_iframes,
             };
             let snap = client.snapshot_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -719,6 +720,7 @@ async fn execute_hand_command(
         HandCommand::Console(args) => execute_hand_console(args, client, out_cfg).await,
         HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
         HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
+        HandCommand::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,
     }
 }
 
@@ -835,6 +837,75 @@ async fn execute_hand_screenshot(
         out_cfg,
         &resp,
         |r| output::format_screenshot_response(r, out_ref),
+    )))
+}
+
+async fn execute_hand_pdf(
+    args: HandPdfArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    if let Some(ref out_path) = args.out
+        && (out_path.as_os_str().is_empty() || out_path.to_string_lossy().trim().is_empty())
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--out` path must not be empty",
+            None,
+        ));
+    }
+    if let Some(scale) = args.scale
+        && (!scale.is_finite() || !(0.1..=2.0).contains(&scale))
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--scale` must be a finite number between 0.1 and 2.0",
+            None,
+        ));
+    }
+    let page_ranges = normalize_optional_nonempty(args.page_ranges, "`--page-ranges`")?;
+    let req = PdfExportRequest {
+        landscape: args.landscape,
+        print_background: !args.no_background,
+        scale: args.scale,
+        page_ranges,
+        prefer_css_page_size: args.prefer_css_page_size,
+    };
+    let resp = client.capture_pdf(&valid_hand, &req).await?;
+
+    if let Some(ref out_path) = args.out {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(resp.data_b64.trim())
+            .map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to decode PDF base64 payload for `{}`: {err}",
+                    out_path.display()
+                ))
+            })?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to create PDF output directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(out_path, &decoded).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed writing PDF to `{}`: {err}",
+                out_path.display()
+            ))
+        })?;
+    }
+
+    let out_ref = args.out.as_deref();
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |r| output::format_pdf_response(r, out_ref),
     )))
 }
 

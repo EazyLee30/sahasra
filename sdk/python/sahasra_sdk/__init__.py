@@ -188,6 +188,8 @@ from .types import (
     ScreencastFrameEvent,
     ScreencastOptions,
     ScreencastWireFrame,
+    PdfExportRequest,
+    PdfExportResponse,
     ScreenshotFormat,
     ScreenshotRequest,
     ScreenshotResponse,
@@ -227,6 +229,7 @@ from .types import (
     act_scroll,
     act_select,
     act_type,
+    act_upload,
     act_wait_for_selector,
     act_wait_for_text,
     act_wait_for_url,
@@ -349,6 +352,7 @@ __all__ = [
     "act_wait_for_text",
     "act_wait_for_url",
     "act_wait_for_selector",
+    "act_upload",
     "TakeoverRequest",
     "TakeoverResponse",
     "ResumeRequest",
@@ -494,4 +498,7 @@ __all__ = [
     "ScreenshotFormat",
     "ScreenshotRequest",
     "ScreenshotResponse",
+    # Wave M Iframe, Upload & PDF Export Types
+    "PdfExportRequest",
+    "PdfExportResponse",
 ]

@@ -1001,6 +1001,21 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             normalize_action_step({"action": "wait-selector", "selector": "#main", "timeout_ms": 1500}),
             {"kind": "wait_for_selector", "selector": "#main", "timeout_ms": 1500},
         )
+        self.assertEqual(
+            normalize_action_step({"action": "upload", "ref": "@h1:e7", "files": ["/tmp/a.pdf", "/tmp/b.png"]}),
+            {"kind": "upload", "handle": "@h1:e7", "files": ["/tmp/a.pdf", "/tmp/b.png"]},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "upload", "handle": "@h1:e8", "file": "/tmp/one.txt"}),
+            {"kind": "upload", "handle": "@h1:e8", "files": ["/tmp/one.txt"]},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "upload", "ref": "@h1:e9", "path": "/tmp/two.csv"}),
+            {"kind": "upload", "handle": "@h1:e9", "files": ["/tmp/two.csv"]},
+        )
+        with self.assertRaises(SahasraApiError) as bad_upload:
+            normalize_action_step({"action": "upload", "ref": "@h1:e9", "files": []})
+        self.assertEqual(bad_upload.exception.code, "INVALID_CONFIG")
         with self.assertRaises(SahasraApiError) as bad_action:
             normalize_action_step({"action": "teleport"})
         self.assertEqual(bad_action.exception.code, "INVALID_CONFIG")
@@ -1023,7 +1038,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 ),
                 ("hand_list", {"state_filter": "running", "enclave": "default", "include_hibernated": True}),
                 ("hand_navigate", {"hand_id": "h1", "url": "https://example.org", "return_snapshot": True}),
-                ("hand_snapshot", {"hand_id": "h1", "mode": "diff", "since_rev": 1, "max_nodes": 20, "include_text": True, "selector": "#main"}),
+                ("hand_snapshot", {"hand_id": "h1", "mode": "diff", "since_rev": 1, "max_nodes": 20, "include_text": True, "selector": "#main", "include_iframes": True}),
                 (
                     "hand_act",
                     {

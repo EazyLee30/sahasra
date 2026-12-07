@@ -59,7 +59,7 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
-默认情况下，`sahasra snapshot` 仅保留可交互控件与语义地标（标题、状态/告警区、表格）并裁剪纯 `<p>` 段落正文以节省约 90% Token；如需把可见段落也纳入快照和 Diff 变更检测，请传入 `--include-text`（MCP 传 `include_text: true`），或使用 `--selector "#main"` 将快照限定在指定 CSS 子树。
+默认情况下，`sahasra snapshot` 仅保留可交互控件与语义地标（标题、状态/告警区、表格）并裁剪纯 `<p>` 段落正文以节省约 90% Token；如需把可见段落也纳入快照和 Diff 变更检测，请传入 `--include-text`（MCP 传 `include_text: true`），使用 `--selector "#main"` 将快照限定在指定 CSS 子树，或传入 `--include-iframes`（MCP 传 `include_iframes: true`）穿透采集子 `iframe` 元素。
 
 无需 Chromium 进行轻量页面抓取时，可传入 `--engine eco`，使用内置的纯 Rust HTTP/HTML-to-AXTree 引擎（约 2 MiB，无 JS 虚拟机）或可选的外部 Eco CDP 二进制（Moli / Obscura / Lightpanda）。所有出站 HTTP 客户端（`sahasra api`、Eco HTTP、脚本与 OTA）均遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 以及系统 / `SSL_CERT_FILE` CA 证书。
 
@@ -69,21 +69,23 @@ sahasra hand close h1
 # 精简 11 工具 MCP 核心配置
 sahasra mcp --profile core
 
-# CSS 选择器限定快照与可见正文
-sahasra hand snapshot h1 --selector "#main" --include-text
+# CSS 选择器限定快照、可见正文与子 iframe 穿透
+sahasra snapshot h1 --selector "#main" --include-text --include-iframes
 
-# DevTools 可观测性检查（MCP 中可通过 `hand_inspect` 调用）
+# DevTools 可观测性检查与 PDF 导出（MCP 中可通过 `hand_inspect` 调用：console | network | screenshot | pdf）
 sahasra hand console h1
 sahasra hand network h1
 sahasra hand screenshot h1 --out page.png
+sahasra hand pdf h1 --out page.pdf --landscape
 
-# 丰富交互动作与等待：hover | select | scroll | wait-text | wait-url | wait-selector
-sahasra hand act h1 hover @h1:e2
-sahasra hand act h1 select @h1:e3 pro
-sahasra hand act h1 scroll
-sahasra hand act h1 wait-text "Saved"
-sahasra hand act h1 wait-url "/dashboard"
-sahasra hand act h1 wait-selector "#main"
+# 丰富交互动作、文件上传与等待：hover | select | scroll | upload | wait-text | wait-url | wait-selector
+sahasra act h1 hover @h1:e2
+sahasra act h1 select @h1:e3 pro
+sahasra act h1 scroll
+sahasra act h1 upload @h1:e4 ./invoice.pdf
+sahasra act h1 wait-text "Saved"
+sahasra act h1 wait-url "/dashboard"
+sahasra act h1 wait-selector "#main"
 ```
 
 ## 能做什么
@@ -94,7 +96,7 @@ sahasra hand act h1 wait-selector "#main"
 | 无浏览器流水线 | 用 TOML 编排多步 HTTP 请求，在步骤间传递 Cookie 和提取结果，也可在 Enclave 中执行外部脚本。CDP 录制器能将浏览器流程转成可复用的流水线。[脚本指南](docs/11-script-engine-and-hot-upgrade.md) |
 | 并行与混合工作流 | 用 Swarm 控制并发，或在有检查点和审批门的 DAG 中串联浏览器和 CLI 步骤。[工作流示例](examples/) |
 | API、MCP 和桌面 Hand | 在 Enclave 策略下调用 API 和外部 MCP 工具；出站 HTTP 客户端（`sahasra api`、Eco HTTP、脚本、OTA）均遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 和 `NO_PROXY`。原生桌面输入支持 macOS，需显式开启。 |
-| 人工控制与本地策略 | 在 Sahasra Desk 或终端观察 Hand，接管受支持的 Chromium 会话时可保留原进程。Enclave 管理工作区配置、网络规则和权限。内存调度与哈希链审计帮助管理本地任务。 |
+| 人工控制与本地策略 | 在 Sahasra Desk（内置 Live DevTools 实时控制台、网络、截图与 PDF 导出面板）或终端观察 Hand，接管受支持的 Chromium 会话时可保留原进程。Enclave 管理工作区配置、网络规则和权限。内存调度与哈希链审计帮助管理本地任务。 |
 
 ## 架构
 

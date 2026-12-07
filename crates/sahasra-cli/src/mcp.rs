@@ -9,8 +9,8 @@ use std::path::Path;
 
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
-    InteractionMode, NetworkQuery, ScreenshotRequest, SnapshotMode, SnapshotRequest,
-    SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
+    InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
+    SnapshotRequest, SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -684,11 +684,13 @@ async fn call_hand_navigate(
             .get("include_text")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let snapshot = client
             .snapshot_hand(
                 hand_id,
                 &SnapshotRequest {
                     include_text,
+                    include_iframes,
                     ..SnapshotRequest::default()
                 },
             )
@@ -740,6 +742,7 @@ async fn call_hand_snapshot(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let selector = parse_optional_trimmed_str(args, "selector", Some(hand_id))?;
+    let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
 
     let req = SnapshotRequest {
         mode,
@@ -747,7 +750,7 @@ async fn call_hand_snapshot(
         max_nodes,
         include_text,
         selector,
-        include_iframes: false,
+        include_iframes,
     };
     let snap = client
         .snapshot_hand(hand_id, &req)
@@ -797,8 +800,11 @@ async fn call_hand_inspect(
         "console" => call_hand_inspect_console(hand_id, args, config, client).await,
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
         "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
+        "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
         other => Err(invalid_arg_error(
-            &format!("invalid `kind` `{other}`; expected `console`, `network`, or `screenshot`"),
+            &format!(
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, or `pdf`"
+            ),
             Some(hand_id),
         )),
     }
@@ -896,6 +902,58 @@ async fn call_hand_inspect_screenshot(
     ]))
 }
 
+async fn call_hand_inspect_pdf(
+    hand_id: &str,
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    let landscape = parse_optional_bool(args, "landscape")?.unwrap_or(false);
+    let print_background = parse_optional_bool(args, "print_background")?.unwrap_or(true);
+    let scale = parse_pdf_scale_arg(args, Some(hand_id))?;
+    let page_ranges = parse_optional_trimmed_str(args, "page_ranges", Some(hand_id))?;
+    let prefer_css_page_size = parse_optional_bool(args, "prefer_css_page_size")?.unwrap_or(false);
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    let req = PdfExportRequest {
+        landscape,
+        print_background,
+        scale,
+        page_ranges,
+        prefer_css_page_size,
+    };
+    let resp = client
+        .capture_pdf(hand_id, &req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    Ok(McpToolOutput::Json(json!({
+        "hand_id": resp.hand_id,
+        "mime_type": resp.mime_type,
+        "byte_len": resp.byte_len,
+        "data_b64": resp.data_b64
+    })))
+}
+
+fn parse_pdf_scale_arg(
+    args: &Value,
+    hand_id: Option<&str>,
+) -> Result<Option<f64>, McpToolErrorPayload> {
+    match args.get("scale") {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw
+                .as_f64()
+                .filter(|&s| s.is_finite() && (0.1..=2.0).contains(&s))
+                .ok_or_else(|| {
+                    invalid_arg_error(
+                        "`scale` must be a finite number between 0.1 and 2.0",
+                        hand_id,
+                    )
+                })?;
+            Ok(Some(parsed))
+        }
+    }
+}
+
 fn parse_screenshot_format(
     args: &Value,
     hand_id: Option<&str>,
@@ -968,6 +1026,7 @@ async fn call_hand_act(
             .get("include_text")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
@@ -977,7 +1036,7 @@ async fn call_hand_act(
                     max_nodes: None,
                     include_text,
                     selector: None,
-                    include_iframes: false,
+                    include_iframes,
                 },
             )
             .await
@@ -1038,6 +1097,7 @@ async fn call_hand_batch(
             .get("include_text")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
@@ -1047,7 +1107,7 @@ async fn call_hand_batch(
                     max_nodes: None,
                     include_text,
                     selector: None,
-                    include_iframes: false,
+                    include_iframes,
                 },
             )
             .await
@@ -2500,6 +2560,20 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
     {
+        if let ActKind::Upload { handle, files } = &kind {
+            if handle.trim().is_empty() {
+                return Err(invalid_arg_error(
+                    "`upload` requires non-empty `handle`",
+                    hand_id,
+                ));
+            }
+            if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
+                return Err(invalid_arg_error(
+                    "`upload` requires a non-empty `files` array of file paths",
+                    hand_id,
+                ));
+            }
+        }
         return Ok(kind);
     }
 
@@ -2575,15 +2649,80 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
             Ok(ActKind::Select { handle, value })
         }
         "scroll" => parse_mcp_scroll_action(val, hand_id),
+        "upload" => parse_mcp_upload_action(val, hand_id),
         "wait_for_text" | "wait_text" | "wait_for_url" | "wait_url" | "wait_for_selector"
         | "wait_selector" => parse_mcp_wait_action(action, val, hand_id),
         other => Err(invalid_arg_error(
             &format!(
-                "unsupported action `{other}`; expected click|type|fill|key|press|hover|select|scroll|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
+                "unsupported action `{other}`; expected click|type|fill|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
             ),
             hand_id,
         )),
     }
+}
+
+fn parse_mcp_upload_action(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let handle = required_action_handle(val, "`upload`", hand_id)?;
+    let files = match val.get("files") {
+        Some(Value::Array(items)) => {
+            if items.is_empty() {
+                return Err(invalid_arg_error(
+                    "`upload` `files` must contain at least one file path",
+                    hand_id,
+                ));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(path) = item.as_str() else {
+                    return Err(invalid_arg_error(
+                        "`upload` `files` entries must be strings",
+                        hand_id,
+                    ));
+                };
+                if path.trim().is_empty() {
+                    return Err(invalid_arg_error(
+                        "`upload` `files` entries must not be empty",
+                        hand_id,
+                    ));
+                }
+                out.push(path.to_owned());
+            }
+            out
+        }
+        Some(Value::String(single)) => {
+            if single.trim().is_empty() {
+                return Err(invalid_arg_error(
+                    "`upload` `files` path must not be empty",
+                    hand_id,
+                ));
+            }
+            vec![single.clone()]
+        }
+        Some(Value::Null) | None => {
+            let single = val
+                .get("file")
+                .or_else(|| val.get("path"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| {
+                    invalid_arg_error(
+                        "`upload` requires `files` (non-empty array of paths) or `file`/`path`",
+                        hand_id,
+                    )
+                })?;
+            vec![single.to_owned()]
+        }
+        Some(_) => {
+            return Err(invalid_arg_error(
+                "`upload` `files` must be a string array or string path",
+                hand_id,
+            ));
+        }
+    };
+    Ok(ActKind::Upload { handle, files })
 }
 
 fn required_action_handle(
@@ -2962,7 +3101,7 @@ pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/network/screenshot",
+        "description": "Inspect console/network/screenshot/pdf",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -2973,7 +3112,7 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot"] },
+                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -2982,7 +3121,11 @@ fn wave_l_tool_definitions() -> Vec<Value> {
                 "full_page": { "type": "boolean" },
                 "format": { "type": "string", "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer" },
-                "selector": { "type": "string" }
+                "selector": { "type": "string" },
+                "landscape": { "type": "boolean" },
+                "print_background": { "type": "boolean" },
+                "scale": { "type": "number" },
+                "page_ranges": { "type": "string" }
             },
             "required": ["hand_id", "kind"]
         }
@@ -3465,6 +3608,11 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                     "max_nodes": { "type": "integer" },
                     "include_text": { "type": "boolean", "default": false },
                     "selector": { "type": "string" },
+                    "include_iframes": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Pierce child iframes"
+                    },
                     "include_nodes": {
                         "type": "boolean",
                         "default": false,
@@ -3503,6 +3651,7 @@ fn hand_act_tool_definition() -> Value {
                         "hover",
                         "select",
                         "scroll",
+                        "upload",
                         "wait",
                         "wait_for_text",
                         "wait_for_url",
@@ -3512,6 +3661,7 @@ fn hand_act_tool_definition() -> Value {
                     ]
                 },
                 "ref": { "type": "string" },
+                "files": { "type": "array", "items": { "type": "string" } },
                 "text": { "type": "string" },
                 "value": { "type": "string" },
                 "submit": { "type": "boolean" },
@@ -3537,7 +3687,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Batch: click/type/hover/select/scroll/wait_for_*",
+            "description": "Batch: click/type/hover/select/scroll/upload/wait_for_*",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
