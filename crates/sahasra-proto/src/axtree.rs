@@ -396,6 +396,32 @@ impl SnapshotEngine {
             node: entry.node.clone(),
         })
     }
+
+    /// Updates the cached `backend_dom_node_id` for an active handle after unambiguous
+    /// DOM self-healing so subsequent actions reuse the newly mounted node directly.
+    pub fn update_handle_backend_dom_node_id(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        new_backend_dom_node_id: i64,
+    ) -> bool {
+        let Some(state) = self.hands.get_mut(hand_id) else {
+            return false;
+        };
+        let Some(entry) = state.active_handles.get_mut(handle) else {
+            return false;
+        };
+        if let Some(old_id) = entry.backend_dom_node_id
+            && state.dom_id_to_handle.get(&old_id).map(String::as_str) == Some(handle)
+        {
+            state.dom_id_to_handle.remove(&old_id);
+        }
+        entry.backend_dom_node_id = Some(new_backend_dom_node_id);
+        state
+            .dom_id_to_handle
+            .insert(new_backend_dom_node_id, handle.to_owned());
+        true
+    }
 }
 
 struct CdpNodeMeta {
@@ -403,15 +429,9 @@ struct CdpNodeMeta {
     expanded: Option<bool>,
 }
 
-/// Parses a CDP `Accessibility.getFullAXTree` response payload into engine-neutral [`RawAxNode`]s.
-///
-/// Tolerates missing or unknown fields so Chromium protocol updates do not cause deserialization
-/// crashes (ADR-002). Uses tree parent/child links when present to hide invisible closed
-/// `MenuListPopup` `<option>` subtrees and unnamed static prose tables with no interactive
-/// descendants.
-pub fn parse_cdp_ax_tree(payload: &Value) -> Vec<RawAxNode> {
+fn parse_cdp_ax_tree_with_children(payload: &Value) -> (Vec<RawAxNode>, Vec<Vec<usize>>) {
     let Some(nodes) = payload.get("nodes").and_then(Value::as_array) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
 
     let mut parsed = Vec::with_capacity(nodes.len());
@@ -430,7 +450,94 @@ pub fn parse_cdp_ax_tree(payload: &Value) -> Vec<RawAxNode> {
     let children = build_cdp_children_index(nodes, &id_to_idx);
     hide_collapsed_select_popups(&mut parsed, &meta, &children);
     hide_unnamed_static_prose_tables(&mut parsed, &children);
+    (parsed, children)
+}
+
+fn collect_subtree_indices(seeds: Vec<usize>, children: &[Vec<usize>]) -> HashSet<usize> {
+    let mut visited = HashSet::with_capacity(seeds.len());
+    let mut stack = seeds;
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(child_list) = children.get(cur) {
+            stack.extend(child_list.iter().copied());
+        }
+    }
+    visited
+}
+
+/// Parses a CDP `Accessibility.getFullAXTree` response payload into engine-neutral [`RawAxNode`]s.
+///
+/// Tolerates missing or unknown fields so Chromium protocol updates do not cause deserialization
+/// crashes (ADR-002). Uses tree parent/child links when present to hide invisible closed
+/// `MenuListPopup` `<option>` subtrees and unnamed static prose tables with no interactive
+/// descendants.
+pub fn parse_cdp_ax_tree(payload: &Value) -> Vec<RawAxNode> {
+    parse_cdp_ax_tree_with_children(payload).0
+}
+
+/// Parses a CDP `Accessibility.getFullAXTree` payload and filters it to only the subtree
+/// rooted at the AXNode(s) matching `root_backend_dom_node_id`.
+///
+/// Returns `None` if no AXNode in `payload` carries `root_backend_dom_node_id`.
+pub fn parse_cdp_ax_tree_scoped(
+    payload: &Value,
+    root_backend_dom_node_id: i64,
+) -> Option<Vec<RawAxNode>> {
+    let (parsed, children) = parse_cdp_ax_tree_with_children(payload);
+    let roots: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            (node.backend_dom_node_id == Some(root_backend_dom_node_id)).then_some(idx)
+        })
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+
+    let included = collect_subtree_indices(roots, &children);
+    Some(
+        parsed
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, node)| included.contains(&idx).then_some(node))
+            .collect(),
+    )
+}
+
+/// Parses a CDP `Accessibility.getFullAXTree` payload and retains every AXNode whose
+/// `backendDOMNodeId` is in `allowed_backend_dom_node_ids`, along with their AX subtrees.
+///
+/// Used as a fallback when a CSS selector matches a DOM container (such as a `display: contents`
+/// wrapper) whose own node was elided from the accessibility tree while its descendants remain.
+pub fn parse_cdp_ax_tree_by_dom_ids<S: std::hash::BuildHasher>(
+    payload: &Value,
+    allowed_backend_dom_node_ids: &HashSet<i64, S>,
+) -> Vec<RawAxNode> {
+    if allowed_backend_dom_node_ids.is_empty() {
+        return Vec::new();
+    }
+    let (parsed, children) = parse_cdp_ax_tree_with_children(payload);
+    let seeds: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, node)| {
+            node.backend_dom_node_id
+                .is_some_and(|id| allowed_backend_dom_node_ids.contains(&id))
+                .then_some(idx)
+        })
+        .collect();
+    if seeds.is_empty() {
+        return Vec::new();
+    }
+    let included = collect_subtree_indices(seeds, &children);
     parsed
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, node)| included.contains(&idx).then_some(node))
+        .collect()
 }
 
 fn parse_single_cdp_node(raw: &Value) -> (RawAxNode, CdpNodeMeta) {
@@ -782,6 +889,14 @@ fn escape_quoted(input: &str) -> String {
         }
     }
     escaped
+}
+
+pub(crate) fn canonical_ax_role(role: &str) -> String {
+    normalize_role(role)
+}
+
+pub(crate) fn canonical_ax_text(input: &str) -> String {
+    normalize_inline_text(input)
 }
 
 fn normalize_role(role: &str) -> String {
@@ -2101,5 +2216,90 @@ mod tests {
         assert!(after_click.changed);
         assert!(after_click.rev > first.rev);
         assert!(after_click.text.contains("Count: 1"));
+    }
+
+    #[test]
+    fn parse_cdp_ax_tree_scoped_filters_to_target_subtree_and_updates_healed_dom_id() {
+        let payload = serde_json::json!({
+            "nodes": [
+                {
+                    "nodeId": "1",
+                    "role": { "value": "RootWebArea" },
+                    "name": { "value": "Scoped Demo" },
+                    "backendDOMNodeId": 1,
+                    "childIds": ["2", "5"]
+                },
+                {
+                    "nodeId": "2",
+                    "role": { "value": "generic" },
+                    "name": { "value": "" },
+                    "backendDOMNodeId": 20,
+                    "childIds": ["3", "4"]
+                },
+                {
+                    "nodeId": "3",
+                    "role": { "value": "heading" },
+                    "name": { "value": "Target Section" },
+                    "backendDOMNodeId": 21
+                },
+                {
+                    "nodeId": "4",
+                    "role": { "value": "button" },
+                    "name": { "value": "Confirm" },
+                    "backendDOMNodeId": 22,
+                    "properties": [
+                        { "name": "focusable", "value": { "type": "boolean", "value": true } }
+                    ]
+                },
+                {
+                    "nodeId": "5",
+                    "role": { "value": "generic" },
+                    "name": { "value": "" },
+                    "backendDOMNodeId": 30,
+                    "childIds": ["6"]
+                },
+                {
+                    "nodeId": "6",
+                    "role": { "value": "button" },
+                    "name": { "value": "Outside Action" },
+                    "backendDOMNodeId": 31,
+                    "properties": [
+                        { "name": "focusable", "value": { "type": "boolean", "value": true } }
+                    ]
+                }
+            ]
+        });
+
+        let scoped = parse_cdp_ax_tree_scoped(&payload, 20).expect("root node 20 must match");
+        let names: Vec<&str> = scoped.iter().map(|n| n.name.as_str()).collect();
+        assert!(names.contains(&"Target Section"));
+        assert!(names.contains(&"Confirm"));
+        assert!(!names.contains(&"Outside Action"));
+        assert!(parse_cdp_ax_tree_scoped(&payload, 999).is_none());
+
+        let allowed = HashSet::from([21, 22]);
+        let by_dom = parse_cdp_ax_tree_by_dom_ids(&payload, &allowed);
+        let by_dom_names: Vec<&str> = by_dom.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(by_dom_names, vec!["Target Section", "Confirm"]);
+
+        let mut engine = SnapshotEngine::new();
+        let hand = HandId::new("h7");
+        let snap = engine.capture(
+            &hand,
+            "https://example.test/scoped",
+            "Scoped Demo",
+            &scoped,
+            &SnapshotRequest::default(),
+        );
+        let confirm = snap
+            .nodes
+            .iter()
+            .find(|n| n.role == "button" && n.name == "Confirm")
+            .expect("confirm button");
+        assert!(engine.update_handle_backend_dom_node_id(&hand, &confirm.handle, 222));
+        let resolved = engine
+            .resolve_handle_for_hand(&hand, &confirm.handle, None)
+            .unwrap();
+        assert_eq!(resolved.backend_dom_node_id, Some(222));
     }
 }

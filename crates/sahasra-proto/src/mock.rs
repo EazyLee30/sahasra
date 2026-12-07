@@ -2,23 +2,30 @@
 //! for headless CI tests across `sahasra-proto`, `sahasra-runtime`, `sahasra-swarm`,
 //! and `sahasrad` without requiring a local Chromium binary.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, HandId, SahasraError, SahasraResult, SnapshotRequest,
-    SnapshotResponse,
+    ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
+    NetworkEntry, NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
 };
 use tokio::sync::{Mutex, broadcast};
 
 use crate::axtree::{BoundingBox, RawAxNode, SnapshotEngine};
+use crate::cdp::{
+    MAX_DEVTOOLS_LOG_ENTRIES, decode_base64, filter_console_entries, filter_network_entries,
+    normalize_screenshot_format, parse_image_dimensions,
+};
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, NavigationResult, PointerInputEvent,
     ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 
 const MOCK_SCREENCAST_CAPACITY: usize = 32;
+const MOCK_PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+const MOCK_JPEG_1X1_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
 
 /// Pre-seeded page fixture for [`MockBrowserDriver`].
 #[derive(Debug, Clone, PartialEq)]
@@ -55,6 +62,12 @@ struct MockDriverState {
     key_events: Vec<KeyInputEvent>,
     eval_expressions: Vec<String>,
     clicked_handles: Vec<String>,
+    hovered_handles: Vec<String>,
+    scrolled_events: Vec<(Option<String>, i32, i32)>,
+    console_entries: VecDeque<ConsoleEntry>,
+    total_console_captured: usize,
+    network_entries: VecDeque<NetworkEntry>,
+    total_network_captured: usize,
     closed: bool,
 }
 
@@ -78,6 +91,12 @@ impl MockDriverState {
             key_events: Vec::new(),
             eval_expressions: Vec::new(),
             clicked_handles: Vec::new(),
+            hovered_handles: Vec::new(),
+            scrolled_events: Vec::new(),
+            console_entries: VecDeque::new(),
+            total_console_captured: 0,
+            network_entries: VecDeque::new(),
+            total_network_captured: 0,
             closed: false,
         }
     }
@@ -113,6 +132,118 @@ impl MockDriverState {
             frame_id: Some(format!("mock-frame-{nav_seq}")),
             loader_id: Some(format!("mock-loader-{nav_seq}")),
             http_status: Some(200),
+        }
+    }
+
+    fn apply_action(
+        &mut self,
+        hand_id: &HandId,
+        action: &ActKind,
+        eval_results: &mut Vec<serde_json::Value>,
+    ) -> SahasraResult<()> {
+        match action {
+            ActKind::Navigate { url } => {
+                self.apply_navigation(url);
+            }
+            ActKind::Click { handle } => {
+                self.snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.clicked_handles.push(handle.clone());
+            }
+            ActKind::Type {
+                handle,
+                text,
+                submit,
+            } => {
+                let resolved = self
+                    .snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.set_node_value(&resolved, text);
+                if *submit {
+                    self.key_events.push(KeyInputEvent::key_down("Enter"));
+                    self.key_events.push(KeyInputEvent::key_up("Enter"));
+                }
+            }
+            ActKind::Key { key } => {
+                self.key_events.push(KeyInputEvent::key_down(key));
+                self.key_events.push(KeyInputEvent::key_up(key));
+            }
+            ActKind::Eval { expression } => {
+                self.eval_expressions.push(expression.clone());
+                if expression.trim_start().starts_with("throw ") {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "mock JS evaluation error: {expression}"
+                    )));
+                }
+                eval_results.push(serde_json::json!({ "mock_eval": expression }));
+            }
+            ActKind::Hover { handle } => {
+                self.snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.hovered_handles.push(handle.clone());
+            }
+            ActKind::Select { handle, value } => {
+                let resolved = self
+                    .snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.set_node_value(&resolved, value);
+            }
+            ActKind::Scroll {
+                handle,
+                delta_x,
+                delta_y,
+            } => {
+                if let Some(h) = handle {
+                    self.snapshots.resolve_handle_for_hand(hand_id, h, None)?;
+                }
+                self.scrolled_events
+                    .push((handle.clone(), *delta_x, *delta_y));
+            }
+            ActKind::WaitForText { text, absent, .. } => {
+                let found = self.current_title.contains(text)
+                    || self.current_nodes.iter().any(|node| {
+                        !node.hidden
+                            && !node.ignored
+                            && (node.name.contains(text)
+                                || node.value.as_deref().is_some_and(|v| v.contains(text)))
+                    });
+                if found == *absent {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "mock WaitForText condition unmet for {text:?} (absent={absent})"
+                    )));
+                }
+            }
+            ActKind::WaitForUrl { pattern, .. } => {
+                if !self.current_url.contains(pattern) {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "mock WaitForUrl condition unmet: {:?} does not contain {:?}",
+                        self.current_url, pattern
+                    )));
+                }
+            }
+            ActKind::WaitForSelector { selector, .. } => {
+                if !mock_selector_matches_nodes(&self.current_nodes, selector) {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "mock WaitForSelector condition unmet for `{selector}`"
+                    )));
+                }
+            }
+            ActKind::WaitMs { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn set_node_value(&mut self, resolved: &crate::axtree::ResolvedElement, value: &str) {
+        if let Some(target_node) = self.current_nodes.iter_mut().find(|node| {
+            match (resolved.backend_dom_node_id, node.backend_dom_node_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => {
+                    node.role.eq_ignore_ascii_case(&resolved.node.role)
+                        && node.name == resolved.node.name
+                }
+            }
+        }) {
+            target_node.value = Some(value.to_owned());
         }
     }
 }
@@ -247,6 +378,36 @@ impl MockBrowserDriver {
         self.state.lock().await.clicked_handles.clone()
     }
 
+    /// Returns a snapshot of all element handles hovered via [`ActKind::Hover`].
+    pub async fn recorded_hovers(&self) -> Vec<String> {
+        self.state.lock().await.hovered_handles.clone()
+    }
+
+    /// Returns a snapshot of all scroll operations dispatched via [`ActKind::Scroll`].
+    pub async fn recorded_scrolls(&self) -> Vec<(Option<String>, i32, i32)> {
+        self.state.lock().await.scrolled_events.clone()
+    }
+
+    /// Appends a synthetic [`ConsoleEntry`] into the mock DevTools console ring buffer.
+    pub async fn push_console_entry(&self, entry: ConsoleEntry) {
+        let mut st = self.state.lock().await;
+        if st.console_entries.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            st.console_entries.pop_front();
+        }
+        st.console_entries.push_back(entry);
+        st.total_console_captured = st.total_console_captured.saturating_add(1);
+    }
+
+    /// Appends a synthetic [`NetworkEntry`] into the mock DevTools network ring buffer.
+    pub async fn push_network_entry(&self, entry: NetworkEntry) {
+        let mut st = self.state.lock().await;
+        if st.network_entries.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            st.network_entries.pop_front();
+        }
+        st.network_entries.push_back(entry);
+        st.total_network_captured = st.total_network_captured.saturating_add(1);
+    }
+
     /// Returns `true` if [`BrowserDriver::close`] has been invoked.
     pub async fn is_closed(&self) -> bool {
         self.state.lock().await.closed
@@ -306,61 +467,7 @@ impl BrowserDriver for MockBrowserDriver {
 
             let mut st = self.state.lock().await;
             st.ensure_open()?;
-
-            match action {
-                ActKind::Navigate { url } => {
-                    st.apply_navigation(url);
-                }
-                ActKind::Click { handle } => {
-                    st.snapshots
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    st.clicked_handles.push(handle.clone());
-                }
-                ActKind::Type {
-                    handle,
-                    text,
-                    submit,
-                } => {
-                    let resolved = st
-                        .snapshots
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    if let Some(target_node) = st.current_nodes.iter_mut().find(|node| {
-                        match (resolved.backend_dom_node_id, node.backend_dom_node_id) {
-                            (Some(a), Some(b)) => a == b,
-                            _ => {
-                                node.role.eq_ignore_ascii_case(&resolved.node.role)
-                                    && node.name == resolved.node.name
-                            }
-                        }
-                    }) {
-                        target_node.value = Some(text.clone());
-                    }
-                    if *submit {
-                        st.key_events.push(KeyInputEvent::key_down("Enter"));
-                        st.key_events.push(KeyInputEvent::key_up("Enter"));
-                    }
-                }
-                ActKind::Key { key } => {
-                    st.key_events.push(KeyInputEvent::key_down(key));
-                    st.key_events.push(KeyInputEvent::key_up(key));
-                }
-                ActKind::Eval { expression } => {
-                    st.eval_expressions.push(expression.clone());
-                    if expression.trim_start().starts_with("throw ") {
-                        return Err(SahasraError::ProtocolError(format!(
-                            "mock JS evaluation error: {expression}"
-                        )));
-                    }
-                    eval_results.push(serde_json::json!({ "mock_eval": expression }));
-                }
-                ActKind::WaitMs { .. }
-                | ActKind::Hover { .. }
-                | ActKind::Select { .. }
-                | ActKind::Scroll { .. }
-                | ActKind::WaitForText { .. }
-                | ActKind::WaitForUrl { .. }
-                | ActKind::WaitForSelector { .. } => {}
-            }
+            st.apply_action(hand_id, action, &mut eval_results)?;
             applied += 1;
         }
 
@@ -475,6 +582,72 @@ impl BrowserDriver for MockBrowserDriver {
         Ok(())
     }
 
+    async fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        let (format, mime_type) = normalize_screenshot_format(&req.format)?;
+        let data_b64 = if format == "jpeg" {
+            MOCK_JPEG_1X1_B64
+        } else {
+            MOCK_PNG_1X1_B64
+        };
+        let bytes = decode_base64(data_b64).unwrap_or_default();
+        let (width, height) = parse_image_dimensions(format, &bytes).unwrap_or((1, 1));
+        Ok(ScreenshotResponse {
+            hand_id: hand_id.clone(),
+            format: format.to_owned(),
+            mime_type: mime_type.to_owned(),
+            width,
+            height,
+            byte_len: bytes.len(),
+            data_b64: data_b64.to_owned(),
+        })
+    }
+
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let entries = filter_console_entries(&st.console_entries, query);
+        let total_captured = st.total_console_captured;
+        if query.clear {
+            st.console_entries.clear();
+            st.total_console_captured = 0;
+        }
+        Ok(ConsoleLogResponse {
+            hand_id: hand_id.clone(),
+            entries,
+            total_captured,
+        })
+    }
+
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let entries = filter_network_entries(&st.network_entries, query);
+        let total_captured = st.total_network_captured;
+        if query.clear {
+            st.network_entries.clear();
+            st.total_network_captured = 0;
+        }
+        Ok(NetworkLogResponse {
+            hand_id: hand_id.clone(),
+            entries,
+            total_captured,
+        })
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         let mut st = self.state.lock().await;
         st.closed = true;
@@ -482,6 +655,34 @@ impl BrowserDriver for MockBrowserDriver {
         st.screencast_cfg = None;
         Ok(())
     }
+}
+
+fn mock_selector_matches_nodes(nodes: &[RawAxNode], selector: &str) -> bool {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let token = trimmed.trim_start_matches(['#', '.']).to_ascii_lowercase();
+    if token.is_empty() {
+        return false;
+    }
+    nodes.iter().any(|node| {
+        if node.hidden || node.ignored {
+            return false;
+        }
+        let role_lower = node.role.to_ascii_lowercase();
+        let role_matches = role_lower == token
+            || matches!(
+                (token.as_str(), role_lower.as_str()),
+                ("a", "link")
+                    | ("select", "combobox" | "select")
+                    | ("input", "textbox" | "searchbox" | "checkbox" | "radio")
+                    | ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", "heading")
+                    | ("p", "paragraph")
+                    | ("textarea", "textbox" | "textarea")
+            );
+        role_matches || node.name.to_ascii_lowercase().contains(&token)
+    })
 }
 
 #[cfg(test)]

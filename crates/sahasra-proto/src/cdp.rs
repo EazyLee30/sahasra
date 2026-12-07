@@ -1,11 +1,11 @@
 //! Thin native Chrome DevTools Protocol (CDP) JSON-RPC 2.0 WebSocket client
 //! and [`ChromiumCdpDriver`] implementation of [`BrowserDriver`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures_util::{Sink, SinkExt, StreamExt};
@@ -14,8 +14,9 @@ use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, HandId, SahasraError, SahasraResult, SnapshotRequest,
-    SnapshotResponse,
+    ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
+    NetworkEntry, NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -24,7 +25,10 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
-use crate::axtree::{BoundingBox, SnapshotEngine, parse_cdp_ax_tree};
+use crate::axtree::{
+    ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine, canonical_ax_role, canonical_ax_text,
+    parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
+};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
     PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
@@ -36,7 +40,38 @@ const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
 const PIPELINE_CHUNK_SIZE: usize = 64;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const SCREENCAST_BROADCAST_CAPACITY: usize = 32;
+pub(crate) const MAX_DEVTOOLS_LOG_ENTRIES: usize = 256;
+pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub(crate) const MIN_WAIT_TIMEOUT_MS: u64 = 50;
+pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const URL_AND_TITLE_EXPR: &str = "({u:window.location.href,t:document.title})";
+pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
+  if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
+    return { ok: false, error: 'target element is not a <select> control' };
+  }
+  const t = String(target);
+  const tTrim = t.trim();
+  const tLower = tTrim.toLowerCase();
+  const opts = Array.from(this.options || []);
+  let matched = opts.find((opt) => opt.value === t || (opt.textContent || '').trim() === tTrim);
+  if (!matched) {
+    matched = opts.find((opt) =>
+      String(opt.value || '').trim().toLowerCase() === tLower
+        || (opt.textContent || '').trim().toLowerCase() === tLower
+    );
+  }
+  if (!matched) {
+    return {
+      ok: false,
+      error: 'no <option> matched "' + t + '" among ' + opts.length + ' options'
+    };
+  }
+  this.value = matched.value;
+  matched.selected = true;
+  this.dispatchEvent(new Event('input', { bubbles: true }));
+  this.dispatchEvent(new Event('change', { bubbles: true }));
+  return { ok: true, value: this.value };
+}"#;
 
 /// Unsolicited CDP protocol event broadcast by [`CdpClient`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -49,6 +84,394 @@ pub struct CdpEvent {
 }
 
 type PendingMap = HashMap<u64, oneshot::Sender<SahasraResult<Value>>>;
+type DevToolsSinkSlot = Arc<StdMutex<Option<Arc<StdMutex<DevToolsLogStore>>>>>;
+
+#[derive(Debug, Default)]
+struct DevToolsLogStore {
+    console: VecDeque<ConsoleEntry>,
+    total_console_captured: usize,
+    network: VecDeque<NetworkEntry>,
+    total_network_captured: usize,
+    pending_network_starts: HashMap<String, (Option<f64>, Instant)>,
+}
+
+impl DevToolsLogStore {
+    fn record_event(&mut self, method: &str, params: &Value) {
+        match method {
+            "Runtime.consoleAPICalled" => self.record_console_api(params),
+            "Runtime.exceptionThrown" => self.record_exception_thrown(params),
+            "Network.requestWillBeSent" => self.record_request_will_be_sent(params),
+            "Network.responseReceived" => self.record_response_received(params),
+            "Network.loadingFailed" => self.record_loading_failed(params),
+            "Network.loadingFinished" => self.record_loading_finished(params),
+            _ => {}
+        }
+    }
+
+    fn push_console(&mut self, entry: ConsoleEntry) {
+        if self.console.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            self.console.pop_front();
+        }
+        self.console.push_back(entry);
+        self.total_console_captured = self.total_console_captured.saturating_add(1);
+    }
+
+    fn push_network(&mut self, entry: NetworkEntry) {
+        if self.network.len() >= MAX_DEVTOOLS_LOG_ENTRIES
+            && let Some(evicted) = self.network.pop_front()
+            && !self
+                .network
+                .iter()
+                .any(|item| item.request_id == evicted.request_id)
+        {
+            self.pending_network_starts.remove(&evicted.request_id);
+        }
+        self.network.push_back(entry);
+        self.total_network_captured = self.total_network_captured.saturating_add(1);
+    }
+
+    fn record_console_api(&mut self, params: &Value) {
+        let raw_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("log")
+            .trim()
+            .to_ascii_lowercase();
+        let level = if raw_type == "warning" {
+            "warn".to_owned()
+        } else if raw_type.is_empty() {
+            "log".to_owned()
+        } else {
+            raw_type
+        };
+
+        let text = params
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|args| {
+                args.iter()
+                    .map(format_cdp_remote_object)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+
+        let timestamp_ms = extract_runtime_timestamp_ms(params.get("timestamp"));
+        let (url, line) = extract_first_stack_frame(params.get("stackTrace"));
+
+        self.push_console(ConsoleEntry {
+            level,
+            text,
+            timestamp_ms,
+            url,
+            line,
+        });
+    }
+
+    fn record_exception_thrown(&mut self, params: &Value) {
+        let details = params.get("exceptionDetails");
+        let text = details
+            .and_then(|d| d.get("exception"))
+            .and_then(|exc| {
+                exc.get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| {
+                        exc.get("value")
+                            .filter(|v| !v.is_null())
+                            .map(|_| format_cdp_remote_object(exc))
+                            .filter(|s| !s.is_empty())
+                    })
+            })
+            .or_else(|| {
+                details
+                    .and_then(|d| d.get("text"))
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "Uncaught exception".to_owned());
+
+        let (frame_url, frame_line) =
+            extract_first_stack_frame(details.and_then(|d| d.get("stackTrace")));
+        let url = details
+            .and_then(|d| d.get("url"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or(frame_url);
+        let line = details
+            .and_then(|d| d.get("lineNumber"))
+            .and_then(Value::as_i64)
+            .and_then(|n| u32::try_from(n).ok())
+            .or(frame_line);
+        let timestamp_ms = extract_runtime_timestamp_ms(params.get("timestamp"));
+
+        self.push_console(ConsoleEntry {
+            level: "exception".to_owned(),
+            text,
+            timestamp_ms,
+            url,
+            line,
+        });
+    }
+
+    fn record_request_will_be_sent(&mut self, params: &Value) {
+        let Some(request_id) = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let monotonic_secs = params.get("timestamp").and_then(Value::as_f64);
+        if let Some(redirect) = params.get("redirectResponse").filter(|v| v.is_object()) {
+            let duration_ms = compute_network_duration_ms(
+                self.pending_network_starts.get(request_id),
+                monotonic_secs,
+            );
+            if let Some(prev) = self
+                .network
+                .iter_mut()
+                .rev()
+                .find(|entry| entry.request_id == request_id)
+            {
+                if let Some(status) = redirect
+                    .get("status")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u16::try_from(n).ok())
+                {
+                    prev.status = Some(status);
+                }
+                if let Some(mime) = redirect
+                    .get("mimeType")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    prev.mime_type = Some(mime.to_owned());
+                }
+                if prev.duration_ms.is_none() {
+                    prev.duration_ms = duration_ms;
+                }
+            }
+        }
+
+        let req = params.get("request");
+        let method = req
+            .and_then(|r| r.get("method"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("GET")
+            .to_owned();
+        let url = req
+            .and_then(|r| r.get("url"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let resource_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let timestamp_ms = params
+            .get("wallTime")
+            .and_then(Value::as_f64)
+            .and_then(f64_seconds_to_ms)
+            .unwrap_or_else(now_epoch_ms);
+
+        self.pending_network_starts
+            .insert(request_id.to_owned(), (monotonic_secs, Instant::now()));
+        self.push_network(NetworkEntry {
+            request_id: request_id.to_owned(),
+            method,
+            url,
+            status: None,
+            mime_type: None,
+            resource_type,
+            duration_ms: None,
+            failed: false,
+            error_text: None,
+            timestamp_ms,
+        });
+    }
+
+    fn record_response_received(&mut self, params: &Value) {
+        let Some(request_id) = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let response = params.get("response");
+        let status = response
+            .and_then(|r| r.get("status"))
+            .and_then(Value::as_u64)
+            .and_then(|n| u16::try_from(n).ok());
+        let mime_type = response
+            .and_then(|r| r.get("mimeType"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let resource_type = params
+            .get("type")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+        let duration_ms = compute_network_duration_ms(
+            self.pending_network_starts.get(request_id),
+            params.get("timestamp").and_then(Value::as_f64),
+        );
+
+        if let Some(entry) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|item| item.request_id == request_id)
+        {
+            if status.is_some() {
+                entry.status = status;
+            }
+            if mime_type.is_some() {
+                entry.mime_type = mime_type;
+            }
+            if entry.resource_type.is_none() {
+                entry.resource_type = resource_type;
+            }
+            if duration_ms.is_some() {
+                entry.duration_ms = duration_ms;
+            }
+        } else {
+            let url = response
+                .and_then(|r| r.get("url"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            self.push_network(NetworkEntry {
+                request_id: request_id.to_owned(),
+                method: "GET".to_owned(),
+                url,
+                status,
+                mime_type,
+                resource_type,
+                duration_ms,
+                failed: false,
+                error_text: None,
+                timestamp_ms: now_epoch_ms(),
+            });
+        }
+    }
+
+    fn record_loading_failed(&mut self, params: &Value) {
+        let Some(request_id) = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let error_text = params
+            .get("errorText")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .or_else(|| {
+                (params.get("canceled").and_then(Value::as_bool) == Some(true))
+                    .then(|| "canceled".to_owned())
+            });
+        let start = self.pending_network_starts.remove(request_id);
+        let duration_ms = compute_network_duration_ms(
+            start.as_ref(),
+            params.get("timestamp").and_then(Value::as_f64),
+        );
+
+        if let Some(entry) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|item| item.request_id == request_id)
+        {
+            entry.failed = true;
+            if error_text.is_some() {
+                entry.error_text = error_text;
+            }
+            if entry.duration_ms.is_none() {
+                entry.duration_ms = duration_ms;
+            }
+        } else {
+            self.push_network(NetworkEntry {
+                request_id: request_id.to_owned(),
+                method: "GET".to_owned(),
+                url: String::new(),
+                status: None,
+                mime_type: None,
+                resource_type: params
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned),
+                duration_ms,
+                failed: true,
+                error_text,
+                timestamp_ms: now_epoch_ms(),
+            });
+        }
+    }
+
+    fn record_loading_finished(&mut self, params: &Value) {
+        let Some(request_id) = params
+            .get("requestId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let start = self.pending_network_starts.remove(request_id);
+        let duration_ms = compute_network_duration_ms(
+            start.as_ref(),
+            params.get("timestamp").and_then(Value::as_f64),
+        );
+        if let Some(entry) = self
+            .network
+            .iter_mut()
+            .rev()
+            .find(|item| item.request_id == request_id)
+            && entry.duration_ms.is_none()
+        {
+            entry.duration_ms = duration_ms;
+        }
+    }
+
+    fn query_console(&mut self, hand_id: &HandId, query: &ConsoleQuery) -> ConsoleLogResponse {
+        let entries = filter_console_entries(&self.console, query);
+        let total_captured = self.total_console_captured;
+        if query.clear {
+            self.console.clear();
+            self.total_console_captured = 0;
+        }
+        ConsoleLogResponse {
+            hand_id: hand_id.clone(),
+            entries,
+            total_captured,
+        }
+    }
+
+    fn query_network(&mut self, hand_id: &HandId, query: &NetworkQuery) -> NetworkLogResponse {
+        let entries = filter_network_entries(&self.network, query);
+        let total_captured = self.total_network_captured;
+        if query.clear {
+            self.network.clear();
+            self.pending_network_starts.clear();
+            self.total_network_captured = 0;
+        }
+        NetworkLogResponse {
+            hand_id: hand_id.clone(),
+            entries,
+            total_captured,
+        }
+    }
+}
 
 /// Concurrent JSON-RPC 2.0 WebSocket client for Chrome DevTools Protocol endpoints.
 pub struct CdpClient {
@@ -58,6 +481,7 @@ pub struct CdpClient {
     outbound_tx: mpsc::Sender<String>,
     pending: Arc<Mutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
+    devtools_sink: DevToolsSinkSlot,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     io_handle: Mutex<Option<JoinHandle<()>>>,
@@ -75,6 +499,7 @@ impl fmt::Debug for CdpClient {
 
 impl Drop for CdpClient {
     fn drop(&mut self) {
+        self.detach_devtools_store();
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
     }
@@ -101,6 +526,7 @@ impl CdpClient {
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_BROADCAST_CAPACITY);
+        let devtools_sink: DevToolsSinkSlot = Arc::new(StdMutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -109,6 +535,7 @@ impl CdpClient {
             outbound_rx,
             Arc::clone(&pending),
             events_tx.clone(),
+            Arc::clone(&devtools_sink),
             Arc::clone(&closed),
             shutdown_rx,
         ));
@@ -120,10 +547,23 @@ impl CdpClient {
             outbound_tx,
             pending,
             events_tx,
+            devtools_sink,
             closed,
             shutdown_tx,
             io_handle: Mutex::new(Some(io_handle)),
         })
+    }
+
+    fn attach_devtools_store(&self, store: Arc<StdMutex<DevToolsLogStore>>) {
+        if let Ok(mut guard) = self.devtools_sink.lock() {
+            *guard = Some(store);
+        }
+    }
+
+    fn detach_devtools_store(&self) {
+        if let Ok(mut guard) = self.devtools_sink.lock() {
+            *guard = None;
+        }
     }
 
     /// Returns the WebSocket URL this client connected to.
@@ -331,6 +771,7 @@ impl CdpClient {
 
     /// Gracefully shuts down the WebSocket transport and fails any in-flight requests.
     pub async fn close(&self) -> SahasraResult<()> {
+        self.detach_devtools_store();
         self.closed.store(true, Ordering::SeqCst);
         let _ = self.shutdown_tx.send(true);
         let handle = self.io_handle.lock().await.take();
@@ -355,6 +796,7 @@ async fn run_cdp_io_loop(
     mut outbound_rx: mpsc::Receiver<String>,
     pending: Arc<Mutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
+    devtools_sink: DevToolsSinkSlot,
     closed: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -385,7 +827,7 @@ async fn run_cdp_io_loop(
             incoming = ws_reader.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx).await;
+                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink).await;
                     }
                     Some(Ok(Message::Ping(data))) => {
                         let _ = ws_sink.send(Message::Pong(data)).await;
@@ -428,10 +870,23 @@ where
     ws_sink.flush().await
 }
 
+fn is_devtools_log_method(method: &str) -> bool {
+    matches!(
+        method,
+        "Runtime.consoleAPICalled"
+            | "Runtime.exceptionThrown"
+            | "Network.requestWillBeSent"
+            | "Network.responseReceived"
+            | "Network.loadingFailed"
+            | "Network.loadingFinished"
+    )
+}
+
 async fn handle_cdp_text_frame(
     text: &str,
     pending: &Arc<Mutex<PendingMap>>,
     events_tx: &broadcast::Sender<CdpEvent>,
+    devtools_sink: &DevToolsSinkSlot,
 ) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
@@ -476,6 +931,14 @@ async fn handle_cdp_text_frame(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         };
+        if is_devtools_log_method(method) {
+            let store = devtools_sink.lock().ok().and_then(|g| g.clone());
+            if let Some(store) = store
+                && let Ok(mut guard) = store.lock()
+            {
+                guard.record_event(method, &event.params);
+            }
+        }
         let _ = events_tx.send(event);
     }
 }
@@ -611,6 +1074,7 @@ pub struct ChromiumCdpDriver {
     client: Arc<CdpClient>,
     capabilities: DriverCapabilities,
     snapshots: Mutex<SnapshotEngine>,
+    devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
     last_url: Mutex<String>,
     last_title: Mutex<String>,
     screencast: Mutex<Option<ScreencastSession>>,
@@ -629,6 +1093,7 @@ impl fmt::Debug for ChromiumCdpDriver {
 
 impl Drop for ChromiumCdpDriver {
     fn drop(&mut self) {
+        self.client.detach_devtools_store();
         if let Ok(mut guard) = self.screencast.try_lock()
             && let Some(session) = guard.take()
         {
@@ -661,10 +1126,13 @@ impl ChromiumCdpDriver {
     /// Wraps an already-connected [`CdpClient`] with custom [`DriverCapabilities`]
     /// (useful for Phase 5 CDP-compatible Eco engines).
     pub fn with_capabilities(client: CdpClient, capabilities: DriverCapabilities) -> Self {
+        let devtools_logs = Arc::new(StdMutex::new(DevToolsLogStore::default()));
+        client.attach_devtools_store(Arc::clone(&devtools_logs));
         Self {
             client: Arc::new(client),
             capabilities,
             snapshots: Mutex::new(SnapshotEngine::new()),
+            devtools_logs,
             last_url: Mutex::new("about:blank".to_owned()),
             last_title: Mutex::new(String::new()),
             screencast: Mutex::new(None),
@@ -833,30 +1301,238 @@ impl ChromiumCdpDriver {
             .unwrap_or(Value::Null))
     }
 
-    async fn resolve_click_coordinates(
+    async fn resolve_selector_object_id(
+        &self,
+        selector: &str,
+        context_label: &str,
+    ) -> SahasraResult<String> {
+        let encoded_sel = serde_json::to_string(selector).map_err(|err| {
+            SahasraError::ProtocolError(format!("failed to serialize CSS selector: {err}"))
+        })?;
+        let res = self
+            .client
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("document.querySelector({encoded_sel})"),
+                    "returnByValue": false,
+                }),
+            )
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
+            let msg = extract_eval_exception_message(exc);
+            return Err(SahasraError::ProtocolError(format!(
+                "{context_label} selector `{selector}` evaluation failed: {msg}"
+            )));
+        }
+
+        let result = res.get("result");
+        let is_null_or_undef = result.is_none_or(|r| {
+            r.get("subtype").and_then(Value::as_str) == Some("null")
+                || r.get("type").and_then(Value::as_str) == Some("undefined")
+        });
+        if is_null_or_undef {
+            return Err(SahasraError::ProtocolError(format!(
+                "{context_label} selector `{selector}` matched no element"
+            )));
+        }
+
+        result
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "{context_label} selector `{selector}` did not resolve to a DOM object"
+                ))
+            })
+    }
+
+    async fn capture_scoped_ax_nodes(
+        &self,
+        selector: &str,
+        object_id: &str,
+        ax_payload: &Value,
+    ) -> SahasraResult<Vec<crate::axtree::RawAxNode>> {
+        let described = self
+            .client
+            .call("DOM.describeNode", json!({ "objectId": object_id }))
+            .await?;
+        let backend_node_id = described
+            .get("node")
+            .and_then(|n| n.get("backendNodeId"))
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "DOM.describeNode returned no backendNodeId for selector `{selector}`"
+                ))
+            })?;
+
+        if let Some(scoped) = parse_cdp_ax_tree_scoped(ax_payload, backend_node_id) {
+            return Ok(scoped);
+        }
+
+        // Fallback when the matched container node itself is elided from the AXTree
+        // (e.g. `display: contents` wrappers): describe the DOM subtree and retain
+        // all AXNodes matching descendant backendDOMNodeIds.
+        let deep = self
+            .client
+            .call(
+                "DOM.describeNode",
+                json!({ "objectId": object_id, "depth": -1, "pierce": false }),
+            )
+            .await?;
+        let mut allowed_ids = HashSet::new();
+        allowed_ids.insert(backend_node_id);
+        if let Some(root) = deep.get("node") {
+            collect_dom_subtree_backend_ids(root, &mut allowed_ids);
+        }
+        Ok(parse_cdp_ax_tree_by_dom_ids(ax_payload, &allowed_ids))
+    }
+
+    async fn try_self_heal_backend_node_id(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+    ) -> SahasraResult<i64> {
+        let target_name = canonical_ax_text(&resolved.node.name);
+        if target_name.is_empty() {
+            return Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`) is detached and has an empty accessible name; re-snapshot required",
+                resolved.handle, resolved.node.role
+            )));
+        }
+        let target_role = canonical_ax_role(&resolved.node.role);
+
+        let ax_payload = self
+            .client
+            .call("Accessibility.getFullAXTree", json!({}))
+            .await?;
+        let live_nodes = parse_cdp_ax_tree(&ax_payload);
+
+        let mut matches: Vec<i64> = Vec::new();
+        for node in &live_nodes {
+            if node.hidden || node.ignored {
+                continue;
+            }
+            let Some(backend_id) = node.backend_dom_node_id else {
+                continue;
+            };
+            if canonical_ax_role(&node.role).eq_ignore_ascii_case(&target_role)
+                && canonical_ax_text(&node.name) == target_name
+                && !matches.contains(&backend_id)
+            {
+                matches.push(backend_id);
+            }
+        }
+
+        match matches.as_slice() {
+            [healed_id] => {
+                debug!(
+                    handle = %resolved.handle,
+                    role = %resolved.node.role,
+                    name = %resolved.node.name,
+                    old_backend_id = ?resolved.backend_dom_node_id,
+                    healed_backend_id = *healed_id,
+                    "self-healed detached handle via unambiguous live AXTree match"
+                );
+                self.snapshots
+                    .lock()
+                    .await
+                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
+                Ok(*healed_id)
+            }
+            [] => Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
+                resolved.handle, resolved.node.role, resolved.node.name
+            ))),
+            many => Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and {} ambiguous live matches exist; re-snapshot required",
+                resolved.handle,
+                resolved.node.role,
+                resolved.node.name,
+                many.len()
+            ))),
+        }
+    }
+
+    async fn scroll_node_into_view_if_needed(&self, backend_node_id: i64) -> SahasraResult<()> {
+        match self
+            .client
+            .call(
+                "DOM.scrollIntoViewIfNeeded",
+                json!({ "backendNodeId": backend_node_id }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_cdp_method_unsupported_err(&err) => {
+                debug!("DOM.scrollIntoViewIfNeeded unavailable: {err}");
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn get_box_model_center_for_backend_id(
         &self,
         handle: &str,
-        backend_dom_node_id: Option<i64>,
-        fallback_bounds: Option<BoundingBox>,
+        backend_node_id: i64,
+        scroll_into_view: bool,
     ) -> SahasraResult<(f64, f64)> {
-        if let Some(backend_node_id) = backend_dom_node_id {
+        if scroll_into_view {
+            self.scroll_node_into_view_if_needed(backend_node_id)
+                .await?;
+        }
+        let val = self
+            .client
+            .call(
+                "DOM.getBoxModel",
+                json!({ "backendNodeId": backend_node_id }),
+            )
+            .await?;
+        extract_box_model_center(&val).ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "DOM.getBoxModel returned no usable quad for handle `{handle}`"
+            ))
+        })
+    }
+
+    async fn resolve_element_center(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+        scroll_into_view: bool,
+    ) -> SahasraResult<(f64, f64)> {
+        if let Some(backend_node_id) = resolved.backend_dom_node_id {
             match self
-                .client
-                .call(
-                    "DOM.getBoxModel",
-                    json!({ "backendNodeId": backend_node_id }),
+                .get_box_model_center_for_backend_id(
+                    &resolved.handle,
+                    backend_node_id,
+                    scroll_into_view,
                 )
                 .await
             {
-                Ok(val) => {
-                    if let Some(center) = extract_box_model_center(&val) {
-                        return Ok(center);
-                    }
+                Ok(center) => return Ok(center),
+                Err(err) if is_stale_dom_node_error(&err) => {
+                    let healed_id = self
+                        .try_self_heal_backend_node_id(hand_id, resolved)
+                        .await?;
+                    return self
+                        .get_box_model_center_for_backend_id(
+                            &resolved.handle,
+                            healed_id,
+                            scroll_into_view,
+                        )
+                        .await;
                 }
                 Err(err) => {
-                    if let Some(bounds) = fallback_bounds {
+                    if let Some(bounds) = resolved.bounds {
                         debug!(
-                            "DOM.getBoxModel failed for `{handle}` ({err}); using fallback bounds"
+                            "DOM.getBoxModel failed for `{}` ({err}); using fallback bounds",
+                            resolved.handle
                         );
                         return Ok(bounds.center());
                     }
@@ -865,13 +1541,405 @@ impl ChromiumCdpDriver {
             }
         }
 
-        if let Some(bounds) = fallback_bounds {
+        if let Some(bounds) = resolved.bounds {
             return Ok(bounds.center());
         }
 
         Err(SahasraError::ProtocolError(format!(
-            "cannot determine click coordinates for handle `{handle}`"
+            "cannot determine coordinates for handle `{}`",
+            resolved.handle
         )))
+    }
+
+    async fn execute_type_handle(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+        text: &str,
+        submit: bool,
+    ) -> SahasraResult<()> {
+        let mut focused = false;
+        let mut active_backend_id = resolved.backend_dom_node_id;
+
+        if let Some(backend_id) = active_backend_id {
+            match self
+                .client
+                .call("DOM.focus", json!({ "backendNodeId": backend_id }))
+                .await
+            {
+                Ok(_) => {
+                    focused = true;
+                }
+                Err(err) if is_stale_dom_node_error(&err) => {
+                    let healed_id = self
+                        .try_self_heal_backend_node_id(hand_id, resolved)
+                        .await?;
+                    active_backend_id = Some(healed_id);
+                    if self
+                        .client
+                        .call("DOM.focus", json!({ "backendNodeId": healed_id }))
+                        .await
+                        .is_ok()
+                    {
+                        focused = true;
+                    } else {
+                        let (x, y) = self
+                            .get_box_model_center_for_backend_id(&resolved.handle, healed_id, false)
+                            .await?;
+                        self.click_at(x, y).await?;
+                        focused = true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+
+        if !focused {
+            let mut updated = resolved.clone();
+            updated.backend_dom_node_id = active_backend_id;
+            if let Ok((x, y)) = self.resolve_element_center(hand_id, &updated, false).await {
+                self.click_at(x, y).await?;
+            }
+        }
+
+        self.type_text(text, submit).await
+    }
+
+    async fn execute_select_handle(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+        value: &str,
+    ) -> SahasraResult<()> {
+        let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "select handle `{}` has no backendDOMNodeId",
+                resolved.handle
+            ))
+        })?;
+
+        let resolve_res = match self
+            .client
+            .call("DOM.resolveNode", json!({ "backendNodeId": backend_id }))
+            .await
+        {
+            Ok(val) => val,
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let healed_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
+                self.client
+                    .call("DOM.resolveNode", json!({ "backendNodeId": healed_id }))
+                    .await?
+            }
+            Err(err) => return Err(err),
+        };
+
+        let object_id = resolve_res
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "DOM.resolveNode returned no objectId for handle `{}`",
+                    resolved.handle
+                ))
+            })?;
+
+        let call_res = self
+            .client
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": SELECT_OPTION_JS,
+                    "arguments": [{ "value": value }],
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+
+        if let Some(exc) = call_res.get("exceptionDetails").filter(|v| !v.is_null()) {
+            let msg = extract_eval_exception_message(exc);
+            return Err(SahasraError::ProtocolError(format!(
+                "select on handle `{}` threw exception: {msg}",
+                resolved.handle
+            )));
+        }
+
+        let outcome = call_res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .unwrap_or(&Value::Null);
+        if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
+            let reason = outcome
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("failed to select matching option");
+            return Err(SahasraError::ProtocolError(format!(
+                "select on handle `{}` failed: {reason}",
+                resolved.handle
+            )));
+        }
+
+        Ok(())
+    }
+
+    async fn execute_scroll_action(
+        &self,
+        hand_id: &HandId,
+        handle: Option<&str>,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> SahasraResult<()> {
+        if let Some(h) = handle {
+            let resolved = self
+                .snapshots
+                .lock()
+                .await
+                .resolve_handle_for_hand(hand_id, h, None)?;
+            let mut active_backend_id = resolved.backend_dom_node_id;
+
+            if let Some(backend_id) = active_backend_id {
+                match self.scroll_node_into_view_if_needed(backend_id).await {
+                    Ok(()) => {}
+                    Err(err) if is_stale_dom_node_error(&err) => {
+                        let healed_id = self
+                            .try_self_heal_backend_node_id(hand_id, &resolved)
+                            .await?;
+                        active_backend_id = Some(healed_id);
+                        self.scroll_node_into_view_if_needed(healed_id).await?;
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+
+            if delta_x != 0 || delta_y != 0 {
+                let mut updated = resolved;
+                updated.backend_dom_node_id = active_backend_id;
+                let (x, y) = self
+                    .resolve_element_center(hand_id, &updated, false)
+                    .await?;
+                self.dispatch_pointer_input(PointerInputEvent::wheel(
+                    x,
+                    y,
+                    f64::from(delta_x),
+                    f64::from(delta_y),
+                ))
+                .await?;
+            }
+            return Ok(());
+        }
+
+        let _ = self
+            .evaluate_js(&format!("window.scrollBy({delta_x}, {delta_y})"))
+            .await?;
+        Ok(())
+    }
+
+    async fn wait_for_text(&self, text: &str, absent: bool, timeout_ms: u64) -> SahasraResult<()> {
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            match self
+                .evaluate_js("(document.body && document.body.innerText) || ''")
+                .await
+            {
+                Ok(val) => {
+                    let body_text = val.as_str().unwrap_or_default();
+                    let found = body_text.contains(text);
+                    if found != absent {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    if self.closed.load(Ordering::SeqCst) || self.client.is_closed() {
+                        return Err(err);
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let verb = if absent { "disappear" } else { "appear" };
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForText timed out after {}ms waiting for text {text:?} to {verb}",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    async fn wait_for_url(&self, pattern: &str, timeout_ms: u64) -> SahasraResult<()> {
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_seen = String::new();
+
+        loop {
+            match self.evaluate_js("window.location.href").await {
+                Ok(val) => {
+                    if let Some(href) = val.as_str() {
+                        href.clone_into(&mut last_seen);
+                        if href.contains(pattern) {
+                            *self.last_url.lock().await = href.to_owned();
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if self.closed.load(Ordering::SeqCst) || self.client.is_closed() {
+                        return Err(err);
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForUrl timed out after {}ms waiting for URL containing {pattern:?} (last URL: {last_seen:?})",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+        let encoded_sel = serde_json::to_string(selector).map_err(|err| {
+            SahasraError::ProtocolError(format!("failed to serialize CSS selector: {err}"))
+        })?;
+        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            match self.evaluate_js(&expr).await {
+                Ok(Value::Bool(true)) => return Ok(()),
+                Ok(_) => {}
+                Err(err) => {
+                    if self.closed.load(Ordering::SeqCst)
+                        || self.client.is_closed()
+                        || is_cdp_selector_syntax_error(&err)
+                    {
+                        return Err(err);
+                    }
+                }
+            }
+
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    async fn execute_single_action(
+        &self,
+        hand_id: &HandId,
+        action: &ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<()> {
+        match action {
+            ActKind::Navigate { url } => {
+                self.navigate_raw(url).await?;
+            }
+            ActKind::Click { handle } => {
+                let resolved = self
+                    .snapshots
+                    .lock()
+                    .await
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let (x, y) = self
+                    .resolve_element_center(hand_id, &resolved, true)
+                    .await?;
+                self.click_at(x, y).await?;
+            }
+            ActKind::Type {
+                handle,
+                text,
+                submit,
+            } => {
+                let resolved = self
+                    .snapshots
+                    .lock()
+                    .await
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.execute_type_handle(hand_id, &resolved, text, *submit)
+                    .await?;
+            }
+            ActKind::Key { key } => {
+                let events = [KeyInputEvent::key_down(key), KeyInputEvent::key_up(key)];
+                self.dispatch_key_batch(&events).await?;
+            }
+            ActKind::WaitMs { ms } => {
+                if *ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+            }
+            ActKind::Eval { expression } => {
+                let val = self.evaluate_js(expression).await?;
+                eval_results.push(val);
+            }
+            ActKind::Hover { handle } => {
+                let resolved = self
+                    .snapshots
+                    .lock()
+                    .await
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let (x, y) = self
+                    .resolve_element_center(hand_id, &resolved, true)
+                    .await?;
+                self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
+                    .await?;
+            }
+            ActKind::Select { handle, value } => {
+                let resolved = self
+                    .snapshots
+                    .lock()
+                    .await
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.execute_select_handle(hand_id, &resolved, value)
+                    .await?;
+            }
+            ActKind::Scroll {
+                handle,
+                delta_x,
+                delta_y,
+            } => {
+                self.execute_scroll_action(hand_id, handle.as_deref(), *delta_x, *delta_y)
+                    .await?;
+            }
+            ActKind::WaitForText {
+                text,
+                absent,
+                timeout_ms,
+            } => {
+                self.wait_for_text(text, *absent, *timeout_ms).await?;
+            }
+            ActKind::WaitForUrl {
+                pattern,
+                timeout_ms,
+            } => {
+                self.wait_for_url(pattern, *timeout_ms).await?;
+            }
+            ActKind::WaitForSelector {
+                selector,
+                timeout_ms,
+            } => {
+                self.wait_for_selector(selector, *timeout_ms).await?;
+            }
+        }
+        Ok(())
     }
 
     async fn dispatch_pointer_batch(&self, events: &[PointerInputEvent]) -> SahasraResult<()> {
@@ -985,12 +2053,32 @@ impl BrowserDriver for ChromiumCdpDriver {
         req: &SnapshotRequest,
     ) -> SahasraResult<SnapshotResponse> {
         self.ensure_open()?;
-        let ((url, title), ax_res) = tokio::join!(
-            self.fetch_url_and_title(),
-            self.client.call("Accessibility.getFullAXTree", json!({})),
-        );
-        let ax_payload = ax_res?;
-        let raw_nodes = parse_cdp_ax_tree(&ax_payload);
+        let scoped_selector = req
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let (url, title, raw_nodes) = if let Some(selector) = scoped_selector {
+            let ((url, title), ax_res, obj_res) = tokio::join!(
+                self.fetch_url_and_title(),
+                self.client.call("Accessibility.getFullAXTree", json!({})),
+                self.resolve_selector_object_id(selector, "snapshot"),
+            );
+            let object_id = obj_res?;
+            let ax_payload = ax_res?;
+            let nodes = self
+                .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
+                .await?;
+            (url, title, nodes)
+        } else {
+            let ((url, title), ax_res) = tokio::join!(
+                self.fetch_url_and_title(),
+                self.client.call("Accessibility.getFullAXTree", json!({})),
+            );
+            let ax_payload = ax_res?;
+            (url, title, parse_cdp_ax_tree(&ax_payload))
+        };
 
         let response = self
             .snapshots
@@ -1006,84 +2094,8 @@ impl BrowserDriver for ChromiumCdpDriver {
         let mut eval_results = Vec::new();
 
         for action in &req.actions {
-            match action {
-                ActKind::Navigate { url } => {
-                    self.navigate_raw(url).await?;
-                }
-                ActKind::Click { handle } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    let (x, y) = self
-                        .resolve_click_coordinates(
-                            handle,
-                            resolved.backend_dom_node_id,
-                            resolved.bounds,
-                        )
-                        .await?;
-                    self.click_at(x, y).await?;
-                }
-                ActKind::Type {
-                    handle,
-                    text,
-                    submit,
-                } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-
-                    let mut focused = false;
-                    if let Some(backend_id) = resolved.backend_dom_node_id
-                        && self
-                            .client
-                            .call("DOM.focus", json!({ "backendNodeId": backend_id }))
-                            .await
-                            .is_ok()
-                    {
-                        focused = true;
-                    }
-                    if !focused
-                        && let Ok((x, y)) = self
-                            .resolve_click_coordinates(
-                                handle,
-                                resolved.backend_dom_node_id,
-                                resolved.bounds,
-                            )
-                            .await
-                    {
-                        self.click_at(x, y).await?;
-                    }
-
-                    self.type_text(text, *submit).await?;
-                }
-                ActKind::Key { key } => {
-                    let events = [KeyInputEvent::key_down(key), KeyInputEvent::key_up(key)];
-                    self.dispatch_key_batch(&events).await?;
-                }
-                ActKind::WaitMs { ms } => {
-                    if *ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(*ms)).await;
-                    }
-                }
-                ActKind::Eval { expression } => {
-                    let val = self.evaluate_js(expression).await?;
-                    eval_results.push(val);
-                }
-                ActKind::Hover { .. }
-                | ActKind::Select { .. }
-                | ActKind::Scroll { .. }
-                | ActKind::WaitForText { .. }
-                | ActKind::WaitForUrl { .. }
-                | ActKind::WaitForSelector { .. } => {
-                    return Err(SahasraError::ProtocolError(
-                        "action not yet implemented in ChromiumCdpDriver".to_owned(),
-                    ));
-                }
-            }
+            self.execute_single_action(hand_id, action, &mut eval_results)
+                .await?;
             applied += 1;
         }
 
@@ -1306,12 +2318,149 @@ impl BrowserDriver for ChromiumCdpDriver {
         Ok(())
     }
 
+    async fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        self.ensure_open()?;
+        let (format, mime_type) = normalize_screenshot_format(&req.format)?;
+
+        let mut params = Map::new();
+        params.insert("format".to_owned(), json!(format));
+        if format == "jpeg" {
+            let quality = req.quality.unwrap_or(80).min(100);
+            params.insert("quality".to_owned(), json!(quality));
+        }
+
+        let mut clip_fallback_dims: Option<(u32, u32)> = None;
+        if let Some(sel) = req
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let encoded_sel = serde_json::to_string(sel).map_err(|err| {
+                SahasraError::ProtocolError(format!("failed to serialize CSS selector: {err}"))
+            })?;
+            let expr = format!(
+                "(() => {{ const el = document.querySelector({encoded_sel}); if (!el) return null; const r = el.getBoundingClientRect(); return {{ x: r.left + (window.scrollX || 0), y: r.top + (window.scrollY || 0), width: r.width, height: r.height }}; }})()"
+            );
+            let rect = self.evaluate_js(&expr).await?;
+            if rect.is_null() {
+                return Err(SahasraError::ProtocolError(format!(
+                    "screenshot selector `{sel}` matched no element"
+                )));
+            }
+            let x = rect.get("x").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = rect.get("y").and_then(Value::as_f64).unwrap_or(0.0);
+            let width = rect.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+            let height = rect.get("height").and_then(Value::as_f64).unwrap_or(0.0);
+            if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                return Err(SahasraError::ProtocolError(format!(
+                    "screenshot selector `{sel}` has zero area ({width}x{height})"
+                )));
+            }
+            clip_fallback_dims = Some((f64_to_u32(width), f64_to_u32(height)));
+            params.insert(
+                "clip".to_owned(),
+                json!({
+                    "x": x.max(0.0),
+                    "y": y.max(0.0),
+                    "width": width,
+                    "height": height,
+                    "scale": 1,
+                }),
+            );
+            params.insert("captureBeyondViewport".to_owned(), json!(true));
+        } else if req.full_page {
+            params.insert("captureBeyondViewport".to_owned(), json!(true));
+        }
+
+        let res = self
+            .client
+            .call("Page.captureScreenshot", Value::Object(params))
+            .await?;
+        let data_b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(
+                    "Page.captureScreenshot response missing `data` field".to_owned(),
+                )
+            })?
+            .to_owned();
+
+        let (byte_len, parsed_dims) = match decode_base64(&data_b64) {
+            Some(bytes) => {
+                let dims = parse_image_dimensions(format, &bytes);
+                (bytes.len(), dims)
+            }
+            None => (base64_decoded_len_fallback(&data_b64), None),
+        };
+
+        let (width, height) = if let Some(dims) = parsed_dims {
+            dims
+        } else if let Some(clip_dims) = clip_fallback_dims {
+            clip_dims
+        } else {
+            self.fetch_viewport_dimensions().await.unwrap_or((0, 0))
+        };
+
+        Ok(ScreenshotResponse {
+            hand_id: hand_id.clone(),
+            format: format.to_owned(),
+            mime_type: mime_type.to_owned(),
+            width,
+            height,
+            byte_len,
+            data_b64,
+        })
+    }
+
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        self.ensure_open()?;
+        let mut store = self.devtools_logs.lock().map_err(|_| {
+            SahasraError::ProtocolError("console log buffer lock poisoned".to_owned())
+        })?;
+        Ok(store.query_console(hand_id, query))
+    }
+
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        self.ensure_open()?;
+        let mut store = self.devtools_logs.lock().map_err(|_| {
+            SahasraError::ProtocolError("network log buffer lock poisoned".to_owned())
+        })?;
+        Ok(store.query_network(hand_id, query))
+    }
+
     async fn close(&self) -> SahasraResult<()> {
+        self.client.detach_devtools_store();
         if let Some(session) = self.screencast.lock().await.take() {
             session.forwarder.abort();
         }
         self.closed.store(true, Ordering::SeqCst);
         self.client.close().await
+    }
+}
+
+impl ChromiumCdpDriver {
+    async fn fetch_viewport_dimensions(&self) -> Option<(u32, u32)> {
+        let val = self
+            .evaluate_js("({w:window.innerWidth||0,h:window.innerHeight||0})")
+            .await
+            .ok()?;
+        let w = val.get("w").and_then(Value::as_f64).map(f64_to_u32)?;
+        let h = val.get("h").and_then(Value::as_f64).map(f64_to_u32)?;
+        Some((w, h))
     }
 }
 
@@ -1489,6 +2638,374 @@ fn f64_seconds_to_ms(secs: f64) -> Option<u64> {
         return None;
     }
     Some(ms as u64)
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn extract_runtime_timestamp_ms(field: Option<&Value>) -> u64 {
+    if let Some(ts) = field.and_then(Value::as_f64)
+        && ts.is_finite()
+        && ts > 0.0
+    {
+        return ts.round() as u64;
+    }
+    now_epoch_ms()
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn compute_network_duration_ms(
+    start: Option<&(Option<f64>, Instant)>,
+    end_monotonic_secs: Option<f64>,
+) -> Option<u64> {
+    let (start_mono, start_instant) = start?;
+    if let (Some(s), Some(e)) = (*start_mono, end_monotonic_secs)
+        && s.is_finite()
+        && e.is_finite()
+        && e >= s
+    {
+        return f64_seconds_to_ms(e - s);
+    }
+    u64::try_from(start_instant.elapsed().as_millis()).ok()
+}
+
+fn extract_first_stack_frame(stack_trace: Option<&Value>) -> (Option<String>, Option<u32>) {
+    let Some(frame) = stack_trace
+        .and_then(|st| st.get("callFrames"))
+        .and_then(Value::as_array)
+        .and_then(|frames| frames.first())
+    else {
+        return (None, None);
+    };
+    let url = frame
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let line = frame
+        .get("lineNumber")
+        .and_then(Value::as_i64)
+        .and_then(|n| u32::try_from(n).ok());
+    (url, line)
+}
+
+fn format_cdp_remote_object(arg: &Value) -> String {
+    if let Some(val) = arg.get("value") {
+        return match val {
+            Value::String(s) => s.clone(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Null => "null".to_owned(),
+            other => serde_json::to_string(other).unwrap_or_else(|_| other.to_string()),
+        };
+    }
+    if let Some(unserializable) = arg
+        .get("unserializableValue")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return unserializable.to_owned();
+    }
+    if let Some(desc) = arg
+        .get("description")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return desc.to_owned();
+    }
+    if arg.get("type").and_then(Value::as_str) == Some("undefined") {
+        return "undefined".to_owned();
+    }
+    if let Some(class_name) = arg
+        .get("className")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return class_name.to_owned();
+    }
+    arg.get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
+fn extract_eval_exception_message(exc: &Value) -> &str {
+    exc.get("exception")
+        .and_then(|e| e.get("description"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            exc.get("text")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("JavaScript evaluation threw an exception")
+}
+
+fn is_stale_dom_node_error(err: &SahasraError) -> bool {
+    let SahasraError::ProtocolError(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no node with given id")
+        || lower.contains("could not find node with given id")
+        || lower.contains("node is detached")
+        || lower.contains("does not belong to the document")
+        || lower.contains("could not compute box model")
+        || lower.contains("node does not have a layout object")
+        || lower.contains("cannot compute content quads")
+}
+
+fn is_cdp_method_unsupported_err(err: &SahasraError) -> bool {
+    let SahasraError::ProtocolError(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("-32601")
+        || lower.contains("method not found")
+        || lower.contains("wasn't found")
+        || lower.contains("unknown method")
+}
+
+pub(crate) fn is_cdp_selector_syntax_error(err: &SahasraError) -> bool {
+    let SahasraError::ProtocolError(msg) = err else {
+        return false;
+    };
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("syntaxerror") || lower.contains("not a valid selector")
+}
+
+pub(crate) fn collect_dom_subtree_backend_ids(node: &Value, out: &mut HashSet<i64>) {
+    if let Some(id) = node.get("backendNodeId").and_then(Value::as_i64) {
+        out.insert(id);
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_dom_subtree_backend_ids(child, out);
+        }
+    }
+    if let Some(shadow_roots) = node.get("shadowRoots").and_then(Value::as_array) {
+        for root in shadow_roots {
+            collect_dom_subtree_backend_ids(root, out);
+        }
+    }
+}
+
+pub(crate) fn filter_console_entries(
+    entries: &VecDeque<ConsoleEntry>,
+    query: &ConsoleQuery,
+) -> Vec<ConsoleEntry> {
+    let target_level = query
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut matched: Vec<ConsoleEntry> = entries
+        .iter()
+        .filter(|entry| {
+            let Some(ref target) = target_level else {
+                return true;
+            };
+            let lvl = entry.level.to_ascii_lowercase();
+            match target.as_str() {
+                "error" => lvl == "error" || lvl == "exception",
+                "warning" | "warn" => lvl == "warn" || lvl == "warning",
+                other => lvl == other,
+            }
+        })
+        .cloned()
+        .collect();
+
+    if let Some(limit) = query.limit
+        && matched.len() > limit
+    {
+        matched.drain(0..(matched.len() - limit));
+    }
+    matched
+}
+
+pub(crate) fn filter_network_entries(
+    entries: &VecDeque<NetworkEntry>,
+    query: &NetworkQuery,
+) -> Vec<NetworkEntry> {
+    let url_needle = query
+        .url_contains
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    let mut matched: Vec<NetworkEntry> = entries
+        .iter()
+        .filter(|entry| {
+            if let Some(min_status) = query.status_min
+                && entry.status.is_none_or(|s| s < min_status)
+            {
+                return false;
+            }
+            if let Some(ref needle) = url_needle
+                && !entry.url.to_ascii_lowercase().contains(needle)
+            {
+                return false;
+            }
+            if query.failed_only && !entry.failed {
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+
+    if let Some(limit) = query.limit
+        && matched.len() > limit
+    {
+        matched.drain(0..(matched.len() - limit));
+    }
+    matched
+}
+
+pub(crate) fn normalize_screenshot_format(
+    format: &str,
+) -> SahasraResult<(&'static str, &'static str)> {
+    match format.trim().to_ascii_lowercase().as_str() {
+        "png" => Ok(("png", "image/png")),
+        "jpeg" => Ok(("jpeg", "image/jpeg")),
+        other => Err(SahasraError::InvalidConfig(format!(
+            "unsupported screenshot format `{other}` (expected `png` or `jpeg`)"
+        ))),
+    }
+}
+
+pub(crate) fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity((input.len() / 4) * 3);
+    let mut buf = [0u8; 4];
+    let mut len = 0usize;
+    let mut padding = 0usize;
+
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            padding += 1;
+            buf[len] = 0;
+            len += 1;
+        } else {
+            if padding > 0 {
+                return None;
+            }
+            let val = match byte {
+                b'A'..=b'Z' => byte - b'A',
+                b'a'..=b'z' => byte - b'a' + 26,
+                b'0'..=b'9' => byte - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[len] = val;
+            len += 1;
+        }
+
+        if len == 4 {
+            if padding > 2 {
+                return None;
+            }
+            out.push((buf[0] << 2) | (buf[1] >> 4));
+            if padding < 2 {
+                out.push((buf[1] << 4) | (buf[2] >> 2));
+            }
+            if padding == 0 {
+                out.push((buf[2] << 6) | buf[3]);
+            }
+            len = 0;
+            padding = 0;
+        }
+    }
+
+    if len != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn base64_decoded_len_fallback(input: &str) -> usize {
+    let cleaned_len = input.bytes().filter(|b| !b.is_ascii_whitespace()).count();
+    let pad = input
+        .bytes()
+        .rev()
+        .filter(|b| !b.is_ascii_whitespace())
+        .take_while(|&b| b == b'=')
+        .count()
+        .min(2);
+    (cleaned_len / 4).saturating_mul(3).saturating_sub(pad)
+}
+
+pub(crate) fn parse_image_dimensions(format: &str, bytes: &[u8]) -> Option<(u32, u32)> {
+    match format {
+        "png" => parse_png_dimensions(bytes),
+        "jpeg" => parse_jpeg_dimensions(bytes),
+        _ => None,
+    }
+}
+
+fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 24 || bytes[..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
+        return None;
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    Some((width, height))
+}
+
+fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut pos = 2usize;
+    while pos + 1 < bytes.len() {
+        while pos < bytes.len() && bytes[pos] != 0xFF {
+            pos += 1;
+        }
+        while pos < bytes.len() && bytes[pos] == 0xFF {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xD9 || marker == 0xDA {
+            break;
+        }
+        if matches!(marker, 0x00 | 0x01 | 0xD0..=0xD8) {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
+            let height = u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]);
+            let width = u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]);
+            return Some((u32::from(width), u32::from(height)));
+        }
+        pos += seg_len;
+    }
+    None
 }
 
 #[cfg(test)]

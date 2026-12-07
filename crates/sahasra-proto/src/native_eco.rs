@@ -3,7 +3,7 @@
 //! `localStorage` / `sessionStorage`, and a deterministic single-pass HTML-to-AXTree
 //! parser feeding [`SnapshotEngine`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -558,6 +558,84 @@ impl NativeHttpEcoDriver {
         st.commit_fetched_page(&fetched, HistoryCommitMode::Push);
         Ok(())
     }
+
+    async fn execute_single_action(
+        &self,
+        hand_id: &HandId,
+        action: &ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<()> {
+        match action {
+            ActKind::WaitMs { ms } => {
+                self.state.lock().await.ensure_open()?;
+                if *ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+            }
+            ActKind::Navigate { url } => {
+                self.navigate(url).await?;
+            }
+            ActKind::Type {
+                handle,
+                text,
+                submit,
+            } => {
+                let submit_plan = {
+                    let mut st = self.state.lock().await;
+                    st.ensure_open()?;
+                    st.apply_type_action(hand_id, handle, text, *submit)?
+                };
+                if let Some(plan) = submit_plan {
+                    self.execute_form_submission(plan).await?;
+                }
+            }
+            ActKind::Click { handle } => {
+                let outcome = {
+                    let mut st = self.state.lock().await;
+                    st.ensure_open()?;
+                    st.apply_click_action(hand_id, handle)?
+                };
+                match outcome {
+                    ClickOutcome::Done => {}
+                    ClickOutcome::Navigate(target_url) => {
+                        self.navigate(&target_url).await?;
+                    }
+                    ClickOutcome::SubmitForm(plan) => {
+                        self.execute_form_submission(plan).await?;
+                    }
+                }
+            }
+            ActKind::Key { key } => {
+                let submit_plan = {
+                    let mut st = self.state.lock().await;
+                    st.ensure_open()?;
+                    st.apply_key_action(key)?
+                };
+                if let Some(plan) = submit_plan {
+                    self.execute_form_submission(plan).await?;
+                }
+            }
+            ActKind::Eval { expression } => {
+                let val = {
+                    let mut st = self.state.lock().await;
+                    st.ensure_open()?;
+                    st.apply_eval_action(expression)?
+                };
+                eval_results.push(val);
+            }
+            ActKind::Hover { .. }
+            | ActKind::Select { .. }
+            | ActKind::Scroll { .. }
+            | ActKind::WaitForText { .. }
+            | ActKind::WaitForUrl { .. }
+            | ActKind::WaitForSelector { .. } => {
+                let mut st = self.state.lock().await;
+                st.ensure_open()?;
+                st.apply_sync_action(hand_id, action)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -606,7 +684,16 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.ensure_open()?;
         let url = st.current_url.clone();
         let title = st.current_title.clone();
-        let nodes = st.current_nodes.clone();
+        let nodes = if let Some(sel) = req
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            st.scoped_nodes_for_selector(sel)?
+        } else {
+            st.current_nodes.clone()
+        };
         Ok(st.snapshots.capture(hand_id, &url, &title, &nodes, req))
     }
 
@@ -615,75 +702,8 @@ impl BrowserDriver for NativeHttpEcoDriver {
         let mut eval_results = Vec::new();
 
         for action in &req.actions {
-            match action {
-                ActKind::WaitMs { ms } => {
-                    self.state.lock().await.ensure_open()?;
-                    if *ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(*ms)).await;
-                    }
-                }
-                ActKind::Navigate { url } => {
-                    self.navigate(url).await?;
-                }
-                ActKind::Type {
-                    handle,
-                    text,
-                    submit,
-                } => {
-                    let submit_plan = {
-                        let mut st = self.state.lock().await;
-                        st.ensure_open()?;
-                        st.apply_type_action(hand_id, handle, text, *submit)?
-                    };
-                    if let Some(plan) = submit_plan {
-                        self.execute_form_submission(plan).await?;
-                    }
-                }
-                ActKind::Click { handle } => {
-                    let outcome = {
-                        let mut st = self.state.lock().await;
-                        st.ensure_open()?;
-                        st.apply_click_action(hand_id, handle)?
-                    };
-                    match outcome {
-                        ClickOutcome::Done => {}
-                        ClickOutcome::Navigate(target_url) => {
-                            self.navigate(&target_url).await?;
-                        }
-                        ClickOutcome::SubmitForm(plan) => {
-                            self.execute_form_submission(plan).await?;
-                        }
-                    }
-                }
-                ActKind::Key { key } => {
-                    let submit_plan = {
-                        let mut st = self.state.lock().await;
-                        st.ensure_open()?;
-                        st.apply_key_action(key)?
-                    };
-                    if let Some(plan) = submit_plan {
-                        self.execute_form_submission(plan).await?;
-                    }
-                }
-                ActKind::Eval { expression } => {
-                    let val = {
-                        let mut st = self.state.lock().await;
-                        st.ensure_open()?;
-                        st.apply_eval_action(expression)?
-                    };
-                    eval_results.push(val);
-                }
-                ActKind::Hover { .. }
-                | ActKind::Select { .. }
-                | ActKind::Scroll { .. }
-                | ActKind::WaitForText { .. }
-                | ActKind::WaitForUrl { .. }
-                | ActKind::WaitForSelector { .. } => {
-                    return Err(SahasraError::ProtocolError(
-                        "action not yet implemented in NativeHttpEcoDriver".to_owned(),
-                    ));
-                }
-            }
+            self.execute_single_action(hand_id, action, &mut eval_results)
+                .await?;
             applied += 1;
         }
 
@@ -740,6 +760,8 @@ impl BrowserDriver for NativeHttpEcoDriver {
                     st.current_html.clear();
                     st.current_status = None;
                     st.current_nodes.clear();
+                    st.dom_nodes.clear();
+                    st.dom_to_ax_idx.clear();
                     st.elements.clear();
                     st.forms.clear();
                     st.focused_dom_id = None;
@@ -792,6 +814,8 @@ impl BrowserDriver for NativeHttpEcoDriver {
         let mut st = self.state.lock().await;
         st.closed = true;
         st.current_nodes.clear();
+        st.dom_nodes.clear();
+        st.dom_to_ax_idx.clear();
         st.elements.clear();
         st.forms.clear();
         st.history.clear();
@@ -863,6 +887,8 @@ struct NativeDriverState {
     current_html: String,
     current_status: Option<u16>,
     current_nodes: Vec<RawAxNode>,
+    dom_nodes: Vec<DomNode>,
+    dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
     forms: HashMap<usize, FormMeta>,
     focused_dom_id: Option<i64>,
@@ -886,6 +912,8 @@ impl NativeDriverState {
             current_html: String::new(),
             current_status: Some(200),
             current_nodes: Vec::new(),
+            dom_nodes: Vec::new(),
+            dom_to_ax_idx: HashMap::new(),
             elements: HashMap::new(),
             forms: HashMap::new(),
             focused_dom_id: None,
@@ -959,6 +987,8 @@ impl NativeDriverState {
         html.clone_into(&mut self.current_html);
         self.current_status = http_status;
         self.current_nodes = parsed.nodes;
+        self.dom_nodes = parsed.dom_nodes;
+        self.dom_to_ax_idx = parsed.dom_to_ax_idx;
         self.elements = parsed.elements;
         self.forms = parsed.forms;
         self.focused_dom_id = None;
@@ -1012,6 +1042,139 @@ impl NativeDriverState {
             return self.build_form_submission(form_id, None).map(Some);
         }
         Ok(None)
+    }
+
+    fn apply_sync_action(&mut self, hand_id: &HandId, action: &ActKind) -> SahasraResult<()> {
+        match action {
+            ActKind::Hover { handle } => {
+                self.snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                Ok(())
+            }
+            ActKind::Select { handle, value } => self.apply_select_action(hand_id, handle, value),
+            ActKind::Scroll { handle, .. } => {
+                if let Some(h) = handle {
+                    self.snapshots.resolve_handle_for_hand(hand_id, h, None)?;
+                }
+                Ok(())
+            }
+            ActKind::WaitForText { text, absent, .. } => self.check_wait_for_text(text, *absent),
+            ActKind::WaitForUrl { pattern, .. } => {
+                if !self.current_url.contains(pattern) {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "WaitForUrl condition unmet in NativeHttpEcoDriver: current URL {:?} does not contain {:?}",
+                        self.current_url, pattern
+                    )));
+                }
+                Ok(())
+            }
+            ActKind::WaitForSelector { selector, .. } => {
+                if find_dom_node_by_selector(&self.dom_nodes, selector).is_none() {
+                    return Err(SahasraError::ProtocolError(format!(
+                        "WaitForSelector condition unmet in NativeHttpEcoDriver: selector `{selector}` matched no element"
+                    )));
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn apply_select_action(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        value: &str,
+    ) -> SahasraResult<()> {
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let dom_id = resolved.backend_dom_node_id;
+        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
+        let Some(m) = meta.filter(|m| m.tag == "select") else {
+            return Err(SahasraError::ProtocolError(format!(
+                "select on handle `{handle}` failed: target element is not a <select> control"
+            )));
+        };
+        let Some(matched_value) = find_select_option(&m.options, value) else {
+            return Err(SahasraError::ProtocolError(format!(
+                "select on handle `{handle}` failed: no <option> matched {value:?}"
+            )));
+        };
+        if let Some(idx) = self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name) {
+            self.current_nodes[idx].value = Some(matched_value);
+        }
+        self.focused_dom_id = dom_id;
+        Ok(())
+    }
+
+    fn scoped_nodes_for_selector(&self, selector: &str) -> SahasraResult<Vec<RawAxNode>> {
+        let Some(root_dom_idx) = find_dom_node_by_selector(&self.dom_nodes, selector) else {
+            return Err(SahasraError::ProtocolError(format!(
+                "snapshot selector `{selector}` matched no element"
+            )));
+        };
+        let mut stack = vec![root_dom_idx];
+        let mut visited_dom = HashSet::new();
+        let mut ax_indices = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited_dom.insert(cur) {
+                continue;
+            }
+            if let Some(&ax_idx) = self.dom_to_ax_idx.get(&cur) {
+                ax_indices.insert(ax_idx);
+            }
+            if let Some(node) = self.dom_nodes.get(cur) {
+                for child in &node.children {
+                    if let DomChild::Element(child_idx) = child {
+                        stack.push(*child_idx);
+                    }
+                }
+            }
+        }
+        Ok(self
+            .current_nodes
+            .iter()
+            .enumerate()
+            .filter(|(idx, _)| ax_indices.contains(idx))
+            .map(|(_, node)| node.clone())
+            .collect())
+    }
+
+    fn check_wait_for_text(&self, text: &str, absent: bool) -> SahasraResult<()> {
+        let mut rendered = String::new();
+        if !self.current_title.is_empty() {
+            rendered.push_str(&self.current_title);
+            rendered.push('\n');
+        }
+        collect_visible_dom_text(&self.dom_nodes, 0, &mut rendered);
+        for node in &self.current_nodes {
+            if node.hidden || node.ignored {
+                continue;
+            }
+            if !node.name.is_empty() {
+                rendered.push('\n');
+                rendered.push_str(&node.name);
+            }
+            if let Some(val) = &node.value
+                && !val.is_empty()
+            {
+                rendered.push('\n');
+                rendered.push_str(val);
+            }
+        }
+        let found = rendered.contains(text);
+        if found == absent {
+            let state = if absent {
+                "is still present"
+            } else {
+                "was not found"
+            };
+            return Err(SahasraError::ProtocolError(format!(
+                "WaitForText condition unmet in NativeHttpEcoDriver: text {text:?} {state}"
+            )));
+        }
+        Ok(())
     }
 
     fn apply_click_action(
@@ -1373,20 +1536,24 @@ fn unsupported_js_eval_error(expression: &str) -> SahasraError {
     ))
 }
 
+fn find_select_option(options: &[SelectOption], input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if let Some(opt) = options
+        .iter()
+        .find(|o| o.value == input || o.label.trim() == trimmed)
+    {
+        return Some(opt.value.clone());
+    }
+    if let Some(opt) = options.iter().find(|o| {
+        o.value.trim().eq_ignore_ascii_case(trimmed) || o.label.trim().eq_ignore_ascii_case(trimmed)
+    }) {
+        return Some(opt.value.clone());
+    }
+    None
+}
+
 fn match_select_option(options: &[SelectOption], input: &str) -> String {
-    if let Some(opt) = options.iter().find(|o| o.value == input) {
-        return opt.value.clone();
-    }
-    if let Some(opt) = options.iter().find(|o| o.value.eq_ignore_ascii_case(input)) {
-        return opt.value.clone();
-    }
-    if let Some(opt) = options.iter().find(|o| o.label == input) {
-        return opt.value.clone();
-    }
-    if let Some(opt) = options.iter().find(|o| o.label.eq_ignore_ascii_case(input)) {
-        return opt.value.clone();
-    }
-    input.to_owned()
+    find_select_option(options, input).unwrap_or_else(|| input.to_owned())
 }
 
 fn apply_storage_eval(
@@ -2476,6 +2643,8 @@ struct FormMeta {
 struct ParsedDocument {
     title: String,
     nodes: Vec<RawAxNode>,
+    dom_nodes: Vec<DomNode>,
+    dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
     forms: HashMap<usize, FormMeta>,
 }
@@ -2576,9 +2745,172 @@ fn parse_html_document(html: &str) -> ParsedDocument {
     ParsedDocument {
         title,
         nodes: ax_nodes,
+        dom_nodes,
+        dom_to_ax_idx,
         elements,
         forms,
     }
+}
+
+fn collect_visible_dom_text(dom_nodes: &[DomNode], idx: usize, out: &mut String) {
+    let Some(node) = dom_nodes.get(idx) else {
+        return;
+    };
+    if node.hidden {
+        return;
+    }
+    for child in &node.children {
+        match child {
+            DomChild::Text(t) => {
+                let norm = normalize_inline_text(t);
+                if !norm.is_empty() {
+                    if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                        out.push(' ');
+                    }
+                    out.push_str(&norm);
+                }
+            }
+            DomChild::Element(child_idx) => {
+                collect_visible_dom_text(dom_nodes, *child_idx, out);
+            }
+        }
+    }
+}
+
+fn find_dom_node_by_selector(dom_nodes: &[DomNode], selector: &str) -> Option<usize> {
+    let selector = selector.trim();
+    if selector.is_empty() || dom_nodes.len() <= 1 {
+        return None;
+    }
+
+    let chains: Vec<Vec<&str>> = selector
+        .split(',')
+        .map(|part| part.split_whitespace().collect::<Vec<_>>())
+        .filter(|parts| !parts.is_empty())
+        .collect();
+    if chains.is_empty() {
+        return None;
+    }
+
+    (1..dom_nodes.len()).find(|&idx| {
+        chains
+            .iter()
+            .any(|chain| dom_node_matches_chain(dom_nodes, idx, chain))
+    })
+}
+
+fn dom_node_matches_chain(dom_nodes: &[DomNode], idx: usize, chain: &[&str]) -> bool {
+    let Some((&last, ancestors)) = chain.split_last() else {
+        return false;
+    };
+    if !dom_node_matches_compound(&dom_nodes[idx], last) {
+        return false;
+    }
+    let mut cur = dom_nodes[idx].parent;
+    for &part in ancestors.iter().rev() {
+        let mut found = false;
+        while let Some(p_idx) = cur {
+            if p_idx == 0 {
+                break;
+            }
+            if dom_node_matches_compound(&dom_nodes[p_idx], part) {
+                cur = dom_nodes[p_idx].parent;
+                found = true;
+                break;
+            }
+            cur = dom_nodes[p_idx].parent;
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn dom_node_matches_compound(node: &DomNode, compound: &str) -> bool {
+    let compound = compound.trim();
+    if compound.is_empty() {
+        return false;
+    }
+    if compound == "*" {
+        return true;
+    }
+
+    let bytes = compound.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut matched_any = false;
+
+    while pos < len {
+        match bytes[pos] {
+            b'#' => {
+                pos += 1;
+                let start = pos;
+                while pos < len && !matches!(bytes[pos], b'#' | b'.' | b'[') {
+                    pos += 1;
+                }
+                let id = &compound[start..pos];
+                if id.is_empty() || node.attr("id") != Some(id) {
+                    return false;
+                }
+                matched_any = true;
+            }
+            b'.' => {
+                pos += 1;
+                let start = pos;
+                while pos < len && !matches!(bytes[pos], b'#' | b'.' | b'[') {
+                    pos += 1;
+                }
+                let cls = &compound[start..pos];
+                if cls.is_empty()
+                    || !node
+                        .attr("class")
+                        .is_some_and(|c| c.split_whitespace().any(|tok| tok == cls))
+                {
+                    return false;
+                }
+                matched_any = true;
+            }
+            b'[' => {
+                pos += 1;
+                let start = pos;
+                while pos < len && bytes[pos] != b']' {
+                    pos += 1;
+                }
+                if pos >= len {
+                    return false;
+                }
+                let inner = compound[start..pos].trim();
+                pos += 1;
+                if let Some((attr_name, raw_val)) = inner.split_once('=') {
+                    let attr_name = attr_name.trim().to_ascii_lowercase();
+                    let expected = raw_val.trim().trim_matches('"').trim_matches('\'');
+                    if node.attr(&attr_name) != Some(expected) {
+                        return false;
+                    }
+                } else {
+                    let attr_name = inner.to_ascii_lowercase();
+                    if attr_name.is_empty() || !node.has_attr(&attr_name) {
+                        return false;
+                    }
+                }
+                matched_any = true;
+            }
+            _ => {
+                let start = pos;
+                while pos < len && !matches!(bytes[pos], b'#' | b'.' | b'[') {
+                    pos += 1;
+                }
+                let tag = &compound[start..pos];
+                if tag.is_empty() || (tag != "*" && !node.tag.eq_ignore_ascii_case(tag)) {
+                    return false;
+                }
+                matched_any = true;
+            }
+        }
+    }
+
+    matched_any
 }
 
 fn hide_unnamed_static_prose_tables(

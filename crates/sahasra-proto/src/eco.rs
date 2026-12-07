@@ -1,23 +1,32 @@
 //! Lightweight Eco engine CDP drivers, Lite Profile Chromium (`R-11`) fallback,
 //! capability probing, DOM-to-AXTree fallback extraction, and deterministic routing policy.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, BrowserEngine, EnclaveConfig, EngineMode, HandId,
-    InteractionMode, MigrationPolicy, SahasraError, SahasraResult, SnapshotRequest,
-    SnapshotResponse,
+    ActKind, ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery,
+    EnclaveConfig, EngineMode, HandId, InteractionMode, MigrationPolicy, NetworkLogResponse,
+    NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 use tracing::debug;
 
-use crate::axtree::{BoundingBox, RawAxNode, ResolvedElement, SnapshotEngine, parse_cdp_ax_tree};
-use crate::cdp::{CdpClient, ChromiumCdpDriver, discover_ws_debugger_url};
+use crate::axtree::{
+    BoundingBox, RawAxNode, ResolvedElement, SnapshotEngine, parse_cdp_ax_tree,
+    parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
+};
+use crate::cdp::{
+    CdpClient, ChromiumCdpDriver, MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, SELECT_OPTION_JS,
+    WAIT_POLL_INTERVAL, collect_dom_subtree_backend_ids, discover_ws_debugger_url,
+    is_cdp_selector_syntax_error,
+};
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
@@ -357,6 +366,30 @@ impl BrowserDriver for LiteChromiumDriver {
         self.inner.dispatch_key_input(event).await
     }
 
+    async fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        self.inner.capture_screenshot(hand_id, req).await
+    }
+
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        self.inner.console_logs(hand_id, query).await
+    }
+
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        self.inner.network_logs(hand_id, query).await
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         self.inner.close().await
     }
@@ -505,9 +538,110 @@ impl EcoCdpDriver {
         evaluate_cdp_js(self.client(), expression).await
     }
 
-    async fn extract_dom_fallback_nodes(&self) -> SahasraResult<Vec<RawAxNode>> {
-        let value = self.evaluate_js(DOM_AX_EXTRACTION_JS).await?;
+    async fn extract_dom_fallback_nodes(
+        &self,
+        selector: Option<&str>,
+    ) -> SahasraResult<Vec<RawAxNode>> {
+        let Some(sel) = selector else {
+            let value = self.evaluate_js(DOM_AX_EXTRACTION_JS).await?;
+            return parse_dom_fallback_nodes(&value);
+        };
+        let encoded_sel = serialize_js_literal(&sel, "snapshot selector")?;
+        let scoped_script = DOM_AX_EXTRACTION_JS.replacen(
+            "const elements = Array.from(document.querySelectorAll(selector));",
+            &format!(
+                "const scopeRoot = document.querySelector({encoded_sel}); if (!scopeRoot) {{ return {{ __sahasra_missing_selector: true }}; }} const elements = []; if (scopeRoot.matches && scopeRoot.matches(selector)) {{ elements.push(scopeRoot); }} elements.push(...Array.from(scopeRoot.querySelectorAll(selector)));"
+            ),
+            1,
+        );
+        let value = self.evaluate_js(&scoped_script).await?;
+        if value
+            .get("__sahasra_missing_selector")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            return Err(SahasraError::ProtocolError(format!(
+                "snapshot selector `{sel}` matched no element"
+            )));
+        }
         parse_dom_fallback_nodes(&value)
+    }
+
+    async fn scope_cdp_ax_tree(
+        &self,
+        selector: &str,
+        ax_payload: &Value,
+    ) -> SahasraResult<Vec<RawAxNode>> {
+        let encoded_sel = serialize_js_literal(&selector, "snapshot selector")?;
+        let res = self
+            .client()
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("document.querySelector({encoded_sel})"),
+                    "returnByValue": false,
+                }),
+            )
+            .await?;
+        if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
+            let msg = exc
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("selector evaluation failed");
+            return Err(SahasraError::ProtocolError(format!(
+                "snapshot selector `{selector}` failed: {msg}"
+            )));
+        }
+        let result = res.get("result");
+        let is_null_or_undef = result.is_none_or(|r| {
+            r.get("subtype").and_then(Value::as_str) == Some("null")
+                || r.get("type").and_then(Value::as_str) == Some("undefined")
+        });
+        if is_null_or_undef {
+            return Err(SahasraError::ProtocolError(format!(
+                "snapshot selector `{selector}` matched no element"
+            )));
+        }
+        let object_id = result
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "snapshot selector `{selector}` did not resolve to a DOM object"
+                ))
+            })?;
+        let described = self
+            .client()
+            .call("DOM.describeNode", json!({ "objectId": object_id }))
+            .await?;
+        let backend_node_id = described
+            .get("node")
+            .and_then(|n| n.get("backendNodeId"))
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "DOM.describeNode returned no backendNodeId for selector `{selector}`"
+                ))
+            })?;
+
+        if let Some(scoped) = parse_cdp_ax_tree_scoped(ax_payload, backend_node_id) {
+            return Ok(scoped);
+        }
+
+        let deep = self
+            .client()
+            .call(
+                "DOM.describeNode",
+                json!({ "objectId": object_id, "depth": -1, "pierce": false }),
+            )
+            .await?;
+        let mut allowed_ids = HashSet::new();
+        allowed_ids.insert(backend_node_id);
+        if let Some(root) = deep.get("node") {
+            collect_dom_subtree_backend_ids(root, &mut allowed_ids);
+        }
+        Ok(parse_cdp_ax_tree_by_dom_ids(ax_payload, &allowed_ids))
     }
 
     async fn resolve_click_coordinates(&self, resolved: &ResolvedElement) -> Option<(f64, f64)> {
@@ -615,6 +749,233 @@ impl EcoCdpDriver {
         let result = self.evaluate_js(&script).await?;
         check_js_action_outcome(&result, "key", key)
     }
+
+    async fn execute_hover(&self, resolved: &ResolvedElement) -> SahasraResult<()> {
+        if self.inner.capabilities().supports_input_dispatch {
+            if let Some(backend_id) = resolved.backend_dom_node_id {
+                let _ = self
+                    .client()
+                    .call(
+                        "DOM.scrollIntoViewIfNeeded",
+                        json!({ "backendNodeId": backend_id }),
+                    )
+                    .await;
+            }
+            if let Some((x, y)) = self.resolve_click_coordinates(resolved).await {
+                return self
+                    .inner
+                    .dispatch_pointer_input(PointerInputEvent::move_to(x, y))
+                    .await;
+            }
+        }
+
+        let script = build_js_hover_script(resolved)?;
+        let result = self.evaluate_js(&script).await?;
+        check_js_action_outcome(&result, "hover", &resolved.handle)
+    }
+
+    async fn execute_select(&self, resolved: &ResolvedElement, value: &str) -> SahasraResult<()> {
+        if self.ax_tree_supported.load(Ordering::SeqCst)
+            && let Some(backend_id) = resolved.backend_dom_node_id
+        {
+            match self
+                .client()
+                .call("DOM.resolveNode", json!({ "backendNodeId": backend_id }))
+                .await
+            {
+                Ok(resolve_res) => {
+                    if let Some(object_id) = resolve_res
+                        .get("object")
+                        .and_then(|o| o.get("objectId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let call_res = self
+                            .client()
+                            .call(
+                                "Runtime.callFunctionOn",
+                                json!({
+                                    "objectId": object_id,
+                                    "functionDeclaration": SELECT_OPTION_JS,
+                                    "arguments": [{ "value": value }],
+                                    "returnByValue": true,
+                                }),
+                            )
+                            .await?;
+                        if let Some(exc) = call_res.get("exceptionDetails").filter(|v| !v.is_null())
+                        {
+                            let msg = exc
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("select threw an exception");
+                            return Err(SahasraError::ProtocolError(format!(
+                                "select on `{}` failed: {msg}",
+                                resolved.handle
+                            )));
+                        }
+                        let outcome = call_res
+                            .get("result")
+                            .and_then(|r| r.get("value"))
+                            .unwrap_or(&Value::Null);
+                        return check_js_action_outcome(outcome, "select", &resolved.handle);
+                    }
+                }
+                Err(err) if is_cdp_method_unsupported(&err) => {
+                    debug!("DOM.resolveNode unavailable on Eco engine; using JS fallback: {err}");
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let script = build_js_select_script(resolved, value)?;
+        let result = self.evaluate_js(&script).await?;
+        check_js_action_outcome(&result, "select", &resolved.handle)
+    }
+
+    async fn execute_scroll(
+        &self,
+        hand_id: &HandId,
+        handle: Option<&str>,
+        delta_x: i32,
+        delta_y: i32,
+    ) -> SahasraResult<()> {
+        if let Some(h) = handle {
+            let resolved = self
+                .snapshots
+                .lock()
+                .await
+                .resolve_handle_for_hand(hand_id, h, None)?;
+            if self.inner.capabilities().supports_input_dispatch {
+                if let Some(backend_id) = resolved.backend_dom_node_id {
+                    let _ = self
+                        .client()
+                        .call(
+                            "DOM.scrollIntoViewIfNeeded",
+                            json!({ "backendNodeId": backend_id }),
+                        )
+                        .await;
+                }
+                if (delta_x != 0 || delta_y != 0)
+                    && let Some((x, y)) = self.resolve_click_coordinates(&resolved).await
+                {
+                    return self
+                        .inner
+                        .dispatch_pointer_input(PointerInputEvent::wheel(
+                            x,
+                            y,
+                            f64::from(delta_x),
+                            f64::from(delta_y),
+                        ))
+                        .await;
+                }
+                return Ok(());
+            }
+            let script = build_js_scroll_script(&resolved, delta_x, delta_y)?;
+            let result = self.evaluate_js(&script).await?;
+            return check_js_action_outcome(&result, "scroll", &resolved.handle);
+        }
+
+        let _ = self
+            .evaluate_js(&format!("window.scrollBy({delta_x}, {delta_y})"))
+            .await?;
+        Ok(())
+    }
+
+    async fn wait_for_text(&self, text: &str, absent: bool, timeout_ms: u64) -> SahasraResult<()> {
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            match self
+                .evaluate_js("(document.body && document.body.innerText) || ''")
+                .await
+            {
+                Ok(val) => {
+                    let found = val.as_str().unwrap_or_default().contains(text);
+                    if found != absent {
+                        return Ok(());
+                    }
+                }
+                Err(err) => {
+                    if self.client().is_closed() {
+                        return Err(err);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                let verb = if absent { "disappear" } else { "appear" };
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForText timed out after {}ms waiting for text {text:?} to {verb}",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    async fn wait_for_url(&self, pattern: &str, timeout_ms: u64) -> SahasraResult<()> {
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_seen = String::new();
+
+        loop {
+            match self.evaluate_js("window.location.href").await {
+                Ok(val) => {
+                    if let Some(href) = val.as_str() {
+                        href.clone_into(&mut last_seen);
+                        if href.contains(pattern) {
+                            *self.last_url.lock().await = href.to_owned();
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(err) => {
+                    if self.client().is_closed() {
+                        return Err(err);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForUrl timed out after {}ms waiting for URL containing {pattern:?} (last URL: {last_seen:?})",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
+
+    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+        let encoded_sel = serialize_js_literal(&selector, "wait selector")?;
+        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let timeout =
+            Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        loop {
+            match self.evaluate_js(&expr).await {
+                Ok(Value::Bool(true)) => return Ok(()),
+                Ok(_) => {}
+                Err(err) => {
+                    if self.client().is_closed() || is_cdp_selector_syntax_error(&err) {
+                        return Err(err);
+                    }
+                }
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(SahasraError::ProtocolError(format!(
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    timeout.as_millis()
+                )));
+            }
+            tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
+        }
+    }
 }
 
 #[async_trait]
@@ -663,25 +1024,37 @@ impl BrowserDriver for EcoCdpDriver {
             Err(_) => self.last_title.lock().await.clone(),
         };
 
+        let scoped_selector = req
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         let raw_nodes = if self.ax_tree_supported.load(Ordering::SeqCst) {
             match self
                 .client()
                 .call("Accessibility.getFullAXTree", json!({}))
                 .await
             {
-                Ok(ax_payload) => parse_cdp_ax_tree(&ax_payload),
+                Ok(ax_payload) => {
+                    if let Some(selector) = scoped_selector {
+                        self.scope_cdp_ax_tree(selector, &ax_payload).await?
+                    } else {
+                        parse_cdp_ax_tree(&ax_payload)
+                    }
+                }
                 Err(err) if is_cdp_method_unsupported(&err) => {
                     debug!(
                         "Accessibility.getFullAXTree unsupported on `{}` ({err}); switching to DOM extraction fallback",
                         self.inner.capabilities().engine
                     );
                     self.ax_tree_supported.store(false, Ordering::SeqCst);
-                    self.extract_dom_fallback_nodes().await?
+                    self.extract_dom_fallback_nodes(scoped_selector).await?
                 }
                 Err(err) => return Err(err),
             }
         } else {
-            self.extract_dom_fallback_nodes().await?
+            self.extract_dom_fallback_nodes(scoped_selector).await?
         };
 
         let response = self
@@ -734,15 +1107,48 @@ impl BrowserDriver for EcoCdpDriver {
                     let val = self.evaluate_js(expression).await?;
                     eval_results.push(val);
                 }
-                ActKind::Hover { .. }
-                | ActKind::Select { .. }
-                | ActKind::Scroll { .. }
-                | ActKind::WaitForText { .. }
-                | ActKind::WaitForUrl { .. }
-                | ActKind::WaitForSelector { .. } => {
-                    return Err(SahasraError::ProtocolError(
-                        "action not yet implemented in EcoCdpDriver".to_owned(),
-                    ));
+                ActKind::Hover { handle } => {
+                    let resolved = self
+                        .snapshots
+                        .lock()
+                        .await
+                        .resolve_handle_for_hand(hand_id, handle, None)?;
+                    self.execute_hover(&resolved).await?;
+                }
+                ActKind::Select { handle, value } => {
+                    let resolved = self
+                        .snapshots
+                        .lock()
+                        .await
+                        .resolve_handle_for_hand(hand_id, handle, None)?;
+                    self.execute_select(&resolved, value).await?;
+                }
+                ActKind::Scroll {
+                    handle,
+                    delta_x,
+                    delta_y,
+                } => {
+                    self.execute_scroll(hand_id, handle.as_deref(), *delta_x, *delta_y)
+                        .await?;
+                }
+                ActKind::WaitForText {
+                    text,
+                    absent,
+                    timeout_ms,
+                } => {
+                    self.wait_for_text(text, *absent, *timeout_ms).await?;
+                }
+                ActKind::WaitForUrl {
+                    pattern,
+                    timeout_ms,
+                } => {
+                    self.wait_for_url(pattern, *timeout_ms).await?;
+                }
+                ActKind::WaitForSelector {
+                    selector,
+                    timeout_ms,
+                } => {
+                    self.wait_for_selector(selector, *timeout_ms).await?;
                 }
             }
             applied += 1;
@@ -837,6 +1243,33 @@ impl BrowserDriver for EcoCdpDriver {
         self.inner.dispatch_key_input(event).await
     }
 
+    async fn capture_screenshot(
+        &self,
+        hand_id: &HandId,
+        req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        self.ensure_open()?;
+        self.inner.capture_screenshot(hand_id, req).await
+    }
+
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        self.ensure_open()?;
+        self.inner.console_logs(hand_id, query).await
+    }
+
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        self.ensure_open()?;
+        self.inner.network_logs(hand_id, query).await
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         self.inner.close().await
     }
@@ -899,6 +1332,30 @@ macro_rules! impl_eco_driver_delegation {
 
             async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
                 self.0.dispatch_key_input(event).await
+            }
+
+            async fn capture_screenshot(
+                &self,
+                hand_id: &HandId,
+                req: &ScreenshotRequest,
+            ) -> SahasraResult<ScreenshotResponse> {
+                self.0.capture_screenshot(hand_id, req).await
+            }
+
+            async fn console_logs(
+                &self,
+                hand_id: &HandId,
+                query: &ConsoleQuery,
+            ) -> SahasraResult<ConsoleLogResponse> {
+                self.0.console_logs(hand_id, query).await
+            }
+
+            async fn network_logs(
+                &self,
+                hand_id: &HandId,
+                query: &NetworkQuery,
+            ) -> SahasraResult<NetworkLogResponse> {
+                self.0.network_logs(hand_id, query).await
             }
 
             async fn close(&self) -> SahasraResult<()> {
@@ -1646,6 +2103,32 @@ fn build_js_key_script(key: &str) -> SahasraResult<String> {
     let encoded_key = serialize_js_literal(&key, "key name")?;
     Ok(format!(
         "(() => {{ const key = {encoded_key}; const el = (typeof document !== 'undefined' && (document.activeElement || document.body || document)) || null; if (!el) {{ return {{ ok: false, error: 'no active DOM target' }}; }} el.dispatchEvent(new KeyboardEvent('keydown', {{ key, bubbles: true, cancelable: true }})); el.dispatchEvent(new KeyboardEvent('keyup', {{ key, bubbles: true, cancelable: true }})); return {{ ok: true }}; }})()"
+    ))
+}
+
+fn build_js_hover_script(resolved: &ResolvedElement) -> SahasraResult<String> {
+    let target = build_js_target_descriptor(resolved)?;
+    Ok(format!(
+        "(() => {{ const target = {target}; {JS_FIND_TARGET_FN} const el = findTarget(target); if (!el) {{ return {{ ok: false, error: 'element not found' }}; }} if (typeof el.scrollIntoView === 'function') {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} el.dispatchEvent(new MouseEvent('mouseover', {{ bubbles: true, cancelable: true }})); el.dispatchEvent(new MouseEvent('mouseenter', {{ bubbles: false }})); el.dispatchEvent(new MouseEvent('mousemove', {{ bubbles: true, cancelable: true }})); return {{ ok: true }}; }})()"
+    ))
+}
+
+fn build_js_select_script(resolved: &ResolvedElement, value: &str) -> SahasraResult<String> {
+    let target = build_js_target_descriptor(resolved)?;
+    let encoded_value = serialize_js_literal(&value, "select value")?;
+    Ok(format!(
+        "(() => {{ const target = {target}; const desired = {encoded_value}; {JS_FIND_TARGET_FN} const el = findTarget(target); if (!el) {{ return {{ ok: false, error: 'element not found' }}; }} const fn = ({SELECT_OPTION_JS}); return fn.call(el, desired); }})()"
+    ))
+}
+
+fn build_js_scroll_script(
+    resolved: &ResolvedElement,
+    delta_x: i32,
+    delta_y: i32,
+) -> SahasraResult<String> {
+    let target = build_js_target_descriptor(resolved)?;
+    Ok(format!(
+        "(() => {{ const target = {target}; {JS_FIND_TARGET_FN} const el = findTarget(target); if (!el) {{ return {{ ok: false, error: 'element not found' }}; }} if (typeof el.scrollIntoView === 'function') {{ el.scrollIntoView({{ block: 'center', inline: 'center' }}); }} if ({delta_x} !== 0 || {delta_y} !== 0) {{ if (typeof el.scrollBy === 'function') {{ el.scrollBy({delta_x}, {delta_y}); }} else {{ window.scrollBy({delta_x}, {delta_y}); }} }} return {{ ok: true }}; }})()"
     ))
 }
 
