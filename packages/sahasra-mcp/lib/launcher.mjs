@@ -72,7 +72,7 @@ export function resolvePlatformAsset(
     };
   }
   throw new Error(
-    `Unsupported platform/arch for @sahasra/mcp: ${platform}/${arch}. Supported: darwin(arm64,x64), linux(x64,arm64), win32(x64).`,
+    `Unsupported platform/arch for sahasra-mcp: ${platform}/${arch}. Supported: darwin(arm64,x64), linux(x64,arm64), win32(x64).`,
   );
 }
 

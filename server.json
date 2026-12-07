@@ -13,7 +13,7 @@
     {
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
-      "identifier": "@sahasra/mcp",
+      "identifier": "sahasra-mcp",
       "version": "1.3.3",
       "runtimeHint": "npx",
       "transport": {

@@ -126,7 +126,7 @@ jobs:
           python3 -m unittest discover -s sdk/python/tests -v
       - name: Benchmark Gate harness smoke run (BG-01..BG-08)
         run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
-      - name: MCP launcher (@sahasra/mcp) tests
+      - name: MCP launcher (sahasra-mcp) tests
         run: node --test packages/sahasra-mcp/test/launcher.test.mjs
       - name: Packaging & release scripts verification
         run: bash scripts/tests/test_packaging.sh

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency stdio MCP launcher for Sahasra (`@sahasra/mcp`).
+ * Zero-dependency stdio MCP launcher for Sahasra (`sahasra-mcp`).
  *
  * Strictly reserves `stdout` for newline-delimited JSON-RPC 2.0 MCP traffic;
  * all launcher diagnostics are written to `stderr`.
@@ -23,10 +23,10 @@ const userArgs = process.argv.slice(2);
 if (userArgs.includes('--help') || userArgs.includes('-h')) {
   process.stderr.write(
     [
-      `@sahasra/mcp v${pkg.version} — stdio MCP launcher for Sahasra`,
+      `sahasra-mcp v${pkg.version} — stdio MCP launcher for Sahasra`,
       '',
       'Usage:',
-      '  npx -y @sahasra/mcp [options]',
+      '  npx -y sahasra-mcp [options]',
       '',
       'Options:',
       '  --profile <full|core>      MCP toolset profile (full=25 tools, core=11 tools)',
@@ -46,7 +46,7 @@ if (userArgs.includes('--help') || userArgs.includes('-h')) {
 }
 
 if (userArgs.includes('--version') || userArgs.includes('-V')) {
-  process.stdout.write(`@sahasra/mcp ${pkg.version}\n`);
+  process.stdout.write(`sahasra-mcp ${pkg.version}\n`);
   process.exit(0);
 }
 

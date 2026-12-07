@@ -1,5 +1,5 @@
 {
-  "name": "@sahasra/mcp",
+  "name": "sahasra-mcp",
   "version": "1.3.3",
   "mcpName": "io.github.eazylee30/sahasra",
   "description": "Zero-dependency stdio MCP launcher for Sahasra (千手) — downloads SHA-256 verified release binaries and runs `sahasra mcp`.",
@@ -8,7 +8,7 @@
   "author": "Eazy Lee",
   "repository": {
     "type": "git",
-    "url": "https://github.com/EazyLee30/sahasra.git",
+    "url": "git+https://github.com/EazyLee30/sahasra.git",
     "directory": "packages/sahasra-mcp"
   },
   "homepage": "https://github.com/EazyLee30/sahasra#readme",
@@ -28,7 +28,7 @@
     "node": ">=18.0.0"
   },
   "bin": {
-    "sahasra-mcp": "./bin/sahasra-mcp.mjs"
+    "sahasra-mcp": "bin/sahasra-mcp.mjs"
   },
   "files": [
     "bin/",

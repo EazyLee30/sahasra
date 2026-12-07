@@ -2195,20 +2195,20 @@ assert "--uid 0 --gid 0" in raw, "release.yml must normalize BSD tar archive own
 }
 
 # ---------------------------------------------------------------------------
-# 16. Official MCP Registry manifest (server.json) & @sahasra/mcp launcher
+# 16. Official MCP Registry manifest (server.json) & sahasra-mcp launcher
 # ---------------------------------------------------------------------------
 test_mcp_registry_and_launcher() {
-  printf '\n=== 16. MCP Registry Manifest (server.json) & @sahasra/mcp Launcher ===\n'
+  printf '\n=== 16. MCP Registry Manifest (server.json) & sahasra-mcp Launcher ===\n'
 
   local expected_ver
   expected_ver="$(read_workspace_version)"
 
   assert_file_nonempty "MCP Registry manifest" "server.json"
-  assert_file_nonempty "@sahasra/mcp package.json" "packages/sahasra-mcp/package.json"
-  assert_file_nonempty "@sahasra/mcp bin entrypoint" "packages/sahasra-mcp/bin/sahasra-mcp.mjs"
-  assert_file_nonempty "@sahasra/mcp launcher lib" "packages/sahasra-mcp/lib/launcher.mjs"
-  assert_file_nonempty "@sahasra/mcp README" "packages/sahasra-mcp/README.md"
-  assert_file_nonempty "@sahasra/mcp test suite" "packages/sahasra-mcp/test/launcher.test.mjs"
+  assert_file_nonempty "sahasra-mcp package.json" "packages/sahasra-mcp/package.json"
+  assert_file_nonempty "sahasra-mcp bin entrypoint" "packages/sahasra-mcp/bin/sahasra-mcp.mjs"
+  assert_file_nonempty "sahasra-mcp launcher lib" "packages/sahasra-mcp/lib/launcher.mjs"
+  assert_file_nonempty "sahasra-mcp README" "packages/sahasra-mcp/README.md"
+  assert_file_nonempty "sahasra-mcp test suite" "packages/sahasra-mcp/test/launcher.test.mjs"
 
   local bin_path="${REPO_ROOT}/packages/sahasra-mcp/bin/sahasra-mcp.mjs"
   if [ -x "${bin_path}" ]; then
@@ -2244,7 +2244,7 @@ assert len(npm_pkgs) == 1, "server.json must declare 1 npm package, got %d" % (l
 assert len(oci_pkgs) == 1, "server.json must declare 1 oci package, got %d" % (len(oci_pkgs),)
 
 npm_pkg = npm_pkgs[0]
-assert npm_pkg.get("identifier") == "@sahasra/mcp", "unexpected npm identifier: %r" % (npm_pkg.get("identifier"),)
+assert npm_pkg.get("identifier") == "sahasra-mcp", "unexpected npm identifier: %r" % (npm_pkg.get("identifier"),)
 assert npm_pkg.get("version") == expected_ver, "npm package version mismatch: %r" % (npm_pkg.get("version"),)
 assert npm_pkg.get("runtimeHint") == "npx", "npm package runtimeHint must be npx"
 assert (npm_pkg.get("transport") or {}).get("type") == "stdio", "npm package transport must be stdio"
@@ -2257,12 +2257,12 @@ assert oci_pkg.get("identifier") == expected_oci, (
 assert oci_pkg.get("runtimeHint") == "docker", "oci package runtimeHint must be docker"
 assert (oci_pkg.get("transport") or {}).get("type") == "stdio", "oci package transport must be stdio"
 
-assert pkg.get("name") == "@sahasra/mcp", "unexpected package.json name: %r" % (pkg.get("name"),)
+assert pkg.get("name") == "sahasra-mcp", "unexpected package.json name: %r" % (pkg.get("name"),)
 assert pkg.get("version") == expected_ver, (
     "packages/sahasra-mcp/package.json version mismatch: expected %r, got %r" % (expected_ver, pkg.get("version"))
 )
 assert pkg.get("mcpName") == srv.get("name"), "package.json mcpName must match server.json name"
-assert (pkg.get("bin") or {}).get("sahasra-mcp") == "./bin/sahasra-mcp.mjs", "unexpected package.json bin"
+assert (pkg.get("bin") or {}).get("sahasra-mcp") == "bin/sahasra-mcp.mjs", "unexpected package.json bin"
 assert not pkg.get("dependencies"), "packages/sahasra-mcp must have zero runtime dependencies"
 ' "${REPO_ROOT}/server.json" "${REPO_ROOT}/packages/sahasra-mcp/package.json" "${expected_ver}"; then
     pass "server.json & packages/sahasra-mcp/package.json align on v${expected_ver}, schema, mcpName, npm/oci stdio, and zero runtime deps"

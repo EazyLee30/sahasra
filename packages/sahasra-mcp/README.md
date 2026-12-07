@@ -1,4 +1,4 @@
-# `@sahasra/mcp`
+# `sahasra-mcp`
 
 Zero-dependency `stdio` MCP launcher for **Sahasra (千手)** — Local-first Agent Browser Runtime & Control Plane.
 
@@ -11,7 +11,7 @@ Run Sahasra as an MCP server from Claude Code, Codex, Cursor, or any MCP host:
   "mcpServers": {
     "sahasra": {
       "command": "npx",
-      "args": ["-y", "@sahasra/mcp", "--profile", "core"]
+      "args": ["-y", "sahasra-mcp", "--profile", "core"]
     }
   }
 }
@@ -31,5 +31,5 @@ Or omit `--profile core` to expose all 25 Sahasra MCP tools (`--profile full`, d
 ```bash
 cd packages/sahasra-mcp
 npm test
-npm publish --access public
+npm publish
 ```
