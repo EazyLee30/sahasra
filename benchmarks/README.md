@@ -93,3 +93,4 @@ bun test benchmarks/tests/benchmarks.test.ts
 - `reporter.ts` — Schema v1 JSON and GitHub-flavored Markdown report formatter with mandatory §4.1 Iron Rule disclaimers.
 - `runner.ts` — CLI entrypoint and programmatic `runBenchmarks` orchestrator for `harness` and `daemon` modes.
 - `bun-compat.d.ts` — Minimal standalone Bun/Node ambient declarations enabling `tsc --noEmit -p benchmarks/tsconfig.json` without `node_modules`.
+- `head-to-head/` — Live head-to-head comparison harness ([README](head-to-head/README.md)) benchmarking Sahasra (`full` & `eco`) against Playwright MCP, Chrome DevTools MCP, Vercel `agent-browser`, and CUA/Vision screenshots across schema tax, cold start, snapshot tokens, interaction latency, and process-tree RSS memory ([`v1.3.2` results](results/v1.3.2/head-to-head.md)).

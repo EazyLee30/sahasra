@@ -50,7 +50,7 @@ interface BunServer {
 }
 
 interface BunServeBaseOptions<T = unknown> {
-  fetch(req: Request, server: BunServer): Response | Promise<Response> | undefined | Promise<undefined>;
+  fetch(req: Request, server: BunServer): Response | undefined | Promise<Response | undefined>;
   error?(error: Error): Response | Promise<Response>;
   websocket?: BunWebSocketHandler<T>;
   development?: boolean;
@@ -69,9 +69,34 @@ interface BunServeUnixOptions<T = unknown> extends BunServeBaseOptions<T> {
   hostname?: undefined;
 }
 
+interface BunFileSink {
+  write(chunk: string | Uint8Array): number;
+  flush(): void | Promise<void>;
+  end(): void | Promise<void>;
+}
+
+interface BunSubprocess {
+  readonly pid: number;
+  readonly stdin: BunFileSink;
+  readonly stdout: ReadableStream<Uint8Array>;
+  readonly stderr: ReadableStream<Uint8Array>;
+  readonly exited: Promise<number>;
+  kill(signal?: number | string): void;
+}
+
+interface BunSpawnOptions {
+  cmd: string[];
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  stdin?: 'pipe' | 'ignore' | 'inherit';
+  stdout?: 'pipe' | 'ignore' | 'inherit';
+  stderr?: 'pipe' | 'ignore' | 'inherit';
+}
+
 declare namespace Bun {
   const version: string;
   function serve<T = unknown>(options: BunServeTcpOptions<T> | BunServeUnixOptions<T>): BunServer;
+  function spawn(options: BunSpawnOptions): BunSubprocess;
   function file(path: string | URL): BunFile;
   function write(
     destination: string | URL | BunFile,
@@ -194,6 +219,7 @@ declare module 'node:fs' {
   export function mkdtempSync(prefix: string): string;
   export function rmSync(path: string, options?: { recursive?: boolean; force?: boolean }): void;
   export function existsSync(path: string): boolean;
+  export function readdirSync(path: string): string[];
   export function readFileSync(path: string, encoding: 'utf8' | 'utf-8'): string;
   export function writeFileSync(path: string, data: string, encoding?: 'utf8' | 'utf-8'): void;
 }

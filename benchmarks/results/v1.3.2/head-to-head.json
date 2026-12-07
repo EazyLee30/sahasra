@@ -1,0 +1,722 @@
+{
+  "schemaVersion": "1.0.0",
+  "ironRuleNotice": "All numbers below were measured live on the recorded host hardware against real local binaries and a deterministic offline fixture server (127.0.0.1:0). Results apply strictly to this hardware, OS, browser, and contender version snapshot.",
+  "metadata": {
+    "timestamp": "2026-12-07T14:15:42.087Z",
+    "gitSha": "c02474486132",
+    "gitDirty": true,
+    "os": "darwin arm64 (27.0.0)",
+    "cpuModel": "Apple M5",
+    "cpuCores": 10,
+    "totalMemoryGb": 24,
+    "bunVersion": "1.3.11",
+    "viewport": "1280x720",
+    "tokenizerLabel": "approx-bpe-4char-offline (deterministic offline approximation of tiktoken o200k_base)",
+    "warmup": 1,
+    "rounds": 3,
+    "versions": {
+      "chrome": "Google Chrome 158.0.8127.108",
+      "sahasra": "sahasra 1.3.2",
+      "sahasrad": "sahasrad 1.3.2",
+      "playwrightMcp": "Version 0.0.86",
+      "chromeDevtoolsMcp": "1.15.0",
+      "agentBrowser": "agent-browser 0.45.0",
+      "cuaDriver": "cua-driver 0.70.0"
+    }
+  },
+  "b1SchemaTax": [
+    {
+      "contender": "Sahasra MCP (`sahasra mcp`)",
+      "transport": "MCP stdio",
+      "status": "OK",
+      "toolCount": 24,
+      "schemaBytes": 23493,
+      "estimatedTokens": 8013,
+      "initAndListMs": 6.6,
+      "note": "24 tools incl. ToolAnnotations (4 boolean hints on every tool)"
+    },
+    {
+      "contender": "Playwright MCP (`@playwright/mcp`)",
+      "transport": "MCP stdio",
+      "status": "OK",
+      "toolCount": 25,
+      "schemaBytes": 21199,
+      "estimatedTokens": 7059,
+      "initAndListMs": 144.6,
+      "note": "Default browser capability toolset (no --caps vision/pdf/devtools)"
+    },
+    {
+      "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+      "transport": "MCP stdio",
+      "status": "OK",
+      "toolCount": 33,
+      "schemaBytes": 33210,
+      "estimatedTokens": 10985,
+      "initAndListMs": 119.5,
+      "note": "Default DevTools + Lighthouse + network/console/a11y toolset"
+    },
+    {
+      "contender": "Vercel `agent-browser`",
+      "transport": "CLI (no MCP server)",
+      "status": "OK",
+      "toolCount": 0,
+      "schemaBytes": 0,
+      "estimatedTokens": 0,
+      "initAndListMs": 0,
+      "note": "CLI-first: 0 persistent MCP tool-schema tokens (invoked via shell tool)"
+    },
+    {
+      "contender": "CUA Driver (`cua-driver mcp`)",
+      "transport": "MCP stdio",
+      "status": "OK",
+      "toolCount": 63,
+      "schemaBytes": 205858,
+      "estimatedTokens": 69619,
+      "initAndListMs": 35.3,
+      "note": "Full native desktop + browser CUA MCP toolset"
+    }
+  ],
+  "b2ColdStart": [
+    {
+      "contender": "Sahasra `eco` (pure-Rust HTTP/AXTree)",
+      "scope": "Warm daemon -> cold Eco Hand + /docs snapshot",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 1.7,
+        "max": 2.1,
+        "mean": 1.8666666666666665,
+        "p50": 1.8,
+        "p95": 2.0700000000000003,
+        "p99": 2.0940000000000003,
+        "stddev": 0.16996731711975954
+      },
+      "samplesMs": [
+        2.1,
+        1.8,
+        1.7
+      ],
+      "note": "Zero Chromium subprocess; deterministic HTML->AXTree extraction (static/SSR pages)"
+    },
+    {
+      "contender": "Sahasra `full` (warm daemon -> cold Chromium)",
+      "scope": "Warm daemon -> cold Chromium Hand + /docs snapshot",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 535,
+        "max": 553.9,
+        "mean": 542.1666666666666,
+        "p50": 537.6,
+        "p95": 552.27,
+        "p99": 553.574,
+        "stddev": 8.364342306614548
+      },
+      "samplesMs": [
+        535,
+        537.6,
+        553.9
+      ],
+      "note": "Standard daemonized Sahasra workflow; spawns fresh headless Chrome per Hand"
+    },
+    {
+      "contender": "Sahasra `full` (cold daemon + MCP + Chrome)",
+      "scope": "Cold sahasrad + MCP init + cold Chrome + /docs snapshot",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 1019.4,
+        "max": 1088.4,
+        "mean": 1055.5666666666668,
+        "p50": 1058.9,
+        "p95": 1085.45,
+        "p99": 1087.8100000000002,
+        "stddev": 28.267570740259206
+      },
+      "samplesMs": [
+        1088.4,
+        1058.9,
+        1019.4
+      ],
+      "note": "Worst-case cold boot from zero running processes (apples-to-apples with cold MCP server)"
+    },
+    {
+      "contender": "Playwright MCP (`@playwright/mcp`)",
+      "scope": "Cold MCP + Chrome -> navigate + browser_snapshot",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 814.3,
+        "max": 970.1,
+        "mean": 870.0333333333333,
+        "p50": 825.7,
+        "p95": 955.6600000000001,
+        "p99": 967.212,
+        "stddev": 70.91071067821059
+      },
+      "samplesMs": [
+        970.1,
+        814.3,
+        825.7
+      ],
+      "note": "Uses cached local binary directly (no npx download/resolution overhead)"
+    },
+    {
+      "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+      "scope": "Cold MCP + Chrome -> new_page + take_snapshot",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 890.4,
+        "max": 911.9,
+        "mean": 899.6,
+        "p50": 896.5,
+        "p95": 910.36,
+        "p99": 911.592,
+        "stddev": 9.046914759555692
+      },
+      "samplesMs": [
+        911.9,
+        890.4,
+        896.5
+      ],
+      "note": "Uses cached local binary directly (no npx startup overhead)"
+    },
+    {
+      "contender": "Vercel `agent-browser`",
+      "scope": "Cold session + Chrome -> open + snapshot -c",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 2990.5,
+        "max": 3609.6,
+        "mean": 3258.6666666666665,
+        "p50": 3175.9,
+        "p95": 3566.23,
+        "p99": 3600.926,
+        "stddev": 259.43392650581035
+      },
+      "samplesMs": [
+        3609.6,
+        2990.5,
+        3175.9
+      ],
+      "note": "Native Rust CLI + headless Chrome daemon spawned on first open"
+    },
+    {
+      "contender": "CUA / Vision Screenshot Baseline (1280×720 PNG)",
+      "scope": "Cold Chrome -> new_page + take_screenshot (PNG)",
+      "status": "OK",
+      "summaryMs": {
+        "count": 3,
+        "min": 911.5,
+        "max": 937.2,
+        "mean": 926.3000000000001,
+        "p50": 930.2,
+        "p95": 936.5,
+        "p99": 937.0600000000001,
+        "stddev": 10.84834856863786
+      },
+      "samplesMs": [
+        930.2,
+        937.2,
+        911.5
+      ],
+      "note": "Measures real browser PNG capture only; excludes vision-model inference latency"
+    }
+  ],
+  "b3SnapshotTokens": [
+    {
+      "contender": "Sahasra `full` (compact text / CLI & `hand_navigate`)",
+      "mode": "Interactive AXTree (`snapshot.text`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 1122,
+          "tokens": 414
+        },
+        "/spa": {
+          "bytes": 1795,
+          "tokens": 719
+        },
+        "/checkout": {
+          "bytes": 887,
+          "tokens": 316
+        },
+        "/stress": {
+          "bytes": 2356,
+          "tokens": 848
+        }
+      },
+      "postActionSpa": {
+        "bytes": 597,
+        "tokens": 255,
+        "containsLiveEvents1": false,
+        "note": "Interactive-only delta; omits static text unless include_text=true"
+      },
+      "note": "What CLI `hand snapshot`, `hand_navigate(return_snapshot=true)`, and `hand_batch(return_diff=true)` emit"
+    },
+    {
+      "contender": "Sahasra `full` (`include_text=true`)",
+      "mode": "Interactive + visible text (`snapshot.text`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 7292,
+          "tokens": 2452
+        },
+        "/spa": {
+          "bytes": 2287,
+          "tokens": 896
+        },
+        "/checkout": {
+          "bytes": 2179,
+          "tokens": 787
+        },
+        "/stress": {
+          "bytes": 2678,
+          "tokens": 963
+        }
+      },
+      "postActionSpa": {
+        "bytes": 818,
+        "tokens": 345,
+        "containsLiveEvents1": true,
+        "note": "Diff against include_text baseline captures `Live events: 1` directly"
+      },
+      "note": "Opt-in visible `<p>`/status text mode added in v1.3.2"
+    },
+    {
+      "contender": "Sahasra `full` (raw MCP `hand_snapshot` JSON)",
+      "mode": "Full MCP wire text (`nodes[]` + `text`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 5067,
+          "tokens": 1677
+        },
+        "/spa": {
+          "bytes": 10012,
+          "tokens": 3348
+        },
+        "/checkout": {
+          "bytes": 3772,
+          "tokens": 1244
+        },
+        "/stress": {
+          "bytes": 10232,
+          "tokens": 3357
+        }
+      },
+      "postActionSpa": {
+        "bytes": 2052,
+        "tokens": 791,
+        "containsLiveEvents1": true,
+        "note": "Raw MCP JSON currently serializes both `nodes[]` and `text` (honest overhead finding)"
+      },
+      "note": "Honest finding: MCP `hand_snapshot` serializes `nodes[]` alongside `text`; `hand_navigate`/`hand_batch` emit compact text only"
+    },
+    {
+      "contender": "Sahasra `eco` (pure-Rust compact text)",
+      "mode": "Static HTML -> AXTree (`snapshot.text`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 1158,
+          "tokens": 428
+        },
+        "/spa": {
+          "bytes": 1800,
+          "tokens": 746
+        },
+        "/checkout": {
+          "bytes": 950,
+          "tokens": 343
+        },
+        "/stress": {
+          "bytes": 2512,
+          "tokens": 896
+        }
+      },
+      "postActionSpa": null,
+      "note": "Pure-Rust HTTP/HTML parser (no JS runtime; SPA client-side mutations require `full` or `hand_migrate`)"
+    },
+    {
+      "contender": "Playwright MCP (`@playwright/mcp`)",
+      "mode": "Full ARIA YAML (`browser_snapshot`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 11089,
+          "tokens": 3203
+        },
+        "/spa": {
+          "bytes": 6199,
+          "tokens": 1958
+        },
+        "/checkout": {
+          "bytes": 4128,
+          "tokens": 1267
+        },
+        "/stress": {
+          "bytes": 6497,
+          "tokens": 2102
+        }
+      },
+      "postActionSpa": {
+        "bytes": 4062,
+        "tokens": 1283,
+        "containsLiveEvents1": true,
+        "note": "Full YAML snapshot returned (or offloaded to .yml file) after action; no built-in delta mode"
+      },
+      "note": "Full accessibility tree with text & generic wrappers"
+    },
+    {
+      "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+      "mode": "Full a11y tree (`take_snapshot`)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 8078,
+          "tokens": 2789
+        },
+        "/spa": {
+          "bytes": 3145,
+          "tokens": 1264
+        },
+        "/checkout": {
+          "bytes": 2887,
+          "tokens": 1061
+        },
+        "/stress": {
+          "bytes": 3734,
+          "tokens": 1336
+        }
+      },
+      "postActionSpa": {
+        "bytes": 2333,
+        "tokens": 909,
+        "containsLiveEvents1": true,
+        "note": "Full snapshot returned inline via `click(includeSnapshot=true)`"
+      },
+      "note": "Clean indented Chrome AXTree with `uid=` handles; includes all static text"
+    },
+    {
+      "contender": "CUA / Vision Screenshot (`1280×720` PNG)",
+      "mode": "Real PNG bytes + vision tile tokens (Claude=1229 / GPT-4o=1105)",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 205236,
+          "tokens": 1229
+        },
+        "/spa": {
+          "bytes": 150438,
+          "tokens": 1229
+        },
+        "/checkout": {
+          "bytes": 143706,
+          "tokens": 1229
+        },
+        "/stress": {
+          "bytes": 128130,
+          "tokens": 1229
+        }
+      },
+      "postActionSpa": {
+        "bytes": 116256,
+        "tokens": 1229,
+        "containsLiveEvents1": true,
+        "note": "Fixed per-frame vision token cost (Claude 1229 / GPT-4o 1105); blind to off-viewport DOM"
+      },
+      "note": "Constant token cost regardless of DOM complexity, but misses off-screen content and cannot address handles directly"
+    },
+    {
+      "contender": "Vercel `agent-browser` (`snapshot -i -c`)",
+      "mode": "Interactive compact AXTree",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 2349,
+          "tokens": 895
+        },
+        "/spa": {
+          "bytes": 3280,
+          "tokens": 1349
+        },
+        "/checkout": {
+          "bytes": 1118,
+          "tokens": 400
+        },
+        "/stress": {
+          "bytes": 2773,
+          "tokens": 992
+        }
+      },
+      "postActionSpa": null,
+      "note": "Interactive-only mode (`-i -c`) omits non-interactive status text (`Live events: 1`)"
+    },
+    {
+      "contender": "Vercel `agent-browser` (`snapshot -c` + `--delta`)",
+      "mode": "Text-preserving compact + `--delta`",
+      "status": "OK",
+      "pages": {
+        "/docs": {
+          "bytes": 9624,
+          "tokens": 2826
+        },
+        "/spa": {
+          "bytes": 5800,
+          "tokens": 1854
+        },
+        "/checkout": {
+          "bytes": 3025,
+          "tokens": 998
+        },
+        "/stress": {
+          "bytes": 4448,
+          "tokens": 1527
+        }
+      },
+      "postActionSpa": {
+        "bytes": 3729,
+        "tokens": 1193,
+        "containsLiveEvents1": true,
+        "note": "Structural `--delta` preserves status text (`Live events: 1`)"
+      },
+      "note": "Compact mode keeps visible/status text and trims empty structural wrappers"
+    }
+  ],
+  "b4InteractionLatency": [
+    {
+      "contender": "Sahasra `full` (`hand_batch` 1-RTT)",
+      "flow": "hand_batch([fill, click], return_diff=true)",
+      "roundTrips": 1,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 17.3,
+        "max": 20.4,
+        "mean": 18.466666666666665,
+        "p50": 17.7,
+        "p95": 20.13,
+        "p99": 20.346,
+        "stddev": 1.3767917618708914
+      },
+      "samplesMs": [
+        17.3,
+        17.7,
+        20.4
+      ],
+      "note": "Single MCP round-trip returning compact interactive diff (DOM `Live events: 1` post-verified)"
+    },
+    {
+      "contender": "Sahasra `full` (2-RTT batch + text diff)",
+      "flow": "hand_batch([fill, click]) + hand_snapshot(diff, include_text)",
+      "roundTrips": 2,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 17.7,
+        "max": 21,
+        "mean": 19.866666666666664,
+        "p50": 20.9,
+        "p95": 20.99,
+        "p99": 20.998,
+        "stddev": 1.5326085243430199
+      },
+      "samplesMs": [
+        21,
+        17.7,
+        20.9
+      ],
+      "note": "Verifies `Live events: 1` directly inside the timed snapshot diff response"
+    },
+    {
+      "contender": "Sahasra `full` (3-RTT step-by-step)",
+      "flow": "hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)",
+      "roundTrips": 3,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 18.5,
+        "max": 22.5,
+        "mean": 20.333333333333332,
+        "p50": 20,
+        "p95": 22.25,
+        "p99": 22.45,
+        "stddev": 1.649915822768611
+      },
+      "samplesMs": [
+        18.5,
+        22.5,
+        20
+      ],
+      "note": "Unbatched sequential MCP calls for apples-to-apples multi-RTT comparison"
+    },
+    {
+      "contender": "Playwright MCP (`@playwright/mcp`)",
+      "flow": "browser_type + browser_click (auto snapshot)",
+      "roundTrips": 2,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 555.4,
+        "max": 571.8,
+        "mean": 564.1666666666666,
+        "p50": 565.3,
+        "p95": 571.15,
+        "p99": 571.67,
+        "stddev": 6.74306227828935
+      },
+      "samplesMs": [
+        565.3,
+        555.4,
+        571.8
+      ],
+      "note": "Default Playwright settle wait (--timeout-settle=500ms default) plus snapshot capture"
+    },
+    {
+      "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+      "flow": "fill + click(includeSnapshot=true)",
+      "roundTrips": 2,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 494.4,
+        "max": 500.4,
+        "mean": 496.76666666666665,
+        "p50": 495.5,
+        "p95": 499.90999999999997,
+        "p99": 500.30199999999996,
+        "stddev": 2.6081070189358035
+      },
+      "samplesMs": [
+        495.5,
+        500.4,
+        494.4
+      ],
+      "note": "Returns inline full a11y snapshot directly from click tool"
+    },
+    {
+      "contender": "Vercel `agent-browser`",
+      "flow": "CLI fill + CLI click + CLI snapshot -c --delta",
+      "roundTrips": 3,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 3,
+        "min": 23,
+        "max": 42.8,
+        "mean": 34.93333333333333,
+        "p50": 39,
+        "p95": 42.419999999999995,
+        "p99": 42.724,
+        "stddev": 8.579562278396775
+      },
+      "samplesMs": [
+        42.8,
+        39,
+        23
+      ],
+      "note": "Includes 3 native CLI process spawns communicating with the warm session daemon"
+    }
+  ],
+  "b5MemoryFootprint": [
+    {
+      "contender": "Sahasra `full` (Enclave-pooled Chrome + isolated contexts)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 717.9,
+        "processCount": 8
+      },
+      "fiveSessions": {
+        "rssMb": 1674.5,
+        "processCount": 16
+      },
+      "postHibernateFive": {
+        "rssMb": 27.6,
+        "processCount": 1
+      },
+      "hibernationReclaimedPct": 98.4,
+      "note": "Pools one Chromium host per Enclave with isolated `Target.createBrowserContext` per Hand; `hand_hibernate` tears down Chromium when idle, preserving session state on disk"
+    },
+    {
+      "contender": "Sahasra `eco` (pure-Rust in-daemon HTTP/AXTree)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 19.4,
+        "processCount": 1
+      },
+      "fiveSessions": {
+        "rssMb": 20.9,
+        "processCount": 1
+      },
+      "postHibernateFive": {
+        "rssMb": 21,
+        "processCount": 1
+      },
+      "hibernationReclaimedPct": -0.5,
+      "note": "Zero Chromium processes; entire daemon + 5 Eco Hands stay in a single Rust process (static/SSR pages)"
+    },
+    {
+      "contender": "Playwright MCP (`@playwright/mcp`, 5 isolated contexts)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 836.8,
+        "processCount": 8
+      },
+      "fiveSessions": {
+        "rssMb": 1834.9,
+        "processCount": 16
+      },
+      "postHibernateFive": null,
+      "hibernationReclaimedPct": null,
+      "note": "Shares one Chromium browser process across 5 isolated browser contexts (no session hibernation primitive)"
+    },
+    {
+      "contender": "Chrome DevTools MCP (5 isolated contexts)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 882.9,
+        "processCount": 9
+      },
+      "fiveSessions": {
+        "rssMb": 1419.6,
+        "processCount": 13
+      },
+      "postHibernateFive": null,
+      "hibernationReclaimedPct": null,
+      "note": "Shares one Chromium browser process across 5 isolated contexts (no session hibernation primitive)"
+    },
+    {
+      "contender": "Vercel `agent-browser` (5 `--session` instances)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 1204.3,
+        "processCount": 13
+      },
+      "fiveSessions": {
+        "rssMb": 5259.5,
+        "processCount": 65
+      },
+      "postHibernateFive": null,
+      "hibernationReclaimedPct": null,
+      "note": "Spawns one independent daemon + Chromium tree per `--session` (no hibernation primitive)"
+    },
+    {
+      "contender": "CUA Driver (`cua-driver`)",
+      "status": "SKIP",
+      "oneSession": null,
+      "fiveSessions": null,
+      "postHibernateFive": null,
+      "hibernationReclaimedPct": null,
+      "note": "N/A — drives the single foreground OS desktop; cannot isolate 5 concurrent headless browser sessions on one host display"
+    }
+  ]
+}
