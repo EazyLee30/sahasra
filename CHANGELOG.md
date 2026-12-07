@@ -8,6 +8,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.3] - 2026-12-08
+
+### Added
+- **Unified DevTools Observability & Multimodal Inspection (`hand_inspect`, `/console`, `/network`, `/screenshot`, `/pdf`)**: Added passive 256-entry CDP `console`/`exception` and `network` ring buffers (zero hot-path latency overhead), on-demand PNG/JPEG screenshots (viewport, full-page, and CSS selector clip), and `Page.printToPDF` PDF export across `sahasra-proto`, `sahasrad` (`GET /v1/hands/{id}/console`, `GET /v1/hands/{id}/network`, `POST /v1/hands/{id}/screenshot`, `POST /v1/hands/{id}/pdf` with `ReadHands` RBAC + audit), CLI (`sahasra hand console|network|screenshot|pdf`), TypeScript/Python SDKs, and the single strictly read-only multimodal MCP tool `hand_inspect` (returning native MCP `image` blocks for screenshots).
+- **7 Rich Action Primitives (`hover`, `select`, `scroll`, `wait_for_text`, `wait_for_url`, `wait_for_selector`, `upload`)**: Extended `ActKind`, CLI `sahasra hand act`, MCP `hand_act`/`hand_batch`, DAG token expansion, and TS/Python SDKs with native DOM hover, `<select>` selection, viewport/element scroll, deterministic text/URL/selector waits (clamped to 30s), and `DOM.setFileInputFiles` file uploads.
+- **Multi-Iframe Piercing & Scoped Snapshots (`--include-iframes`, `--selector`)**: Added opt-in multi-frame AXTree traversal (`Page.getFrameTree` + concurrent child-frame `Accessibility.getFullAXTree`, capped at 16 frames, with accurate nested/bordered iframe viewport coordinate resolution and `<iframe srcdoc>` support in Native Eco) plus CSS selector subtree scoping (`SnapshotRequest.selector`).
+- **Unambiguous Stale-Ref Self-Healing & Off-Screen Click Auto-Scroll**: Automatically recovers detached handles after SPA re-renders when a single unambiguous `(role, name)` match exists in the live AXTree (failing closed with `STALE_ELEMENT_REF` when 0 or >1 matches exist), checks `this.isConnected` before `DOM.setFileInputFiles`, and scrolls off-screen targets into view before clicking.
+- **Lean MCP `--profile core` Mode**: Added `sahasra mcp --profile <full|core>` (`core` exposes 11 essential browser-Hand tools including `hand_inspect` in 5,645 bytes while keeping all 25 `full` tools in 13,997 bytes with 4 explicit boolean `ToolAnnotations` hints on every tool).
+- **Sahasra Desk Live DevTools & Export Panel**: Added collapsible `DevToolsInspectorPanel` inside `TakeoverModal` with live Console/Network filtering and one-click PNG/PDF downloads (supporting live HTTP/Tauri daemons and simulated mode).
+- **Reproducible Head-to-Head Benchmark Suite (`benchmarks/head-to-head/`)**: Added zero-dependency live comparison harness and Apple M5 reference reports (`v1.3.2` baseline + Wave K post-optimization) comparing Sahasra against Playwright MCP, Chrome DevTools MCP, Vercel `agent-browser`, and CUA/Vision screenshots across B1–B5.
+
+### Changed & Performance
+- **MCP Wire & Schema Compression (-40% Schema, -75% Snapshot Payload)**: Tightened all MCP tool descriptions, switched `tool_ok_result` to compact JSON, defaulted `hand_snapshot` to `include_nodes=false` (omitting redundant `nodes[]`), and propagated `include_text` into `hand_navigate(return_snapshot=true)` / `hand_act(return_diff=true)` / `hand_batch(return_diff=true)` for 1-RTT verified text diffs.
+- **Parallel CDP & Pipelined Actions (3× Faster Interactions)**: Parallelized 5-domain `enable_core_domains()` (5→1 RTT), coalesced `url+title` with concurrent `Accessibility.getFullAXTree` (3→1 RTT), enabled `TCP_NODELAY` + coalesced WebSocket flushes + FIFO-pipelined input batches (slashing 1-RTT `/spa` fill+click+diff from 17.7 ms to 6.3–6.4 ms P50).
+- **Lean Chromium Pooling & Faster Cold Boot (-37% 5-Hand RSS, -28% Cold Start)**: Disabled Chrome 158's hidden per-context `WebUIOmniboxPopup` / `PreloadTopChromeWebUI` / `BackForwardCache` / `SpareRendererForSitePerProcess` overhead, moved default `about:blank` cleanup off the critical path, tightened 8 ms CDP/page-ready polling, reused post-load metadata, and eliminated synchronous `ps`/`footprint` stalls on `hand_create` (dropping 5 concurrent Full Hands from 1,674.5 MiB / 16 procs to 1,052.0 MiB / 10 procs with 97.4% hibernation reclaim to 27.5 MiB).
+
+---
+
 ## [1.3.2] - 2026-12-07
 
 ### Added
