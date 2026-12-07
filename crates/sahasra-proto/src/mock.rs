@@ -353,7 +353,13 @@ impl BrowserDriver for MockBrowserDriver {
                     }
                     eval_results.push(serde_json::json!({ "mock_eval": expression }));
                 }
-                ActKind::WaitMs { .. } => {}
+                ActKind::WaitMs { .. }
+                | ActKind::Hover { .. }
+                | ActKind::Select { .. }
+                | ActKind::Scroll { .. }
+                | ActKind::WaitForText { .. }
+                | ActKind::WaitForUrl { .. }
+                | ActKind::WaitForSelector { .. } => {}
             }
             applied += 1;
         }

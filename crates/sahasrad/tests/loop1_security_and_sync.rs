@@ -1282,6 +1282,7 @@ async fn assert_multicursor_navigate_and_type(router: &Router) -> TestResult {
         since_rev: None,
         max_nodes: None,
         include_text: false,
+        selector: None,
     };
     for (hand_id, expected_val) in [
         ("h2", "alice@example.com:ALICE-PASS-111:PIN-9090"),

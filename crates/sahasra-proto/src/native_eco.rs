@@ -673,6 +673,16 @@ impl BrowserDriver for NativeHttpEcoDriver {
                     };
                     eval_results.push(val);
                 }
+                ActKind::Hover { .. }
+                | ActKind::Select { .. }
+                | ActKind::Scroll { .. }
+                | ActKind::WaitForText { .. }
+                | ActKind::WaitForUrl { .. }
+                | ActKind::WaitForSelector { .. } => {
+                    return Err(SahasraError::ProtocolError(
+                        "action not yet implemented in NativeHttpEcoDriver".to_owned(),
+                    ));
+                }
             }
             applied += 1;
         }
@@ -4145,6 +4155,7 @@ mod tests {
                     since_rev: Some(snap1.rev),
                     max_nodes: None,
                     include_text: false,
+                    selector: None,
                 },
             )
             .await

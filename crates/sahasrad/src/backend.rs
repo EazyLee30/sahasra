@@ -751,6 +751,32 @@ impl HandRecord {
                 self.upsert_status_node(result);
                 Ok(None)
             }
+            ActKind::Hover { handle } => {
+                self.upsert_status_node(format!("hover:{handle}"));
+                Ok(None)
+            }
+            ActKind::Select { handle, value } => {
+                self.upsert_status_node(format!("select:{handle}={value}"));
+                Ok(None)
+            }
+            ActKind::Scroll {
+                delta_x, delta_y, ..
+            } => {
+                self.upsert_status_node(format!("scroll:{delta_x},{delta_y}"));
+                Ok(None)
+            }
+            ActKind::WaitForText { text, .. } => {
+                self.upsert_status_node(format!("wait_for_text:{text}"));
+                Ok(None)
+            }
+            ActKind::WaitForUrl { pattern, .. } => {
+                self.upsert_status_node(format!("wait_for_url:{pattern}"));
+                Ok(None)
+            }
+            ActKind::WaitForSelector { selector, .. } => {
+                self.upsert_status_node(format!("wait_for_selector:{selector}"));
+                Ok(None)
+            }
         }
     }
 
@@ -1389,6 +1415,30 @@ impl LocalDaemonBackend {
                 },
                 ActKind::Eval { .. } => PolicyAction::ExecuteAction {
                     action_name: "eval".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Hover { .. } => PolicyAction::ExecuteAction {
+                    action_name: "hover".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Select { .. } => PolicyAction::ExecuteAction {
+                    action_name: "select".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Scroll { .. } => PolicyAction::ExecuteAction {
+                    action_name: "scroll".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForText { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_text".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForUrl { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_url".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_selector".to_owned(),
                     url: current_url.clone(),
                 },
             };
@@ -4775,6 +4825,7 @@ mod tests {
                     since_rev: None,
                     max_nodes: None,
                     include_text: false,
+                    selector: None,
                 },
             )
             .await?;
@@ -4801,6 +4852,7 @@ mod tests {
                     since_rev: None,
                     max_nodes: None,
                     include_text: false,
+                    selector: None,
                 },
             )
             .await?;

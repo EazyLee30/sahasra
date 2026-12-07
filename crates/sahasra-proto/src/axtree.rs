@@ -1247,6 +1247,7 @@ mod tests {
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(!unchanged.changed);
@@ -1276,6 +1277,7 @@ mod tests {
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(diff.changed);
@@ -1307,6 +1309,7 @@ mod tests {
                 since_rev: None,
                 max_nodes: Some(2),
                 include_text: false,
+                selector: None,
             },
         );
         assert_eq!(resp.nodes.len(), 2);
@@ -1488,6 +1491,7 @@ mod tests {
                 since_rev: None,
                 max_nodes: Some(0),
                 include_text: false,
+                selector: None,
             },
         );
         assert!(zero.nodes.is_empty());
@@ -1520,6 +1524,7 @@ mod tests {
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(r2.changed);
@@ -1545,6 +1550,7 @@ mod tests {
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(r3.changed);
@@ -1789,6 +1795,7 @@ mod tests {
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(rev2.changed);
@@ -1810,6 +1817,7 @@ mod tests {
                 since_rev: Some(2),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         );
         assert!(rev3.changed);
@@ -2087,6 +2095,7 @@ mod tests {
                 since_rev: Some(first.rev),
                 max_nodes: None,
                 include_text: true,
+                selector: None,
             },
         );
         assert!(after_click.changed);

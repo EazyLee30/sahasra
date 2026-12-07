@@ -281,6 +281,12 @@ fn example_swarm_competitor_research_parses_six_tasks_and_all_act_kinds() {
                 ActKind::Key { .. } => "key",
                 ActKind::WaitMs { .. } => "wait_ms",
                 ActKind::Eval { .. } => "eval",
+                ActKind::Hover { .. } => "hover",
+                ActKind::Select { .. } => "select",
+                ActKind::Scroll { .. } => "scroll",
+                ActKind::WaitForText { .. } => "wait_for_text",
+                ActKind::WaitForUrl { .. } => "wait_for_url",
+                ActKind::WaitForSelector { .. } => "wait_for_selector",
             };
             seen_kinds.insert(kind);
         }

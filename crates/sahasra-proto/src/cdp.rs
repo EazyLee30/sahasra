@@ -1073,6 +1073,16 @@ impl BrowserDriver for ChromiumCdpDriver {
                     let val = self.evaluate_js(expression).await?;
                     eval_results.push(val);
                 }
+                ActKind::Hover { .. }
+                | ActKind::Select { .. }
+                | ActKind::Scroll { .. }
+                | ActKind::WaitForText { .. }
+                | ActKind::WaitForUrl { .. }
+                | ActKind::WaitForSelector { .. } => {
+                    return Err(SahasraError::ProtocolError(
+                        "action not yet implemented in ChromiumCdpDriver".to_owned(),
+                    ));
+                }
             }
             applied += 1;
         }
@@ -1834,6 +1844,7 @@ mod tests {
                     since_rev: Some(1),
                     max_nodes: None,
                     include_text: false,
+                    selector: None,
                 },
             )
             .await
@@ -2591,6 +2602,7 @@ mod tests {
                     since_rev: None,
                     max_nodes: None,
                     include_text: true,
+                    selector: None,
                 },
             ),
         )

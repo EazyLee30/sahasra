@@ -1029,6 +1029,7 @@ async fn verify_snapshot_act_and_diff(
                 since_rev: Some(full_snap.rev),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         )
         .await?;

@@ -1185,6 +1185,7 @@ mod real_chrome_v02_e2e {
             since_rev: None,
             max_nodes: None,
             include_text: false,
+            selector: None,
         };
         let (status, snap_env): (StatusCode, ApiEnvelope<SnapshotResponse>) =
             send_http_json(addr, Method::POST, &snap_uri, &snap_req).await?;

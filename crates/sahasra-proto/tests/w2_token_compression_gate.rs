@@ -1209,6 +1209,7 @@ fn assert_delta_diff_minimality(
             since_rev: Some(full_rev),
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     );
     assert!(diff.changed);
@@ -1293,6 +1294,7 @@ fn verify_fixture_gate(fixture: &PageFixture, hand_name: &str) -> FixtureMetrics
             since_rev: Some(full.rev),
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     );
     assert!(
@@ -1499,6 +1501,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             since_rev: Some(1),
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     );
     assert!(rev2.changed);
@@ -1525,6 +1528,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             since_rev: Some(2),
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     );
     assert!(rev3.changed);
@@ -1548,6 +1552,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             since_rev: Some(1),
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     );
     assert!(hist_diff.changed);
@@ -1625,6 +1630,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             since_rev: None,
             max_nodes: Some(15),
             include_text: false,
+            selector: None,
         },
     );
     assert_eq!(trunc_15.nodes.len(), 15);
@@ -1648,6 +1654,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             since_rev: Some(trunc_15.rev),
             max_nodes: Some(15),
             include_text: false,
+            selector: None,
         },
     );
     assert!(!same_trunc.changed);
@@ -1664,6 +1671,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             since_rev: None,
             max_nodes: Some(0),
             include_text: false,
+            selector: None,
         },
     );
     assert!(trunc_zero.nodes.is_empty());

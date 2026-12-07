@@ -585,6 +585,7 @@ async fn execute_hand_operation(
                 since_rev: args.since_rev,
                 max_nodes: args.max_nodes,
                 include_text: args.include_text,
+                selector: None,
             };
             let snap = client.snapshot_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(

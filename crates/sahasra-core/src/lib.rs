@@ -36,9 +36,11 @@ pub use fleet::{
     CloudNodeHealth, CloudNodeSpec, CloudOverflowScheduler, FleetPlacementDecision, FleetSnapshot,
 };
 pub use protocol::{
-    ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, CreateHandRequest, DaemonEvent,
-    HealthResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
-    SwarmRunStatus, SwarmTaskResult, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, ConsoleEntry, ConsoleLogResponse,
+    ConsoleQuery, CreateHandRequest, DaemonEvent, HealthResponse, NetworkEntry, NetworkLogResponse,
+    NetworkQuery, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
+    SwarmTaskState, TakeoverRequest,
 };
 pub use rbac::{
     ApiTokenRecord, BearerTokenAuthProvider, RbacPermission, RbacPolicyHook, RbacRole, ct_eq,

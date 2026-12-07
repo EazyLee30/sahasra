@@ -1419,6 +1419,30 @@ impl LiveChromiumBackend {
                     action_name: "eval".to_owned(),
                     url: current_url.clone(),
                 },
+                ActKind::Hover { .. } => PolicyAction::ExecuteAction {
+                    action_name: "hover".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Select { .. } => PolicyAction::ExecuteAction {
+                    action_name: "select".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Scroll { .. } => PolicyAction::ExecuteAction {
+                    action_name: "scroll".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForText { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_text".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForUrl { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_url".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
+                    action_name: "wait_for_selector".to_owned(),
+                    url: current_url.clone(),
+                },
             };
             let _ = self
                 .policy_hook
@@ -8347,9 +8371,17 @@ fn cursor_event_for_action(
 ) -> Option<DaemonEvent> {
     let (target_handle, label) = match action {
         ActKind::Click { handle } => (Some(handle.clone()), Some(format!("click:{handle}"))),
+        ActKind::Hover { handle } => (Some(handle.clone()), Some(format!("hover:{handle}"))),
         ActKind::Type { handle, .. } => (Some(handle.clone()), Some(format!("type:{handle}"))),
+        ActKind::Select { handle, .. } => (Some(handle.clone()), Some(format!("select:{handle}"))),
+        ActKind::Scroll { handle, .. } => (handle.clone(), Some("scroll".to_owned())),
         ActKind::Key { key } => (None, Some(format!("key:{}", key.trim()))),
-        ActKind::Navigate { .. } | ActKind::WaitMs { .. } | ActKind::Eval { .. } => return None,
+        ActKind::Navigate { .. }
+        | ActKind::WaitMs { .. }
+        | ActKind::Eval { .. }
+        | ActKind::WaitForText { .. }
+        | ActKind::WaitForUrl { .. }
+        | ActKind::WaitForSelector { .. } => return None,
     };
 
     let slot = u32::try_from(step_index).unwrap_or(0).min(16);

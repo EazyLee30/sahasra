@@ -1098,7 +1098,38 @@ fn expand_action_tokens(
         ActKind::Eval { expression } => ActKind::Eval {
             expression: expand_upstream_tokens(expression, upstream),
         },
-        ActKind::Click { .. } | ActKind::Key { .. } | ActKind::WaitMs { .. } => action.clone(),
+        ActKind::Select { handle, value } => ActKind::Select {
+            handle: handle.clone(),
+            value: expand_upstream_tokens(value, upstream),
+        },
+        ActKind::WaitForText {
+            text,
+            absent,
+            timeout_ms,
+        } => ActKind::WaitForText {
+            text: expand_upstream_tokens(text, upstream),
+            absent: *absent,
+            timeout_ms: *timeout_ms,
+        },
+        ActKind::WaitForUrl {
+            pattern,
+            timeout_ms,
+        } => ActKind::WaitForUrl {
+            pattern: expand_upstream_tokens(pattern, upstream),
+            timeout_ms: *timeout_ms,
+        },
+        ActKind::WaitForSelector {
+            selector,
+            timeout_ms,
+        } => ActKind::WaitForSelector {
+            selector: expand_upstream_tokens(selector, upstream),
+            timeout_ms: *timeout_ms,
+        },
+        ActKind::Click { .. }
+        | ActKind::Hover { .. }
+        | ActKind::Scroll { .. }
+        | ActKind::Key { .. }
+        | ActKind::WaitMs { .. } => action.clone(),
     }
 }
 

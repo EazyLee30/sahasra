@@ -1397,6 +1397,7 @@ async fn verify_spa_select_and_checkbox_diff(
                 since_rev: Some(spa_snap.rev),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         )
         .await?;
@@ -1515,6 +1516,7 @@ async fn native_eco_act_form_mutation_checkbox_link_submit_and_delta_diff() -> T
                 since_rev: Some(1),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         )
         .await?;
@@ -1537,6 +1539,7 @@ async fn native_eco_act_form_mutation_checkbox_link_submit_and_delta_diff() -> T
                 since_rev: Some(2),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         )
         .await?;
@@ -2078,6 +2081,7 @@ async fn native_eco_special_urls_close_and_eco_routing_helpers() -> TestResult {
                 since_rev: Some(data_snap.rev),
                 max_nodes: None,
                 include_text: false,
+                selector: None,
             },
         )
         .await?;

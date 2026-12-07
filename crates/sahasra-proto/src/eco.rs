@@ -734,6 +734,16 @@ impl BrowserDriver for EcoCdpDriver {
                     let val = self.evaluate_js(expression).await?;
                     eval_results.push(val);
                 }
+                ActKind::Hover { .. }
+                | ActKind::Select { .. }
+                | ActKind::Scroll { .. }
+                | ActKind::WaitForText { .. }
+                | ActKind::WaitForUrl { .. }
+                | ActKind::WaitForSelector { .. } => {
+                    return Err(SahasraError::ProtocolError(
+                        "action not yet implemented in EcoCdpDriver".to_owned(),
+                    ));
+                }
             }
             applied += 1;
         }

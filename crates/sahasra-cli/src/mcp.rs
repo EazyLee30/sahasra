@@ -718,6 +718,7 @@ async fn call_hand_snapshot(
         since_rev,
         max_nodes,
         include_text,
+        selector: None,
     };
     let snap = client
         .snapshot_hand(hand_id, &req)
@@ -780,6 +781,7 @@ async fn call_hand_act(
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
                     include_text,
+                    selector: None,
                 },
             )
             .await
@@ -848,6 +850,7 @@ async fn call_hand_batch(
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
                     include_text,
+                    selector: None,
                 },
             )
             .await

@@ -6,8 +6,9 @@ use std::fmt;
 
 use async_trait::async_trait;
 use sahasra_core::{
-    ActRequest, ActResponse, BrowserEngine, HandId, SahasraResult, SnapshotRequest,
-    SnapshotResponse,
+    ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery, HandId,
+    NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -461,6 +462,44 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
 
     /// Forwards a keyboard event (e.g., during Zero-restart Takeover).
     async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()>;
+
+    /// Captures an on-demand PNG/JPEG screenshot of the viewport, full page, or CSS selector.
+    async fn capture_screenshot(
+        &self,
+        _hand_id: &HandId,
+        _req: &ScreenshotRequest,
+    ) -> SahasraResult<ScreenshotResponse> {
+        Err(SahasraError::ProtocolError(format!(
+            "screenshots are not supported by `{}` driver",
+            self.capabilities().engine
+        )))
+    }
+
+    /// Returns captured browser console logs and uncaught exceptions.
+    async fn console_logs(
+        &self,
+        hand_id: &HandId,
+        _query: &ConsoleQuery,
+    ) -> SahasraResult<ConsoleLogResponse> {
+        Ok(ConsoleLogResponse {
+            hand_id: hand_id.clone(),
+            entries: Vec::new(),
+            total_captured: 0,
+        })
+    }
+
+    /// Returns captured HTTP/Fetch/XHR network requests and responses.
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        _query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        Ok(NetworkLogResponse {
+            hand_id: hand_id.clone(),
+            entries: Vec::new(),
+            total_captured: 0,
+        })
+    }
 
     /// Cleanly closes the driver transport and stops any background tasks.
     async fn close(&self) -> SahasraResult<()>;

@@ -622,6 +622,41 @@ impl DagNodeExecutor {
                 *snapshot_rev = snapshot_rev.saturating_add(1);
                 Ok(())
             }
+            ActKind::Hover { .. } => {
+                self.enforce_execute_action(ctx, "hover", final_url).await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
+            ActKind::Select { .. } => {
+                self.enforce_execute_action(ctx, "select", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
+            ActKind::Scroll { .. } => {
+                self.enforce_execute_action(ctx, "scroll", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
+            ActKind::WaitForText { .. } => {
+                self.enforce_execute_action(ctx, "wait_for_text", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
+            ActKind::WaitForUrl { .. } => {
+                self.enforce_execute_action(ctx, "wait_for_url", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
+            ActKind::WaitForSelector { .. } => {
+                self.enforce_execute_action(ctx, "wait_for_selector", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
         }
     }
 }

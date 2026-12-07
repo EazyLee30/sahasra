@@ -399,6 +399,7 @@ mod unix_e2e {
             since_rev: None,
             max_nodes: None,
             include_text: false,
+            selector: None,
         };
         let (status, full_env): (StatusCode, ApiEnvelope<SnapshotResponse>) =
             send_uds_json(socket_path, Method::POST, &snap_uri, &full_req).await?;
@@ -460,6 +461,7 @@ mod unix_e2e {
             since_rev: Some(base_rev),
             max_nodes: None,
             include_text: false,
+            selector: None,
         };
         let (status, unchanged_env): (StatusCode, ApiEnvelope<SnapshotResponse>) =
             send_uds_json(socket_path, Method::POST, &snap_uri, &diff_req).await?;

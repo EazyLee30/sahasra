@@ -433,6 +433,7 @@ async fn rest_navigate_history_and_snapshot_diff() -> TestResult {
             since_rev: None,
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     )
     .await?;
@@ -473,6 +474,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             since_rev: None,
             max_nodes: None,
             include_text: false,
+            selector: None,
         },
     )
     .await?;
@@ -487,6 +489,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
         since_rev: None,
         max_nodes: None,
         include_text: false,
+        selector: None,
     };
     let same_diff = snapshot_hand(&router, "h1", &diff_req).await?;
     assert_eq!(same_diff.mode, SnapshotMode::Diff);
@@ -557,6 +560,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             since_rev: None,
             max_nodes: Some(1),
             include_text: false,
+            selector: None,
         },
     )
     .await?;

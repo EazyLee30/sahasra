@@ -104,6 +104,14 @@ pub enum SnapshotMode {
     Diff,
 }
 
+fn default_wait_timeout_ms() -> u64 {
+    5_000
+}
+
+fn default_screenshot_format() -> String {
+    "png".to_owned()
+}
+
 /// Request DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct SnapshotRequest {
@@ -118,6 +126,9 @@ pub struct SnapshotRequest {
     /// Defaults to `false` for maximum compact AXTree token reduction.
     #[serde(default)]
     pub include_text: bool,
+    /// Optional CSS selector scoping the snapshot subtree (e.g. `#main`, `form.checkout`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
 }
 
 /// Single interactive or semantically significant node inside a compact snapshot.
@@ -171,6 +182,155 @@ pub enum ActKind {
     Eval {
         expression: String,
     },
+    /// Moves the pointer over an element handle to trigger hover menus or tooltips.
+    Hover {
+        handle: String,
+    },
+    /// Selects an option by value or visible label inside a `<select>` handle.
+    Select {
+        handle: String,
+        value: String,
+    },
+    /// Scrolls the viewport or a target element handle by `(delta_x, delta_y)` pixels.
+    Scroll {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        handle: Option<String>,
+        #[serde(default)]
+        delta_x: i32,
+        #[serde(default)]
+        delta_y: i32,
+    },
+    /// Waits until `text` appears (or disappears when `absent = true`) on the page.
+    WaitForText {
+        text: String,
+        #[serde(default)]
+        absent: bool,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Waits until the current page URL contains `pattern`.
+    WaitForUrl {
+        pattern: String,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Waits until a DOM element matching CSS `selector` exists.
+    WaitForSelector {
+        selector: String,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
+}
+
+/// Single browser console message or uncaught exception captured on a Hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleEntry {
+    pub level: String,
+    pub text: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+}
+
+/// Filter parameters for `GET /v1/hands/{id}/console`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ConsoleQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Response DTO for `GET /v1/hands/{id}/console` and MCP `hand_inspect(kind="console")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConsoleLogResponse {
+    pub hand_id: HandId,
+    pub entries: Vec<ConsoleEntry>,
+    pub total_captured: usize,
+}
+
+/// Single HTTP/Fetch/XHR network transaction captured on a Hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkEntry {
+    pub request_id: String,
+    pub method: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub failed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_text: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+/// Filter parameters for `GET /v1/hands/{id}/network`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NetworkQuery {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_min: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_contains: Option<String>,
+    #[serde(default)]
+    pub failed_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub clear: bool,
+}
+
+/// Response DTO for `GET /v1/hands/{id}/network` and MCP `hand_inspect(kind="network")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkLogResponse {
+    pub hand_id: HandId,
+    pub entries: Vec<NetworkEntry>,
+    pub total_captured: usize,
+}
+
+/// Request DTO for `POST /v1/hands/{id}/screenshot` and MCP `hand_inspect(kind="screenshot")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotRequest {
+    #[serde(default)]
+    pub full_page: bool,
+    #[serde(default = "default_screenshot_format")]
+    pub format: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
+impl Default for ScreenshotRequest {
+    fn default() -> Self {
+        Self {
+            full_page: false,
+            format: default_screenshot_format(),
+            quality: None,
+            selector: None,
+        }
+    }
+}
+
+/// Response DTO for `POST /v1/hands/{id}/screenshot` and MCP `hand_inspect(kind="screenshot")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScreenshotResponse {
+    pub hand_id: HandId,
+    pub format: String,
+    pub mime_type: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: usize,
+    pub data_b64: String,
 }
 
 /// Request DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`.
