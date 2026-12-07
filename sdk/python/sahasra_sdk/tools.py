@@ -226,6 +226,14 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "minimum": 1,
                     "description": "Maximum number of pruned nodes to return",
                 },
+                "include_text": {
+                    "type": "boolean",
+                    "description": "Include visible non-redundant text/paragraph nodes",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector scoping the snapshot subtree",
+                },
             },
             "required": ["hand_id"],
         },
@@ -234,7 +242,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_act",
         "description": (
             "Execute a single atomic interaction on a compact element handle "
-            "(click, type, fill, key, press, wait, eval, navigate)."
+            "(click, type, fill, key, press, wait, eval, navigate, hover, select, "
+            "scroll, wait_for_text, wait_for_url, wait_for_selector)."
         ),
         "inputSchema": {
             "type": "object",
@@ -256,6 +265,12 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "eval",
                         "navigate",
                         "goto",
+                        "hover",
+                        "select",
+                        "scroll",
+                        "wait_for_text",
+                        "wait_for_url",
+                        "wait_for_selector",
                     ],
                     "description": "Atomic action verb",
                 },
@@ -269,11 +284,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to type or fill",
+                    "description": "Text to type, fill, or wait for",
                 },
                 "value": {
                     "type": "string",
-                    "description": "Alias for `text`",
+                    "description": "Option value for `select` or alias for `text`",
                 },
                 "submit": {
                     "type": "boolean",
@@ -288,6 +303,31 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 0,
                     "description": "Wait duration in milliseconds",
+                },
+                "delta_x": {
+                    "type": "integer",
+                    "description": "Horizontal scroll delta in pixels",
+                },
+                "delta_y": {
+                    "type": "integer",
+                    "description": "Vertical scroll delta in pixels",
+                },
+                "absent": {
+                    "type": "boolean",
+                    "description": "When true on wait_for_text, wait until text disappears",
+                },
+                "pattern": {
+                    "type": "string",
+                    "description": "URL substring or glob pattern for wait_for_url",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "CSS selector for wait_for_selector",
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Maximum wait duration in milliseconds",
                 },
                 "expression": {
                     "type": "string",
@@ -1440,9 +1480,63 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "kind": "eval",
             "expression": _require_str(step, "expression"),
         }
+    if verb == "hover":
+        return {
+            "kind": "hover",
+            "handle": _require_one_of_str(step, ("ref", "handle")),
+        }
+    if verb == "select":
+        return {
+            "kind": "select",
+            "handle": _require_one_of_str(step, ("ref", "handle")),
+            "value": _require_str(step, "value", allow_empty=True),
+        }
+    if verb == "scroll":
+        out: dict[str, Any] = {"kind": "scroll"}
+        handle = _opt_str(step, "handle") or _opt_str(step, "ref")
+        if handle is not None:
+            out["handle"] = handle
+        delta_x = _opt_int(step, "delta_x")
+        if delta_x is not None:
+            out["delta_x"] = delta_x
+        delta_y = _opt_int(step, "delta_y")
+        if delta_y is not None:
+            out["delta_y"] = delta_y
+        return out
+    if verb in ("wait_for_text", "wait-text"):
+        out = {
+            "kind": "wait_for_text",
+            "text": _require_str(step, "text"),
+        }
+        absent = _opt_bool(step, "absent")
+        if absent is not None:
+            out["absent"] = absent
+        timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
+    if verb in ("wait_for_url", "wait-url"):
+        out = {
+            "kind": "wait_for_url",
+            "pattern": _require_str(step, "pattern"),
+        }
+        timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
+    if verb in ("wait_for_selector", "wait-selector"):
+        out = {
+            "kind": "wait_for_selector",
+            "selector": _require_str(step, "selector"),
+        }
+        timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
+        if timeout_ms is not None:
+            out["timeout_ms"] = timeout_ms
+        return out
     raise _invalid_config(
         f"Unsupported action `{raw_verb}`; expected click, type, fill, key, "
-        "press, wait, wait_ms, eval, or navigate"
+        "press, wait, wait_ms, eval, navigate, hover, select, scroll, "
+        "wait_for_text, wait_for_url, or wait_for_selector"
     )
 
 
@@ -1651,11 +1745,15 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
         )
     since_rev = _opt_int(args, "since_rev", minimum=0)
     max_nodes = _opt_int(args, "max_nodes", minimum=1)
+    include_text = _opt_bool(args, "include_text")
+    selector = _opt_str(args, "selector")
     return {
         "hand_id": hand_id,
         "mode": mode,
         "since_rev": since_rev,
         "max_nodes": max_nodes,
+        "include_text": include_text,
+        "selector": selector,
     }
 
 
@@ -2140,6 +2238,8 @@ def dispatch_tool_call(
                 mode=params["mode"],
                 since_rev=params["since_rev"],
                 max_nodes=params["max_nodes"],
+                include_text=params["include_text"],
+                selector=params["selector"],
             ),
         )
 
@@ -2426,6 +2526,8 @@ async def async_dispatch_tool_call(
                 mode=params["mode"],
                 since_rev=params["since_rev"],
                 max_nodes=params["max_nodes"],
+                include_text=params["include_text"],
+                selector=params["selector"],
             ),
         )
 

@@ -421,9 +421,12 @@ All methods below are available on both `SahasraClient` (sync) and `AsyncSahasra
 | `get_hand(hand_id)` | `GET /v1/hands/{id}` | `HandSummary` |
 | `delete_hand(hand_id)` | `DELETE /v1/hands/{id}` | `HandSummary` |
 | `navigate(hand_id, url=..., action=...)` | `POST /v1/hands/{id}/navigate` | `NavigateResponse` |
-| `snapshot(hand_id, mode=..., since_rev=..., max_nodes=...)` | `POST /v1/hands/{id}/snapshot` | `SnapshotResponse` |
+| `snapshot(hand_id, mode=..., since_rev=..., max_nodes=..., include_text=..., selector=...)` | `POST /v1/hands/{id}/snapshot` | `SnapshotResponse` |
 | `act(hand_id, actions)` | `POST /v1/hands/{id}/act` | `ActResponse` |
 | `batch(hand_id, actions)` | `POST /v1/hands/{id}/batch` | `ActResponse` |
+| `console_logs(hand_id, level=..., limit=..., clear=...)` | `GET /v1/hands/{id}/console` | `ConsoleLogResponse` |
+| `network_logs(hand_id, status_min=..., url_contains=..., failed_only=..., limit=..., clear=...)` | `GET /v1/hands/{id}/network` | `NetworkLogResponse` |
+| `capture_screenshot(hand_id, full_page=..., format=..., quality=..., selector=...)` / `screenshot(...)` | `POST /v1/hands/{id}/screenshot` | `ScreenshotResponse` |
 | `takeover(hand_id, reason=...)` | `POST /v1/hands/{id}/takeover` | `TakeoverResponse` |
 | `resume(hand_id, human_note=..., snapshot=...)` | `POST /v1/hands/{id}/resume` | `ResumeResponse` |
 | `hibernate_hand(hand_id, reason=...)` | `POST /v1/hands/{id}/hibernate` | `HibernateResponse` |

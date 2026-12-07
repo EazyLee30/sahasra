@@ -200,7 +200,32 @@ const client = createSahasraClient({
   bearerToken: process.env.SAHASRA_TOKEN,
 });
 
-// 1. Resume checkpointed DAG runs, inspect Engine Matrix, Enclave L3 Isolation & Audit Chain Export
+// 1. Scoped snapshots, rich actions & DevTools observability (Wave L)
+const scoped = await client.snapshot('h1', {
+  mode: 'full',
+  selector: '#main',
+  include_text: true,
+});
+await client.batch('h1', {
+  actions: [
+    { kind: 'hover', handle: '@h1:e2' },
+    { kind: 'select', handle: '@h1:e3', value: 'pro' },
+    { kind: 'scroll', handle: '@h1:e4', delta_y: 480 },
+    { kind: 'wait_for_text', text: 'Saved', timeout_ms: 5_000 },
+    { kind: 'wait_for_url', pattern: '/dashboard', timeout_ms: 5_000 },
+    { kind: 'wait_for_selector', selector: '[data-ready="true"]', timeout_ms: 5_000 },
+  ],
+});
+const consoleLogs = await client.consoleLogs('h1', { level: 'error', limit: 20 });
+const netLogs = await client.networkLogs('h1', { status_min: 400, failed_only: true });
+const shot = await client.captureScreenshot('h1', {
+  full_page: false,
+  format: 'png',
+  selector: '#main',
+});
+console.log(scoped.rev, consoleLogs.total_captured, netLogs.entries.length, shot.byte_len);
+
+// 2. Resume checkpointed DAG runs, inspect Engine Matrix, Enclave L3 Isolation & Audit Chain Export
 const resumedDag = await client.resumeDagRun('dag_01', { concurrency: 4 });
 const engines = await client.getEngineMatrix();
 const isolation = await client.getEnclaveIsolation('default');
@@ -269,6 +294,9 @@ console.log(rbac.mode, minted.token_id, fleet.total_nodes, plan.target);
 | `snapshot(handId, req?, signal?)` | `POST /v1/hands/{id}/snapshot` | `SnapshotResponse` |
 | `act(handId, req, signal?)` | `POST /v1/hands/{id}/act` | `ActResponse` |
 | `batch(handId, req, signal?)` | `POST /v1/hands/{id}/batch` | `ActResponse` |
+| `consoleLogs(handId, query?, signal?)` | `GET /v1/hands/{id}/console` | `ConsoleLogResponse` |
+| `networkLogs(handId, query?, signal?)` | `GET /v1/hands/{id}/network` | `NetworkLogResponse` |
+| `captureScreenshot(handId, req?, signal?)` / `screenshot(...)` | `POST /v1/hands/{id}/screenshot` | `ScreenshotResponse` |
 | `takeover(handId, req?, signal?)` | `POST /v1/hands/{id}/takeover` | `HandSummary` |
 | `resume(handId, req?, signal?)` | `POST /v1/hands/{id}/resume` | `ResumeHandResponse` |
 | `hibernateHand(handId, req?, signal?)` | `POST /v1/hands/{id}/hibernate` | `HibernateHandResponse` |

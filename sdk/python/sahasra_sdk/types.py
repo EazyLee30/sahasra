@@ -111,6 +111,8 @@ FollowerDeliveryStatus = Literal[
     "no_subscribers",
 ]
 ScreencastFormat = Literal["jpeg", "png"]
+ScreenshotFormat = Literal["png", "jpeg", "webp"]
+ConsoleLogLevel = Literal["log", "info", "warn", "warning", "error", "debug"]
 HumanPointerEventKind = Literal["move", "down", "up", "wheel"]
 HumanMouseButton = Literal["none", "left", "middle", "right", "back", "forward"]
 HumanKeyEventKind = Literal["down", "up", "char"]
@@ -885,12 +887,14 @@ class SnapshotRequest:
     since_rev: Optional[int] = None
     max_nodes: Optional[int] = None
     include_text: Optional[bool] = None
+    selector: Optional[str] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SnapshotRequest:
         if isinstance(data, cls):
             return data
         m = _require_mapping(data, cls.__name__)
+        raw_selector = m.get("selector")
         return cls(
             mode=m.get("mode", "full"),
             since_rev=_as_optional_int(m.get("since_rev")),
@@ -900,6 +904,7 @@ class SnapshotRequest:
                 if "include_text" in m and m["include_text"] is not None
                 else None
             ),
+            selector=str(raw_selector) if raw_selector is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -909,6 +914,7 @@ class SnapshotRequest:
                 "since_rev": self.since_rev,
                 "max_nodes": self.max_nodes,
                 "include_text": self.include_text,
+                "selector": self.selector,
             }
         )
 
@@ -1025,6 +1031,76 @@ def act_wait_ms(ms: int) -> dict[str, Any]:
 def act_eval(expression: str) -> dict[str, Any]:
     """Build an ``eval`` JavaScript expression action dictionary."""
     return {"kind": "eval", "expression": expression}
+
+
+def act_hover(handle: str) -> dict[str, Any]:
+    """Build a ``hover`` action dictionary targeting a compact snapshot handle."""
+    return {"kind": "hover", "handle": handle}
+
+
+def act_select(handle: str, value: str) -> dict[str, Any]:
+    """Build a ``select`` option action dictionary targeting a compact snapshot handle."""
+    return {"kind": "select", "handle": handle, "value": value}
+
+
+def act_scroll(
+    handle: Optional[str] = None,
+    delta_x: Optional[int] = None,
+    delta_y: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build a ``scroll`` action dictionary for the viewport or a specific element handle."""
+    return _omit_none(
+        {
+            "kind": "scroll",
+            "handle": handle,
+            "delta_x": int(delta_x) if delta_x is not None else None,
+            "delta_y": int(delta_y) if delta_y is not None else None,
+        }
+    )
+
+
+def act_wait_for_text(
+    text: str,
+    absent: Optional[bool] = None,
+    timeout_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build a ``wait_for_text`` action dictionary waiting for text to appear (or disappear)."""
+    return _omit_none(
+        {
+            "kind": "wait_for_text",
+            "text": text,
+            "absent": bool(absent) if absent is not None else None,
+            "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
+        }
+    )
+
+
+def act_wait_for_url(
+    pattern: str,
+    timeout_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build a ``wait_for_url`` action dictionary waiting for the URL to match ``pattern``."""
+    return _omit_none(
+        {
+            "kind": "wait_for_url",
+            "pattern": pattern,
+            "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
+        }
+    )
+
+
+def act_wait_for_selector(
+    selector: str,
+    timeout_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Build a ``wait_for_selector`` action dictionary waiting for a CSS selector."""
+    return _omit_none(
+        {
+            "kind": "wait_for_selector",
+            "selector": selector,
+            "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
+        }
+    )
 
 
 @dataclass
@@ -5120,6 +5196,248 @@ class StopScriptRecordingResponse:
         }
 
 
+# ---------------------------------------------------------------------------
+# Wave L: DevTools Observability (`/v1/hands/{id}/{console,network,screenshot}`)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class ConsoleEntry:
+    """Single browser console entry returned by ``GET /v1/hands/{id}/console``."""
+
+    level: str
+    text: str
+    timestamp_ms: int = 0
+    url: Optional[str] = None
+    line: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ConsoleEntry:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_url = m.get("url")
+        return cls(
+            level=str(m.get("level", "log")),
+            text=str(m.get("text", "")),
+            timestamp_ms=int(m.get("timestamp_ms", 0)),
+            url=str(raw_url) if raw_url is not None else None,
+            line=_as_optional_int(m.get("line")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "level": self.level,
+            "text": self.text,
+            "timestamp_ms": self.timestamp_ms,
+        }
+        if self.url is not None:
+            out["url"] = self.url
+        if self.line is not None:
+            out["line"] = self.line
+        return out
+
+
+@dataclass
+class ConsoleLogResponse:
+    """Response DTO for ``GET /v1/hands/{id}/console``."""
+
+    hand_id: HandId
+    entries: list[ConsoleEntry] = field(default_factory=list)
+    total_captured: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ConsoleLogResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_entries = m.get("entries")
+        entries = (
+            [ConsoleEntry.from_dict(item) for item in raw_entries]
+            if isinstance(raw_entries, list)
+            else []
+        )
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            entries=entries,
+            total_captured=int(m.get("total_captured", len(entries))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "entries": [entry.to_dict() for entry in self.entries],
+            "total_captured": self.total_captured,
+        }
+
+
+@dataclass
+class NetworkEntry:
+    """Single browser network request/response entry returned by ``GET /v1/hands/{id}/network``."""
+
+    request_id: str
+    method: str
+    url: str
+    status: Optional[int] = None
+    mime_type: Optional[str] = None
+    resource_type: Optional[str] = None
+    duration_ms: Optional[int] = None
+    failed: bool = False
+    error_text: Optional[str] = None
+    timestamp_ms: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkEntry:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_mime = m.get("mime_type")
+        raw_resource = m.get("resource_type")
+        raw_error = m.get("error_text")
+        return cls(
+            request_id=str(m.get("request_id", "")),
+            method=str(m.get("method", "GET")),
+            url=str(m.get("url", "")),
+            status=_as_optional_int(m.get("status")),
+            mime_type=str(raw_mime) if raw_mime is not None else None,
+            resource_type=str(raw_resource) if raw_resource is not None else None,
+            duration_ms=_as_optional_int(m.get("duration_ms")),
+            failed=bool(m.get("failed", False)),
+            error_text=str(raw_error) if raw_error is not None else None,
+            timestamp_ms=int(m.get("timestamp_ms", 0)),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "request_id": self.request_id,
+            "method": self.method,
+            "url": self.url,
+            "failed": self.failed,
+            "timestamp_ms": self.timestamp_ms,
+        }
+        if self.status is not None:
+            out["status"] = self.status
+        if self.mime_type is not None:
+            out["mime_type"] = self.mime_type
+        if self.resource_type is not None:
+            out["resource_type"] = self.resource_type
+        if self.duration_ms is not None:
+            out["duration_ms"] = self.duration_ms
+        if self.error_text is not None:
+            out["error_text"] = self.error_text
+        return out
+
+
+@dataclass
+class NetworkLogResponse:
+    """Response DTO for ``GET /v1/hands/{id}/network``."""
+
+    hand_id: HandId
+    entries: list[NetworkEntry] = field(default_factory=list)
+    total_captured: int = 0
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkLogResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_entries = m.get("entries")
+        entries = (
+            [NetworkEntry.from_dict(item) for item in raw_entries]
+            if isinstance(raw_entries, list)
+            else []
+        )
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            entries=entries,
+            total_captured=int(m.get("total_captured", len(entries))),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "entries": [entry.to_dict() for entry in self.entries],
+            "total_captured": self.total_captured,
+        }
+
+
+@dataclass
+class ScreenshotRequest:
+    """Request DTO for ``POST /v1/hands/{id}/screenshot``."""
+
+    full_page: Optional[bool] = None
+    format: Optional[str] = None
+    quality: Optional[int] = None
+    selector: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ScreenshotRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_fmt = m.get("format")
+        raw_sel = m.get("selector")
+        return cls(
+            full_page=(
+                bool(m["full_page"])
+                if "full_page" in m and m["full_page"] is not None
+                else None
+            ),
+            format=str(raw_fmt) if raw_fmt is not None else None,
+            quality=_as_optional_int(m.get("quality")),
+            selector=str(raw_sel) if raw_sel is not None else None,
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "full_page": self.full_page,
+                "format": self.format,
+                "quality": self.quality,
+                "selector": self.selector,
+            }
+        )
+
+
+@dataclass
+class ScreenshotResponse:
+    """Response DTO for ``POST /v1/hands/{id}/screenshot``."""
+
+    hand_id: HandId
+    format: str = "png"
+    mime_type: str = "image/png"
+    width: int = 0
+    height: int = 0
+    byte_len: int = 0
+    data_b64: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ScreenshotResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            format=str(m.get("format", "png")),
+            mime_type=str(m.get("mime_type", "image/png")),
+            width=int(m.get("width", 0)),
+            height=int(m.get("height", 0)),
+            byte_len=int(m.get("byte_len", 0)),
+            data_b64=str(m.get("data_b64", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "format": self.format,
+            "mime_type": self.mime_type,
+            "width": self.width,
+            "height": self.height,
+            "byte_len": self.byte_len,
+            "data_b64": self.data_b64,
+        }
+
+
 __all__ = [
     "ActKind",
     "ActRequest",
@@ -5296,11 +5614,25 @@ __all__ = [
     "ScriptRecordingStatus",
     "StopScriptRecordingRequest",
     "StopScriptRecordingResponse",
+    "ConsoleLogLevel",
+    "ConsoleEntry",
+    "ConsoleLogResponse",
+    "NetworkEntry",
+    "NetworkLogResponse",
+    "ScreenshotFormat",
+    "ScreenshotRequest",
+    "ScreenshotResponse",
     "act_click",
     "act_eval",
+    "act_hover",
     "act_key",
     "act_navigate",
+    "act_scroll",
+    "act_select",
     "act_type",
+    "act_wait_for_selector",
+    "act_wait_for_text",
+    "act_wait_for_url",
     "act_wait_ms",
     "desktop_click",
     "desktop_focus_window",

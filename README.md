@@ -59,11 +59,32 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
-By default, `sahasra snapshot` keeps interactive controls and semantic landmarks (headings, status/alert regions, tables) while pruning plain `<p>` body prose for ~90% token savings; pass `--include-text` (or `include_text: true` in MCP) when you also want visible paragraphs included in snapshots and diffs.
+By default, `sahasra snapshot` keeps interactive controls and semantic landmarks (headings, status/alert regions, tables) while pruning plain `<p>` body prose for ~90% token savings; pass `--include-text` (or `include_text: true` in MCP) when you also want visible paragraphs included in snapshots and diffs, or `--selector "#main"` to scope a snapshot to a CSS subtree.
 
 For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and system / `SSL_CERT_FILE` CA certificates.
 
-To connect an agent, register `sahasra mcp` as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
+To connect an agent, register `sahasra mcp` (full toolset) or `sahasra mcp --profile core` (lean 11-tool browser profile) as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
+
+```sh
+# Lean 11-tool MCP profile
+sahasra mcp --profile core
+
+# CSS-scoped snapshots & visible text
+sahasra hand snapshot h1 --selector "#main" --include-text
+
+# DevTools inspection (also exposed in MCP via `hand_inspect`)
+sahasra hand console h1
+sahasra hand network h1
+sahasra hand screenshot h1 --out page.png
+
+# Rich actions & waits: hover | select | scroll | wait-text | wait-url | wait-selector
+sahasra hand act h1 hover @h1:e2
+sahasra hand act h1 select @h1:e3 pro
+sahasra hand act h1 scroll
+sahasra hand act h1 wait-text "Saved"
+sahasra hand act h1 wait-url "/dashboard"
+sahasra hand act h1 wait-selector "#main"
+```
 
 ## What you can run
 
@@ -101,7 +122,21 @@ GitHub-hosted Linux and macOS CI covers the Rust workspace, Sahasra Desk, SDKs, 
 
 ## Benchmarks
 
-The recorded `v1.3.0` live run on an Apple Silicon host (10 CPUs, 24 GiB RAM, commit `ada256ccadeb`) had **7 passing gates and 1 warning**. The memory warning and skipped Desktop CPU and network-isolation subchecks are documented in the [full live report](benchmarks/results/v1.3.0-loop2/bg01-08.md). See the [benchmark suite](benchmarks/) to reproduce the measurements.
+### Head-to-Head Benchmark Summary
+
+Measured live on **Apple M5** (10 logical cores, 24 GiB RAM), `darwin arm64` (`27.0.0`), `Google Chrome 158.0.8127.108`, `1280×720`, against a deterministic offline `127.0.0.1` fixture server with direct local binaries (zero `npx` overhead; 1 warmup + 3 measured rounds; `sahasra 1.3.2` @ `f71e1ab503f1`, `2026-12-07T14:52:05.070Z`). Contender versions: Playwright MCP `0.0.86`, Chrome DevTools MCP `1.15.0`, Vercel `agent-browser 0.45.0`, `cua-driver 0.70.0`. See the [Wave K Head-to-Head Report](benchmarks/results/wave-k/head-to-head.md) and [Head-to-Head Methodology](benchmarks/head-to-head/README.md) for full tables and reproduction steps.
+
+| Dimension | Sahasra `1.3.2` | Playwright MCP (`0.0.86`) | Chrome DevTools MCP (`1.15.0`) | Vercel `agent-browser` (`0.45.0`) | CUA / Vision (`cua-driver 0.70.0`) |
+| --- | --- | --- | --- | --- | --- |
+| **B1 · MCP Schema Tax** (`tools/list`) | `--profile core`: `10` tools · `4,545 B` · `1,677` tok (`5.0 ms`)<br>Default full: `24` tools · `12,897 B` · `4,802` tok (`4.9 ms`) | `25` tools · `21,199 B` · `7,059` tok (`150.6 ms`) | `33` tools · `33,210 B` · `10,985` tok (`121.4 ms`) | `0` tools · `0 B` · `0` tok (CLI-first) | `63` tools · `205,858 B` · `69,619` tok (`27.4 ms`) |
+| **B2 · Cold Start P50** (`/docs`) | `eco`: `1.4 ms`<br>`full` warm daemon: `385.0 ms`<br>`full` cold daemon + MCP: `439.9 ms` | `477.2 ms` | `647.9 ms` | `3473.8 ms` | `648.9 ms` (PNG capture only) |
+| **B3 · Snapshot & Post-Action Diff** (`/docs` · post-action `/spa`) | Compact: `414` · `255` tok<br>`include_text=true`: `2,452` · `345` tok<br>MCP wire JSON: `505` · `421` tok<br>`eco`: `428` tok (`/docs`) | `3,203` · `1,283` tok | `2,789` · `909` tok | `-c --delta`: `2,826` · `1,193` tok<br>`-i -c`: `895` tok (`/docs`) | `1,229` tok/frame (`205,236 B` `/docs` PNG) |
+| **B4 · Multi-Step `/spa` P50** (`fill` → `click` → `Live events: 1`) | `6.3 ms` (1-RTT `hand_batch`)<br>`6.0 ms` (2-RTT) · `7.0 ms` (3-RTT) | `556.8 ms` (2-RTT) | `491.9 ms` (2-RTT) | `32.2 ms` (3-RTT CLI) | N/A |
+| **B5 · 1 vs 5 Concurrent RSS + Hibernation** | `full`: `535.9 MiB` → `1052.0 MiB` → `27.5 MiB` (`97.4%` reclaimed)<br>`eco`: `19.3 MiB` → `20.7 MiB` | `836.6 MiB` → `1841.4 MiB` (no hibernate) | `886.3 MiB` → `1421.1 MiB` (no hibernate) | `1214.8 MiB` → `5461.6 MiB` (no hibernate) | N/A (single OS desktop) |
+
+> **Honest capability boundaries**: Each tool shines in a distinct niche — **Playwright MCP** is best for cross-browser testing across Firefox and WebKit; **Chrome DevTools MCP** leads for deep performance/LCP traces, Lighthouse audits, and heap snapshots; **`agent-browser`** eliminates persistent MCP schema overhead with a 0-schema CLI-first workflow; and **CUA (`cua-driver`)** excels at driving arbitrary non-browser native OS desktop apps.
+
+The earlier `v1.3.0` live gate run on an Apple Silicon host (10 CPUs, 24 GiB RAM, commit `ada256ccadeb`) had **7 passing gates and 1 warning**, documented in the [v1.3.0 live report](benchmarks/results/v1.3.0-loop2/bg01-08.md). See the [benchmark suite](benchmarks/) to reproduce all measurements.
 
 ## Documentation and community
 

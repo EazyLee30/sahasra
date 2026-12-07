@@ -276,6 +276,7 @@ export interface SnapshotRequest {
   since_rev?: number | null;
   max_nodes?: number | null;
   include_text?: boolean;
+  selector?: string | null;
 }
 
 /** Single interactive or semantically significant node inside a compact snapshot. */
@@ -327,6 +328,37 @@ export type ActKind =
   | {
       kind: 'eval';
       expression: string;
+    }
+  | {
+      kind: 'hover';
+      handle: string;
+    }
+  | {
+      kind: 'select';
+      handle: string;
+      value: string;
+    }
+  | {
+      kind: 'scroll';
+      handle?: string | null;
+      delta_x?: number;
+      delta_y?: number;
+    }
+  | {
+      kind: 'wait_for_text';
+      text: string;
+      absent?: boolean;
+      timeout_ms?: number;
+    }
+  | {
+      kind: 'wait_for_url';
+      pattern: string;
+      timeout_ms?: number;
+    }
+  | {
+      kind: 'wait_for_selector';
+      selector: string;
+      timeout_ms?: number;
     };
 
 /** Request DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`. */
@@ -2035,4 +2067,86 @@ export interface StopScriptRecordingResponse {
   pipeline: ProtocolPipelineSpec;
   pipeline_toml: string;
   warnings: string[];
+}
+
+// ---------------------------------------------------------------------------
+// Wave L: DevTools Observability (`/v1/hands/{id}/{console,network,screenshot}`)
+// ---------------------------------------------------------------------------
+
+/** Canonical console log severity levels captured from CDP Runtime/Log domains. */
+export type ConsoleLogLevel = 'log' | 'info' | 'warn' | 'warning' | 'error' | 'debug';
+
+/** Single browser console entry returned by `GET /v1/hands/{id}/console`. */
+export interface ConsoleEntry {
+  level: ConsoleLogLevel | (string & {});
+  text: string;
+  timestamp_ms: number;
+  url?: string | null;
+  line?: number | null;
+}
+
+/** Query parameters accepted by `GET /v1/hands/{id}/console`. */
+export interface ConsoleQuery {
+  level?: ConsoleLogLevel | (string & {});
+  limit?: number;
+  clear?: boolean;
+}
+
+/** Response DTO for `GET /v1/hands/{id}/console`. */
+export interface ConsoleLogResponse {
+  hand_id: HandId;
+  entries: ConsoleEntry[];
+  total_captured: number;
+}
+
+/** Single browser network request/response entry returned by `GET /v1/hands/{id}/network`. */
+export interface NetworkEntry {
+  request_id: string;
+  method: string;
+  url: string;
+  status?: number | null;
+  mime_type?: string | null;
+  resource_type?: string | null;
+  duration_ms?: number | null;
+  failed: boolean;
+  error_text?: string | null;
+  timestamp_ms: number;
+}
+
+/** Query parameters accepted by `GET /v1/hands/{id}/network`. */
+export interface NetworkQuery {
+  status_min?: number;
+  url_contains?: string;
+  failed_only?: boolean;
+  limit?: number;
+  clear?: boolean;
+}
+
+/** Response DTO for `GET /v1/hands/{id}/network`. */
+export interface NetworkLogResponse {
+  hand_id: HandId;
+  entries: NetworkEntry[];
+  total_captured: number;
+}
+
+/** Image encoding format accepted by `POST /v1/hands/{id}/screenshot`. */
+export type ScreenshotFormat = 'png' | 'jpeg' | 'webp';
+
+/** Request DTO for `POST /v1/hands/{id}/screenshot`. */
+export interface ScreenshotRequest {
+  full_page?: boolean;
+  format?: ScreenshotFormat;
+  quality?: number;
+  selector?: string | null;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/screenshot`. */
+export interface ScreenshotResponse {
+  hand_id: HandId;
+  format: ScreenshotFormat | (string & {});
+  mime_type: string;
+  width: number;
+  height: number;
+  byte_len: number;
+  data_b64: string;
 }
