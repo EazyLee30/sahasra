@@ -99,8 +99,17 @@ pub enum Command {
     /// Capture a compact AXTree snapshot or incremental Delta Diff from a Hand.
     Snapshot(SnapshotArgs),
 
-    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `wait`, `eval`).
+    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `hover`, `select`, `scroll`, `wait`, `wait-text`, `wait-url`, `wait-selector`, `eval`).
     Act(ActArgs),
+
+    /// Read captured browser console logs from a Hand (alias for `sahasra hand console`).
+    Console(HandConsoleArgs),
+
+    /// Read captured HTTP/Fetch/XHR network logs from a Hand (alias for `sahasra hand network`).
+    Network(HandNetworkArgs),
+
+    /// Capture a PNG/JPEG screenshot from a Hand (alias for `sahasra hand screenshot`).
+    Screenshot(HandScreenshotArgs),
 
     /// Execute a bounded concurrent Swarm manifest (`tasks.toml`).
     Swarm(SwarmArgs),
@@ -288,6 +297,108 @@ pub enum HandCommand {
         /// Hand ID (e.g. `h1`) or unique Hand name.
         hand: String,
     },
+
+    /// Read captured browser console logs from a Hand.
+    Console(HandConsoleArgs),
+
+    /// Read captured HTTP/Fetch/XHR network logs from a Hand.
+    Network(HandNetworkArgs),
+
+    /// Capture a PNG/JPEG screenshot from a Hand.
+    Screenshot(HandScreenshotArgs),
+}
+
+/// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CliScreenshotFormat {
+    /// Lossless PNG image (default).
+    #[default]
+    Png,
+    /// Lossy JPEG image (supports `--quality 1..=100`).
+    Jpeg,
+}
+
+impl CliScreenshotFormat {
+    /// Returns the canonical lowercase screenshot format string (`"png"` or `"jpeg"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Png => "png",
+            Self::Jpeg => "jpeg",
+        }
+    }
+}
+
+/// Arguments for `sahasra hand console` and top-level `sahasra console`.
+#[derive(Args, Debug, Clone)]
+pub struct HandConsoleArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+
+    /// Filter console entries by severity level (e.g. `error`, `warning`, `log`, `info`, `debug`).
+    #[arg(long, value_name = "LVL")]
+    pub level: Option<String>,
+
+    /// Maximum number of console entries to return.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Clear buffered console entries after reading.
+    #[arg(long)]
+    pub clear: bool,
+}
+
+/// Arguments for `sahasra hand network` and top-level `sahasra network`.
+#[derive(Args, Debug, Clone)]
+pub struct HandNetworkArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+
+    /// Include only responses with HTTP status greater than or equal to this code (e.g. `400`).
+    #[arg(long, value_name = "CODE")]
+    pub status_min: Option<u16>,
+
+    /// Include only network entries whose URL contains this substring.
+    #[arg(long, value_name = "SUBSTR")]
+    pub url_contains: Option<String>,
+
+    /// Include only failed requests (HTTP 4xx/5xx or transport failures).
+    #[arg(long)]
+    pub failed_only: bool,
+
+    /// Maximum number of network entries to return.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+
+    /// Clear buffered network entries after reading.
+    #[arg(long)]
+    pub clear: bool,
+}
+
+/// Arguments for `sahasra hand screenshot` and top-level `sahasra screenshot`.
+#[derive(Args, Debug, Clone)]
+pub struct HandScreenshotArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+
+    /// Write the decoded binary image to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Capture the full scrollable page instead of only the current viewport.
+    #[arg(long)]
+    pub full_page: bool,
+
+    /// Image encoding format (`png` or `jpeg`).
+    #[arg(long, value_enum, default_value_t = CliScreenshotFormat::Png)]
+    pub format: CliScreenshotFormat,
+
+    /// JPEG compression quality (`1`–`100`).
+    #[arg(long, value_name = "1-100", value_parser = clap::value_parser!(u8).range(1..=100))]
+    pub quality: Option<u8>,
+
+    /// Optional CSS selector to capture a specific DOM element.
+    #[arg(long, value_name = "CSS")]
+    pub selector: Option<String>,
 }
 
 /// Arguments for `sahasra hand migrate`.
@@ -418,6 +529,10 @@ pub struct SnapshotArgs {
     /// Include visible non-redundant text/paragraph nodes (e.g. `<p>`, `blockquote`) in addition to interactive controls and semantic landmarks.
     #[arg(long)]
     pub include_text: bool,
+
+    /// Optional CSS selector scoping the snapshot subtree (e.g. `#main`, `form.checkout`).
+    #[arg(long, value_name = "CSS")]
+    pub selector: Option<String>,
 }
 
 /// Arguments for `sahasra act`.
@@ -468,6 +583,73 @@ pub enum ActSubcommand {
         /// JavaScript expression string.
         expression: String,
     },
+
+    /// Hover the pointer over an element handle to trigger tooltips or menus.
+    Hover {
+        /// Compact element handle from `sahasra snapshot`.
+        handle: String,
+    },
+
+    /// Select an option by value or visible label inside a `<select>` handle.
+    Select {
+        /// Compact element handle from `sahasra snapshot`.
+        handle: String,
+        /// Option value or visible label to select.
+        value: String,
+    },
+
+    /// Scroll the viewport or a target element handle by pixel deltas.
+    Scroll {
+        /// Optional compact element handle to target.
+        #[arg(long, value_name = "HANDLE")]
+        handle: Option<String>,
+        /// Horizontal scroll delta in pixels.
+        #[arg(
+            long,
+            default_value_t = 0,
+            allow_hyphen_values = true,
+            value_name = "I32"
+        )]
+        dx: i32,
+        /// Vertical scroll delta in pixels (defaults to 400 when `dx == 0`, `dy == 0`, and `--handle` is omitted).
+        #[arg(
+            long,
+            default_value_t = 0,
+            allow_hyphen_values = true,
+            value_name = "I32"
+        )]
+        dy: i32,
+    },
+
+    /// Wait until target text appears (or disappears with `--absent`) on the page.
+    WaitText {
+        /// Text string to wait for.
+        text: String,
+        /// Wait until the text disappears instead of appearing.
+        #[arg(long)]
+        absent: bool,
+        /// Maximum wait duration in milliseconds.
+        #[arg(long, default_value_t = 5_000, value_name = "MS")]
+        timeout_ms: u64,
+    },
+
+    /// Wait until the current page URL contains a substring pattern.
+    WaitUrl {
+        /// URL substring pattern to match.
+        pattern: String,
+        /// Maximum wait duration in milliseconds.
+        #[arg(long, default_value_t = 5_000, value_name = "MS")]
+        timeout_ms: u64,
+    },
+
+    /// Wait until a DOM element matching a CSS selector exists.
+    WaitSelector {
+        /// CSS selector to wait for.
+        selector: String,
+        /// Maximum wait duration in milliseconds.
+        #[arg(long, default_value_t = 5_000, value_name = "MS")]
+        timeout_ms: u64,
+    },
 }
 
 impl From<ActSubcommand> for ActKind {
@@ -486,6 +668,43 @@ impl From<ActSubcommand> for ActKind {
             ActSubcommand::Key { key } => Self::Key { key },
             ActSubcommand::Wait { ms } => Self::WaitMs { ms },
             ActSubcommand::Eval { expression } => Self::Eval { expression },
+            ActSubcommand::Hover { handle } => Self::Hover { handle },
+            ActSubcommand::Select { handle, value } => Self::Select { handle, value },
+            ActSubcommand::Scroll { handle, dx, dy } => {
+                let effective_dy = if dx == 0 && dy == 0 && handle.is_none() {
+                    400
+                } else {
+                    dy
+                };
+                Self::Scroll {
+                    handle,
+                    delta_x: dx,
+                    delta_y: effective_dy,
+                }
+            }
+            ActSubcommand::WaitText {
+                text,
+                absent,
+                timeout_ms,
+            } => Self::WaitForText {
+                text,
+                absent,
+                timeout_ms,
+            },
+            ActSubcommand::WaitUrl {
+                pattern,
+                timeout_ms,
+            } => Self::WaitForUrl {
+                pattern,
+                timeout_ms,
+            },
+            ActSubcommand::WaitSelector {
+                selector,
+                timeout_ms,
+            } => Self::WaitForSelector {
+                selector,
+                timeout_ms,
+            },
         }
     }
 }
@@ -644,10 +863,10 @@ pub enum McpTransport {
 /// Tool exposure profile for `sahasra mcp`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum McpProfile {
-    /// Expose all 24 Sahasra MCP tools (default).
+    /// Expose all 25 Sahasra MCP tools (default).
     #[default]
     Full,
-    /// Expose only the 10 core browser-Hand MCP tools for minimal context overhead.
+    /// Expose only the 11 core browser-Hand MCP tools for minimal context overhead.
     Core,
 }
 
@@ -694,7 +913,7 @@ pub struct McpArgs {
     #[arg(long, value_delimiter = ',', value_name = "LIST")]
     pub enclave_allow: Vec<String>,
 
-    /// Restrict MCP session to read-only observation tools (`hand_list`, `hand_snapshot`, `swarm_status`).
+    /// Restrict MCP session to read-only observation tools (`hand_list`, `hand_snapshot`, `hand_inspect`, `swarm_status`, etc.).
     #[arg(long)]
     pub read_only: bool,
 
@@ -702,7 +921,7 @@ pub struct McpArgs {
     #[arg(long, value_name = "NAME")]
     pub client_name: Option<String>,
 
-    /// Tool profile (`full` exposes all 24 tools; `core` exposes the 10 browser-Hand tools).
+    /// Tool profile (`full` exposes all 25 tools; `core` exposes the 11 browser-Hand tools).
     #[arg(long, value_enum, default_value_t = McpProfile::Full)]
     pub profile: McpProfile,
 
@@ -2186,6 +2405,109 @@ mod tests {
                 &["sahasra", "act", "h1", "eval", "document.title"],
                 ActKind::Eval {
                     expression: "document.title".to_owned(),
+                },
+            ),
+        ];
+
+        for (argv, expected) in cases {
+            let cli = Cli::try_parse_from(*argv).unwrap();
+            match cli.command {
+                Command::Act(args) => {
+                    assert_eq!(args.hand, "h1");
+                    assert_eq!(ActKind::from(args.action), *expected);
+                }
+                other => panic!("unexpected command: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parses_wave_l_rich_act_subcommands_into_act_kind() {
+        let cases: &[(&[&str], ActKind)] = &[
+            (
+                &["sahasra", "act", "h1", "hover", "@h1:e7"],
+                ActKind::Hover {
+                    handle: "@h1:e7".to_owned(),
+                },
+            ),
+            (
+                &["sahasra", "act", "h1", "select", "@h1:e8", "USD"],
+                ActKind::Select {
+                    handle: "@h1:e8".to_owned(),
+                    value: "USD".to_owned(),
+                },
+            ),
+            (
+                &["sahasra", "act", "h1", "scroll"],
+                ActKind::Scroll {
+                    handle: None,
+                    delta_x: 0,
+                    delta_y: 400,
+                },
+            ),
+            (
+                &[
+                    "sahasra", "act", "h1", "scroll", "--dx", "-120", "--dy", "600",
+                ],
+                ActKind::Scroll {
+                    handle: None,
+                    delta_x: -120,
+                    delta_y: 600,
+                },
+            ),
+            (
+                &["sahasra", "act", "h1", "scroll", "--handle", "@h1:e9"],
+                ActKind::Scroll {
+                    handle: Some("@h1:e9".to_owned()),
+                    delta_x: 0,
+                    delta_y: 0,
+                },
+            ),
+            (
+                &["sahasra", "act", "h1", "wait-text", "Order confirmed"],
+                ActKind::WaitForText {
+                    text: "Order confirmed".to_owned(),
+                    absent: false,
+                    timeout_ms: 5_000,
+                },
+            ),
+            (
+                &[
+                    "sahasra",
+                    "act",
+                    "h1",
+                    "wait-text",
+                    "Loading...",
+                    "--absent",
+                    "--timeout-ms",
+                    "8000",
+                ],
+                ActKind::WaitForText {
+                    text: "Loading...".to_owned(),
+                    absent: true,
+                    timeout_ms: 8_000,
+                },
+            ),
+            (
+                &[
+                    "sahasra",
+                    "act",
+                    "h1",
+                    "wait-url",
+                    "/checkout",
+                    "--timeout-ms",
+                    "3000",
+                ],
+                ActKind::WaitForUrl {
+                    pattern: "/checkout".to_owned(),
+                    timeout_ms: 3_000,
+                },
+            ),
+            (
+                &["sahasra", "act", "h1", "wait-selector", "form.checkout"],
+                ActKind::WaitForSelector {
+                    selector: "form.checkout".to_owned(),
+                    timeout_ms: 5_000,
                 },
             ),
         ];
@@ -3859,5 +4181,124 @@ mod tests {
                 "expected parse failure for `{bad:?}`"
             );
         }
+    }
+
+    #[test]
+    fn parses_snapshot_selector_and_devtools_subcommands() {
+        Cli::command().debug_assert();
+
+        let snap = Cli::try_parse_from([
+            "sahasra",
+            "snapshot",
+            "h1",
+            "--selector",
+            "form.checkout",
+            "--include-text",
+        ])
+        .unwrap();
+        match snap.command {
+            Command::Snapshot(args) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.selector.as_deref(), Some("form.checkout"));
+                assert!(args.include_text);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let console = Cli::try_parse_from([
+            "sahasra", "hand", "console", "h1", "--level", "error", "--limit", "15", "--clear",
+        ])
+        .unwrap();
+        match console.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Console(args),
+            }) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.level.as_deref(), Some("error"));
+                assert_eq!(args.limit, Some(15));
+                assert!(args.clear);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let top_console = Cli::try_parse_from(["sahasra", "console", "h1"]).unwrap();
+        assert!(matches!(top_console.command, Command::Console(_)));
+
+        let net = Cli::try_parse_from([
+            "sahasra",
+            "hand",
+            "network",
+            "h1",
+            "--status-min",
+            "400",
+            "--url-contains",
+            "/api/",
+            "--failed-only",
+            "--limit",
+            "20",
+            "--clear",
+        ])
+        .unwrap();
+        match net.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Network(args),
+            }) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.status_min, Some(400));
+                assert_eq!(args.url_contains.as_deref(), Some("/api/"));
+                assert!(args.failed_only);
+                assert_eq!(args.limit, Some(20));
+                assert!(args.clear);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let top_net = Cli::try_parse_from(["sahasra", "network", "h1"]).unwrap();
+        assert!(matches!(top_net.command, Command::Network(_)));
+    }
+
+    #[test]
+    fn parses_hand_screenshot_subcommands_and_quality_bounds() {
+        let shot = Cli::try_parse_from([
+            "sahasra",
+            "hand",
+            "screenshot",
+            "h1",
+            "--out",
+            "/tmp/page.jpg",
+            "--full-page",
+            "--format",
+            "jpeg",
+            "--quality",
+            "85",
+            "--selector",
+            "#hero",
+        ])
+        .unwrap();
+        match shot.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Screenshot(args),
+            }) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.out, Some(PathBuf::from("/tmp/page.jpg")));
+                assert!(args.full_page);
+                assert_eq!(args.format, CliScreenshotFormat::Jpeg);
+                assert_eq!(args.quality, Some(85));
+                assert_eq!(args.selector.as_deref(), Some("#hero"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let top_shot = Cli::try_parse_from(["sahasra", "screenshot", "h1"]).unwrap();
+        assert!(matches!(top_shot.command, Command::Screenshot(_)));
+
+        // Out-of-range `--quality` fails cleanly at CLI parse time.
+        assert!(
+            Cli::try_parse_from(["sahasra", "hand", "screenshot", "h1", "--quality", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sahasra", "hand", "screenshot", "h1", "--quality", "101"])
+                .is_err()
+        );
     }
 }

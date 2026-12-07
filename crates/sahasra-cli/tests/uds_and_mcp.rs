@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use base64::Engine as _;
 use chrono::Utc;
 use clap::Parser as _;
 use sahasra_cli::cli::Cli;
@@ -20,16 +21,18 @@ use sahasra_cli::error::{
 use sahasra_cli::mcp::{
     ALL_TOOL_NAMES, CORE_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, McpProfile,
     PHASE7_TOOL_NAMES, PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES,
-    WAVE_G_TOOL_NAMES, all_tool_definitions, serve_io, tool_definitions_for_profile,
+    WAVE_G_TOOL_NAMES, WAVE_L_TOOL_NAMES, all_tool_definitions, serve_io,
+    tool_definitions_for_profile,
 };
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_cli::top::TopSnapshot;
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature,
-    CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId, HandKind, HandState,
-    HandSummary, HealthResponse, InteractionMode, SahasraError, SnapshotMode, SnapshotNode,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
-    SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature, ConsoleEntry,
+    ConsoleLogResponse, CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId,
+    HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NetworkEntry,
+    NetworkLogResponse, SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotMode,
+    SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    SwarmTaskResult, SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -356,7 +359,9 @@ fn route_mock_request(
                 None => err_json(&SahasraError::HandNotFound(swarm_id.to_owned())),
             }
         }
-        _ if path.starts_with("/v1/hands/") => handle_hand_subroute(state, method, path, body),
+        _ if path.starts_with("/v1/hands/") => {
+            handle_hand_subroute(state, method, path, query, body)
+        }
         _ => err_json(&SahasraError::Internal(format!(
             "unhandled mock route {method} {path}"
         ))),
@@ -450,6 +455,7 @@ fn handle_hand_subroute(
     state: &mut MockDaemonState,
     method: &str,
     path: &str,
+    query: &str,
     body: &str,
 ) -> (u16, String) {
     let rest = &path["/v1/hands/".len()..];
@@ -530,10 +536,135 @@ fn handle_hand_subroute(
             hand.rss_mb = 0;
             ok_json(200, hand)
         }
+        ("GET", "console") => handle_mock_console(&hand.hand_id, query),
+        ("GET", "network") => handle_mock_network(&hand.hand_id, query),
+        ("POST", "screenshot") => handle_mock_screenshot(&hand.hand_id, body),
         _ => err_json(&SahasraError::Internal(format!(
             "unknown hand route {method} {path}"
         ))),
     }
+}
+
+fn handle_mock_console(hand_id: &HandId, query: &str) -> (u16, String) {
+    let mut level_filter = None;
+    let mut limit = None;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "level" {
+                level_filter = Some(v);
+            } else if k == "limit" {
+                limit = v.parse::<usize>().ok();
+            }
+        }
+    }
+    let all = vec![
+        ConsoleEntry {
+            level: "error".to_owned(),
+            text: "TypeError: failed to fetch".to_owned(),
+            timestamp_ms: 1_700_000_000_001,
+            url: Some("https://example.com/app.js".to_owned()),
+            line: Some(42),
+        },
+        ConsoleEntry {
+            level: "log".to_owned(),
+            text: "boot ok".to_owned(),
+            timestamp_ms: 1_700_000_000_002,
+            url: None,
+            line: None,
+        },
+    ];
+    let total_captured = all.len();
+    let mut entries: Vec<ConsoleEntry> = all
+        .into_iter()
+        .filter(|e| level_filter.is_none_or(|lvl| e.level.eq_ignore_ascii_case(lvl)))
+        .collect();
+    if let Some(lim) = limit {
+        entries.truncate(lim);
+    }
+    let resp = ConsoleLogResponse {
+        hand_id: hand_id.clone(),
+        entries,
+        total_captured,
+    };
+    ok_json(200, &resp)
+}
+
+fn handle_mock_network(hand_id: &HandId, query: &str) -> (u16, String) {
+    let mut status_min = None;
+    let mut failed_only = false;
+    let mut limit = None;
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "status_min" {
+                status_min = v.parse::<u16>().ok();
+            } else if k == "failed_only" {
+                failed_only = v == "true";
+            } else if k == "limit" {
+                limit = v.parse::<usize>().ok();
+            }
+        }
+    }
+    let all = vec![
+        NetworkEntry {
+            request_id: "req-1".to_owned(),
+            method: "GET".to_owned(),
+            url: "https://example.com/".to_owned(),
+            status: Some(200),
+            mime_type: Some("text/html".to_owned()),
+            resource_type: Some("Document".to_owned()),
+            duration_ms: Some(12),
+            failed: false,
+            error_text: None,
+            timestamp_ms: 1_700_000_000_010,
+        },
+        NetworkEntry {
+            request_id: "req-2".to_owned(),
+            method: "POST".to_owned(),
+            url: "https://example.com/api/checkout".to_owned(),
+            status: Some(502),
+            mime_type: Some("application/json".to_owned()),
+            resource_type: Some("Fetch".to_owned()),
+            duration_ms: Some(88),
+            failed: true,
+            error_text: Some("Bad Gateway".to_owned()),
+            timestamp_ms: 1_700_000_000_020,
+        },
+    ];
+    let total_captured = all.len();
+    let mut entries: Vec<NetworkEntry> = all
+        .into_iter()
+        .filter(|e| status_min.is_none_or(|min| e.status.is_some_and(|s| s >= min)))
+        .filter(|e| !failed_only || e.failed)
+        .collect();
+    if let Some(lim) = limit {
+        entries.truncate(lim);
+    }
+    let resp = NetworkLogResponse {
+        hand_id: hand_id.clone(),
+        entries,
+        total_captured,
+    };
+    ok_json(200, &resp)
+}
+
+fn handle_mock_screenshot(hand_id: &HandId, body: &str) -> (u16, String) {
+    let req: ScreenshotRequest = serde_json::from_str(body).unwrap_or_default();
+    let (raw_bytes, mime_type): (&[u8], &str) = if req.format == "jpeg" {
+        (b"\xFF\xD8\xFF\xE0MOCKJPEG", "image/jpeg")
+    } else {
+        (b"\x89PNG\r\n\x1a\nMOCKPNG", "image/png")
+    };
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+    let resp = ScreenshotResponse {
+        hand_id: hand_id.clone(),
+        format: req.format,
+        mime_type: mime_type.to_owned(),
+        width: 1280,
+        height: 720,
+        byte_len: raw_bytes.len(),
+        data_b64,
+    };
+    ok_json(200, &resp)
 }
 
 fn ok_json<T: serde::Serialize>(status: u16, data: &T) -> (u16, String) {
@@ -1039,7 +1170,7 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     assert_eq!(responses[1]["result"], json!({}));
 
     let tools = responses[2]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 24);
+    assert_eq!(tools.len(), 25);
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(tool_names, ALL_TOOL_NAMES);
     for name in MVP_TOOL_NAMES {
@@ -1062,6 +1193,9 @@ async fn mcp_bridge_handles_protocol_all_10_tools_and_client_attribution() {
     }
     for name in WAVE_G_TOOL_NAMES {
         assert!(tool_names.contains(&name), "missing Wave G tool `{name}`");
+    }
+    for name in WAVE_L_TOOL_NAMES {
+        assert!(tool_names.contains(&name), "missing Wave L tool `{name}`");
     }
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
@@ -1418,10 +1552,11 @@ async fn mcp_tools_declare_all_four_boolean_annotations() {
             );
         }
     }
-    assert_eq!(read_only_count, 6);
+    assert_eq!(read_only_count, 7);
 
     let expected = [
         ("hand_list", (true, false, true, false)),
+        ("hand_inspect", (true, false, true, false)),
         ("hand_create", (false, false, false, true)),
         ("hand_act", (false, true, false, true)),
         ("sahasra_system_reload", (false, false, true, false)),
@@ -1637,7 +1772,7 @@ async fn mcp_profile_core_lists_10_tools_and_rejects_non_core_calls() {
 
     assert_eq!(resps.len(), 6);
     let tools = resps[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 11);
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, CORE_TOOL_NAMES);
 
@@ -1682,25 +1817,25 @@ async fn mcp_profile_core_lists_10_tools_and_rejects_non_core_calls() {
 #[test]
 fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
     let full = all_tool_definitions();
-    assert_eq!(full.len(), 24);
+    assert_eq!(full.len(), 25);
     assert_eq!(tool_definitions_for_profile(McpProfile::Full), full);
 
     let full_json = serde_json::to_string(&full).unwrap();
     assert!(
-        full_json.len() < 13_000,
-        "full (24-tool) MCP schema serialized size {} bytes must be < 13,000",
+        full_json.len() < 14_500,
+        "full (25-tool) MCP schema serialized size {} bytes must be < 14,500",
         full_json.len()
     );
 
     let core = tool_definitions_for_profile(McpProfile::Core);
-    assert_eq!(core.len(), 10);
+    assert_eq!(core.len(), 11);
     let core_names: Vec<&str> = core.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(core_names, CORE_TOOL_NAMES);
 
     let core_json = serde_json::to_string(&core).unwrap();
     assert!(
         core_json.len() < 5_500,
-        "core (10-tool) MCP schema serialized size {} bytes must be < 5,500",
+        "core (11-tool) MCP schema serialized size {} bytes must be < 5,500",
         core_json.len()
     );
 
@@ -1725,6 +1860,10 @@ fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
         }
     }
 
+    assert_wave_l_mcp_schema_contracts(&full);
+}
+
+fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let find_tool = |name: &str| {
         full.iter()
             .find(|t| t["name"] == name)
@@ -1735,6 +1874,44 @@ fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
     assert_eq!(snap_props["include_nodes"]["default"], false);
     assert_eq!(snap_props["include_text"]["type"], "boolean");
     assert_eq!(snap_props["include_text"]["default"], false);
+    assert_eq!(snap_props["selector"]["type"], "string");
+
+    let inspect_tool = find_tool("hand_inspect");
+    assert_eq!(
+        inspect_tool["annotations"],
+        json!({
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        })
+    );
+    let inspect_props = &inspect_tool["inputSchema"]["properties"];
+    assert_eq!(
+        inspect_props["kind"]["enum"],
+        json!(["console", "network", "screenshot"])
+    );
+    assert!(
+        inspect_props.get("clear").is_none(),
+        "MCP `hand_inspect` must stay strictly read-only and never expose `clear`"
+    );
+
+    let act_enum = find_tool("hand_act")["inputSchema"]["properties"]["action"]["enum"]
+        .as_array()
+        .unwrap();
+    for verb in [
+        "hover",
+        "select",
+        "scroll",
+        "wait_for_text",
+        "wait_for_url",
+        "wait_for_selector",
+    ] {
+        assert!(
+            act_enum.iter().any(|v| v.as_str() == Some(verb)),
+            "hand_act schema missing action verb `{verb}`"
+        );
+    }
 
     for name in ["hand_navigate", "hand_act", "hand_batch"] {
         let props = &find_tool(name)["inputSchema"]["properties"];
@@ -1747,4 +1924,521 @@ fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
             "`{name}.include_text` must default to false"
         );
     }
+}
+
+async fn run_cli_with_sock(
+    sock: &str,
+    sub_args: &[&str],
+    out_cfg: OutputConfig,
+) -> sahasra_cli::CommandOutcome {
+    let mut full_cmd = vec!["sahasra", "--socket", sock];
+    full_cmd.extend_from_slice(sub_args);
+    let cli = Cli::try_parse_from(full_cmd).unwrap();
+    sahasra_cli::execute(cli, out_cfg).await.unwrap()
+}
+
+#[tokio::test]
+async fn cli_scoped_snapshot_and_rich_act_subcommands_e2e() {
+    let server = MockUdsServer::start("clirichact");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "rich-hand", "default");
+    let sock = server.socket_path().display().to_string();
+    let human = OutputConfig::new(false, false, true);
+
+    let snap_out = run_cli_with_sock(
+        &sock,
+        &["snapshot", "h1", "--selector", "form.checkout"],
+        human,
+    )
+    .await;
+    assert_eq!(snap_out.exit_code, EXIT_OK);
+    assert!(snap_out.stdout.contains("@h1:e1 button \"Submit\""));
+
+    let rich_acts: &[&[&str]] = &[
+        &["act", "h1", "hover", "@h1:e1"],
+        &["act", "h1", "select", "@h1:e2", "EUR"],
+        &["act", "h1", "scroll"],
+        &[
+            "act",
+            "h1",
+            "wait-text",
+            "Success",
+            "--absent",
+            "--timeout-ms",
+            "2500",
+        ],
+        &["act", "h1", "wait-url", "/done", "--timeout-ms", "3000"],
+        &["act", "h1", "wait-selector", ".receipt"],
+    ];
+    for args in rich_acts {
+        assert_eq!(
+            run_cli_with_sock(&sock, args, human).await.exit_code,
+            EXIT_OK
+        );
+    }
+
+    let recorded = server.state.lock().await;
+    let snap_req: SnapshotRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert_eq!(snap_req.selector.as_deref(), Some("form.checkout"));
+
+    let act_kinds: Vec<ActKind> = recorded
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/act")
+        .flat_map(|r| serde_json::from_str::<ActRequest>(&r.body).unwrap().actions)
+        .collect();
+    assert_eq!(
+        act_kinds,
+        vec![
+            ActKind::Hover {
+                handle: "@h1:e1".to_owned(),
+            },
+            ActKind::Select {
+                handle: "@h1:e2".to_owned(),
+                value: "EUR".to_owned(),
+            },
+            ActKind::Scroll {
+                handle: None,
+                delta_x: 0,
+                delta_y: 400,
+            },
+            ActKind::WaitForText {
+                text: "Success".to_owned(),
+                absent: true,
+                timeout_ms: 2_500,
+            },
+            ActKind::WaitForUrl {
+                pattern: "/done".to_owned(),
+                timeout_ms: 3_000,
+            },
+            ActKind::WaitForSelector {
+                selector: ".receipt".to_owned(),
+                timeout_ms: 5_000,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cli_devtools_console_and_network_e2e() {
+    let server = MockUdsServer::start("cliconnet");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "devtools-hand", "default");
+    let sock = server.socket_path().display().to_string();
+    let human = OutputConfig::new(false, false, true);
+
+    let console_out = run_cli_with_sock(
+        &sock,
+        &[
+            "hand", "console", "h1", "--level", "error", "--limit", "5", "--clear",
+        ],
+        human,
+    )
+    .await;
+    assert_eq!(console_out.exit_code, EXIT_OK);
+    assert!(
+        console_out
+            .stdout
+            .contains("[ERROR] TypeError: failed to fetch")
+    );
+    assert!(console_out.stdout.contains("https://example.com/app.js:42"));
+
+    let net_out = run_cli_with_sock(
+        &sock,
+        &[
+            "hand",
+            "network",
+            "h1",
+            "--status-min",
+            "400",
+            "--url-contains",
+            "/api/",
+            "--failed-only",
+            "--limit",
+            "10",
+            "--clear",
+        ],
+        human,
+    )
+    .await;
+    assert_eq!(net_out.exit_code, EXIT_OK);
+    assert!(net_out.stdout.contains("502"));
+    assert!(net_out.stdout.contains("https://example.com/api/checkout"));
+    assert!(net_out.stdout.contains("[FAILED: Bad Gateway]"));
+
+    let recorded = server.state.lock().await;
+    assert!(recorded.requests.iter().any(|r| {
+        r.method == "GET" && r.target == "/v1/hands/h1/console?level=error&limit=5&clear=true"
+    }));
+    assert!(recorded.requests.iter().any(|r| {
+        r.method == "GET"
+            && r.target
+                == "/v1/hands/h1/network?status_min=400&url_contains=%2Fapi%2F&failed_only=true&limit=10&clear=true"
+    }));
+}
+
+#[tokio::test]
+async fn cli_devtools_screenshot_out_file_and_metadata_e2e() {
+    let server = MockUdsServer::start("clishot");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "shot-hand", "default");
+    let sock = server.socket_path().display().to_string();
+    let human = OutputConfig::new(false, false, true);
+    let json_cfg = OutputConfig::new(true, false, true);
+
+    let out_file = server.dir_path().join("captures/shot.png");
+    let out_file_str = out_file.display().to_string();
+    let shot_out = run_cli_with_sock(
+        &sock,
+        &[
+            "hand",
+            "screenshot",
+            "h1",
+            "--out",
+            &out_file_str,
+            "--full-page",
+            "--format",
+            "png",
+            "--selector",
+            "#app",
+        ],
+        human,
+    )
+    .await;
+    assert_eq!(shot_out.exit_code, EXIT_OK);
+    let expected_png = b"\x89PNG\r\n\x1a\nMOCKPNG";
+    assert_eq!(
+        shot_out.stdout,
+        format!(
+            "Saved screenshot to {out_file_str} (1280x720, {} bytes)",
+            expected_png.len()
+        )
+    );
+    assert_eq!(std::fs::read(&out_file).unwrap(), expected_png);
+
+    let shot_meta = run_cli_with_sock(&sock, &["screenshot", "h1"], human).await;
+    assert!(shot_meta.stdout.contains("screenshot for hand h1"));
+    assert!(shot_meta.stdout.contains("1280x720"));
+
+    let shot_json = run_cli_with_sock(
+        &sock,
+        &[
+            "--json",
+            "hand",
+            "screenshot",
+            "h1",
+            "--format",
+            "jpeg",
+            "--quality",
+            "80",
+        ],
+        json_cfg,
+    )
+    .await;
+    let shot_env: Value = serde_json::from_str(&shot_json.stdout).unwrap();
+    assert_eq!(shot_env["ok"], true);
+    assert_eq!(shot_env["data"]["format"], "jpeg");
+    assert_eq!(shot_env["data"]["mime_type"], "image/jpeg");
+}
+
+#[tokio::test]
+async fn mcp_hand_inspect_console_network_screenshot_multimodal_and_read_only() {
+    let server = MockUdsServer::start("mcpinspect");
+    {
+        let mut st = server.state.lock().await;
+        st.insert_seed_hand("h1", "inspect-hand", "default");
+        st.insert_seed_hand("h2", "blocked-hand", "secret");
+    }
+    let client = server.client();
+
+    let cfg = McpConfig {
+        enclave_allow: vec!["default".to_owned()],
+        read_only: true,
+        client_name: Some("inspect-agent".to_owned()),
+        profile: McpProfile::Core,
+    };
+    let resps = run_mcp_session(&build_hand_inspect_mcp_frames(), cfg, &client).await;
+    assert_eq!(resps.len(), 5);
+
+    assert_eq!(resps[0]["result"]["isError"], false);
+    let console_val: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(console_val["hand_id"], "h1");
+    assert_eq!(console_val["entries"][0]["level"], "error");
+
+    assert_eq!(resps[1]["result"]["isError"], false);
+    let net_val: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(net_val["hand_id"], "h1");
+    assert_eq!(net_val["entries"][0]["status"], 502);
+
+    assert_eq!(resps[2]["result"]["isError"], false);
+    let content = resps[2]["result"]["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2);
+    assert_eq!(content[0]["type"], "image");
+    assert_eq!(content[0]["mimeType"], "image/jpeg");
+    let expected_jpeg = b"\xFF\xD8\xFF\xE0MOCKJPEG";
+    assert_eq!(
+        content[0]["data"],
+        base64::engine::general_purpose::STANDARD.encode(expected_jpeg)
+    );
+    let meta: Value = serde_json::from_str(content[1]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        meta,
+        json!({
+            "hand_id": "h1",
+            "format": "jpeg",
+            "width": 1280,
+            "height": 720,
+            "byte_len": expected_jpeg.len()
+        })
+    );
+
+    assert_eq!(resps[3]["result"]["isError"], true);
+    let clear_err: Value =
+        serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clear_err["code"], "INVALID_PARAMS");
+
+    assert_eq!(resps[4]["result"]["isError"], true);
+    let enclave_err: Value =
+        serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(enclave_err["code"], "POLICY_FORBIDDEN");
+
+    let recorded = server.state.lock().await;
+    assert!(
+        recorded.requests.iter().any(|r| {
+            r.method == "GET" && r.target == "/v1/hands/h1/console?level=error&limit=5"
+        })
+    );
+    assert!(recorded.requests.iter().any(|r| {
+        r.method == "GET"
+            && r.target
+                == "/v1/hands/h1/network?status_min=400&url_contains=%2Fapi%2F&failed_only=true&limit=10"
+    }));
+    let shot_req: ScreenshotRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/screenshot")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(shot_req.full_page);
+    assert_eq!(shot_req.format, "jpeg");
+    assert_eq!(shot_req.quality, Some(85));
+    assert_eq!(shot_req.selector.as_deref(), Some("#hero"));
+}
+
+fn build_hand_inspect_mcp_frames() -> Vec<Value> {
+    vec![
+        mcp_call(
+            1,
+            "hand_inspect",
+            &json!({ "hand_id": "h1", "kind": "console", "level": "error", "limit": 5 }),
+        ),
+        mcp_call(
+            2,
+            "hand_inspect",
+            &json!({
+                "hand_id": "h1",
+                "kind": "network",
+                "status_min": 400,
+                "url_contains": "/api/",
+                "failed_only": true,
+                "limit": 10
+            }),
+        ),
+        mcp_call(
+            3,
+            "hand_inspect",
+            &json!({
+                "hand_id": "h1",
+                "kind": "screenshot",
+                "full_page": true,
+                "format": "jpeg",
+                "quality": 85,
+                "selector": "#hero"
+            }),
+        ),
+        mcp_call(
+            4,
+            "hand_inspect",
+            &json!({ "hand_id": "h1", "kind": "console", "clear": true }),
+        ),
+        mcp_call(
+            5,
+            "hand_inspect",
+            &json!({ "hand_id": "h2", "kind": "console" }),
+        ),
+    ]
+}
+
+fn build_rich_act_mcp_frames() -> Vec<Value> {
+    vec![
+        mcp_call(
+            1,
+            "hand_snapshot",
+            &json!({ "hand_id": "h1", "selector": "#main" }),
+        ),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "hover", "ref": "@h1:e1" }),
+        ),
+        mcp_call(
+            3,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "select", "ref": "@h1:e2", "value": "USD" }),
+        ),
+        mcp_call(
+            4,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "scroll", "delta_x": 10, "delta_y": 500 }),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "wait_for_text", "text": "Loaded", "absent": false, "timeout_ms": 4000 }),
+        ),
+        mcp_call(
+            6,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "wait_for_url", "pattern": "/dashboard", "timeout_ms": 6000 }),
+        ),
+        mcp_call(
+            7,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "wait_for_selector", "selector": ".ready" }),
+        ),
+        mcp_call(
+            8,
+            "hand_batch",
+            &json!({
+                "hand_id": "h1",
+                "steps": [
+                    { "action": "hover", "handle": "@h1:e3" },
+                    { "action": "select", "handle": "@h1:e4", "text": "Premium" },
+                    { "action": "scroll", "ref": "@h1:e5", "dx": -20, "dy": 300 },
+                    { "action": "wait_text", "text": "Spinner", "absent": true },
+                    { "action": "wait_url", "url": "/checkout" },
+                    { "action": "wait_selector", "selector": "#pay-btn", "timeout_ms": 2000 }
+                ]
+            }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() {
+    let server = MockUdsServer::start("mcprichact");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "rich-hand", "default");
+    let client = server.client();
+
+    let resps = run_mcp_session(&build_rich_act_mcp_frames(), McpConfig::default(), &client).await;
+    assert_eq!(resps.len(), 8);
+    for resp in &resps {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected MCP tool error: {resp}"
+        );
+    }
+
+    let recorded = server.state.lock().await;
+    let snap_req: SnapshotRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert_eq!(snap_req.selector.as_deref(), Some("#main"));
+
+    let act_actions: Vec<ActKind> = recorded
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/act")
+        .flat_map(|r| serde_json::from_str::<ActRequest>(&r.body).unwrap().actions)
+        .collect();
+    assert_eq!(
+        act_actions,
+        vec![
+            ActKind::Hover {
+                handle: "@h1:e1".to_owned(),
+            },
+            ActKind::Select {
+                handle: "@h1:e2".to_owned(),
+                value: "USD".to_owned(),
+            },
+            ActKind::Scroll {
+                handle: None,
+                delta_x: 10,
+                delta_y: 500,
+            },
+            ActKind::WaitForText {
+                text: "Loaded".to_owned(),
+                absent: false,
+                timeout_ms: 4_000,
+            },
+            ActKind::WaitForUrl {
+                pattern: "/dashboard".to_owned(),
+                timeout_ms: 6_000,
+            },
+            ActKind::WaitForSelector {
+                selector: ".ready".to_owned(),
+                timeout_ms: 5_000,
+            },
+        ]
+    );
+
+    let batch_actions: Vec<ActKind> = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/batch")
+        .map(|r| serde_json::from_str::<ActRequest>(&r.body).unwrap().actions)
+        .unwrap();
+    assert_eq!(
+        batch_actions,
+        vec![
+            ActKind::Hover {
+                handle: "@h1:e3".to_owned(),
+            },
+            ActKind::Select {
+                handle: "@h1:e4".to_owned(),
+                value: "Premium".to_owned(),
+            },
+            ActKind::Scroll {
+                handle: Some("@h1:e5".to_owned()),
+                delta_x: -20,
+                delta_y: 300,
+            },
+            ActKind::WaitForText {
+                text: "Spinner".to_owned(),
+                absent: true,
+                timeout_ms: 5_000,
+            },
+            ActKind::WaitForUrl {
+                pattern: "/checkout".to_owned(),
+                timeout_ms: 5_000,
+            },
+            ActKind::WaitForSelector {
+                selector: "#pay-btn".to_owned(),
+                timeout_ms: 2_000,
+            },
+        ]
+    );
 }

@@ -1,5 +1,5 @@
-//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 24 Sahasra MCP tools
-//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools + 2 Wave F script engine tools + 1 Wave G Zero-Browser Recorder tool).
+//! Standard JSON-RPC 2.0 `stdio` MCP bridge exposing the 25 Sahasra MCP tools
+//! (10 MVP tools + 4 Phase 4–6 lifecycle and DAG orchestration tools + 5 Phase 7 ecosystem & schedule tools + 2 Wave E OTA/hot-reload system tools + 2 Wave F script engine tools + 1 Wave G Zero-Browser Recorder tool + 1 Wave L unified read-only DevTools inspection tool).
 //!
 //! `stdout` is strictly reserved for newline-delimited JSON-RPC 2.0 frames; all diagnostics emit
 //! via `tracing` to `stderr`.
@@ -8,8 +8,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sahasra_core::{
-    ActKind, ActRequest, CreateHandRequest, EngineMode, ErrorCode, HandState, InteractionMode,
-    SnapshotMode, SnapshotRequest, SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
+    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
+    InteractionMode, NetworkQuery, ScreenshotRequest, SnapshotMode, SnapshotRequest,
+    SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -70,12 +71,16 @@ pub const WAVE_F_TOOL_NAMES: [&str; 2] = ["sahasra_script_run", "sahasra_script_
 /// Canonical names of the 1 Wave G Zero-Browser Recorder MCP tool.
 pub const WAVE_G_TOOL_NAMES: [&str; 1] = ["sahasra_script_record"];
 
-/// Canonical names of the 10 core browser-Hand MCP tools exposed by `--profile core`.
-pub const CORE_TOOL_NAMES: [&str; 10] = [
+/// Canonical names of the 1 Wave L DevTools Inspection MCP tool.
+pub const WAVE_L_TOOL_NAMES: [&str; 1] = ["hand_inspect"];
+
+/// Canonical names of the 11 core browser-Hand MCP tools exposed by `--profile core`.
+pub const CORE_TOOL_NAMES: [&str; 11] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
     "hand_snapshot",
+    "hand_inspect",
     "hand_act",
     "hand_batch",
     "hand_hibernate",
@@ -84,9 +89,9 @@ pub const CORE_TOOL_NAMES: [&str; 10] = [
     "hand_close",
 ];
 
-/// Canonical names of all 24 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G).
-pub const ALL_TOOL_NAMES: [&str; 24] = [
+/// Canonical names of all 25 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G + 1 Wave L).
+pub const ALL_TOOL_NAMES: [&str; 25] = [
     "hand_create",
     "hand_list",
     "hand_navigate",
@@ -111,6 +116,7 @@ pub const ALL_TOOL_NAMES: [&str; 24] = [
     "sahasra_script_run",
     "sahasra_script_manage",
     "sahasra_script_record",
+    "hand_inspect",
 ];
 
 /// Configuration controlling MCP bridge policy boundaries and client attribution.
@@ -118,12 +124,13 @@ pub const ALL_TOOL_NAMES: [&str; 24] = [
 pub struct McpConfig {
     /// Optional non-empty allowlist of Enclaves accessible in this MCP session.
     pub enclave_allow: Vec<String>,
-    /// When `true`, only read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`,
-    /// `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`) may run.
+    /// When `true`, only read-only tools (`hand_list`, `hand_snapshot`, `hand_inspect`,
+    /// `swarm_status`, `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`)
+    /// may run.
     pub read_only: bool,
     /// Optional explicit client label overriding `initialize.params.clientInfo.name`.
     pub client_name: Option<String>,
-    /// Tool exposure profile (`full` = all 24 tools; `core` = 10 browser-Hand tools).
+    /// Tool exposure profile (`full` = all 25 tools; `core` = 11 browser-Hand tools).
     pub profile: McpProfile,
 }
 
@@ -147,6 +154,7 @@ impl McpConfig {
             tool_name,
             "hand_list"
                 | "hand_snapshot"
+                | "hand_inspect"
                 | "swarm_status"
                 | "sahasra_engines_matrix"
                 | "sahasra_audit_export"
@@ -294,6 +302,11 @@ struct McpToolErrorPayload {
     suggested_action: String,
 }
 
+enum McpToolOutput {
+    Json(Value),
+    Content(Vec<Value>),
+}
+
 async fn handle_raw_frame(
     raw: &str,
     config: &McpConfig,
@@ -412,50 +425,64 @@ async fn handle_tools_call(
             hand_id,
             snapshot_rev: None,
             suggested_action:
-                "Restart `sahasra mcp` without `--read-only` or use read-only tools (`hand_list`, `hand_snapshot`, `swarm_status`, `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`)."
+                "Restart `sahasra mcp` without `--read-only` or use read-only tools (`hand_list`, `hand_snapshot`, `hand_inspect`, `swarm_status`, `sahasra_engines_matrix`, `sahasra_audit_export`, `sahasra_fleet_status`)."
                     .to_owned(),
         };
         return jsonrpc_ok(id, &tool_error_result(&payload));
     }
 
-    let outcome = match tool_name {
-        "hand_create" => call_hand_create(&args, config, client).await,
-        "hand_list" => call_hand_list(&args, config, client).await,
-        "hand_navigate" => call_hand_navigate(&args, config, client).await,
-        "hand_snapshot" => call_hand_snapshot(&args, config, client).await,
-        "hand_act" => call_hand_act(&args, config, client).await,
-        "hand_batch" => call_hand_batch(&args, config, client).await,
-        "swarm_run" => call_swarm_run(&args, config, client).await,
-        "swarm_status" => call_swarm_status(&args, client).await,
-        "hand_request_takeover" => call_hand_request_takeover(&args, config, client).await,
-        "hand_close" => call_hand_close(&args, config, client).await,
-        "hand_hibernate" => call_hand_hibernate(&args, config, client).await,
-        "hand_migrate" => call_hand_migrate(&args, config, client).await,
-        "dag_run" => call_dag_run(&args, config, client).await,
-        "dag_approve" => call_dag_approve(&args, client).await,
-        "sahasra_engines_matrix" => call_sahasra_engines_matrix(client).await,
-        "sahasra_audit_export" => call_sahasra_audit_export(&args, config, client).await,
-        "sahasra_api_invoke" => call_sahasra_api_invoke(&args, config, client).await,
-        "sahasra_fleet_status" => call_sahasra_fleet_status(client).await,
-        "sahasra_schedule_watch" => call_sahasra_schedule_watch(&args, config, client).await,
-        "sahasra_system_update" => call_sahasra_system_update(&args, client).await,
-        "sahasra_system_reload" => call_sahasra_system_reload(&args, client).await,
-        "sahasra_script_run" => call_sahasra_script_run(&args, config, client).await,
-        "sahasra_script_manage" => call_sahasra_script_manage(&args, client).await,
-        "sahasra_script_record" => call_sahasra_script_record(&args, config, client).await,
-        _ => Err(McpToolErrorPayload {
-            code: "INVALID_PARAMS".to_owned(),
-            message: format!("unknown tool `{tool_name}`"),
-            hand_id: None,
-            snapshot_rev: None,
-            suggested_action: "Call `tools/list` to inspect available tools.".to_owned(),
-        }),
-    };
-
+    let outcome = dispatch_mcp_tool(tool_name, &args, config, client).await;
     match outcome {
-        Ok(value) => jsonrpc_ok(id, &tool_ok_result(&value)),
+        Ok(output) => jsonrpc_ok(id, &tool_output_ok_result(&output)),
         Err(err_payload) => jsonrpc_ok(id, &tool_error_result(&err_payload)),
     }
+}
+
+async fn dispatch_mcp_tool(
+    tool_name: &str,
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    if tool_name == "hand_inspect" {
+        return call_hand_inspect(args, config, client).await;
+    }
+    let json_val = match tool_name {
+        "hand_create" => call_hand_create(args, config, client).await?,
+        "hand_list" => call_hand_list(args, config, client).await?,
+        "hand_navigate" => call_hand_navigate(args, config, client).await?,
+        "hand_snapshot" => call_hand_snapshot(args, config, client).await?,
+        "hand_act" => call_hand_act(args, config, client).await?,
+        "hand_batch" => call_hand_batch(args, config, client).await?,
+        "swarm_run" => call_swarm_run(args, config, client).await?,
+        "swarm_status" => call_swarm_status(args, client).await?,
+        "hand_request_takeover" => call_hand_request_takeover(args, config, client).await?,
+        "hand_close" => call_hand_close(args, config, client).await?,
+        "hand_hibernate" => call_hand_hibernate(args, config, client).await?,
+        "hand_migrate" => call_hand_migrate(args, config, client).await?,
+        "dag_run" => call_dag_run(args, config, client).await?,
+        "dag_approve" => call_dag_approve(args, client).await?,
+        "sahasra_engines_matrix" => call_sahasra_engines_matrix(client).await?,
+        "sahasra_audit_export" => call_sahasra_audit_export(args, config, client).await?,
+        "sahasra_api_invoke" => call_sahasra_api_invoke(args, config, client).await?,
+        "sahasra_fleet_status" => call_sahasra_fleet_status(client).await?,
+        "sahasra_schedule_watch" => call_sahasra_schedule_watch(args, config, client).await?,
+        "sahasra_system_update" => call_sahasra_system_update(args, client).await?,
+        "sahasra_system_reload" => call_sahasra_system_reload(args, client).await?,
+        "sahasra_script_run" => call_sahasra_script_run(args, config, client).await?,
+        "sahasra_script_manage" => call_sahasra_script_manage(args, client).await?,
+        "sahasra_script_record" => call_sahasra_script_record(args, config, client).await?,
+        _ => {
+            return Err(McpToolErrorPayload {
+                code: "INVALID_PARAMS".to_owned(),
+                message: format!("unknown tool `{tool_name}`"),
+                hand_id: None,
+                snapshot_rev: None,
+                suggested_action: "Call `tools/list` to inspect available tools.".to_owned(),
+            });
+        }
+    };
+    Ok(McpToolOutput::Json(json_val))
 }
 
 async fn ensure_hand_enclave_allowed(
@@ -712,13 +739,14 @@ async fn call_hand_snapshot(
         .get("include_nodes")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let selector = parse_optional_trimmed_str(args, "selector", Some(hand_id))?;
 
     let req = SnapshotRequest {
         mode,
         since_rev,
         max_nodes,
         include_text,
-        selector: None,
+        selector,
     };
     let snap = client
         .snapshot_hand(hand_id, &req)
@@ -743,6 +771,172 @@ async fn call_hand_snapshot(
         obj.insert("removed_handles".to_owned(), json!(snap.removed_handles));
     }
     Ok(out)
+}
+
+async fn call_hand_inspect(
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    let raw_hand_id = required_str(args, "hand_id", None)?;
+    let hand_id = validate_hand_path_segment(raw_hand_id)
+        .map_err(|err| invalid_arg_error(&err.to_string(), Some(raw_hand_id)))?;
+    let kind = required_str(args, "kind", Some(hand_id))?
+        .trim()
+        .to_ascii_lowercase();
+
+    if parse_optional_bool(args, "clear")? == Some(true) {
+        return Err(invalid_arg_error(
+            "`hand_inspect` is strictly read-only and does not support `clear`",
+            Some(hand_id),
+        ));
+    }
+
+    match kind.as_str() {
+        "console" => call_hand_inspect_console(hand_id, args, config, client).await,
+        "network" => call_hand_inspect_network(hand_id, args, config, client).await,
+        "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
+        other => Err(invalid_arg_error(
+            &format!("invalid `kind` `{other}`; expected `console`, `network`, or `screenshot`"),
+            Some(hand_id),
+        )),
+    }
+}
+
+async fn call_hand_inspect_console(
+    hand_id: &str,
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    let level = parse_optional_trimmed_str(args, "level", Some(hand_id))?;
+    let limit = parse_optional_positive_usize(args, "limit", Some(hand_id))?;
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    let query = ConsoleQuery {
+        level,
+        limit,
+        clear: false,
+    };
+    let resp = client
+        .console_logs(hand_id, &query)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    serde_json::to_value(resp)
+        .map(McpToolOutput::Json)
+        .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+}
+
+async fn call_hand_inspect_network(
+    hand_id: &str,
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    let status_min = parse_optional_http_status(args, "status_min")?;
+    let url_contains = parse_optional_trimmed_str(args, "url_contains", Some(hand_id))?;
+    let failed_only = parse_optional_bool(args, "failed_only")?.unwrap_or(false);
+    let limit = parse_optional_positive_usize(args, "limit", Some(hand_id))?;
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    let query = NetworkQuery {
+        status_min,
+        url_contains,
+        failed_only,
+        limit,
+        clear: false,
+    };
+    let resp = client
+        .network_logs(hand_id, &query)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    serde_json::to_value(resp)
+        .map(McpToolOutput::Json)
+        .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+}
+
+async fn call_hand_inspect_screenshot(
+    hand_id: &str,
+    args: &Value,
+    config: &McpConfig,
+    client: &DaemonClient,
+) -> Result<McpToolOutput, McpToolErrorPayload> {
+    let full_page = parse_optional_bool(args, "full_page")?.unwrap_or(false);
+    let format = parse_screenshot_format(args, Some(hand_id))?;
+    let quality = parse_screenshot_quality(args, Some(hand_id))?;
+    let selector = parse_optional_trimmed_str(args, "selector", Some(hand_id))?;
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    let req = ScreenshotRequest {
+        full_page,
+        format,
+        quality,
+        selector,
+    };
+    let resp = client
+        .capture_screenshot(hand_id, &req)
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let meta = json!({
+        "hand_id": resp.hand_id,
+        "format": resp.format,
+        "width": resp.width,
+        "height": resp.height,
+        "byte_len": resp.byte_len
+    });
+    let meta_text = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".to_owned());
+    Ok(McpToolOutput::Content(vec![
+        json!({
+            "type": "image",
+            "data": resp.data_b64,
+            "mimeType": resp.mime_type
+        }),
+        json!({
+            "type": "text",
+            "text": meta_text
+        }),
+    ]))
+}
+
+fn parse_screenshot_format(
+    args: &Value,
+    hand_id: Option<&str>,
+) -> Result<String, McpToolErrorPayload> {
+    match args.get("format") {
+        None | Some(Value::Null) => Ok("png".to_owned()),
+        Some(raw) => {
+            let Some(s) = raw.as_str() else {
+                return Err(invalid_arg_error(
+                    "`format` must be `png` or `jpeg`",
+                    hand_id,
+                ));
+            };
+            match s.trim().to_ascii_lowercase().as_str() {
+                "png" => Ok("png".to_owned()),
+                "jpeg" => Ok("jpeg".to_owned()),
+                other => Err(invalid_arg_error(
+                    &format!("invalid screenshot `format` `{other}`; expected `png` or `jpeg`"),
+                    hand_id,
+                )),
+            }
+        }
+    }
+}
+
+fn parse_screenshot_quality(
+    args: &Value,
+    hand_id: Option<&str>,
+) -> Result<Option<u8>, McpToolErrorPayload> {
+    match args.get("quality") {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| u8::try_from(v).ok())
+                .filter(|&q| (1..=100).contains(&q))
+                .ok_or_else(|| {
+                    invalid_arg_error("`quality` must be an integer between 1 and 100", hand_id)
+                })?;
+            Ok(Some(parsed))
+        }
+    }
 }
 
 async fn call_hand_act(
@@ -2364,12 +2558,155 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
             let expression = required_str(val, "expression", hand_id)?.to_owned();
             Ok(ActKind::Eval { expression })
         }
+        "hover" => Ok(ActKind::Hover {
+            handle: required_action_handle(val, "`hover`", hand_id)?,
+        }),
+        "select" => {
+            let handle = required_action_handle(val, "`select`", hand_id)?;
+            let value = val
+                .get("value")
+                .or_else(|| val.get("text"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| invalid_arg_error("`select` requires `value` or `text`", hand_id))?
+                .to_owned();
+            Ok(ActKind::Select { handle, value })
+        }
+        "scroll" => parse_mcp_scroll_action(val, hand_id),
+        "wait_for_text" | "wait_text" | "wait_for_url" | "wait_url" | "wait_for_selector"
+        | "wait_selector" => parse_mcp_wait_action(action, val, hand_id),
         other => Err(invalid_arg_error(
             &format!(
-                "unsupported action `{other}`; expected click|type|fill|key|press|wait|eval|navigate"
+                "unsupported action `{other}`; expected click|type|fill|key|press|hover|select|scroll|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
             ),
             hand_id,
         )),
+    }
+}
+
+fn required_action_handle(
+    val: &Value,
+    action_label: &str,
+    hand_id: Option<&str>,
+) -> Result<String, McpToolErrorPayload> {
+    val.get("ref")
+        .or_else(|| val.get("handle"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            invalid_arg_error(
+                &format!("{action_label} requires `ref` or `handle`"),
+                hand_id,
+            )
+        })
+}
+
+fn parse_mcp_scroll_action(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let handle = match val.get("ref").or_else(|| val.get("handle")) {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let Some(s) = raw.as_str() else {
+                return Err(invalid_arg_error(
+                    "`scroll` `ref`/`handle` must be a string",
+                    hand_id,
+                ));
+            };
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    };
+    let horizontal_raw = val.get("delta_x").or_else(|| val.get("dx"));
+    let vertical_raw = val.get("delta_y").or_else(|| val.get("dy"));
+    let horizontal_set = horizontal_raw.is_some_and(|v| !v.is_null());
+    let vertical_set = vertical_raw.is_some_and(|v| !v.is_null());
+    let delta_x = parse_optional_i32(horizontal_raw, "delta_x", hand_id)?.unwrap_or(0);
+    let mut delta_y = parse_optional_i32(vertical_raw, "delta_y", hand_id)?.unwrap_or(0);
+    if !horizontal_set && !vertical_set && handle.is_none() {
+        delta_y = 400;
+    }
+    Ok(ActKind::Scroll {
+        handle,
+        delta_x,
+        delta_y,
+    })
+}
+
+fn parse_mcp_wait_action(
+    action: &str,
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let timeout_ms = parse_optional_wait_timeout_ms(val, hand_id)?;
+    match action {
+        "wait_for_text" | "wait_text" => {
+            let text = required_str(val, "text", hand_id)?.to_owned();
+            let absent = parse_optional_bool(val, "absent")?.unwrap_or(false);
+            Ok(ActKind::WaitForText {
+                text,
+                absent,
+                timeout_ms,
+            })
+        }
+        "wait_for_url" | "wait_url" => {
+            let pattern = val
+                .get("pattern")
+                .or_else(|| val.get("url"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    invalid_arg_error("`wait_for_url` requires `pattern` or `url`", hand_id)
+                })?
+                .to_owned();
+            Ok(ActKind::WaitForUrl {
+                pattern,
+                timeout_ms,
+            })
+        }
+        _ => {
+            let selector = required_str(val, "selector", hand_id)?.to_owned();
+            Ok(ActKind::WaitForSelector {
+                selector,
+                timeout_ms,
+            })
+        }
+    }
+}
+
+fn parse_optional_i32(
+    raw: Option<&Value>,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<i32>, McpToolErrorPayload> {
+    match raw {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_i64()
+            .and_then(|n| i32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                invalid_arg_error(&format!("`{field}` must be a 32-bit integer"), hand_id)
+            }),
+    }
+}
+
+fn parse_optional_wait_timeout_ms(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<u64, McpToolErrorPayload> {
+    match val.get("timeout_ms").or_else(|| val.get("ms")) {
+        None | Some(Value::Null) => Ok(5_000),
+        Some(raw) => raw.as_u64().ok_or_else(|| {
+            invalid_arg_error("`timeout_ms` must be a non-negative integer", hand_id)
+        }),
     }
 }
 
@@ -2524,6 +2861,16 @@ fn cli_error_to_mcp(err: &CliError, hand_id: Option<&str>) -> McpToolErrorPayloa
     }
 }
 
+fn tool_output_ok_result(output: &McpToolOutput) -> Value {
+    match output {
+        McpToolOutput::Json(value) => tool_ok_result(value),
+        McpToolOutput::Content(content) => json!({
+            "content": content,
+            "isError": false
+        }),
+    }
+}
+
 fn tool_ok_result(value: &Value) -> Value {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     json!({
@@ -2578,8 +2925,8 @@ pub fn mvp_tool_definitions() -> Vec<Value> {
     defs
 }
 
-/// Returns the JSON Schema definitions for all 24 Sahasra MCP tools
-/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G).
+/// Returns the JSON Schema definitions for all 25 Sahasra MCP tools
+/// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G + 1 Wave L).
 pub fn all_tool_definitions() -> Vec<Value> {
     let mut defs = mvp_tool_definitions();
     defs.extend(phase456_tool_definitions());
@@ -2587,6 +2934,7 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs.extend(wave_e_tool_definitions());
     defs.extend(wave_f_tool_definitions());
     defs.extend(wave_g_tool_definitions());
+    defs.extend(wave_l_tool_definitions());
     defs
 }
 
@@ -2606,6 +2954,36 @@ pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
                 .collect()
         }
     }
+}
+
+fn wave_l_tool_definitions() -> Vec<Value> {
+    vec![json!({
+        "name": "hand_inspect",
+        "description": "Inspect console/network/screenshot",
+        "annotations": {
+            "readOnlyHint": true,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": { "type": "string" },
+                "kind": { "type": "string", "enum": ["console", "network", "screenshot"] },
+                "level": { "type": "string" },
+                "status_min": { "type": "integer" },
+                "url_contains": { "type": "string" },
+                "failed_only": { "type": "boolean" },
+                "limit": { "type": "integer" },
+                "full_page": { "type": "boolean" },
+                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "quality": { "type": "integer" },
+                "selector": { "type": "string" }
+            },
+            "required": ["hand_id", "kind"]
+        }
+    })]
 }
 
 fn wave_g_tool_definitions() -> Vec<Value> {
@@ -3080,13 +3458,14 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "hand_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["full", "diff"], "default": "full" },
-                    "since_rev": { "type": "integer", "minimum": 0 },
-                    "max_nodes": { "type": "integer", "minimum": 1 },
+                    "since_rev": { "type": "integer" },
+                    "max_nodes": { "type": "integer" },
                     "include_text": { "type": "boolean", "default": false },
+                    "selector": { "type": "string" },
                     "include_nodes": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Include structured nodes[] JSON array"
+                        "description": "Include nodes[]"
                     }
                 },
                 "required": ["hand_id"]
@@ -3099,7 +3478,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on @hN:eM handle",
+        "description": "Act on Hand",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3110,16 +3489,40 @@ fn hand_act_tool_definition() -> Value {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "action": { "type": "string", "enum": ["click", "type", "fill", "key", "press", "wait", "eval", "navigate"] },
+                "action": {
+                    "type": "string",
+                    "enum": [
+                        "click",
+                        "type",
+                        "fill",
+                        "key",
+                        "press",
+                        "hover",
+                        "select",
+                        "scroll",
+                        "wait",
+                        "wait_for_text",
+                        "wait_for_url",
+                        "wait_for_selector",
+                        "eval",
+                        "navigate"
+                    ]
+                },
                 "ref": { "type": "string" },
                 "text": { "type": "string" },
                 "value": { "type": "string" },
-                "submit": { "type": "boolean", "default": false },
+                "submit": { "type": "boolean" },
                 "key": { "type": "string" },
-                "ms": { "type": "integer", "minimum": 0 },
+                "delta_x": { "type": "integer" },
+                "delta_y": { "type": "integer" },
+                "pattern": { "type": "string" },
+                "selector": { "type": "string" },
+                "absent": { "type": "boolean" },
+                "ms": { "type": "integer" },
+                "timeout_ms": { "type": "integer" },
                 "expression": { "type": "string" },
-                "expected_rev": { "type": "integer", "minimum": 0 },
-                "return_diff": { "type": "boolean", "default": false },
+                "expected_rev": { "type": "integer" },
+                "return_diff": { "type": "boolean" },
                 "include_text": { "type": "boolean", "default": false }
             },
             "required": ["hand_id", "action"]
@@ -3131,7 +3534,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Batch actions in one RTT",
+            "description": "Batch: click/type/hover/select/scroll/wait_for_*",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3142,8 +3545,8 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "expected_rev": { "type": "integer", "minimum": 0 },
-                    "return_diff": { "type": "boolean", "default": false },
+                    "expected_rev": { "type": "integer" },
+                    "return_diff": { "type": "boolean" },
                     "include_text": { "type": "boolean", "default": false },
                     "steps": { "type": "array", "minItems": 1, "items": { "type": "object" } }
                 },

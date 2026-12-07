@@ -12,11 +12,12 @@ use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
-    CloudNodeSpec, CommercialFeature, CreateHandRequest, Edition, EnclaveConfig, EnclavePolicyMode,
-    EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot, HandId, HandState, HandSummary,
-    HealthResponse, InteractionMode, IsolationLevel, LicenseStatusResponse, OverflowMode, RbacRole,
-    RoutingMode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
-    TakeoverRequest,
+    CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
+    EnclaveConfig, EnclavePolicyMode, EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot,
+    HandId, HandState, HandSummary, HealthResponse, InteractionMode, IsolationLevel,
+    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, RbacRole, RoutingMode,
+    ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
+    SwarmRunStatus, TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -2271,6 +2272,37 @@ impl DaemonClient {
         self.post(&path, req).await
     }
 
+    /// `GET /v1/hands/{id}/console`
+    pub async fn console_logs(
+        &self,
+        hand_id: &str,
+        query: &ConsoleQuery,
+    ) -> Result<ConsoleLogResponse, CliError> {
+        let path = console_logs_path(hand_id, query)?;
+        self.get(&path).await
+    }
+
+    /// `GET /v1/hands/{id}/network`
+    pub async fn network_logs(
+        &self,
+        hand_id: &str,
+        query: &NetworkQuery,
+    ) -> Result<NetworkLogResponse, CliError> {
+        let path = network_logs_path(hand_id, query)?;
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/{id}/screenshot`
+    pub async fn capture_screenshot(
+        &self,
+        hand_id: &str,
+        req: &ScreenshotRequest,
+    ) -> Result<ScreenshotResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand_id)?;
+        let path = format!("/v1/hands/{}/screenshot", encode_uri_component(valid_hand));
+        self.post(&path, req).await
+    }
+
     async fn get<Resp: DeserializeOwned>(&self, path: &str) -> Result<Resp, CliError> {
         self.request::<(), Resp>(Method::GET, path, None).await
     }
@@ -2529,6 +2561,64 @@ fn audit_export_path(format: &str, enclave: Option<&str>, limit: Option<usize>) 
         let _ = write!(path, "&limit={limit_val}");
     }
     path
+}
+
+fn console_logs_path(hand_id: &str, query: &ConsoleQuery) -> Result<String, CliError> {
+    let valid_hand = validate_hand_path_segment(hand_id)?;
+    let mut path = format!("/v1/hands/{}/console", encode_uri_component(valid_hand));
+    let mut sep = '?';
+    if let Some(level) = query
+        .level
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = write!(path, "{sep}level={}", encode_uri_component(level));
+        sep = '&';
+    }
+    if let Some(limit) = query.limit {
+        let _ = write!(path, "{sep}limit={limit}");
+        sep = '&';
+    }
+    if query.clear {
+        let _ = write!(path, "{sep}clear=true");
+    }
+    Ok(path)
+}
+
+fn network_logs_path(hand_id: &str, query: &NetworkQuery) -> Result<String, CliError> {
+    let valid_hand = validate_hand_path_segment(hand_id)?;
+    let mut path = format!("/v1/hands/{}/network", encode_uri_component(valid_hand));
+    let mut sep = '?';
+    if let Some(status_min) = query.status_min {
+        let _ = write!(path, "{sep}status_min={status_min}");
+        sep = '&';
+    }
+    if let Some(url_contains) = query
+        .url_contains
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let _ = write!(
+            path,
+            "{sep}url_contains={}",
+            encode_uri_component(url_contains)
+        );
+        sep = '&';
+    }
+    if query.failed_only {
+        let _ = write!(path, "{sep}failed_only=true");
+        sep = '&';
+    }
+    if let Some(limit) = query.limit {
+        let _ = write!(path, "{sep}limit={limit}");
+        sep = '&';
+    }
+    if query.clear {
+        let _ = write!(path, "{sep}clear=true");
+    }
+    Ok(path)
 }
 
 fn normalize_optional_bearer_token(token: Option<String>) -> Option<String> {
@@ -4296,5 +4386,56 @@ mod tests {
         // Invalid token_id path segment fails cleanly before HTTP I/O.
         let bad_revoke = c1.revoke_rbac_token("../tok-7").await.unwrap_err();
         assert_eq!(bad_revoke.exit_code(), EXIT_USAGE_OR_CONFIG);
+    }
+
+    #[test]
+    fn console_and_network_log_paths_validate_hand_and_encode_query() {
+        assert_eq!(
+            console_logs_path("h1", &ConsoleQuery::default()).unwrap(),
+            "/v1/hands/h1/console"
+        );
+        assert_eq!(
+            console_logs_path(
+                "h1",
+                &ConsoleQuery {
+                    level: Some("error".to_owned()),
+                    limit: Some(25),
+                    clear: true,
+                }
+            )
+            .unwrap(),
+            "/v1/hands/h1/console?level=error&limit=25&clear=true"
+        );
+        assert_eq!(
+            console_logs_path("../h1", &ConsoleQuery::default())
+                .unwrap_err()
+                .exit_code(),
+            EXIT_USAGE_OR_CONFIG
+        );
+
+        assert_eq!(
+            network_logs_path("h2", &NetworkQuery::default()).unwrap(),
+            "/v1/hands/h2/network"
+        );
+        assert_eq!(
+            network_logs_path(
+                "h2",
+                &NetworkQuery {
+                    status_min: Some(400),
+                    url_contains: Some("/api/v1/cart?id=1".to_owned()),
+                    failed_only: true,
+                    limit: Some(50),
+                    clear: true,
+                }
+            )
+            .unwrap(),
+            "/v1/hands/h2/network?status_min=400&url_contains=%2Fapi%2Fv1%2Fcart%3Fid%3D1&failed_only=true&limit=50&clear=true"
+        );
+        assert_eq!(
+            network_logs_path("bad/id", &NetworkQuery::default())
+                .unwrap_err()
+                .exit_code(),
+            EXIT_USAGE_OR_CONFIG
+        );
     }
 }

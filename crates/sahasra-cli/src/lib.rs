@@ -17,20 +17,22 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use base64::Engine as _;
 use sahasra_core::{
-    ActKind, ActRequest, CreateHandRequest, EngineMode, SahasraError, SahasraPaths, SnapshotMode,
-    SnapshotRequest, SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState,
-    TakeoverRequest,
+    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery, SahasraError,
+    SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest, SwarmRunRequest,
+    SwarmRunStatus, SwarmTaskFile, SwarmTaskState, TakeoverRequest,
 };
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliShellKind, Command, DagCommand, DagRunArgs, DesktopArgs,
     DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand, FleetPlanArgs,
-    HandCommand, HandCreateArgs, LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs,
-    ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs,
-    ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs,
-    SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
+    HandCommand, HandConsoleArgs, HandCreateArgs, HandNetworkArgs, HandScreenshotArgs,
+    LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand,
+    ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs,
+    ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs,
+    WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -520,6 +522,9 @@ async fn execute_daemon_command(
         Command::Reload(args) => execute_reload_command(args, client, out_cfg).await,
         Command::Script(args) => execute_script_command(args.command, client, out_cfg).await,
         Command::Hand(args) => execute_hand_command(args.command, client, out_cfg).await,
+        Command::Console(args) => execute_hand_console(args, client, out_cfg).await,
+        Command::Network(args) => execute_hand_network(args, client, out_cfg).await,
+        Command::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
         Command::Swarm(args) => execute_swarm(&args, client, out_cfg).await,
         Command::Dag(args) => execute_dag_command(args.command, client, out_cfg).await,
         Command::Sync(args) => execute_sync_command(args.command, client, out_cfg).await,
@@ -576,6 +581,7 @@ async fn execute_hand_operation(
             )))
         }
         Command::Snapshot(args) => {
+            let selector = normalize_optional_nonempty(args.selector, "`--selector`")?;
             let req = SnapshotRequest {
                 mode: if args.diff {
                     SnapshotMode::Diff
@@ -585,7 +591,7 @@ async fn execute_hand_operation(
                 since_rev: args.since_rev,
                 max_nodes: args.max_nodes,
                 include_text: args.include_text,
-                selector: None,
+                selector,
             };
             let snap = client.snapshot_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -709,7 +715,126 @@ async fn execute_hand_command(
                 |h| output::format_hand_detail("closed", h),
             )))
         }
+        HandCommand::Console(args) => execute_hand_console(args, client, out_cfg).await,
+        HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
+        HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
     }
+}
+
+async fn execute_hand_console(
+    args: HandConsoleArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    if args.limit == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--limit` must be at least 1",
+            None,
+        ));
+    }
+    let level = normalize_optional_nonempty(args.level, "`--level`")?;
+    let query = ConsoleQuery {
+        level,
+        limit: args.limit,
+        clear: args.clear,
+    };
+    let resp = client.console_logs(&valid_hand, &query).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        output::format_console_logs,
+    )))
+}
+
+async fn execute_hand_network(
+    args: HandNetworkArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    validate_optional_http_status(args.status_min, "`--status-min`")?;
+    if args.limit == Some(0) {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--limit` must be at least 1",
+            None,
+        ));
+    }
+    let url_contains = normalize_optional_nonempty(args.url_contains, "`--url-contains`")?;
+    let query = NetworkQuery {
+        status_min: args.status_min,
+        url_contains,
+        failed_only: args.failed_only,
+        limit: args.limit,
+        clear: args.clear,
+    };
+    let resp = client.network_logs(&valid_hand, &query).await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        output::format_network_logs,
+    )))
+}
+
+async fn execute_hand_screenshot(
+    args: HandScreenshotArgs,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    if let Some(ref out_path) = args.out
+        && (out_path.as_os_str().is_empty() || out_path.to_string_lossy().trim().is_empty())
+    {
+        return Err(CliError::usage(
+            "INVALID_CONFIG",
+            "`--out` path must not be empty",
+            None,
+        ));
+    }
+    let selector = normalize_optional_nonempty(args.selector, "`--selector`")?;
+    let req = ScreenshotRequest {
+        full_page: args.full_page,
+        format: args.format.as_str().to_owned(),
+        quality: args.quality,
+        selector,
+    };
+    let resp = client.capture_screenshot(&valid_hand, &req).await?;
+
+    if let Some(ref out_path) = args.out {
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(resp.data_b64.trim())
+            .map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to decode screenshot base64 payload for `{}`: {err}",
+                    out_path.display()
+                ))
+            })?;
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                CliError::Runtime(format!(
+                    "failed to create screenshot output directory `{}`: {err}",
+                    parent.display()
+                ))
+            })?;
+        }
+        std::fs::write(out_path, &decoded).map_err(|err| {
+            CliError::Runtime(format!(
+                "failed writing screenshot image to `{}`: {err}",
+                out_path.display()
+            ))
+        })?;
+    }
+
+    let out_ref = args.out.as_deref();
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |r| output::format_screenshot_response(r, out_ref),
+    )))
 }
 
 async fn execute_dag_command(
