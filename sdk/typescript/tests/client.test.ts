@@ -32,6 +32,9 @@ import {
   type CloudNodeSpec,
   type ConfigReloadRequest,
   type ConfigReloadResponse,
+  type ConsoleEntry,
+  type ConsoleLogResponse,
+  type ConsoleQuery,
   type CreateMultiCursorGroupRequest,
   type CreateScheduleRequest,
   type DaemonEvent,
@@ -85,6 +88,9 @@ import {
   type MintRbacTokenRequest,
   type MintTokenResponse,
   type MultiCursorGroupSummary,
+  type NetworkEntry,
+  type NetworkLogResponse,
+  type NetworkQuery,
   type PlanFleetPlacementRequest,
   type RamGovernorEnforceRequest,
   type RamGovernorEnforceResponse,
@@ -96,6 +102,8 @@ import {
   type ResumeHandResponse,
   type RunDesktopActionRequest,
   type ScreencastWireFrame,
+  type ScreenshotRequest,
+  type ScreenshotResponse,
   type ScriptHandoffAction,
   type ScriptKind,
   type ScriptRecord,
@@ -6587,5 +6595,420 @@ describe('HealthResponse.driver and ActResponse.eval_results DTO parity', () => 
     } finally {
       srv.stop(true);
     }
+  });
+});
+
+describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind variants', () => {
+  interface WaveLObserved {
+    method: string;
+    rawPath: string;
+    pathname: string;
+    searchParams: Record<string, string>;
+    auth: string | null;
+    body: unknown;
+  }
+
+  let waveLServer: ReturnType<typeof Bun.serve>;
+  let waveLBaseUrl = '';
+  let observed: WaveLObserved[] = [];
+
+  beforeAll(() => {
+    waveLServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const searchParams: Record<string, string> = {};
+        url.searchParams.forEach((value, key) => {
+          searchParams[key] = value;
+        });
+        let body: unknown = undefined;
+        if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'DELETE') {
+          const raw = await req.text();
+          if (raw.length > 0) {
+            body = JSON.parse(raw) as unknown;
+          }
+        }
+        observed.push({
+          method: req.method,
+          rawPath: `${url.pathname}${url.search}`,
+          pathname: url.pathname,
+          searchParams,
+          auth: req.headers.get('authorization'),
+          body,
+        });
+
+        const wrap = <T>(data: T, status = 200): Response =>
+          Response.json(
+            {
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_wave_l_ok', daemon_version: '1.3.2', timestamp: ISO_NOW },
+            },
+            { status },
+          );
+
+        if (req.method === 'POST' && url.pathname.endsWith('/snapshot')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/snapshot'.length),
+          );
+          const reqBody = (body ?? {}) as { selector?: string | null; include_text?: boolean };
+          return wrap(
+            makeSnapshotResponse({
+              hand_id: handId,
+              text: reqBody.selector
+                ? `scoped(${reqBody.selector}): @h1:e1 button "Save"`
+                : '@h1:e1 button "Save"',
+            }),
+          );
+        }
+
+        if (
+          req.method === 'POST' &&
+          (url.pathname.endsWith('/act') || url.pathname.endsWith('/batch'))
+        ) {
+          const suffix = url.pathname.endsWith('/act') ? '/act' : '/batch';
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -suffix.length),
+          );
+          const reqBody = body as { actions: ActKind[] };
+          const res: ActResponse = {
+            hand_id: handId,
+            applied: reqBody.actions.length,
+            url: 'https://example.com/dashboard',
+            snapshot_rev: 12,
+          };
+          return wrap(res);
+        }
+
+        if (req.method === 'GET' && url.pathname.endsWith('/console')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/console'.length),
+          );
+          if (handId === 'missing-hand') {
+            return Response.json(
+              {
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: 'hand missing-hand not found',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_wl_console_404' },
+              },
+              { status: 404 },
+            );
+          }
+          const entries: ConsoleEntry[] = [
+            {
+              level: 'error',
+              text: 'TypeError: Cannot read properties of undefined',
+              timestamp_ms: 1_764_600_001_000,
+              url: 'https://example.com/app.js',
+              line: 142,
+            },
+            {
+              level: 'warn',
+              text: 'Deprecation warning',
+              timestamp_ms: 1_764_600_002_000,
+              url: null,
+              line: null,
+            },
+          ];
+          const level = url.searchParams.get('level');
+          const filtered = level ? entries.filter((e) => e.level === level) : entries;
+          const payload: ConsoleLogResponse = {
+            hand_id: handId,
+            entries: filtered,
+            total_captured: entries.length,
+          };
+          return wrap(payload);
+        }
+
+        if (req.method === 'GET' && url.pathname.endsWith('/network')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/network'.length),
+          );
+          if (handId === 'missing-hand') {
+            return Response.json(
+              {
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: 'hand missing-hand not found',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_wl_network_404' },
+              },
+              { status: 404 },
+            );
+          }
+          const entries: NetworkEntry[] = [
+            {
+              request_id: 'net_1',
+              method: 'GET',
+              url: 'https://example.com/api/orders',
+              status: 500,
+              mime_type: 'application/json',
+              resource_type: 'fetch',
+              duration_ms: 42,
+              failed: true,
+              error_text: 'Internal Server Error',
+              timestamp_ms: 1_764_600_003_000,
+            },
+            {
+              request_id: 'net_2',
+              method: 'POST',
+              url: 'https://example.com/api/ping',
+              status: null,
+              mime_type: null,
+              resource_type: 'xhr',
+              duration_ms: null,
+              failed: true,
+              error_text: 'net::ERR_CONNECTION_REFUSED',
+              timestamp_ms: 1_764_600_004_000,
+            },
+          ];
+          const payload: NetworkLogResponse = {
+            hand_id: handId,
+            entries,
+            total_captured: 12,
+          };
+          return wrap(payload);
+        }
+
+        if (req.method === 'POST' && url.pathname.endsWith('/screenshot')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/screenshot'.length),
+          );
+          if (handId === 'missing-hand') {
+            return Response.json(
+              {
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: 'hand missing-hand not found',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_wl_shot_404' },
+              },
+              { status: 404 },
+            );
+          }
+          const reqBody = (body ?? {}) as ScreenshotRequest;
+          const format = reqBody.format ?? 'png';
+          const payload: ScreenshotResponse = {
+            hand_id: handId,
+            format,
+            mime_type: format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png',
+            width: reqBody.selector ? 640 : 1280,
+            height: reqBody.full_page ? 2400 : 720,
+            byte_len: 16,
+            data_b64: btoa('mock-image-bytes'),
+          };
+          return wrap(payload);
+        }
+
+        return Response.json(
+          {
+            ok: false,
+            data: null,
+            error: {
+              code: 'PROTOCOL_ERROR',
+              message: `Unhandled ${req.method} ${url.pathname}`,
+              retryable: false,
+            },
+          },
+          { status: 404 },
+        );
+      },
+    });
+    waveLBaseUrl = `http://127.0.0.1:${waveLServer.port}`;
+  });
+
+  afterAll(() => {
+    waveLServer.stop(true);
+  });
+
+  beforeEach(() => {
+    observed = [];
+  });
+
+  test('snapshot selector scoping and all 6 new ActKind variants serialize exact wire payloads', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveLBaseUrl,
+      bearerToken: 'wave-l-token',
+    });
+
+    const snap = await client.snapshot('h1', {
+      mode: 'full',
+      include_text: true,
+      selector: '#main',
+    });
+    expect(snap.hand_id).toBe('h1');
+    expect(snap.text).toBe('scoped(#main): @h1:e1 button "Save"');
+    expect(observed[0]?.body).toEqual({
+      mode: 'full',
+      include_text: true,
+      selector: '#main',
+    });
+
+    const actions: ActKind[] = [
+      { kind: 'hover', handle: '@h1:e2' },
+      { kind: 'select', handle: '@h1:e3', value: 'enterprise' },
+      { kind: 'scroll', handle: '@h1:e4', delta_x: 0, delta_y: 420 },
+      { kind: 'scroll', delta_y: -150 },
+      { kind: 'wait_for_text', text: 'Order confirmed', absent: false, timeout_ms: 5000 },
+      { kind: 'wait_for_url', pattern: '/checkout/complete', timeout_ms: 8000 },
+      { kind: 'wait_for_selector', selector: '[data-status="ready"]', timeout_ms: 3000 },
+    ];
+
+    const actRes = await client.act('h1', { actions: [actions[0]!] });
+    expect(actRes.applied).toBe(1);
+    expect(observed[1]?.body).toEqual({ actions: [{ kind: 'hover', handle: '@h1:e2' }] });
+
+    const batchRes = await client.batch('h1', { actions });
+    expect(batchRes.applied).toBe(7);
+    expect(observed[2]?.body).toEqual({ actions });
+  });
+
+  test('consoleLogs, networkLogs, captureScreenshot, and screenshot alias handle query params, payloads, encoding, and errors', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveLBaseUrl,
+      bearerToken: 'wave-l-token',
+    });
+
+    // 1. consoleLogs default + filtered query + path encoding
+    const allConsole = await client.consoleLogs('h1');
+    expect(allConsole.hand_id).toBe('h1');
+    expect(allConsole.total_captured).toBe(2);
+    expect(allConsole.entries).toHaveLength(2);
+    expect(allConsole.entries[0]).toEqual({
+      level: 'error',
+      text: 'TypeError: Cannot read properties of undefined',
+      timestamp_ms: 1_764_600_001_000,
+      url: 'https://example.com/app.js',
+      line: 142,
+    });
+    expect(allConsole.entries[1]?.url).toBeNull();
+    expect(allConsole.entries[1]?.line).toBeNull();
+
+    const consoleQuery: ConsoleQuery = { level: 'error', limit: 25, clear: true };
+    const filteredConsole = await client.consoleLogs('hand/dev 1', consoleQuery);
+    expect(filteredConsole.hand_id).toBe('hand/dev 1');
+    expect(filteredConsole.entries).toHaveLength(1);
+    expect(filteredConsole.entries[0]?.level).toBe('error');
+
+    // 2. networkLogs default + filtered query
+    const allNet = await client.networkLogs('h1');
+    expect(allNet.hand_id).toBe('h1');
+    expect(allNet.total_captured).toBe(12);
+    expect(allNet.entries).toHaveLength(2);
+    expect(allNet.entries[0]?.status).toBe(500);
+    expect(allNet.entries[1]?.status).toBeNull();
+    expect(allNet.entries[1]?.error_text).toBe('net::ERR_CONNECTION_REFUSED');
+
+    const netQuery: NetworkQuery = {
+      status_min: 400,
+      url_contains: '/api/',
+      failed_only: true,
+      limit: 50,
+      clear: false,
+    };
+    const filteredNet = await client.networkLogs('hand/dev 1', netQuery);
+    expect(filteredNet.hand_id).toBe('hand/dev 1');
+
+    // 3. captureScreenshot default + full options + screenshot alias
+    const defaultShot = await client.captureScreenshot('h1');
+    expect(defaultShot.hand_id).toBe('h1');
+    expect(defaultShot.format).toBe('png');
+    expect(defaultShot.mime_type).toBe('image/png');
+    expect(defaultShot.width).toBe(1280);
+    expect(defaultShot.height).toBe(720);
+    expect(defaultShot.byte_len).toBe(16);
+    expect(atob(defaultShot.data_b64)).toBe('mock-image-bytes');
+
+    const customShot = await client.screenshot('hand/dev 1', {
+      full_page: true,
+      format: 'jpeg',
+      quality: 82,
+      selector: '#summary',
+    });
+    expect(customShot.hand_id).toBe('hand/dev 1');
+    expect(customShot.format).toBe('jpeg');
+    expect(customShot.mime_type).toBe('image/jpeg');
+    expect(customShot.width).toBe(640);
+    expect(customShot.height).toBe(2400);
+
+    // 4. Error handling: 404 propagation & empty handId validation
+    for (const [label, fn, expectedReqId] of [
+      ['consoleLogs', () => client.consoleLogs('missing-hand'), 'req_wl_console_404'],
+      ['networkLogs', () => client.networkLogs('missing-hand'), 'req_wl_network_404'],
+      ['captureScreenshot', () => client.captureScreenshot('missing-hand'), 'req_wl_shot_404'],
+    ] as const) {
+      try {
+        await fn();
+        throw new Error(`Expected 404 on ${label}`);
+      } catch (err) {
+        expect(isSahasraApiError(err)).toBe(true);
+        if (isSahasraApiError(err)) {
+          expect(err.code).toBe('HAND_NOT_FOUND');
+          expect(err.httpStatus).toBe(404);
+          expect(err.requestId).toBe(expectedReqId);
+        }
+      }
+    }
+
+    for (const fn of [
+      () => client.consoleLogs(''),
+      () => client.networkLogs(''),
+      () => client.captureScreenshot(''),
+      () => client.screenshot(''),
+    ]) {
+      try {
+        await fn();
+        throw new Error('Expected INVALID_CONFIG for empty handId');
+      } catch (err) {
+        expect(isSahasraApiError(err)).toBe(true);
+        if (isSahasraApiError(err)) {
+          expect(err.code).toBe('INVALID_CONFIG');
+        }
+      }
+    }
+
+    // Verify exact URLs, query serialization, bodies, and auth headers
+    expect(observed.every((r) => r.auth === 'Bearer wave-l-token')).toBe(true);
+    expect(observed[0]?.method).toBe('GET');
+    expect(observed[0]?.rawPath).toBe('/v1/hands/h1/console');
+    expect(observed[1]?.pathname).toBe('/v1/hands/hand%2Fdev%201/console');
+    expect(observed[1]?.searchParams).toEqual({
+      level: 'error',
+      limit: '25',
+      clear: 'true',
+    });
+    expect(observed[2]?.rawPath).toBe('/v1/hands/h1/network');
+    expect(observed[3]?.pathname).toBe('/v1/hands/hand%2Fdev%201/network');
+    expect(observed[3]?.searchParams).toEqual({
+      status_min: '400',
+      url_contains: '/api/',
+      failed_only: 'true',
+      limit: '50',
+      clear: 'false',
+    });
+    expect(observed[4]?.method).toBe('POST');
+    expect(observed[4]?.rawPath).toBe('/v1/hands/h1/screenshot');
+    expect(observed[4]?.body).toEqual({});
+    expect(observed[5]?.method).toBe('POST');
+    expect(observed[5]?.pathname).toBe('/v1/hands/hand%2Fdev%201/screenshot');
+    expect(observed[5]?.body).toEqual({
+      full_page: true,
+      format: 'jpeg',
+      quality: 82,
+      selector: '#summary',
+    });
   });
 });

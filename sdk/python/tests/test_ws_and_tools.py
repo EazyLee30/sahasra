@@ -977,6 +977,30 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             normalize_action_step({"action": "eval", "expression": "document.title"}),
             {"kind": "eval", "expression": "document.title"},
         )
+        self.assertEqual(
+            normalize_action_step({"action": "hover", "ref": "@h1:e4"}),
+            {"kind": "hover", "handle": "@h1:e4"},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "select", "handle": "@h1:e5", "value": "pro"}),
+            {"kind": "select", "handle": "@h1:e5", "value": "pro"},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "scroll", "ref": "@h1:e6", "delta_x": 0, "delta_y": 300}),
+            {"kind": "scroll", "handle": "@h1:e6", "delta_x": 0, "delta_y": 300},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "wait_for_text", "text": "Done", "absent": True, "timeout_ms": 2000}),
+            {"kind": "wait_for_text", "text": "Done", "absent": True, "timeout_ms": 2000},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "wait-url", "pattern": "/home", "timeout_ms": 3000}),
+            {"kind": "wait_for_url", "pattern": "/home", "timeout_ms": 3000},
+        )
+        self.assertEqual(
+            normalize_action_step({"action": "wait-selector", "selector": "#main", "timeout_ms": 1500}),
+            {"kind": "wait_for_selector", "selector": "#main", "timeout_ms": 1500},
+        )
         with self.assertRaises(SahasraApiError) as bad_action:
             normalize_action_step({"action": "teleport"})
         self.assertEqual(bad_action.exception.code, "INVALID_CONFIG")
@@ -999,7 +1023,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 ),
                 ("hand_list", {"state_filter": "running", "enclave": "default", "include_hibernated": True}),
                 ("hand_navigate", {"hand_id": "h1", "url": "https://example.org", "return_snapshot": True}),
-                ("hand_snapshot", {"hand_id": "h1", "mode": "diff", "since_rev": 1, "max_nodes": 20}),
+                ("hand_snapshot", {"hand_id": "h1", "mode": "diff", "since_rev": 1, "max_nodes": 20, "include_text": True, "selector": "#main"}),
                 (
                     "hand_act",
                     {

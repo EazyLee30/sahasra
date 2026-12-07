@@ -18,6 +18,8 @@ import type {
   BroadcastReceipt,
   CallMcpHandRequest,
   CloudNodeSpec,
+  ConsoleLogResponse,
+  ConsoleQuery,
   CreateHandRequest,
   CreateMultiCursorGroupRequest,
   DaemonEvent,
@@ -51,6 +53,8 @@ import type {
   MintTokenResponse,
   MultiCursorGroupSummary,
   NavigateRequest,
+  NetworkLogResponse,
+  NetworkQuery,
   CancelScheduleResponse,
   CompleteScheduleRequest,
   ConfigReloadRequest,
@@ -78,6 +82,8 @@ import type {
   RunDesktopActionRequest,
   ScheduleTaskSummary,
   ScreencastWireFrame,
+  ScreenshotRequest,
+  ScreenshotResponse,
   ScriptRecord,
   ScriptRecordingStatus,
   ScriptRunRequest,
@@ -1234,6 +1240,78 @@ export class SahasraClient {
       { body: req },
       options,
     );
+  }
+
+  /** `GET /v1/hands/{id}/console` — Retrieves captured browser console log entries for a Hand. */
+  async consoleLogs(
+    handId: HandId,
+    query?: ConsoleQuery,
+    options?: CallSignalOrOptions,
+  ): Promise<ConsoleLogResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ConsoleLogResponse>(
+      'GET',
+      `/v1/hands/${id}/console`,
+      {
+        query: query
+          ? {
+              level: query.level,
+              limit: query.limit,
+              clear: query.clear,
+            }
+          : undefined,
+      },
+      options,
+    );
+  }
+
+  /** `GET /v1/hands/{id}/network` — Retrieves captured browser network request entries for a Hand. */
+  async networkLogs(
+    handId: HandId,
+    query?: NetworkQuery,
+    options?: CallSignalOrOptions,
+  ): Promise<NetworkLogResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<NetworkLogResponse>(
+      'GET',
+      `/v1/hands/${id}/network`,
+      {
+        query: query
+          ? {
+              status_min: query.status_min,
+              url_contains: query.url_contains,
+              failed_only: query.failed_only,
+              limit: query.limit,
+              clear: query.clear,
+            }
+          : undefined,
+      },
+      options,
+    );
+  }
+
+  /** `POST /v1/hands/{id}/screenshot` — Captures a viewport, full-page, or selector-scoped screenshot of a Hand. */
+  async captureScreenshot(
+    handId: HandId,
+    req?: ScreenshotRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ScreenshotResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<ScreenshotResponse>(
+      'POST',
+      `/v1/hands/${id}/screenshot`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** Alias for {@link captureScreenshot} (`POST /v1/hands/{id}/screenshot`). */
+  async screenshot(
+    handId: HandId,
+    req?: ScreenshotRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ScreenshotResponse> {
+    return this.captureScreenshot(handId, req, options);
   }
 
   private async request<T>(

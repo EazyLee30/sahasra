@@ -43,6 +43,8 @@ from sahasra_sdk import (
     CallMcpHandRequest,
     CapturedHttpExchangeSummary,
     CloudNodeSpec,
+    ConsoleEntry,
+    ConsoleLogResponse,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DagApproveRequest,
@@ -85,6 +87,8 @@ from sahasra_sdk import (
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    NetworkEntry,
+    NetworkLogResponse,
     PlanFleetPlacementRequest,
     PreflightCheckItem,
     PreflightCheckReport,
@@ -99,8 +103,11 @@ from sahasra_sdk import (
     SahasraApiError,
     SahasraClient,
     SahasraError,
+    ScreenshotRequest,
+    ScreenshotResponse,
     ScriptRecordingStatus,
     ShutdownResponse,
+    SnapshotRequest,
     SnapshotResponse,
     StartProxyRequest,
     StartScriptRecordingRequest,
@@ -115,9 +122,15 @@ from sahasra_sdk import (
     __version__,
     act_click,
     act_eval,
+    act_hover,
     act_key,
     act_navigate,
+    act_scroll,
+    act_select,
     act_type,
+    act_wait_for_selector,
+    act_wait_for_text,
+    act_wait_for_url,
     act_wait_ms,
     api_error_from_response,
     build_request_target,
@@ -820,6 +833,83 @@ def _make_handler_class(
                         )
                         return
 
+                if len(parts) == 2 and method == "GET":
+                    sub = parts[1]
+                    if sub in ("console", "network"):
+                        if hand_id == "missing-hand":
+                            self._send_api_error(
+                                404,
+                                "HAND_NOT_FOUND",
+                                f"hand not found: {hand_id}",
+                                retryable=False,
+                                meta_request_id=f"req-wl-{sub}-404",
+                            )
+                            return
+                        if sub == "console":
+                            all_entries = [
+                                {
+                                    "level": "error",
+                                    "text": "TypeError: Cannot read properties of undefined",
+                                    "timestamp_ms": 1764600001000,
+                                    "url": "https://example.org/app.js",
+                                    "line": 142,
+                                },
+                                {
+                                    "level": "warn",
+                                    "text": "Deprecation notice",
+                                    "timestamp_ms": 1764600002000,
+                                },
+                            ]
+                            lvl = query.get("level", [None])[0]
+                            entries = (
+                                [e for e in all_entries if e["level"] == lvl]
+                                if lvl
+                                else all_entries
+                            )
+                            self._send_ok(
+                                {
+                                    "hand_id": hand_id,
+                                    "entries": entries,
+                                    "total_captured": len(all_entries),
+                                }
+                            )
+                            return
+                        if sub == "network":
+                            entries = [
+                                {
+                                    "request_id": "net-1",
+                                    "method": "GET",
+                                    "url": "https://example.org/api/orders",
+                                    "status": 500,
+                                    "mime_type": "application/json",
+                                    "resource_type": "fetch",
+                                    "duration_ms": 38,
+                                    "failed": True,
+                                    "error_text": "Internal Server Error",
+                                    "timestamp_ms": 1764600003000,
+                                },
+                                {
+                                    "request_id": "net-2",
+                                    "method": "POST",
+                                    "url": "https://example.org/api/ping",
+                                    "status": None,
+                                    "mime_type": None,
+                                    "resource_type": "xhr",
+                                    "duration_ms": None,
+                                    "failed": True,
+                                    "error_text": "net::ERR_CONNECTION_REFUSED",
+                                    "timestamp_ms": 1764600004000,
+                                },
+                            ]
+                            self._send_ok(
+                                {
+                                    "hand_id": hand_id,
+                                    "entries": entries,
+                                    "total_captured": 9,
+                                }
+                            )
+                            return
+
                 if len(parts) == 2 and method == "POST":
                     sub = parts[1]
                     req = body or {}
@@ -964,6 +1054,36 @@ def _make_handler_class(
                                 "accepted": True,
                                 "kind": req.get("kind", "pointer"),
                                 "rtt_ms": 3,
+                            }
+                        )
+                        return
+                    if sub == "screenshot":
+                        if hand_id == "missing-hand":
+                            self._send_api_error(
+                                404,
+                                "HAND_NOT_FOUND",
+                                f"hand not found: {hand_id}",
+                                retryable=False,
+                                meta_request_id="req-wl-shot-404",
+                            )
+                            return
+                        fmt = req.get("format") or "png"
+                        mime = (
+                            "image/jpeg"
+                            if fmt == "jpeg"
+                            else "image/webp"
+                            if fmt == "webp"
+                            else "image/png"
+                        )
+                        self._send_ok(
+                            {
+                                "hand_id": hand_id,
+                                "format": fmt,
+                                "mime_type": mime,
+                                "width": 640 if req.get("selector") else 1280,
+                                "height": 2400 if req.get("full_page") else 720,
+                                "byte_len": 16,
+                                "data_b64": "bW9jay1pbWFnZS1ieXRlcw==",
                             }
                         )
                         return
@@ -4566,6 +4686,347 @@ class TestHealthDriverAndActEvalResults(unittest.TestCase):
             populated.to_dict()["eval_results"],
             ["Example Domain", 42, {"ok": True}],
         )
+
+
+class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase):
+    """Covers Wave L DevTools routes, scoped snapshots, and 6 new ActKind variants."""
+
+    fixture: _LocalHTTPServerFixture
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.fixture = _LocalHTTPServerFixture().start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.fixture.close()
+
+    def setUp(self) -> None:
+        self.fixture.state.requests.clear()
+
+    def test_wave_l_dtos_and_action_builders_roundtrip(self) -> None:
+        snap_req = SnapshotRequest(
+            mode="full",
+            include_text=True,
+            selector="#main",
+        )
+        self.assertEqual(
+            snap_req.to_dict(),
+            {"mode": "full", "include_text": True, "selector": "#main"},
+        )
+        self.assertEqual(SnapshotRequest.from_dict(snap_req.to_dict()), snap_req)
+
+        # All 6 new ergonomic action builders
+        self.assertEqual(act_hover("@h1:e2"), {"kind": "hover", "handle": "@h1:e2"})
+        self.assertEqual(
+            act_select("@h1:e3", "pro"),
+            {"kind": "select", "handle": "@h1:e3", "value": "pro"},
+        )
+        self.assertEqual(
+            act_scroll(delta_y=400),
+            {"kind": "scroll", "delta_y": 400},
+        )
+        self.assertEqual(
+            act_scroll("@h1:e4", 10, -250),
+            {"kind": "scroll", "handle": "@h1:e4", "delta_x": 10, "delta_y": -250},
+        )
+        self.assertEqual(
+            act_wait_for_text("Saved", absent=False, timeout_ms=4000),
+            {
+                "kind": "wait_for_text",
+                "text": "Saved",
+                "absent": False,
+                "timeout_ms": 4000,
+            },
+        )
+        self.assertEqual(
+            act_wait_for_url("/dashboard", timeout_ms=5000),
+            {"kind": "wait_for_url", "pattern": "/dashboard", "timeout_ms": 5000},
+        )
+        self.assertEqual(
+            act_wait_for_selector('[data-ready="true"]', timeout_ms=3000),
+            {
+                "kind": "wait_for_selector",
+                "selector": '[data-ready="true"]',
+                "timeout_ms": 3000,
+            },
+        )
+
+        # Console / Network / Screenshot DTO roundtrips
+        console_resp = ConsoleLogResponse.from_dict(
+            {
+                "hand_id": "h1",
+                "entries": [
+                    {
+                        "level": "error",
+                        "text": "boom",
+                        "timestamp_ms": 100,
+                        "url": "https://example.org/a.js",
+                        "line": 12,
+                    },
+                    {"level": "info", "text": "ok", "timestamp_ms": 101},
+                ],
+                "total_captured": 2,
+            }
+        )
+        self.assertEqual(len(console_resp.entries), 2)
+        self.assertIsInstance(console_resp.entries[0], ConsoleEntry)
+        self.assertEqual(console_resp.entries[0].line, 12)
+        self.assertIsNone(console_resp.entries[1].url)
+        self.assertEqual(ConsoleLogResponse.from_dict(console_resp.to_dict()), console_resp)
+
+        net_resp = NetworkLogResponse.from_dict(
+            {
+                "hand_id": "h1",
+                "entries": [
+                    {
+                        "request_id": "r1",
+                        "method": "GET",
+                        "url": "https://example.org/api",
+                        "status": 503,
+                        "mime_type": "application/json",
+                        "resource_type": "fetch",
+                        "duration_ms": 22,
+                        "failed": True,
+                        "error_text": "Service Unavailable",
+                        "timestamp_ms": 200,
+                    }
+                ],
+                "total_captured": 4,
+            }
+        )
+        self.assertIsInstance(net_resp.entries[0], NetworkEntry)
+        self.assertEqual(NetworkLogResponse.from_dict(net_resp.to_dict()), net_resp)
+
+        shot_req = ScreenshotRequest(
+            full_page=True, format="jpeg", quality=85, selector="#checkout"
+        )
+        self.assertEqual(
+            shot_req.to_dict(),
+            {
+                "full_page": True,
+                "format": "jpeg",
+                "quality": 85,
+                "selector": "#checkout",
+            },
+        )
+        self.assertEqual(ScreenshotRequest.from_dict(shot_req.to_dict()), shot_req)
+
+        shot_resp = ScreenshotResponse.from_dict(
+            {
+                "hand_id": "h1",
+                "format": "png",
+                "mime_type": "image/png",
+                "width": 1280,
+                "height": 720,
+                "byte_len": 16,
+                "data_b64": "bW9jay1pbWFnZS1ieXRlcw==",
+            }
+        )
+        self.assertEqual(ScreenshotResponse.from_dict(shot_resp.to_dict()), shot_resp)
+
+    def test_sync_wave_l_devtools_scoped_snapshot_and_rich_actions(self) -> None:
+        with SahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-l-py-sync",
+            timeout=5.0,
+        ) as client:
+            # 1. Scoped snapshot with include_text + selector
+            snap = client.snapshot(
+                "h1",
+                mode="full",
+                include_text=True,
+                selector="#main",
+            )
+            self.assertIsInstance(snap, SnapshotResponse)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"mode": "full", "include_text": True, "selector": "#main"},
+            )
+
+            # 2. Rich actions in act() and batch()
+            rich_actions = [
+                act_hover("@h1:e2"),
+                act_select("@h1:e3", "enterprise"),
+                act_scroll("@h1:e4", delta_x=0, delta_y=420),
+                act_wait_for_text("Order confirmed", absent=False, timeout_ms=5000),
+                act_wait_for_url("/checkout/done", timeout_ms=6000),
+                act_wait_for_selector('[data-ready="true"]', timeout_ms=3000),
+            ]
+            batch_res = client.batch("h1", rich_actions)
+            self.assertEqual(batch_res.applied, 6)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"actions": rich_actions},
+            )
+
+            # 3. console_logs default + filtered query + URL encoding
+            all_console = client.console_logs("h1")
+            self.assertIsInstance(all_console, ConsoleLogResponse)
+            self.assertEqual(all_console.total_captured, 2)
+            self.assertEqual(len(all_console.entries), 2)
+            self.assertEqual(self.fixture.state.last_request()["raw_path"], "/v1/hands/h1/console")
+
+            filtered_console = client.console_logs(
+                "hand/dev 1", level="error", limit=25, clear=True
+            )
+            self.assertEqual(filtered_console.hand_id, "hand/dev 1")
+            self.assertEqual(len(filtered_console.entries), 1)
+            self.assertEqual(filtered_console.entries[0].level, "error")
+            req_c = self.fixture.state.last_request()
+            self.assertEqual(req_c["path"], "/v1/hands/hand%2Fdev%201/console")
+            self.assertEqual(
+                req_c["query"],
+                {"level": ["error"], "limit": ["25"], "clear": ["true"]},
+            )
+
+            # 4. network_logs default + filtered query
+            all_net = client.network_logs("h1")
+            self.assertIsInstance(all_net, NetworkLogResponse)
+            self.assertEqual(all_net.total_captured, 9)
+            self.assertEqual(len(all_net.entries), 2)
+            self.assertEqual(all_net.entries[0].status, 500)
+            self.assertIsNone(all_net.entries[1].status)
+
+            filtered_net = client.network_logs(
+                "hand/dev 1",
+                status_min=400,
+                url_contains="/api/",
+                failed_only=True,
+                limit=50,
+                clear=False,
+            )
+            self.assertEqual(filtered_net.hand_id, "hand/dev 1")
+            req_n = self.fixture.state.last_request()
+            self.assertEqual(req_n["path"], "/v1/hands/hand%2Fdev%201/network")
+            self.assertEqual(
+                req_n["query"],
+                {
+                    "status_min": ["400"],
+                    "url_contains": ["/api/"],
+                    "failed_only": ["true"],
+                    "limit": ["50"],
+                    "clear": ["false"],
+                },
+            )
+
+            # 5. capture_screenshot default, kwargs, DTO, and screenshot alias
+            shot_default = client.capture_screenshot("h1")
+            self.assertIsInstance(shot_default, ScreenshotResponse)
+            self.assertEqual(shot_default.format, "png")
+            self.assertEqual(shot_default.mime_type, "image/png")
+            self.assertEqual(shot_default.width, 1280)
+            self.assertEqual(shot_default.height, 720)
+            self.assertEqual(self.fixture.state.last_request()["body"], {})
+
+            shot_custom = client.screenshot(
+                "hand/dev 1",
+                full_page=True,
+                format="jpeg",
+                quality=82,
+                selector="#summary",
+            )
+            self.assertEqual(shot_custom.hand_id, "hand/dev 1")
+            self.assertEqual(shot_custom.format, "jpeg")
+            self.assertEqual(shot_custom.mime_type, "image/jpeg")
+            self.assertEqual(shot_custom.width, 640)
+            self.assertEqual(shot_custom.height, 2400)
+            req_s = self.fixture.state.last_request()
+            self.assertEqual(req_s["path"], "/v1/hands/hand%2Fdev%201/screenshot")
+            self.assertEqual(
+                req_s["body"],
+                {
+                    "full_page": True,
+                    "format": "jpeg",
+                    "quality": 82,
+                    "selector": "#summary",
+                },
+            )
+
+            shot_dto = client.capture_screenshot(
+                "h1",
+                ScreenshotRequest(format="webp", quality=90),
+            )
+            self.assertEqual(shot_dto.format, "webp")
+            self.assertEqual(shot_dto.mime_type, "image/webp")
+
+            # 6. Error propagation and validation
+            for method_call, expected_req_id in (
+                (lambda: client.console_logs("missing-hand"), "req-wl-console-404"),
+                (lambda: client.network_logs("missing-hand"), "req-wl-network-404"),
+                (lambda: client.capture_screenshot("missing-hand"), "req-wl-shot-404"),
+            ):
+                with self.assertRaises(SahasraApiError) as err:
+                    method_call()
+                self.assertEqual(err.exception.http_status, 404)
+                self.assertEqual(err.exception.code, "HAND_NOT_FOUND")
+                self.assertEqual(err.exception.request_id, expected_req_id)
+
+            for empty_call in (
+                lambda: client.console_logs(""),
+                lambda: client.network_logs(""),
+                lambda: client.capture_screenshot(""),
+            ):
+                with self.assertRaises(SahasraApiError) as err_empty:
+                    empty_call()
+                self.assertEqual(err_empty.exception.code, "INVALID_CONFIG")
+
+    async def test_async_wave_l_devtools_scoped_snapshot_and_rich_actions(self) -> None:
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-l-py-async",
+            timeout=5.0,
+        ) as client:
+            snap = await client.snapshot(
+                "h1",
+                mode="diff",
+                since_rev=3,
+                include_text=True,
+                selector="#main",
+            )
+            self.assertEqual(snap.mode, "diff")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "mode": "diff",
+                    "since_rev": 3,
+                    "include_text": True,
+                    "selector": "#main",
+                },
+            )
+
+            act_res = await client.act("h1", [act_hover("@h1:e1"), act_select("@h1:e2", "v1")])
+            self.assertEqual(act_res.applied, 2)
+
+            con = await client.console_logs("h1", level="error", limit=10, clear=True)
+            self.assertIsInstance(con, ConsoleLogResponse)
+            self.assertEqual(len(con.entries), 1)
+            self.assertEqual(
+                self.fixture.state.last_request()["query"],
+                {"level": ["error"], "limit": ["10"], "clear": ["true"]},
+            )
+
+            net = await client.network_logs(
+                "h1", status_min=500, failed_only=True, limit=5
+            )
+            self.assertIsInstance(net, NetworkLogResponse)
+            self.assertEqual(net.total_captured, 9)
+            self.assertEqual(
+                self.fixture.state.last_request()["query"],
+                {"status_min": ["500"], "failed_only": ["true"], "limit": ["5"]},
+            )
+
+            shot = await client.screenshot(
+                "h1", full_page=True, format="png", selector="#app"
+            )
+            self.assertIsInstance(shot, ScreenshotResponse)
+            self.assertEqual(shot.width, 640)
+            self.assertEqual(shot.height, 2400)
+
+            with self.assertRaises(SahasraApiError) as err_404:
+                await client.capture_screenshot("missing-hand")
+            self.assertEqual(err_404.exception.http_status, 404)
+            self.assertEqual(err_404.exception.code, "HAND_NOT_FOUND")
 
 
 if __name__ == "__main__":

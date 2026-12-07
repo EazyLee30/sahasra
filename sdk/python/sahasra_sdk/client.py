@@ -24,6 +24,7 @@ from .types import (
     CallMcpHandRequest,
     CloudNodeHealth,
     CloudNodeSpec,
+    ConsoleLogResponse,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DaemonEvent,
@@ -58,6 +59,7 @@ from .types import (
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    NetworkLogResponse,
     OverflowMode,
     PlanFleetPlacementRequest,
     RamGovernorEnforceRequest,
@@ -72,6 +74,8 @@ from .types import (
     ResumeResponse,
     RunDesktopActionRequest,
     ScreencastWireFrame,
+    ScreenshotRequest,
+    ScreenshotResponse,
     ScriptRecordingStatus,
     ShutdownRequest,
     ShutdownResponse,
@@ -747,6 +751,38 @@ def _build_update_policy_payload(
     return payload
 
 
+def _build_screenshot_payload(
+    request: Optional[Union[ScreenshotRequest, Mapping[str, Any]]] = None,
+    *,
+    full_page: Optional[bool] = None,
+    format: Optional[str] = None,
+    quality: Optional[int] = None,
+    selector: Optional[str] = None,
+) -> dict[str, Any]:
+    if isinstance(request, ScreenshotRequest):
+        payload: dict[str, Any] = request.to_dict()
+    elif isinstance(request, Mapping):
+        payload = {k: v for k, v in request.items() if v is not None}
+    elif request is None:
+        payload = {}
+    else:
+        raise SahasraApiError(
+            "INVALID_CONFIG",
+            f"capture_screenshot request must be a ScreenshotRequest or mapping, got {type(request).__name__}",
+            http_status=0,
+        )
+
+    if full_page is not None:
+        payload["full_page"] = full_page
+    if format is not None:
+        payload["format"] = format
+    if quality is not None:
+        payload["quality"] = quality
+    if selector is not None:
+        payload["selector"] = selector
+    return payload
+
+
 def _merge_ws_headers(
     default_headers: Mapping[str, str],
     call_headers: Optional[Mapping[str, str]],
@@ -964,6 +1000,8 @@ class SahasraClient:
         mode: str = "full",
         since_rev: Optional[int] = None,
         max_nodes: Optional[int] = None,
+        include_text: Optional[bool] = None,
+        selector: Optional[str] = None,
     ) -> SnapshotResponse:
         """``POST /v1/hands/{id}/snapshot`` — Captures a compact AXTree full or diff snapshot."""
         encoded = encode_path_segment(hand_id, "hand_id")
@@ -972,6 +1010,8 @@ class SahasraClient:
             mode=mode,
             since_rev=since_rev,
             max_nodes=max_nodes,
+            include_text=include_text,
+            selector=selector,
         ).to_dict()
         data = self._transport.request("POST", path, body=payload)
         return SnapshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
@@ -2003,6 +2043,82 @@ class SahasraClient:
             _expect_mapping(data, f"POST {path}")
         )
 
+    # ------------------------------------------------------------------
+    # Wave L: DevTools Observability (`/v1/hands/{id}/{console,network,screenshot}`)
+    # ------------------------------------------------------------------
+
+    def console_logs(
+        self,
+        hand_id: str,
+        *,
+        level: Optional[str] = None,
+        limit: Optional[int] = None,
+        clear: Optional[bool] = None,
+    ) -> ConsoleLogResponse:
+        """``GET /v1/hands/{id}/console`` — Retrieves captured browser console log entries."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/console"
+        query: dict[str, Any] = {}
+        if level is not None:
+            query["level"] = level
+        if limit is not None:
+            query["limit"] = limit
+        if clear is not None:
+            query["clear"] = clear
+        data = self._transport.request("GET", path, query=query or None)
+        return ConsoleLogResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def network_logs(
+        self,
+        hand_id: str,
+        *,
+        status_min: Optional[int] = None,
+        url_contains: Optional[str] = None,
+        failed_only: Optional[bool] = None,
+        limit: Optional[int] = None,
+        clear: Optional[bool] = None,
+    ) -> NetworkLogResponse:
+        """``GET /v1/hands/{id}/network`` — Retrieves captured browser network request entries."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/network"
+        query: dict[str, Any] = {}
+        if status_min is not None:
+            query["status_min"] = status_min
+        if url_contains is not None:
+            query["url_contains"] = url_contains
+        if failed_only is not None:
+            query["failed_only"] = failed_only
+        if limit is not None:
+            query["limit"] = limit
+        if clear is not None:
+            query["clear"] = clear
+        data = self._transport.request("GET", path, query=query or None)
+        return NetworkLogResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def capture_screenshot(
+        self,
+        hand_id: str,
+        request: Optional[Union[ScreenshotRequest, Mapping[str, Any]]] = None,
+        *,
+        full_page: Optional[bool] = None,
+        format: Optional[str] = None,
+        quality: Optional[int] = None,
+        selector: Optional[str] = None,
+    ) -> ScreenshotResponse:
+        """``POST /v1/hands/{id}/screenshot`` — Captures a viewport, full-page, or selector-scoped screenshot."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/screenshot"
+        body = _build_screenshot_payload(
+            request,
+            full_page=full_page,
+            format=format,
+            quality=quality,
+            selector=selector,
+        )
+        data = self._transport.request("POST", path, body=body)
+        return ScreenshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    screenshot = capture_screenshot
     subscribe_screencast = stream_hand_screencast
 
 
