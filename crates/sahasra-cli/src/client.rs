@@ -15,9 +15,9 @@ use sahasra_core::{
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
     EnclaveConfig, EnclavePolicyMode, EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot,
     HandId, HandState, HandSummary, HealthResponse, InteractionMode, IsolationLevel,
-    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, RbacRole, RoutingMode,
-    ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
-    SwarmRunStatus, TakeoverRequest,
+    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, PdfExportRequest,
+    PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -2300,6 +2300,17 @@ impl DaemonClient {
     ) -> Result<ScreenshotResponse, CliError> {
         let valid_hand = validate_hand_path_segment(hand_id)?;
         let path = format!("/v1/hands/{}/screenshot", encode_uri_component(valid_hand));
+        self.post(&path, req).await
+    }
+
+    /// `POST /v1/hands/{id}/pdf`
+    pub async fn capture_pdf(
+        &self,
+        hand_id: &str,
+        req: &PdfExportRequest,
+    ) -> Result<PdfExportResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand_id)?;
+        let path = format!("/v1/hands/{}/pdf", encode_uri_component(valid_hand));
         self.post(&path, req).await
     }
 

@@ -61,6 +61,8 @@ from .types import (
     NavigateResponse,
     NetworkLogResponse,
     OverflowMode,
+    PdfExportRequest,
+    PdfExportResponse,
     PlanFleetPlacementRequest,
     RamGovernorEnforceRequest,
     RamGovernorEnforceResponse,
@@ -783,6 +785,41 @@ def _build_screenshot_payload(
     return payload
 
 
+def _build_pdf_payload(
+    request: Optional[Union[PdfExportRequest, Mapping[str, Any]]] = None,
+    *,
+    landscape: Optional[bool] = None,
+    print_background: Optional[bool] = None,
+    scale: Optional[float] = None,
+    page_ranges: Optional[str] = None,
+    prefer_css_page_size: Optional[bool] = None,
+) -> dict[str, Any]:
+    if isinstance(request, PdfExportRequest):
+        payload: dict[str, Any] = request.to_dict()
+    elif isinstance(request, Mapping):
+        payload = {k: v for k, v in request.items() if v is not None}
+    elif request is None:
+        payload = {}
+    else:
+        raise SahasraApiError(
+            "INVALID_CONFIG",
+            f"capture_pdf request must be a PdfExportRequest or mapping, got {type(request).__name__}",
+            http_status=0,
+        )
+
+    if landscape is not None:
+        payload["landscape"] = landscape
+    if print_background is not None:
+        payload["print_background"] = print_background
+    if scale is not None:
+        payload["scale"] = scale
+    if page_ranges is not None:
+        payload["page_ranges"] = page_ranges
+    if prefer_css_page_size is not None:
+        payload["prefer_css_page_size"] = prefer_css_page_size
+    return payload
+
+
 def _merge_ws_headers(
     default_headers: Mapping[str, str],
     call_headers: Optional[Mapping[str, str]],
@@ -1002,6 +1039,7 @@ class SahasraClient:
         max_nodes: Optional[int] = None,
         include_text: Optional[bool] = None,
         selector: Optional[str] = None,
+        include_iframes: Optional[bool] = None,
     ) -> SnapshotResponse:
         """``POST /v1/hands/{id}/snapshot`` — Captures a compact AXTree full or diff snapshot."""
         encoded = encode_path_segment(hand_id, "hand_id")
@@ -1012,6 +1050,7 @@ class SahasraClient:
             max_nodes=max_nodes,
             include_text=include_text,
             selector=selector,
+            include_iframes=include_iframes,
         ).to_dict()
         data = self._transport.request("POST", path, body=payload)
         return SnapshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
@@ -2118,7 +2157,33 @@ class SahasraClient:
         data = self._transport.request("POST", path, body=body)
         return ScreenshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
 
+    def capture_pdf(
+        self,
+        hand_id: str,
+        request: Optional[Union[PdfExportRequest, Mapping[str, Any]]] = None,
+        *,
+        landscape: Optional[bool] = None,
+        print_background: Optional[bool] = None,
+        scale: Optional[float] = None,
+        page_ranges: Optional[str] = None,
+        prefer_css_page_size: Optional[bool] = None,
+    ) -> PdfExportResponse:
+        """``POST /v1/hands/{id}/pdf`` — Exports the current page of a Hand as a PDF document."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/pdf"
+        body = _build_pdf_payload(
+            request,
+            landscape=landscape,
+            print_background=print_background,
+            scale=scale,
+            page_ranges=page_ranges,
+            prefer_css_page_size=prefer_css_page_size,
+        )
+        data = self._transport.request("POST", path, body=body)
+        return PdfExportResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+
     screenshot = capture_screenshot
+    pdf = capture_pdf
     subscribe_screencast = stream_hand_screencast
 
 

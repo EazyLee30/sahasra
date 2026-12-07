@@ -69,6 +69,8 @@ import type {
   OtaStageRequest,
   OtaStageResponse,
   OtaStatusResponse,
+  PdfExportRequest,
+  PdfExportResponse,
   PlanFleetPlacementRequest,
   RamGovernorEnforceRequest,
   RamGovernorEnforceResponse,
@@ -435,10 +437,18 @@ export class SahasraClient {
     options?: CallSignalOrOptions,
   ): Promise<SnapshotResponse> {
     const id = encodePathSegment(handId, 'handId');
+    let body: Record<string, unknown> = {};
+    if (req !== undefined) {
+      const { includeIframes, ...rest } = req;
+      body = { ...rest };
+      if (body['include_iframes'] === undefined && includeIframes !== undefined) {
+        body['include_iframes'] = includeIframes;
+      }
+    }
     return this.request<SnapshotResponse>(
       'POST',
       `/v1/hands/${id}/snapshot`,
-      { body: req ?? {} },
+      { body },
       options,
     );
   }
@@ -1312,6 +1322,30 @@ export class SahasraClient {
     options?: CallSignalOrOptions,
   ): Promise<ScreenshotResponse> {
     return this.captureScreenshot(handId, req, options);
+  }
+
+  /** `POST /v1/hands/{id}/pdf` — Exports the current page of a Hand as a PDF document. */
+  async capturePdf(
+    handId: HandId,
+    req?: PdfExportRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<PdfExportResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<PdfExportResponse>(
+      'POST',
+      `/v1/hands/${id}/pdf`,
+      { body: req ?? {} },
+      options,
+    );
+  }
+
+  /** Alias for {@link capturePdf} (`POST /v1/hands/{id}/pdf`). */
+  async pdf(
+    handId: HandId,
+    req?: PdfExportRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<PdfExportResponse> {
+    return this.capturePdf(handId, req, options);
   }
 
   private async request<T>(

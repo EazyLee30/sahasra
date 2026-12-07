@@ -89,6 +89,8 @@ from sahasra_sdk import (
     NavigateResponse,
     NetworkEntry,
     NetworkLogResponse,
+    PdfExportRequest,
+    PdfExportResponse,
     PlanFleetPlacementRequest,
     PreflightCheckItem,
     PreflightCheckReport,
@@ -128,6 +130,7 @@ from sahasra_sdk import (
     act_scroll,
     act_select,
     act_type,
+    act_upload,
     act_wait_for_selector,
     act_wait_for_text,
     act_wait_for_url,
@@ -1084,6 +1087,32 @@ def _make_handler_class(
                                 "height": 2400 if req.get("full_page") else 720,
                                 "byte_len": 16,
                                 "data_b64": "bW9jay1pbWFnZS1ieXRlcw==",
+                            }
+                        )
+                        return
+                    if sub == "pdf":
+                        if hand_id == "missing-hand":
+                            self._send_api_error(
+                                404,
+                                "HAND_NOT_FOUND",
+                                f"hand not found: {hand_id}",
+                                retryable=False,
+                                meta_request_id="req-wm-pdf-404",
+                            )
+                            return
+                        raw_pdf = (
+                            b"%PDF-1.4\nLANDSCAPE\n%%EOF\n"
+                            if req.get("landscape")
+                            else b"%PDF-1.4\nPORTRAIT\n%%EOF\n"
+                        )
+                        import base64
+
+                        self._send_ok(
+                            {
+                                "hand_id": hand_id,
+                                "mime_type": "application/pdf",
+                                "byte_len": len(raw_pdf),
+                                "data_b64": base64.b64encode(raw_pdf).decode("ascii"),
                             }
                         )
                         return
@@ -5027,6 +5056,194 @@ class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase)
                 await client.capture_screenshot("missing-hand")
             self.assertEqual(err_404.exception.http_status, 404)
             self.assertEqual(err_404.exception.code, "HAND_NOT_FOUND")
+
+    def test_wave_m_dto_roundtrips_and_upload_helper(self) -> None:
+        snap_req = SnapshotRequest(
+            mode="full",
+            include_text=True,
+            selector="#frame-host",
+            include_iframes=True,
+        )
+        self.assertEqual(
+            snap_req.to_dict(),
+            {
+                "mode": "full",
+                "include_text": True,
+                "selector": "#frame-host",
+                "include_iframes": True,
+            },
+        )
+        self.assertEqual(SnapshotRequest.from_dict(snap_req.to_dict()), snap_req)
+
+        self.assertEqual(
+            act_upload("@h1:e7", ["/tmp/a.pdf", "/tmp/b.png"]),
+            {"kind": "upload", "handle": "@h1:e7", "files": ["/tmp/a.pdf", "/tmp/b.png"]},
+        )
+        self.assertEqual(
+            act_upload("@h1:e7", "/tmp/single.pdf"),
+            {"kind": "upload", "handle": "@h1:e7", "files": ["/tmp/single.pdf"]},
+        )
+
+        pdf_req = PdfExportRequest(
+            landscape=True,
+            print_background=False,
+            scale=1.25,
+            page_ranges="1-3",
+            prefer_css_page_size=True,
+        )
+        self.assertEqual(
+            pdf_req.to_dict(),
+            {
+                "landscape": True,
+                "print_background": False,
+                "scale": 1.25,
+                "page_ranges": "1-3",
+                "prefer_css_page_size": True,
+            },
+        )
+        self.assertEqual(PdfExportRequest.from_dict(pdf_req.to_dict()), pdf_req)
+
+        pdf_resp = PdfExportResponse.from_dict(
+            {
+                "hand_id": "h1",
+                "mime_type": "application/pdf",
+                "byte_len": 26,
+                "data_b64": "JVBERi0xLjQ=",
+            }
+        )
+        self.assertEqual(PdfExportResponse.from_dict(pdf_resp.to_dict()), pdf_resp)
+
+    def test_sync_wave_m_iframe_snapshot_upload_and_capture_pdf(self) -> None:
+        import base64
+
+        with SahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-m-py-sync",
+            timeout=5.0,
+        ) as client:
+            snap = client.snapshot(
+                "h1",
+                mode="full",
+                include_iframes=True,
+                selector="#host",
+            )
+            self.assertEqual(snap.hand_id, "h1")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"mode": "full", "selector": "#host", "include_iframes": True},
+            )
+
+            upload_step = act_upload("@h1:e7", ["/tmp/invoice.pdf", "/tmp/receipt.png"])
+            act_res = client.act("h1", [upload_step])
+            self.assertEqual(act_res.applied, 1)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"actions": [upload_step]},
+            )
+
+            pdf_default = client.capture_pdf("h1")
+            self.assertIsInstance(pdf_default, PdfExportResponse)
+            self.assertEqual(pdf_default.hand_id, "h1")
+            self.assertEqual(pdf_default.mime_type, "application/pdf")
+            self.assertIn(b"PORTRAIT", base64.b64decode(pdf_default.data_b64))
+            self.assertEqual(self.fixture.state.last_request()["body"], {})
+
+            pdf_custom = client.pdf(
+                "hand/dev 1",
+                landscape=True,
+                print_background=False,
+                scale=0.8,
+                page_ranges="1-2",
+                prefer_css_page_size=True,
+            )
+            self.assertEqual(pdf_custom.hand_id, "hand/dev 1")
+            self.assertIn(b"LANDSCAPE", base64.b64decode(pdf_custom.data_b64))
+            self.assertEqual(
+                self.fixture.state.last_request()["path"],
+                "/v1/hands/hand%2Fdev%201/pdf",
+            )
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "landscape": True,
+                    "print_background": False,
+                    "scale": 0.8,
+                    "page_ranges": "1-2",
+                    "prefer_css_page_size": True,
+                },
+            )
+
+            pdf_dto = client.capture_pdf("h1", PdfExportRequest(scale=1.5))
+            self.assertEqual(pdf_dto.hand_id, "h1")
+            self.assertEqual(self.fixture.state.last_request()["body"], {"scale": 1.5})
+
+            with self.assertRaises(SahasraApiError) as err_404:
+                client.capture_pdf("missing-hand")
+            self.assertEqual(err_404.exception.http_status, 404)
+            self.assertEqual(err_404.exception.code, "HAND_NOT_FOUND")
+            self.assertEqual(err_404.exception.request_id, "req-wm-pdf-404")
+
+            with self.assertRaises(SahasraApiError) as err_empty:
+                client.capture_pdf("")
+            self.assertEqual(err_empty.exception.code, "INVALID_CONFIG")
+
+    async def test_async_wave_m_iframe_snapshot_upload_and_capture_pdf(self) -> None:
+        import base64
+
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url,
+            bearer_token="wave-m-py-async",
+            timeout=5.0,
+        ) as client:
+            snap = await client.snapshot("h1", include_iframes=True)
+            self.assertEqual(snap.hand_id, "h1")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"mode": "full", "include_iframes": True},
+            )
+
+            act_res = await client.act("h1", [act_upload("@h1:e3", "/tmp/report.pdf")])
+            self.assertEqual(act_res.applied, 1)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "actions": [
+                        {
+                            "kind": "upload",
+                            "handle": "@h1:e3",
+                            "files": ["/tmp/report.pdf"],
+                        }
+                    ]
+                },
+            )
+
+            pdf_resp = await client.capture_pdf(
+                "h1",
+                PdfExportRequest(landscape=True, print_background=False, scale=1.1),
+            )
+            self.assertIsInstance(pdf_resp, PdfExportResponse)
+            self.assertEqual(pdf_resp.mime_type, "application/pdf")
+            self.assertIn(b"LANDSCAPE", base64.b64decode(pdf_resp.data_b64))
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"landscape": True, "print_background": False, "scale": 1.1},
+            )
+
+            pdf_alias = await client.pdf("h1", page_ranges="1")
+            self.assertEqual(pdf_alias.hand_id, "h1")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {"page_ranges": "1"},
+            )
+
+            with self.assertRaises(SahasraApiError) as err_404:
+                await client.capture_pdf("missing-hand")
+            self.assertEqual(err_404.exception.http_status, 404)
+            self.assertEqual(err_404.exception.code, "HAND_NOT_FOUND")
+
+            with self.assertRaises(SahasraApiError) as err_empty:
+                await client.capture_pdf("")
+            self.assertEqual(err_empty.exception.code, "INVALID_CONFIG")
 
 
 if __name__ == "__main__":

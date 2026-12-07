@@ -77,6 +77,8 @@ import {
   type OtaStageRequest,
   type OtaStageResponse,
   type OtaStatusResponse,
+  type PdfExportRequest,
+  type PdfExportResponse,
   type PipelineStepTelemetry,
   type ProtocolActionSpec,
   type ProtocolPipelineSpec,
@@ -6813,6 +6815,36 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
           return wrap(payload);
         }
 
+        if (req.method === 'POST' && url.pathname.endsWith('/pdf')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/pdf'.length),
+          );
+          if (handId === 'missing-hand') {
+            return Response.json(
+              {
+                ok: false,
+                data: null,
+                error: {
+                  code: 'HAND_NOT_FOUND',
+                  message: 'hand missing-hand not found',
+                  retryable: false,
+                },
+                meta: { request_id: 'req_wm_pdf_404' },
+              },
+              { status: 404 },
+            );
+          }
+          const reqBody = (body ?? {}) as PdfExportRequest;
+          const raw = reqBody.landscape ? '%PDF-1.4\nLANDSCAPE\n%%EOF\n' : '%PDF-1.4\nPORTRAIT\n%%EOF\n';
+          const payload: PdfExportResponse = {
+            hand_id: handId,
+            mime_type: 'application/pdf',
+            byte_len: raw.length,
+            data_b64: btoa(raw),
+          };
+          return wrap(payload);
+        }
+
         return Response.json(
           {
             ok: false,
@@ -7010,5 +7042,102 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
       quality: 82,
       selector: '#summary',
     });
+  });
+
+  test('Wave M: snapshot include_iframes/includeIframes, upload action, and capturePdf / pdf alias', async () => {
+    const client = createSahasraClient({
+      baseUrl: waveLBaseUrl,
+      bearerToken: 'wave-l-token',
+    });
+
+    // 1. Snapshot with snake_case include_iframes and camelCase includeIframes alias
+    await client.snapshot('h1', {
+      mode: 'full',
+      include_iframes: true,
+      selector: '#frame-wrap',
+    });
+    expect(observed[0]?.body).toEqual({
+      mode: 'full',
+      include_iframes: true,
+      selector: '#frame-wrap',
+    });
+
+    await client.snapshot('h1', {
+      mode: 'full',
+      includeIframes: true,
+    });
+    expect(observed[1]?.body).toEqual({
+      mode: 'full',
+      include_iframes: true,
+    });
+    expect((observed[1]?.body as Record<string, unknown>)['includeIframes']).toBeUndefined();
+
+    // 2. Upload action in act() and batch()
+    const uploadAction: ActKind = {
+      kind: 'upload',
+      handle: '@h1:e7',
+      files: ['/tmp/invoice.pdf', '/tmp/receipt.png'],
+    };
+    const actRes = await client.act('h1', { actions: [uploadAction] });
+    expect(actRes.applied).toBe(1);
+    expect(observed[2]?.body).toEqual({ actions: [uploadAction] });
+
+    const batchRes = await client.batch('h1', {
+      actions: [uploadAction, { kind: 'click', handle: '@h1:e8' }],
+    });
+    expect(batchRes.applied).toBe(2);
+    expect(observed[3]?.body).toEqual({
+      actions: [uploadAction, { kind: 'click', handle: '@h1:e8' }],
+    });
+
+    // 3. capturePdf default + options + pdf alias
+    const defaultPdf = await client.capturePdf('h1');
+    expect(defaultPdf.hand_id).toBe('h1');
+    expect(defaultPdf.mime_type).toBe('application/pdf');
+    expect(atob(defaultPdf.data_b64)).toContain('%PDF-1.4\nPORTRAIT');
+    expect(defaultPdf.byte_len).toBe(atob(defaultPdf.data_b64).length);
+    expect(observed[4]?.method).toBe('POST');
+    expect(observed[4]?.rawPath).toBe('/v1/hands/h1/pdf');
+    expect(observed[4]?.body).toEqual({});
+
+    const customPdfReq: PdfExportRequest = {
+      landscape: true,
+      print_background: false,
+      scale: 1.25,
+      page_ranges: '1-3',
+      prefer_css_page_size: true,
+    };
+    const customPdf = await client.pdf('hand/dev 1', customPdfReq);
+    expect(customPdf.hand_id).toBe('hand/dev 1');
+    expect(customPdf.mime_type).toBe('application/pdf');
+    expect(atob(customPdf.data_b64)).toContain('%PDF-1.4\nLANDSCAPE');
+    expect(observed[5]?.method).toBe('POST');
+    expect(observed[5]?.pathname).toBe('/v1/hands/hand%2Fdev%201/pdf');
+    expect(observed[5]?.body).toEqual(customPdfReq);
+
+    // 4. Error handling: 404 propagation & empty handId validation
+    try {
+      await client.capturePdf('missing-hand');
+      throw new Error('Expected 404 on capturePdf');
+    } catch (err) {
+      expect(isSahasraApiError(err)).toBe(true);
+      if (isSahasraApiError(err)) {
+        expect(err.code).toBe('HAND_NOT_FOUND');
+        expect(err.httpStatus).toBe(404);
+        expect(err.requestId).toBe('req_wm_pdf_404');
+      }
+    }
+
+    for (const fn of [() => client.capturePdf(''), () => client.pdf('')]) {
+      try {
+        await fn();
+        throw new Error('Expected INVALID_CONFIG for empty handId');
+      } catch (err) {
+        expect(isSahasraApiError(err)).toBe(true);
+        if (isSahasraApiError(err)) {
+          expect(err.code).toBe('INVALID_CONFIG');
+        }
+      }
+    }
   });
 });

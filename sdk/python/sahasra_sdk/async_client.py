@@ -14,6 +14,7 @@ from .client import (
     _build_invoke_api_hand_payload,
     _build_license_key_payload,
     _build_mint_rbac_token_payload,
+    _build_pdf_payload,
     _build_plan_fleet_placement_payload,
     _build_register_fleet_node_payload,
     _build_run_desktop_action_payload,
@@ -86,6 +87,8 @@ from .types import (
     NavigateResponse,
     NetworkLogResponse,
     OverflowMode,
+    PdfExportRequest,
+    PdfExportResponse,
     PlanFleetPlacementRequest,
     RamGovernorEnforceRequest,
     RamGovernorEnforceResponse,
@@ -317,6 +320,7 @@ class AsyncSahasraClient:
         max_nodes: Optional[int] = None,
         include_text: Optional[bool] = None,
         selector: Optional[str] = None,
+        include_iframes: Optional[bool] = None,
     ) -> SnapshotResponse:
         """``POST /v1/hands/{id}/snapshot`` — Captures a compact AXTree full or diff snapshot."""
         encoded = encode_path_segment(hand_id, "hand_id")
@@ -327,6 +331,7 @@ class AsyncSahasraClient:
             max_nodes=max_nodes,
             include_text=include_text,
             selector=selector,
+            include_iframes=include_iframes,
         ).to_dict()
         data = await self._transport.request("POST", path, body=payload)
         return SnapshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
@@ -1443,7 +1448,33 @@ class AsyncSahasraClient:
         data = await self._transport.request("POST", path, body=body)
         return ScreenshotResponse.from_dict(_expect_mapping(data, f"POST {path}"))
 
+    async def capture_pdf(
+        self,
+        hand_id: str,
+        request: Optional[Union[PdfExportRequest, Mapping[str, Any]]] = None,
+        *,
+        landscape: Optional[bool] = None,
+        print_background: Optional[bool] = None,
+        scale: Optional[float] = None,
+        page_ranges: Optional[str] = None,
+        prefer_css_page_size: Optional[bool] = None,
+    ) -> PdfExportResponse:
+        """``POST /v1/hands/{id}/pdf`` — Exports the current page of a Hand as a PDF document."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/pdf"
+        body = _build_pdf_payload(
+            request,
+            landscape=landscape,
+            print_background=print_background,
+            scale=scale,
+            page_ranges=page_ranges,
+            prefer_css_page_size=prefer_css_page_size,
+        )
+        data = await self._transport.request("POST", path, body=body)
+        return PdfExportResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+
     screenshot = capture_screenshot
+    pdf = capture_pdf
     subscribe_screencast = stream_hand_screencast
 
 

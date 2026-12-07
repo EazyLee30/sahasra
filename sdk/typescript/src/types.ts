@@ -277,6 +277,10 @@ export interface SnapshotRequest {
   max_nodes?: number | null;
   include_text?: boolean;
   selector?: string | null;
+  /** Traverse child iframes and inline their interactive elements into the compact snapshot. */
+  include_iframes?: boolean;
+  /** Optional camelCase alias for `include_iframes` (normalized to `include_iframes` on the wire). */
+  includeIframes?: boolean;
 }
 
 /** Single interactive or semantically significant node inside a compact snapshot. */
@@ -359,6 +363,11 @@ export type ActKind =
       kind: 'wait_for_selector';
       selector: string;
       timeout_ms?: number;
+    }
+  | {
+      kind: 'upload';
+      handle: string;
+      files: string[];
     };
 
 /** Request DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`. */
@@ -2147,6 +2156,23 @@ export interface ScreenshotResponse {
   mime_type: string;
   width: number;
   height: number;
+  byte_len: number;
+  data_b64: string;
+}
+
+/** Request DTO for `POST /v1/hands/{id}/pdf`. */
+export interface PdfExportRequest {
+  landscape?: boolean;
+  print_background?: boolean;
+  scale?: number;
+  page_ranges?: string | null;
+  prefer_css_page_size?: boolean;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/pdf`. */
+export interface PdfExportResponse {
+  hand_id: HandId;
+  mime_type: string;
   byte_len: number;
   data_b64: string;
 }

@@ -30,9 +30,10 @@ use sahasra_core::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature, ConsoleEntry,
     ConsoleLogResponse, CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId,
     HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NetworkEntry,
-    NetworkLogResponse, SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotMode,
-    SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
-    SwarmTaskResult, SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
+    NetworkLogResponse, PdfExportRequest, PdfExportResponse, SahasraError, ScreenshotRequest,
+    ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
+    SwarmRunRequest, SwarmRunStatus, SwarmTaskResult, SwarmTaskSpec, SwarmTaskState,
+    TakeoverRequest,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -539,6 +540,7 @@ fn handle_hand_subroute(
         ("GET", "console") => handle_mock_console(&hand.hand_id, query),
         ("GET", "network") => handle_mock_network(&hand.hand_id, query),
         ("POST", "screenshot") => handle_mock_screenshot(&hand.hand_id, body),
+        ("POST", "pdf") => handle_mock_pdf(&hand.hand_id, body),
         _ => err_json(&SahasraError::Internal(format!(
             "unknown hand route {method} {path}"
         ))),
@@ -661,6 +663,19 @@ fn handle_mock_screenshot(hand_id: &HandId, body: &str) -> (u16, String) {
         mime_type: mime_type.to_owned(),
         width: 1280,
         height: 720,
+        byte_len: raw_bytes.len(),
+        data_b64,
+    };
+    ok_json(200, &resp)
+}
+
+fn handle_mock_pdf(hand_id: &HandId, body: &str) -> (u16, String) {
+    let _req: PdfExportRequest = serde_json::from_str(body).unwrap_or_default();
+    let raw_bytes: &[u8] = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    let data_b64 = base64::engine::general_purpose::STANDARD.encode(raw_bytes);
+    let resp = PdfExportResponse {
+        hand_id: hand_id.clone(),
+        mime_type: "application/pdf".to_owned(),
         byte_len: raw_bytes.len(),
         data_b64,
     };
@@ -1834,8 +1849,8 @@ fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
 
     let core_json = serde_json::to_string(&core).unwrap();
     assert!(
-        core_json.len() < 5_500,
-        "core (11-tool) MCP schema serialized size {} bytes must be < 5,500",
+        core_json.len() < 5_650,
+        "core (11-tool) MCP schema serialized size {} bytes must be < 5,650",
         core_json.len()
     );
 
@@ -1875,6 +1890,8 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     assert_eq!(snap_props["include_text"]["type"], "boolean");
     assert_eq!(snap_props["include_text"]["default"], false);
     assert_eq!(snap_props["selector"]["type"], "string");
+    assert_eq!(snap_props["include_iframes"]["type"], "boolean");
+    assert_eq!(snap_props["include_iframes"]["default"], false);
 
     let inspect_tool = find_tool("hand_inspect");
     assert_eq!(
@@ -1889,20 +1906,24 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let inspect_props = &inspect_tool["inputSchema"]["properties"];
     assert_eq!(
         inspect_props["kind"]["enum"],
-        json!(["console", "network", "screenshot"])
+        json!(["console", "network", "screenshot", "pdf"])
     );
+    assert_eq!(inspect_props["landscape"]["type"], "boolean");
+    assert_eq!(inspect_props["print_background"]["type"], "boolean");
+    assert_eq!(inspect_props["scale"]["type"], "number");
+    assert_eq!(inspect_props["page_ranges"]["type"], "string");
     assert!(
         inspect_props.get("clear").is_none(),
         "MCP `hand_inspect` must stay strictly read-only and never expose `clear`"
     );
 
-    let act_enum = find_tool("hand_act")["inputSchema"]["properties"]["action"]["enum"]
-        .as_array()
-        .unwrap();
+    let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
+    let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
         "hover",
         "select",
         "scroll",
+        "upload",
         "wait_for_text",
         "wait_for_url",
         "wait_for_selector",
@@ -1912,6 +1933,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
             "hand_act schema missing action verb `{verb}`"
         );
     }
+    assert_eq!(act_props["files"]["type"], "array");
 
     for name in ["hand_navigate", "hand_act", "hand_batch"] {
         let props = &find_tool(name)["inputSchema"]["properties"];
@@ -2438,6 +2460,350 @@ async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() 
             ActKind::WaitForSelector {
                 selector: "#pay-btn".to_owned(),
                 timeout_ms: 2_000,
+            },
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cli_wave_m_iframe_snapshot_and_upload_e2e() {
+    let server = MockUdsServer::start("cliwavemup");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "wavem-hand", "default");
+    let sock = server.socket_path().display().to_string();
+    let human = OutputConfig::new(false, false, true);
+
+    let snap_out = run_cli_with_sock(
+        &sock,
+        &["snapshot", "h1", "--include-iframes", "--selector", "#root"],
+        human,
+    )
+    .await;
+    assert_eq!(snap_out.exit_code, EXIT_OK);
+
+    let upload_out = run_cli_with_sock(
+        &sock,
+        &[
+            "act",
+            "h1",
+            "upload",
+            "@h1:e7",
+            "/tmp/invoice.pdf",
+            "/tmp/receipt.png",
+        ],
+        human,
+    )
+    .await;
+    assert_eq!(upload_out.exit_code, EXIT_OK);
+
+    let recorded = server.state.lock().await;
+    let snap_req: SnapshotRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(snap_req.include_iframes);
+    assert_eq!(snap_req.selector.as_deref(), Some("#root"));
+
+    let act_req: ActRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/act")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert_eq!(
+        act_req.actions,
+        vec![ActKind::Upload {
+            handle: "@h1:e7".to_owned(),
+            files: vec!["/tmp/invoice.pdf".to_owned(), "/tmp/receipt.png".to_owned()],
+        }]
+    );
+}
+
+#[tokio::test]
+async fn cli_wave_m_pdf_out_file_and_metadata_e2e() {
+    let server = MockUdsServer::start("cliwavempdf");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "wavem-pdf", "default");
+    let sock = server.socket_path().display().to_string();
+    let human = OutputConfig::new(false, false, true);
+    let json_cfg = OutputConfig::new(true, false, true);
+
+    let out_file = server.dir_path().join("exports/report.pdf");
+    let out_file_str = out_file.display().to_string();
+    let pdf_out = run_cli_with_sock(
+        &sock,
+        &[
+            "hand",
+            "pdf",
+            "h1",
+            "--out",
+            &out_file_str,
+            "--landscape",
+            "--no-background",
+            "--scale",
+            "1.25",
+            "--page-ranges",
+            "1-2",
+            "--prefer-css-page-size",
+        ],
+        human,
+    )
+    .await;
+    assert_eq!(pdf_out.exit_code, EXIT_OK);
+    let expected_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    assert_eq!(
+        pdf_out.stdout,
+        format!("Saved PDF to {out_file_str} ({} bytes)", expected_pdf.len())
+    );
+    assert_eq!(std::fs::read(&out_file).unwrap(), expected_pdf);
+
+    let pdf_meta = run_cli_with_sock(&sock, &["pdf", "h1"], human).await;
+    assert_eq!(pdf_meta.exit_code, EXIT_OK);
+    assert!(pdf_meta.stdout.contains("pdf for hand h1"));
+    assert!(pdf_meta.stdout.contains("application/pdf"));
+
+    let pdf_json = run_cli_with_sock(&sock, &["--json", "hand", "pdf", "h1"], json_cfg).await;
+    let pdf_env: Value = serde_json::from_str(&pdf_json.stdout).unwrap();
+    assert_eq!(pdf_env["ok"], true);
+    assert_eq!(pdf_env["data"]["hand_id"], "h1");
+    assert_eq!(pdf_env["data"]["mime_type"], "application/pdf");
+    assert_eq!(pdf_env["data"]["byte_len"], expected_pdf.len());
+
+    let recorded = server.state.lock().await;
+    let pdf_req: PdfExportRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/pdf")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(pdf_req.landscape);
+    assert!(!pdf_req.print_background);
+    assert_eq!(pdf_req.scale, Some(1.25));
+    assert_eq!(pdf_req.page_ranges.as_deref(), Some("1-2"));
+    assert!(pdf_req.prefer_css_page_size);
+}
+
+#[tokio::test]
+async fn mcp_wave_m_inspect_pdf_read_only_and_enclave_policy() {
+    let server = MockUdsServer::start("mcppdf");
+    {
+        let mut st = server.state.lock().await;
+        st.insert_seed_hand("h1", "pdf-hand", "default");
+        st.insert_seed_hand("h2", "blocked-hand", "secret");
+    }
+    let client = server.client();
+    let cfg = McpConfig {
+        enclave_allow: vec!["default".to_owned()],
+        read_only: true,
+        client_name: Some("pdf-agent".to_owned()),
+        profile: McpProfile::Core,
+    };
+
+    let frames = vec![
+        mcp_call(
+            1,
+            "hand_inspect",
+            &json!({
+                "hand_id": "h1",
+                "kind": "pdf",
+                "landscape": true,
+                "print_background": false,
+                "scale": 0.75,
+                "page_ranges": "1-2",
+                "prefer_css_page_size": true
+            }),
+        ),
+        mcp_call(
+            2,
+            "hand_inspect",
+            &json!({ "hand_id": "h1", "kind": "pdf", "scale": 3.0 }),
+        ),
+        mcp_call(
+            3,
+            "hand_inspect",
+            &json!({ "hand_id": "h1", "kind": "pdf", "clear": true }),
+        ),
+        mcp_call(
+            4,
+            "hand_inspect",
+            &json!({ "hand_id": "h2", "kind": "pdf" }),
+        ),
+    ];
+
+    let resps = run_mcp_session(&frames, cfg, &client).await;
+    assert_eq!(resps.len(), 4);
+
+    assert_eq!(resps[0]["result"]["isError"], false);
+    let pdf_val: Value =
+        serde_json::from_str(resps[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let expected_pdf = b"%PDF-1.4\n1 0 obj<<>>endobj\n%%EOF\n";
+    assert_eq!(
+        pdf_val,
+        json!({
+            "hand_id": "h1",
+            "mime_type": "application/pdf",
+            "byte_len": expected_pdf.len(),
+            "data_b64": base64::engine::general_purpose::STANDARD.encode(expected_pdf)
+        })
+    );
+
+    assert_eq!(resps[1]["result"]["isError"], true);
+    let scale_err: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(scale_err["code"], "INVALID_PARAMS");
+
+    assert_eq!(resps[2]["result"]["isError"], true);
+    let clear_err: Value =
+        serde_json::from_str(resps[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(clear_err["code"], "INVALID_PARAMS");
+
+    assert_eq!(resps[3]["result"]["isError"], true);
+    let enclave_err: Value =
+        serde_json::from_str(resps[3]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(enclave_err["code"], "POLICY_FORBIDDEN");
+
+    let recorded = server.state.lock().await;
+    let pdf_req: PdfExportRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/pdf")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(pdf_req.landscape);
+    assert!(!pdf_req.print_background);
+    assert_eq!(pdf_req.scale, Some(0.75));
+    assert_eq!(pdf_req.page_ranges.as_deref(), Some("1-2"));
+    assert!(pdf_req.prefer_css_page_size);
+}
+
+fn build_wave_m_upload_mcp_frames() -> Vec<Value> {
+    vec![
+        mcp_call(
+            1,
+            "hand_snapshot",
+            &json!({ "hand_id": "h1", "include_iframes": true, "include_text": true }),
+        ),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({
+                "hand_id": "h1",
+                "action": "upload",
+                "ref": "@h1:e4",
+                "files": ["/tmp/doc.pdf", "/tmp/img.png"]
+            }),
+        ),
+        mcp_call(
+            3,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "upload", "handle": "@h1:e5", "file": "/tmp/one.txt" }),
+        ),
+        mcp_call(
+            4,
+            "hand_batch",
+            &json!({
+                "hand_id": "h1",
+                "steps": [
+                    { "action": "upload", "ref": "@h1:e6", "path": "/tmp/by-path.csv" },
+                    { "action": "upload", "ref": "@h1:e7", "files": "/tmp/single-str.pdf" },
+                    { "kind": "upload", "handle": "@h1:e8", "files": ["/tmp/wire.pdf"] }
+                ]
+            }),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "upload", "ref": "@h1:e9", "files": [] }),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn mcp_wave_m_upload_action_and_include_iframes_forwarding() {
+    let server = MockUdsServer::start("mcpupload");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "upload-hand", "default");
+    let client = server.client();
+
+    let resps = run_mcp_session(
+        &build_wave_m_upload_mcp_frames(),
+        McpConfig::default(),
+        &client,
+    )
+    .await;
+    assert_eq!(resps.len(), 5);
+    for resp in &resps[..4] {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected MCP error: {resp}"
+        );
+    }
+    assert_eq!(resps[4]["result"]["isError"], true);
+    let empty_err: Value =
+        serde_json::from_str(resps[4]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(empty_err["code"], "INVALID_PARAMS");
+
+    let recorded = server.state.lock().await;
+    let snap_req: SnapshotRequest = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .unwrap();
+    assert!(snap_req.include_iframes);
+    assert!(snap_req.include_text);
+
+    let act_actions: Vec<ActKind> = recorded
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/act")
+        .flat_map(|r| serde_json::from_str::<ActRequest>(&r.body).unwrap().actions)
+        .collect();
+    assert_eq!(
+        act_actions,
+        vec![
+            ActKind::Upload {
+                handle: "@h1:e4".to_owned(),
+                files: vec!["/tmp/doc.pdf".to_owned(), "/tmp/img.png".to_owned()],
+            },
+            ActKind::Upload {
+                handle: "@h1:e5".to_owned(),
+                files: vec!["/tmp/one.txt".to_owned()],
+            },
+        ]
+    );
+
+    let batch_actions: Vec<ActKind> = recorded
+        .requests
+        .iter()
+        .find(|r| r.method == "POST" && r.target == "/v1/hands/h1/batch")
+        .map(|r| serde_json::from_str::<ActRequest>(&r.body).unwrap().actions)
+        .unwrap();
+    assert_eq!(
+        batch_actions,
+        vec![
+            ActKind::Upload {
+                handle: "@h1:e6".to_owned(),
+                files: vec!["/tmp/by-path.csv".to_owned()],
+            },
+            ActKind::Upload {
+                handle: "@h1:e7".to_owned(),
+                files: vec!["/tmp/single-str.pdf".to_owned()],
+            },
+            ActKind::Upload {
+                handle: "@h1:e8".to_owned(),
+                files: vec!["/tmp/wire.pdf".to_owned()],
             },
         ]
     );

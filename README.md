@@ -59,7 +59,7 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
-By default, `sahasra snapshot` keeps interactive controls and semantic landmarks (headings, status/alert regions, tables) while pruning plain `<p>` body prose for ~90% token savings; pass `--include-text` (or `include_text: true` in MCP) when you also want visible paragraphs included in snapshots and diffs, or `--selector "#main"` to scope a snapshot to a CSS subtree.
+By default, `sahasra snapshot` keeps interactive controls and semantic landmarks (headings, status/alert regions, tables) while pruning plain `<p>` body prose for ~90% token savings; pass `--include-text` (or `include_text: true` in MCP) to include visible paragraphs in snapshots and diffs, `--selector "#main"` to scope a snapshot to a CSS subtree, or `--include-iframes` (or `include_iframes: true` in MCP) to pierce child iframes.
 
 For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and system / `SSL_CERT_FILE` CA certificates.
 
@@ -69,21 +69,23 @@ To connect an agent, register `sahasra mcp` (full toolset) or `sahasra mcp --pro
 # Lean 11-tool MCP profile
 sahasra mcp --profile core
 
-# CSS-scoped snapshots & visible text
-sahasra hand snapshot h1 --selector "#main" --include-text
+# CSS-scoped snapshots, visible text & child iframes
+sahasra snapshot h1 --selector "#main" --include-text --include-iframes
 
-# DevTools inspection (also exposed in MCP via `hand_inspect`)
+# DevTools inspection & PDF export (also exposed in MCP via `hand_inspect`: console | network | screenshot | pdf)
 sahasra hand console h1
 sahasra hand network h1
 sahasra hand screenshot h1 --out page.png
+sahasra hand pdf h1 --out page.pdf --landscape
 
-# Rich actions & waits: hover | select | scroll | wait-text | wait-url | wait-selector
-sahasra hand act h1 hover @h1:e2
-sahasra hand act h1 select @h1:e3 pro
-sahasra hand act h1 scroll
-sahasra hand act h1 wait-text "Saved"
-sahasra hand act h1 wait-url "/dashboard"
-sahasra hand act h1 wait-selector "#main"
+# Rich actions, file upload & waits: hover | select | scroll | upload | wait-text | wait-url | wait-selector
+sahasra act h1 hover @h1:e2
+sahasra act h1 select @h1:e3 pro
+sahasra act h1 scroll
+sahasra act h1 upload @h1:e4 ./invoice.pdf
+sahasra act h1 wait-text "Saved"
+sahasra act h1 wait-url "/dashboard"
+sahasra act h1 wait-selector "#main"
 ```
 
 ## What you can run
@@ -94,7 +96,7 @@ sahasra hand act h1 wait-selector "#main"
 | Browser-free pipelines | Chain HTTP requests in TOML, pass cookies and extracted values between steps, or run external scripts inside an Enclave. The CDP recorder can turn a browser flow into a reusable pipeline. [Script guide](docs/11-script-engine-and-hot-upgrade.md) |
 | Parallel and mixed workflows | Run a bounded Swarm or combine browser and CLI steps in a DAG with checkpoints and approval gates. [Workflow examples](examples/) |
 | API, MCP, and desktop Hands | Call APIs and external MCP tools under Enclave policy. Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`. Native desktop input is available on macOS with explicit opt-in. |
-| Human control and local policy | Watch Hands in Sahasra Desk or the terminal. Take over a supported Chromium session without restarting it. Enclaves scope profiles, network rules, and permissions. A RAM governor and hash-chained audit logs help manage local runs. |
+| Human control and local policy | Watch Hands in Sahasra Desk (with its Live DevTools panel for console, network, screenshots, and PDF export) or the terminal. Take over a supported Chromium session without restarting it. Enclaves scope profiles, network rules, and permissions. A RAM governor and hash-chained audit logs help manage local runs. |
 
 ## Architecture
 

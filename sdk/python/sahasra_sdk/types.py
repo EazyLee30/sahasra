@@ -888,6 +888,7 @@ class SnapshotRequest:
     max_nodes: Optional[int] = None
     include_text: Optional[bool] = None
     selector: Optional[str] = None
+    include_iframes: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SnapshotRequest:
@@ -905,6 +906,11 @@ class SnapshotRequest:
                 else None
             ),
             selector=str(raw_selector) if raw_selector is not None else None,
+            include_iframes=(
+                bool(m["include_iframes"])
+                if "include_iframes" in m and m["include_iframes"] is not None
+                else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -915,6 +921,7 @@ class SnapshotRequest:
                 "max_nodes": self.max_nodes,
                 "include_text": self.include_text,
                 "selector": self.selector,
+                "include_iframes": self.include_iframes,
             }
         )
 
@@ -1101,6 +1108,15 @@ def act_wait_for_selector(
             "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
         }
     )
+
+
+def act_upload(
+    handle: str,
+    files: Union[str, Sequence[str]],
+) -> dict[str, Any]:
+    """Build an ``upload`` action dictionary attaching local file paths to an input handle."""
+    file_list = [files] if isinstance(files, str) else [str(item) for item in files]
+    return {"kind": "upload", "handle": handle, "files": file_list}
 
 
 @dataclass
@@ -5438,6 +5454,84 @@ class ScreenshotResponse:
         }
 
 
+@dataclass
+class PdfExportRequest:
+    """Request DTO for ``POST /v1/hands/{id}/pdf``."""
+
+    landscape: Optional[bool] = None
+    print_background: Optional[bool] = None
+    scale: Optional[float] = None
+    page_ranges: Optional[str] = None
+    prefer_css_page_size: Optional[bool] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PdfExportRequest:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        raw_ranges = m.get("page_ranges")
+        return cls(
+            landscape=(
+                bool(m["landscape"])
+                if "landscape" in m and m["landscape"] is not None
+                else None
+            ),
+            print_background=(
+                bool(m["print_background"])
+                if "print_background" in m and m["print_background"] is not None
+                else None
+            ),
+            scale=_as_optional_float(m.get("scale")),
+            page_ranges=str(raw_ranges) if raw_ranges is not None else None,
+            prefer_css_page_size=(
+                bool(m["prefer_css_page_size"])
+                if "prefer_css_page_size" in m and m["prefer_css_page_size"] is not None
+                else None
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(
+            {
+                "landscape": self.landscape,
+                "print_background": self.print_background,
+                "scale": self.scale,
+                "page_ranges": self.page_ranges,
+                "prefer_css_page_size": self.prefer_css_page_size,
+            }
+        )
+
+
+@dataclass
+class PdfExportResponse:
+    """Response DTO for ``POST /v1/hands/{id}/pdf``."""
+
+    hand_id: HandId
+    mime_type: str = "application/pdf"
+    byte_len: int = 0
+    data_b64: str = ""
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PdfExportResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=str(m.get("hand_id", "")),
+            mime_type=str(m.get("mime_type", "application/pdf")),
+            byte_len=int(m.get("byte_len", 0)),
+            data_b64=str(m.get("data_b64", "")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "mime_type": self.mime_type,
+            "byte_len": self.byte_len,
+            "data_b64": self.data_b64,
+        }
+
+
 __all__ = [
     "ActKind",
     "ActRequest",
@@ -5622,6 +5716,8 @@ __all__ = [
     "ScreenshotFormat",
     "ScreenshotRequest",
     "ScreenshotResponse",
+    "PdfExportRequest",
+    "PdfExportResponse",
     "act_click",
     "act_eval",
     "act_hover",
@@ -5630,6 +5726,7 @@ __all__ = [
     "act_scroll",
     "act_select",
     "act_type",
+    "act_upload",
     "act_wait_for_selector",
     "act_wait_for_text",
     "act_wait_for_url",

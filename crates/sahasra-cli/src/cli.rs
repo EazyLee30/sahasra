@@ -99,7 +99,7 @@ pub enum Command {
     /// Capture a compact AXTree snapshot or incremental Delta Diff from a Hand.
     Snapshot(SnapshotArgs),
 
-    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `hover`, `select`, `scroll`, `wait`, `wait-text`, `wait-url`, `wait-selector`, `eval`).
+    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `hover`, `select`, `scroll`, `upload`, `wait`, `wait-text`, `wait-url`, `wait-selector`, `eval`).
     Act(ActArgs),
 
     /// Read captured browser console logs from a Hand (alias for `sahasra hand console`).
@@ -110,6 +110,9 @@ pub enum Command {
 
     /// Capture a PNG/JPEG screenshot from a Hand (alias for `sahasra hand screenshot`).
     Screenshot(HandScreenshotArgs),
+
+    /// Export the current page of a Hand to PDF (alias for `sahasra hand pdf`).
+    Pdf(HandPdfArgs),
 
     /// Execute a bounded concurrent Swarm manifest (`tasks.toml`).
     Swarm(SwarmArgs),
@@ -306,6 +309,9 @@ pub enum HandCommand {
 
     /// Capture a PNG/JPEG screenshot from a Hand.
     Screenshot(HandScreenshotArgs),
+
+    /// Export the current page of a Hand to PDF.
+    Pdf(HandPdfArgs),
 }
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
@@ -399,6 +405,37 @@ pub struct HandScreenshotArgs {
     /// Optional CSS selector to capture a specific DOM element.
     #[arg(long, value_name = "CSS")]
     pub selector: Option<String>,
+}
+
+/// Arguments for `sahasra hand pdf` and top-level `sahasra pdf`.
+#[derive(Args, Debug, Clone)]
+pub struct HandPdfArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+
+    /// Write the decoded PDF binary to this file path.
+    #[arg(long, value_name = "PATH")]
+    pub out: Option<PathBuf>,
+
+    /// Render PDF pages in landscape orientation.
+    #[arg(long)]
+    pub landscape: bool,
+
+    /// Omit CSS background graphics and colors (`print_background = false`).
+    #[arg(long)]
+    pub no_background: bool,
+
+    /// Page rendering scale factor (`0.1`–`2.0`).
+    #[arg(long, value_name = "F64", value_parser = parse_pdf_scale)]
+    pub scale: Option<f64>,
+
+    /// Paper ranges to print (e.g. `"1-5, 8, 11-13"`).
+    #[arg(long, value_name = "RANGES")]
+    pub page_ranges: Option<String>,
+
+    /// Honor CSS `@page` size declarations over default page dimensions.
+    #[arg(long)]
+    pub prefer_css_page_size: bool,
 }
 
 /// Arguments for `sahasra hand migrate`.
@@ -533,6 +570,10 @@ pub struct SnapshotArgs {
     /// Optional CSS selector scoping the snapshot subtree (e.g. `#main`, `form.checkout`).
     #[arg(long, value_name = "CSS")]
     pub selector: Option<String>,
+
+    /// Traverse child iframes and inline their interactive elements into the compact snapshot.
+    #[arg(long)]
+    pub include_iframes: bool,
 }
 
 /// Arguments for `sahasra act`.
@@ -650,6 +691,15 @@ pub enum ActSubcommand {
         #[arg(long, default_value_t = 5_000, value_name = "MS")]
         timeout_ms: u64,
     },
+
+    /// Attach one or more local file paths to an `<input type="file">` handle.
+    Upload {
+        /// Compact element handle from `sahasra snapshot`.
+        handle: String,
+        /// One or more local file paths to attach.
+        #[arg(required = true, num_args = 1.., value_name = "FILE")]
+        files: Vec<String>,
+    },
 }
 
 impl From<ActSubcommand> for ActKind {
@@ -705,6 +755,7 @@ impl From<ActSubcommand> for ActKind {
                 selector,
                 timeout_ms,
             },
+            ActSubcommand::Upload { handle, files } => Self::Upload { handle, files },
         }
     }
 }
@@ -1576,6 +1627,23 @@ pub fn parse_rbac_token_id(raw: &str) -> Result<String, String> {
 }
 
 /// Parses `--ram-budget` values specified as raw MiB (`2048`) or unit-suffixed (`2048MiB`, `4GiB`).
+/// Parses `--scale` for `sahasra hand pdf` / `sahasra pdf`, enforcing `0.1..=2.0`.
+pub fn parse_pdf_scale(raw: &str) -> Result<f64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("PDF scale cannot be empty; expected a number between 0.1 and 2.0".to_owned());
+    }
+    let val: f64 = trimmed.parse().map_err(|_| {
+        format!("invalid PDF scale `{raw}`; expected a finite number between 0.1 and 2.0")
+    })?;
+    if !val.is_finite() || !(0.1..=2.0).contains(&val) {
+        return Err(format!(
+            "PDF scale `{raw}` out of range; expected a finite number between 0.1 and 2.0"
+        ));
+    }
+    Ok(val)
+}
+
 pub fn parse_ram_budget_mb(raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -4300,5 +4368,96 @@ mod tests {
             Cli::try_parse_from(["sahasra", "hand", "screenshot", "h1", "--quality", "101"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn parses_wave_m_iframe_upload_and_pdf_subcommands() {
+        Cli::command().debug_assert();
+
+        let snap = Cli::try_parse_from([
+            "sahasra",
+            "snapshot",
+            "h1",
+            "--include-iframes",
+            "--selector",
+            "#frame-host",
+        ])
+        .unwrap();
+        match snap.command {
+            Command::Snapshot(args) => {
+                assert_eq!(args.hand, "h1");
+                assert!(args.include_iframes);
+                assert_eq!(args.selector.as_deref(), Some("#frame-host"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let upload = Cli::try_parse_from([
+            "sahasra",
+            "act",
+            "h1",
+            "upload",
+            "@h1:e7",
+            "/tmp/a.pdf",
+            "/tmp/b.png",
+        ])
+        .unwrap();
+        match upload.command {
+            Command::Act(args) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(
+                    ActKind::from(args.action),
+                    ActKind::Upload {
+                        handle: "@h1:e7".to_owned(),
+                        files: vec!["/tmp/a.pdf".to_owned(), "/tmp/b.png".to_owned()],
+                    }
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert!(Cli::try_parse_from(["sahasra", "act", "h1", "upload", "@h1:e7"]).is_err());
+
+        let pdf = Cli::try_parse_from([
+            "sahasra",
+            "hand",
+            "pdf",
+            "h1",
+            "--out",
+            "/tmp/report.pdf",
+            "--landscape",
+            "--no-background",
+            "--scale",
+            "1.25",
+            "--page-ranges",
+            "1-3,5",
+            "--prefer-css-page-size",
+        ])
+        .unwrap();
+        match pdf.command {
+            Command::Hand(HandArgs {
+                command: HandCommand::Pdf(args),
+            }) => {
+                assert_eq!(args.hand, "h1");
+                assert_eq!(args.out, Some(PathBuf::from("/tmp/report.pdf")));
+                assert!(args.landscape);
+                assert!(args.no_background);
+                assert_eq!(args.scale, Some(1.25));
+                assert_eq!(args.page_ranges.as_deref(), Some("1-3,5"));
+                assert!(args.prefer_css_page_size);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let top_pdf = Cli::try_parse_from(["sahasra", "pdf", "h1", "--scale", "0.1"]).unwrap();
+        assert!(matches!(top_pdf.command, Command::Pdf(_)));
+        assert!(Cli::try_parse_from(["sahasra", "pdf", "h1", "--scale", "2.0"]).is_ok());
+
+        for bad_scale in ["0.09", "2.01", "0", "-1", "NaN", "inf", "abc"] {
+            assert!(
+                Cli::try_parse_from(["sahasra", "hand", "pdf", "h1", "--scale", bad_scale])
+                    .is_err(),
+                "expected invalid `--scale {bad_scale}` to fail"
+            );
+        }
     }
 }
