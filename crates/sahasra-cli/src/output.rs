@@ -4,8 +4,9 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use sahasra_core::{
-    ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, FleetPlacementDecision, FleetSnapshot,
-    HandSummary, HealthResponse, LicenseStatusResponse, OverflowMode, OverflowTarget, RoutingMode,
+    ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, ConsoleLogResponse,
+    FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse, LicenseStatusResponse,
+    NetworkLogResponse, OverflowMode, OverflowTarget, RoutingMode, ScreenshotResponse,
     SnapshotResponse, SwarmRunStatus,
 };
 use serde::Serialize;
@@ -320,6 +321,101 @@ pub fn format_act_response(resp: &ActResponse) -> String {
         }
     }
     out
+}
+
+/// Formats a [`ConsoleLogResponse`] for `sahasra hand console` / `sahasra console`.
+pub fn format_console_logs(resp: &ConsoleLogResponse) -> String {
+    let mut out = format!(
+        "console logs for hand {} ({}/{} entries)",
+        resp.hand_id,
+        resp.entries.len(),
+        resp.total_captured
+    );
+    if resp.entries.is_empty() {
+        out.push_str("\nNo console entries captured.");
+        return out;
+    }
+    for entry in &resp.entries {
+        let level = entry.level.to_ascii_uppercase();
+        let _ = write!(out, "\n  [{level}] {}", entry.text);
+        match (entry.url.as_deref().filter(|u| !u.is_empty()), entry.line) {
+            (Some(url), Some(line)) => {
+                let _ = write!(out, " ({url}:{line})");
+            }
+            (Some(url), None) => {
+                let _ = write!(out, " ({url})");
+            }
+            (None, _) => {}
+        }
+    }
+    out
+}
+
+/// Formats a [`NetworkLogResponse`] for `sahasra hand network` / `sahasra network`.
+pub fn format_network_logs(resp: &NetworkLogResponse) -> String {
+    let mut out = format!(
+        "network logs for hand {} ({}/{} entries)",
+        resp.hand_id,
+        resp.entries.len(),
+        resp.total_captured
+    );
+    if resp.entries.is_empty() {
+        out.push_str("\nNo network entries captured.");
+        return out;
+    }
+    out.push_str("\nSTATUS  METHOD  TYPE         DURATION  URL");
+    for entry in &resp.entries {
+        let status = match entry.status {
+            Some(code) => code.to_string(),
+            None if entry.failed => "ERR".to_owned(),
+            None => "-".to_owned(),
+        };
+        let resource_type = entry
+            .resource_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("-");
+        let duration = entry
+            .duration_ms
+            .map_or_else(|| "-".to_owned(), |ms| format!("{ms}ms"));
+        let _ = write!(
+            out,
+            "\n{:<7} {:<7} {:<12} {:<9} {}",
+            status, entry.method, resource_type, duration, entry.url
+        );
+        if entry.failed {
+            match entry.error_text.as_deref().filter(|s| !s.is_empty()) {
+                Some(err_text) => {
+                    let _ = write!(out, " [FAILED: {err_text}]");
+                }
+                None => out.push_str(" [FAILED]"),
+            }
+        }
+    }
+    out
+}
+
+/// Formats a [`ScreenshotResponse`] for `sahasra hand screenshot` / `sahasra screenshot`.
+pub fn format_screenshot_response(resp: &ScreenshotResponse, out_path: Option<&Path>) -> String {
+    if let Some(path) = out_path {
+        return format!(
+            "Saved screenshot to {} ({}x{}, {} bytes)",
+            path.display(),
+            resp.width,
+            resp.height,
+            resp.byte_len
+        );
+    }
+    format!(
+        "screenshot for hand {}\n  format    : {} ({})\n  size      : {}x{}\n  bytes     : {}\n  data_b64  : {} chars (pass --out <PATH> to write image file)",
+        resp.hand_id,
+        resp.format,
+        resp.mime_type,
+        resp.width,
+        resp.height,
+        resp.byte_len,
+        resp.data_b64.len()
+    )
 }
 
 /// Formats a [`SwarmRunStatus`] for `sahasra swarm`.
@@ -2508,5 +2604,104 @@ mod tests {
         assert!(rendered.contains("strategy     : apfs_clonefile"));
         assert!(rendered.contains("files_copied : 12"));
         assert!(rendered.contains("/tmp/sahasra/enclaves/beta/profile"));
+    }
+
+    #[test]
+    fn formats_console_network_and_screenshot_outputs() {
+        use sahasra_core::{ConsoleEntry, HandId, NetworkEntry};
+
+        let empty_console = ConsoleLogResponse {
+            hand_id: HandId::new("h1"),
+            entries: Vec::new(),
+            total_captured: 0,
+        };
+        assert!(format_console_logs(&empty_console).contains("No console entries captured."));
+
+        let console_out = format_console_logs(&ConsoleLogResponse {
+            hand_id: HandId::new("h1"),
+            entries: vec![
+                ConsoleEntry {
+                    level: "error".to_owned(),
+                    text: "Uncaught ReferenceError".to_owned(),
+                    timestamp_ms: 1_700_000_000_000,
+                    url: Some("https://example.com/app.js".to_owned()),
+                    line: Some(42),
+                },
+                ConsoleEntry {
+                    level: "log".to_owned(),
+                    text: "Ready".to_owned(),
+                    timestamp_ms: 1_700_000_000_010,
+                    url: None,
+                    line: None,
+                },
+            ],
+            total_captured: 5,
+        });
+        assert!(console_out.contains("console logs for hand h1 (2/5 entries)"));
+        assert!(
+            console_out.contains("[ERROR] Uncaught ReferenceError (https://example.com/app.js:42)")
+        );
+        assert!(console_out.contains("[LOG] Ready"));
+
+        let empty_net = NetworkLogResponse {
+            hand_id: HandId::new("h1"),
+            entries: Vec::new(),
+            total_captured: 0,
+        };
+        assert!(format_network_logs(&empty_net).contains("No network entries captured."));
+
+        let net_out = format_network_logs(&NetworkLogResponse {
+            hand_id: HandId::new("h1"),
+            entries: vec![
+                NetworkEntry {
+                    request_id: "r1".to_owned(),
+                    method: "GET".to_owned(),
+                    url: "https://example.com/".to_owned(),
+                    status: Some(200),
+                    mime_type: Some("text/html".to_owned()),
+                    resource_type: Some("Document".to_owned()),
+                    duration_ms: Some(15),
+                    failed: false,
+                    error_text: None,
+                    timestamp_ms: 1_700_000_000_000,
+                },
+                NetworkEntry {
+                    request_id: "r2".to_owned(),
+                    method: "POST".to_owned(),
+                    url: "https://example.com/api/checkout".to_owned(),
+                    status: Some(500),
+                    mime_type: Some("application/json".to_owned()),
+                    resource_type: Some("Fetch".to_owned()),
+                    duration_ms: Some(112),
+                    failed: true,
+                    error_text: Some("Internal Server Error".to_owned()),
+                    timestamp_ms: 1_700_000_000_100,
+                },
+            ],
+            total_captured: 10,
+        });
+        assert!(net_out.contains("network logs for hand h1 (2/10 entries)"));
+        assert!(net_out.contains("200"));
+        assert!(net_out.contains("15ms"));
+        assert!(net_out.contains("[FAILED: Internal Server Error]"));
+
+        let shot = ScreenshotResponse {
+            hand_id: HandId::new("h1"),
+            format: "png".to_owned(),
+            mime_type: "image/png".to_owned(),
+            width: 1280,
+            height: 720,
+            byte_len: 1234,
+            data_b64: "iVBORw0KGgo=".to_owned(),
+        };
+        assert_eq!(
+            format_screenshot_response(&shot, Some(Path::new("/tmp/out.png"))),
+            "Saved screenshot to /tmp/out.png (1280x720, 1234 bytes)"
+        );
+        let summary = format_screenshot_response(&shot, None);
+        assert!(summary.contains("screenshot for hand h1"));
+        assert!(summary.contains("png (image/png)"));
+        assert!(summary.contains("1280x720"));
+        assert!(summary.contains("1234"));
     }
 }
