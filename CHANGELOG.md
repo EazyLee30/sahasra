@@ -6,6 +6,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- **MCP Tool Annotations & `2025-03-26` Negotiation**: Declared explicit `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 `sahasra mcp` tools aligned with `McpConfig::is_read_only_tool`, added `2025-03-26` protocol version negotiation alongside the `2024-11-05` default, and added the verified M8ven badge to the trilingual READMEs.
+
 ---
 
 ## [1.3.1] - 2026-12-05

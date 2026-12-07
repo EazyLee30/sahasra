@@ -1317,3 +1317,123 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
     let sent_body: Value = serde_json::from_str(&recorded.requests[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
 }
+
+#[tokio::test]
+async fn mcp_initialize_negotiates_supported_protocol_versions() {
+    let server = MockUdsServer::start("mcpver");
+    let client = server.client();
+
+    let resps = run_mcp_session(
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "clientInfo": { "name": "mcp-host", "version": "2.0" }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2099-01-01",
+                    "clientInfo": { "name": "future-host", "version": "9.0" }
+                }
+            }),
+        ],
+        McpConfig::default(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(resps.len(), 2);
+    assert_eq!(resps[0]["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(resps[1]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn mcp_tools_declare_all_four_boolean_annotations() {
+    let server = MockUdsServer::start("mcpann");
+    let client = server.client();
+
+    let resps = run_mcp_session(
+        &[json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })],
+        McpConfig::default(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(resps.len(), 1);
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), ALL_TOOL_NAMES.len());
+
+    let mut read_only_count = 0_usize;
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let annotations = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing `annotations` object"));
+
+        let read_only = annotations
+            .get("readOnlyHint")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing boolean `readOnlyHint`"));
+        let destructive = annotations
+            .get("destructiveHint")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing boolean `destructiveHint`"));
+        let idempotent = annotations
+            .get("idempotentHint")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing boolean `idempotentHint`"));
+        let _open_world = annotations
+            .get("openWorldHint")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| panic!("MCP tool `{name}` missing boolean `openWorldHint`"));
+
+        assert_eq!(
+            read_only,
+            McpConfig::is_read_only_tool(name),
+            "tool `{name}` readOnlyHint drifted from McpConfig::is_read_only_tool"
+        );
+        if read_only {
+            read_only_count += 1;
+            assert!(
+                !destructive,
+                "read-only tool `{name}` must set destructiveHint=false"
+            );
+            assert!(
+                idempotent,
+                "read-only tool `{name}` must set idempotentHint=true"
+            );
+        }
+    }
+    assert_eq!(read_only_count, 6);
+
+    let expected = [
+        ("hand_list", (true, false, true, false)),
+        ("hand_create", (false, false, false, true)),
+        ("hand_act", (false, true, false, true)),
+        ("sahasra_system_reload", (false, false, true, false)),
+        ("sahasra_script_manage", (false, true, false, false)),
+        ("sahasra_system_update", (false, true, false, true)),
+    ];
+    for (name, (ro, dest, idem, open)) in expected {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool `{name}`"));
+        assert_eq!(
+            tool["annotations"],
+            json!({
+                "readOnlyHint": ro,
+                "destructiveHint": dest,
+                "idempotentHint": idem,
+                "openWorldHint": open
+            })
+        );
+    }
+}

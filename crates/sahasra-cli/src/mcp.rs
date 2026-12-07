@@ -26,8 +26,12 @@ use crate::client::{
 };
 use crate::error::CliError;
 
-/// MCP JSON-RPC protocol revision negotiated during `initialize`.
+/// Default MCP JSON-RPC protocol revision negotiated during `initialize`.
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Supported MCP JSON-RPC protocol revisions accepted during `initialize`
+/// (includes `2025-03-26` for MCP `ToolAnnotations`).
+pub const SUPPORTED_MCP_PROTOCOL_VERSIONS: [&str; 2] = ["2024-11-05", "2025-03-26"];
 
 /// Canonical names of the 10 MVP MCP tools (`docs/05-mvp-specification.md` §3.3).
 pub const MVP_TOOL_NAMES: [&str; 10] = [
@@ -297,10 +301,16 @@ fn handle_initialize(
         *client = client.clone().with_client_name(name);
     }
 
+    let negotiated_version = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|requested| SUPPORTED_MCP_PROTOCOL_VERSIONS.contains(requested))
+        .unwrap_or(MCP_PROTOCOL_VERSION);
+
     jsonrpc_ok(
         id,
         &json!({
-            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "protocolVersion": negotiated_version,
             "capabilities": {
                 "tools": {
                     "listChanged": false
@@ -2469,6 +2479,12 @@ fn wave_g_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "sahasra_script_record",
         "description": "Start, inspect, or stop the Zero-Browser Recorder on a browser Hand to capture live HTTP/Fetch/XHR exchanges, synthesize a reusable protocol_pipeline TOML script, and optionally persist the script and Enclave Vault cookies.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": false,
+            "openWorldHint": false
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2538,200 +2554,240 @@ fn wave_g_tool_definitions() -> Vec<Value> {
 
 fn wave_f_tool_definitions() -> Vec<Value> {
     vec![
-        json!({
-            "name": "sahasra_script_run",
-            "description": "Execute a built-in/user script or inline `protocol_pipeline` in zero-browser mode with optional human payment handoff.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "script_name": {
-                        "type": "string",
-                        "description": "Registered built-in or user script name to execute"
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
-                        "description": "Script runtime kind for inline execution or override"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Inline script source text for python, bun, node, or shell execution"
-                    },
-                    "pipeline": {
-                        "type": "object",
-                        "description": "Inline ProtocolPipelineSpec JSON object for zero-browser HTTP/TLS pipelines"
-                    },
-                    "enclave": {
-                        "type": "string",
-                        "default": "default",
-                        "description": "Target Enclave name for proxy routing, cookies, and policy enforcement"
-                    },
-                    "source_hand_id": {
-                        "type": "string",
-                        "description": "Optional existing browser Hand ID whose live cookies/session seed the script"
-                    },
-                    "vars": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" },
-                        "description": "Template and environment variables map (string keys and values)"
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional execution timeout in milliseconds"
-                    },
-                    "materialize_browser_on_handoff": {
-                        "type": "boolean",
-                        "description": "Whether to launch/materialize a browser Hand when human payment handoff is triggered"
-                    },
-                    "notify_desktop": {
-                        "type": "boolean",
-                        "description": "Whether to emit a local OS desktop notification on human handoff"
-                    }
+        script_run_tool_definition(),
+        script_manage_tool_definition(),
+    ]
+}
+
+fn script_run_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_script_run",
+        "description": "Execute a built-in/user script or inline `protocol_pipeline` in zero-browser mode with optional human payment handoff.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "script_name": {
+                    "type": "string",
+                    "description": "Registered built-in or user script name to execute"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
+                    "description": "Script runtime kind for inline execution or override"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Inline script source text for python, bun, node, or shell execution"
+                },
+                "pipeline": {
+                    "type": "object",
+                    "description": "Inline ProtocolPipelineSpec JSON object for zero-browser HTTP/TLS pipelines"
+                },
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Target Enclave name for proxy routing, cookies, and policy enforcement"
+                },
+                "source_hand_id": {
+                    "type": "string",
+                    "description": "Optional existing browser Hand ID whose live cookies/session seed the script"
+                },
+                "vars": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Template and environment variables map (string keys and values)"
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional execution timeout in milliseconds"
+                },
+                "materialize_browser_on_handoff": {
+                    "type": "boolean",
+                    "description": "Whether to launch/materialize a browser Hand when human payment handoff is triggered"
+                },
+                "notify_desktop": {
+                    "type": "boolean",
+                    "description": "Whether to emit a local OS desktop notification on human handoff"
                 }
             }
-        }),
-        json!({
-            "name": "sahasra_script_manage",
-            "description": "List, inspect, save/update, or delete zero-browser protocol pipelines and local scripts managed by sahasrad.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["list", "get", "save", "delete"],
-                        "description": "Script catalog operation to perform"
-                    },
-                    "name": {
-                        "type": "string",
-                        "description": "Script identifier name (required for `get`, `save`, and `delete`)"
-                    },
-                    "kind": {
-                        "type": "string",
-                        "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
-                        "description": "Script runtime kind (required for `save`)"
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "Optional human-readable description for `save`"
-                    },
-                    "content": {
-                        "type": "string",
-                        "description": "Script source text for `save` (`python`, `bun`, `node`, `shell`)"
-                    },
-                    "pipeline": {
-                        "type": "object",
-                        "description": "ProtocolPipelineSpec JSON object for `save` (`protocol_pipeline`)"
-                    },
-                    "tags": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional categorization tags for `save`"
-                    }
+        }
+    })
+}
+
+fn script_manage_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_script_manage",
+        "description": "List, inspect, save/update, or delete zero-browser protocol pipelines and local scripts managed by sahasrad.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "get", "save", "delete"],
+                    "description": "Script catalog operation to perform"
                 },
-                "required": ["action"]
-            }
-        }),
-    ]
+                "name": {
+                    "type": "string",
+                    "description": "Script identifier name (required for `get`, `save`, and `delete`)"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
+                    "description": "Script runtime kind (required for `save`)"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "Optional human-readable description for `save`"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "Script source text for `save` (`python`, `bun`, `node`, `shell`)"
+                },
+                "pipeline": {
+                    "type": "object",
+                    "description": "ProtocolPipelineSpec JSON object for `save` (`protocol_pipeline`)"
+                },
+                "tags": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional categorization tags for `save`"
+                }
+            },
+            "required": ["action"]
+        }
+    })
 }
 
 fn wave_e_tool_definitions() -> Vec<Value> {
     vec![
-        json!({
-            "name": "sahasra_system_update",
-            "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, roll back, or inspect/update Auto-OTA policy for sahasrad.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["status", "check", "stage", "apply", "rollback", "policy_get", "policy_set"],
-                        "description": "OTA lifecycle or policy operation to execute"
-                    },
-                    "channel": {
-                        "type": "string",
-                        "enum": ["stable", "beta", "nightly"],
-                        "description": "Release channel for `check` or `policy_set` (`stable`, `beta`, or `nightly`)"
-                    },
-                    "manifest_url": {
-                        "type": "string",
-                        "description": "Optional custom release manifest URL for `check`, `stage`, or `policy_set`"
-                    },
-                    "version": {
-                        "type": "string",
-                        "description": "Target release version string for `stage`"
-                    },
-                    "artifact_url": {
-                        "type": "string",
-                        "description": "Direct release artifact URL for `stage`"
-                    },
-                    "sha256": {
-                        "type": "string",
-                        "description": "Expected SHA-256 hex digest for `stage`"
-                    },
-                    "signature_b64": {
-                        "type": "string",
-                        "description": "Base64-encoded Ed25519 signature for `stage`"
-                    },
-                    "public_key_b64": {
-                        "type": "string",
-                        "description": "Optional Base64-encoded Ed25519 verifying key for `stage`"
-                    },
-                    "defer_while_busy": {
-                        "type": "boolean",
-                        "description": "Defer binary swap while Hands or Watchers are busy (`apply`)"
-                    },
-                    "force": {
-                        "type": "boolean",
-                        "description": "Force immediate swap even when busy sessions exist (`apply`)"
-                    },
-                    "dry_run": {
-                        "type": "boolean",
-                        "description": "Validate staged artifact and checkpoints without swapping (`apply`)"
-                    },
-                    "enabled": {
-                        "type": "boolean",
-                        "description": "Enable or disable automatic background OTA checks (`policy_set`)"
-                    },
-                    "check_interval_secs": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Background Auto-OTA check interval in seconds (`policy_set`)"
-                    },
-                    "auto_stage": {
-                        "type": "boolean",
-                        "description": "Automatically download and stage verified updates (`policy_set`)"
-                    },
-                    "auto_apply_when_idle": {
-                        "type": "boolean",
-                        "description": "Automatically apply staged updates once idle (`policy_set`)"
-                    },
-                    "require_ed25519_signature": {
-                        "type": "boolean",
-                        "description": "Require valid Ed25519 signature verification (`policy_set`)"
-                    }
+        system_update_tool_definition(),
+        system_reload_tool_definition(),
+    ]
+}
+
+fn system_update_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_system_update",
+        "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, roll back, or inspect/update Auto-OTA policy for sahasrad.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["status", "check", "stage", "apply", "rollback", "policy_get", "policy_set"],
+                    "description": "OTA lifecycle or policy operation to execute"
                 },
-                "required": ["action"]
-            }
-        }),
-        json!({
-            "name": "sahasra_system_reload",
-            "description": "Hot-reload sahasrad runtime config, Enclave profiles, and scripts without disrupting active Hands.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "config_path": {
-                        "type": "string",
-                        "description": "Optional path to config.toml to hot-reload"
-                    },
-                    "enclaves_dir": {
-                        "type": "string",
-                        "description": "Optional directory of Enclave .toml profiles to hot-reload"
-                    }
+                "channel": {
+                    "type": "string",
+                    "enum": ["stable", "beta", "nightly"],
+                    "description": "Release channel for `check` or `policy_set` (`stable`, `beta`, or `nightly`)"
+                },
+                "manifest_url": {
+                    "type": "string",
+                    "description": "Optional custom release manifest URL for `check`, `stage`, or `policy_set`"
+                },
+                "version": {
+                    "type": "string",
+                    "description": "Target release version string for `stage`"
+                },
+                "artifact_url": {
+                    "type": "string",
+                    "description": "Direct release artifact URL for `stage`"
+                },
+                "sha256": {
+                    "type": "string",
+                    "description": "Expected SHA-256 hex digest for `stage`"
+                },
+                "signature_b64": {
+                    "type": "string",
+                    "description": "Base64-encoded Ed25519 signature for `stage`"
+                },
+                "public_key_b64": {
+                    "type": "string",
+                    "description": "Optional Base64-encoded Ed25519 verifying key for `stage`"
+                },
+                "defer_while_busy": {
+                    "type": "boolean",
+                    "description": "Defer binary swap while Hands or Watchers are busy (`apply`)"
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Force immediate swap even when busy sessions exist (`apply`)"
+                },
+                "dry_run": {
+                    "type": "boolean",
+                    "description": "Validate staged artifact and checkpoints without swapping (`apply`)"
+                },
+                "enabled": {
+                    "type": "boolean",
+                    "description": "Enable or disable automatic background OTA checks (`policy_set`)"
+                },
+                "check_interval_secs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Background Auto-OTA check interval in seconds (`policy_set`)"
+                },
+                "auto_stage": {
+                    "type": "boolean",
+                    "description": "Automatically download and stage verified updates (`policy_set`)"
+                },
+                "auto_apply_when_idle": {
+                    "type": "boolean",
+                    "description": "Automatically apply staged updates once idle (`policy_set`)"
+                },
+                "require_ed25519_signature": {
+                    "type": "boolean",
+                    "description": "Require valid Ed25519 signature verification (`policy_set`)"
+                }
+            },
+            "required": ["action"]
+        }
+    })
+}
+
+fn system_reload_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_system_reload",
+        "description": "Hot-reload sahasrad runtime config, Enclave profiles, and scripts without disrupting active Hands.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": false,
+            "idempotentHint": true,
+            "openWorldHint": false
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "config_path": {
+                    "type": "string",
+                    "description": "Optional path to config.toml to hot-reload"
+                },
+                "enclaves_dir": {
+                    "type": "string",
+                    "description": "Optional directory of Enclave .toml profiles to hot-reload"
                 }
             }
-        }),
-    ]
+        }
+    })
 }
 
 fn phase7_tool_definitions() -> Vec<Value> {
@@ -2739,6 +2795,12 @@ fn phase7_tool_definitions() -> Vec<Value> {
         json!({
             "name": "sahasra_engines_matrix",
             "description": "Inspect the host browser engine capability matrix (built-in engines, discovered binaries, licenses, and takeover support).",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -2747,6 +2809,12 @@ fn phase7_tool_definitions() -> Vec<Value> {
         json!({
             "name": "sahasra_audit_export",
             "description": "Export hash-chained compliance audit logs in JSONL or CSV format with optional Enclave and row-limit filters.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2768,63 +2836,16 @@ fn phase7_tool_definitions() -> Vec<Value> {
                 }
             }
         }),
-        json!({
-            "name": "sahasra_api_invoke",
-            "description": "Invoke an Enclave-governed REST or GraphQL API Hand request through sahasrad.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "enclave": {
-                        "type": "string",
-                        "default": "default",
-                        "description": "Target Enclave name"
-                    },
-                    "hand_id": {
-                        "type": "string",
-                        "description": "Optional API Hand identifier"
-                    },
-                    "method": {
-                        "type": "string",
-                        "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
-                        "default": "GET",
-                        "description": "HTTP request method"
-                    },
-                    "url": {
-                        "type": "string",
-                        "description": "Target HTTP/HTTPS endpoint URL"
-                    },
-                    "headers": {
-                        "type": "object",
-                        "additionalProperties": { "type": "string" },
-                        "description": "Optional HTTP headers map (string keys and values)"
-                    },
-                    "body": {
-                        "description": "Optional JSON request body payload"
-                    },
-                    "graphql_query": {
-                        "type": "string",
-                        "description": "Optional GraphQL query document"
-                    },
-                    "graphql_variables": {
-                        "description": "Optional GraphQL variables JSON value"
-                    },
-                    "timeout_ms": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional request timeout in milliseconds"
-                    },
-                    "max_response_bytes": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional response body byte limit"
-                    }
-                },
-                "required": ["url"]
-            }
-        }),
+        api_invoke_tool_definition(),
         json!({
             "name": "sahasra_fleet_status",
             "description": "Query registered Cloud Hybrid fleet nodes, capacity headroom, and node health.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {}
@@ -2834,10 +2855,79 @@ fn phase7_tool_definitions() -> Vec<Value> {
     ]
 }
 
+fn api_invoke_tool_definition() -> Value {
+    json!({
+        "name": "sahasra_api_invoke",
+        "description": "Invoke an Enclave-governed REST or GraphQL API Hand request through sahasrad.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enclave": {
+                    "type": "string",
+                    "default": "default",
+                    "description": "Target Enclave name"
+                },
+                "hand_id": {
+                    "type": "string",
+                    "description": "Optional API Hand identifier"
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
+                    "default": "GET",
+                    "description": "HTTP request method"
+                },
+                "url": {
+                    "type": "string",
+                    "description": "Target HTTP/HTTPS endpoint URL"
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": { "type": "string" },
+                    "description": "Optional HTTP headers map (string keys and values)"
+                },
+                "body": {
+                    "description": "Optional JSON request body payload"
+                },
+                "graphql_query": {
+                    "type": "string",
+                    "description": "Optional GraphQL query document"
+                },
+                "graphql_variables": {
+                    "description": "Optional GraphQL variables JSON value"
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional request timeout in milliseconds"
+                },
+                "max_response_bytes": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional response body byte limit"
+                }
+            },
+            "required": ["url"]
+        }
+    })
+}
+
 fn schedule_watch_tool_definition() -> Value {
     json!({
         "name": "sahasra_schedule_watch",
         "description": "Start a scheduled countdown, turbo browser, or hybrid protocol watch-and-order task that halts at CAPTCHA/verification or checkout and hands off via zero-restart Takeover for human payment.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -2928,6 +3018,12 @@ fn phase456_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_hibernate",
             "description": "Save a Session Resume checkpoint and hibernate an active Hand to reclaim memory.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2940,6 +3036,12 @@ fn phase456_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_migrate",
             "description": "Live-migrate a Hand between browser engine modes (`eco` / `full`) while preserving session state.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2956,6 +3058,12 @@ fn phase456_tool_definitions() -> Vec<Value> {
         json!({
             "name": "dag_run",
             "description": "Submit a petgraph hybrid Browser + CLI DAG workflow run for bounded parallel execution.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2975,6 +3083,12 @@ fn phase456_tool_definitions() -> Vec<Value> {
         json!({
             "name": "dag_approve",
             "description": "Approve or reject a paused human-in-the-loop gate node in a DAG workflow run.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2995,6 +3109,12 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_create",
             "description": "Create and launch a new managed Browser Hand (`full` Chromium CDP engine or `eco` built-in Rust HTTP / external Eco CDP engine).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3015,6 +3135,12 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_list",
             "description": "List all Agent-visible Hands with runtime state, URL, RSS memory, and global RAM budget.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3027,6 +3153,12 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_navigate",
             "description": "Navigate a Hand to a URL or perform browser history navigation (goto, back, forward, reload).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3041,6 +3173,12 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_snapshot",
             "description": "Capture a compact pruned AXTree snapshot or incremental Delta Diff with @hN:eM handles.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3052,28 +3190,38 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "required": ["hand_id"]
             }
         }),
-        json!({
-            "name": "hand_act",
-            "description": "Execute a single atomic interaction on a compact element handle (click, type, fill, key, wait, eval).",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
-                    "action": { "type": "string", "enum": ["click", "type", "fill", "key", "press", "wait", "eval", "navigate"] },
-                    "ref": { "type": "string", "description": "Compact element handle such as @h1:e5" },
-                    "text": { "type": "string", "description": "Text to type or fill" },
-                    "value": { "type": "string", "description": "Alias for text" },
-                    "submit": { "type": "boolean", "default": false },
-                    "key": { "type": "string", "description": "Keyboard key name (e.g. Enter)" },
-                    "ms": { "type": "integer", "minimum": 0, "description": "Wait duration in milliseconds" },
-                    "expression": { "type": "string", "description": "JavaScript expression for eval" },
-                    "expected_rev": { "type": "integer", "minimum": 0 },
-                    "return_diff": { "type": "boolean", "default": false }
-                },
-                "required": ["hand_id", "action"]
-            }
-        }),
+        hand_act_tool_definition(),
     ]
+}
+
+fn hand_act_tool_definition() -> Value {
+    json!({
+        "name": "hand_act",
+        "description": "Execute a single atomic interaction on a compact element handle (click, type, fill, key, wait, eval).",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                "action": { "type": "string", "enum": ["click", "type", "fill", "key", "press", "wait", "eval", "navigate"] },
+                "ref": { "type": "string", "description": "Compact element handle such as @h1:e5" },
+                "text": { "type": "string", "description": "Text to type or fill" },
+                "value": { "type": "string", "description": "Alias for text" },
+                "submit": { "type": "boolean", "default": false },
+                "key": { "type": "string", "description": "Keyboard key name (e.g. Enter)" },
+                "ms": { "type": "integer", "minimum": 0, "description": "Wait duration in milliseconds" },
+                "expression": { "type": "string", "description": "JavaScript expression for eval" },
+                "expected_rev": { "type": "integer", "minimum": 0 },
+                "return_diff": { "type": "boolean", "default": false }
+            },
+            "required": ["hand_id", "action"]
+        }
+    })
 }
 
 fn action_and_swarm_tool_definitions() -> Vec<Value> {
@@ -3081,6 +3229,12 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_batch",
             "description": "Execute a sequence of atomic actions locally in one round trip and optionally return a Delta Diff.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3097,37 +3251,16 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "required": ["hand_id", "steps"]
             }
         }),
-        json!({
-            "name": "swarm_run",
-            "description": "Submit a bounded parallel Swarm scatter-gather batch of browser tasks.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "concurrency": { "type": "integer", "minimum": 1, "default": 4 },
-                    "enclave": { "type": "string", "default": "default" },
-                    "tasks": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": { "type": "string" },
-                                "name": { "type": "string" },
-                                "enclave": { "type": "string" },
-                                "url": { "type": "string" },
-                                "actions": { "type": "array", "items": { "type": "object" } },
-                                "timeout_secs": { "type": "integer", "minimum": 1 }
-                            },
-                            "required": ["id", "url"]
-                        }
-                    }
-                },
-                "required": ["tasks"]
-            }
-        }),
+        swarm_run_tool_definition(),
         json!({
             "name": "swarm_status",
             "description": "Query progress, per-task states, and aggregated outputs for a Swarm run.",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3140,6 +3273,12 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_request_takeover",
             "description": "Pause Agent writes and request Zero-restart human Takeover on a Hand (MFA, login, payment, approval).",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3153,6 +3292,12 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         json!({
             "name": "hand_close",
             "description": "Close a Hand to release resources, or hibernate it with a Session Resume checkpoint.",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": true,
+                "idempotentHint": false,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3163,4 +3308,41 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
             }
         }),
     ]
+}
+
+fn swarm_run_tool_definition() -> Value {
+    json!({
+        "name": "swarm_run",
+        "description": "Submit a bounded parallel Swarm scatter-gather batch of browser tasks.",
+        "annotations": {
+            "readOnlyHint": false,
+            "destructiveHint": true,
+            "idempotentHint": false,
+            "openWorldHint": true
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "concurrency": { "type": "integer", "minimum": 1, "default": 4 },
+                "enclave": { "type": "string", "default": "default" },
+                "tasks": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": { "type": "string" },
+                            "name": { "type": "string" },
+                            "enclave": { "type": "string" },
+                            "url": { "type": "string" },
+                            "actions": { "type": "array", "items": { "type": "object" } },
+                            "timeout_secs": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["id", "url"]
+                    }
+                }
+            },
+            "required": ["tasks"]
+        }
+    })
 }
