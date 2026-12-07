@@ -19,9 +19,9 @@ use sahasra_core::{
     ConsoleLogResponse, CreateHandRequest, DaemonEvent, Edition, EnclaveConfig, EngineMode,
     EntitlementGate, ErrorCode, GlobalConfig, HandId, HandState, HandSummary, HealthResponse,
     InteractionMode, LicenseClaims, LicenseStatusResponse, NetworkEntry, NetworkLogResponse,
-    OverflowMode, RbacRole, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskSpec, SwarmTaskState,
-    TakeoverRequest,
+    OverflowMode, PdfExportRequest, PdfExportResponse, RbacRole, ScreenshotRequest,
+    ScreenshotResponse, SnapshotMode, SnapshotRequest, SnapshotResponse, SwarmRunRequest,
+    SwarmRunStatus, SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
 };
 use sahasrad::{
     AppState, ControlPlaneBackend, HibernateRequest, HibernateResponse, LocalDaemonBackend,
@@ -2025,6 +2025,381 @@ async fn assert_devtools_enclave_isolation(fx: &DevToolsRbacFixture) -> TestResu
         assert_eq!(status, StatusCode::FORBIDDEN, "cross-enclave denied {uri}");
         assert_eq!(unwrap_err_code(env, &uri)?.0, ErrorCode::PolicyDenied);
     }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_capture_pdf_defaults_options_audit_and_validation() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) = create_hand(
+        &router,
+        "pdf-hand",
+        "default",
+        Some("https://example.com/report"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for pdf")?;
+
+    // 1. Default empty body returns a valid tiny PDF payload.
+    let (status, default_env): (StatusCode, ApiEnvelope<PdfExportResponse>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/pdf", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let default_pdf = unwrap_ok_data(default_env, "POST /pdf default")?;
+    assert_eq!(default_pdf.hand_id, HandId::new("h1"));
+    assert_eq!(default_pdf.mime_type, "application/pdf");
+    let decoded = base64::engine::general_purpose::STANDARD.decode(&default_pdf.data_b64)?;
+    assert_eq!(decoded.len(), default_pdf.byte_len);
+    assert_eq!(decoded, b"%PDF-1.4\n%%EOF\n");
+
+    // 2. Explicit options + unique hand name resolution.
+    let explicit_req = PdfExportRequest {
+        landscape: true,
+        print_background: false,
+        scale: Some(1.5),
+        page_ranges: Some("1-2".to_owned()),
+        prefer_css_page_size: true,
+    };
+    let (status, named_env): (StatusCode, ApiEnvelope<PdfExportResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/pdf-hand/pdf",
+        Some(&explicit_req),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let named_pdf = unwrap_ok_data(named_env, "POST /pdf by unique name")?;
+    assert_eq!(named_pdf.hand_id, HandId::new("h1"));
+    assert_eq!(named_pdf.mime_type, "application/pdf");
+    assert_eq!(named_pdf.byte_len, decoded.len());
+
+    // 3. Audit log entry recorded with action "hand.pdf".
+    let (status, audit_env): (StatusCode, ApiEnvelope<Vec<AuditRecord>>) =
+        send_raw(&router, Method::GET, "/v1/audit?hand_id=h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let records = unwrap_ok_data(audit_env, "GET /audit after pdf")?;
+    let pdf_audits: Vec<&AuditRecord> = records
+        .iter()
+        .filter(|rec| rec.action == "hand.pdf")
+        .collect();
+    assert_eq!(pdf_audits.len(), 2);
+    assert_eq!(pdf_audits[1].metadata["landscape"], serde_json::json!(true));
+    assert_eq!(pdf_audits[1].metadata["scale"], serde_json::json!(1.5));
+    assert_eq!(
+        pdf_audits[1].metadata["page_ranges"],
+        serde_json::json!("1-2")
+    );
+
+    // 4. Invalid scales MUST return 400 InvalidConfig.
+    for bad_body in [
+        r#"{"scale":0.05}"#,
+        r#"{"scale":0.0}"#,
+        r#"{"scale":-0.5}"#,
+        r#"{"scale":2.01}"#,
+    ] {
+        let (status, err_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_raw(&router, Method::POST, "/v1/hands/h1/pdf", Some(bad_body)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "bad pdf {bad_body}");
+        assert_eq!(
+            unwrap_err_code(err_env, bad_body)?.0,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_capture_pdf_lifecycle_state_guards() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) = create_hand(
+        &router,
+        "pdf-states",
+        "default",
+        Some("https://example.com/report"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for pdf state guards")?;
+
+    // Paused (takeover) MUST allow PDF export.
+    let (status, takeover_env): (StatusCode, ApiEnvelope<TakeoverResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/takeover",
+        Some(&TakeoverRequest {
+            reason: Some("inspect pdf".to_owned()),
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(takeover_env, "takeover before pdf")?;
+
+    let (status, paused_env): (StatusCode, ApiEnvelope<PdfExportResponse>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/pdf", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        unwrap_ok_data(paused_env, "paused POST /pdf")?.mime_type,
+        "application/pdf"
+    );
+
+    // Hibernated MUST reject PDF export with 409 InvalidStateTransition.
+    let (status, hib_env): (StatusCode, ApiEnvelope<HibernateResponse>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands/h1/hibernate",
+        Some(&HibernateRequest {
+            reason: Some("sleep before pdf".to_owned()),
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(hib_env, "hibernate hand before pdf")?;
+
+    let (status, hib_pdf_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/pdf", None).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(
+        unwrap_err_code(hib_pdf_env, "hibernated pdf")?.0,
+        ErrorCode::InvalidStateTransition
+    );
+
+    // Deleted/closed hand is removed from the active store and returns 404 HandNotFound.
+    let (status, del_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_raw(&router, Method::DELETE, "/v1/hands/h1", None).await?;
+    assert_eq!(status, StatusCode::OK);
+    let _ = unwrap_ok_data(del_env, "delete hand before pdf")?;
+
+    let (status, deleted_pdf_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_raw(&router, Method::POST, "/v1/hands/h1/pdf", None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        unwrap_err_code(deleted_pdf_env, "deleted pdf")?.0,
+        ErrorCode::HandNotFound
+    );
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_pdf_route_enforces_rbac_and_enclave_scope() -> TestResult {
+    let fx = setup_devtools_rbac_fixture().await?;
+    let work_by_id = format!("/v1/hands/{}/pdf", fx.work_hand.hand_id);
+    let personal_by_id = format!("/v1/hands/{}/pdf", fx.personal_hand.hand_id);
+
+    // Unauthenticated request denied with 403 PolicyDenied.
+    let (status, env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_authed(&fx.router, Method::POST, &work_by_id, None, None).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        unwrap_err_code(env, "unauth pdf")?.0,
+        ErrorCode::PolicyDenied
+    );
+
+    // Global viewer (ReadHands) allowed.
+    let (status, env): (StatusCode, ApiEnvelope<PdfExportResponse>) = send_authed(
+        &fx.router,
+        Method::POST,
+        &work_by_id,
+        None,
+        Some(&fx.viewer_tok),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        unwrap_ok_data(env, "viewer pdf")?.mime_type,
+        "application/pdf"
+    );
+
+    // Enclave-scoped viewer allowed on own enclave (by ID & unique name).
+    for uri in [&work_by_id, "/v1/hands/work-inspector/pdf"] {
+        let (status, env): (StatusCode, ApiEnvelope<PdfExportResponse>) = send_authed(
+            &fx.router,
+            Method::POST,
+            uri,
+            None,
+            Some(&fx.work_viewer_tok),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "work viewer pdf {uri}");
+        assert_eq!(unwrap_ok_data(env, uri)?.hand_id, fx.work_hand.hand_id);
+    }
+
+    // Cross-enclave access denied (by ID & unique name).
+    for uri in [&personal_by_id, "/v1/hands/personal-inspector/pdf"] {
+        let (status, env): (StatusCode, ApiEnvelope<serde_json::Value>) = send_authed(
+            &fx.router,
+            Method::POST,
+            uri,
+            None,
+            Some(&fx.work_viewer_tok),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "cross-enclave pdf {uri}");
+        assert_eq!(unwrap_err_code(env, uri)?.0, ErrorCode::PolicyDenied);
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_act_upload_execution_and_validation() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) = create_hand(
+        &router,
+        "upload-hand",
+        "default",
+        Some("https://example.com/upload"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for upload")?;
+
+    // Valid upload targeting existing handle records uploaded filenames in node value & status.
+    let upload_req = ActRequest {
+        actions: vec![ActKind::Upload {
+            handle: "@h1:e2".to_owned(),
+            files: vec![
+                "/tmp/quarterly-report.pdf".to_owned(),
+                "/var/data/summary.csv".to_owned(),
+            ],
+        }],
+    };
+    let (status, ok_env): (StatusCode, ApiEnvelope<ActResponse>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&upload_req)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(unwrap_ok_data(ok_env, "valid upload act")?.applied, 1);
+
+    let snap = snapshot_hand(&router, "h1", &SnapshotRequest::default()).await?;
+    let target_node = snap
+        .nodes
+        .iter()
+        .find(|node| node.handle == "@h1:e2")
+        .ok_or_else(|| fail("expected @h1:e2 in snapshot"))?;
+    assert_eq!(
+        target_node.value.as_deref(),
+        Some("quarterly-report.pdf, summary.csv")
+    );
+    let status_node = snap
+        .nodes
+        .iter()
+        .find(|node| node.role == "status")
+        .ok_or_else(|| fail("expected status node in snapshot"))?;
+    assert_eq!(
+        status_node.value.as_deref(),
+        Some("upload:@h1:e2=quarterly-report.pdf, summary.csv")
+    );
+
+    // Unknown/stale handle MUST return 502 ProtocolError and log a console error.
+    let stale_req = ActRequest {
+        actions: vec![ActKind::Upload {
+            handle: "@h1:e999".to_owned(),
+            files: vec!["/tmp/a.txt".to_owned()],
+        }],
+    };
+    let (status, stale_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&stale_req)).await?;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        unwrap_err_code(stale_env, "stale upload handle")?.0,
+        ErrorCode::ProtocolError
+    );
+
+    let (status, console_env): (StatusCode, ApiEnvelope<ConsoleLogResponse>) = send_raw(
+        &router,
+        Method::GET,
+        "/v1/hands/h1/console?level=error",
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !unwrap_ok_data(console_env, "console after stale upload")?
+            .entries
+            .is_empty()
+    );
+
+    // Invalid Upload inputs MUST fail with 400 InvalidConfig.
+    for invalid in [
+        ActKind::Upload {
+            handle: String::new(),
+            files: vec!["/tmp/a.txt".to_owned()],
+        },
+        ActKind::Upload {
+            handle: "   ".to_owned(),
+            files: vec!["/tmp/a.txt".to_owned()],
+        },
+        ActKind::Upload {
+            handle: "@h1:e2".to_owned(),
+            files: Vec::new(),
+        },
+        ActKind::Upload {
+            handle: "@h1:e2".to_owned(),
+            files: vec!["/tmp/a.txt".to_owned(), " \t ".to_owned()],
+        },
+    ] {
+        let req = ActRequest {
+            actions: vec![invalid],
+        };
+        let (status, err_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+            send_json(&router, Method::POST, "/v1/hands/h1/act", Some(&req)).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            unwrap_err_code(err_env, "invalid upload act")?.0,
+            ErrorCode::InvalidConfig
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn rest_snapshot_preserves_include_iframes_flag() -> TestResult {
+    let router = default_test_router();
+    let (status, created_env) = create_hand(
+        &router,
+        "iframe-hand",
+        "default",
+        Some("https://example.com/embedded"),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let _ = unwrap_ok_data(created_env, "create hand for iframe snapshot")?;
+
+    let iframe_snap = snapshot_hand(
+        &router,
+        "iframe-hand",
+        &SnapshotRequest {
+            mode: SnapshotMode::Full,
+            since_rev: None,
+            max_nodes: None,
+            include_text: false,
+            selector: None,
+            include_iframes: true,
+        },
+    )
+    .await?;
+    assert_eq!(iframe_snap.hand_id, HandId::new("h1"));
+    assert!(iframe_snap.text.contains("iframes=true"));
+    assert!(!iframe_snap.nodes.is_empty());
+
+    // Diff snapshot with include_iframes=true also preserves the flag cleanly.
+    let diff_snap = snapshot_hand(
+        &router,
+        "h1",
+        &SnapshotRequest {
+            mode: SnapshotMode::Diff,
+            since_rev: Some(iframe_snap.rev),
+            max_nodes: None,
+            include_text: false,
+            selector: None,
+            include_iframes: true,
+        },
+    )
+    .await?;
+    assert!(!diff_snap.changed);
+    assert!(diff_snap.text.contains("iframes=true"));
 
     Ok(())
 }
