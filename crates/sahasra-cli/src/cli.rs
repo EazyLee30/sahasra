@@ -394,6 +394,10 @@ pub struct OpenArgs {
 }
 
 /// Arguments for `sahasra snapshot`.
+///
+/// By default, compact snapshots retain interactive controls and semantic landmarks
+/// (headings, status/alert regions, dialogs, images, tables) while pruning plain `<p>` prose
+/// for ~90% token savings. Pass `--include-text` to include visible paragraph/text nodes.
 #[derive(Args, Debug, Clone)]
 pub struct SnapshotArgs {
     /// Target Hand ID or name.
@@ -407,9 +411,13 @@ pub struct SnapshotArgs {
     #[arg(long, value_name = "REV")]
     pub since_rev: Option<u64>,
 
-    /// Maximum number of interactive nodes to include.
+    /// Maximum number of nodes to include.
     #[arg(long, value_name = "N")]
     pub max_nodes: Option<usize>,
+
+    /// Include visible non-redundant text/paragraph nodes (e.g. `<p>`, `blockquote`) in addition to interactive controls and semantic landmarks.
+    #[arg(long)]
+    pub include_text: bool,
 }
 
 /// Arguments for `sahasra act`.

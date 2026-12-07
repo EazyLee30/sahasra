@@ -932,6 +932,7 @@ async fn real_chrome_cdp_script_recorder_and_zero_browser_millisecond_replay_e2e
                 mode: SnapshotMode::Full,
                 since_rev: None,
                 max_nodes: None,
+                include_text: false,
             })
             .unwrap(),
         ),

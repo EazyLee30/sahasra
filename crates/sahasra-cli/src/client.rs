@@ -13,9 +13,10 @@ use hyper_util::rt::TokioIo;
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, CreateHandRequest, Edition, EnclaveConfig, EnclavePolicyMode,
-    EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse,
-    IsolationLevel, LicenseStatusResponse, OverflowMode, RbacRole, RoutingMode, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot, HandId, HandState, HandSummary,
+    HealthResponse, InteractionMode, IsolationLevel, LicenseStatusResponse, OverflowMode, RbacRole,
+    RoutingMode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -89,6 +90,163 @@ impl From<EnclaveWireItem> for EnclaveInfo {
 pub struct HibernateHandRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// Response payload for `POST /v1/hands/{id}/takeover`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TakeoverHandResponse {
+    pub hand_id: HandId,
+    pub state: HandState,
+    pub interaction_mode: InteractionMode,
+    #[serde(default)]
+    pub takeover_token: String,
+    #[serde(default = "default_true")]
+    pub agent_queue_frozen: bool,
+    #[serde(default = "default_true")]
+    pub zero_restart: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<HandSummary>,
+}
+
+/// Wire compatibility wrapper accepting either a plain [`HandSummary`] (mock/legacy)
+/// or a rich daemon `TakeoverResponse` from `POST /v1/hands/{id}/takeover`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum TakeoverWireResponse {
+    Summary(Box<HandSummary>),
+    Rich(Box<TakeoverHandResponse>),
+}
+
+impl From<TakeoverWireResponse> for TakeoverHandResponse {
+    fn from(wire: TakeoverWireResponse) -> Self {
+        match wire {
+            TakeoverWireResponse::Rich(resp) => *resp,
+            TakeoverWireResponse::Summary(hand) => Self {
+                hand_id: hand.hand_id.clone(),
+                state: hand.state,
+                interaction_mode: hand.interaction_mode,
+                takeover_token: String::new(),
+                agent_queue_frozen: hand.state == HandState::Paused,
+                zero_restart: true,
+                reason: None,
+                url: hand.url.clone(),
+                hand: Some(*hand),
+            },
+        }
+    }
+}
+
+/// Response payload for `POST /v1/hands/{id}/resume`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeHandResponse {
+    pub hand_id: HandId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_state: Option<HandState>,
+    pub state: HandState,
+    pub interaction_mode: InteractionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub snapshot_rev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_note: Option<String>,
+    #[serde(default)]
+    pub agent_queue_frozen: bool,
+    #[serde(default)]
+    pub restored_from_checkpoint: bool,
+    #[serde(default)]
+    pub cookies_restored: usize,
+    #[serde(default)]
+    pub local_storage_restored: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<HandSummary>,
+}
+
+/// Wire compatibility wrapper accepting either a plain [`HandSummary`] (mock/legacy)
+/// or a rich daemon `ResumeResponse` from `POST /v1/hands/{id}/resume`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ResumeWireResponse {
+    Summary(Box<HandSummary>),
+    Rich(Box<ResumeHandResponse>),
+}
+
+impl From<ResumeWireResponse> for ResumeHandResponse {
+    fn from(wire: ResumeWireResponse) -> Self {
+        match wire {
+            ResumeWireResponse::Rich(resp) => *resp,
+            ResumeWireResponse::Summary(hand) => Self {
+                hand_id: hand.hand_id.clone(),
+                previous_state: None,
+                state: hand.state,
+                interaction_mode: hand.interaction_mode,
+                url: hand.url.clone(),
+                snapshot_rev: hand.snapshot_rev,
+                human_note: None,
+                agent_queue_frozen: false,
+                restored_from_checkpoint: false,
+                cookies_restored: 0,
+                local_storage_restored: 0,
+                hand: Some(*hand),
+            },
+        }
+    }
+}
+
+/// Response payload for `POST /v1/hands/{id}/hibernate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HibernateHandResponse {
+    pub hand_id: HandId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_state: Option<HandState>,
+    pub state: HandState,
+    #[serde(default)]
+    pub child_processes: usize,
+    #[serde(default)]
+    pub rss_mb: u64,
+    #[serde(default)]
+    pub checkpoint_saved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub cookies_saved: usize,
+    #[serde(default)]
+    pub local_storage_keys: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand: Option<HandSummary>,
+}
+
+/// Wire compatibility wrapper accepting either a plain [`HandSummary`] (mock/legacy)
+/// or a rich daemon `HibernateResponse` from `POST /v1/hands/{id}/hibernate`.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum HibernateWireResponse {
+    Summary(Box<HandSummary>),
+    Rich(Box<HibernateHandResponse>),
+}
+
+impl From<HibernateWireResponse> for HibernateHandResponse {
+    fn from(wire: HibernateWireResponse) -> Self {
+        match wire {
+            HibernateWireResponse::Rich(resp) => *resp,
+            HibernateWireResponse::Summary(hand) => Self {
+                hand_id: hand.hand_id.clone(),
+                previous_state: None,
+                state: hand.state,
+                child_processes: 0,
+                rss_mb: hand.rss_mb,
+                checkpoint_saved: hand.state == HandState::Hibernated,
+                url: hand.url.clone(),
+                cookies_saved: 0,
+                local_storage_keys: 0,
+                hand: Some(*hand),
+            },
+        }
+    }
 }
 
 /// Request payload for `POST /v1/hands/{id}/migrate`.
@@ -1705,9 +1863,10 @@ impl DaemonClient {
         &self,
         hand: &str,
         req: &TakeoverRequest,
-    ) -> Result<HandSummary, CliError> {
+    ) -> Result<TakeoverHandResponse, CliError> {
         let path = format!("/v1/hands/{}/takeover", encode_uri_component(hand));
-        self.post(&path, req).await
+        let wire: TakeoverWireResponse = self.post(&path, req).await?;
+        Ok(TakeoverHandResponse::from(wire))
     }
 
     /// `POST /v1/hands/{id}/resume`
@@ -1715,13 +1874,14 @@ impl DaemonClient {
         &self,
         hand: &str,
         req: &ResumeRequest,
-    ) -> Result<HandSummary, CliError> {
+    ) -> Result<ResumeHandResponse, CliError> {
         let path = format!("/v1/hands/{}/resume", encode_uri_component(hand));
-        self.post(&path, req).await
+        let wire: ResumeWireResponse = self.post(&path, req).await?;
+        Ok(ResumeHandResponse::from(wire))
     }
 
     /// `POST /v1/hands/{id}/hibernate`
-    pub async fn hibernate_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
+    pub async fn hibernate_hand(&self, hand: &str) -> Result<HibernateHandResponse, CliError> {
         self.hibernate_hand_with_reason(hand, None).await
     }
 
@@ -1730,12 +1890,13 @@ impl DaemonClient {
         &self,
         hand: &str,
         reason: Option<&str>,
-    ) -> Result<HandSummary, CliError> {
+    ) -> Result<HibernateHandResponse, CliError> {
         let path = format!("/v1/hands/{}/hibernate", encode_uri_component(hand));
         let req = HibernateHandRequest {
             reason: reason.map(ToOwned::to_owned),
         };
-        self.post(&path, &req).await
+        let wire: HibernateWireResponse = self.post(&path, &req).await?;
+        Ok(HibernateHandResponse::from(wire))
     }
 
     /// `POST /v1/hands/{id}/migrate`
@@ -2555,6 +2716,107 @@ mod tests {
         assert_eq!(converted.to_mode, EngineMode::Eco);
         assert_eq!(converted.target_engine.as_deref(), Some("obscura"));
         assert_eq!(converted.hand.as_ref(), Some(&summary));
+    }
+
+    #[test]
+    fn takeover_resume_and_hibernate_wire_responses_accept_rich_and_plain_summary() {
+        let rich_takeover: TakeoverHandResponse = serde_json::from_str::<TakeoverWireResponse>(
+            r#"{
+                "hand_id": "h1",
+                "state": "paused",
+                "interaction_mode": "takeover",
+                "takeover_token": "tk_7",
+                "agent_queue_frozen": true,
+                "zero_restart": true,
+                "reason": "MFA required",
+                "url": "https://example.com/login"
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(rich_takeover.hand_id, HandId::new("h1"));
+        assert_eq!(rich_takeover.state, HandState::Paused);
+        assert_eq!(rich_takeover.takeover_token, "tk_7");
+        assert!(rich_takeover.hand.is_none());
+
+        let rich_resume: ResumeHandResponse = serde_json::from_str::<ResumeWireResponse>(
+            r#"{
+                "hand_id": "h1",
+                "previous_state": "hibernated",
+                "state": "running",
+                "interaction_mode": "headless",
+                "url": "https://example.com/app",
+                "snapshot_rev": 4,
+                "human_note": "done",
+                "agent_queue_frozen": false,
+                "restored_from_checkpoint": true,
+                "cookies_restored": 3,
+                "local_storage_restored": 2
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(rich_resume.previous_state, Some(HandState::Hibernated));
+        assert_eq!(rich_resume.state, HandState::Running);
+        assert!(rich_resume.restored_from_checkpoint);
+        assert_eq!(rich_resume.cookies_restored, 3);
+        assert!(rich_resume.hand.is_none());
+
+        let rich_hibernate: HibernateHandResponse = serde_json::from_str::<HibernateWireResponse>(
+            r#"{
+                "hand_id": "h1",
+                "previous_state": "running",
+                "state": "hibernated",
+                "child_processes": 0,
+                "rss_mb": 0,
+                "checkpoint_saved": true,
+                "url": "https://example.com/app",
+                "cookies_saved": 3,
+                "local_storage_keys": 2
+            }"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(rich_hibernate.previous_state, Some(HandState::Running));
+        assert_eq!(rich_hibernate.state, HandState::Hibernated);
+        assert!(rich_hibernate.checkpoint_saved);
+        assert_eq!(rich_hibernate.cookies_saved, 3);
+        assert!(rich_hibernate.hand.is_none());
+
+        let now = Utc::now();
+        let summary = HandSummary {
+            hand_id: HandId::new("h2"),
+            name: "worker".to_owned(),
+            enclave: "default".to_owned(),
+            kind: HandKind::Browser,
+            engine_mode: EngineMode::Full,
+            engine: BrowserEngine::Chromium,
+            interaction_mode: InteractionMode::Takeover,
+            state: HandState::Paused,
+            url: Some("https://example.com".to_owned()),
+            title: None,
+            rss_mb: 120,
+            pid: Some(42),
+            snapshot_rev: 1,
+            created_at: now,
+            updated_at: now,
+        };
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        let plain_takeover: TakeoverHandResponse =
+            serde_json::from_str::<TakeoverWireResponse>(&summary_json)
+                .unwrap()
+                .into();
+        assert_eq!(plain_takeover.hand.as_ref(), Some(&summary));
+        let plain_resume: ResumeHandResponse =
+            serde_json::from_str::<ResumeWireResponse>(&summary_json)
+                .unwrap()
+                .into();
+        assert_eq!(plain_resume.hand.as_ref(), Some(&summary));
+        let plain_hibernate: HibernateHandResponse =
+            serde_json::from_str::<HibernateWireResponse>(&summary_json)
+                .unwrap()
+                .into();
+        assert_eq!(plain_hibernate.hand.as_ref(), Some(&summary));
     }
 
     #[test]

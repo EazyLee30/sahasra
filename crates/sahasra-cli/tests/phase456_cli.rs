@@ -16,8 +16,9 @@ use clap::Parser as _;
 use sahasra_cli::cli::Cli;
 use sahasra_cli::client::{
     CreateSyncGroupRequest, DaemonClient, DagApproveRequest, DagNodeSummary, DagRunRequest,
-    DagRunSummary, EnclaveProxyStatus, HibernateHandRequest, MigrateHandRequest,
-    MigrateHandResponse, SyncBroadcastRequest, SyncBroadcastResponse, SyncGroupSummary,
+    DagRunSummary, EnclaveProxyStatus, HibernateHandRequest, HibernateHandResponse,
+    MigrateHandRequest, MigrateHandResponse, SyncBroadcastRequest, SyncBroadcastResponse,
+    SyncGroupSummary,
 };
 use sahasra_cli::enclave_exec::{DEFAULT_NO_PROXY, EnvExportOutput, ExecResult, ShellKind};
 use sahasra_cli::error::{
@@ -676,7 +677,8 @@ async fn cli_hand_hibernate_with_reason_and_migrate_over_uds() {
     .unwrap();
     let hib_res = sahasra_cli::execute(hib_cli, out_json).await.unwrap();
     assert_eq!(hib_res.exit_code, EXIT_OK);
-    let hib_env: ApiEnvelope<HandSummary> = serde_json::from_str(&hib_res.stdout).unwrap();
+    let hib_env: ApiEnvelope<HibernateHandResponse> =
+        serde_json::from_str(&hib_res.stdout).unwrap();
     assert!(hib_env.ok);
     assert_eq!(hib_env.data.unwrap().state, HandState::Hibernated);
 

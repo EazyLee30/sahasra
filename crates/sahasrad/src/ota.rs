@@ -40,6 +40,7 @@ use sahasra_core::{
 };
 use sahasra_net::{
     EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
+    format_error_chain,
 };
 use serde::{Deserialize, Serialize};
 use tar::Archive as TarArchive;
@@ -1751,7 +1752,8 @@ impl OtaManager {
                     })?
                     .map_err(|err| {
                         SahasraError::ProtocolError(format!(
-                            "OTA HTTP(S) fetch failed for `{current_url}`: {err}"
+                            "OTA HTTP(S) fetch failed for `{current_url}`: {}",
+                            format_error_chain(&err)
                         ))
                     })?;
 

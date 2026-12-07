@@ -113,6 +113,11 @@ pub struct SnapshotRequest {
     pub since_rev: Option<u64>,
     #[serde(default)]
     pub max_nodes: Option<usize>,
+    /// When `true`, retain visible non-redundant text/paragraph nodes (e.g. `<p>`,
+    /// `blockquote`, `StaticText`) in addition to interactive controls and semantic landmarks.
+    /// Defaults to `false` for maximum compact AXTree token reduction.
+    #[serde(default)]
+    pub include_text: bool,
 }
 
 /// Single interactive or semantically significant node inside a compact snapshot.

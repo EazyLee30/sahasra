@@ -516,6 +516,7 @@ async fn obscura_driver_navigate_snapshot_diff_and_js_act() -> TestResult {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;
@@ -726,6 +727,7 @@ async fn lightpanda_driver_falls_back_from_axtree_32601_to_dom_extraction() -> T
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;

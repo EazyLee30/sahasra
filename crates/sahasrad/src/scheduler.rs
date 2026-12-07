@@ -44,6 +44,7 @@ use sahasra_core::{
 };
 use sahasra_net::{
     EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
+    format_error_chain,
 };
 use sahasra_proto::CookieRecord;
 use serde::{Deserialize, Serialize};
@@ -1238,7 +1239,8 @@ async fn send_calibration_probe(
         })?
         .map_err(|err| {
             SahasraError::ProtocolError(format!(
-                "clock calibration request failed for `{url}`: {err}"
+                "clock calibration request failed for `{url}`: {}",
+                format_error_chain(&err)
             ))
         })?;
 
@@ -1519,7 +1521,10 @@ async fn execute_protocol_http_request(
             SahasraError::ProtocolError(format!("protocol HTTP request timed out for `{url}`"))
         })?
         .map_err(|err| {
-            SahasraError::ProtocolError(format!("protocol HTTP request failed for `{url}`: {err}"))
+            SahasraError::ProtocolError(format!(
+                "protocol HTTP request failed for `{url}`: {}",
+                format_error_chain(&err)
+            ))
         })?;
 
     let status = resp.status().as_u16();
@@ -3060,6 +3065,7 @@ async fn fetch_full_snapshot(
                 mode: SnapshotMode::Full,
                 since_rev: None,
                 max_nodes: Some(500),
+                include_text: false,
             },
         )
         .await

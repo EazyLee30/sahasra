@@ -423,8 +423,13 @@ main() {
   fi
 
   mkdir -p "${extract_dir}"
-  tar -xzf "${archive_path}" -C "${extract_dir}" \
-    || die "failed to extract ${ARCHIVE_NAME}"
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    tar --no-same-owner -xzf "${archive_path}" -C "${extract_dir}" \
+      || die "failed to extract ${ARCHIVE_NAME}"
+  else
+    tar -xzf "${archive_path}" -C "${extract_dir}" \
+      || die "failed to extract ${ARCHIVE_NAME}"
+  fi
 
   sahasra_src="$(find_extracted_binary "${extract_dir}" "sahasra")" \
     || die "binary 'sahasra' not found in ${ARCHIVE_NAME}"

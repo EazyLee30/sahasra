@@ -243,7 +243,7 @@ impl SnapshotEngine {
     ) -> SnapshotResponse {
         let state = self.hands.entry(hand_id.clone()).or_default();
 
-        let mut kept = compact_raw_nodes(raw_nodes);
+        let mut kept = compact_raw_nodes(raw_nodes, req.include_text);
         let limit = req.max_nodes.unwrap_or(usize::MAX);
         kept.truncate(limit);
 
@@ -799,10 +799,11 @@ fn normalize_inline_text(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
+fn compact_raw_nodes(raw_nodes: &[RawAxNode], include_text: bool) -> Vec<PreparedNode> {
     let mut candidates = Vec::with_capacity(raw_nodes.len());
     let mut interactive_names = HashSet::new();
     let mut interactive_multi_word_tokens = HashSet::new();
+    let mut primary_node_names = HashSet::new();
 
     for raw in raw_nodes {
         if raw.hidden || raw.ignored {
@@ -818,14 +819,7 @@ fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
         let interactive = is_interactive_role(&role);
         let has_content = !name.is_empty() || value.as_deref().is_some_and(|v| !v.is_empty());
 
-        let keep = if interactive {
-            true
-        } else if is_semantic_role(&role) {
-            has_content || raw.focusable
-        } else {
-            raw.focusable && !is_document_root_role(&role)
-        };
-        if !keep {
+        if !should_keep_raw_node(&role, has_content, raw.focusable, include_text) {
             continue;
         }
 
@@ -836,7 +830,10 @@ fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
                     interactive_multi_word_tokens.insert(token.to_owned());
                 }
             }
-            interactive_names.insert(lower);
+            interactive_names.insert(lower.clone());
+            primary_node_names.insert(lower);
+        } else if (is_semantic_role(&role) || role == "paragraph") && !name.is_empty() {
+            primary_node_names.insert(name.to_lowercase());
         }
 
         candidates.push(PreparedNode {
@@ -849,16 +846,57 @@ fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
         });
     }
 
+    filter_compact_candidates(
+        candidates,
+        &interactive_names,
+        &interactive_multi_word_tokens,
+        &primary_node_names,
+    )
+}
+
+fn should_keep_raw_node(
+    role: &str,
+    has_content: bool,
+    focusable: bool,
+    include_text: bool,
+) -> bool {
+    if is_interactive_role(role) {
+        true
+    } else if is_semantic_role(role) {
+        has_content || focusable
+    } else if include_text && is_text_content_role(role) {
+        has_content
+    } else {
+        focusable && !is_document_root_role(role)
+    }
+}
+
+fn filter_compact_candidates(
+    candidates: Vec<PreparedNode>,
+    interactive_names: &HashSet<String>,
+    interactive_multi_word_tokens: &HashSet<String>,
+    primary_node_names: &HashSet<String>,
+) -> Vec<PreparedNode> {
     let mut interactive_sorted: Vec<String> = interactive_names.iter().cloned().collect();
     interactive_sorted.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
     let mut kept = Vec::with_capacity(candidates.len());
     let mut seen_table_cells: HashSet<(String, String, Option<String>)> = HashSet::new();
+    let mut seen_text_nodes: HashSet<(String, String)> = HashSet::new();
 
     for mut node in candidates {
         let interactive_or_focusable = is_interactive_role(&node.role) || node.focusable;
         if !interactive_or_focusable {
             let has_value = node.value.as_deref().is_some_and(|v| !v.is_empty());
+            let lower_name = node.name.to_lowercase();
+            if is_text_content_role(&node.role) {
+                if node.role == "statictext" && primary_node_names.contains(&lower_name) {
+                    continue;
+                }
+                if !seen_text_nodes.insert((node.role.clone(), lower_name)) {
+                    continue;
+                }
+            }
             if node.role == "columnheader"
                 && !has_value
                 && interactive_names.contains(&node.name.to_lowercase())
@@ -869,9 +907,9 @@ fn compact_raw_nodes(raw_nodes: &[RawAxNode]) -> Vec<PreparedNode> {
                 && !has_value
                 && is_redundant_table_cell(
                     &node.name.to_lowercase(),
-                    &interactive_names,
+                    interactive_names,
                     &interactive_sorted,
-                    &interactive_multi_word_tokens,
+                    interactive_multi_word_tokens,
                 )
             {
                 continue;
@@ -1041,6 +1079,20 @@ fn is_semantic_role(role: &str) -> bool {
     )
 }
 
+fn is_text_content_role(role: &str) -> bool {
+    matches!(
+        role,
+        "paragraph"
+            | "statictext"
+            | "blockquote"
+            | "listitem"
+            | "caption"
+            | "definition"
+            | "term"
+            | "note"
+    )
+}
+
 fn is_document_root_role(role: &str) -> bool {
     matches!(
         role,
@@ -1194,6 +1246,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(!unchanged.changed);
@@ -1222,6 +1275,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(diff.changed);
@@ -1252,6 +1306,7 @@ mod tests {
                 mode: SnapshotMode::Full,
                 since_rev: None,
                 max_nodes: Some(2),
+                include_text: false,
             },
         );
         assert_eq!(resp.nodes.len(), 2);
@@ -1432,6 +1487,7 @@ mod tests {
                 mode: SnapshotMode::Full,
                 since_rev: None,
                 max_nodes: Some(0),
+                include_text: false,
             },
         );
         assert!(zero.nodes.is_empty());
@@ -1463,6 +1519,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(r2.changed);
@@ -1487,6 +1544,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(r3.changed);
@@ -1730,6 +1788,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(rev2.changed);
@@ -1750,6 +1809,7 @@ mod tests {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(2),
                 max_nodes: None,
+                include_text: false,
             },
         );
         assert!(rev3.changed);
@@ -1942,5 +2002,95 @@ mod tests {
         // Only unique data cells ("eco", "full", "running", "paused") remain; rows, labels,
         // action cells, and embedded hand ID cells are compacted away.
         assert_eq!(snap.nodes.iter().filter(|n| n.role == "cell").count(), 4);
+    }
+
+    #[test]
+    fn include_text_retains_non_redundant_paragraphs_and_tracks_text_mutations() {
+        let mut engine = SnapshotEngine::new();
+        let hand = HandId::new("h9");
+        let make_nodes = |msg: &str| {
+            vec![
+                RawAxNode {
+                    role: "button".to_owned(),
+                    name: "Increment".to_owned(),
+                    focusable: true,
+                    backend_dom_node_id: Some(1),
+                    ..RawAxNode::default()
+                },
+                RawAxNode {
+                    role: "StaticText".to_owned(),
+                    name: "Increment".to_owned(),
+                    backend_dom_node_id: Some(2),
+                    ..RawAxNode::default()
+                },
+                RawAxNode {
+                    role: "paragraph".to_owned(),
+                    name: msg.to_owned(),
+                    backend_dom_node_id: Some(3),
+                    ..RawAxNode::default()
+                },
+                RawAxNode {
+                    role: "StaticText".to_owned(),
+                    name: msg.to_owned(),
+                    backend_dom_node_id: Some(4),
+                    ..RawAxNode::default()
+                },
+            ]
+        };
+
+        // Default compact mode prunes prose paragraphs.
+        let compact = engine.capture(
+            &hand,
+            "https://example.test/",
+            "Counter",
+            &make_nodes("Count: 0"),
+            &SnapshotRequest::default(),
+        );
+        assert_eq!(compact.nodes.len(), 1);
+        assert_eq!(compact.nodes[0].role, "button");
+
+        // Opt-in include_text captures non-redundant paragraph text without duplicating the button label.
+        let req = SnapshotRequest {
+            include_text: true,
+            ..SnapshotRequest::default()
+        };
+        let first = engine.capture(
+            &hand,
+            "https://example.test/",
+            "Counter",
+            &make_nodes("Count: 0"),
+            &req,
+        );
+        assert!(
+            first
+                .nodes
+                .iter()
+                .any(|n| n.role == "paragraph" && n.name == "Count: 0"),
+            "expected paragraph text when include_text=true, got:\n{}",
+            first.text
+        );
+        assert!(
+            !first
+                .nodes
+                .iter()
+                .any(|n| n.role == "statictext" && n.name == "Increment"),
+            "redundant button StaticText should stay pruned"
+        );
+
+        let after_click = engine.capture(
+            &hand,
+            "https://example.test/",
+            "Counter",
+            &make_nodes("Count: 1"),
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(first.rev),
+                max_nodes: None,
+                include_text: true,
+            },
+        );
+        assert!(after_click.changed);
+        assert!(after_click.rev > first.rev);
+        assert!(after_click.text.contains("Count: 1"));
     }
 }

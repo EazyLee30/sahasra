@@ -582,6 +582,7 @@ async fn execute_hand_operation(
                 },
                 since_rev: args.since_rev,
                 max_nodes: args.max_nodes,
+                include_text: args.include_text,
             };
             let snap = client.snapshot_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -602,7 +603,7 @@ async fn execute_hand_operation(
             )))
         }
         Command::Takeover(args) => {
-            let hand = client
+            let resp = client
                 .takeover_hand(
                     &args.hand,
                     &TakeoverRequest {
@@ -612,8 +613,8 @@ async fn execute_hand_operation(
                 .await?;
             Ok(CommandOutcome::ok(output::format_success(
                 out_cfg,
-                &hand,
-                |h| output::format_hand_detail("takeover acquired on", h),
+                &resp,
+                output::format_takeover_response,
             )))
         }
         Command::Resume(args) => {
@@ -621,11 +622,11 @@ async fn execute_hand_operation(
                 note: args.note,
                 snapshot: !args.no_snapshot,
             };
-            let hand = client.resume_hand(&args.hand, &req).await?;
+            let resp = client.resume_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(
                 out_cfg,
-                &hand,
-                |h| output::format_hand_detail("resumed", h),
+                &resp,
+                output::format_resume_response,
             )))
         }
         _ => Err(CliError::Runtime(
@@ -668,13 +669,13 @@ async fn execute_hand_command(
             )))
         }
         HandCommand::Hibernate { hand, reason } => {
-            let summary = client
+            let resp = client
                 .hibernate_hand_with_reason(&hand, reason.as_deref())
                 .await?;
             Ok(CommandOutcome::ok(output::format_success(
                 out_cfg,
-                &summary,
-                |h| output::format_hand_detail("hibernated", h),
+                &resp,
+                output::format_hibernate_response,
             )))
         }
         HandCommand::Migrate(args) => {

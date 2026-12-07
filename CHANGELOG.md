@@ -8,6 +8,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 - **MCP Tool Annotations & `2025-03-26` Negotiation**: Declared explicit `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`) on all 24 `sahasra mcp` tools aligned with `McpConfig::is_read_only_tool`, added `2025-03-26` protocol version negotiation alongside the `2024-11-05` default, and added the verified M8ven badge to the trilingual READMEs.
+- **Opt-In Snapshot Text Capture (`--include-text` / `SnapshotRequest.include_text`)**: Kept default compact AXTree pruning (~90% token reduction) while adding `--include-text` on `sahasra snapshot` and `include_text` on MCP `hand_snapshot` / SDKs to include visible `<p>` / `blockquote` / non-redundant `StaticText` nodes and track text mutations in diffs.
+
+### Fixed
+- **CLI `hibernate`, `resume`, and `takeover` Wire Decoding**: Added rich-plus-summary wire compatibility decoders (`HibernateHandResponse`, `ResumeHandResponse`, `TakeoverHandResponse`) and formatters in `sahasra-cli`, eliminating false `error[INTERNAL]: unexpected daemon response` (exit code 1) failures on successful state transitions.
+- **Env-Proxy TLS Roots, `https://` Proxy Scheme, Error Diagnostics & Audit Routing**: Merged OS CA bundles and `SSL_CERT_FILE` / `SSL_CERT_DIR` / `CURL_CA_BUNDLE` / `REQUESTS_CA_BUNDLE` / `NODE_EXTRA_CA_CERTS` with `webpki-roots` in `sahasra-net`, added TLS-to-proxy (`https://`) support, exposed full error cause chains via `format_error_chain`, and logged `routing=env_proxy` in navigation audit records when an environment proxy applies.
+- **Unique Active Hand Names**: Enforced unique `name` among active (non-closed) Hands across both `LiveChromiumBackend` and `LocalDaemonBackend` (reusable after `hand close`), preventing name ambiguity.
+- **Unambiguous Snapshot Header (`snapshot=full|diff`)**: Renamed the CLI snapshot header attribute from `mode=` to `snapshot=` so Eco Hands no longer display a misleading `mode=full`.
+- **Normalized Release Tarball Ownership & Single-Archive Checksum Guidance**: Normalized `.tar.gz` entries to `0:0` (`root:root`) across `release.yml`, `build-linux-docker.sh`, and `local-release.sh` (plus `--no-same-owner` in `install.sh`), and documented `--ignore-missing` checksum verification in the trilingual READMEs.
 
 ---
 

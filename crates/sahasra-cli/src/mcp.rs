@@ -635,10 +635,16 @@ async fn call_hand_snapshot(
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
 
+    let include_text = args
+        .get("include_text")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     let req = SnapshotRequest {
         mode,
         since_rev,
         max_nodes,
+        include_text,
     };
     let snap = client
         .snapshot_hand(hand_id, &req)
@@ -678,6 +684,7 @@ async fn call_hand_act(
                     mode: SnapshotMode::Diff,
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await
@@ -741,6 +748,7 @@ async fn call_hand_batch(
                     mode: SnapshotMode::Diff,
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await
@@ -853,23 +861,28 @@ async fn call_hand_close(
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
     let mode = args.get("mode").and_then(Value::as_str).unwrap_or("close");
-    let hand = match mode {
-        "close" => client
-            .delete_hand(hand_id)
-            .await
-            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
-        "hibernate" => client
-            .hibernate_hand(hand_id)
-            .await
-            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
-        other => {
-            return Err(invalid_arg_error(
-                &format!("invalid `mode` `{other}`; expected `close` or `hibernate`"),
-                Some(hand_id),
-            ));
+    match mode {
+        "close" => {
+            let hand = client
+                .delete_hand(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(hand)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
         }
-    };
-    serde_json::to_value(hand).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        "hibernate" => {
+            let resp = client
+                .hibernate_hand(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(resp)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
+        other => Err(invalid_arg_error(
+            &format!("invalid `mode` `{other}`; expected `close` or `hibernate`"),
+            Some(hand_id),
+        )),
+    }
 }
 
 async fn call_hand_hibernate(
@@ -3172,7 +3185,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_snapshot",
-            "description": "Capture a compact pruned AXTree snapshot or incremental Delta Diff with @hN:eM handles.",
+            "description": "Capture a compact pruned AXTree snapshot or incremental Delta Diff with @hN:eM handles (keeps interactive controls and semantic landmarks by default; set `include_text: true` to include visible paragraph text).",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3185,7 +3198,12 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                     "hand_id": { "type": "string", "description": "Target Hand ID or name" },
                     "mode": { "type": "string", "enum": ["full", "diff"], "default": "full" },
                     "since_rev": { "type": "integer", "minimum": 0 },
-                    "max_nodes": { "type": "integer", "minimum": 1 }
+                    "max_nodes": { "type": "integer", "minimum": 1 },
+                    "include_text": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Include visible non-redundant paragraph/text nodes (e.g. `<p>`, `blockquote`) in addition to interactive controls and semantic landmarks"
+                    }
                 },
                 "required": ["hand_id"]
             }

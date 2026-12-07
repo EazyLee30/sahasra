@@ -15,7 +15,8 @@ pub use audit::{
 pub use env_proxy::{
     EnvProxyConfig, EnvProxyConnector, EnvProxyHttpsClient, EnvProxyProtocol, EnvProxyStream,
     ParsedEnvProxy, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
-    build_env_proxy_https_client_with_config, host_matches_no_proxy,
+    build_env_proxy_https_client_with_config, build_root_cert_store, format_error_chain,
+    host_matches_no_proxy,
 };
 pub use l3_isolation::{
     L3CapabilityProbe, L3IsolationBackend, L3IsolationPlan, LeakCheckAssertion, MacOsAdvisorySpec,

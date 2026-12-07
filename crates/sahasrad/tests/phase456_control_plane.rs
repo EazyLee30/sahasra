@@ -1233,6 +1233,7 @@ mod unix_e2e {
             mode: SnapshotMode::Full,
             since_rev: None,
             max_nodes: None,
+            include_text: false,
         };
         let (status, snap_env, _): (StatusCode, ApiEnvelope<SnapshotResponse>, String) =
             send_uds_json(socket_path, Method::POST, &snap_uri, &snap_req).await?;

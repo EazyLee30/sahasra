@@ -602,7 +602,11 @@ print(json.dumps(manifest, indent=2))
   install -m 0755 "${bin_dir}/sahasra" "${pkg_stage}/sahasra"
   install -m 0755 "${bin_dir}/sahasrad" "${pkg_stage}/sahasrad"
   cp "${REPO_ROOT}/LICENSE" "${pkg_stage}/LICENSE"
-  tar -C "${pkg_stage}" -czf "${archive_path}" sahasra sahasrad LICENSE
+  if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+    tar --numeric-owner --owner=0 --group=0 -C "${pkg_stage}" -czf "${archive_path}" sahasra sahasrad LICENSE
+  else
+    COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "${pkg_stage}" -czf "${archive_path}" sahasra sahasrad LICENSE
+  fi
 
   local produced_desk_dmg=0
   if [ "${build_desk}" -eq 1 ]; then

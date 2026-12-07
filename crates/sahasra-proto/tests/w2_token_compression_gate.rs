@@ -1208,6 +1208,7 @@ fn assert_delta_diff_minimality(
             mode: SnapshotMode::Diff,
             since_rev: Some(full_rev),
             max_nodes: None,
+            include_text: false,
         },
     );
     assert!(diff.changed);
@@ -1291,6 +1292,7 @@ fn verify_fixture_gate(fixture: &PageFixture, hand_name: &str) -> FixtureMetrics
             mode: SnapshotMode::Diff,
             since_rev: Some(full.rev),
             max_nodes: None,
+            include_text: false,
         },
     );
     assert!(
@@ -1496,6 +1498,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             mode: SnapshotMode::Diff,
             since_rev: Some(1),
             max_nodes: None,
+            include_text: false,
         },
     );
     assert!(rev2.changed);
@@ -1521,6 +1524,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             mode: SnapshotMode::Diff,
             since_rev: Some(2),
             max_nodes: None,
+            include_text: false,
         },
     );
     assert!(rev3.changed);
@@ -1543,6 +1547,7 @@ fn w2_gate_checkout_promo_mutation_and_removal_diff_semantics() {
             mode: SnapshotMode::Diff,
             since_rev: Some(1),
             max_nodes: None,
+            include_text: false,
         },
     );
     assert!(hist_diff.changed);
@@ -1619,6 +1624,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             mode: SnapshotMode::Full,
             since_rev: None,
             max_nodes: Some(15),
+            include_text: false,
         },
     );
     assert_eq!(trunc_15.nodes.len(), 15);
@@ -1641,6 +1647,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             mode: SnapshotMode::Diff,
             since_rev: Some(trunc_15.rev),
             max_nodes: Some(15),
+            include_text: false,
         },
     );
     assert!(!same_trunc.changed);
@@ -1656,6 +1663,7 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
             mode: SnapshotMode::Full,
             since_rev: None,
             max_nodes: Some(0),
+            include_text: false,
         },
     );
     assert!(trunc_zero.nodes.is_empty());

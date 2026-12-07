@@ -275,6 +275,7 @@ export interface SnapshotRequest {
   mode?: SnapshotMode;
   since_rev?: number | null;
   max_nodes?: number | null;
+  include_text?: boolean;
 }
 
 /** Single interactive or semantically significant node inside a compact snapshot. */

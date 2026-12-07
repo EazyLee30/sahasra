@@ -1528,6 +1528,15 @@ impl LiveChromiumBackend {
 
         let estimated_ram_mb = estimated_ram_mb_for(validated.engine_mode);
         let existing_entries = self.snapshot_live_entries().await;
+        for entry in &existing_entries {
+            let meta = entry.meta.read().await;
+            if meta.summary.state != HandState::Closed && meta.summary.name == validated.name {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "hand name `{}` is already in use by active hand `{}`; choose a unique name or close `{}` first",
+                    validated.name, meta.summary.hand_id, meta.summary.hand_id
+                )));
+            }
+        }
         let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
@@ -2078,6 +2087,22 @@ impl LiveChromiumBackend {
             let err =
                 SahasraError::Internal("daemon shut down while hand was launching".to_owned());
             return Err(self.abort_launch(reg_input, spawn_guard, err).await);
+        }
+
+        for existing in store.hands.values() {
+            let meta = existing.meta.read().await;
+            if meta.summary.state != HandState::Closed
+                && meta.summary.name == reg_input.validated.name
+            {
+                let conflict_id = meta.summary.hand_id.clone();
+                drop(meta);
+                drop(store);
+                let err = SahasraError::InvalidConfig(format!(
+                    "hand name `{}` is already in use by active hand `{conflict_id}`; choose a unique name or close `{conflict_id}` first",
+                    reg_input.validated.name
+                ));
+                return Err(self.abort_launch(reg_input, spawn_guard, err).await);
+            }
         }
 
         let (active_hands, current_ram_mb) = active_hands_and_ram(&store).await;

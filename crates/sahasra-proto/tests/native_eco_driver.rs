@@ -1396,6 +1396,7 @@ async fn verify_spa_select_and_checkbox_diff(
                 mode: SnapshotMode::Diff,
                 since_rev: Some(spa_snap.rev),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;
@@ -1513,6 +1514,7 @@ async fn native_eco_act_form_mutation_checkbox_link_submit_and_delta_diff() -> T
                 mode: SnapshotMode::Diff,
                 since_rev: Some(1),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;
@@ -1534,6 +1536,7 @@ async fn native_eco_act_form_mutation_checkbox_link_submit_and_delta_diff() -> T
                 mode: SnapshotMode::Diff,
                 since_rev: Some(2),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;
@@ -2074,6 +2077,7 @@ async fn native_eco_special_urls_close_and_eco_routing_helpers() -> TestResult {
                 mode: SnapshotMode::Diff,
                 since_rev: Some(data_snap.rev),
                 max_nodes: None,
+                include_text: false,
             },
         )
         .await?;
@@ -2106,5 +2110,51 @@ async fn native_eco_special_urls_close_and_eco_routing_helpers() -> TestResult {
     // 6. AvailableEngines & EcoRoutingPolicy native HTTP Eco helpers.
     assert_native_eco_routing_helpers();
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_snapshot_prunes_paragraphs_by_default_and_includes_them_with_include_text()
+-> TestResult {
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("h-eco-text");
+    let html_url = "data:text/html,<html><head><title>Prose Demo</title></head><body><h1>Header</h1><p>Important paragraph body.</p><button>Continue</button></body></html>";
+    driver.navigate(html_url).await?;
+
+    let compact = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert!(
+        compact
+            .nodes
+            .iter()
+            .any(|n| n.role == "button" && n.name == "Continue")
+    );
+    assert!(
+        !compact
+            .nodes
+            .iter()
+            .any(|n| n.name.contains("Important paragraph body.")),
+        "default compact snapshot should prune plain <p> prose, got:\n{}",
+        compact.text
+    );
+
+    let with_text = driver
+        .snapshot(
+            &hand,
+            &SnapshotRequest {
+                include_text: true,
+                ..SnapshotRequest::default()
+            },
+        )
+        .await?;
+    assert!(
+        with_text
+            .nodes
+            .iter()
+            .any(|n| n.role == "paragraph" && n.name == "Important paragraph body."),
+        "include_text=true should retain <p> paragraph, got:\n{}",
+        with_text.text
+    );
+
+    driver.close().await?;
     Ok(())
 }

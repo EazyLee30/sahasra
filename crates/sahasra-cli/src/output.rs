@@ -13,11 +13,12 @@ use serde::Serialize;
 use crate::client::{
     ApiResponseResult, AuditExportResponse, CancelScheduleResponseDto, ConfigReloadResponse,
     DagRunSummary, DeleteScriptResponse, DesktopActionResult, EnclaveInfo, EnclaveIsolationReport,
-    EngineMatrixReport, LicenseVerifyResponse, MigrateHandResponse, MintTokenResponse,
-    OtaApplyResponse, OtaAutoPolicy, OtaCheckResponse, OtaRollbackResponse, OtaStageResponse,
-    OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse, RevokeTokenResponse,
-    ScheduleTaskSummaryDto, ScriptRecord, ScriptRecordingStatus, ScriptRunResult, ScriptSummary,
-    StopScriptRecordingResponse, SyncBroadcastResponse, SyncGroupSummary,
+    EngineMatrixReport, HibernateHandResponse, LicenseVerifyResponse, MigrateHandResponse,
+    MintTokenResponse, OtaApplyResponse, OtaAutoPolicy, OtaCheckResponse, OtaRollbackResponse,
+    OtaStageResponse, OtaStatusResponse, RbacStatusResponse, RemoveFleetNodeResponse,
+    ResumeHandResponse, RevokeTokenResponse, ScheduleTaskSummaryDto, ScriptRecord,
+    ScriptRecordingStatus, ScriptRunResult, ScriptSummary, StopScriptRecordingResponse,
+    SyncBroadcastResponse, SyncGroupSummary, TakeoverHandResponse,
 };
 use crate::enclave_clone::CloneProfileReport;
 use crate::enclave_exec::{EnvExportOutput, ExecResult};
@@ -194,10 +195,83 @@ pub fn format_hands_table(hands: &[HandSummary]) -> String {
     out.trim_end().to_owned()
 }
 
+/// Formats a [`TakeoverHandResponse`] for `sahasra takeover`.
+pub fn format_takeover_response(resp: &TakeoverHandResponse) -> String {
+    if let Some(hand) = &resp.hand {
+        return format_hand_detail("takeover acquired on", hand);
+    }
+    let mut out = format!(
+        "takeover acquired on hand {}\n  state       : {}\n  interaction : {}\n  frozen      : {}\n  zero_restart: {}",
+        resp.hand_id, resp.state, resp.interaction_mode, resp.agent_queue_frozen, resp.zero_restart,
+    );
+    if !resp.takeover_token.is_empty() {
+        let _ = write!(out, "\n  token       : {}", resp.takeover_token);
+    }
+    if let Some(reason) = resp.reason.as_deref().filter(|r| !r.is_empty()) {
+        let _ = write!(out, "\n  reason      : {reason}");
+    }
+    let _ = write!(
+        out,
+        "\n  url         : {}",
+        resp.url.as_deref().unwrap_or("about:blank")
+    );
+    out
+}
+
+/// Formats a [`ResumeHandResponse`] for `sahasra resume`.
+pub fn format_resume_response(resp: &ResumeHandResponse) -> String {
+    if let Some(hand) = &resp.hand {
+        return format_hand_detail("resumed", hand);
+    }
+    let transition = match resp.previous_state {
+        Some(prev) => format!("{prev} -> {}", resp.state),
+        None => resp.state.to_string(),
+    };
+    let mut out = format!(
+        "resumed hand {}\n  state       : {transition}\n  interaction : {}\n  snapshot    : rev {}\n  checkpoint  : restored={} (cookies={}, localStorage={})",
+        resp.hand_id,
+        resp.interaction_mode,
+        resp.snapshot_rev,
+        resp.restored_from_checkpoint,
+        resp.cookies_restored,
+        resp.local_storage_restored,
+    );
+    if let Some(note) = resp.human_note.as_deref().filter(|n| !n.is_empty()) {
+        let _ = write!(out, "\n  note        : {note}");
+    }
+    let _ = write!(
+        out,
+        "\n  url         : {}",
+        resp.url.as_deref().unwrap_or("about:blank")
+    );
+    out
+}
+
+/// Formats a [`HibernateHandResponse`] for `sahasra hand hibernate`.
+pub fn format_hibernate_response(resp: &HibernateHandResponse) -> String {
+    if let Some(hand) = &resp.hand {
+        return format_hand_detail("hibernated", hand);
+    }
+    let transition = match resp.previous_state {
+        Some(prev) => format!("{prev} -> {}", resp.state),
+        None => resp.state.to_string(),
+    };
+    format!(
+        "hibernated hand {}\n  state       : {transition}\n  checkpoint  : saved={} (cookies={}, localStorage={})\n  children    : {}\n  rss         : {} MiB\n  url         : {}",
+        resp.hand_id,
+        resp.checkpoint_saved,
+        resp.cookies_saved,
+        resp.local_storage_keys,
+        resp.child_processes,
+        resp.rss_mb,
+        resp.url.as_deref().unwrap_or("about:blank"),
+    )
+}
+
 /// Formats a [`SnapshotResponse`] for `sahasra snapshot`.
 pub fn format_snapshot(snapshot: &SnapshotResponse) -> String {
     let mut out = format!(
-        "[hand={} rev={} mode={} changed={} url=\"{}\" title=\"{}\"]",
+        "[hand={} rev={} snapshot={} changed={} url=\"{}\" title=\"{}\"]",
         snapshot.hand_id,
         snapshot.rev,
         match snapshot.mode {

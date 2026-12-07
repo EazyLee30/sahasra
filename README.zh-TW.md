@@ -26,7 +26,7 @@ Sahasra（千手）為 Claude Code、Codex、OpenClaw 及其他 MCP 或 SDK 用�
 
 ## 快速開始
 
-下載適用於平台的壓縮檔，解壓縮後將 `sahasra` 和 `sahasrad` 放在 `PATH` 上的同一目錄。[v1.3.1 版本](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1)提供 macOS（Apple Silicon / Intel）、Linux（x86-64 / ARM64）和 Windows（x86-64）的 CLI 壓縮檔，以及各平台的 Sahasra Desk 桌面端安裝包。可使用同頁的 `checksums-sha256.txt`（`SHA256SUMS`）驗證下載檔案。
+下載適用於平台的壓縮檔，解壓縮後將 `sahasra` 和 `sahasrad` 放在 `PATH` 上的同一目錄。[v1.3.1 版本](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1)提供 macOS（Apple Silicon / Intel）、Linux（x86-64 / ARM64）和 Windows（x86-64）的 CLI 壓縮檔，以及各平台的 Sahasra Desk 桌面端安裝包。若只下載單一平台壓縮檔，請加上 `--ignore-missing` 進行驗證（Linux：`sha256sum --ignore-missing -c checksums-sha256.txt`；macOS：`shasum -a 256 --ignore-missing -c checksums-sha256.txt`）。
 
 <details>
 <summary>從原始碼建置 CLI 和常駐程式</summary>
@@ -59,7 +59,9 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
-不需 Chromium 進行輕量頁面擷取時，可傳入 `--engine eco`，使用內建的純 Rust HTTP/HTML-to-AXTree 引擎（約 2 MiB，無 JS 虛擬機）或選用的外部 Eco CDP 執行檔（Moli / Obscura / Lightpanda）。所有對外 HTTP 用戶端（`sahasra api`、Eco HTTP、指令碼與 OTA）皆遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY` 與 `NO_PROXY`。
+預設情況下，`sahasra snapshot` 僅保留可互動控制項與語意地標（標題、狀態/警示區、表格）並裁剪純 `<p>` 段落內文以節省約 90% Token；若需要將可見段落也納入快照與 Diff 變更偵測，請傳入 `--include-text`（MCP 傳入 `include_text: true`）。
+
+不需 Chromium 進行輕量頁面擷取時，可傳入 `--engine eco`，使用內建的純 Rust HTTP/HTML-to-AXTree 引擎（約 2 MiB，無 JS 虛擬機）或選用的外部 Eco CDP 執行檔（Moli / Obscura / Lightpanda）。所有對外 HTTP 用戶端（`sahasra api`、Eco HTTP、指令碼與 OTA）皆遵循 `HTTP_PROXY`、`HTTPS_PROXY`、`ALL_PROXY`、`NO_PROXY` 以及系統 / `SSL_CERT_FILE` CA 憑證。
 
 要連接代理程式，可參考 [Claude Code 和 Codex 設定範例](examples/mcp/)，將 `sahasra mcp` 註冊為 stdio 伺服器。程式整合見 [TypeScript SDK](sdk/typescript/) 和 [Python SDK](sdk/python/)。
 

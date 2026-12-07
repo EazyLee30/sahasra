@@ -18,7 +18,7 @@ use sahasra_core::{EnclaveConfig, HandId, NetworkSection, SahasraError, SahasraR
 use sahasra_net::{
     EnvProxyConfig, EnvProxyHttpsClient, NetworkDecision, NetworkPolicyEvaluator,
     apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
-    build_env_proxy_https_client_with_config,
+    build_env_proxy_https_client_with_config, format_error_chain,
 };
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
@@ -472,7 +472,10 @@ async fn send_http_request(
 ) -> SahasraResult<(u16, BTreeMap<String, String>, Vec<u8>, bool)> {
     tokio::time::timeout_at(deadline, async {
         let response = client.request(request).await.map_err(|err| {
-            SahasraError::ProtocolError(format!("HTTP request to `{target_url}` failed: {err}"))
+            SahasraError::ProtocolError(format!(
+                "HTTP request to `{target_url}` failed: {}",
+                format_error_chain(&err)
+            ))
         })?;
 
         let status_code = response.status().as_u16();

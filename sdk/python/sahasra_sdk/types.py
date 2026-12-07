@@ -884,6 +884,7 @@ class SnapshotRequest:
     mode: SnapshotMode = "full"
     since_rev: Optional[int] = None
     max_nodes: Optional[int] = None
+    include_text: Optional[bool] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SnapshotRequest:
@@ -894,6 +895,11 @@ class SnapshotRequest:
             mode=m.get("mode", "full"),
             since_rev=_as_optional_int(m.get("since_rev")),
             max_nodes=_as_optional_int(m.get("max_nodes")),
+            include_text=(
+                bool(m["include_text"])
+                if "include_text" in m and m["include_text"] is not None
+                else None
+            ),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -902,6 +908,7 @@ class SnapshotRequest:
                 "mode": self.mode,
                 "since_rev": self.since_rev,
                 "max_nodes": self.max_nodes,
+                "include_text": self.include_text,
             }
         )
 

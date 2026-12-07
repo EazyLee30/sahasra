@@ -2179,6 +2179,8 @@ for name, expected_default in (("build_linux", True), ("build_windows", True), (
 
 assert "libc6-dev-arm64-cross" in raw, "release.yml missing libc6-dev-arm64-cross fix"
 assert "linux-libc-dev-arm64-cross" in raw, "release.yml missing linux-libc-dev-arm64-cross fix"
+assert "--numeric-owner --owner=0 --group=0" in raw, "release.yml must normalize GNU tar archive owner to 0:0"
+assert "--uid 0 --gid 0" in raw, "release.yml must normalize BSD tar archive owner to 0:0"
 ' "${rel_json}" "${rel_wf}"; then
         pass "release.yml public cloud release checks (build_linux/build_windows/build_macos=true dispatch inputs & arm64 cross-dev fix)"
       else

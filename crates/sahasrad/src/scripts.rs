@@ -45,6 +45,7 @@ use sahasra_core::{
 };
 use sahasra_net::{
     EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
+    format_error_chain,
 };
 use sahasra_proto::CookieRecord;
 use serde::{Deserialize, Serialize};
@@ -1977,21 +1978,14 @@ async fn send_pipeline_http_request(
             ))
         })?
         .map_err(|err| {
-            SahasraError::ProtocolError(format!("pipeline HTTP request failed: {err}"))
+            SahasraError::ProtocolError(format!(
+                "pipeline HTTP request failed: {}",
+                format_error_chain(&err)
+            ))
         })?;
 
     let status = resp.status().as_u16();
-    let mut headers = Vec::with_capacity(resp.headers().len());
-    let mut set_cookies = Vec::new();
-    for (name, value) in resp.headers() {
-        let key = name.as_str().to_ascii_lowercase();
-        if let Ok(val_str) = value.to_str() {
-            if key == "set-cookie" {
-                set_cookies.push(val_str.to_owned());
-            }
-            headers.push((key, val_str.to_owned()));
-        }
-    }
+    let (headers, set_cookies) = collect_pipeline_headers(resp.headers());
 
     let collected = resp
         .into_body()
@@ -2016,6 +2010,21 @@ async fn send_pipeline_http_request(
         body_text,
         body_bytes: bounded,
     })
+}
+
+fn collect_pipeline_headers(header_map: &hyper::HeaderMap) -> (Vec<(String, String)>, Vec<String>) {
+    let mut headers = Vec::with_capacity(header_map.len());
+    let mut set_cookies = Vec::new();
+    for (name, value) in header_map {
+        let key = name.as_str().to_ascii_lowercase();
+        if let Ok(val_str) = value.to_str() {
+            if key == "set-cookie" {
+                set_cookies.push(val_str.to_owned());
+            }
+            headers.push((key, val_str.to_owned()));
+        }
+    }
+    (headers, set_cookies)
 }
 
 fn upsert_cookie_jar(jar: &mut Vec<CookieRecord>, incoming: &[CookieRecord]) {

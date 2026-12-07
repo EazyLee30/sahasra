@@ -1573,6 +1573,7 @@ mod tests {
                     mode: SnapshotMode::Diff,
                     since_rev: Some(1),
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await

@@ -19,7 +19,7 @@ use sahasra_core::{
 };
 use sahasra_net::{
     EnvProxyConfig, EnvProxyHttpsClient, apply_http_proxy_auth_if_needed,
-    build_env_proxy_https_client, build_env_proxy_https_client_with_config,
+    build_env_proxy_https_client, build_env_proxy_https_client_with_config, format_error_chain,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -426,7 +426,8 @@ impl NativeHttpEcoDriver {
             })?
             .map_err(|err| {
                 SahasraError::ProtocolError(format!(
-                    "HTTP request to `{current_url}` failed: {err}"
+                    "HTTP request to `{current_url}` failed: {}",
+                    format_error_chain(&err)
                 ))
             })
     }
@@ -3297,6 +3298,9 @@ fn determine_role_and_focusable(
 
     match node.tag.as_str() {
         "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => Some(("heading".to_owned(), false)),
+        "p" => Some(("paragraph".to_owned(), false)),
+        "blockquote" => Some(("blockquote".to_owned(), false)),
+        "output" => Some(("status".to_owned(), false)),
         "a" if node.has_attr("href") => Some(("link".to_owned(), true)),
         "button" => Some(("button".to_owned(), true)),
         "input" => Some((map_input_role(input_type_of(node)).to_owned(), true)),
@@ -4140,6 +4144,7 @@ mod tests {
                     mode: SnapshotMode::Diff,
                     since_rev: Some(snap1.rev),
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await

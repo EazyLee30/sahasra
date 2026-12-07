@@ -548,7 +548,7 @@ mod tests {
                 &SnapshotRequest {
                     mode: SnapshotMode::Diff,
                     since_rev: Some(1),
-                    max_nodes: None,
+                    ..SnapshotRequest::default()
                 },
             )
             .await
@@ -593,7 +593,7 @@ mod tests {
                 &SnapshotRequest {
                     mode: SnapshotMode::Diff,
                     since_rev: Some(1),
-                    max_nodes: None,
+                    ..SnapshotRequest::default()
                 },
             )
             .await
@@ -779,7 +779,7 @@ mod tests {
                 &SnapshotRequest {
                     mode: SnapshotMode::Diff,
                     since_rev: Some(1),
-                    max_nodes: None,
+                    ..SnapshotRequest::default()
                 },
             )
             .await

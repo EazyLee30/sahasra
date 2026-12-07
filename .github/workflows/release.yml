@@ -286,7 +286,11 @@ jobs:
           install -m 0755 "target/${TARGET}/release/sahasra" "${STAGE_DIR}/sahasra"
           install -m 0755 "target/${TARGET}/release/sahasrad" "${STAGE_DIR}/sahasrad"
           cp LICENSE "${STAGE_DIR}/LICENSE"
-          tar -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" sahasra sahasrad LICENSE
+          if tar --version 2>/dev/null | grep -qi 'GNU tar'; then
+            tar --numeric-owner --owner=0 --group=0 -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" sahasra sahasrad LICENSE
+          else
+            COPYFILE_DISABLE=1 tar --uid 0 --gid 0 --uname root --gname root -C "${STAGE_DIR}" -czf "${ARCHIVE_PATH}" sahasra sahasrad LICENSE
+          fi
           ls -lh "${ARCHIVE_PATH}"
 
       - name: Package CLI & Daemon archive (Windows zip)

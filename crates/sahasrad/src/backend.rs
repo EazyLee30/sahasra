@@ -1502,6 +1502,14 @@ impl LocalDaemonBackend {
         target: OverflowTarget,
     ) -> SahasraResult<(HandSummary, Option<DaemonEvent>)> {
         let mut store = self.store.write().await;
+        if let Some(existing) = store.hands.values().find(|rec| {
+            rec.summary.state != HandState::Closed && rec.summary.name == validated.name
+        }) {
+            return Err(SahasraError::InvalidConfig(format!(
+                "hand name `{}` is already in use by active hand `{}`; choose a unique name or close `{}` first",
+                validated.name, existing.summary.hand_id, existing.summary.hand_id
+            )));
+        }
         self.check_capacity_limits(
             store.active_hands_count(),
             store.total_rss_mb(),
@@ -4766,6 +4774,7 @@ mod tests {
                     mode: SnapshotMode::Diff,
                     since_rev: None,
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await?;
@@ -4791,6 +4800,7 @@ mod tests {
                     mode: SnapshotMode::Diff,
                     since_rev: None,
                     max_nodes: None,
+                    include_text: false,
                 },
             )
             .await?;

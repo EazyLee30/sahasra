@@ -26,7 +26,7 @@ Sahasra (千手) gives Claude Code, Codex, OpenClaw, and other MCP or SDK client
 
 ## Quickstart
 
-Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.1 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1) includes CLI archives for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64), and Windows (x86-64), plus Sahasra Desk desktop packages. Use the accompanying `checksums-sha256.txt` (`SHA256SUMS`) to verify your download.
+Download the archive for your platform, extract `sahasra` and `sahasrad`, and place both binaries in the same directory on your `PATH`. The [v1.3.1 release](https://github.com/EazyLee30/sahasra/releases/tag/v1.3.1) includes CLI archives for macOS (Apple Silicon and Intel), Linux (x86-64 and ARM64), and Windows (x86-64), plus Sahasra Desk desktop packages. To verify a single downloaded archive against `checksums-sha256.txt` (`SHA256SUMS`), pass `--ignore-missing` (e.g. `sha256sum --ignore-missing -c checksums-sha256.txt` on Linux, or `shasum -a 256 --ignore-missing -c checksums-sha256.txt` on macOS).
 
 <details>
 <summary>Build the CLI and daemon from source</summary>
@@ -59,7 +59,9 @@ sahasra snapshot h1
 sahasra hand close h1
 ```
 
-For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY`.
+By default, `sahasra snapshot` keeps interactive controls and semantic landmarks (headings, status/alert regions, tables) while pruning plain `<p>` body prose for ~90% token savings; pass `--include-text` (or `include_text: true` in MCP) when you also want visible paragraphs included in snapshots and diffs.
+
+For lightweight page reads without Chromium, pass `--engine eco` to use the built-in pure-Rust HTTP/HTML-to-AXTree engine (~2 MiB, no JS VM) or optional external Eco CDP binaries (Moli, Obscura, Lightpanda). Outbound HTTP clients (`sahasra api`, Eco HTTP, scripts, and OTA) honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and system / `SSL_CERT_FILE` CA certificates.
 
 To connect an agent, register `sahasra mcp` as a stdio server using the [Claude Code and Codex examples](examples/mcp/). For programmatic use, see the [TypeScript SDK](sdk/typescript/) and [Python SDK](sdk/python/).
 

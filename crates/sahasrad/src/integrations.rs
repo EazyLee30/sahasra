@@ -16,7 +16,9 @@ use sahasra_core::{
     PolicyAction, PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SwarmRunRequest,
     SwarmRunStatus,
 };
-use sahasra_net::{NetworkAuditEvent, NetworkAuditLog, NetworkDecision, NetworkPolicyEvaluator};
+use sahasra_net::{
+    EnvProxyConfig, NetworkAuditEvent, NetworkAuditLog, NetworkDecision, NetworkPolicyEvaluator,
+};
 use sahasra_swarm::{
     BoxFuture, HandTaskExecutor, HandTaskInput, HandTaskOutput, SwarmError, SwarmResult,
     SwarmScheduler, SwarmSchedulerConfig,
@@ -409,7 +411,16 @@ impl NetPolicyGuard {
 
         let cfg = self.resolve_enclave(enclave).await;
         let decision = self.evaluate_target(enclave, cfg, &host, port).await;
-        match self.finalize_decision(enclave, &host, port, hand_id, actor, decision) {
+        let routing_override = resolve_audit_routing_label(trimmed, &EnvProxyConfig::from_env());
+        match self.finalize_decision(
+            enclave,
+            &host,
+            port,
+            hand_id,
+            actor,
+            decision,
+            routing_override,
+        ) {
             CheckedUrlOutcome::Allowed(allowed, record) => Ok((allowed, record)),
             CheckedUrlOutcome::Blocked(err, record) => Err((err, record)),
         }
@@ -432,6 +443,7 @@ impl NetPolicyGuard {
         evaluator.evaluate(host, port)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_decision(
         &self,
         enclave: &str,
@@ -440,6 +452,7 @@ impl NetPolicyGuard {
         hand_id: Option<HandId>,
         actor: &str,
         decision: NetworkDecision,
+        env_routing_label: Option<&'static str>,
     ) -> CheckedUrlOutcome {
         match decision {
             NetworkDecision::Allow {
@@ -447,8 +460,8 @@ impl NetPolicyGuard {
                 effective_cache,
             } => {
                 let routing_label = match routing {
-                    RoutingMode::Direct => "direct",
                     RoutingMode::Proxy => "proxy",
+                    RoutingMode::Direct => env_routing_label.unwrap_or("direct"),
                 };
                 let event = NetworkAuditEvent::allowed(
                     enclave,
@@ -498,6 +511,14 @@ impl NetPolicyGuard {
         let record = event.to_audit_record(hand_id, actor);
         self.audit_log.record(event);
         record
+    }
+}
+
+fn resolve_audit_routing_label(raw_url: &str, env_cfg: &EnvProxyConfig) -> Option<&'static str> {
+    let uri: hyper::Uri = raw_url.parse().ok()?;
+    match env_cfg.resolve_proxy_for(&uri) {
+        Ok(Some(_)) => Some("env_proxy"),
+        _ => None,
     }
 }
 
@@ -1361,5 +1382,31 @@ mod tests {
             ErrorCode::Internal
         );
         Ok(())
+    }
+
+    #[test]
+    fn resolve_audit_routing_label_detects_env_proxy_and_no_proxy_bypass() {
+        let cfg = EnvProxyConfig {
+            http_proxy: Some("http://127.0.0.1:8080".to_owned()),
+            https_proxy: Some("http://127.0.0.1:8443".to_owned()),
+            all_proxy: None,
+            no_proxy: Some("localhost,127.0.0.1,.internal.test".to_owned()),
+        };
+        assert_eq!(
+            resolve_audit_routing_label("https://example.com/page", &cfg),
+            Some("env_proxy")
+        );
+        assert_eq!(
+            resolve_audit_routing_label("http://127.0.0.1:9000/local", &cfg),
+            None
+        );
+        assert_eq!(
+            resolve_audit_routing_label("https://api.internal.test/v1", &cfg),
+            None
+        );
+        assert_eq!(
+            resolve_audit_routing_label("https://example.com/page", &EnvProxyConfig::default()),
+            None
+        );
     }
 }

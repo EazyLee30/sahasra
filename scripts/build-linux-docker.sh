@@ -160,7 +160,7 @@ build_one_arch() {
   local archive_name="sahasra-${tag}-${platform_label}.tar.gz"
   local archive_host_path="${abs_out_dir}/${archive_name}"
   local container_cmd=""
-  container_cmd="set -euo pipefail; cd /work; cargo build --release --locked --bin sahasra --bin sahasrad; stage=\"\$(mktemp -d)\"; rc=0; (install -m 0755 /cargo-target/release/sahasra \"\${stage}/sahasra\" && install -m 0755 /cargo-target/release/sahasrad \"\${stage}/sahasrad\" && cp /work/LICENSE \"\${stage}/LICENSE\" && tar -C \"\${stage}\" -czf \"/out/${archive_name}\" sahasra sahasrad LICENSE) || rc=\$?; rm -rf \"\${stage}\"; exit \${rc}"
+  container_cmd="set -euo pipefail; cd /work; cargo build --release --locked --bin sahasra --bin sahasrad; stage=\"\$(mktemp -d)\"; rc=0; (install -m 0755 /cargo-target/release/sahasra \"\${stage}/sahasra\" && install -m 0755 /cargo-target/release/sahasrad \"\${stage}/sahasrad\" && cp /work/LICENSE \"\${stage}/LICENSE\" && tar --numeric-owner --owner=0 --group=0 -C \"\${stage}\" -czf \"/out/${archive_name}\" sahasra sahasrad LICENSE) || rc=\$?; rm -rf \"\${stage}\"; exit \${rc}"
 
   if [ "${DRY_RUN}" -eq 1 ]; then
     printf '  [%s -> %s]\n' "${docker_platform}" "${rust_triple}"

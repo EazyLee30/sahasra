@@ -5,10 +5,13 @@
 //! across `ApiHand`, `NativeHttpEcoDriver`, OTA downloads, protocol pipelines, and
 //! scheduler webhooks without introducing third-party proxy crates.
 
+use std::error::Error as StdError;
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -22,12 +25,31 @@ use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::{Connected, Connection};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use rustls::pki_types::pem::PemObject as _;
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, RootCertStore};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
 use tower::Service;
 
 const MAX_CONNECT_RESPONSE_BYTES: usize = 16 * 1024;
 const DEFAULT_POOL_IDLE_TIMEOUT_SECS: u64 = 60;
+const EXTRA_CA_FILE_ENV_VARS: [&str; 4] = [
+    "SSL_CERT_FILE",
+    "CURL_CA_BUNDLE",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+];
+const SYSTEM_CA_BUNDLE_PATHS: [&str; 6] = [
+    "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/tls/certs/ca-bundle.crt",
+    "/etc/ssl/ca-bundle.pem",
+    "/etc/ssl/cert.pem",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    "/etc/ssl/certs/ca-bundle.crt",
+];
 
 /// Type alias for an outbound HTTP/HTTPS `hyper-util` client backed by [`EnvProxyConnector`].
 pub type EnvProxyHttpsClient<B> = Client<HttpsConnector<EnvProxyConnector>, B>;
@@ -88,6 +110,8 @@ impl EnvProxyConfig {
 pub enum EnvProxyProtocol {
     /// HTTP forward proxy (plain `http://` absolute-form or `CONNECT` tunnel for `https://`).
     Http,
+    /// HTTPS (TLS-to-proxy) forward proxy (`https://` proxy URL with TLS before HTTP/`CONNECT`).
+    Https,
     /// SOCKS5 / SOCKS5h proxy (RFC 1928 TCP CONNECT with remote DNS resolution).
     Socks5,
 }
@@ -130,12 +154,13 @@ impl ParsedEnvProxy {
             let lower = scheme.to_ascii_lowercase();
             match lower.as_str() {
                 "http" => (EnvProxyProtocol::Http, after),
+                "https" => (EnvProxyProtocol::Https, after),
                 "socks5" | "socks5h" => (EnvProxyProtocol::Socks5, after),
                 other => {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
                         format!(
-                            "unsupported proxy scheme `{other}` in `{trimmed}`; expected `http://`, `socks5://`, or `socks5h://`"
+                            "unsupported proxy scheme `{other}` in `{trimmed}`; expected `http://`, `https://`, `socks5://`, or `socks5h://`"
                         ),
                     ));
                 }
@@ -167,6 +192,7 @@ impl ParsedEnvProxy {
 
         let default_proxy_port = match protocol {
             EnvProxyProtocol::Http => 8080,
+            EnvProxyProtocol::Https => 443,
             EnvProxyProtocol::Socks5 => 1080,
         };
         let (host, port) = split_host_and_port(hostport, default_proxy_port)?;
@@ -189,11 +215,17 @@ impl ParsedEnvProxy {
     }
 }
 
+#[derive(Debug)]
+enum ProxyTransport {
+    Plain(TokioIo<TcpStream>),
+    Tls(Box<TokioIo<TlsStream<TcpStream>>>),
+}
+
 /// Transport stream returned by [`EnvProxyConnector`], carrying Hyper proxy metadata so
 /// `http://` forward-proxied requests automatically use absolute-form request URIs.
 #[derive(Debug)]
 pub struct EnvProxyStream {
-    inner: TokioIo<TcpStream>,
+    inner: ProxyTransport,
     is_proxied: bool,
 }
 
@@ -203,7 +235,10 @@ impl Read for EnvProxyStream {
         cx: &mut Context<'_>,
         buf: ReadBufCursor<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        match &mut self.inner {
+            ProxyTransport::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            ProxyTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
     }
 }
 
@@ -213,19 +248,31 @@ impl Write for EnvProxyStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        match &mut self.inner {
+            ProxyTransport::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            ProxyTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
+        match &mut self.inner {
+            ProxyTransport::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            ProxyTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        match &mut self.inner {
+            ProxyTransport::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            ProxyTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
+        match &self.inner {
+            ProxyTransport::Plain(stream) => stream.is_write_vectored(),
+            ProxyTransport::Tls(stream) => stream.is_write_vectored(),
+        }
     }
 
     fn poll_write_vectored(
@@ -233,7 +280,10 @@ impl Write for EnvProxyStream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+        match &mut self.inner {
+            ProxyTransport::Plain(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+            ProxyTransport::Tls(stream) => Pin::new(stream.as_mut()).poll_write_vectored(cx, bufs),
+        }
     }
 }
 
@@ -314,15 +364,96 @@ where
     build_env_proxy_https_client_inner(EnvProxyConnector::with_config(config))
 }
 
+/// Formats an error together with its nested [`StdError::source`] chain so
+/// Hyper connect/proxy/TLS failures expose their actionable root cause.
+pub fn format_error_chain(err: &(dyn StdError + 'static)) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut current = err.source();
+    while let Some(source) = current {
+        let text = source.to_string();
+        if !text.is_empty() && parts.last().is_none_or(|prev| prev != &text) {
+            parts.push(text);
+        }
+        current = source.source();
+    }
+    parts.join(": ")
+}
+
+/// Builds a `rustls` root store combining Mozilla WebPKI roots with system CA
+/// bundles and environment CA overrides (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+/// `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`).
+pub fn build_root_cert_store() -> RootCertStore {
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    for var in EXTRA_CA_FILE_ENV_VARS {
+        if let Ok(path) = std::env::var(var) {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                load_pem_certs_into_store(&mut roots, Path::new(trimmed));
+            }
+        }
+    }
+
+    if let Ok(dir_list) = std::env::var("SSL_CERT_DIR") {
+        for dir in std::env::split_paths(&dir_list) {
+            load_pem_dir_into_store(&mut roots, &dir);
+        }
+    }
+
+    for bundle_path in SYSTEM_CA_BUNDLE_PATHS {
+        load_pem_certs_into_store(&mut roots, Path::new(bundle_path));
+    }
+
+    roots
+}
+
+fn load_pem_certs_into_store(roots: &mut RootCertStore, path: &Path) -> usize {
+    let Ok(iter) = CertificateDer::pem_file_iter(path) else {
+        return 0;
+    };
+    let certs: Vec<CertificateDer<'static>> = iter.filter_map(Result::ok).collect();
+    if certs.is_empty() {
+        return 0;
+    }
+    let (added, _ignored) = roots.add_parsable_certificates(certs);
+    added
+}
+
+fn load_pem_dir_into_store(roots: &mut RootCertStore, dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_cert = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("crt"));
+        if is_cert && path.is_file() {
+            load_pem_certs_into_store(roots, &path);
+        }
+    }
+}
+
+fn build_tls_client_config(alpn_protocols: &[&[u8]]) -> ClientConfig {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(build_root_cert_store())
+        .with_no_client_auth();
+    config.alpn_protocols = alpn_protocols.iter().map(|p| (*p).to_vec()).collect();
+    config
+}
+
 fn build_env_proxy_https_client_inner<B>(connector: EnvProxyConnector) -> EnvProxyHttpsClient<B>
 where
     B: Body + Send + 'static,
     B::Data: Send,
     B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
 {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tls_config = build_tls_client_config(&[]);
     let https = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_tls_config(tls_config)
         .https_or_http()
         .enable_http1()
         .enable_http2()
@@ -352,7 +483,10 @@ pub fn apply_http_proxy_auth_if_needed<B>(
     };
 
     if let Ok(Some(proxy)) = resolved
-        && proxy.protocol == EnvProxyProtocol::Http
+        && matches!(
+            proxy.protocol,
+            EnvProxyProtocol::Http | EnvProxyProtocol::Https
+        )
         && let Some(auth_val) = proxy.basic_auth_header_value()
         && let Ok(header_val) = HeaderValue::from_str(&auth_val)
     {
@@ -377,7 +511,7 @@ async fn connect_with_proxy(dst: Uri, config: &EnvProxyConfig) -> io::Result<Env
         let stream = TcpStream::connect((target_host, target_port)).await?;
         let _ = stream.set_nodelay(true);
         return Ok(EnvProxyStream {
-            inner: TokioIo::new(stream),
+            inner: ProxyTransport::Plain(TokioIo::new(stream)),
             is_proxied: false,
         });
     };
@@ -399,7 +533,7 @@ async fn connect_with_proxy(dst: Uri, config: &EnvProxyConfig) -> io::Result<Env
         EnvProxyProtocol::Socks5 => {
             socks5_connect_handshake(&mut stream, &proxy, target_host, target_port).await?;
             Ok(EnvProxyStream {
-                inner: TokioIo::new(stream),
+                inner: ProxyTransport::Plain(TokioIo::new(stream)),
                 is_proxied: false,
             })
         }
@@ -407,12 +541,44 @@ async fn connect_with_proxy(dst: Uri, config: &EnvProxyConfig) -> io::Result<Env
             if scheme == "https" {
                 http_connect_tunnel(&mut stream, &proxy, target_host, target_port).await?;
                 Ok(EnvProxyStream {
-                    inner: TokioIo::new(stream),
+                    inner: ProxyTransport::Plain(TokioIo::new(stream)),
                     is_proxied: false,
                 })
             } else {
                 Ok(EnvProxyStream {
-                    inner: TokioIo::new(stream),
+                    inner: ProxyTransport::Plain(TokioIo::new(stream)),
+                    is_proxied: true,
+                })
+            }
+        }
+        EnvProxyProtocol::Https => {
+            let server_name = ServerName::try_from(proxy.host.clone()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("invalid TLS server name for HTTPS proxy `{}`", proxy.host),
+                )
+            })?;
+            let tls_connector =
+                TlsConnector::from(Arc::new(build_tls_client_config(&[b"http/1.1"])));
+            let mut tls_stream =
+                tls_connector
+                    .connect(server_name, stream)
+                    .await
+                    .map_err(|err| {
+                        io::Error::other(format!(
+                            "TLS handshake with HTTPS proxy `{}:{}` failed: {err}",
+                            proxy.host, proxy.port
+                        ))
+                    })?;
+            if scheme == "https" {
+                http_connect_tunnel(&mut tls_stream, &proxy, target_host, target_port).await?;
+                Ok(EnvProxyStream {
+                    inner: ProxyTransport::Tls(Box::new(TokioIo::new(tls_stream))),
+                    is_proxied: false,
+                })
+            } else {
+                Ok(EnvProxyStream {
+                    inner: ProxyTransport::Tls(Box::new(TokioIo::new(tls_stream))),
                     is_proxied: true,
                 })
             }
@@ -420,12 +586,15 @@ async fn connect_with_proxy(dst: Uri, config: &EnvProxyConfig) -> io::Result<Env
     }
 }
 
-async fn http_connect_tunnel(
-    stream: &mut TcpStream,
+async fn http_connect_tunnel<S>(
+    stream: &mut S,
     proxy: &ParsedEnvProxy,
     target_host: &str,
     target_port: u16,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let authority = format_authority(target_host, target_port);
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n");
     if let Some(auth_val) = proxy.basic_auth_header_value() {
@@ -438,10 +607,10 @@ async fn http_connect_tunnel(
     stream.write_all(req.as_bytes()).await?;
     stream.flush().await?;
 
-    // Read header block byte-by-byte so zero TLS bytes following `\r\n\r\n` are consumed.
+    // Read header block byte-by-byte so zero TLS bytes following the header terminator are consumed.
     let mut header_buf = Vec::with_capacity(256);
     let mut byte = [0_u8; 1];
-    while !header_buf.ends_with(b"\r\n\r\n") {
+    while !header_buf.ends_with(b"\r\n\r\n") && !header_buf.ends_with(b"\n\n") {
         let n = stream.read(&mut byte).await?;
         if n == 0 {
             return Err(io::Error::new(
@@ -1000,5 +1169,36 @@ mod tests {
             "Proxy-Authorization: Basic {}",
             BASE64_STANDARD.encode("corp:tok")
         )));
+    }
+
+    #[test]
+    fn parses_https_proxy_scheme_and_builds_merged_root_store() {
+        let parsed = ParsedEnvProxy::parse("https://corp-user:secret@proxy.corp.local").unwrap();
+        assert_eq!(parsed.protocol, EnvProxyProtocol::Https);
+        assert_eq!(parsed.host, "proxy.corp.local");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.username.as_deref(), Some("corp-user"));
+        assert_eq!(parsed.password.as_deref(), Some("secret"));
+
+        let parsed_port = ParsedEnvProxy::parse("https://proxy.corp.local:8443/").unwrap();
+        assert_eq!(parsed_port.protocol, EnvProxyProtocol::Https);
+        assert_eq!(parsed_port.port, 8443);
+
+        let roots = build_root_cert_store();
+        assert!(
+            !roots.is_empty(),
+            "merged root cert store must include at least WebPKI roots"
+        );
+    }
+
+    #[test]
+    fn format_error_chain_preserves_nested_root_cause() {
+        let inner = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "HTTP proxy 127.0.0.1:8080 rejected CONNECT: 407",
+        );
+        let outer = io::Error::new(io::ErrorKind::ConnectionRefused, inner);
+        let formatted = format_error_chain(&outer);
+        assert!(formatted.contains("407"), "got: {formatted}");
     }
 }

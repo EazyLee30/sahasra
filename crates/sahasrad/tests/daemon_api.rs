@@ -432,6 +432,7 @@ async fn rest_navigate_history_and_snapshot_diff() -> TestResult {
             mode: SnapshotMode::Diff,
             since_rev: None,
             max_nodes: None,
+            include_text: false,
         },
     )
     .await?;
@@ -471,6 +472,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             mode: SnapshotMode::Full,
             since_rev: None,
             max_nodes: None,
+            include_text: false,
         },
     )
     .await?;
@@ -484,6 +486,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
         mode: SnapshotMode::Diff,
         since_rev: None,
         max_nodes: None,
+        include_text: false,
     };
     let same_diff = snapshot_hand(&router, "h1", &diff_req).await?;
     assert_eq!(same_diff.mode, SnapshotMode::Diff);
@@ -553,6 +556,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             mode: SnapshotMode::Full,
             since_rev: None,
             max_nodes: Some(1),
+            include_text: false,
         },
     )
     .await?;
@@ -1266,5 +1270,55 @@ async fn websocket_events_stream_live_over_tcp_loopback() -> TestResult {
     let server_res = timeout(IO_TIMEOUT, server_task).await??;
     server_res?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_hand_rejects_duplicate_active_name_and_allows_reuse_after_close() -> TestResult<()>
+{
+    let router = default_test_router();
+    let req_body = CreateHandRequest {
+        name: "unique-worker".to_owned(),
+        enclave: "default".to_owned(),
+        url: Some("https://example.com".to_owned()),
+        engine_mode: EngineMode::Full,
+        interaction_mode: InteractionMode::Headless,
+    };
+
+    let (status, first_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_json(&router, Method::POST, "/v1/hands", Some(&req_body)).await?;
+    assert_eq!(status, StatusCode::CREATED);
+    let first = unwrap_ok_data(first_env, "first POST /v1/hands")?;
+
+    let (dup_status, dup_env): (StatusCode, ApiEnvelope<serde_json::Value>) =
+        send_json(&router, Method::POST, "/v1/hands", Some(&req_body)).await?;
+    assert_eq!(dup_status, StatusCode::BAD_REQUEST);
+    let err = dup_env
+        .error
+        .ok_or_else(|| fail("expected error envelope on duplicate active hand name"))?;
+    assert_eq!(err.code, ErrorCode::InvalidConfig);
+    assert!(
+        err.message.contains("already in use"),
+        "unexpected duplicate error: {}",
+        err.message
+    );
+
+    let (del_status, del_env): (StatusCode, ApiEnvelope<HandSummary>) = send_json::<(), _>(
+        &router,
+        Method::DELETE,
+        &format!("/v1/hands/{}", first.hand_id),
+        None,
+    )
+    .await?;
+    assert_eq!(del_status, StatusCode::OK);
+    let _ = unwrap_ok_data(del_env, "DELETE /v1/hands/{id}")?;
+
+    // Once closed, the name may be reused cleanly.
+    let (reuse_status, reuse_env): (StatusCode, ApiEnvelope<HandSummary>) =
+        send_json(&router, Method::POST, "/v1/hands", Some(&req_body)).await?;
+    assert_eq!(reuse_status, StatusCode::CREATED);
+    let reused = unwrap_ok_data(reuse_env, "reused POST /v1/hands")?;
+    assert_ne!(reused.hand_id, first.hand_id);
+    assert_eq!(reused.name, "unique-worker");
     Ok(())
 }
