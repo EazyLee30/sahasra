@@ -1363,6 +1363,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(!unchanged.changed);
@@ -1393,6 +1394,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(diff.changed);
@@ -1425,6 +1427,7 @@ mod tests {
                 max_nodes: Some(2),
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert_eq!(resp.nodes.len(), 2);
@@ -1607,6 +1610,7 @@ mod tests {
                 max_nodes: Some(0),
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(zero.nodes.is_empty());
@@ -1640,6 +1644,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(r2.changed);
@@ -1666,6 +1671,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(r3.changed);
@@ -1911,6 +1917,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(rev2.changed);
@@ -1933,6 +1940,7 @@ mod tests {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(rev3.changed);
@@ -2211,6 +2219,7 @@ mod tests {
                 max_nodes: None,
                 include_text: true,
                 selector: None,
+                include_iframes: false,
             },
         );
         assert!(after_click.changed);

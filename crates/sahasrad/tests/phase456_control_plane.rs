@@ -1235,6 +1235,7 @@ mod unix_e2e {
             max_nodes: None,
             include_text: false,
             selector: None,
+            include_iframes: false,
         };
         let (status, snap_env, _): (StatusCode, ApiEnvelope<SnapshotResponse>, String) =
             send_uds_json(socket_path, Method::POST, &snap_uri, &snap_req).await?;

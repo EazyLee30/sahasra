@@ -439,6 +439,7 @@ async fn rest_navigate_history_and_snapshot_diff() -> TestResult {
             max_nodes: None,
             include_text: false,
             selector: None,
+            include_iframes: false,
         },
     )
     .await?;
@@ -480,6 +481,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             max_nodes: None,
             include_text: false,
             selector: None,
+            include_iframes: false,
         },
     )
     .await?;
@@ -495,6 +497,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
         max_nodes: None,
         include_text: false,
         selector: None,
+        include_iframes: false,
     };
     let same_diff = snapshot_hand(&router, "h1", &diff_req).await?;
     assert_eq!(same_diff.mode, SnapshotMode::Diff);
@@ -566,6 +569,7 @@ async fn rest_snapshot_full_diff_and_act() -> TestResult {
             max_nodes: Some(1),
             include_text: false,
             selector: None,
+            include_iframes: false,
         },
     )
     .await?;
@@ -1666,6 +1670,7 @@ async fn rest_scoped_snapshot_selector_and_validation() -> TestResult {
             max_nodes: None,
             include_text: false,
             selector: Some("button".to_owned()),
+            include_iframes: false,
         },
     )
     .await?;
@@ -1683,6 +1688,7 @@ async fn rest_scoped_snapshot_selector_and_validation() -> TestResult {
             max_nodes: None,
             include_text: false,
             selector: Some("#search".to_owned()),
+            include_iframes: false,
         },
     )
     .await?;

@@ -1125,6 +1125,13 @@ fn expand_action_tokens(
             selector: expand_upstream_tokens(selector, upstream),
             timeout_ms: *timeout_ms,
         },
+        ActKind::Upload { handle, files } => ActKind::Upload {
+            handle: handle.clone(),
+            files: files
+                .iter()
+                .map(|file| expand_upstream_tokens(file, upstream))
+                .collect(),
+        },
         ActKind::Click { .. }
         | ActKind::Hover { .. }
         | ActKind::Scroll { .. }

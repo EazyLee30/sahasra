@@ -365,6 +365,7 @@ async fn exercise_snapshot_and_act(socket_path: &Path) -> TestResult {
         max_nodes: None,
         include_text: false,
         selector: None,
+        include_iframes: false,
     };
     let (status, full_env): (StatusCode, ApiEnvelope<SnapshotResponse>) = send_uds_json(
         socket_path,
@@ -390,6 +391,7 @@ async fn exercise_snapshot_and_act(socket_path: &Path) -> TestResult {
         max_nodes: None,
         include_text: false,
         selector: None,
+        include_iframes: false,
     };
     let (status, same_diff_env): (StatusCode, ApiEnvelope<SnapshotResponse>) = send_uds_json(
         socket_path,
@@ -1513,6 +1515,7 @@ async fn exercise_supervisor_lifecycle(
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         )
         .await?;

@@ -228,7 +228,7 @@ impl MockDriverState {
                     )));
                 }
             }
-            ActKind::WaitMs { .. } => {}
+            ActKind::WaitMs { .. } | ActKind::Upload { .. } => {}
         }
         Ok(())
     }

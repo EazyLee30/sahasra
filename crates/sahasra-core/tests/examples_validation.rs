@@ -287,6 +287,7 @@ fn example_swarm_competitor_research_parses_six_tasks_and_all_act_kinds() {
                 ActKind::WaitForText { .. } => "wait_for_text",
                 ActKind::WaitForUrl { .. } => "wait_for_url",
                 ActKind::WaitForSelector { .. } => "wait_for_selector",
+                ActKind::Upload { .. } => "upload",
             };
             seen_kinds.insert(kind);
         }

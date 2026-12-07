@@ -3067,6 +3067,7 @@ async fn fetch_full_snapshot(
                 max_nodes: Some(500),
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         )
         .await

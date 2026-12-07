@@ -657,6 +657,12 @@ impl DagNodeExecutor {
                 *snapshot_rev = snapshot_rev.saturating_add(1);
                 Ok(())
             }
+            ActKind::Upload { .. } => {
+                self.enforce_execute_action(ctx, "upload", final_url)
+                    .await?;
+                *snapshot_rev = snapshot_rev.saturating_add(1);
+                Ok(())
+            }
         }
     }
 }

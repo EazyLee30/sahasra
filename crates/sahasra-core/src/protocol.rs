@@ -129,6 +129,11 @@ pub struct SnapshotRequest {
     /// Optional CSS selector scoping the snapshot subtree (e.g. `#main`, `form.checkout`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
+    /// When `true`, traverse child iframes via `Page.getFrameTree` + per-frame AXTree
+    /// and inline their interactive elements into the compact snapshot. Defaults to `false`
+    /// to preserve single-RTT hot-path latency.
+    #[serde(default)]
+    pub include_iframes: bool,
 }
 
 /// Single interactive or semantically significant node inside a compact snapshot.
@@ -219,6 +224,11 @@ pub enum ActKind {
         selector: String,
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
+    },
+    /// Attaches one or more local file paths to an `<input type="file">` handle.
+    Upload {
+        handle: String,
+        files: Vec<String>,
     },
 }
 
@@ -329,6 +339,46 @@ pub struct ScreenshotResponse {
     pub mime_type: String,
     pub width: u32,
     pub height: u32,
+    pub byte_len: usize,
+    pub data_b64: String,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Request DTO for `POST /v1/hands/{id}/pdf` and MCP `hand_inspect(kind="pdf")`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PdfExportRequest {
+    #[serde(default)]
+    pub landscape: bool,
+    #[serde(default = "default_true")]
+    pub print_background: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_ranges: Option<String>,
+    #[serde(default)]
+    pub prefer_css_page_size: bool,
+}
+
+impl Default for PdfExportRequest {
+    fn default() -> Self {
+        Self {
+            landscape: false,
+            print_background: true,
+            scale: None,
+            page_ranges: None,
+            prefer_css_page_size: false,
+        }
+    }
+}
+
+/// Response DTO for `POST /v1/hands/{id}/pdf` and MCP `hand_inspect(kind="pdf")`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PdfExportResponse {
+    pub hand_id: HandId,
+    pub mime_type: String,
     pub byte_len: usize,
     pub data_b64: String,
 }

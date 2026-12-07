@@ -592,6 +592,7 @@ async fn execute_hand_operation(
                 max_nodes: args.max_nodes,
                 include_text: args.include_text,
                 selector,
+                include_iframes: false,
             };
             let snap = client.snapshot_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(

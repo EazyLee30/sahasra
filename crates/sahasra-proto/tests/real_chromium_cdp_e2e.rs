@@ -1030,6 +1030,7 @@ async fn verify_snapshot_act_and_diff(
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         )
         .await?;

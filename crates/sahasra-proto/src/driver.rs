@@ -7,8 +7,8 @@ use std::fmt;
 use async_trait::async_trait;
 use sahasra_core::{
     ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery, HandId,
-    NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
-    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
+    NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse, SahasraError,
+    SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -499,6 +499,18 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
             entries: Vec::new(),
             total_captured: 0,
         })
+    }
+
+    /// Exports the active page as a PDF document (`Page.printToPDF`).
+    async fn capture_pdf(
+        &self,
+        _hand_id: &HandId,
+        _req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        Err(SahasraError::ProtocolError(format!(
+            "PDF export is not supported by `{}` driver",
+            self.capabilities().engine
+        )))
     }
 
     /// Cleanly closes the driver transport and stops any background tasks.

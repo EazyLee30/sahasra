@@ -518,6 +518,7 @@ async fn obscura_driver_navigate_snapshot_diff_and_js_act() -> TestResult {
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         )
         .await?;
@@ -730,6 +731,7 @@ async fn lightpanda_driver_falls_back_from_axtree_32601_to_dom_extraction() -> T
                 max_nodes: None,
                 include_text: false,
                 selector: None,
+                include_iframes: false,
             },
         )
         .await?;

@@ -1938,6 +1938,11 @@ impl ChromiumCdpDriver {
             } => {
                 self.wait_for_selector(selector, *timeout_ms).await?;
             }
+            ActKind::Upload { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "upload action not yet implemented in ChromiumCdpDriver".to_owned(),
+                ));
+            }
         }
         Ok(())
     }
@@ -3362,6 +3367,7 @@ mod tests {
                     max_nodes: None,
                     include_text: false,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await
@@ -4120,6 +4126,7 @@ mod tests {
                     max_nodes: None,
                     include_text: true,
                     selector: None,
+                    include_iframes: false,
                 },
             ),
         )

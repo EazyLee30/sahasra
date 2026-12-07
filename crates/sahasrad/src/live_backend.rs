@@ -1472,6 +1472,10 @@ impl LiveChromiumBackend {
                     action_name: "wait_for_selector".to_owned(),
                     url: current_url.clone(),
                 },
+                ActKind::Upload { .. } => PolicyAction::ExecuteAction {
+                    action_name: "upload".to_owned(),
+                    url: current_url.clone(),
+                },
             };
             let _ = self
                 .policy_hook
@@ -8684,6 +8688,7 @@ fn cursor_event_for_action(
         ActKind::Hover { handle } => (Some(handle.clone()), Some(format!("hover:{handle}"))),
         ActKind::Type { handle, .. } => (Some(handle.clone()), Some(format!("type:{handle}"))),
         ActKind::Select { handle, .. } => (Some(handle.clone()), Some(format!("select:{handle}"))),
+        ActKind::Upload { handle, .. } => (Some(handle.clone()), Some(format!("upload:{handle}"))),
         ActKind::Scroll { handle, .. } => (handle.clone(), Some("scroll".to_owned())),
         ActKind::Key { key } => (None, Some(format!("key:{}", key.trim()))),
         ActKind::Navigate { .. }

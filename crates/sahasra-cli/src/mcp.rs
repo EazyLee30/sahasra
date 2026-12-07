@@ -747,6 +747,7 @@ async fn call_hand_snapshot(
         max_nodes,
         include_text,
         selector,
+        include_iframes: false,
     };
     let snap = client
         .snapshot_hand(hand_id, &req)
@@ -976,6 +977,7 @@ async fn call_hand_act(
                     max_nodes: None,
                     include_text,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await
@@ -1045,6 +1047,7 @@ async fn call_hand_batch(
                     max_nodes: None,
                     include_text,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await

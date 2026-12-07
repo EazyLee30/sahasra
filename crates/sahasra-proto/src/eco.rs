@@ -1150,6 +1150,11 @@ impl BrowserDriver for EcoCdpDriver {
                 } => {
                     self.wait_for_selector(selector, *timeout_ms).await?;
                 }
+                ActKind::Upload { .. } => {
+                    return Err(SahasraError::ProtocolError(
+                        "upload action not yet implemented in EcoCdpDriver".to_owned(),
+                    ));
+                }
             }
             applied += 1;
         }

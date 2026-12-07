@@ -628,7 +628,8 @@ impl NativeHttpEcoDriver {
             | ActKind::Scroll { .. }
             | ActKind::WaitForText { .. }
             | ActKind::WaitForUrl { .. }
-            | ActKind::WaitForSelector { .. } => {
+            | ActKind::WaitForSelector { .. }
+            | ActKind::Upload { .. } => {
                 let mut st = self.state.lock().await;
                 st.ensure_open()?;
                 st.apply_sync_action(hand_id, action)?;
@@ -4488,6 +4489,7 @@ mod tests {
                     max_nodes: None,
                     include_text: false,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await

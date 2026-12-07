@@ -902,6 +902,10 @@ impl HandRecord {
                 self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
                 Ok(None)
             }
+            ActKind::Upload { handle, files } => {
+                self.upsert_status_node(format!("upload:{handle}:{}", files.len()));
+                Ok(None)
+            }
         }
     }
 
@@ -1580,6 +1584,10 @@ impl LocalDaemonBackend {
                 },
                 ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
                     action_name: "wait_for_selector".to_owned(),
+                    url: current_url.clone(),
+                },
+                ActKind::Upload { .. } => PolicyAction::ExecuteAction {
+                    action_name: "upload".to_owned(),
                     url: current_url.clone(),
                 },
             };
@@ -5508,6 +5516,7 @@ mod tests {
                     max_nodes: None,
                     include_text: false,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await?;
@@ -5535,6 +5544,7 @@ mod tests {
                     max_nodes: None,
                     include_text: false,
                     selector: None,
+                    include_iframes: false,
                 },
             )
             .await?;
