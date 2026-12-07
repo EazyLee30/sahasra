@@ -33,7 +33,7 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 const MIN_RAW_HTML_TOKEN_REDUCTION_PCT: f64 = 90.0;
 const MIN_PER_PAGE_TOKEN_REDUCTION_PCT: f64 = 88.0;
-const COLD_START_BUDGET_MS: u128 = 50;
+const COLD_START_BUDGET_MS: u128 = if cfg!(debug_assertions) { 250 } else { 50 };
 
 // ============================================================================
 // Deterministic BPE-like Token Estimator (matches benchmarks/stats.ts)
