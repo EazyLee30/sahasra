@@ -14,9 +14,9 @@ use axum::routing::{delete, get, post};
 use sahasra_core::{
     ActRequest, ActResponse, AuditRecord, CloudNodeSpec, ConsoleLogResponse, ConsoleQuery,
     CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId, HandSummary,
-    HealthResponse, LicenseStatusResponse, NetworkLogResponse, NetworkQuery, RbacPermission,
-    SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    HealthResponse, LicenseStatusResponse, NetworkLogResponse, NetworkQuery, PdfExportRequest,
+    PdfExportResponse, RbacPermission, SahasraError, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, McpToolCallResult,
@@ -102,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}/console", get(hand_console_logs))
         .route("/v1/hands/{id}/network", get(hand_network_logs))
         .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
+        .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
         .route("/v1/hands/{id}/act", post(act_hand))
         .route("/v1/hands/{id}/batch", post(act_hand))
         .route("/v1/hands/{id}/takeover", post(takeover_hand))
@@ -305,7 +306,7 @@ fn is_hand_read_route(path: &str) -> bool {
     let Some((hand_id, action)) = rest.split_once('/') else {
         return false;
     };
-    !hand_id.is_empty() && matches!(action, "screenshot" | "snapshot")
+    !hand_id.is_empty() && matches!(action, "screenshot" | "snapshot" | "pdf")
 }
 
 fn is_hand_takeover_route(path: &str) -> bool {
@@ -574,6 +575,18 @@ async fn hand_capture_screenshot(
     let req: ScreenshotRequest = parse_optional_json_body(&bytes)?;
     let hand_id = HandId::new(id);
     let response = state.backend().capture_screenshot(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn hand_capture_pdf(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<PdfExportResponse> {
+    let bytes = extract_body(body)?;
+    let req: PdfExportRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().capture_pdf(&hand_id, req).await?;
     ok_json(response)
 }
 

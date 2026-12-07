@@ -19,9 +19,10 @@ use sahasra_core::{
     GlobalConfig, HandId, HandKind, HandState, HandSummary, HealthResponse, InteractionMode,
     LicenseStatusResponse, LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkEntry,
     NetworkLogResponse, NetworkQuery, NoopAuditSink, OverflowMode, OverflowScheduler,
-    OverflowTarget, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
-    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    OverflowTarget, PdfExportRequest, PdfExportResponse, PlacementRequest, PolicyAction,
+    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, ScreenshotRequest,
+    ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
+    SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
 use sahasra_runtime::{
@@ -91,6 +92,9 @@ const SIMULATED_JPEG_1X1_BASE64: &str = concat!(
     "ExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMT/90ABAAB/9oADAMBAAIRAxEAPwD8",
     "W6KKK9088//Z"
 );
+
+/// Deterministic minimal valid PDF payload returned by simulated `capture_pdf`.
+const SIMULATED_PDF_BYTES: &[u8] = b"%PDF-1.4\n%%EOF\n";
 
 const fn default_resume_snapshot() -> bool {
     true
@@ -251,6 +255,12 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         hand_id: &HandId,
         req: ScreenshotRequest,
     ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>>;
+
+    fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: PdfExportRequest,
+    ) -> BoxFuture<'_, SahasraResult<PdfExportResponse>>;
 
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>>;
 
@@ -804,6 +814,36 @@ impl HandRecord {
         )))
     }
 
+    fn apply_upload_action(
+        &mut self,
+        handle: &str,
+        files: &[String],
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> SahasraResult<Option<DaemonEvent>> {
+        let target_handle = handle.trim();
+        let uploaded_names: Vec<String> = files
+            .iter()
+            .map(|raw| {
+                let trimmed = raw.trim();
+                Path::new(trimmed)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or(trimmed)
+                    .to_owned()
+            })
+            .collect();
+        let joined_names = uploaded_names.join(", ");
+        self.apply_handle_cursor_action(
+            target_handle,
+            format!("upload:{target_handle}={joined_names}"),
+            Some(joined_names),
+            actor,
+            now,
+        )
+    }
+
     fn apply_single_action(
         &mut self,
         action: &ActKind,
@@ -903,8 +943,7 @@ impl HandRecord {
                 Ok(None)
             }
             ActKind::Upload { handle, files } => {
-                self.upsert_status_node(format!("upload:{handle}:{}", files.len()));
-                Ok(None)
+                self.apply_upload_action(handle, files, actor, now)
             }
         }
     }
@@ -2001,6 +2040,59 @@ impl LocalDaemonBackend {
             format = %response.format,
             byte_len = response.byte_len,
             "captured simulated hand screenshot"
+        );
+        Ok(response)
+    }
+
+    async fn capture_pdf_inner(
+        &self,
+        hand_id: HandId,
+        req: PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let normalized = validate_pdf_export_request(req)?;
+        let (canonical_id, enclave_name) = {
+            let store = self.store.read().await;
+            let canonical_id = resolve_hand_id_in_store(&store, &hand_id)?;
+            let hand = store
+                .hands
+                .get(&canonical_id)
+                .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
+            require_inspectable_state(hand.summary.state)?;
+            (canonical_id, hand.summary.enclave.clone())
+        };
+
+        let data_b64 = base64::engine::general_purpose::STANDARD.encode(SIMULATED_PDF_BYTES);
+        let response = PdfExportResponse {
+            hand_id: canonical_id.clone(),
+            mime_type: "application/pdf".to_owned(),
+            byte_len: SIMULATED_PDF_BYTES.len(),
+            data_b64,
+        };
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(canonical_id.clone()),
+            &auth.principal,
+            "hand.pdf",
+            "ok",
+            serde_json::json!({
+                "mime_type": response.mime_type,
+                "byte_len": response.byte_len,
+                "landscape": normalized.landscape,
+                "print_background": normalized.print_background,
+                "scale": normalized.scale,
+                "page_ranges": normalized.page_ranges,
+                "prefer_css_page_size": normalized.prefer_css_page_size,
+            }),
+        ))
+        .await?;
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            byte_len = response.byte_len,
+            "captured simulated hand pdf"
         );
         Ok(response)
     }
@@ -4117,6 +4209,15 @@ impl ControlPlaneBackend for LocalDaemonBackend {
         Box::pin(self.capture_screenshot_inner(hand_id, req))
     }
 
+    fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: PdfExportRequest,
+    ) -> BoxFuture<'_, SahasraResult<PdfExportResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.capture_pdf_inner(hand_id, req))
+    }
+
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.act_inner(hand_id, req))
@@ -4963,6 +5064,21 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                     "wait_for_selector action requires a non-empty selector".to_owned(),
                 ));
             }
+            ActKind::Upload { handle, .. } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Upload { files, .. } if files.is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action requires at least one file path".to_owned(),
+                ));
+            }
+            ActKind::Upload { files, .. } if files.iter().any(|path| path.trim().is_empty()) => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action file paths must not be empty".to_owned(),
+                ));
+            }
             _ => {}
         }
     }
@@ -5006,6 +5122,25 @@ fn normalize_simulated_screenshot_request(
         )));
     }
     req.selector = normalize_optional_selector(req.selector.as_deref(), "screenshot")?;
+    Ok(req)
+}
+
+fn validate_pdf_export_request(mut req: PdfExportRequest) -> SahasraResult<PdfExportRequest> {
+    if let Some(scale) = req.scale
+        && (!scale.is_finite() || !(0.1..=2.0).contains(&scale))
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "pdf scale must be finite and within 0.1..=2.0 (got {scale})"
+        )));
+    }
+    if let Some(raw_ranges) = req.page_ranges.as_deref() {
+        let trimmed = raw_ranges.trim();
+        req.page_ranges = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
     Ok(req)
 }
 
@@ -5224,34 +5359,50 @@ fn filter_simulated_nodes(nodes: &[SnapshotNode], selector: Option<&str>) -> Vec
         .collect()
 }
 
+fn format_snapshot_header(
+    hand_id: &HandId,
+    rev: u64,
+    url: &str,
+    title: &str,
+    selector: Option<&str>,
+    include_iframes: bool,
+) -> String {
+    let mut text = format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}");
+    if let Some(sel) = selector {
+        let _ = write!(text, " selector={sel:?}");
+    }
+    if include_iframes {
+        text.push_str(" iframes=true");
+    }
+    text.push(']');
+    text
+}
+
 fn build_snapshot_response(hand: &mut HandRecord, req: &SnapshotRequest) -> SnapshotResponse {
     match req.mode {
-        SnapshotMode::Full => build_full_snapshot(hand, req.max_nodes, req.selector.as_deref()),
-        SnapshotMode::Diff => {
-            build_diff_snapshot(hand, req.since_rev, req.max_nodes, req.selector.as_deref())
-        }
+        SnapshotMode::Full => build_full_snapshot(hand, req),
+        SnapshotMode::Diff => build_diff_snapshot(hand, req),
     }
 }
 
-fn build_full_snapshot(
-    hand: &mut HandRecord,
-    max_nodes: Option<usize>,
-    selector: Option<&str>,
-) -> SnapshotResponse {
+fn build_full_snapshot(hand: &mut HandRecord, req: &SnapshotRequest) -> SnapshotResponse {
     let hand_id = hand.summary.hand_id.clone();
     let rev = hand.summary.snapshot_rev;
     let url = hand.effective_url();
     let title = hand.effective_title();
 
-    let mut nodes = filter_simulated_nodes(&hand.nodes, selector);
-    if let Some(limit) = max_nodes {
+    let mut nodes = filter_simulated_nodes(&hand.nodes, req.selector.as_deref());
+    if let Some(limit) = req.max_nodes {
         nodes.truncate(limit);
     }
-    let mut text = if let Some(sel) = selector {
-        format!("[hand={hand_id} rev={rev} url={url:?} title={title:?} selector={sel:?}]")
-    } else {
-        format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]")
-    };
+    let mut text = format_snapshot_header(
+        &hand_id,
+        rev,
+        &url,
+        &title,
+        req.selector.as_deref(),
+        req.include_iframes,
+    );
     for node in &nodes {
         text.push('\n');
         text.push_str(&format_snapshot_node(node));
@@ -5271,21 +5422,20 @@ fn build_full_snapshot(
     }
 }
 
-fn build_diff_snapshot(
-    hand: &mut HandRecord,
-    since_rev: Option<u64>,
-    max_nodes: Option<usize>,
-    selector: Option<&str>,
-) -> SnapshotResponse {
+fn build_diff_snapshot(hand: &mut HandRecord, req: &SnapshotRequest) -> SnapshotResponse {
     let hand_id = hand.summary.hand_id.clone();
     let rev = hand.summary.snapshot_rev;
     let url = hand.effective_url();
     let title = hand.effective_title();
 
-    let base_rev = since_rev.or(hand.last_observed_rev);
+    let base_rev = req.since_rev.or(hand.last_observed_rev);
     if base_rev == Some(rev) {
         hand.last_observed_rev = Some(rev);
-        let text = format!("[hand={hand_id} rev={rev} url={url:?} title={title:?} unchanged]");
+        let mut text = format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}");
+        if req.include_iframes {
+            text.push_str(" iframes=true");
+        }
+        text.push_str(" unchanged]");
         return SnapshotResponse {
             hand_id,
             rev,
@@ -5307,20 +5457,23 @@ fn build_diff_snapshot(
     });
     hand.last_observed_rev = Some(rev);
 
-    let scoped_current = filter_simulated_nodes(&hand.nodes, selector);
+    let scoped_current = filter_simulated_nodes(&hand.nodes, req.selector.as_deref());
     if let Some(mut prev) = maybe_prev {
-        prev.nodes = filter_simulated_nodes(&prev.nodes, selector);
-        diff_against_revision(&hand_id, rev, url, title, &scoped_current, &prev, max_nodes)
+        prev.nodes = filter_simulated_nodes(&prev.nodes, req.selector.as_deref());
+        diff_against_revision(&hand_id, rev, url, title, &scoped_current, &prev, req)
     } else {
         let mut nodes = scoped_current;
-        if let Some(limit) = max_nodes {
+        if let Some(limit) = req.max_nodes {
             nodes.truncate(limit);
         }
-        let mut text = if let Some(sel) = selector {
-            format!("[hand={hand_id} rev={rev} url={url:?} title={title:?} selector={sel:?}]")
-        } else {
-            format!("[hand={hand_id} rev={rev} url={url:?} title={title:?}]")
-        };
+        let mut text = format_snapshot_header(
+            &hand_id,
+            rev,
+            &url,
+            &title,
+            req.selector.as_deref(),
+            req.include_iframes,
+        );
         for node in &nodes {
             let _ = write!(text, "\n+ {}", format_snapshot_node(node));
         }
@@ -5345,7 +5498,7 @@ fn diff_against_revision(
     title: String,
     current_nodes: &[SnapshotNode],
     prev: &SnapshotRevision,
-    max_nodes: Option<usize>,
+    req: &SnapshotRequest,
 ) -> SnapshotResponse {
     let prev_map: HashMap<&str, &SnapshotNode> = prev
         .nodes
@@ -5365,7 +5518,7 @@ fn diff_against_revision(
             Some(_) => {}
         }
     }
-    if let Some(limit) = max_nodes {
+    if let Some(limit) = req.max_nodes {
         deltas.truncate(limit);
     }
 
@@ -5379,17 +5532,18 @@ fn diff_against_revision(
     let meta_changed = prev.url != url || prev.title != title;
     let changed = meta_changed || !deltas.is_empty() || !removed_handles.is_empty();
 
-    let mut text = if changed {
-        format!(
-            "[hand={hand_id} rev={rev} since={} url={url:?} title={title:?}]",
-            prev.rev
-        )
+    let mut text = format!(
+        "[hand={hand_id} rev={rev} since={} url={url:?} title={title:?}",
+        prev.rev
+    );
+    if req.include_iframes {
+        text.push_str(" iframes=true");
+    }
+    if changed {
+        text.push(']');
     } else {
-        format!(
-            "[hand={hand_id} rev={rev} since={} url={url:?} title={title:?} unchanged]",
-            prev.rev
-        )
-    };
+        text.push_str(" unchanged]");
+    }
 
     for (prefix, node) in &deltas {
         let _ = write!(text, "\n{prefix} {}", format_snapshot_node(node));
@@ -6004,6 +6158,72 @@ mod tests {
         assert!(shutdown.shutting_down);
         assert_eq!(shutdown.closed_hands, 1);
         assert_eq!(backend.health().await?.active_hands, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capture_pdf_validates_scale_bounds_and_finiteness() -> TestResult {
+        let backend = LocalDaemonBackend::new(GlobalConfig::default(), "/tmp/pdf-scale.sock");
+        let hand = backend
+            .create_hand(CreateHandRequest {
+                name: "pdf-scale".to_owned(),
+                enclave: "default".to_owned(),
+                url: Some("https://example.com".to_owned()),
+                engine_mode: EngineMode::Full,
+                interaction_mode: InteractionMode::Headless,
+            })
+            .await?;
+
+        for valid_scale in [0.1, 1.0, 2.0] {
+            let resp = backend
+                .capture_pdf(
+                    &hand.hand_id,
+                    PdfExportRequest {
+                        scale: Some(valid_scale),
+                        ..PdfExportRequest::default()
+                    },
+                )
+                .await?;
+            assert_eq!(resp.mime_type, "application/pdf");
+            assert_eq!(resp.byte_len, SIMULATED_PDF_BYTES.len());
+        }
+
+        for invalid_scale in [
+            0.09,
+            0.0,
+            -1.0,
+            2.01,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let err = backend
+                .capture_pdf(
+                    &hand.hand_id,
+                    PdfExportRequest {
+                        scale: Some(invalid_scale),
+                        ..PdfExportRequest::default()
+                    },
+                )
+                .await
+                .err()
+                .ok_or("expected InvalidConfig for invalid pdf scale")?;
+            assert_eq!(err.code(), ErrorCode::InvalidConfig);
+        }
+
+        // Closed and Hibernated states MUST reject capture_pdf with InvalidStateTransition (409).
+        for blocked_state in [HandState::Hibernated, HandState::Closed] {
+            if let Some(record) = backend.store.write().await.hands.get_mut(&hand.hand_id) {
+                record.summary.state = blocked_state;
+            }
+            let err = backend
+                .capture_pdf(&hand.hand_id, PdfExportRequest::default())
+                .await
+                .err()
+                .ok_or("expected InvalidStateTransition for non-inspectable state")?;
+            assert_eq!(err.code(), ErrorCode::InvalidStateTransition);
+        }
+
         Ok(())
     }
 }

@@ -34,10 +34,10 @@ use sahasra_core::{
     EntitlementGate, FleetPlacementDecision, FleetSnapshot, GlobalConfig, HandId, HandKind,
     HandState, HandSummary, HealthResponse, InteractionMode, LicenseStatusResponse,
     LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkLogResponse, NetworkQuery,
-    NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PlacementRequest, PolicyAction,
-    PolicyEnforcementHook, RbacPermission, SahasraError, SahasraResult, ScreenshotRequest,
-    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
-    TakeoverRequest,
+    NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PdfExportRequest,
+    PdfExportResponse, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
+    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
+    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
@@ -223,6 +223,14 @@ impl LiveHandDriver {
         self.as_browser_driver()
             .capture_screenshot(hand_id, req)
             .await
+    }
+
+    async fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        self.as_browser_driver().capture_pdf(hand_id, req).await
     }
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
@@ -3054,6 +3062,60 @@ impl LiveChromiumBackend {
         Ok(response)
     }
 
+    async fn capture_pdf_inner(
+        &self,
+        hand_id: HandId,
+        req: PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        let auth = self.auth_provider.authenticate(None).await?;
+        let normalized = validate_pdf_export_request(req)?;
+        let entry = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = entry.hand_id.clone();
+        let enclave_name = {
+            let meta = entry.meta.read().await;
+            require_inspectable_state(meta.summary.state)?;
+            meta.summary.enclave.clone()
+        };
+
+        let response = {
+            let _op_guard = entry.op_lock.lock().await;
+            {
+                let meta = entry.meta.read().await;
+                require_inspectable_state(meta.summary.state)?;
+            }
+            let driver = entry.current_driver().await?;
+            driver.capture_pdf(&canonical_id, &normalized).await?
+        };
+
+        self.record_audit(AuditRecord::new(
+            &enclave_name,
+            Some(canonical_id.clone()),
+            &auth.principal,
+            "hand.pdf",
+            "ok",
+            json!({
+                "mime_type": response.mime_type,
+                "byte_len": response.byte_len,
+                "landscape": normalized.landscape,
+                "print_background": normalized.print_background,
+                "scale": normalized.scale,
+                "page_ranges": normalized.page_ranges,
+                "prefer_css_page_size": normalized.prefer_css_page_size,
+            }),
+        ))
+        .await?;
+
+        tracing::debug!(
+            hand_id = %canonical_id,
+            enclave = %enclave_name,
+            actor = %auth.principal,
+            mime_type = %response.mime_type,
+            byte_len = response.byte_len,
+            "captured live hand pdf"
+        );
+        Ok(response)
+    }
+
     async fn act_inner(&self, hand_id: HandId, req: ActRequest) -> SahasraResult<ActResponse> {
         let auth = self.auth_provider.authenticate(None).await?;
         let entry = self.get_hand_entry(&hand_id).await?;
@@ -5870,6 +5932,15 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(self.capture_screenshot_inner(hand_id, req))
     }
 
+    fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: PdfExportRequest,
+    ) -> BoxFuture<'_, SahasraResult<PdfExportResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(self.capture_pdf_inner(hand_id, req))
+    }
+
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.act_inner(hand_id, req))
@@ -8565,6 +8636,21 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                     "wait_for_selector action requires a non-empty selector".to_owned(),
                 ));
             }
+            ActKind::Upload { handle, .. } if handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Upload { files, .. } if files.is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action requires at least one file path".to_owned(),
+                ));
+            }
+            ActKind::Upload { files, .. } if files.iter().any(|path| path.trim().is_empty()) => {
+                return Err(SahasraError::InvalidConfig(
+                    "upload action file paths must not be empty".to_owned(),
+                ));
+            }
             _ => {}
         }
     }
@@ -8638,6 +8724,25 @@ fn normalize_live_screenshot_request(
         )));
     }
     req.selector = normalize_optional_selector(req.selector.as_deref(), "screenshot")?;
+    Ok(req)
+}
+
+fn validate_pdf_export_request(mut req: PdfExportRequest) -> SahasraResult<PdfExportRequest> {
+    if let Some(scale) = req.scale
+        && (!scale.is_finite() || !(0.1..=2.0).contains(&scale))
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "pdf scale must be finite and within 0.1..=2.0 (got {scale})"
+        )));
+    }
+    if let Some(raw_ranges) = req.page_ranges.as_deref() {
+        let trimmed = raw_ranges.trim();
+        req.page_ranges = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
     Ok(req)
 }
 
@@ -11085,9 +11190,11 @@ while True:
     #[derive(Debug)]
     struct StubDevToolsBrowserDriver {
         recorded_actions: StdMutex<Vec<ActKind>>,
+        recorded_snapshots: StdMutex<Vec<SnapshotRequest>>,
         recorded_console_queries: StdMutex<Vec<ConsoleQuery>>,
         recorded_network_queries: StdMutex<Vec<NetworkQuery>>,
         recorded_screenshots: StdMutex<Vec<ScreenshotRequest>>,
+        recorded_pdfs: StdMutex<Vec<PdfExportRequest>>,
         rev: AtomicU64,
     }
 
@@ -11095,9 +11202,11 @@ while True:
         fn new() -> Self {
             Self {
                 recorded_actions: StdMutex::new(Vec::new()),
+                recorded_snapshots: StdMutex::new(Vec::new()),
                 recorded_console_queries: StdMutex::new(Vec::new()),
                 recorded_network_queries: StdMutex::new(Vec::new()),
                 recorded_screenshots: StdMutex::new(Vec::new()),
+                recorded_pdfs: StdMutex::new(Vec::new()),
                 rev: AtomicU64::new(1),
             }
         }
@@ -11160,7 +11269,7 @@ while True:
         fn snapshot<'life0, 'life1, 'life2, 'async_trait>(
             &'life0 self,
             hand_id: &'life1 HandId,
-            _req: &'life2 SnapshotRequest,
+            req: &'life2 SnapshotRequest,
         ) -> std::pin::Pin<
             Box<
                 dyn std::future::Future<Output = SahasraResult<SnapshotResponse>>
@@ -11174,6 +11283,10 @@ while True:
             'life2: 'async_trait,
             Self: 'async_trait,
         {
+            self.recorded_snapshots
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req.clone());
             let hand_id = hand_id.clone();
             let rev = self.rev.load(Ordering::SeqCst);
             Box::pin(async move {
@@ -11424,6 +11537,38 @@ while True:
                         timestamp_ms: 1_700_000_000_100,
                     }],
                     total_captured: 1,
+                })
+            })
+        }
+
+        fn capture_pdf<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            req: &'life2 PdfExportRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<PdfExportResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            self.recorded_pdfs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(req.clone());
+            let hand_id = hand_id.clone();
+            Box::pin(async move {
+                Ok(PdfExportResponse {
+                    hand_id,
+                    mime_type: "application/pdf".to_owned(),
+                    byte_len: 15,
+                    data_b64: "JVBERi0xLjQKJSVFT0YK".to_owned(),
                 })
             })
         }
@@ -11712,6 +11857,18 @@ while True:
                 selector: "\t".to_owned(),
                 timeout_ms: 500,
             },
+            ActKind::Upload {
+                handle: "   ".to_owned(),
+                files: vec!["/tmp/a.txt".to_owned()],
+            },
+            ActKind::Upload {
+                handle: "@h1:e2".to_owned(),
+                files: Vec::new(),
+            },
+            ActKind::Upload {
+                handle: "@h1:e2".to_owned(),
+                files: vec!["/tmp/a.txt".to_owned(), "  ".to_owned()],
+            },
         ] {
             let Err(err) = backend
                 .act(
@@ -11726,6 +11883,161 @@ while True:
             };
             assert_eq!(err.code(), ErrorCode::InvalidConfig);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_backend_pdf_export_delegation_validation_and_states() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-wave-m2.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let hand_id = HandId::new("h1");
+        let entry = insert_stub_devtools_hand(&backend, &hand_id, "pdf-live-hand", &stub).await;
+
+        let by_name = HandId::new("pdf-live-hand");
+        let pdf_req = PdfExportRequest {
+            landscape: true,
+            print_background: false,
+            scale: Some(1.25),
+            page_ranges: Some(" 1-2 ".to_owned()),
+            prefer_css_page_size: true,
+        };
+        let pdf = backend.capture_pdf(&by_name, pdf_req).await?;
+        assert_eq!(pdf.hand_id, hand_id);
+        assert_eq!(pdf.mime_type, "application/pdf");
+        assert_eq!(pdf.byte_len, 15);
+
+        let recorded_pdfs = stub
+            .recorded_pdfs
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded_pdfs.len(), 1);
+        assert_eq!(
+            recorded_pdfs[0],
+            PdfExportRequest {
+                landscape: true,
+                print_background: false,
+                scale: Some(1.25),
+                page_ranges: Some("1-2".to_owned()),
+                prefer_css_page_size: true,
+            }
+        );
+
+        let audits = backend.list_audit_records(AuditQuery::default()).await?;
+        assert!(audits.iter().any(|rec| rec.action == "hand.pdf"));
+
+        // Invalid scales (out of range and non-finite) MUST fail with InvalidConfig.
+        for bad_scale in [
+            0.05,
+            0.0,
+            -1.0,
+            2.01,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let Err(err) = backend
+                .capture_pdf(
+                    &hand_id,
+                    PdfExportRequest {
+                        scale: Some(bad_scale),
+                        ..PdfExportRequest::default()
+                    },
+                )
+                .await
+            else {
+                return Err(format!("expected InvalidConfig for pdf scale {bad_scale}").into());
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidConfig);
+        }
+
+        // Paused (Takeover) MUST allow PDF export.
+        entry.meta.write().await.summary.state = HandState::Paused;
+        let paused_pdf = backend
+            .capture_pdf(&hand_id, PdfExportRequest::default())
+            .await?;
+        assert_eq!(paused_pdf.mime_type, "application/pdf");
+
+        // Hibernated & Closed MUST reject PDF export with InvalidStateTransition.
+        for blocked_state in [HandState::Hibernated, HandState::Closed] {
+            entry.meta.write().await.summary.state = blocked_state;
+            let Err(err) = backend
+                .capture_pdf(&hand_id, PdfExportRequest::default())
+                .await
+            else {
+                return Err("expected InvalidStateTransition for capture_pdf".into());
+            };
+            assert_eq!(err.code(), ErrorCode::InvalidStateTransition);
+        }
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_backend_upload_and_iframe_snapshot_wiring() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend =
+            LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-wave-m2-wire.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let hand_id = HandId::new("h1");
+        let _entry = insert_stub_devtools_hand(&backend, &hand_id, "wire-live-hand", &stub).await;
+        let by_name = HandId::new("wire-live-hand");
+
+        // Snapshot with include_iframes=true MUST flow untouched to BrowserDriver::snapshot.
+        let snap = backend
+            .snapshot(
+                &by_name,
+                SnapshotRequest {
+                    mode: sahasra_core::SnapshotMode::Full,
+                    since_rev: None,
+                    max_nodes: Some(50),
+                    include_text: false,
+                    selector: Some(" #frame ".to_owned()),
+                    include_iframes: true,
+                },
+            )
+            .await?;
+        assert_eq!(snap.hand_id, hand_id);
+        let recorded_snaps = stub
+            .recorded_snapshots
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(recorded_snaps.len(), 1);
+        assert!(recorded_snaps[0].include_iframes);
+        assert_eq!(recorded_snaps[0].selector.as_deref(), Some("#frame"));
+
+        // Valid Upload action MUST delegate cleanly to BrowserDriver::act.
+        let upload_resp = backend
+            .act(
+                &by_name,
+                ActRequest {
+                    actions: vec![ActKind::Upload {
+                        handle: "@h1:e2".to_owned(),
+                        files: vec!["/tmp/invoice.pdf".to_owned()],
+                    }],
+                },
+            )
+            .await?;
+        assert_eq!(upload_resp.applied, 1);
+        let recorded_actions = stub
+            .recorded_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            recorded_actions.last(),
+            Some(&ActKind::Upload {
+                handle: "@h1:e2".to_owned(),
+                files: vec!["/tmp/invoice.pdf".to_owned()],
+            })
+        );
+
+        backend.shutdown().await;
         Ok(())
     }
 }
