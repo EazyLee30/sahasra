@@ -243,7 +243,13 @@ impl SnapshotEngine {
     ) -> SnapshotResponse {
         let state = self.hands.entry(hand_id.clone()).or_default();
 
-        let mut kept = compact_raw_nodes(raw_nodes, req.include_text);
+        let mut kept = compact_raw_nodes(
+            raw_nodes,
+            CompactOptions {
+                include_text: req.include_text,
+                include_iframes: req.include_iframes,
+            },
+        );
         let limit = req.max_nodes.unwrap_or(usize::MAX);
         kept.truncate(limit);
 
@@ -914,7 +920,101 @@ fn normalize_inline_text(input: &str) -> String {
     input.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn compact_raw_nodes(raw_nodes: &[RawAxNode], include_text: bool) -> Vec<PreparedNode> {
+/// Merges parsed child-frame AXTree nodes into `main_nodes` when `include_iframes` is enabled.
+///
+/// Deduplicates any `backend_dom_node_id`s already present in `main_nodes` or earlier child
+/// frames, skips child frames that produce no compactable nodes under `include_text`, and
+/// inserts a lightweight `iframe` landmark node before each non-empty child frame while
+/// preserving every child element's real `backend_dom_node_id`.
+pub fn merge_iframe_ax_nodes(
+    main_nodes: Vec<RawAxNode>,
+    child_frames: Vec<(String, Vec<RawAxNode>)>,
+    include_text: bool,
+) -> Vec<RawAxNode> {
+    let mut merged: Vec<RawAxNode> = main_nodes
+        .into_iter()
+        .filter(|node| normalize_role(&node.role) != "iframe")
+        .collect();
+
+    let mut seen_backend_ids: HashSet<i64> = merged
+        .iter()
+        .filter(|node| !node.hidden && !node.ignored)
+        .filter_map(|node| node.backend_dom_node_id)
+        .collect();
+
+    for (raw_label, child_nodes) in child_frames {
+        let mut frame_seen = HashSet::new();
+        let mut deduped = Vec::with_capacity(child_nodes.len());
+        for node in child_nodes {
+            if normalize_role(&node.role) == "iframe" {
+                continue;
+            }
+            if !node.hidden
+                && !node.ignored
+                && let Some(dom_id) = node.backend_dom_node_id
+                && (seen_backend_ids.contains(&dom_id) || !frame_seen.insert(dom_id))
+            {
+                continue;
+            }
+            deduped.push(node);
+        }
+
+        if compact_raw_nodes(
+            &deduped,
+            CompactOptions {
+                include_text,
+                include_iframes: false,
+            },
+        )
+        .is_empty()
+        {
+            continue;
+        }
+
+        for node in &deduped {
+            if !node.hidden
+                && !node.ignored
+                && let Some(dom_id) = node.backend_dom_node_id
+            {
+                seen_backend_ids.insert(dom_id);
+            }
+        }
+
+        let clean_label = normalize_inline_text(&raw_label);
+        let landmark_name = if clean_label.is_empty() {
+            "iframe".to_owned()
+        } else {
+            clean_label
+        };
+        merged.push(RawAxNode {
+            role: "iframe".to_owned(),
+            name: landmark_name,
+            ..RawAxNode::default()
+        });
+        merged.extend(deduped);
+    }
+
+    merged
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CompactOptions {
+    include_text: bool,
+    include_iframes: bool,
+}
+
+pub(crate) fn has_compactable_nodes(raw_nodes: &[RawAxNode], include_text: bool) -> bool {
+    !compact_raw_nodes(
+        raw_nodes,
+        CompactOptions {
+            include_text,
+            include_iframes: false,
+        },
+    )
+    .is_empty()
+}
+
+fn compact_raw_nodes(raw_nodes: &[RawAxNode], opts: CompactOptions) -> Vec<PreparedNode> {
     let mut candidates = Vec::with_capacity(raw_nodes.len());
     let mut interactive_names = HashSet::new();
     let mut interactive_multi_word_tokens = HashSet::new();
@@ -934,7 +1034,7 @@ fn compact_raw_nodes(raw_nodes: &[RawAxNode], include_text: bool) -> Vec<Prepare
         let interactive = is_interactive_role(&role);
         let has_content = !name.is_empty() || value.as_deref().is_some_and(|v| !v.is_empty());
 
-        if !should_keep_raw_node(&role, has_content, raw.focusable, include_text) {
+        if !should_keep_raw_node(&role, has_content, raw.focusable, opts) {
             continue;
         }
 
@@ -973,13 +1073,15 @@ fn should_keep_raw_node(
     role: &str,
     has_content: bool,
     focusable: bool,
-    include_text: bool,
+    opts: CompactOptions,
 ) -> bool {
     if is_interactive_role(role) {
         true
     } else if is_semantic_role(role) {
         has_content || focusable
-    } else if include_text && is_text_content_role(role) {
+    } else if (opts.include_iframes && role == "iframe")
+        || (opts.include_text && is_text_content_role(role))
+    {
         has_content
     } else {
         focusable && !is_document_root_role(role)

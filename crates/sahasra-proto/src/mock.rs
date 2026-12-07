@@ -8,15 +8,17 @@ use std::time::Duration;
 use async_trait::async_trait;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
-    NetworkEntry, NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
-    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
+    NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
+    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
+    SnapshotResponse,
 };
 use tokio::sync::{Mutex, broadcast};
 
 use crate::axtree::{BoundingBox, RawAxNode, SnapshotEngine};
 use crate::cdp::{
     MAX_DEVTOOLS_LOG_ENTRIES, decode_base64, filter_console_entries, filter_network_entries,
-    normalize_screenshot_format, parse_image_dimensions,
+    normalize_screenshot_format, parse_image_dimensions, validate_and_format_upload_basenames,
+    validate_pdf_request,
 };
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, NavigationResult, PointerInputEvent,
@@ -26,6 +28,8 @@ use crate::driver::{
 const MOCK_SCREENCAST_CAPACITY: usize = 32;
 const MOCK_PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const MOCK_JPEG_1X1_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+/// Base64 encoding of `%PDF-1.4\n%%EOF\n` (15 bytes).
+const MOCK_PDF_B64: &str = "JVBERi0xLjQKJSVFT0YK";
 
 /// Pre-seeded page fixture for [`MockBrowserDriver`].
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +68,7 @@ struct MockDriverState {
     clicked_handles: Vec<String>,
     hovered_handles: Vec<String>,
     scrolled_events: Vec<(Option<String>, i32, i32)>,
+    uploaded_files: Vec<(String, Vec<String>)>,
     console_entries: VecDeque<ConsoleEntry>,
     total_console_captured: usize,
     network_entries: VecDeque<NetworkEntry>,
@@ -93,6 +98,7 @@ impl MockDriverState {
             clicked_handles: Vec::new(),
             hovered_handles: Vec::new(),
             scrolled_events: Vec::new(),
+            uploaded_files: Vec::new(),
             console_entries: VecDeque::new(),
             total_console_captured: 0,
             network_entries: VecDeque::new(),
@@ -228,7 +234,15 @@ impl MockDriverState {
                     )));
                 }
             }
-            ActKind::WaitMs { .. } | ActKind::Upload { .. } => {}
+            ActKind::Upload { handle, files } => {
+                let basenames = validate_and_format_upload_basenames(files)?;
+                let resolved = self
+                    .snapshots
+                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                self.uploaded_files.push((handle.clone(), files.clone()));
+                self.set_node_value(&resolved, &basenames);
+            }
+            ActKind::WaitMs { .. } => {}
         }
         Ok(())
     }
@@ -386,6 +400,11 @@ impl MockBrowserDriver {
     /// Returns a snapshot of all scroll operations dispatched via [`ActKind::Scroll`].
     pub async fn recorded_scrolls(&self) -> Vec<(Option<String>, i32, i32)> {
         self.state.lock().await.scrolled_events.clone()
+    }
+
+    /// Returns a snapshot of all file upload operations dispatched via [`ActKind::Upload`].
+    pub async fn recorded_uploads(&self) -> Vec<(String, Vec<String>)> {
+        self.state.lock().await.uploaded_files.clone()
     }
 
     /// Appends a synthetic [`ConsoleEntry`] into the mock DevTools console ring buffer.
@@ -645,6 +664,23 @@ impl BrowserDriver for MockBrowserDriver {
             hand_id: hand_id.clone(),
             entries,
             total_captured,
+        })
+    }
+
+    async fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        let st = self.state.lock().await;
+        st.ensure_open()?;
+        validate_pdf_request(req)?;
+        let bytes = decode_base64(MOCK_PDF_B64).unwrap_or_default();
+        Ok(PdfExportResponse {
+            hand_id: hand_id.clone(),
+            mime_type: "application/pdf".to_owned(),
+            byte_len: bytes.len(),
+            data_b64: MOCK_PDF_B64.to_owned(),
         })
     }
 

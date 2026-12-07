@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery,
     EnclaveConfig, EngineMode, HandId, InteractionMode, MigrationPolicy, NetworkLogResponse,
-    NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse,
-    SnapshotRequest, SnapshotResponse,
+    NetworkQuery, PdfExportRequest, PdfExportResponse, SahasraError, SahasraResult,
+    ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,13 +19,16 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::debug;
 
 use crate::axtree::{
-    BoundingBox, RawAxNode, ResolvedElement, SnapshotEngine, parse_cdp_ax_tree,
+    BoundingBox, RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine,
+    canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree,
     parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
 };
 use crate::cdp::{
     CdpClient, ChromiumCdpDriver, MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, SELECT_OPTION_JS,
-    WAIT_POLL_INTERVAL, collect_dom_subtree_backend_ids, discover_ws_debugger_url,
-    is_cdp_selector_syntax_error,
+    WAIT_POLL_INTERVAL, collect_child_frames_from_frame_tree, collect_dom_subtree_backend_ids,
+    collect_matching_backend_ids, discover_ws_debugger_url, fetch_child_frame_ax_trees,
+    is_backend_node_connected, is_cdp_selector_syntax_error, is_stale_dom_node_error,
+    validate_and_canonicalize_upload_files,
 };
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
@@ -388,6 +391,14 @@ impl BrowserDriver for LiteChromiumDriver {
         query: &NetworkQuery,
     ) -> SahasraResult<NetworkLogResponse> {
         self.inner.network_logs(hand_id, query).await
+    }
+
+    async fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        self.inner.capture_pdf(hand_id, req).await
     }
 
     async fn close(&self) -> SahasraResult<()> {
@@ -881,6 +892,135 @@ impl EcoCdpDriver {
         Ok(())
     }
 
+    async fn try_self_heal_backend_node_id(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+    ) -> SahasraResult<i64> {
+        let target_name = canonical_ax_text(&resolved.node.name);
+        if target_name.is_empty() {
+            return Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`) is detached and has an empty accessible name; re-snapshot required",
+                resolved.handle, resolved.node.role
+            )));
+        }
+        let target_role = canonical_ax_role(&resolved.node.role);
+
+        let ax_payload = self
+            .client()
+            .call("Accessibility.getFullAXTree", json!({}))
+            .await?;
+        let live_nodes = parse_cdp_ax_tree(&ax_payload);
+        let matches = collect_matching_backend_ids(&live_nodes, &target_role, &target_name);
+
+        match matches.as_slice() {
+            [healed_id] => {
+                self.snapshots
+                    .lock()
+                    .await
+                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
+                Ok(*healed_id)
+            }
+            [] => Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
+                resolved.handle, resolved.node.role, resolved.node.name
+            ))),
+            many => Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and {} ambiguous live matches exist; re-snapshot required",
+                resolved.handle,
+                resolved.node.role,
+                resolved.node.name,
+                many.len()
+            ))),
+        }
+    }
+
+    async fn execute_upload(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+        canonical_paths: &[String],
+    ) -> SahasraResult<()> {
+        if self.ax_tree_supported.load(Ordering::SeqCst)
+            && let Some(mut backend_id) = resolved.backend_dom_node_id
+        {
+            if is_backend_node_connected(self.client(), backend_id).await == Some(false) {
+                backend_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
+            }
+            match self
+                .client()
+                .call(
+                    "DOM.setFileInputFiles",
+                    json!({
+                        "backendNodeId": backend_id,
+                        "files": canonical_paths,
+                    }),
+                )
+                .await
+            {
+                Ok(_) => return Ok(()),
+                Err(err) if is_stale_dom_node_error(&err) => {
+                    let healed_id = self
+                        .try_self_heal_backend_node_id(hand_id, resolved)
+                        .await?;
+                    self.client()
+                        .call(
+                            "DOM.setFileInputFiles",
+                            json!({
+                                "backendNodeId": healed_id,
+                                "files": canonical_paths,
+                            }),
+                        )
+                        .await?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let eco_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "upload handle `{}` has no DOM identifier",
+                resolved.handle
+            ))
+        })?;
+        let selector = format!("[data-sahasra-eco-id=\"{eco_id}\"]");
+        let encoded_sel = serialize_js_literal(&selector, "upload target selector")?;
+        let res = self
+            .client()
+            .call(
+                "Runtime.evaluate",
+                json!({
+                    "expression": format!("document.querySelector({encoded_sel})"),
+                    "returnByValue": false,
+                }),
+            )
+            .await?;
+        let object_id = res
+            .get("result")
+            .and_then(|r| r.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "upload target `{}` could not be resolved to a DOM object",
+                    resolved.handle
+                ))
+            })?;
+        self.client()
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "objectId": object_id,
+                    "files": canonical_paths,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn wait_for_text(&self, text: &str, absent: bool, timeout_ms: u64) -> SahasraResult<()> {
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
@@ -976,6 +1116,95 @@ impl EcoCdpDriver {
             tokio::time::sleep(WAIT_POLL_INTERVAL.min(deadline - now)).await;
         }
     }
+    async fn resolve_hand_handle(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+    ) -> SahasraResult<ResolvedElement> {
+        self.snapshots
+            .lock()
+            .await
+            .resolve_handle_for_hand(hand_id, handle, None)
+    }
+
+    async fn execute_single_action(
+        &self,
+        hand_id: &HandId,
+        action: &ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<()> {
+        match action {
+            ActKind::Navigate { url } => {
+                self.navigate(url).await?;
+            }
+            ActKind::Click { handle } => {
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_click(&resolved).await?;
+            }
+            ActKind::Type {
+                handle,
+                text,
+                submit,
+            } => {
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_type(&resolved, text, *submit).await?;
+            }
+            ActKind::Key { key } => {
+                self.execute_key(key).await?;
+            }
+            ActKind::WaitMs { ms } => {
+                if *ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+            }
+            ActKind::Eval { expression } => {
+                let val = self.evaluate_js(expression).await?;
+                eval_results.push(val);
+            }
+            ActKind::Hover { handle } => {
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_hover(&resolved).await?;
+            }
+            ActKind::Select { handle, value } => {
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_select(&resolved, value).await?;
+            }
+            ActKind::Scroll {
+                handle,
+                delta_x,
+                delta_y,
+            } => {
+                self.execute_scroll(hand_id, handle.as_deref(), *delta_x, *delta_y)
+                    .await?;
+            }
+            ActKind::WaitForText {
+                text,
+                absent,
+                timeout_ms,
+            } => {
+                self.wait_for_text(text, *absent, *timeout_ms).await?;
+            }
+            ActKind::WaitForUrl {
+                pattern,
+                timeout_ms,
+            } => {
+                self.wait_for_url(pattern, *timeout_ms).await?;
+            }
+            ActKind::WaitForSelector {
+                selector,
+                timeout_ms,
+            } => {
+                self.wait_for_selector(selector, *timeout_ms).await?;
+            }
+            ActKind::Upload { handle, files } => {
+                let canonical_paths = validate_and_canonicalize_upload_files(files)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_upload(hand_id, &resolved, &canonical_paths)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -1037,10 +1266,27 @@ impl BrowserDriver for EcoCdpDriver {
                 .await
             {
                 Ok(ax_payload) => {
-                    if let Some(selector) = scoped_selector {
+                    let main_nodes = if let Some(selector) = scoped_selector {
                         self.scope_cdp_ax_tree(selector, &ax_payload).await?
                     } else {
                         parse_cdp_ax_tree(&ax_payload)
+                    };
+                    if req.include_iframes && scoped_selector.is_none() {
+                        match self.client().call("Page.getFrameTree", json!({})).await {
+                            Ok(frame_tree) => {
+                                let child_frames =
+                                    collect_child_frames_from_frame_tree(&frame_tree, &url, None);
+                                let child_trees =
+                                    fetch_child_frame_ax_trees(self.client(), &child_frames).await;
+                                merge_iframe_ax_nodes(main_nodes, child_trees, req.include_text)
+                            }
+                            Err(err) => {
+                                debug!("Page.getFrameTree unavailable on Eco engine: {err}");
+                                main_nodes
+                            }
+                        }
+                    } else {
+                        main_nodes
                     }
                 }
                 Err(err) if is_cdp_method_unsupported(&err) => {
@@ -1071,91 +1317,8 @@ impl BrowserDriver for EcoCdpDriver {
         let mut eval_results = Vec::new();
 
         for action in &req.actions {
-            match action {
-                ActKind::Navigate { url } => {
-                    self.navigate(url).await?;
-                }
-                ActKind::Click { handle } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    self.execute_click(&resolved).await?;
-                }
-                ActKind::Type {
-                    handle,
-                    text,
-                    submit,
-                } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    self.execute_type(&resolved, text, *submit).await?;
-                }
-                ActKind::Key { key } => {
-                    self.execute_key(key).await?;
-                }
-                ActKind::WaitMs { ms } => {
-                    if *ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(*ms)).await;
-                    }
-                }
-                ActKind::Eval { expression } => {
-                    let val = self.evaluate_js(expression).await?;
-                    eval_results.push(val);
-                }
-                ActKind::Hover { handle } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    self.execute_hover(&resolved).await?;
-                }
-                ActKind::Select { handle, value } => {
-                    let resolved = self
-                        .snapshots
-                        .lock()
-                        .await
-                        .resolve_handle_for_hand(hand_id, handle, None)?;
-                    self.execute_select(&resolved, value).await?;
-                }
-                ActKind::Scroll {
-                    handle,
-                    delta_x,
-                    delta_y,
-                } => {
-                    self.execute_scroll(hand_id, handle.as_deref(), *delta_x, *delta_y)
-                        .await?;
-                }
-                ActKind::WaitForText {
-                    text,
-                    absent,
-                    timeout_ms,
-                } => {
-                    self.wait_for_text(text, *absent, *timeout_ms).await?;
-                }
-                ActKind::WaitForUrl {
-                    pattern,
-                    timeout_ms,
-                } => {
-                    self.wait_for_url(pattern, *timeout_ms).await?;
-                }
-                ActKind::WaitForSelector {
-                    selector,
-                    timeout_ms,
-                } => {
-                    self.wait_for_selector(selector, *timeout_ms).await?;
-                }
-                ActKind::Upload { .. } => {
-                    return Err(SahasraError::ProtocolError(
-                        "upload action not yet implemented in EcoCdpDriver".to_owned(),
-                    ));
-                }
-            }
+            self.execute_single_action(hand_id, action, &mut eval_results)
+                .await?;
             applied += 1;
         }
 
@@ -1275,6 +1438,15 @@ impl BrowserDriver for EcoCdpDriver {
         self.inner.network_logs(hand_id, query).await
     }
 
+    async fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        self.ensure_open()?;
+        self.inner.capture_pdf(hand_id, req).await
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         self.inner.close().await
     }
@@ -1361,6 +1533,14 @@ macro_rules! impl_eco_driver_delegation {
                 query: &NetworkQuery,
             ) -> SahasraResult<NetworkLogResponse> {
                 self.0.network_logs(hand_id, query).await
+            }
+
+            async fn capture_pdf(
+                &self,
+                hand_id: &HandId,
+                req: &PdfExportRequest,
+            ) -> SahasraResult<PdfExportResponse> {
+                self.0.capture_pdf(hand_id, req).await
             }
 
             async fn close(&self) -> SahasraResult<()> {

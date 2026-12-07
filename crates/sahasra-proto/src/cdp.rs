@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use futures_util::future::join_all;
 use futures_util::{Sink, SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
@@ -15,8 +17,9 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
-    NetworkEntry, NetworkLogResponse, NetworkQuery, SahasraError, SahasraResult, ScreenshotRequest,
-    ScreenshotResponse, SnapshotRequest, SnapshotResponse,
+    NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
+    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
+    SnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -26,8 +29,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
 
 use crate::axtree::{
-    ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine, canonical_ax_role, canonical_ax_text,
-    parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
+    RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine, canonical_ax_role,
+    canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids,
+    parse_cdp_ax_tree_scoped,
 };
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
@@ -41,10 +45,65 @@ const PIPELINE_CHUNK_SIZE: usize = 64;
 const EVENT_BROADCAST_CAPACITY: usize = 256;
 const SCREENCAST_BROADCAST_CAPACITY: usize = 32;
 pub(crate) const MAX_DEVTOOLS_LOG_ENTRIES: usize = 256;
+pub(crate) const MAX_IFRAMES_PER_SNAPSHOT: usize = 16;
+const PDF_MIN_SCALE: f64 = 0.1;
+const PDF_MAX_SCALE: f64 = 2.0;
 pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const MIN_WAIT_TIMEOUT_MS: u64 = 50;
 pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const URL_AND_TITLE_EXPR: &str = "({u:window.location.href,t:document.title})";
+const IFRAME_ELEMENT_CENTER_JS: &str = r"function(scrollIntoView) {
+  if (!this || typeof this.getBoundingClientRect !== 'function') {
+    return null;
+  }
+  if (scrollIntoView) {
+    let w = this.ownerDocument && this.ownerDocument.defaultView;
+    const frames = [];
+    let guard = 0;
+    while (w && w !== w.parent && guard++ < 16) {
+      try {
+        if (!w.frameElement) break;
+        frames.push(w.frameElement);
+        w = w.parent;
+      } catch (_) {
+        break;
+      }
+    }
+    for (let i = frames.length - 1; i >= 0; i--) {
+      if (typeof frames[i].scrollIntoView === 'function') {
+        try { frames[i].scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+      }
+    }
+    if (typeof this.scrollIntoView === 'function') {
+      try { this.scrollIntoView({ block: 'center', inline: 'center' }); } catch (_) {}
+    }
+  }
+  const r = this.getBoundingClientRect();
+  if (!r || (r.width === 0 && r.height === 0)) {
+    return null;
+  }
+  let x = r.left + r.width / 2;
+  let y = r.top + r.height / 2;
+  let win = this.ownerDocument && this.ownerDocument.defaultView;
+  let guard = 0;
+  while (win && win !== win.parent && guard++ < 16) {
+    let fe = null;
+    try { fe = win.frameElement; } catch (_) { break; }
+    if (!fe) break;
+    const fr = fe.getBoundingClientRect();
+    const cs = win.parent && typeof win.parent.getComputedStyle === 'function'
+      ? win.parent.getComputedStyle(fe)
+      : null;
+    const bl = cs ? (parseFloat(cs.borderLeftWidth) || 0) : 0;
+    const bt = cs ? (parseFloat(cs.borderTopWidth) || 0) : 0;
+    const pl = cs ? (parseFloat(cs.paddingLeft) || 0) : 0;
+    const pt = cs ? (parseFloat(cs.paddingTop) || 0) : 0;
+    x += fr.left + bl + pl;
+    y += fr.top + bt + pt;
+    win = win.parent;
+  }
+  return { x, y };
+}";
 pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
   if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
     return { ok: false, error: 'target element is not a <select> control' };
@@ -1074,6 +1133,7 @@ pub struct ChromiumCdpDriver {
     client: Arc<CdpClient>,
     capabilities: DriverCapabilities,
     snapshots: Mutex<SnapshotEngine>,
+    iframe_backend_ids: Mutex<HashSet<i64>>,
     devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
     last_url: Mutex<String>,
     last_title: Mutex<String>,
@@ -1132,6 +1192,7 @@ impl ChromiumCdpDriver {
             client: Arc::new(client),
             capabilities,
             snapshots: Mutex::new(SnapshotEngine::new()),
+            iframe_backend_ids: Mutex::new(HashSet::new()),
             devtools_logs,
             last_url: Mutex::new("about:blank".to_owned()),
             last_title: Mutex::new(String::new()),
@@ -1153,6 +1214,7 @@ impl ChromiumCdpDriver {
     /// fresh [`BrowserDriver::snapshot`] is captured.
     pub async fn invalidate_snapshots(&self) {
         self.snapshots.lock().await.invalidate_all();
+        self.iframe_backend_ids.lock().await.clear();
     }
 
     async fn enable_core_domains(&self) {
@@ -1241,6 +1303,7 @@ impl ChromiumCdpDriver {
         }
 
         self.snapshots.lock().await.invalidate_all();
+        self.iframe_backend_ids.lock().await.clear();
         {
             *self.last_url.lock().await = url.to_owned();
             self.last_title.lock().await.clear();
@@ -1392,6 +1455,47 @@ impl ChromiumCdpDriver {
         Ok(parse_cdp_ax_tree_by_dom_ids(ax_payload, &allowed_ids))
     }
 
+    async fn capture_scoped_ax_nodes_and_frame_ids(
+        &self,
+        selector: &str,
+        object_id: &str,
+        ax_payload: &Value,
+    ) -> SahasraResult<(Vec<RawAxNode>, HashSet<String>)> {
+        let deep = self
+            .client
+            .call(
+                "DOM.describeNode",
+                json!({ "objectId": object_id, "depth": -1, "pierce": false }),
+            )
+            .await?;
+        let root = deep.get("node").ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "DOM.describeNode returned no node for selector `{selector}`"
+            ))
+        })?;
+        let backend_node_id = root
+            .get("backendNodeId")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(format!(
+                    "DOM.describeNode returned no backendNodeId for selector `{selector}`"
+                ))
+            })?;
+
+        let mut frame_ids = HashSet::new();
+        collect_dom_subtree_frame_ids(root, &mut frame_ids);
+
+        let nodes = if let Some(scoped) = parse_cdp_ax_tree_scoped(ax_payload, backend_node_id) {
+            scoped
+        } else {
+            let mut allowed_ids = HashSet::new();
+            allowed_ids.insert(backend_node_id);
+            collect_dom_subtree_backend_ids(root, &mut allowed_ids);
+            parse_cdp_ax_tree_by_dom_ids(ax_payload, &allowed_ids)
+        };
+        Ok((nodes, frame_ids))
+    }
+
     async fn try_self_heal_backend_node_id(
         &self,
         hand_id: &HandId,
@@ -1412,19 +1516,23 @@ impl ChromiumCdpDriver {
             .await?;
         let live_nodes = parse_cdp_ax_tree(&ax_payload);
 
-        let mut matches: Vec<i64> = Vec::new();
-        for node in &live_nodes {
-            if node.hidden || node.ignored {
-                continue;
-            }
-            let Some(backend_id) = node.backend_dom_node_id else {
-                continue;
-            };
-            if canonical_ax_role(&node.role).eq_ignore_ascii_case(&target_role)
-                && canonical_ax_text(&node.name) == target_name
-                && !matches.contains(&backend_id)
-            {
-                matches.push(backend_id);
+        let mut matches = collect_matching_backend_ids(&live_nodes, &target_role, &target_name);
+        let mut healed_from_iframe = false;
+
+        if matches.is_empty() && !self.iframe_backend_ids.lock().await.is_empty() {
+            let main_url = self.last_url.lock().await.clone();
+            if let Ok(frame_tree) = self.client.call("Page.getFrameTree", json!({})).await {
+                let child_frames =
+                    collect_child_frames_from_frame_tree(&frame_tree, &main_url, None);
+                let child_trees = fetch_child_frame_ax_trees(&self.client, &child_frames).await;
+                for (_, nodes) in &child_trees {
+                    for id in collect_matching_backend_ids(nodes, &target_role, &target_name) {
+                        if !matches.contains(&id) {
+                            matches.push(id);
+                        }
+                    }
+                }
+                healed_from_iframe = !matches.is_empty();
             }
         }
 
@@ -1438,6 +1546,9 @@ impl ChromiumCdpDriver {
                     healed_backend_id = *healed_id,
                     "self-healed detached handle via unambiguous live AXTree match"
                 );
+                if healed_from_iframe {
+                    self.iframe_backend_ids.lock().await.insert(*healed_id);
+                }
                 self.snapshots
                     .lock()
                     .await
@@ -1476,12 +1587,91 @@ impl ChromiumCdpDriver {
         }
     }
 
+    async fn try_iframe_element_center(
+        &self,
+        backend_node_id: i64,
+        scroll_into_view: bool,
+    ) -> SahasraResult<Option<(f64, f64)>> {
+        let resolve_res = match self
+            .client
+            .call(
+                "DOM.resolveNode",
+                json!({ "backendNodeId": backend_node_id }),
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(err) if is_stale_dom_node_error(&err) => return Err(err),
+            Err(err) => {
+                debug!("DOM.resolveNode unavailable for iframe coordinate resolution: {err}");
+                return Ok(None);
+            }
+        };
+
+        let Some(object_id) = resolve_res
+            .get("object")
+            .and_then(|o| o.get("objectId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+
+        let call_res = match self
+            .client
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "functionDeclaration": IFRAME_ELEMENT_CENTER_JS,
+                    "arguments": [{ "value": scroll_into_view }],
+                    "returnByValue": true,
+                }),
+            )
+            .await
+        {
+            Ok(val) => val,
+            Err(err) => {
+                debug!("Runtime.callFunctionOn failed for iframe coordinate resolution: {err}");
+                return Ok(None);
+            }
+        };
+
+        if call_res
+            .get("exceptionDetails")
+            .is_some_and(|v| !v.is_null())
+        {
+            return Ok(None);
+        }
+
+        let center = call_res.get("result").and_then(|r| r.get("value"));
+        let x = center.and_then(|v| v.get("x")).and_then(Value::as_f64);
+        let y = center.and_then(|v| v.get("y")).and_then(Value::as_f64);
+        match (x, y) {
+            (Some(cx), Some(cy)) if cx.is_finite() && cy.is_finite() => Ok(Some((cx, cy))),
+            _ => Ok(None),
+        }
+    }
+
     async fn get_box_model_center_for_backend_id(
         &self,
         handle: &str,
         backend_node_id: i64,
         scroll_into_view: bool,
     ) -> SahasraResult<(f64, f64)> {
+        let is_iframe_node = self
+            .iframe_backend_ids
+            .lock()
+            .await
+            .contains(&backend_node_id);
+        if is_iframe_node
+            && let Some(center) = self
+                .try_iframe_element_center(backend_node_id, scroll_into_view)
+                .await?
+        {
+            return Ok(center);
+        }
+
         if scroll_into_view {
             self.scroll_node_into_view_if_needed(backend_node_id)
                 .await?;
@@ -1843,6 +2033,113 @@ impl ChromiumCdpDriver {
         }
     }
 
+    async fn execute_upload_handle(
+        &self,
+        hand_id: &HandId,
+        resolved: &ResolvedElement,
+        canonical_paths: &[String],
+    ) -> SahasraResult<()> {
+        let mut backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::ProtocolError(format!(
+                "upload handle `{}` has no backendDOMNodeId",
+                resolved.handle
+            ))
+        })?;
+
+        // Chromium's `DOM.setFileInputFiles` silently succeeds on detached `<input type="file">`
+        // nodes still resident in V8 heap. Checking `this.isConnected` catches detached inputs
+        // (even while still supporting connected `display: none` file inputs) so Wave L stale-ref
+        // self-healing can rebind unambiguously or fail closed with `STALE_ELEMENT_REF`.
+        if is_backend_node_connected(&self.client, backend_id).await == Some(false) {
+            backend_id = self
+                .try_self_heal_backend_node_id(hand_id, resolved)
+                .await?;
+        }
+
+        match self
+            .client
+            .call(
+                "DOM.setFileInputFiles",
+                json!({
+                    "backendNodeId": backend_id,
+                    "files": canonical_paths,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let healed_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
+                self.client
+                    .call(
+                        "DOM.setFileInputFiles",
+                        json!({
+                            "backendNodeId": healed_id,
+                            "files": canonical_paths,
+                        }),
+                    )
+                    .await?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn merge_child_frame_trees(
+        &self,
+        main_nodes: Vec<RawAxNode>,
+        main_url: &str,
+        frame_tree_res: SahasraResult<Value>,
+        allowed_frame_ids: Option<&HashSet<String>>,
+        include_text: bool,
+    ) -> Vec<RawAxNode> {
+        let frame_tree = match frame_tree_res {
+            Ok(ft) => ft,
+            Err(err) => {
+                debug!("Page.getFrameTree failed during include_iframes snapshot: {err}");
+                return main_nodes;
+            }
+        };
+
+        let child_frames =
+            collect_child_frames_from_frame_tree(&frame_tree, main_url, allowed_frame_ids);
+        if child_frames.is_empty() {
+            return main_nodes;
+        }
+
+        let child_trees = fetch_child_frame_ax_trees(&self.client, &child_frames).await;
+        {
+            let mut iframe_ids = self.iframe_backend_ids.lock().await;
+            if allowed_frame_ids.is_none() {
+                iframe_ids.clear();
+            }
+            for (_, nodes) in &child_trees {
+                for node in nodes {
+                    if !node.hidden
+                        && !node.ignored
+                        && let Some(id) = node.backend_dom_node_id
+                    {
+                        iframe_ids.insert(id);
+                    }
+                }
+            }
+        }
+        merge_iframe_ax_nodes(main_nodes, child_trees, include_text)
+    }
+
+    async fn resolve_hand_handle(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+    ) -> SahasraResult<ResolvedElement> {
+        self.snapshots
+            .lock()
+            .await
+            .resolve_handle_for_hand(hand_id, handle, None)
+    }
+
     async fn execute_single_action(
         &self,
         hand_id: &HandId,
@@ -1854,11 +2151,7 @@ impl ChromiumCdpDriver {
                 self.navigate_raw(url).await?;
             }
             ActKind::Click { handle } => {
-                let resolved = self
-                    .snapshots
-                    .lock()
-                    .await
-                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 let (x, y) = self
                     .resolve_element_center(hand_id, &resolved, true)
                     .await?;
@@ -1869,11 +2162,7 @@ impl ChromiumCdpDriver {
                 text,
                 submit,
             } => {
-                let resolved = self
-                    .snapshots
-                    .lock()
-                    .await
-                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 self.execute_type_handle(hand_id, &resolved, text, *submit)
                     .await?;
             }
@@ -1891,11 +2180,7 @@ impl ChromiumCdpDriver {
                 eval_results.push(val);
             }
             ActKind::Hover { handle } => {
-                let resolved = self
-                    .snapshots
-                    .lock()
-                    .await
-                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 let (x, y) = self
                     .resolve_element_center(hand_id, &resolved, true)
                     .await?;
@@ -1903,11 +2188,7 @@ impl ChromiumCdpDriver {
                     .await?;
             }
             ActKind::Select { handle, value } => {
-                let resolved = self
-                    .snapshots
-                    .lock()
-                    .await
-                    .resolve_handle_for_hand(hand_id, handle, None)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 self.execute_select_handle(hand_id, &resolved, value)
                     .await?;
             }
@@ -1938,10 +2219,11 @@ impl ChromiumCdpDriver {
             } => {
                 self.wait_for_selector(selector, *timeout_ms).await?;
             }
-            ActKind::Upload { .. } => {
-                return Err(SahasraError::ProtocolError(
-                    "upload action not yet implemented in ChromiumCdpDriver".to_owned(),
-                ));
+            ActKind::Upload { handle, files } => {
+                let canonical_paths = validate_and_canonicalize_upload_files(files)?;
+                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+                self.execute_upload_handle(hand_id, &resolved, &canonical_paths)
+                    .await?;
             }
         }
         Ok(())
@@ -2064,25 +2346,70 @@ impl BrowserDriver for ChromiumCdpDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        let (url, title, raw_nodes) = if let Some(selector) = scoped_selector {
-            let ((url, title), ax_res, obj_res) = tokio::join!(
-                self.fetch_url_and_title(),
-                self.client.call("Accessibility.getFullAXTree", json!({})),
-                self.resolve_selector_object_id(selector, "snapshot"),
-            );
-            let object_id = obj_res?;
-            let ax_payload = ax_res?;
-            let nodes = self
-                .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
-                .await?;
-            (url, title, nodes)
-        } else {
-            let ((url, title), ax_res) = tokio::join!(
-                self.fetch_url_and_title(),
-                self.client.call("Accessibility.getFullAXTree", json!({})),
-            );
-            let ax_payload = ax_res?;
-            (url, title, parse_cdp_ax_tree(&ax_payload))
+        let (url, title, raw_nodes) = match (scoped_selector, req.include_iframes) {
+            (Some(selector), false) => {
+                let ((url, title), ax_res, obj_res) = tokio::join!(
+                    self.fetch_url_and_title(),
+                    self.client.call("Accessibility.getFullAXTree", json!({})),
+                    self.resolve_selector_object_id(selector, "snapshot"),
+                );
+                let object_id = obj_res?;
+                let ax_payload = ax_res?;
+                let nodes = self
+                    .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
+                    .await?;
+                (url, title, nodes)
+            }
+            (None, false) => {
+                let ((url, title), ax_res) = tokio::join!(
+                    self.fetch_url_and_title(),
+                    self.client.call("Accessibility.getFullAXTree", json!({})),
+                );
+                let ax_payload = ax_res?;
+                (url, title, parse_cdp_ax_tree(&ax_payload))
+            }
+            (Some(selector), true) => {
+                let ((url, title), ax_res, obj_res, frame_tree_res) = tokio::join!(
+                    self.fetch_url_and_title(),
+                    self.client.call("Accessibility.getFullAXTree", json!({})),
+                    self.resolve_selector_object_id(selector, "snapshot"),
+                    self.client.call("Page.getFrameTree", json!({})),
+                );
+                let object_id = obj_res?;
+                let ax_payload = ax_res?;
+                let (main_nodes, scoped_frame_ids) = self
+                    .capture_scoped_ax_nodes_and_frame_ids(selector, &object_id, &ax_payload)
+                    .await?;
+                let merged = self
+                    .merge_child_frame_trees(
+                        main_nodes,
+                        &url,
+                        frame_tree_res,
+                        Some(&scoped_frame_ids),
+                        req.include_text,
+                    )
+                    .await;
+                (url, title, merged)
+            }
+            (None, true) => {
+                let ((url, title), ax_res, frame_tree_res) = tokio::join!(
+                    self.fetch_url_and_title(),
+                    self.client.call("Accessibility.getFullAXTree", json!({})),
+                    self.client.call("Page.getFrameTree", json!({})),
+                );
+                let ax_payload = ax_res?;
+                let main_nodes = parse_cdp_ax_tree(&ax_payload);
+                let merged = self
+                    .merge_child_frame_trees(
+                        main_nodes,
+                        &url,
+                        frame_tree_res,
+                        None,
+                        req.include_text,
+                    )
+                    .await;
+                (url, title, merged)
+            }
         };
 
         let response = self
@@ -2447,6 +2774,60 @@ impl BrowserDriver for ChromiumCdpDriver {
         Ok(store.query_network(hand_id, query))
     }
 
+    async fn capture_pdf(
+        &self,
+        hand_id: &HandId,
+        req: &PdfExportRequest,
+    ) -> SahasraResult<PdfExportResponse> {
+        self.ensure_open()?;
+        validate_pdf_request(req)?;
+
+        let mut params = Map::new();
+        params.insert("landscape".to_owned(), json!(req.landscape));
+        params.insert("printBackground".to_owned(), json!(req.print_background));
+        params.insert(
+            "preferCSSPageSize".to_owned(),
+            json!(req.prefer_css_page_size),
+        );
+        params.insert("transferMode".to_owned(), json!("ReturnAsBase64"));
+        if let Some(scale) = req.scale {
+            params.insert("scale".to_owned(), json!(scale));
+        }
+        if let Some(ranges) = req
+            .page_ranges
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            params.insert("pageRanges".to_owned(), json!(ranges));
+        }
+
+        let res = self
+            .client
+            .call("Page.printToPDF", Value::Object(params))
+            .await?;
+        let data_b64 = res
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| {
+                SahasraError::ProtocolError(
+                    "Page.printToPDF response missing `data` field".to_owned(),
+                )
+            })?
+            .to_owned();
+        let byte_len = decode_base64(&data_b64).map_or_else(
+            || base64_decoded_len_fallback(&data_b64),
+            |bytes| bytes.len(),
+        );
+
+        Ok(PdfExportResponse {
+            hand_id: hand_id.clone(),
+            mime_type: "application/pdf".to_owned(),
+            byte_len,
+            data_b64,
+        })
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         self.client.detach_devtools_store();
         if let Some(session) = self.screencast.lock().await.take() {
@@ -2752,7 +3133,7 @@ fn extract_eval_exception_message(exc: &Value) -> &str {
         .unwrap_or("JavaScript evaluation threw an exception")
 }
 
-fn is_stale_dom_node_error(err: &SahasraError) -> bool {
+pub(crate) fn is_stale_dom_node_error(err: &SahasraError) -> bool {
     let SahasraError::ProtocolError(msg) = err else {
         return false;
     };
@@ -2799,6 +3180,335 @@ pub(crate) fn collect_dom_subtree_backend_ids(node: &Value, out: &mut HashSet<i6
             collect_dom_subtree_backend_ids(root, out);
         }
     }
+}
+
+pub(crate) fn collect_dom_subtree_frame_ids(node: &Value, out: &mut HashSet<String>) {
+    if let Some(fid) = node
+        .get("frameId")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        out.insert(fid.to_owned());
+    }
+    if let Some(children) = node.get("children").and_then(Value::as_array) {
+        for child in children {
+            collect_dom_subtree_frame_ids(child, out);
+        }
+    }
+    if let Some(shadow_roots) = node.get("shadowRoots").and_then(Value::as_array) {
+        for root in shadow_roots {
+            collect_dom_subtree_frame_ids(root, out);
+        }
+    }
+}
+
+pub(crate) fn collect_matching_backend_ids(
+    nodes: &[RawAxNode],
+    target_role: &str,
+    target_name: &str,
+) -> Vec<i64> {
+    let mut matches = Vec::new();
+    for node in nodes {
+        if node.hidden || node.ignored {
+            continue;
+        }
+        let Some(backend_id) = node.backend_dom_node_id else {
+            continue;
+        };
+        if canonical_ax_role(&node.role).eq_ignore_ascii_case(target_role)
+            && canonical_ax_text(&node.name) == target_name
+            && !matches.contains(&backend_id)
+        {
+            matches.push(backend_id);
+        }
+    }
+    matches
+}
+
+pub(crate) fn collect_child_frames_from_frame_tree(
+    frame_tree_resp: &Value,
+    main_url: &str,
+    allowed_frame_ids: Option<&HashSet<String>>,
+) -> Vec<(String, String)> {
+    let Some(root_children) = frame_tree_resp
+        .get("frameTree")
+        .and_then(|ft| ft.get("childFrames"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+
+    let main_authority = extract_url_authority(main_url);
+    let mut queue: VecDeque<(&Value, bool)> = root_children
+        .iter()
+        .map(|child| (child, allowed_frame_ids.is_none()))
+        .collect();
+    let mut seen_ids: HashSet<String> = HashSet::new();
+    let mut collected: Vec<(String, String)> = Vec::new();
+
+    while let Some((entry, ancestor_allowed)) = queue.pop_front() {
+        if collected.len() >= MAX_IFRAMES_PER_SNAPSHOT {
+            break;
+        }
+        let frame = entry.get("frame");
+        let frame_id = frame
+            .and_then(|f| f.get("id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let is_allowed = match (ancestor_allowed, allowed_frame_ids, frame_id) {
+            (true, _, _) => true,
+            (false, Some(allowed), Some(fid)) => allowed.contains(fid),
+            _ => false,
+        };
+
+        if is_allowed
+            && let Some(fid) = frame_id
+            && seen_ids.insert(fid.to_owned())
+        {
+            let label = compact_iframe_label(
+                frame.unwrap_or(&Value::Null),
+                main_authority,
+                collected.len() + 1,
+            );
+            collected.push((fid.to_owned(), label));
+        }
+
+        if let Some(sub_children) = entry.get("childFrames").and_then(Value::as_array) {
+            for sub in sub_children {
+                queue.push_back((sub, is_allowed));
+            }
+        }
+    }
+
+    collected
+}
+
+fn extract_url_authority(url: &str) -> Option<&str> {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))?;
+    let no_frag = rest.split_once('#').map_or(rest, |(b, _)| b);
+    let no_query = no_frag.split_once('?').map_or(no_frag, |(b, _)| b);
+    let authority = no_query.split_once('/').map_or(no_query, |(a, _)| a);
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    (!host_port.is_empty()).then_some(host_port)
+}
+
+fn compact_iframe_label(frame: &Value, main_authority: Option<&str>, index: usize) -> String {
+    if let Some(name) = frame
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return truncate_frame_label(name, 64);
+    }
+
+    if let Some(url) = frame
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if url.eq_ignore_ascii_case("about:srcdoc") {
+            return "srcdoc".to_owned();
+        }
+        if url.eq_ignore_ascii_case("about:blank") {
+            return "blank".to_owned();
+        }
+        if url
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+        {
+            return "data".to_owned();
+        }
+        if let Some(rest) = url
+            .strip_prefix("http://")
+            .or_else(|| url.strip_prefix("https://"))
+        {
+            let no_frag = rest.split_once('#').map_or(rest, |(b, _)| b);
+            let no_query = no_frag.split_once('?').map_or(no_frag, |(b, _)| b);
+            let (authority, path) = match no_query.find('/') {
+                Some(idx) => (&no_query[..idx], &no_query[idx..]),
+                None => (no_query, "/"),
+            };
+            let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+            let same_origin = main_authority.is_some_and(|m| m.eq_ignore_ascii_case(host_port));
+            if same_origin && path != "/" {
+                return truncate_frame_label(path, 64);
+            }
+            if !host_port.is_empty() {
+                if path != "/" {
+                    return truncate_frame_label(&format!("{host_port}{path}"), 64);
+                }
+                return truncate_frame_label(host_port, 64);
+            }
+        }
+        return truncate_frame_label(url, 64);
+    }
+
+    format!("iframe-{index}")
+}
+
+fn truncate_frame_label(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        input.to_owned()
+    } else {
+        input.chars().take(max_chars).collect()
+    }
+}
+
+pub(crate) async fn fetch_child_frame_ax_trees(
+    client: &CdpClient,
+    child_frames: &[(String, String)],
+) -> Vec<(String, Vec<RawAxNode>)> {
+    if child_frames.is_empty() {
+        return Vec::new();
+    }
+    let futs = child_frames.iter().map(|(frame_id, label)| async move {
+        match client
+            .call(
+                "Accessibility.getFullAXTree",
+                json!({ "frameId": frame_id }),
+            )
+            .await
+        {
+            Ok(payload) => Some((label.clone(), parse_cdp_ax_tree(&payload))),
+            Err(err) => {
+                debug!(
+                    frame_id = %frame_id,
+                    label = %label,
+                    "skipping child iframe whose Accessibility.getFullAXTree failed: {err}"
+                );
+                None
+            }
+        }
+    });
+    join_all(futs).await.into_iter().flatten().collect()
+}
+
+pub(crate) async fn is_backend_node_connected(
+    client: &CdpClient,
+    backend_node_id: i64,
+) -> Option<bool> {
+    let resolve_res = match client
+        .call(
+            "DOM.resolveNode",
+            json!({ "backendNodeId": backend_node_id }),
+        )
+        .await
+    {
+        Ok(val) => val,
+        Err(err) if is_stale_dom_node_error(&err) => return Some(false),
+        Err(err) => {
+            debug!("DOM.resolveNode unavailable for connectivity check: {err}");
+            return None;
+        }
+    };
+
+    let object_id = resolve_res
+        .get("object")
+        .and_then(|o| o.get("objectId"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())?;
+
+    let call_res = match client
+        .call(
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "functionDeclaration": "function() { return Boolean(this && this.isConnected); }",
+                "returnByValue": true,
+            }),
+        )
+        .await
+    {
+        Ok(val) => val,
+        Err(err) => {
+            debug!("Runtime.callFunctionOn unavailable for connectivity check: {err}");
+            return None;
+        }
+    };
+
+    call_res
+        .get("result")
+        .and_then(|r| r.get("value"))
+        .and_then(Value::as_bool)
+}
+
+pub(crate) fn validate_and_canonicalize_upload_files(
+    files: &[String],
+) -> SahasraResult<Vec<String>> {
+    if files.is_empty() {
+        return Err(SahasraError::InvalidConfig(
+            "upload requires at least one file path".to_owned(),
+        ));
+    }
+    let mut canonical = Vec::with_capacity(files.len());
+    for raw in files {
+        if raw.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "upload file path must not be empty".to_owned(),
+            ));
+        }
+        let path = Path::new(raw);
+        if !path.is_file() {
+            return Err(SahasraError::InvalidConfig(format!(
+                "upload file does not exist or is not a regular file: `{raw}`"
+            )));
+        }
+        let resolved = std::fs::canonicalize(path).map_err(|err| {
+            SahasraError::InvalidConfig(format!(
+                "failed to canonicalize upload file `{raw}`: {err}"
+            ))
+        })?;
+        let utf8 = resolved.to_str().ok_or_else(|| {
+            SahasraError::InvalidConfig(format!(
+                "upload file path is not valid UTF-8: `{}`",
+                resolved.display()
+            ))
+        })?;
+        canonical.push(utf8.to_owned());
+    }
+    Ok(canonical)
+}
+
+pub(crate) fn validate_and_format_upload_basenames(files: &[String]) -> SahasraResult<String> {
+    if files.is_empty() {
+        return Err(SahasraError::InvalidConfig(
+            "upload requires at least one file path".to_owned(),
+        ));
+    }
+    let mut names = Vec::with_capacity(files.len());
+    for raw in files {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "upload file path must not be empty".to_owned(),
+            ));
+        }
+        let basename = Path::new(trimmed)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed);
+        names.push(basename.to_owned());
+    }
+    Ok(names.join(", "))
+}
+
+pub(crate) fn validate_pdf_request(req: &PdfExportRequest) -> SahasraResult<()> {
+    if let Some(scale) = req.scale
+        && (!scale.is_finite() || !(PDF_MIN_SCALE..=PDF_MAX_SCALE).contains(&scale))
+    {
+        return Err(SahasraError::InvalidConfig(format!(
+            "PDF export scale `{scale}` must be finite and within {PDF_MIN_SCALE}..={PDF_MAX_SCALE}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn filter_console_entries(

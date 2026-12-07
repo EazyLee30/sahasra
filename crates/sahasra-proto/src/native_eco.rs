@@ -3,7 +3,7 @@
 //! `localStorage` / `sessionStorage`, and a deterministic single-pass HTML-to-AXTree
 //! parser feeding [`SnapshotEngine`].
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
 use std::net::IpAddr;
@@ -26,7 +26,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, broadcast};
 use tracing::debug;
 
-use crate::axtree::{RawAxNode, SnapshotEngine};
+use crate::axtree::{RawAxNode, SnapshotEngine, has_compactable_nodes};
+use crate::cdp::{MAX_IFRAMES_PER_SNAPSHOT, validate_and_format_upload_basenames};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
@@ -691,7 +692,9 @@ impl BrowserDriver for NativeHttpEcoDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            st.scoped_nodes_for_selector(sel)?
+            st.scoped_nodes_for_selector(sel, req.include_iframes, req.include_text)?
+        } else if req.include_iframes {
+            st.nodes_with_srcdoc_iframes(req.include_text)
         } else {
             st.current_nodes.clone()
         };
@@ -761,6 +764,7 @@ impl BrowserDriver for NativeHttpEcoDriver {
                     st.current_html.clear();
                     st.current_status = None;
                     st.current_nodes.clear();
+                    st.iframe_frames.clear();
                     st.dom_nodes.clear();
                     st.dom_to_ax_idx.clear();
                     st.elements.clear();
@@ -815,6 +819,7 @@ impl BrowserDriver for NativeHttpEcoDriver {
         let mut st = self.state.lock().await;
         st.closed = true;
         st.current_nodes.clear();
+        st.iframe_frames.clear();
         st.dom_nodes.clear();
         st.dom_to_ax_idx.clear();
         st.elements.clear();
@@ -881,6 +886,13 @@ enum ClickOutcome {
     SubmitForm(FormSubmissionPlan),
 }
 
+#[derive(Debug, Clone)]
+struct ParsedSrcdocFrame {
+    owner_dom_idx: usize,
+    label: String,
+    nodes: Vec<RawAxNode>,
+}
+
 #[derive(Debug)]
 struct NativeDriverState {
     current_url: String,
@@ -888,6 +900,7 @@ struct NativeDriverState {
     current_html: String,
     current_status: Option<u16>,
     current_nodes: Vec<RawAxNode>,
+    iframe_frames: Vec<ParsedSrcdocFrame>,
     dom_nodes: Vec<DomNode>,
     dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
@@ -913,6 +926,7 @@ impl NativeDriverState {
             current_html: String::new(),
             current_status: Some(200),
             current_nodes: Vec::new(),
+            iframe_frames: Vec::new(),
             dom_nodes: Vec::new(),
             dom_to_ax_idx: HashMap::new(),
             elements: HashMap::new(),
@@ -988,6 +1002,7 @@ impl NativeDriverState {
         html.clone_into(&mut self.current_html);
         self.current_status = http_status;
         self.current_nodes = parsed.nodes;
+        self.iframe_frames = parsed.iframe_frames;
         self.dom_nodes = parsed.dom_nodes;
         self.dom_to_ax_idx = parsed.dom_to_ax_idx;
         self.elements = parsed.elements;
@@ -1004,13 +1019,25 @@ impl NativeDriverState {
         }
     }
 
-    fn find_node_index(&self, dom_id: Option<i64>, role: &str, name: &str) -> Option<usize> {
-        self.current_nodes
-            .iter()
-            .position(|node| match (dom_id, node.backend_dom_node_id) {
-                (Some(a), Some(b)) => a == b,
-                _ => node.role.eq_ignore_ascii_case(role) && node.name == name,
-            })
+    fn find_node_mut(
+        &mut self,
+        dom_id: Option<i64>,
+        role: &str,
+        name: &str,
+    ) -> Option<&mut RawAxNode> {
+        let matches = |node: &RawAxNode| match (dom_id, node.backend_dom_node_id) {
+            (Some(a), Some(b)) => a == b,
+            _ => node.role.eq_ignore_ascii_case(role) && node.name == name,
+        };
+        if let Some(node) = self.current_nodes.iter_mut().find(|n| matches(n)) {
+            return Some(node);
+        }
+        for frame in &mut self.iframe_frames {
+            if let Some(node) = frame.nodes.iter_mut().find(|n| matches(n)) {
+                return Some(node);
+            }
+        }
+        None
     }
 
     fn apply_type_action(
@@ -1034,8 +1061,8 @@ impl NativeDriverState {
             text.to_owned()
         };
 
-        if let Some(idx) = self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name) {
-            self.current_nodes[idx].value = Some(new_value);
+        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
+            node.value = Some(new_value);
         }
         self.focused_dom_id = dom_id;
 
@@ -1077,8 +1104,27 @@ impl NativeDriverState {
                 }
                 Ok(())
             }
+            ActKind::Upload { handle, files } => self.apply_upload_action(hand_id, handle, files),
             _ => Ok(()),
         }
+    }
+
+    fn apply_upload_action(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        files: &[String],
+    ) -> SahasraResult<()> {
+        let basenames = validate_and_format_upload_basenames(files)?;
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let dom_id = resolved.backend_dom_node_id;
+        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
+            node.value = Some(basenames);
+        }
+        self.focused_dom_id = dom_id;
+        Ok(())
     }
 
     fn apply_select_action(
@@ -1102,14 +1148,49 @@ impl NativeDriverState {
                 "select on handle `{handle}` failed: no <option> matched {value:?}"
             )));
         };
-        if let Some(idx) = self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name) {
-            self.current_nodes[idx].value = Some(matched_value);
+        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
+            node.value = Some(matched_value);
         }
         self.focused_dom_id = dom_id;
         Ok(())
     }
 
-    fn scoped_nodes_for_selector(&self, selector: &str) -> SahasraResult<Vec<RawAxNode>> {
+    fn append_srcdoc_iframe_nodes(
+        &self,
+        out: &mut Vec<RawAxNode>,
+        allowed_owners: Option<&HashSet<usize>>,
+        include_text: bool,
+    ) {
+        for frame in &self.iframe_frames {
+            if let Some(owners) = allowed_owners
+                && !owners.contains(&frame.owner_dom_idx)
+            {
+                continue;
+            }
+            if !has_compactable_nodes(&frame.nodes, include_text) {
+                continue;
+            }
+            out.push(RawAxNode {
+                role: "iframe".to_owned(),
+                name: frame.label.clone(),
+                ..RawAxNode::default()
+            });
+            out.extend(frame.nodes.iter().cloned());
+        }
+    }
+
+    fn nodes_with_srcdoc_iframes(&self, include_text: bool) -> Vec<RawAxNode> {
+        let mut nodes = self.current_nodes.clone();
+        self.append_srcdoc_iframe_nodes(&mut nodes, None, include_text);
+        nodes
+    }
+
+    fn scoped_nodes_for_selector(
+        &self,
+        selector: &str,
+        include_iframes: bool,
+        include_text: bool,
+    ) -> SahasraResult<Vec<RawAxNode>> {
         let Some(root_dom_idx) = find_dom_node_by_selector(&self.dom_nodes, selector) else {
             return Err(SahasraError::ProtocolError(format!(
                 "snapshot selector `{selector}` matched no element"
@@ -1133,13 +1214,17 @@ impl NativeDriverState {
                 }
             }
         }
-        Ok(self
+        let mut nodes: Vec<RawAxNode> = self
             .current_nodes
             .iter()
             .enumerate()
             .filter(|(idx, _)| ax_indices.contains(idx))
             .map(|(_, node)| node.clone())
-            .collect())
+            .collect();
+        if include_iframes {
+            self.append_srcdoc_iframe_nodes(&mut nodes, Some(&visited_dom), include_text);
+        }
+        Ok(nodes)
     }
 
     fn check_wait_for_text(&self, text: &str, absent: bool) -> SahasraResult<()> {
@@ -1197,15 +1282,15 @@ impl NativeDriverState {
                 return self.handle_link_click(href);
             }
             if m.is_checkbox() {
-                if let Some(idx) =
-                    self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+                if let Some(node) =
+                    self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
                 {
-                    let next = if self.current_nodes[idx].value.as_deref() == Some("true") {
+                    let next = if node.value.as_deref() == Some("true") {
                         "false"
                     } else {
                         "true"
                     };
-                    self.current_nodes[idx].value = Some(next.to_owned());
+                    node.value = Some(next.to_owned());
                 }
                 return Ok(ClickOutcome::Done);
             }
@@ -1215,9 +1300,9 @@ impl NativeDriverState {
             }
             if let Some(select_dom_id) = m.parent_select_dom_id {
                 if let Some(val) = &m.option_value
-                    && let Some(idx) = self.find_node_index(Some(select_dom_id), "combobox", "")
+                    && let Some(node) = self.find_node_mut(Some(select_dom_id), "combobox", "")
                 {
-                    self.current_nodes[idx].value = Some(val.clone());
+                    node.value = Some(val.clone());
                 }
                 return Ok(ClickOutcome::Done);
             }
@@ -1234,21 +1319,19 @@ impl NativeDriverState {
                 return Ok(ClickOutcome::SubmitForm(plan));
             }
         } else if resolved.node.role == "checkbox" {
-            if let Some(idx) =
-                self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+            if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
             {
-                let next = if self.current_nodes[idx].value.as_deref() == Some("true") {
+                let next = if node.value.as_deref() == Some("true") {
                     "false"
                 } else {
                     "true"
                 };
-                self.current_nodes[idx].value = Some(next.to_owned());
+                node.value = Some(next.to_owned());
             }
         } else if resolved.node.role == "radio"
-            && let Some(idx) =
-                self.find_node_index(dom_id, &resolved.node.role, &resolved.node.name)
+            && let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
         {
-            self.current_nodes[idx].value = Some("true".to_owned());
+            node.value = Some("true".to_owned());
         }
 
         Ok(ClickOutcome::Done)
@@ -2644,6 +2727,7 @@ struct FormMeta {
 struct ParsedDocument {
     title: String,
     nodes: Vec<RawAxNode>,
+    iframe_frames: Vec<ParsedSrcdocFrame>,
     dom_nodes: Vec<DomNode>,
     dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
@@ -2677,22 +2761,37 @@ impl DomNode {
 }
 
 fn parse_html_document(html: &str) -> ParsedDocument {
+    let mut next_dom_id = 1i64;
+    let mut parsed = parse_html_document_core(html, &mut next_dom_id, true);
+    let iframe_frames =
+        extract_srcdoc_iframe_frames(&parsed.dom_nodes, &mut next_dom_id, &mut parsed.elements);
+    parsed.iframe_frames = iframe_frames;
+    parsed
+}
+
+fn parse_html_document_core(html: &str, next_dom_id: &mut i64, keep_forms: bool) -> ParsedDocument {
     let (title, dom_nodes, forms_raw, form_id_by_html_id) = build_dom_tree(html);
     let label_for_map = collect_label_for_map(&dom_nodes);
 
     let mut ax_nodes = Vec::new();
     let mut elements = HashMap::new();
-    let mut forms = forms_raw;
+    let mut forms = if keep_forms {
+        forms_raw
+    } else {
+        HashMap::new()
+    };
     let mut select_dom_ids: HashMap<usize, i64> = HashMap::new();
     let mut dom_to_ax_idx: HashMap<usize, usize> = HashMap::new();
-    let mut next_dom_id = 1i64;
 
     for idx in 1..dom_nodes.len() {
         let node = &dom_nodes[idx];
-        let resolved_form_id = node
-            .attr("form")
-            .and_then(|fid| form_id_by_html_id.get(fid).copied())
-            .or(node.form_id);
+        let resolved_form_id = if keep_forms {
+            node.attr("form")
+                .and_then(|fid| form_id_by_html_id.get(fid).copied())
+                .or(node.form_id)
+        } else {
+            None
+        };
 
         if node.tag == "input" && input_type_of(node).eq_ignore_ascii_case("hidden") {
             if let Some(fid) = resolved_form_id
@@ -2714,13 +2813,13 @@ fn parse_html_document(html: &str) -> ParsedDocument {
             &label_for_map,
             &select_dom_ids,
             resolved_form_id,
-            next_dom_id,
+            *next_dom_id,
         ) else {
             continue;
         };
 
-        let assigned_id = next_dom_id;
-        next_dom_id = next_dom_id.saturating_add(1);
+        let assigned_id = *next_dom_id;
+        *next_dom_id = next_dom_id.saturating_add(1);
 
         if node.tag == "select" {
             select_dom_ids.insert(idx, assigned_id);
@@ -2746,11 +2845,82 @@ fn parse_html_document(html: &str) -> ParsedDocument {
     ParsedDocument {
         title,
         nodes: ax_nodes,
+        iframe_frames: Vec::new(),
         dom_nodes,
         dom_to_ax_idx,
         elements,
         forms,
     }
+}
+
+fn extract_srcdoc_iframe_frames(
+    root_dom_nodes: &[DomNode],
+    next_dom_id: &mut i64,
+    elements: &mut HashMap<i64, InteractiveElementMeta>,
+) -> Vec<ParsedSrcdocFrame> {
+    const MAX_SRCDOC_DEPTH: usize = 4;
+
+    let mut queue: VecDeque<(usize, String, String, usize)> = VecDeque::new();
+    for (dom_idx, node) in root_dom_nodes.iter().enumerate().skip(1) {
+        if node.tag == "iframe"
+            && !node.hidden
+            && let Some(srcdoc) = node.attr("srcdoc").filter(|s| !s.trim().is_empty())
+        {
+            queue.push_back((dom_idx, srcdoc_iframe_label(node), srcdoc.to_owned(), 1));
+        }
+    }
+
+    let mut frames = Vec::new();
+    while let Some((owner_dom_idx, label, srcdoc_html, depth)) = queue.pop_front() {
+        if frames.len() >= MAX_IFRAMES_PER_SNAPSHOT {
+            break;
+        }
+        let sub = parse_html_document_core(&srcdoc_html, next_dom_id, false);
+        elements.extend(sub.elements);
+
+        if depth < MAX_SRCDOC_DEPTH {
+            for sub_node in sub.dom_nodes.iter().skip(1) {
+                if sub_node.tag == "iframe"
+                    && !sub_node.hidden
+                    && let Some(nested_srcdoc) =
+                        sub_node.attr("srcdoc").filter(|s| !s.trim().is_empty())
+                {
+                    queue.push_back((
+                        owner_dom_idx,
+                        srcdoc_iframe_label(sub_node),
+                        nested_srcdoc.to_owned(),
+                        depth + 1,
+                    ));
+                }
+            }
+        }
+
+        frames.push(ParsedSrcdocFrame {
+            owner_dom_idx,
+            label,
+            nodes: sub.nodes,
+        });
+    }
+
+    frames
+}
+
+fn srcdoc_iframe_label(node: &DomNode) -> String {
+    if let Some(name) = node
+        .attr("name")
+        .map(normalize_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        return name;
+    }
+    if let Some(title) = node
+        .attr("title")
+        .map(normalize_inline_text)
+        .filter(|s| !s.is_empty())
+    {
+        return title;
+    }
+    "srcdoc".to_owned()
 }
 
 fn collect_visible_dom_text(dom_nodes: &[DomNode], idx: usize, out: &mut String) {
@@ -3681,7 +3851,7 @@ fn input_type_of(node: &DomNode) -> &str {
 
 fn map_input_role(input_type: &str) -> &'static str {
     match input_type.to_ascii_lowercase().as_str() {
-        "submit" | "button" | "reset" => "button",
+        "submit" | "button" | "reset" | "file" => "button",
         "checkbox" => "checkbox",
         "radio" => "radio",
         "search" => "searchbox",
@@ -3759,6 +3929,9 @@ fn compute_accessible_name(
                 "reset" => "Reset".to_owned(),
                 _ => String::new(),
             };
+        }
+        if itype == "file" {
+            return "Choose File".to_owned();
         }
         return String::new();
     }
