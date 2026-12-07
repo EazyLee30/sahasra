@@ -311,8 +311,8 @@ class SahasraTestDaemon {
     return new SahasraTestDaemon(tmpDir, socketPath, proc, bins.sahasraCli);
   }
 
-  spawnMcp(): McpStdioClient {
-    return McpStdioClient.spawn([this.cliBin, '--socket', this.socketPath, 'mcp']);
+  spawnMcp(extraArgs: string[] = []): McpStdioClient {
+    return McpStdioClient.spawn([this.cliBin, '--socket', this.socketPath, 'mcp', ...extraArgs]);
   }
 
   async stop(): Promise<void> {
@@ -423,32 +423,61 @@ function parseJsonObject(raw: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
+function extractSahasraSnapshotText(obj: Record<string, unknown>): string {
+  if (typeof obj.snapshot === 'string') {
+    return obj.snapshot;
+  }
+  if (typeof obj.text === 'string') {
+    return obj.text;
+  }
+  return '';
+}
+
+function parseSahasraHandle(snapshotText: string, label: string): string {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(@h\\d+:e\\d+)\\s+\\S+\\s+"[^"]*${escaped}[^"]*"`);
+  return re.exec(snapshotText)?.[1] ?? '';
+}
+
 async function runB1SchemaTax(bins: DiscoveredBinaries): Promise<B1Row[]> {
   const rows: B1Row[] = [];
 
-  // 1. Sahasra MCP
+  // 1. Sahasra MCP (default 24-tool full profile + 10-tool core profile)
   if (bins.sahasraCli && bins.sahasraDaemon && bins.chromePath) {
     const daemon = await SahasraTestDaemon.start(bins);
     try {
-      const t0 = nowMs();
-      const mcp = daemon.spawnMcp();
-      try {
-        await mcp.initialize();
-        const tools = await mcp.listTools();
-        const elapsed = nowMs() - t0;
-        const rawJson = JSON.stringify(tools);
-        rows.push({
-          contender: 'Sahasra MCP (`sahasra mcp`)',
-          transport: 'MCP stdio',
-          status: 'OK',
-          toolCount: tools.length,
-          schemaBytes: utf8ByteLength(rawJson),
-          estimatedTokens: estimateTokens(rawJson),
-          initAndListMs: round1(elapsed),
-          note: '24 tools incl. ToolAnnotations (4 boolean hints on every tool)',
-        });
-      } finally {
-        await mcp.close();
+      for (const variant of [
+        {
+          label: 'Sahasra MCP (`sahasra mcp`, default full)',
+          args: [] as string[],
+          note: 'All 24 tools incl. ToolAnnotations (4 boolean hints on every tool)',
+        },
+        {
+          label: 'Sahasra MCP (`sahasra mcp --profile core`)',
+          args: ['--profile', 'core'],
+          note: '10 core browser-Hand tools incl. ToolAnnotations (zero extra orchestration/script tax)',
+        },
+      ]) {
+        const t0 = nowMs();
+        const mcp = daemon.spawnMcp(variant.args);
+        try {
+          await mcp.initialize();
+          const tools = await mcp.listTools();
+          const elapsed = nowMs() - t0;
+          const rawJson = JSON.stringify(tools);
+          rows.push({
+            contender: variant.label,
+            transport: 'MCP stdio',
+            status: 'OK',
+            toolCount: tools.length,
+            schemaBytes: utf8ByteLength(rawJson),
+            estimatedTokens: estimateTokens(rawJson),
+            initAndListMs: round1(elapsed),
+            note: variant.note,
+          });
+        } finally {
+          await mcp.close();
+        }
       }
     } finally {
       await daemon.stop();
@@ -609,17 +638,15 @@ async function runB1SchemaTax(bins: DiscoveredBinaries): Promise<B1Row[]> {
   return rows;
 }
 
-async function runTimedRounds(
+async function runMeasuredRounds(
   warmup: number,
   rounds: number,
-  fn: (iteration: number) => Promise<void>,
+  fn: (iteration: number) => Promise<number>,
 ): Promise<number[]> {
   const samples: number[] = [];
   const total = warmup + rounds;
   for (let i = 0; i < total; i += 1) {
-    const t0 = nowMs();
-    await fn(i);
-    const elapsed = round1(nowMs() - t0);
+    const elapsed = round1(await fn(i));
     if (i >= warmup) {
       samples.push(elapsed);
     }
@@ -641,7 +668,8 @@ async function runB2ColdStart(
     const mcp = daemon.spawnMcp();
     try {
       await mcp.initialize();
-      const ecoSamples = await runTimedRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const ecoSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+        const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
             await mcp.callTool('hand_create', {
@@ -652,14 +680,19 @@ async function runB2ColdStart(
           ),
         );
         const handId = String(created.hand_id ?? '');
-        const snap = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
-        );
-        const text = String(snap.text ?? '');
-        if (!text.includes('Sahasra')) {
-          throw new Error(`Sahasra eco /docs snapshot missing expected content: ${text.slice(0, 120)}`);
+        try {
+          const snap = parseJsonObject(
+            extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
+          );
+          const elapsed = nowMs() - t0;
+          const text = extractSahasraSnapshotText(snap);
+          if (!text.includes('Sahasra')) {
+            throw new Error(`Sahasra eco /docs snapshot missing expected content: ${text.slice(0, 120)}`);
+          }
+          return elapsed;
+        } finally {
+          await mcp.callTool('hand_close', { hand_id: handId });
         }
-        await mcp.callTool('hand_close', { hand_id: handId });
       });
       rows.push({
         contender: 'Sahasra `eco` (pure-Rust HTTP/AXTree)',
@@ -671,7 +704,8 @@ async function runB2ColdStart(
       });
 
       // 2. Sahasra Full (warm daemon -> cold Chromium Hand + first snapshot)
-      const fullWarmSamples = await runTimedRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const fullWarmSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+        const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
             await mcp.callTool('hand_create', {
@@ -682,14 +716,19 @@ async function runB2ColdStart(
           ),
         );
         const handId = String(created.hand_id ?? '');
-        const snap = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
-        );
-        const text = String(snap.text ?? '');
-        if (!text.includes('Sahasra')) {
-          throw new Error(`Sahasra full /docs snapshot missing expected content: ${text.slice(0, 120)}`);
+        try {
+          const snap = parseJsonObject(
+            extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
+          );
+          const elapsed = nowMs() - t0;
+          const text = extractSahasraSnapshotText(snap);
+          if (!text.includes('Sahasra')) {
+            throw new Error(`Sahasra full /docs snapshot missing expected content: ${text.slice(0, 120)}`);
+          }
+          return elapsed;
+        } finally {
+          await mcp.callTool('hand_close', { hand_id: handId });
         }
-        await mcp.callTool('hand_close', { hand_id: handId });
       });
       rows.push({
         contender: 'Sahasra `full` (warm daemon -> cold Chromium)',
@@ -697,7 +736,7 @@ async function runB2ColdStart(
         status: 'OK',
         summaryMs: summarizeSamples(fullWarmSamples),
         samplesMs: fullWarmSamples,
-        note: 'Standard daemonized Sahasra workflow; spawns fresh headless Chrome per Hand',
+        note: 'Standard daemonized Sahasra workflow; spawns fresh headless Chrome per cold pool',
       });
     } finally {
       await mcp.close();
@@ -705,7 +744,8 @@ async function runB2ColdStart(
     }
 
     // 3. Sahasra Full (cold daemon + cold MCP + cold Chromium Hand + first snapshot)
-    const fullColdAllSamples = await runTimedRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const fullColdAllSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const t0 = nowMs();
       const daemon = await SahasraTestDaemon.start(bins);
       const mcp = daemon.spawnMcp();
       try {
@@ -723,10 +763,12 @@ async function runB2ColdStart(
         const snap = parseJsonObject(
           extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
         );
-        if (!String(snap.text ?? '').includes('Sahasra')) {
+        const elapsed = nowMs() - t0;
+        if (!extractSahasraSnapshotText(snap).includes('Sahasra')) {
           throw new Error('Sahasra cold-daemon /docs snapshot missing expected content');
         }
         await mcp.callTool('hand_close', { hand_id: handId });
+        return elapsed;
       } finally {
         await mcp.close();
         await daemon.stop();
@@ -738,14 +780,15 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(fullColdAllSamples),
       samplesMs: fullColdAllSamples,
-      note: 'Worst-case cold boot from zero running processes (apples-to-apples with cold MCP server)',
+      note: 'Worst-case cold boot from zero running processes (timer stops at first snapshot, before teardown)',
     });
   }
 
   // 4. Playwright MCP
   if (bins.playwrightMcp && bins.chromePath) {
-    const samples = await runTimedRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'pw-b2-'));
+      const t0 = nowMs();
       const mcp = McpStdioClient.spawn(
         [
           bins.playwrightMcp!,
@@ -765,10 +808,12 @@ async function runB2ColdStart(
         await mcp.callTool('browser_navigate', { url: docsUrl });
         const snap = await mcp.callTool('browser_snapshot', {});
         const text = resolvePlaywrightSnapshotText(extractToolText(snap), tmp);
+        const elapsed = nowMs() - t0;
         if (!text.includes('Sahasra')) {
           throw new Error(`Playwright /docs snapshot missing expected content: ${text.slice(0, 120)}`);
         }
         await mcp.callTool('browser_close', {});
+        return elapsed;
       } finally {
         await mcp.close();
         rmSync(tmp, { recursive: true, force: true });
@@ -780,13 +825,14 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Uses cached local binary directly (no npx download/resolution overhead)',
+      note: 'Uses cached local binary directly (timer stops at first snapshot, before teardown)',
     });
   }
 
   // 5. Chrome DevTools MCP
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runTimedRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+      const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,
         '--headless',
@@ -801,10 +847,12 @@ async function runB2ColdStart(
         const pg = await mcp.callTool('new_page', { url: docsUrl });
         const pageId = parseChromeDevtoolsPageId(extractToolText(pg));
         const snap = await mcp.callTool('take_snapshot', { pageId });
+        const elapsed = nowMs() - t0;
         const text = extractToolText(snap);
         if (!text.includes('Sahasra')) {
           throw new Error(`Chrome DevTools /docs snapshot missing expected content: ${text.slice(0, 120)}`);
         }
+        return elapsed;
       } finally {
         await mcp.close();
       }
@@ -815,23 +863,26 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Uses cached local binary directly (no npx startup overhead)',
+      note: 'Uses cached local binary directly (timer stops at first snapshot, before teardown)',
     });
   }
 
   // 6. Vercel agent-browser
   if (bins.agentBrowser) {
-    const samples = await runTimedRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
       const sess = `h2h_b2_${Date.now()}_${iter}`;
+      const t0 = nowMs();
       try {
         const opened = await runAgentBrowser(bins.agentBrowser!, sess, ['open', docsUrl]);
         if (opened.exitCode !== 0) {
           throw new Error(`agent-browser open failed: ${opened.stderr}`);
         }
         const snap = await runAgentBrowser(bins.agentBrowser!, sess, ['snapshot', '-c']);
+        const elapsed = nowMs() - t0;
         if (snap.exitCode !== 0 || !snap.stdout.includes('Sahasra')) {
           throw new Error(`agent-browser snapshot failed: ${snap.stderr || snap.stdout.slice(0, 120)}`);
         }
+        return elapsed;
       } finally {
         await runAgentBrowser(bins.agentBrowser!, sess, ['close']);
       }
@@ -842,13 +893,14 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Native Rust CLI + headless Chrome daemon spawned on first open',
+      note: 'Native Rust CLI + headless Chrome daemon spawned on first open (timer stops before close)',
     });
   }
 
   // 7. CUA / Vision baseline (cold Chrome -> navigate + 1280x720 PNG capture)
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runTimedRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+      const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,
         '--headless',
@@ -863,9 +915,11 @@ async function runB2ColdStart(
         const pg = await mcp.callTool('new_page', { url: docsUrl });
         const pageId = parseChromeDevtoolsPageId(extractToolText(pg));
         const shot = await mcp.callTool('take_screenshot', { pageId, format: 'png' });
+        const elapsed = nowMs() - t0;
         if (extractImageBytes(shot) <= 0) {
           throw new Error('take_screenshot returned 0 image bytes');
         }
+        return elapsed;
       } finally {
         await mcp.close();
       }
@@ -876,7 +930,7 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Measures real browser PNG capture only; excludes vision-model inference latency',
+      note: 'Measures real browser PNG capture only; excludes vision-model inference latency and teardown',
     });
   }
 
@@ -913,7 +967,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string): P
         await mcp.callTool('hand_navigate', { hand_id: fullId, url: `${baseUrl}${path}` });
         const rawCompact = extractToolText(await mcp.callTool('hand_snapshot', { hand_id: fullId }));
         const objCompact = parseJsonObject(rawCompact);
-        const textCompact = String(objCompact.text ?? '');
+        const textCompact = extractSahasraSnapshotText(objCompact);
         fullCompactPages[path] = {
           bytes: utf8ByteLength(textCompact),
           tokens: estimateTokens(textCompact),
@@ -927,23 +981,20 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string): P
           await mcp.callTool('hand_snapshot', { hand_id: fullId, include_text: true }),
         );
         const objWithText = parseJsonObject(rawWithText);
-        const textWithStatic = String(objWithText.text ?? '');
+        const textWithStatic = extractSahasraSnapshotText(objWithText);
         fullTextPages[path] = {
           bytes: utf8ByteLength(textWithStatic),
           tokens: estimateTokens(textWithStatic),
         };
       }
 
-      // Post-action delta on /spa (interactive compact diff vs include_text diff)
+      // Post-action delta on /spa (interactive compact diff vs 1-RTT include_text diff)
       await mcp.callTool('hand_navigate', { hand_id: fullId, url: `${baseUrl}/spa` });
-      const spaCompactObj = parseJsonObject(
-        extractToolText(await mcp.callTool('hand_snapshot', { hand_id: fullId })),
+      const spaCompactText = extractSahasraSnapshotText(
+        parseJsonObject(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: fullId }))),
       );
-      const spaNodes = Array.isArray(spaCompactObj.nodes)
-        ? (spaCompactObj.nodes as Array<{ handle?: string; name?: string }>)
-        : [];
-      const searchRef = spaNodes.find((n) => (n.name ?? '').includes('Filter hands'))?.handle ?? '';
-      const btnRef = spaNodes.find((n) => (n.name ?? '').includes('Increment Counter'))?.handle ?? '';
+      const searchRef = parseSahasraHandle(spaCompactText, 'Filter hands');
+      const btnRef = parseSahasraHandle(spaCompactText, 'Increment Counter');
 
       const batchDiffRaw = extractToolText(
         await mcp.callTool('hand_batch', {
@@ -958,40 +1009,36 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string): P
       const batchDiffObj = parseJsonObject(batchDiffRaw);
       const compactDiffText = String(batchDiffObj.diff ?? '');
 
-      // Now reset /spa, capture baseline with include_text=true, apply batch, and capture diff with include_text=true
+      // Reset /spa, capture include_text baseline, and execute 1-RTT hand_batch(return_diff=true, include_text=true)
       await mcp.callTool('hand_navigate', { hand_id: fullId, url: `${baseUrl}/spa` });
-      const spaTextBase = parseJsonObject(
-        extractToolText(await mcp.callTool('hand_snapshot', { hand_id: fullId, include_text: true })),
+      const spaTextBase = extractSahasraSnapshotText(
+        parseJsonObject(
+          extractToolText(
+            await mcp.callTool('hand_snapshot', { hand_id: fullId, include_text: true }),
+          ),
+        ),
       );
-      const spaTextNodes = Array.isArray(spaTextBase.nodes)
-        ? (spaTextBase.nodes as Array<{ handle?: string; name?: string }>)
-        : [];
-      const searchRef2 =
-        spaTextNodes.find((n) => (n.name ?? '').includes('Filter hands'))?.handle ?? '';
-      const btnRef2 =
-        spaTextNodes.find((n) => (n.name ?? '').includes('Increment Counter'))?.handle ?? '';
-      await mcp.callTool('hand_batch', {
-        hand_id: fullId,
-        steps: [
-          { action: 'fill', ref: searchRef2, text: 'eco' },
-          { action: 'click', ref: btnRef2 },
-        ],
-      });
+      const searchRef2 = parseSahasraHandle(spaTextBase, 'Filter hands');
+      const btnRef2 = parseSahasraHandle(spaTextBase, 'Increment Counter');
       const includeTextDiffRaw = extractToolText(
-        await mcp.callTool('hand_snapshot', {
+        await mcp.callTool('hand_batch', {
           hand_id: fullId,
-          mode: 'diff',
+          steps: [
+            { action: 'fill', ref: searchRef2, text: 'eco' },
+            { action: 'click', ref: btnRef2 },
+          ],
+          return_diff: true,
           include_text: true,
         }),
       );
       const includeTextDiffObj = parseJsonObject(includeTextDiffRaw);
-      const includeTextDiffText = String(includeTextDiffObj.text ?? '');
+      const includeTextDiffText = String(includeTextDiffObj.diff ?? '');
 
       await mcp.callTool('hand_close', { hand_id: fullId });
 
       rows.push({
         contender: 'Sahasra `full` (compact text / CLI & `hand_navigate`)',
-        mode: 'Interactive AXTree (`snapshot.text`)',
+        mode: 'Interactive AXTree (`snapshot`)',
         status: 'OK',
         pages: fullCompactPages,
         postActionSpa: {
@@ -1000,35 +1047,35 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string): P
           containsLiveEvents1: compactDiffText.includes('Live events: 1'),
           note: 'Interactive-only delta; omits static text unless include_text=true',
         },
-        note: 'What CLI `hand snapshot`, `hand_navigate(return_snapshot=true)`, and `hand_batch(return_diff=true)` emit',
+        note: 'Compact AXTree string emitted by CLI `hand snapshot`, `hand_navigate(return_snapshot=true)`, and `hand_batch(return_diff=true)`',
       });
 
       rows.push({
         contender: 'Sahasra `full` (`include_text=true`)',
-        mode: 'Interactive + visible text (`snapshot.text`)',
+        mode: 'Interactive + visible text (`snapshot`)',
         status: 'OK',
         pages: fullTextPages,
         postActionSpa: {
           bytes: utf8ByteLength(includeTextDiffText),
           tokens: estimateTokens(includeTextDiffText),
           containsLiveEvents1: includeTextDiffText.includes('Live events: 1'),
-          note: 'Diff against include_text baseline captures `Live events: 1` directly',
+          note: '1-RTT `hand_batch(return_diff=true, include_text=true)` captures `Live events: 1` directly',
         },
-        note: 'Opt-in visible `<p>`/status text mode added in v1.3.2',
+        note: 'Opt-in visible `<p>`/status text mode',
       });
 
       rows.push({
-        contender: 'Sahasra `full` (raw MCP `hand_snapshot` JSON)',
-        mode: 'Full MCP wire text (`nodes[]` + `text`)',
+        contender: 'Sahasra `full` (raw MCP `hand_snapshot` wire JSON)',
+        mode: 'Compact MCP wire JSON (default `include_nodes=false`)',
         status: 'OK',
         pages: fullRawMcpPages,
         postActionSpa: {
           bytes: utf8ByteLength(includeTextDiffRaw),
           tokens: estimateTokens(includeTextDiffRaw),
           containsLiveEvents1: includeTextDiffRaw.includes('Live events: 1'),
-          note: 'Raw MCP JSON currently serializes both `nodes[]` and `text` (honest overhead finding)',
+          note: 'Full raw MCP tool JSON returned by 1-RTT `hand_batch(return_diff=true, include_text=true)`',
         },
-        note: 'Honest finding: MCP `hand_snapshot` serializes `nodes[]` alongside `text`; `hand_navigate`/`hand_batch` emit compact text only',
+        note: 'Exact MCP wire payload received by the LLM (compact JSON, `nodes[]` opt-in via `include_nodes=true`)',
       });
 
       // Eco Hand across 4 pages
@@ -1048,7 +1095,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string): P
         const snapObj = parseJsonObject(
           extractToolText(await mcp.callTool('hand_snapshot', { hand_id: ecoId })),
         );
-        const text = String(snapObj.text ?? '');
+        const text = extractSahasraSnapshotText(snapObj);
         ecoPages[path] = {
           bytes: utf8ByteLength(text),
           tokens: estimateTokens(text),
@@ -1293,17 +1340,20 @@ async function runB4InteractionLatency(
       );
       const handId = String(created.hand_id ?? '');
 
-      // 1-RTT hand_batch(return_diff=true)
+      // 1-RTT hand_batch(return_diff=true, include_text=true) — verifies Live events: 1 directly in 1 call!
       let batch1Verified = true;
       const batch1Samples: number[] = [];
       for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
-        const snapObj = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId })),
+        const snapText = extractSahasraSnapshotText(
+          parseJsonObject(
+            extractToolText(
+              await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true }),
+            ),
+          ),
         );
-        const nodes = (snapObj.nodes as Array<{ handle?: string; name?: string }>) ?? [];
-        const searchRef = nodes.find((n) => (n.name ?? '').includes('Filter hands'))?.handle ?? '';
-        const btnRef = nodes.find((n) => (n.name ?? '').includes('Increment Counter'))?.handle ?? '';
+        const searchRef = parseSahasraHandle(snapText, 'Filter hands');
+        const btnRef = parseSahasraHandle(snapText, 'Increment Counter');
 
         const t0 = nowMs();
         const res = await mcp.callTool('hand_batch', {
@@ -1313,16 +1363,14 @@ async function runB4InteractionLatency(
             { action: 'click', ref: btnRef },
           ],
           return_diff: true,
+          include_text: true,
         });
         const elapsed = round1(nowMs() - t0);
+        const resText = extractToolText(res);
         if (res.isError) {
-          throw new Error(`hand_batch failed: ${extractToolText(res)}`);
+          throw new Error(`hand_batch failed: ${resText}`);
         }
-        // Verify DOM counter actually reached Live events: 1 outside timer
-        const checkObj = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true })),
-        );
-        if (!String(checkObj.text ?? '').includes('Live events: 1')) {
+        if (!resText.includes('Live events: 1')) {
           batch1Verified = false;
         }
         if (i >= cfg.warmup) {
@@ -1330,14 +1378,14 @@ async function runB4InteractionLatency(
         }
       }
       rows.push({
-        contender: 'Sahasra `full` (`hand_batch` 1-RTT)',
-        flow: 'hand_batch([fill, click], return_diff=true)',
+        contender: 'Sahasra `full` (`hand_batch` 1-RTT + text diff)',
+        flow: 'hand_batch([fill, click], return_diff=true, include_text=true)',
         roundTrips: 1,
         status: 'OK',
         verifiedMutation: batch1Verified,
         summaryMs: summarizeSamples(batch1Samples),
         samplesMs: batch1Samples,
-        note: 'Single MCP round-trip returning compact interactive diff (DOM `Live events: 1` post-verified)',
+        note: 'Single MCP round-trip verifying `Live events: 1` directly inside the compact diff response',
       });
 
       // 2-RTT hand_batch + hand_snapshot(mode=diff, include_text=true)
@@ -1345,12 +1393,15 @@ async function runB4InteractionLatency(
       const batch2Samples: number[] = [];
       for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
-        const snapObj = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true })),
+        const snapText = extractSahasraSnapshotText(
+          parseJsonObject(
+            extractToolText(
+              await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true }),
+            ),
+          ),
         );
-        const nodes = (snapObj.nodes as Array<{ handle?: string; name?: string }>) ?? [];
-        const searchRef = nodes.find((n) => (n.name ?? '').includes('Filter hands'))?.handle ?? '';
-        const btnRef = nodes.find((n) => (n.name ?? '').includes('Increment Counter'))?.handle ?? '';
+        const searchRef = parseSahasraHandle(snapText, 'Filter hands');
+        const btnRef = parseSahasraHandle(snapText, 'Increment Counter');
 
         const t0 = nowMs();
         await mcp.callTool('hand_batch', {
@@ -1391,12 +1442,15 @@ async function runB4InteractionLatency(
       const act3Samples: number[] = [];
       for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
-        const snapObj = parseJsonObject(
-          extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true })),
+        const snapText = extractSahasraSnapshotText(
+          parseJsonObject(
+            extractToolText(
+              await mcp.callTool('hand_snapshot', { hand_id: handId, include_text: true }),
+            ),
+          ),
         );
-        const nodes = (snapObj.nodes as Array<{ handle?: string; name?: string }>) ?? [];
-        const searchRef = nodes.find((n) => (n.name ?? '').includes('Filter hands'))?.handle ?? '';
-        const btnRef = nodes.find((n) => (n.name ?? '').includes('Increment Counter'))?.handle ?? '';
+        const searchRef = parseSahasraHandle(snapText, 'Filter hands');
+        const btnRef = parseSahasraHandle(snapText, 'Increment Counter');
 
         const t0 = nowMs();
         await mcp.callTool('hand_act', {
@@ -1886,7 +1940,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
   const m = report.metadata;
   const lines: string[] = [];
 
-  lines.push('# Sahasra Head-to-Head Browser Automation Benchmark (`v1.3.2`)');
+  lines.push(`# Sahasra Head-to-Head Browser Automation Benchmark (\`${m.versions.sahasra}\` @ \`${m.gitSha}\`)`);
   lines.push('');
   lines.push(`> [!IMPORTANT]`);
   lines.push(`> **§4.1 Iron Rule Compliance**: ${report.ironRuleNotice}`);
@@ -1981,7 +2035,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     lines.push('');
     lines.push('> [!NOTE]');
     lines.push(
-      `> For **CUA / Vision Screenshot**, real captured 1280×720 PNG sizes are shown in bytes alongside deterministic vision-tile token cost (Claude \`ceil(1280×720/750) = ${CLAUDE_VISION_TOKENS_720P}\` tokens/frame; GPT-4o high-detail \`${OPENAI_VISION_TOKENS_720P}\` tokens/frame). Also note the honest finding for **Sahasra MCP \`hand_snapshot\`**: its raw JSON wire payload currently returns both \`nodes[]\` and \`text\`, whereas CLI \`hand snapshot\`, MCP \`hand_navigate(return_snapshot=true)\`, and MCP \`hand_batch(return_diff=true)\` emit only the compact \`text\` representation.`,
+      `> For **CUA / Vision Screenshot**, real captured 1280×720 PNG sizes are shown in bytes alongside deterministic vision-tile token cost (Claude \`ceil(1280×720/750) = ${CLAUDE_VISION_TOKENS_720P}\` tokens/frame; GPT-4o high-detail \`${OPENAI_VISION_TOKENS_720P}\` tokens/frame). **Sahasra MCP \`hand_snapshot\`** emits compact JSON without \`nodes[]\` by default (\`include_nodes=true\` opts into structured nodes).`,
     );
     lines.push('');
   }

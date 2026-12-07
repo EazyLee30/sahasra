@@ -48,4 +48,5 @@ Optional environment overrides for contender binary paths:
 
 ## Published Reference Runs
 
-- [`v1.3.2` Apple Silicon Reference Report](../results/v1.3.2/head-to-head.md) ([raw JSON](../results/v1.3.2/head-to-head.json))
+- [`wave-k` Post-Optimization Apple Silicon Reference Report](../results/wave-k/head-to-head.md) ([raw JSON](../results/wave-k/head-to-head.json)) — lean MCP schemas (`--profile core`), compact MCP wire payloads, parallel CDP + pipelined input, and omnibox/BFCache-trimmed Chromium pooling.
+- [`v1.3.2` Baseline Apple Silicon Reference Report](../results/v1.3.2/head-to-head.md) ([raw JSON](../results/v1.3.2/head-to-head.json)) — pre-Wave-K baseline on the exact same machine and Chrome version.
