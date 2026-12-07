@@ -12,9 +12,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use sahasra_core::{
-    ActRequest, ActResponse, AuditRecord, CloudNodeSpec, CreateHandRequest, EnclaveConfig,
-    FleetPlacementDecision, FleetSnapshot, HandId, HandSummary, HealthResponse,
-    LicenseStatusResponse, RbacPermission, SahasraError, SnapshotRequest, SnapshotResponse,
+    ActRequest, ActResponse, AuditRecord, CloudNodeSpec, ConsoleLogResponse, ConsoleQuery,
+    CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId, HandSummary,
+    HealthResponse, LicenseStatusResponse, NetworkLogResponse, NetworkQuery, RbacPermission,
+    SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotRequest, SnapshotResponse,
     SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
 };
 use sahasra_runtime::{
@@ -98,6 +99,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
+        .route("/v1/hands/{id}/console", get(hand_console_logs))
+        .route("/v1/hands/{id}/network", get(hand_network_logs))
+        .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
         .route("/v1/hands/{id}/act", post(act_hand))
         .route("/v1/hands/{id}/batch", post(act_hand))
         .route("/v1/hands/{id}/takeover", post(takeover_hand))
@@ -276,6 +280,9 @@ fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission 
     if path.starts_with("/v1/dags/") || path == "/v1/dags" {
         return RbacPermission::RunDag;
     }
+    if is_hand_read_route(path) {
+        return RbacPermission::ReadHands;
+    }
     if is_hand_takeover_route(path) {
         return RbacPermission::TakeoverHand;
     }
@@ -289,6 +296,16 @@ fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission 
     }
 
     RbacPermission::ManageFleet
+}
+
+fn is_hand_read_route(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/hands/") else {
+        return false;
+    };
+    let Some((hand_id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    !hand_id.is_empty() && matches!(action, "screenshot" | "snapshot")
 }
 
 fn is_hand_takeover_route(path: &str) -> bool {
@@ -332,7 +349,10 @@ async fn resolve_target_enclave(
     }
 
     if let Some(hand_id) = extract_hand_id_from_path(path)
-        && let Ok(summary) = state.backend().get_hand(&HandId::new(hand_id)).await
+        && let Ok(summary) = state
+            .backend()
+            .get_hand(&HandId::new(percent_decode_query_value(hand_id)))
+            .await
     {
         return Ok(Some(summary.enclave));
     }
@@ -520,6 +540,40 @@ async fn snapshot_hand(
     let req: SnapshotRequest = parse_optional_json_body(&bytes)?;
     let hand_id = HandId::new(id);
     let response = state.backend().snapshot(&hand_id, req).await?;
+    ok_json(response)
+}
+
+async fn hand_console_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    query: Result<Query<ConsoleQuery>, QueryRejection>,
+) -> ApiResult<ConsoleLogResponse> {
+    let filter = extract_query(query)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().console_logs(&hand_id, filter).await?;
+    ok_json(response)
+}
+
+async fn hand_network_logs(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    query: Result<Query<NetworkQuery>, QueryRejection>,
+) -> ApiResult<NetworkLogResponse> {
+    let filter = extract_query(query)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().network_logs(&hand_id, filter).await?;
+    ok_json(response)
+}
+
+async fn hand_capture_screenshot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ScreenshotResponse> {
+    let bytes = extract_body(body)?;
+    let req: ScreenshotRequest = parse_optional_json_body(&bytes)?;
+    let hand_id = HandId::new(id);
+    let response = state.backend().capture_screenshot(&hand_id, req).await?;
     ok_json(response)
 }
 
