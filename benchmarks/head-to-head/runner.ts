@@ -450,12 +450,12 @@ async function runB1SchemaTax(bins: DiscoveredBinaries): Promise<B1Row[]> {
         {
           label: 'Sahasra MCP (`sahasra mcp`, default full)',
           args: [] as string[],
-          note: 'All 24 tools incl. ToolAnnotations (4 boolean hints on every tool)',
+          notePrefix: 'Full toolset',
         },
         {
           label: 'Sahasra MCP (`sahasra mcp --profile core`)',
           args: ['--profile', 'core'],
-          note: '10 core browser-Hand tools incl. ToolAnnotations (zero extra orchestration/script tax)',
+          notePrefix: 'Core browser-Hand toolset',
         },
       ]) {
         const t0 = nowMs();
@@ -473,7 +473,7 @@ async function runB1SchemaTax(bins: DiscoveredBinaries): Promise<B1Row[]> {
             schemaBytes: utf8ByteLength(rawJson),
             estimatedTokens: estimateTokens(rawJson),
             initAndListMs: round1(elapsed),
-            note: variant.note,
+            note: `${variant.notePrefix} (${tools.length} tools incl. 4-hint ToolAnnotations)`,
           });
         } finally {
           await mcp.close();
@@ -2094,7 +2094,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
   lines.push('| **Single-RTT Multi-Action Batching + Diff** | Native (`hand_batch`) | No (`browser_run_code` JS) | No | CLI sequential | Script runner |');
   lines.push('| **Zero-Restart Human Takeover (CAPTCHA / 2FA)** | Native (`hand_takeover` + Desk) | Manual headed only | Manual headed only | Headed only | Direct OS GUI |');
   lines.push('| **Firefox / WebKit Cross-Browser Testing** | Chromium / Eco only | **Native (Best)** | Chromium only | Chromium only | Any desktop app |');
-  lines.push('| **Deep DevTools (Network / LCP / Heap / Console)** | Basic eval + audit | Console + network | **Native (Best)** | Console + network | No |');
+  lines.push('| **Console / Network / Screenshot Inspection** | Native (`hand_inspect`) | Console + network + shot | **Native + LCP/Heap (Best)** | Console + network + shot | Screenshot only |');
   lines.push('| **Zero MCP Schema Context Tax (CLI-first)** | CLI + MCP | MCP / CLI | MCP | **CLI-first (0 MCP tok)** | CLI + MCP |');
   lines.push('| **Non-Browser Native OS Desktop Apps** | Optional `DesktopHand` | No | No | No | **Native (Best)** |');
   lines.push('');
