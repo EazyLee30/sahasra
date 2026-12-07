@@ -40,8 +40,8 @@ use sahasra_core::{
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
     DEFAULT_LITE_BLOCKED_URL_PATTERNS, DriverCapabilities, EcoCdpDriver, KeyInputEvent,
-    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver, PointerInputEvent,
-    ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    LITE_CHROMIUM_ARGS, LITE_CHROMIUM_PROFILE_FLAGS, NativeHttpEcoDriver, NavigationResult,
+    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
     ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, EngineMatrixReport,
@@ -95,13 +95,13 @@ const RAM_PRESSURE_HARD_PCT: u64 = 90;
 const DEFAULT_VIEWPORT_WIDTH: u32 = 1280;
 const DEFAULT_VIEWPORT_HEIGHT: u32 = 800;
 
-const CDP_POLL_INTERVAL: Duration = Duration::from_millis(20);
+const CDP_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const CDP_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(20);
 const CDP_HTTP_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(2_000);
 const MAX_CDP_HTTP_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 const PAGE_LOAD_TIMEOUT: Duration = Duration::from_secs(15);
-const PAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(20);
-const PAGE_READY_FALLBACK_DELAY: Duration = Duration::from_millis(150);
+const PAGE_READY_POLL_INTERVAL: Duration = Duration::from_millis(8);
+const PAGE_READY_FALLBACK_DELAY: Duration = Duration::from_millis(25);
 const BROWSER_CLOSE_RPC_TIMEOUT: Duration = Duration::from_millis(500);
 const GRACE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -113,15 +113,30 @@ const EXTERNAL_ECO_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EXTERNAL_ECO_ATTEMPT_TIMEOUT: Duration = Duration::from_millis(1_500);
 const EXTERNAL_ECO_GRACE_TERM_TIMEOUT: Duration = Duration::from_millis(500);
 
-/// Standard headless hygiene flags preventing unnecessary background component extensions
-/// and OS keychain prompts on automated Chromium sessions.
-const HEADLESS_HYGIENE_ARGS: [&str; 6] = [
+/// Standard headless hygiene and memory-trim flags preventing unnecessary background
+/// services, spare/BFCache renderers, top-chrome WebUI popup renderers, and OS keychain
+/// prompts on automated Chromium sessions.
+const HEADLESS_HYGIENE_ARGS: [&str; 20] = [
+    "--disable-breakpad",
+    "--disable-client-side-phishing-detection",
     "--disable-component-extensions-with-background-pages",
+    "--disable-component-update",
+    "--disable-crash-reporter",
     "--disable-default-apps",
+    "--disable-dev-shm-usage",
+    "--disable-hang-monitor",
+    "--disable-ipc-flooding-protection",
+    "--disable-popup-blocking",
+    "--disable-prompt-on-repost",
+    "--disable-search-engine-choice-screen",
     "--disable-sync",
+    "--hide-scrollbars",
     "--metrics-recording-only",
+    "--mute-audio",
+    "--no-pings",
     "--password-store=basic",
     "--use-mock-keychain",
+    "--disable-features=Translate,BackForwardCache,SpareRendererForSitePerProcess,AcceptCHFrame,MediaRouter,OptimizationHints,WebUIReloadButton,ProcessPerSiteUpToMainFrameThreshold,IsolateSandboxedIframes,WebUIOmniboxPopup,PreloadTopChromeWebUI",
 ];
 
 static PROFILE_NONCE: AtomicU64 = AtomicU64::new(1);
@@ -544,8 +559,14 @@ struct LaunchedHandRegistration {
     rss_mb: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct PageReadyMetadata {
+    url: String,
+    title: Option<String>,
+}
+
 struct BrowserNavOutcome {
-    result: SahasraResult<()>,
+    result: SahasraResult<Option<PageReadyMetadata>>,
     net_audit: Option<AuditRecord>,
 }
 
@@ -1796,7 +1817,11 @@ impl LiveChromiumBackend {
 
             host.active_hands.fetch_add(1, Ordering::SeqCst);
             if freshly_launched {
-                close_unused_default_targets(&host.browser_cdp, &target_id).await;
+                let browser_cdp = Arc::clone(&host.browser_cdp);
+                let keep_target_id = target_id.clone();
+                tokio::spawn(async move {
+                    close_unused_default_targets(&browser_cdp, &keep_target_id).await;
+                });
             }
             return Ok((host, browser_context_id, target_id, freshly_launched));
         }
@@ -1871,28 +1896,42 @@ impl LiveChromiumBackend {
             .acquire_pooled_chromium_runtime(&validated.enclave, validated.engine_mode)
             .await?;
         let live_driver = runtime.driver();
+        let mut navigated_meta: Option<(Option<String>, Option<String>)> = None;
         if let Some(url) = validated.url.as_deref()
             && let LiveHandDriver::Chromium(ref cdp_driver) = live_driver
         {
             let mut events = cdp_driver.client().subscribe_events();
-            if let Err(err) = cdp_driver.navigate(url).await {
-                runtime.cleanup(self.probe_os_processes).await;
-                return Err(err);
-            }
-            if let Err(err) =
-                wait_for_page_ready(cdp_driver, &mut events, Some("about:blank"), Some(url)).await
-            {
-                runtime.cleanup(self.probe_os_processes).await;
-                return Err(err);
-            }
+            let nav_result = match cdp_driver.navigate(url).await {
+                Ok(result) => result,
+                Err(err) => {
+                    runtime.cleanup(self.probe_os_processes).await;
+                    return Err(err);
+                }
+            };
+            let ready =
+                match wait_for_page_ready(cdp_driver, &mut events, Some("about:blank"), Some(url))
+                    .await
+                {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        runtime.cleanup(self.probe_os_processes).await;
+                        return Err(err);
+                    }
+                };
+            navigated_meta = Some(merge_initial_navigation_metadata(url, nav_result, ready));
         }
-        let (summary_url, summary_title) =
-            resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
-        let pid = runtime.pid().unwrap_or(0);
-        let sampled = self.sample_rss_for_pids(&[pid]).await;
-        let host_rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
+        let (summary_url, summary_title) = match navigated_meta {
+            Some((Some(resolved_url), title)) if !resolved_url.is_empty() => {
+                (Some(resolved_url), title)
+            }
+            _ => resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await,
+        };
         let active_on_host = runtime.shared_host_active_hands();
-        let rss_mb = distribute_shared_rss_mb(host_rss_mb, active_on_host, 0);
+        let rss_mb = distribute_shared_rss_mb(
+            estimated_ram_mb_for(validated.engine_mode),
+            active_on_host,
+            0,
+        );
         Ok((runtime, summary_url, summary_title, rss_mb))
     }
 
@@ -1966,7 +2005,7 @@ impl LiveChromiumBackend {
         let pid = process.pid();
         spawn_guard.set_pid(pid);
 
-        let driver = match self
+        let (driver, navigated_meta) = match self
             .attach_and_load_initial_page(
                 debug_port,
                 &process,
@@ -1988,10 +2027,13 @@ impl LiveChromiumBackend {
         };
 
         let live_driver = LiveHandDriver::Chromium(Arc::clone(&driver));
-        let (summary_url, summary_title) =
-            resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await;
-        let sampled = self.sample_rss_for_pids(&[pid]).await;
-        let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
+        let (summary_url, summary_title) = match navigated_meta {
+            Some((Some(resolved_url), title)) if !resolved_url.is_empty() => {
+                (Some(resolved_url), title)
+            }
+            _ => resolve_initial_page_metadata(&live_driver, validated.url.as_deref()).await,
+        };
+        let rss_mb = estimated_ram_mb_for(validated.engine_mode).max(1);
 
         Ok((
             LiveBrowserRuntime::Chromium {
@@ -2254,25 +2296,37 @@ impl LiveChromiumBackend {
         process: &Arc<dyn ManagedBrowserProcess>,
         engine_mode: EngineMode,
         initial_url: Option<&str>,
-    ) -> SahasraResult<Arc<ChromiumCdpDriver>> {
+    ) -> SahasraResult<(
+        Arc<ChromiumCdpDriver>,
+        Option<(Option<String>, Option<String>)>,
+    )> {
         let _ = self;
         let driver = connect_cdp_driver(debug_port, process, engine_mode).await?;
+        let mut navigated_meta = None;
 
         if let Some(url) = initial_url {
             let mut events = driver.client().subscribe_events();
-            if let Err(err) = driver.navigate(url).await {
-                let _ = driver.close().await;
-                return Err(err);
-            }
-            if let Err(err) =
-                wait_for_page_ready(&driver, &mut events, Some("about:blank"), Some(url)).await
-            {
-                let _ = driver.close().await;
-                return Err(err);
-            }
+            let nav_result = match driver.navigate(url).await {
+                Ok(result) => result,
+                Err(err) => {
+                    let _ = driver.close().await;
+                    return Err(err);
+                }
+            };
+            let ready =
+                match wait_for_page_ready(&driver, &mut events, Some("about:blank"), Some(url))
+                    .await
+                {
+                    Ok(meta) => meta,
+                    Err(err) => {
+                        let _ = driver.close().await;
+                        return Err(err);
+                    }
+                };
+            navigated_meta = Some(merge_initial_navigation_metadata(url, nav_result, ready));
         }
 
-        Ok(driver)
+        Ok((driver, navigated_meta))
     }
 
     async fn navigate_inner(
@@ -2402,15 +2456,26 @@ impl LiveChromiumBackend {
             .await;
 
         let outcome = match result {
-            Ok(()) => {
-                let actual_url = driver
-                    .current_url()
-                    .await
-                    .ok()
-                    .filter(|u| !u.is_empty())
-                    .or(goto_url)
-                    .unwrap_or(previous_url);
-                let title = driver.title().await.unwrap_or_default();
+            Ok(ready_meta) => {
+                let ready_url = ready_meta
+                    .as_ref()
+                    .map(|meta| meta.url.clone())
+                    .filter(|u| !u.is_empty());
+                let ready_title = ready_meta.and_then(|meta| meta.title);
+                let actual_url = match ready_url {
+                    Some(url) => url,
+                    None => driver
+                        .current_url()
+                        .await
+                        .ok()
+                        .filter(|u| !u.is_empty())
+                        .or(goto_url)
+                        .unwrap_or(previous_url),
+                };
+                let title = match ready_title {
+                    Some(title) => title,
+                    None => driver.title().await.unwrap_or_default(),
+                };
 
                 let summary = {
                     let mut meta = entry.meta.write().await;
@@ -2442,11 +2507,11 @@ impl LiveChromiumBackend {
                 let result = match action {
                     NavigateAction::Goto => {
                         let target_url = goto_url.unwrap_or("about:blank");
-                        eco.navigate(target_url).await.map(|_| ())
+                        eco.navigate(target_url).await.map(|_| None)
                     }
-                    NavigateAction::Reload => eco.reload().await.map(|_| ()),
-                    NavigateAction::Back => eco.go_back().await.map(|_| ()),
-                    NavigateAction::Forward => eco.go_forward().await.map(|_| ()),
+                    NavigateAction::Reload => eco.reload().await.map(|_| None),
+                    NavigateAction::Back => eco.go_back().await.map(|_| None),
+                    NavigateAction::Forward => eco.go_forward().await.map(|_| None),
                 };
                 BrowserNavOutcome {
                     result,
@@ -2481,10 +2546,10 @@ impl LiveChromiumBackend {
                 let result = match action {
                     NavigateAction::Goto => {
                         let target_url = goto_url.unwrap_or("about:blank");
-                        stub.navigate(target_url).await.map(|_| ())
+                        stub.navigate(target_url).await.map(|_| None)
                     }
                     NavigateAction::Reload | NavigateAction::Back | NavigateAction::Forward => {
-                        Ok(())
+                        Ok(None)
                     }
                 };
                 BrowserNavOutcome {
@@ -2507,7 +2572,7 @@ impl LiveChromiumBackend {
         match action {
             NavigateAction::Goto => {
                 let target_url = goto_url.unwrap_or("about:blank");
-                let result = eco.navigate(target_url).await.map(|_| ());
+                let result = eco.navigate(target_url).await.map(|_| None);
                 BrowserNavOutcome {
                     result,
                     net_audit: None,
@@ -2518,7 +2583,7 @@ impl LiveChromiumBackend {
                     .client()
                     .call("Page.reload", json!({}))
                     .await
-                    .map(|_| ());
+                    .map(|_| None);
                 BrowserNavOutcome {
                     result,
                     net_audit: None,
@@ -2551,9 +2616,18 @@ impl LiveChromiumBackend {
                 let target_url = goto_url.unwrap_or("about:blank");
                 let mut events = cdp.client().subscribe_events();
                 let result = match cdp.navigate(target_url).await {
-                    Ok(_) => {
+                    Ok(nav_result) => {
                         wait_for_page_ready(cdp, &mut events, Some(previous_url), Some(target_url))
                             .await
+                            .map(|mut ready| {
+                                if ready.url.is_empty() && !nav_result.url.is_empty() {
+                                    ready.url = nav_result.url;
+                                }
+                                if ready.title.is_none() {
+                                    ready.title = Some(nav_result.title);
+                                }
+                                Some(ready)
+                            })
                     }
                     Err(err) => Err(err),
                 };
@@ -2567,7 +2641,9 @@ impl LiveChromiumBackend {
                 let result = match cdp.client().call("Page.reload", json!({})).await {
                     Ok(_) => {
                         cdp.invalidate_snapshots().await;
-                        wait_for_page_ready(cdp, &mut events, Some(previous_url), None).await
+                        wait_for_page_ready(cdp, &mut events, Some(previous_url), None)
+                            .await
+                            .map(Some)
                     }
                     Err(err) => Err(err),
                 };
@@ -2619,7 +2695,7 @@ impl LiveChromiumBackend {
             Ok(Some(step)) => step,
             Ok(None) => {
                 return BrowserNavOutcome {
-                    result: Ok(()),
+                    result: Ok(None),
                     net_audit: None,
                 };
             }
@@ -2644,6 +2720,7 @@ impl LiveChromiumBackend {
                     target_url.as_deref(),
                 )
                 .await
+                .map(Some)
             }
             Err(err) => Err(err),
         };
@@ -2671,7 +2748,7 @@ impl LiveChromiumBackend {
             Ok(Some(step)) => step,
             Ok(None) => {
                 return BrowserNavOutcome {
-                    result: Ok(()),
+                    result: Ok(None),
                     net_audit: None,
                 };
             }
@@ -2685,7 +2762,7 @@ impl LiveChromiumBackend {
                 json!({ "entryId": entry_id }),
             )
             .await
-            .map(|_| ());
+            .map(|_| None);
         BrowserNavOutcome { result, net_audit }
     }
 
@@ -6709,12 +6786,17 @@ async fn restore_storage_to_driver(
     let url_preserved = if has_target_url {
         let mut events = driver.client().subscribe_events();
         driver.navigate(target_url).await?;
-        wait_for_page_ready(driver, &mut events, Some("about:blank"), Some(target_url)).await?;
-        driver
-            .current_url()
-            .await
-            .ok()
-            .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+        let ready =
+            wait_for_page_ready(driver, &mut events, Some("about:blank"), Some(target_url)).await?;
+        if ready.url.is_empty() {
+            driver
+                .current_url()
+                .await
+                .ok()
+                .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+        } else {
+            urls_roughly_match(&ready.url, target_url)
+        }
     } else {
         true
     };
@@ -7052,10 +7134,10 @@ fn append_linux_ci_chromium_args(
     if !is_linux {
         return;
     }
-    extra_args.push("--disable-dev-shm-usage".to_owned());
+    push_unique_arg(extra_args, "--disable-dev-shm-usage");
     if disable_sandbox {
-        extra_args.push("--no-sandbox".to_owned());
-        extra_args.push("--disable-setuid-sandbox".to_owned());
+        push_unique_arg(extra_args, "--no-sandbox");
+        push_unique_arg(extra_args, "--disable-setuid-sandbox");
     }
 }
 
@@ -7086,11 +7168,17 @@ fn build_chromium_launch_spec(
     spec.headless = true;
     spec.remote_debugging_port = debug_port;
     spec.initial_url = Some("about:blank".to_owned());
-    spec.extra_args.push(format!(
-        "--window-size={DEFAULT_VIEWPORT_WIDTH},{DEFAULT_VIEWPORT_HEIGHT}"
-    ));
-    spec.extra_args
-        .extend(HEADLESS_HYGIENE_ARGS.iter().map(|flag| (*flag).to_owned()));
+    push_unique_arg(
+        &mut spec.extra_args,
+        &format!("--window-size={DEFAULT_VIEWPORT_WIDTH},{DEFAULT_VIEWPORT_HEIGHT}"),
+    );
+    let is_eco = engine_mode == EngineMode::Eco;
+    for flag in HEADLESS_HYGIENE_ARGS {
+        let skip_for_eco = is_eco && LITE_CHROMIUM_PROFILE_FLAGS.contains(&flag);
+        if !is_builtin_chromium_launch_flag(flag) && !skip_for_eco {
+            push_unique_arg(&mut spec.extra_args, flag);
+        }
+    }
     append_linux_ci_chromium_args(
         &mut spec.extra_args,
         cfg!(target_os = "linux"),
@@ -7114,6 +7202,22 @@ fn build_chromium_launch_spec(
         }
     }
     spec
+}
+
+fn merge_initial_navigation_metadata(
+    requested_url: &str,
+    nav: NavigationResult,
+    ready: PageReadyMetadata,
+) -> (Option<String>, Option<String>) {
+    let resolved_url = if !ready.url.is_empty() {
+        ready.url
+    } else if !nav.url.is_empty() {
+        nav.url
+    } else {
+        requested_url.to_owned()
+    };
+    let resolved_title = ready.title.unwrap_or(nav.title);
+    (Some(resolved_url), Some(resolved_title))
 }
 
 async fn resolve_initial_page_metadata(
@@ -7161,11 +7265,45 @@ async fn close_unused_default_targets(browser_cdp: &CdpClient, keep_target_id: &
     let Some(infos) = val["targetInfos"].as_array() else {
         return;
     };
+    // Query isolated contexts AFTER getTargets so any concurrently allocated Hand target
+    // observed in `infos` is guaranteed to have its context present in `browserContextIds`.
+    let contexts_val = browser_cdp
+        .call_with_timeout(
+            "Target.getBrowserContexts",
+            json!({}),
+            BROWSER_CLOSE_RPC_TIMEOUT,
+        )
+        .await
+        .ok();
+    let default_context_id = contexts_val
+        .as_ref()
+        .and_then(|v| v["defaultBrowserContextId"].as_str())
+        .filter(|id| !id.is_empty());
+    let isolated_context_ids: HashSet<&str> = contexts_val
+        .as_ref()
+        .and_then(|v| v["browserContextIds"].as_array())
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let have_contexts = contexts_val.is_some();
+
     for info in infos {
         let is_page = info["type"].as_str() == Some("page");
         let target_id = info["targetId"].as_str().unwrap_or_default();
         let url = info["url"].as_str().unwrap_or_default();
-        if is_page && !target_id.is_empty() && target_id != keep_target_id && url == "about:blank" {
+        let ctx_id = info["browserContextId"]
+            .as_str()
+            .filter(|id| !id.is_empty());
+        let is_default_context = match (default_context_id, ctx_id) {
+            (Some(def), Some(ctx)) => ctx == def,
+            (None, Some(ctx)) => have_contexts && !isolated_context_ids.contains(ctx),
+            (_, None) => true,
+        };
+        if is_page
+            && is_default_context
+            && !target_id.is_empty()
+            && target_id != keep_target_id
+            && url == "about:blank"
+        {
             let _ = browser_cdp
                 .call_with_timeout(
                     "Target.closeTarget",
@@ -7410,7 +7548,7 @@ fn force_kill_pid_best_effort(pid: u32) {
 #[cfg(not(unix))]
 fn terminate_pid_best_effort(_pid: u32) {}
 
-/// Polls `http://127.0.0.1:<port>/json/list` at a 20ms interval strictly for a non-`devtools://`
+/// Polls `http://127.0.0.1:<port>/json/list` at an 8ms interval strictly for a non-`devtools://`
 /// `"page"` target carrying a non-empty `webSocketDebuggerUrl`.
 async fn poll_page_ws_url(
     port: u16,
@@ -7693,7 +7831,7 @@ async fn wait_for_page_ready(
     events: &mut broadcast::Receiver<CdpEvent>,
     previous_url: Option<&str>,
     expected_url: Option<&str>,
-) -> SahasraResult<()> {
+) -> SahasraResult<PageReadyMetadata> {
     let started = Instant::now();
     let deadline = started + PAGE_LOAD_TIMEOUT;
     let same_doc_fragment = is_same_document_fragment(previous_url, expected_url);
@@ -7704,14 +7842,14 @@ async fn wait_for_page_ready(
 
         let allow_poll_fallback = started.elapsed() >= PAGE_READY_FALLBACK_DELAY;
         if (saw_load_event || allow_poll_fallback)
-            && let Some((ready_state, href)) = query_ready_state_and_href(driver).await
+            && let Some((ready_state, meta)) = query_ready_state_and_metadata(driver).await
             && ready_state == "complete"
         {
             let url_ready = saw_load_event
-                || expected_url.is_some_and(|exp| urls_roughly_match(&href, exp))
-                || previous_url.is_some_and(|prev| prev != href);
+                || expected_url.is_some_and(|exp| urls_roughly_match(&meta.url, exp))
+                || previous_url.is_some_and(|prev| prev != meta.url);
             if url_ready {
-                return Ok(());
+                return Ok(meta);
             }
         }
 
@@ -7763,13 +7901,15 @@ fn drain_load_events(events: &mut broadcast::Receiver<CdpEvent>, saw_load_event:
     }
 }
 
-async fn query_ready_state_and_href(driver: &ChromiumCdpDriver) -> Option<(String, String)> {
+async fn query_ready_state_and_metadata(
+    driver: &ChromiumCdpDriver,
+) -> Option<(String, PageReadyMetadata)> {
     let result = driver
         .client()
         .call_with_timeout(
             "Runtime.evaluate",
             json!({
-                "expression": "JSON.stringify({ readyState: document.readyState, href: window.location.href })",
+                "expression": "JSON.stringify({ readyState: document.readyState, href: window.location.href, title: document.title })",
                 "returnByValue": true,
             }),
             Duration::from_secs(2),
@@ -7790,8 +7930,12 @@ async fn query_ready_state_and_href(driver: &ChromiumCdpDriver) -> Option<(Strin
         .and_then(Value::as_str)?;
     let parsed: Value = serde_json::from_str(raw_json).ok()?;
     let ready_state = parsed.get("readyState")?.as_str()?.to_owned();
-    let href = parsed.get("href")?.as_str()?.to_owned();
-    Some((ready_state, href))
+    let url = parsed.get("href")?.as_str()?.to_owned();
+    let title = parsed
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    Some((ready_state, PageReadyMetadata { url, title }))
 }
 
 fn is_same_document_fragment(previous_url: Option<&str>, expected_url: Option<&str>) -> bool {
@@ -8384,6 +8528,12 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--blink-settings=imagesEnabled=false")
         );
+        let unique_full: HashSet<&str> = full_args.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique_full.len(),
+            full_args.len(),
+            "Full launch args must not contain duplicates: {full_args:?}"
+        );
 
         let eco_spec = build_chromium_launch_spec(
             &HandId::new("h2"),
@@ -8406,11 +8556,111 @@ mod tests {
                 "expected Eco launch args to contain `{flag}`"
             );
         }
+        for flag in HEADLESS_HYGIENE_ARGS {
+            assert!(
+                eco_args.iter().any(|arg| arg == flag),
+                "expected Eco launch args to contain headless hygiene flag `{flag}`"
+            );
+        }
         let unique_eco: HashSet<&str> = eco_args.iter().map(String::as_str).collect();
         assert_eq!(
             unique_eco.len(),
             eco_args.len(),
             "Eco launch args must not contain duplicates: {eco_args:?}"
+        );
+    }
+
+    #[test]
+    fn launch_spec_includes_lean_headless_hygiene_and_disable_features_flags() -> TestResult {
+        let full_spec = build_chromium_launch_spec(
+            &HandId::new("h-lean"),
+            PathBuf::from("/usr/bin/chromium"),
+            PathBuf::from("/tmp/p-lean"),
+            9335,
+            EngineMode::Full,
+        );
+        let full_args = full_spec.build_args_for_engine();
+        for flag in [
+            "--disable-breakpad",
+            "--disable-client-side-phishing-detection",
+            "--disable-component-extensions-with-background-pages",
+            "--disable-component-update",
+            "--disable-crash-reporter",
+            "--disable-default-apps",
+            "--disable-dev-shm-usage",
+            "--disable-hang-monitor",
+            "--disable-ipc-flooding-protection",
+            "--disable-popup-blocking",
+            "--disable-prompt-on-repost",
+            "--disable-search-engine-choice-screen",
+            "--disable-sync",
+            "--hide-scrollbars",
+            "--metrics-recording-only",
+            "--mute-audio",
+            "--no-pings",
+            "--password-store=basic",
+            "--use-mock-keychain",
+        ] {
+            assert!(
+                full_args.iter().any(|arg| arg == flag),
+                "expected Full launch args to contain `{flag}`"
+            );
+        }
+        let disabled_features = full_args
+            .iter()
+            .find_map(|arg| arg.strip_prefix("--disable-features="))
+            .ok_or("expected Full launch args to include --disable-features=...")?;
+        for feature in [
+            "Translate",
+            "BackForwardCache",
+            "SpareRendererForSitePerProcess",
+            "AcceptCHFrame",
+            "MediaRouter",
+            "OptimizationHints",
+            "WebUIReloadButton",
+            "ProcessPerSiteUpToMainFrameThreshold",
+            "IsolateSandboxedIframes",
+            "WebUIOmniboxPopup",
+            "PreloadTopChromeWebUI",
+        ] {
+            assert!(
+                disabled_features.split(',').any(|item| item == feature),
+                "expected --disable-features to include `{feature}`, got `{disabled_features}`"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn merge_initial_navigation_metadata_prefers_post_load_metadata_with_nav_fallback() {
+        let nav = NavigationResult {
+            url: "http://127.0.0.1:8080/initial".to_owned(),
+            title: "Initial Title".to_owned(),
+            ..NavigationResult::default()
+        };
+        let ready = PageReadyMetadata {
+            url: "http://127.0.0.1:8080/redirected".to_owned(),
+            title: Some("Loaded Title".to_owned()),
+        };
+        assert_eq!(
+            merge_initial_navigation_metadata("http://127.0.0.1:8080/req", nav.clone(), ready),
+            (
+                Some("http://127.0.0.1:8080/redirected".to_owned()),
+                Some("Loaded Title".to_owned()),
+            )
+        );
+
+        // When ready.title is absent (e.g. mock CDP server), preserve NavigationResult.title.
+        let ready_no_title = PageReadyMetadata {
+            url: String::new(),
+            title: None,
+        };
+        assert_eq!(
+            merge_initial_navigation_metadata("http://127.0.0.1:8080/req", nav, ready_no_title),
+            (
+                Some("http://127.0.0.1:8080/initial".to_owned()),
+                Some("Initial Title".to_owned()),
+            )
         );
     }
 
@@ -8428,6 +8678,18 @@ mod tests {
         append_linux_ci_chromium_args(&mut linux_ci, true, true);
         assert_eq!(
             linux_ci,
+            vec![
+                "--disable-dev-shm-usage",
+                "--no-sandbox",
+                "--disable-setuid-sandbox",
+            ]
+        );
+
+        // Deduplicates --disable-dev-shm-usage when already present from HEADLESS_HYGIENE_ARGS.
+        let mut prefilled = vec!["--disable-dev-shm-usage".to_owned()];
+        append_linux_ci_chromium_args(&mut prefilled, true, true);
+        assert_eq!(
+            prefilled,
             vec![
                 "--disable-dev-shm-usage",
                 "--no-sandbox",
