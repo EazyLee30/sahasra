@@ -641,6 +641,26 @@ pub enum McpTransport {
     Stdio,
 }
 
+/// Tool exposure profile for `sahasra mcp`.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpProfile {
+    /// Expose all 24 Sahasra MCP tools (default).
+    #[default]
+    Full,
+    /// Expose only the 10 core browser-Hand MCP tools for minimal context overhead.
+    Core,
+}
+
+impl McpProfile {
+    /// Returns the canonical profile identifier passed to `--profile`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Core => "core",
+        }
+    }
+}
+
 /// Target external AI coding client for `sahasra mcp print-config`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum McpClientKind {
@@ -681,6 +701,10 @@ pub struct McpArgs {
     /// Override client label propagated to Control Deck virtual cursor overlays.
     #[arg(long, value_name = "NAME")]
     pub client_name: Option<String>,
+
+    /// Tool profile (`full` exposes all 24 tools; `core` exposes the 10 browser-Hand tools).
+    #[arg(long, value_enum, default_value_t = McpProfile::Full)]
+    pub profile: McpProfile,
 
     /// Optional MCP utility subcommand (`print-config`).
     #[command(subcommand)]
@@ -2198,6 +2222,16 @@ mod tests {
                 assert_eq!(args.enclave_allow, vec!["research", "staging"]);
                 assert!(args.read_only);
                 assert_eq!(args.client_name.as_deref(), Some("codex"));
+                assert_eq!(args.profile, McpProfile::Full);
+                assert!(args.subcommand.is_none());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let mcp_core = Cli::try_parse_from(["sahasra", "mcp", "--profile", "core"]).unwrap();
+        match mcp_core.command {
+            Command::Mcp(args) => {
+                assert_eq!(args.profile, McpProfile::Core);
                 assert!(args.subcommand.is_none());
             }
             other => panic!("unexpected command: {other:?}"),

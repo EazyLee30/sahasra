@@ -2272,6 +2272,7 @@ async fn mcp_phase7_enforces_read_only_mode() {
         enclave_allow: Vec::new(),
         read_only: true,
         client_name: Some("codex".to_owned()),
+        ..McpConfig::default()
     };
 
     let responses = run_mcp_session(
@@ -2320,6 +2321,7 @@ async fn mcp_phase7_enforces_enclave_allowlist() {
         enclave_allow: vec!["research".to_owned()],
         read_only: false,
         client_name: Some("codex".to_owned()),
+        ..McpConfig::default()
     };
 
     let blocked = run_mcp_session(

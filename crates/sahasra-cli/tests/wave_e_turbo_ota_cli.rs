@@ -1020,6 +1020,7 @@ async fn mcp_wave_e_read_only_and_validation_guards() {
             enclave_allow: Vec::new(),
             read_only: true,
             client_name: Some("codex".to_owned()),
+            ..McpConfig::default()
         },
         &client,
     )

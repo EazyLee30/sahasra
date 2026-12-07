@@ -1561,6 +1561,7 @@ async fn mcp_phase456_enforces_read_only_guard() {
         enclave_allow: Vec::new(),
         read_only: true,
         client_name: Some("claude-code".to_owned()),
+        ..McpConfig::default()
     };
     let ro_resps = run_mcp_session(
         &[
@@ -1609,6 +1610,7 @@ async fn mcp_phase456_enforces_enclave_allow_guard() {
         enclave_allow: vec!["research".to_owned()],
         read_only: false,
         client_name: Some("claude-code".to_owned()),
+        ..McpConfig::default()
     };
 
     let blocked_resps = run_mcp_session(

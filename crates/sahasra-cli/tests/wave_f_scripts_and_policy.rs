@@ -1230,6 +1230,7 @@ async fn mcp_wave_f_guards_read_only_enclave_and_validation() {
             enclave_allow: Vec::new(),
             read_only: true,
             client_name: Some("codex".to_owned()),
+            ..McpConfig::default()
         },
         &client,
     )
@@ -1287,6 +1288,7 @@ async fn mcp_wave_f_guards_read_only_enclave_and_validation() {
             enclave_allow: vec!["shop".to_owned()],
             read_only: false,
             client_name: Some("codex".to_owned()),
+            ..McpConfig::default()
         },
         &client,
     )

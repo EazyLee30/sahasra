@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 
 use crate::cli::McpClientKind;
+pub use crate::cli::McpProfile;
 use crate::client::{
     ApiHttpMethod, ApiRequestSpec, ConfigReloadRequest, CreateScheduleRequestDto, DaemonClient,
     DagApproveRequest, DagRunRequest, InvokeApiHandRequest, MigrateHandRequest, OtaApplyRequest,
@@ -69,6 +70,20 @@ pub const WAVE_F_TOOL_NAMES: [&str; 2] = ["sahasra_script_run", "sahasra_script_
 /// Canonical names of the 1 Wave G Zero-Browser Recorder MCP tool.
 pub const WAVE_G_TOOL_NAMES: [&str; 1] = ["sahasra_script_record"];
 
+/// Canonical names of the 10 core browser-Hand MCP tools exposed by `--profile core`.
+pub const CORE_TOOL_NAMES: [&str; 10] = [
+    "hand_create",
+    "hand_list",
+    "hand_navigate",
+    "hand_snapshot",
+    "hand_act",
+    "hand_batch",
+    "hand_hibernate",
+    "hand_migrate",
+    "hand_request_takeover",
+    "hand_close",
+];
+
 /// Canonical names of all 24 Sahasra MCP tools
 /// (10 MVP + 4 Phase 4–6 + 5 Phase 7 + 2 Wave E + 2 Wave F + 1 Wave G).
 pub const ALL_TOOL_NAMES: [&str; 24] = [
@@ -108,12 +123,22 @@ pub struct McpConfig {
     pub read_only: bool,
     /// Optional explicit client label overriding `initialize.params.clientInfo.name`.
     pub client_name: Option<String>,
+    /// Tool exposure profile (`full` = all 24 tools; `core` = 10 browser-Hand tools).
+    pub profile: McpProfile,
 }
 
 impl McpConfig {
     /// Returns `true` if `enclave` is permitted under `--enclave-allow`.
     pub fn is_enclave_allowed(&self, enclave: &str) -> bool {
         self.enclave_allow.is_empty() || self.enclave_allow.iter().any(|allowed| allowed == enclave)
+    }
+
+    /// Returns `true` if `tool_name` is enabled under the configured [`McpProfile`].
+    pub fn is_tool_enabled(&self, tool_name: &str) -> bool {
+        match self.profile {
+            McpProfile::Full => ALL_TOOL_NAMES.contains(&tool_name),
+            McpProfile::Core => CORE_TOOL_NAMES.contains(&tool_name),
+        }
     }
 
     /// Returns `true` if the tool is strictly read-only (`docs/05` §2.2).
@@ -137,11 +162,32 @@ pub fn build_client_config_json(
     enclave_allow: &[String],
     read_only: bool,
 ) -> Value {
+    build_client_config_json_with_profile(
+        client,
+        socket,
+        enclave_allow,
+        read_only,
+        McpProfile::Full,
+    )
+}
+
+/// Builds a ready-to-paste MCP server configuration JSON object with an explicit [`McpProfile`].
+pub fn build_client_config_json_with_profile(
+    client: McpClientKind,
+    socket: Option<&Path>,
+    enclave_allow: &[String],
+    read_only: bool,
+    profile: McpProfile,
+) -> Value {
     let mut args = vec![
         "mcp".to_owned(),
         "--client-name".to_owned(),
         client.as_str().to_owned(),
     ];
+    if profile != McpProfile::Full {
+        args.push("--profile".to_owned());
+        args.push(profile.as_str().to_owned());
+    }
     if let Some(socket_path) = socket {
         args.push("--socket".to_owned());
         args.push(socket_path.display().to_string());
@@ -278,7 +324,10 @@ async fn handle_raw_frame(
     let response = match req.method.as_str() {
         "initialize" => handle_initialize(&id, &req.params, config, client),
         "ping" => jsonrpc_ok(&id, &json!({})),
-        "tools/list" => jsonrpc_ok(&id, &json!({ "tools": all_tool_definitions() })),
+        "tools/list" => jsonrpc_ok(
+            &id,
+            &json!({ "tools": tool_definitions_for_profile(config.profile) }),
+        ),
         "tools/call" => handle_tools_call(&id, &req.params, config, client).await,
         other => jsonrpc_error(&id, -32_601, &format!("Method not found: `{other}`")),
     };
@@ -335,6 +384,16 @@ async fn handle_tools_call(
     };
     if !ALL_TOOL_NAMES.contains(&tool_name) {
         return jsonrpc_error(id, -32_602, &format!("Unknown MCP tool `{tool_name}`"));
+    }
+    if !config.is_tool_enabled(tool_name) {
+        return jsonrpc_error(
+            id,
+            -32_602,
+            &format!(
+                "MCP tool `{tool_name}` is disabled in `--profile {}`; restart with `--profile full`",
+                config.profile.as_str()
+            ),
+        );
     }
 
     let args = params
@@ -594,8 +653,18 @@ async fn call_hand_navigate(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if return_snapshot {
+        let include_text = args
+            .get("include_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let snapshot = client
-            .snapshot_hand(hand_id, &SnapshotRequest::default())
+            .snapshot_hand(
+                hand_id,
+                &SnapshotRequest {
+                    include_text,
+                    ..SnapshotRequest::default()
+                },
+            )
             .await
             .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
         return Ok(json!({
@@ -639,6 +708,10 @@ async fn call_hand_snapshot(
         .get("include_text")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let include_nodes = args
+        .get("include_nodes")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
 
     let req = SnapshotRequest {
         mode,
@@ -650,7 +723,25 @@ async fn call_hand_snapshot(
         .snapshot_hand(hand_id, &req)
         .await
         .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
-    serde_json::to_value(snap).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+    if include_nodes {
+        return serde_json::to_value(snap)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
+    let mut out = json!({
+        "hand_id": snap.hand_id,
+        "rev": snap.rev,
+        "url": snap.url,
+        "title": snap.title,
+        "changed": snap.changed,
+        "mode": snap.mode,
+        "snapshot": snap.text
+    });
+    if !snap.removed_handles.is_empty()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("removed_handles".to_owned(), json!(snap.removed_handles));
+    }
+    Ok(out)
 }
 
 async fn call_hand_act(
@@ -677,6 +768,10 @@ async fn call_hand_act(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if return_diff {
+        let include_text = args
+            .get("include_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
@@ -684,7 +779,7 @@ async fn call_hand_act(
                     mode: SnapshotMode::Diff,
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
-                    include_text: false,
+                    include_text,
                 },
             )
             .await
@@ -741,6 +836,10 @@ async fn call_hand_batch(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     if return_diff {
+        let include_text = args
+            .get("include_text")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
@@ -748,7 +847,7 @@ async fn call_hand_batch(
                     mode: SnapshotMode::Diff,
                     since_rev: args.get("expected_rev").and_then(Value::as_u64),
                     max_nodes: None,
-                    include_text: false,
+                    include_text,
                 },
             )
             .await
@@ -2423,7 +2522,7 @@ fn cli_error_to_mcp(err: &CliError, hand_id: Option<&str>) -> McpToolErrorPayloa
 }
 
 fn tool_ok_result(value: &Value) -> Value {
-    let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "{}".to_owned());
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
     json!({
         "content": [
             {
@@ -2488,10 +2587,28 @@ pub fn all_tool_definitions() -> Vec<Value> {
     defs
 }
 
+/// Returns the JSON Schema definitions enabled for the selected [`McpProfile`].
+pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
+    match profile {
+        McpProfile::Full => all_tool_definitions(),
+        McpProfile::Core => {
+            let all = all_tool_definitions();
+            CORE_TOOL_NAMES
+                .iter()
+                .filter_map(|&name| {
+                    all.iter()
+                        .find(|def| def.get("name").and_then(Value::as_str) == Some(name))
+                        .cloned()
+                })
+                .collect()
+        }
+    }
+}
+
 fn wave_g_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "sahasra_script_record",
-        "description": "Start, inspect, or stop the Zero-Browser Recorder on a browser Hand to capture live HTTP/Fetch/XHR exchanges, synthesize a reusable protocol_pipeline TOML script, and optionally persist the script and Enclave Vault cookies.",
+        "description": "Record HTTP to script",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -2501,64 +2618,18 @@ fn wave_g_tool_definitions() -> Vec<Value> {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["start", "status", "stop"],
-                    "description": "Zero-Browser Recorder operation to perform (`start`, `status`, or `stop`)"
-                },
-                "hand_id": {
-                    "type": "string",
-                    "description": "Target browser Hand ID or unique Hand name"
-                },
-                "include_hosts": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional host allowlist filter for `start` (empty captures all hosts)"
-                },
-                "ignore_static_assets": {
-                    "type": "boolean",
-                    "default": true,
-                    "description": "Ignore static assets (CSS, JS, images, fonts) during `start` capture (default true)"
-                },
-                "max_entries": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Maximum captured HTTP exchanges to retain during `start`"
-                },
-                "script_name": {
-                    "type": "string",
-                    "description": "Optional script identifier name for `stop` synthesis and catalog saving"
-                },
-                "description": {
-                    "type": "string",
-                    "description": "Optional human-readable description for the synthesized protocol pipeline (`stop`)"
-                },
-                "save_script": {
-                    "type": "boolean",
-                    "default": false,
-                    "description": "Persist the synthesized protocol pipeline into sahasrad's script catalog on `stop`"
-                },
-                "save_cookies_to_vault": {
-                    "type": "boolean",
-                    "default": true,
-                    "description": "Persist captured Hand cookies into the Enclave Vault session store on `stop` (default true)"
-                },
-                "vault_session_key": {
-                    "type": "string",
-                    "description": "Optional Vault session key for captured cookies on `stop` (default `default`)"
-                },
-                "min_status": {
-                    "type": "integer",
-                    "minimum": 100,
-                    "maximum": 599,
-                    "description": "Optional minimum HTTP response status code included in synthesis on `stop`"
-                },
-                "max_status": {
-                    "type": "integer",
-                    "minimum": 100,
-                    "maximum": 599,
-                    "description": "Optional maximum HTTP response status code included in synthesis on `stop`"
-                }
+                "action": { "type": "string", "enum": ["start", "status", "stop"] },
+                "hand_id": { "type": "string" },
+                "include_hosts": { "type": "array", "items": { "type": "string" } },
+                "ignore_static_assets": { "type": "boolean", "default": true },
+                "max_entries": { "type": "integer", "minimum": 1 },
+                "script_name": { "type": "string" },
+                "description": { "type": "string" },
+                "save_script": { "type": "boolean", "default": false },
+                "save_cookies_to_vault": { "type": "boolean", "default": true },
+                "vault_session_key": { "type": "string" },
+                "min_status": { "type": "integer", "minimum": 100, "maximum": 599 },
+                "max_status": { "type": "integer", "minimum": 100, "maximum": 599 }
             },
             "required": ["action", "hand_id"]
         }
@@ -2575,7 +2646,7 @@ fn wave_f_tool_definitions() -> Vec<Value> {
 fn script_run_tool_definition() -> Value {
     json!({
         "name": "sahasra_script_run",
-        "description": "Execute a built-in/user script or inline `protocol_pipeline` in zero-browser mode with optional human payment handoff.",
+        "description": "Run zero-browser script",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -2585,50 +2656,16 @@ fn script_run_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "script_name": {
-                    "type": "string",
-                    "description": "Registered built-in or user script name to execute"
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
-                    "description": "Script runtime kind for inline execution or override"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Inline script source text for python, bun, node, or shell execution"
-                },
-                "pipeline": {
-                    "type": "object",
-                    "description": "Inline ProtocolPipelineSpec JSON object for zero-browser HTTP/TLS pipelines"
-                },
-                "enclave": {
-                    "type": "string",
-                    "default": "default",
-                    "description": "Target Enclave name for proxy routing, cookies, and policy enforcement"
-                },
-                "source_hand_id": {
-                    "type": "string",
-                    "description": "Optional existing browser Hand ID whose live cookies/session seed the script"
-                },
-                "vars": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Template and environment variables map (string keys and values)"
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional execution timeout in milliseconds"
-                },
-                "materialize_browser_on_handoff": {
-                    "type": "boolean",
-                    "description": "Whether to launch/materialize a browser Hand when human payment handoff is triggered"
-                },
-                "notify_desktop": {
-                    "type": "boolean",
-                    "description": "Whether to emit a local OS desktop notification on human handoff"
-                }
+                "script_name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["protocol_pipeline", "python", "bun", "node", "shell"] },
+                "content": { "type": "string" },
+                "pipeline": { "type": "object" },
+                "enclave": { "type": "string", "default": "default" },
+                "source_hand_id": { "type": "string" },
+                "vars": { "type": "object", "additionalProperties": { "type": "string" } },
+                "timeout_ms": { "type": "integer", "minimum": 1 },
+                "materialize_browser_on_handoff": { "type": "boolean" },
+                "notify_desktop": { "type": "boolean" }
             }
         }
     })
@@ -2637,7 +2674,7 @@ fn script_run_tool_definition() -> Value {
 fn script_manage_tool_definition() -> Value {
     json!({
         "name": "sahasra_script_manage",
-        "description": "List, inspect, save/update, or delete zero-browser protocol pipelines and local scripts managed by sahasrad.",
+        "description": "Manage saved scripts",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -2647,37 +2684,13 @@ fn script_manage_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "get", "save", "delete"],
-                    "description": "Script catalog operation to perform"
-                },
-                "name": {
-                    "type": "string",
-                    "description": "Script identifier name (required for `get`, `save`, and `delete`)"
-                },
-                "kind": {
-                    "type": "string",
-                    "enum": ["protocol_pipeline", "python", "bun", "node", "shell"],
-                    "description": "Script runtime kind (required for `save`)"
-                },
-                "description": {
-                    "type": "string",
-                    "description": "Optional human-readable description for `save`"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "Script source text for `save` (`python`, `bun`, `node`, `shell`)"
-                },
-                "pipeline": {
-                    "type": "object",
-                    "description": "ProtocolPipelineSpec JSON object for `save` (`protocol_pipeline`)"
-                },
-                "tags": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Optional categorization tags for `save`"
-                }
+                "action": { "type": "string", "enum": ["list", "get", "save", "delete"] },
+                "name": { "type": "string" },
+                "kind": { "type": "string", "enum": ["protocol_pipeline", "python", "bun", "node", "shell"] },
+                "description": { "type": "string" },
+                "content": { "type": "string" },
+                "pipeline": { "type": "object" },
+                "tags": { "type": "array", "items": { "type": "string" } }
             },
             "required": ["action"]
         }
@@ -2694,7 +2707,7 @@ fn wave_e_tool_definitions() -> Vec<Value> {
 fn system_update_tool_definition() -> Value {
     json!({
         "name": "sahasra_system_update",
-        "description": "Inspect status, check releases, stage verified binaries, apply with busy-session deferral, roll back, or inspect/update Auto-OTA policy for sahasrad.",
+        "description": "Manage daemon OTA updates",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -2706,71 +2719,23 @@ fn system_update_tool_definition() -> Value {
             "properties": {
                 "action": {
                     "type": "string",
-                    "enum": ["status", "check", "stage", "apply", "rollback", "policy_get", "policy_set"],
-                    "description": "OTA lifecycle or policy operation to execute"
+                    "enum": ["status", "check", "stage", "apply", "rollback", "policy_get", "policy_set"]
                 },
-                "channel": {
-                    "type": "string",
-                    "enum": ["stable", "beta", "nightly"],
-                    "description": "Release channel for `check` or `policy_set` (`stable`, `beta`, or `nightly`)"
-                },
-                "manifest_url": {
-                    "type": "string",
-                    "description": "Optional custom release manifest URL for `check`, `stage`, or `policy_set`"
-                },
-                "version": {
-                    "type": "string",
-                    "description": "Target release version string for `stage`"
-                },
-                "artifact_url": {
-                    "type": "string",
-                    "description": "Direct release artifact URL for `stage`"
-                },
-                "sha256": {
-                    "type": "string",
-                    "description": "Expected SHA-256 hex digest for `stage`"
-                },
-                "signature_b64": {
-                    "type": "string",
-                    "description": "Base64-encoded Ed25519 signature for `stage`"
-                },
-                "public_key_b64": {
-                    "type": "string",
-                    "description": "Optional Base64-encoded Ed25519 verifying key for `stage`"
-                },
-                "defer_while_busy": {
-                    "type": "boolean",
-                    "description": "Defer binary swap while Hands or Watchers are busy (`apply`)"
-                },
-                "force": {
-                    "type": "boolean",
-                    "description": "Force immediate swap even when busy sessions exist (`apply`)"
-                },
-                "dry_run": {
-                    "type": "boolean",
-                    "description": "Validate staged artifact and checkpoints without swapping (`apply`)"
-                },
-                "enabled": {
-                    "type": "boolean",
-                    "description": "Enable or disable automatic background OTA checks (`policy_set`)"
-                },
-                "check_interval_secs": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Background Auto-OTA check interval in seconds (`policy_set`)"
-                },
-                "auto_stage": {
-                    "type": "boolean",
-                    "description": "Automatically download and stage verified updates (`policy_set`)"
-                },
-                "auto_apply_when_idle": {
-                    "type": "boolean",
-                    "description": "Automatically apply staged updates once idle (`policy_set`)"
-                },
-                "require_ed25519_signature": {
-                    "type": "boolean",
-                    "description": "Require valid Ed25519 signature verification (`policy_set`)"
-                }
+                "channel": { "type": "string", "enum": ["stable", "beta", "nightly"] },
+                "manifest_url": { "type": "string" },
+                "version": { "type": "string" },
+                "artifact_url": { "type": "string" },
+                "sha256": { "type": "string" },
+                "signature_b64": { "type": "string" },
+                "public_key_b64": { "type": "string" },
+                "defer_while_busy": { "type": "boolean" },
+                "force": { "type": "boolean" },
+                "dry_run": { "type": "boolean" },
+                "enabled": { "type": "boolean" },
+                "check_interval_secs": { "type": "integer", "minimum": 1 },
+                "auto_stage": { "type": "boolean" },
+                "auto_apply_when_idle": { "type": "boolean" },
+                "require_ed25519_signature": { "type": "boolean" }
             },
             "required": ["action"]
         }
@@ -2780,7 +2745,7 @@ fn system_update_tool_definition() -> Value {
 fn system_reload_tool_definition() -> Value {
     json!({
         "name": "sahasra_system_reload",
-        "description": "Hot-reload sahasrad runtime config, Enclave profiles, and scripts without disrupting active Hands.",
+        "description": "Hot-reload daemon config",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": false,
@@ -2790,14 +2755,8 @@ fn system_reload_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "config_path": {
-                    "type": "string",
-                    "description": "Optional path to config.toml to hot-reload"
-                },
-                "enclaves_dir": {
-                    "type": "string",
-                    "description": "Optional directory of Enclave .toml profiles to hot-reload"
-                }
+                "config_path": { "type": "string" },
+                "enclaves_dir": { "type": "string" }
             }
         }
     })
@@ -2807,7 +2766,7 @@ fn phase7_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "sahasra_engines_matrix",
-            "description": "Inspect the host browser engine capability matrix (built-in engines, discovered binaries, licenses, and takeover support).",
+            "description": "List browser engines",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -2821,7 +2780,7 @@ fn phase7_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "sahasra_audit_export",
-            "description": "Export hash-chained compliance audit logs in JSONL or CSV format with optional Enclave and row-limit filters.",
+            "description": "Export audit logs",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -2831,28 +2790,16 @@ fn phase7_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "format": {
-                        "type": "string",
-                        "enum": ["jsonl", "csv"],
-                        "default": "jsonl",
-                        "description": "Export serialization format (`jsonl` or `csv`)"
-                    },
-                    "enclave": {
-                        "type": "string",
-                        "description": "Optional Enclave name filter"
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "description": "Optional maximum number of audit entries to return"
-                    }
+                    "format": { "type": "string", "enum": ["jsonl", "csv"], "default": "jsonl" },
+                    "enclave": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1 }
                 }
             }
         }),
         api_invoke_tool_definition(),
         json!({
             "name": "sahasra_fleet_status",
-            "description": "Query registered Cloud Hybrid fleet nodes, capacity headroom, and node health.",
+            "description": "Query fleet node status",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -2871,7 +2818,7 @@ fn phase7_tool_definitions() -> Vec<Value> {
 fn api_invoke_tool_definition() -> Value {
     json!({
         "name": "sahasra_api_invoke",
-        "description": "Invoke an Enclave-governed REST or GraphQL API Hand request through sahasrad.",
+        "description": "Invoke Enclave HTTP/GraphQL",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -2881,50 +2828,20 @@ fn api_invoke_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "enclave": {
-                    "type": "string",
-                    "default": "default",
-                    "description": "Target Enclave name"
-                },
-                "hand_id": {
-                    "type": "string",
-                    "description": "Optional API Hand identifier"
-                },
+                "enclave": { "type": "string", "default": "default" },
+                "hand_id": { "type": "string" },
                 "method": {
                     "type": "string",
                     "enum": ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"],
-                    "default": "GET",
-                    "description": "HTTP request method"
+                    "default": "GET"
                 },
-                "url": {
-                    "type": "string",
-                    "description": "Target HTTP/HTTPS endpoint URL"
-                },
-                "headers": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Optional HTTP headers map (string keys and values)"
-                },
-                "body": {
-                    "description": "Optional JSON request body payload"
-                },
-                "graphql_query": {
-                    "type": "string",
-                    "description": "Optional GraphQL query document"
-                },
-                "graphql_variables": {
-                    "description": "Optional GraphQL variables JSON value"
-                },
-                "timeout_ms": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional request timeout in milliseconds"
-                },
-                "max_response_bytes": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Optional response body byte limit"
-                }
+                "url": { "type": "string" },
+                "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                "body": { "description": "JSON body" },
+                "graphql_query": { "type": "string" },
+                "graphql_variables": { "description": "GraphQL vars" },
+                "timeout_ms": { "type": "integer", "minimum": 1 },
+                "max_response_bytes": { "type": "integer", "minimum": 1 }
             },
             "required": ["url"]
         }
@@ -2934,7 +2851,7 @@ fn api_invoke_tool_definition() -> Value {
 fn schedule_watch_tool_definition() -> Value {
     json!({
         "name": "sahasra_schedule_watch",
-        "description": "Start a scheduled countdown, turbo browser, or hybrid protocol watch-and-order task that halts at CAPTCHA/verification or checkout and hands off via zero-restart Takeover for human payment.",
+        "description": "Schedule watch-and-order task",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -2944,82 +2861,54 @@ fn schedule_watch_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": { "type": "string", "description": "Human-readable task label" },
-                "url": { "type": "string", "description": "Target product/order page URL" },
-                "enclave": { "type": "string", "description": "Target Enclave name (default `default`)" },
-                "hand_id": { "type": "string", "description": "Optional pre-logged-in Hand ID to reuse" },
-                "run_at": { "type": "string", "description": "Optional RFC 3339 launch timestamp for countdown trigger" },
-                "prewarm_secs": { "type": "integer", "minimum": 0, "description": "Seconds before `run_at` to pre-warm Full Chromium" },
-                "interval_ms": { "type": "integer", "minimum": 500, "description": "Polling interval in milliseconds (>= 500)" },
-                "max_attempts": { "type": "integer", "minimum": 1, "description": "Optional maximum poll attempts" },
-                "until_text": { "type": "string", "description": "Trigger when page contains this text" },
-                "until_absent": { "type": "string", "description": "Trigger when page no longer contains this text" },
-                "clicks": {
-                    "type": "array",
-                    "items": { "type": "string" },
-                    "description": "Ordered pre-payment button/link texts to click before pausing for human payment"
-                },
-                "notify_desktop": { "type": "boolean", "description": "Send OS desktop notification on human handoff (default true)" },
+                "name": { "type": "string" },
+                "url": { "type": "string" },
+                "enclave": { "type": "string" },
+                "hand_id": { "type": "string" },
+                "run_at": { "type": "string" },
+                "prewarm_secs": { "type": "integer", "minimum": 0 },
+                "interval_ms": { "type": "integer", "minimum": 500 },
+                "max_attempts": { "type": "integer", "minimum": 1 },
+                "until_text": { "type": "string" },
+                "until_absent": { "type": "string" },
+                "clicks": { "type": "array", "items": { "type": "string" } },
+                "notify_desktop": { "type": "boolean" },
                 "execution_profile": {
                     "type": "string",
                     "enum": ["standard_browser", "turbo_browser", "hybrid_protocol", "script_pipeline"],
-                    "default": "standard_browser",
-                    "description": "Execution profile (`standard_browser`, `turbo_browser`, `hybrid_protocol`, or `script_pipeline`)"
+                    "default": "standard_browser"
                 },
-                "calibrate_server_clock": {
-                    "type": "boolean",
-                    "description": "Calibrate target server HTTP Date clock offset ahead of trigger dispatch"
-                },
+                "calibrate_server_clock": { "type": "boolean" },
                 "protocol_probe": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "Lightweight HTTP/JSON availability probe endpoint URL" },
-                        "method": { "type": "string", "description": "Optional HTTP method (default GET)" },
-                        "headers": {
-                            "type": "object",
-                            "additionalProperties": { "type": "string" },
-                            "description": "Optional probe HTTP headers"
-                        },
-                        "match_json_path": { "type": "string", "description": "Optional dot-delimited JSON path to evaluate" },
-                        "match_contains": { "type": "string", "description": "Match when response contains this substring" },
-                        "absent_contains": { "type": "string", "description": "Match when response omits this substring" },
-                        "respect_etag": { "type": "boolean", "description": "Honor ETag / If-None-Match caching during polling" }
+                        "url": { "type": "string" },
+                        "method": { "type": "string" },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "match_json_path": { "type": "string" },
+                        "match_contains": { "type": "string" },
+                        "absent_contains": { "type": "string" },
+                        "respect_etag": { "type": "boolean" }
                     },
-                    "required": ["url"],
-                    "description": "Optional protocol-level availability probe for `hybrid_protocol` watches"
+                    "required": ["url"]
                 },
                 "protocol_action": {
                     "type": "object",
                     "properties": {
-                        "url": { "type": "string", "description": "Protocol action endpoint URL executed when trigger matches" },
-                        "method": { "type": "string", "description": "Optional HTTP method (default POST)" },
-                        "headers": {
-                            "type": "object",
-                            "additionalProperties": { "type": "string" },
-                            "description": "Optional action HTTP headers"
-                        },
-                        "body": { "type": "string", "description": "Optional raw request body payload" },
-                        "extract_checkout_url_json_path": { "type": "string", "description": "Optional dot-delimited JSON path extracting checkout URL" },
-                        "extract_order_id_json_path": { "type": "string", "description": "Optional dot-delimited JSON path extracting order ID" },
-                        "expected_status_min": { "type": "integer", "minimum": 100, "maximum": 599, "description": "Optional minimum expected HTTP status code" },
-                        "expected_status_max": { "type": "integer", "minimum": 100, "maximum": 599, "description": "Optional maximum expected HTTP status code" }
+                        "url": { "type": "string" },
+                        "method": { "type": "string" },
+                        "headers": { "type": "object", "additionalProperties": { "type": "string" } },
+                        "body": { "type": "string" },
+                        "extract_checkout_url_json_path": { "type": "string" },
+                        "extract_order_id_json_path": { "type": "string" },
+                        "expected_status_min": { "type": "integer", "minimum": 100, "maximum": 599 },
+                        "expected_status_max": { "type": "integer", "minimum": 100, "maximum": 599 }
                     },
-                    "required": ["url"],
-                    "description": "Optional protocol-level pre-payment action for `hybrid_protocol` watches"
+                    "required": ["url"]
                 },
-                "script_name": {
-                    "type": "string",
-                    "description": "Optional registered script name executed for `script_pipeline` watches"
-                },
-                "script_pipeline": {
-                    "type": "object",
-                    "description": "Optional inline ProtocolPipelineSpec JSON object executed for `script_pipeline` watches"
-                },
-                "script_vars": {
-                    "type": "object",
-                    "additionalProperties": { "type": "string" },
-                    "description": "Optional template variables map passed to the script or pipeline"
-                }
+                "script_name": { "type": "string" },
+                "script_pipeline": { "type": "object" },
+                "script_vars": { "type": "object", "additionalProperties": { "type": "string" } }
             },
             "required": ["url"]
         }
@@ -3030,7 +2919,7 @@ fn phase456_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_hibernate",
-            "description": "Save a Session Resume checkpoint and hibernate an active Hand to reclaim memory.",
+            "description": "Checkpoint & hibernate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3040,15 +2929,15 @@ fn phase456_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
-                    "reason": { "type": "string", "description": "Optional human-readable hibernation reason recorded in audit logs" }
+                    "hand_id": { "type": "string" },
+                    "reason": { "type": "string" }
                 },
                 "required": ["hand_id"]
             }
         }),
         json!({
             "name": "hand_migrate",
-            "description": "Live-migrate a Hand between browser engine modes (`eco` / `full`) while preserving session state.",
+            "description": "Migrate Hand eco/full",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3058,19 +2947,19 @@ fn phase456_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
-                    "to": { "type": "string", "enum": ["eco", "full"], "description": "Target engine mode (`eco` or `full`)" },
-                    "target_mode": { "type": "string", "enum": ["eco", "full"], "description": "Alias for `to`" },
-                    "engine": { "type": "string", "description": "Optional target browser engine driver (chromium, obscura, moli, lightpanda, camoufox)" },
-                    "target_engine": { "type": "string", "description": "Alias for `engine`" },
-                    "reason": { "type": "string", "description": "Optional human-readable migration reason recorded in audit logs" }
+                    "hand_id": { "type": "string" },
+                    "to": { "type": "string", "enum": ["eco", "full"] },
+                    "target_mode": { "type": "string", "enum": ["eco", "full"] },
+                    "engine": { "type": "string" },
+                    "target_engine": { "type": "string" },
+                    "reason": { "type": "string" }
                 },
                 "required": ["hand_id", "to"]
             }
         }),
         json!({
             "name": "dag_run",
-            "description": "Submit a petgraph hybrid Browser + CLI DAG workflow run for bounded parallel execution.",
+            "description": "Run browser+CLI DAG",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3080,22 +2969,17 @@ fn phase456_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "default": "mcp-dag", "description": "Human-readable workflow run name" },
-                    "enclave": { "type": "string", "default": "default", "description": "Default Enclave name for workflow nodes" },
-                    "max_parallel": { "type": "integer", "minimum": 1, "description": "Maximum concurrently executing DAG nodes" },
-                    "nodes": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": { "type": "object" },
-                        "description": "Ordered DAG node specifications"
-                    }
+                    "name": { "type": "string", "default": "mcp-dag" },
+                    "enclave": { "type": "string", "default": "default" },
+                    "max_parallel": { "type": "integer", "minimum": 1 },
+                    "nodes": { "type": "array", "minItems": 1, "items": { "type": "object" } }
                 },
                 "required": ["nodes"]
             }
         }),
         json!({
             "name": "dag_approve",
-            "description": "Approve or reject a paused human-in-the-loop gate node in a DAG workflow run.",
+            "description": "Approve/reject DAG gate",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3105,11 +2989,11 @@ fn phase456_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "run_id": { "type": "string", "description": "Target DAG workflow run identifier" },
-                    "node_id": { "type": "string", "description": "Target pending gate node identifier" },
-                    "node": { "type": "string", "description": "Alias for `node_id`" },
-                    "approved": { "type": "boolean", "default": true, "description": "Whether to approve (true) or reject (false) the gate node" },
-                    "note": { "type": "string", "description": "Optional approval or rejection note recorded in audit logs" }
+                    "run_id": { "type": "string" },
+                    "node_id": { "type": "string" },
+                    "node": { "type": "string" },
+                    "approved": { "type": "boolean", "default": true },
+                    "note": { "type": "string" }
                 },
                 "required": ["run_id", "node_id"]
             }
@@ -3121,7 +3005,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_create",
-            "description": "Create and launch a new managed Browser Hand (`full` Chromium CDP engine or `eco` built-in Rust HTTP / external Eco CDP engine).",
+            "description": "Create browser Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3131,23 +3015,18 @@ fn hand_core_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "description": "Human-readable Hand name" },
-                    "enclave": { "type": "string", "default": "default", "description": "Isolated Enclave name" },
-                    "engine": {
-                        "type": "string",
-                        "enum": ["full", "eco"],
-                        "default": "full",
-                        "description": "Browser engine mode (`full` Chromium CDP or `eco` built-in Rust HTTP / external Eco CDP engine)"
-                    },
+                    "name": { "type": "string" },
+                    "enclave": { "type": "string", "default": "default" },
+                    "engine": { "type": "string", "enum": ["full", "eco"], "default": "full" },
                     "interaction": { "type": "string", "enum": ["headless", "observe"], "default": "headless" },
-                    "url": { "type": "string", "description": "Optional initial URL to open" }
+                    "url": { "type": "string" }
                 },
                 "required": ["name"]
             }
         }),
         json!({
             "name": "hand_list",
-            "description": "List all Agent-visible Hands with runtime state, URL, RSS memory, and global RAM budget.",
+            "description": "List Hands and RAM",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3157,15 +3036,15 @@ fn hand_core_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "state_filter": { "type": "string", "description": "Filter by Hand state (running, paused, hibernated, ...)" },
-                    "enclave": { "type": "string", "description": "Filter by Enclave name" },
+                    "state_filter": { "type": "string" },
+                    "enclave": { "type": "string" },
                     "include_hibernated": { "type": "boolean", "default": true }
                 }
             }
         }),
         json!({
             "name": "hand_navigate",
-            "description": "Navigate a Hand to a URL or perform browser history navigation (goto, back, forward, reload).",
+            "description": "Navigate Hand URL/history",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3175,17 +3054,18 @@ fn hand_core_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "hand_id": { "type": "string" },
                     "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "default": "goto" },
-                    "url": { "type": "string", "description": "Target URL (required when action=goto)" },
-                    "return_snapshot": { "type": "boolean", "default": false }
+                    "url": { "type": "string" },
+                    "return_snapshot": { "type": "boolean", "default": false },
+                    "include_text": { "type": "boolean", "default": false }
                 },
                 "required": ["hand_id"]
             }
         }),
         json!({
             "name": "hand_snapshot",
-            "description": "Capture a compact pruned AXTree snapshot or incremental Delta Diff with @hN:eM handles (keeps interactive controls and semantic landmarks by default; set `include_text: true` to include visible paragraph text).",
+            "description": "Capture AXTree snapshot/diff",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3195,14 +3075,15 @@ fn hand_core_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "hand_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["full", "diff"], "default": "full" },
                     "since_rev": { "type": "integer", "minimum": 0 },
                     "max_nodes": { "type": "integer", "minimum": 1 },
-                    "include_text": {
+                    "include_text": { "type": "boolean", "default": false },
+                    "include_nodes": {
                         "type": "boolean",
                         "default": false,
-                        "description": "Include visible non-redundant paragraph/text nodes (e.g. `<p>`, `blockquote`) in addition to interactive controls and semantic landmarks"
+                        "description": "Include structured nodes[] JSON array"
                     }
                 },
                 "required": ["hand_id"]
@@ -3215,7 +3096,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Execute a single atomic interaction on a compact element handle (click, type, fill, key, wait, eval).",
+        "description": "Act on @hN:eM handle",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3225,17 +3106,18 @@ fn hand_act_tool_definition() -> Value {
         "inputSchema": {
             "type": "object",
             "properties": {
-                "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                "hand_id": { "type": "string" },
                 "action": { "type": "string", "enum": ["click", "type", "fill", "key", "press", "wait", "eval", "navigate"] },
-                "ref": { "type": "string", "description": "Compact element handle such as @h1:e5" },
-                "text": { "type": "string", "description": "Text to type or fill" },
-                "value": { "type": "string", "description": "Alias for text" },
+                "ref": { "type": "string" },
+                "text": { "type": "string" },
+                "value": { "type": "string" },
                 "submit": { "type": "boolean", "default": false },
-                "key": { "type": "string", "description": "Keyboard key name (e.g. Enter)" },
-                "ms": { "type": "integer", "minimum": 0, "description": "Wait duration in milliseconds" },
-                "expression": { "type": "string", "description": "JavaScript expression for eval" },
+                "key": { "type": "string" },
+                "ms": { "type": "integer", "minimum": 0 },
+                "expression": { "type": "string" },
                 "expected_rev": { "type": "integer", "minimum": 0 },
-                "return_diff": { "type": "boolean", "default": false }
+                "return_diff": { "type": "boolean", "default": false },
+                "include_text": { "type": "boolean", "default": false }
             },
             "required": ["hand_id", "action"]
         }
@@ -3246,7 +3128,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Execute a sequence of atomic actions locally in one round trip and optionally return a Delta Diff.",
+            "description": "Batch actions in one RTT",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3256,15 +3138,11 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "hand_id": { "type": "string" },
                     "expected_rev": { "type": "integer", "minimum": 0 },
                     "return_diff": { "type": "boolean", "default": false },
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "items": { "type": "object" },
-                        "description": "Ordered list of atomic action objects"
-                    }
+                    "include_text": { "type": "boolean", "default": false },
+                    "steps": { "type": "array", "minItems": 1, "items": { "type": "object" } }
                 },
                 "required": ["hand_id", "steps"]
             }
@@ -3272,7 +3150,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         swarm_run_tool_definition(),
         json!({
             "name": "swarm_status",
-            "description": "Query progress, per-task states, and aggregated outputs for a Swarm run.",
+            "description": "Query Swarm status",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3282,7 +3160,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "swarm_id": { "type": "string", "description": "Swarm run identifier" },
+                    "swarm_id": { "type": "string" },
                     "include_results": { "type": "boolean", "default": true }
                 },
                 "required": ["swarm_id"]
@@ -3290,7 +3168,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_request_takeover",
-            "description": "Pause Agent writes and request Zero-restart human Takeover on a Hand (MFA, login, payment, approval).",
+            "description": "Request human Takeover",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3300,8 +3178,8 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
-                    "reason": { "type": "string", "description": "Human-readable explanation for the takeover banner" },
+                    "hand_id": { "type": "string" },
+                    "reason": { "type": "string" },
                     "category": { "type": "string", "enum": ["auth", "captcha", "payment", "approval", "other"] }
                 },
                 "required": ["hand_id"]
@@ -3309,7 +3187,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_close",
-            "description": "Close a Hand to release resources, or hibernate it with a Session Resume checkpoint.",
+            "description": "Close or hibernate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3319,7 +3197,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "hand_id": { "type": "string", "description": "Target Hand ID or name" },
+                    "hand_id": { "type": "string" },
                     "mode": { "type": "string", "enum": ["close", "hibernate"], "default": "close" }
                 },
                 "required": ["hand_id"]
@@ -3331,7 +3209,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
 fn swarm_run_tool_definition() -> Value {
     json!({
         "name": "swarm_run",
-        "description": "Submit a bounded parallel Swarm scatter-gather batch of browser tasks.",
+        "description": "Run parallel task swarm",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,

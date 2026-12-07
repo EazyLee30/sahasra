@@ -18,8 +18,9 @@ use sahasra_cli::error::{
     EXIT_LICENSE_REQUIRED, EXIT_NOT_FOUND, EXIT_OK, EXIT_POLICY_OR_TAKEOVER, EXIT_USAGE_OR_CONFIG,
 };
 use sahasra_cli::mcp::{
-    ALL_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, PHASE7_TOOL_NAMES,
-    PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES, WAVE_G_TOOL_NAMES, serve_io,
+    ALL_TOOL_NAMES, CORE_TOOL_NAMES, MCP_PROTOCOL_VERSION, MVP_TOOL_NAMES, McpConfig, McpProfile,
+    PHASE7_TOOL_NAMES, PHASE456_TOOL_NAMES, WAVE_E_TOOL_NAMES, WAVE_F_TOOL_NAMES,
+    WAVE_G_TOOL_NAMES, all_tool_definitions, serve_io, tool_definitions_for_profile,
 };
 use sahasra_cli::output::{OutputConfig, format_error};
 use sahasra_cli::top::TopSnapshot;
@@ -483,7 +484,11 @@ fn handle_hand_subroute(
                     value: None,
                     focusable: true,
                 }],
-                removed_handles: Vec::new(),
+                removed_handles: if req.mode == SnapshotMode::Diff {
+                    vec![format!("@{}:e0", hand.hand_id)]
+                } else {
+                    Vec::new()
+                },
                 text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
             };
             ok_json(200, &snap)
@@ -1097,6 +1102,7 @@ async fn mcp_bridge_enforces_read_only_mode() {
         enclave_allow: Vec::new(),
         read_only: true,
         client_name: Some("codex".to_owned()),
+        ..McpConfig::default()
     };
     let ro_resps = run_mcp_session(
         &[
@@ -1158,6 +1164,7 @@ async fn mcp_bridge_enforces_enclave_allowlist() {
         enclave_allow: vec!["research".to_owned()],
         read_only: false,
         client_name: Some("codex".to_owned()),
+        ..McpConfig::default()
     };
     let allow_resps = run_mcp_session(
         &[
@@ -1434,6 +1441,310 @@ async fn mcp_tools_declare_all_four_boolean_annotations() {
                 "idempotentHint": idem,
                 "openWorldHint": open
             })
+        );
+    }
+}
+
+#[tokio::test]
+async fn mcp_hand_snapshot_default_lean_vs_include_nodes_and_compact_wire() {
+    let server = MockUdsServer::start("mcpleansnap");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "lean-hand", "default");
+    let client = server.client();
+
+    let resps = run_mcp_session(
+        &[
+            mcp_call(1, "hand_snapshot", &json!({ "hand_id": "h1" })),
+            mcp_call(
+                2,
+                "hand_snapshot",
+                &json!({ "hand_id": "h1", "mode": "diff", "since_rev": 0 }),
+            ),
+            mcp_call(
+                3,
+                "hand_snapshot",
+                &json!({ "hand_id": "h1", "include_nodes": true }),
+            ),
+        ],
+        McpConfig::default(),
+        &client,
+    )
+    .await;
+
+    assert_eq!(resps.len(), 3);
+
+    // 1. Default hand_snapshot: compact JSON, lean payload with `snapshot`, no `nodes`, no empty `removed_handles`
+    assert_eq!(resps[0]["result"]["isError"], false);
+    let raw_default = resps[0]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !raw_default.contains("\n  "),
+        "MCP tool_ok_result must emit compact JSON without pretty-print indentation: {raw_default}"
+    );
+    let lean: Value = serde_json::from_str(raw_default).unwrap();
+    assert_eq!(lean["hand_id"], "h1");
+    assert_eq!(lean["rev"], 1);
+    assert_eq!(lean["url"], "https://example.com");
+    assert_eq!(lean["title"], "Example Domain");
+    assert_eq!(lean["changed"], true);
+    assert_eq!(lean["mode"], "full");
+    assert_eq!(lean["snapshot"], "@h1:e1 button \"Submit\"");
+    assert!(
+        lean.get("nodes").is_none(),
+        "default hand_snapshot must omit `nodes`: {lean}"
+    );
+    assert!(
+        lean.get("removed_handles").is_none(),
+        "empty `removed_handles` must be omitted: {lean}"
+    );
+
+    // 2. Diff snapshot with non-empty removed_handles includes `removed_handles` while omitting `nodes`
+    assert_eq!(resps[1]["result"]["isError"], false);
+    let diff_lean: Value =
+        serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(diff_lean["mode"], "diff");
+    assert_eq!(diff_lean["removed_handles"], json!(["@h1:e0"]));
+    assert!(diff_lean.get("nodes").is_none());
+
+    // 3. Explicit include_nodes: true returns full SnapshotResponse including `nodes[]`
+    assert_eq!(resps[2]["result"]["isError"], false);
+    let raw_full = resps[2]["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!raw_full.contains("\n  "));
+    let full: Value = serde_json::from_str(raw_full).unwrap();
+    let nodes = full["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["handle"], "@h1:e1");
+    assert_eq!(nodes[0]["role"], "button");
+    assert_eq!(nodes[0]["name"], "Submit");
+    assert_eq!(full["text"], "@h1:e1 button \"Submit\"");
+}
+
+#[tokio::test]
+async fn mcp_navigate_act_and_batch_propagate_include_text() {
+    let server = MockUdsServer::start("mcpinctxt");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "text-hand", "default");
+    let client = server.client();
+
+    let frames = [
+        mcp_call(
+            1,
+            "hand_navigate",
+            &json!({ "hand_id": "h1", "url": "https://a.example", "return_snapshot": true, "include_text": true }),
+        ),
+        mcp_call(
+            2,
+            "hand_navigate",
+            &json!({ "hand_id": "h1", "url": "https://b.example", "return_snapshot": true }),
+        ),
+        mcp_call(
+            3,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "click", "ref": "@h1:e1", "return_diff": true, "include_text": true }),
+        ),
+        mcp_call(
+            4,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "click", "ref": "@h1:e1", "return_diff": true }),
+        ),
+        mcp_call(
+            5,
+            "hand_batch",
+            &json!({
+                "hand_id": "h1",
+                "steps": [{ "action": "fill", "ref": "@h1:e1", "value": "hello" }, { "action": "click", "ref": "@h1:e1" }],
+                "return_diff": true,
+                "include_text": true
+            }),
+        ),
+        mcp_call(
+            6,
+            "hand_batch",
+            &json!({ "hand_id": "h1", "steps": [{ "action": "click", "ref": "@h1:e1" }], "return_diff": true }),
+        ),
+    ];
+    let resps = run_mcp_session(&frames, McpConfig::default(), &client).await;
+
+    assert_eq!(resps.len(), 6);
+    for resp in &resps {
+        assert_eq!(
+            resp["result"]["isError"], false,
+            "unexpected tool error: {resp}"
+        );
+    }
+
+    let recorded = server.state.lock().await;
+    let snap_reqs: Vec<SnapshotRequest> = recorded
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
+        .map(|r| serde_json::from_str::<SnapshotRequest>(&r.body).unwrap())
+        .collect();
+    assert_eq!(snap_reqs.len(), 6);
+    assert_eq!(
+        snap_reqs.iter().map(|r| r.include_text).collect::<Vec<_>>(),
+        vec![true, false, true, false, true, false]
+    );
+    assert_eq!(
+        snap_reqs.iter().map(|r| r.mode).collect::<Vec<_>>(),
+        vec![
+            SnapshotMode::Full,
+            SnapshotMode::Full,
+            SnapshotMode::Diff,
+            SnapshotMode::Diff,
+            SnapshotMode::Diff,
+            SnapshotMode::Diff,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn mcp_profile_core_lists_10_tools_and_rejects_non_core_calls() {
+    let server = MockUdsServer::start("mcpcore");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "core-hand", "default");
+    let client = server.client();
+
+    let core_cfg = McpConfig {
+        profile: McpProfile::Core,
+        ..McpConfig::default()
+    };
+    let resps = run_mcp_session(
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }),
+            mcp_call(2, "hand_snapshot", &json!({ "hand_id": "h1" })),
+            mcp_call(3, "hand_hibernate", &json!({ "hand_id": "h1" })),
+            mcp_call(
+                4,
+                "swarm_run",
+                &json!({ "tasks": [{ "id": "t1", "url": "https://example.com" }] }),
+            ),
+            mcp_call(5, "dag_run", &json!({ "nodes": [{ "id": "n1" }] })),
+            mcp_call(6, "sahasra_script_run", &json!({ "script_name": "demo" })),
+        ],
+        core_cfg,
+        &client,
+    )
+    .await;
+
+    assert_eq!(resps.len(), 6);
+    let tools = resps[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 10);
+    let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(names, CORE_TOOL_NAMES);
+
+    assert_eq!(resps[1]["result"]["isError"], false);
+    assert_eq!(resps[2]["result"]["isError"], false);
+
+    for blocked in &resps[3..6] {
+        assert_eq!(blocked["error"]["code"], -32_602);
+        assert!(
+            blocked["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("--profile core")
+        );
+    }
+
+    // Only the 2 core tool calls reached the mock daemon (snapshot + hibernate)
+    let recorded = server.state.lock().await;
+    assert_eq!(recorded.requests.len(), 2);
+
+    // Verify `sahasra mcp --profile core print-config` propagates `--profile core`
+    let print_cfg_cli = Cli::try_parse_from([
+        "sahasra",
+        "mcp",
+        "--profile",
+        "core",
+        "print-config",
+        "--client",
+        "claude-code",
+    ])
+    .unwrap();
+    let cfg_res = sahasra_cli::execute(print_cfg_cli, OutputConfig::new(false, false, true))
+        .await
+        .unwrap();
+    let cfg_val: Value = serde_json::from_str(&cfg_res.stdout).unwrap();
+    assert_eq!(
+        cfg_val["mcpServers"]["sahasra"]["args"],
+        json!(["mcp", "--client-name", "claude-code", "--profile", "core"])
+    );
+}
+
+#[test]
+fn mcp_schema_byte_budgets_and_m8ven_annotations_compliance() {
+    let full = all_tool_definitions();
+    assert_eq!(full.len(), 24);
+    assert_eq!(tool_definitions_for_profile(McpProfile::Full), full);
+
+    let full_json = serde_json::to_string(&full).unwrap();
+    assert!(
+        full_json.len() < 13_000,
+        "full (24-tool) MCP schema serialized size {} bytes must be < 13,000",
+        full_json.len()
+    );
+
+    let core = tool_definitions_for_profile(McpProfile::Core);
+    assert_eq!(core.len(), 10);
+    let core_names: Vec<&str> = core.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(core_names, CORE_TOOL_NAMES);
+
+    let core_json = serde_json::to_string(&core).unwrap();
+    assert!(
+        core_json.len() < 5_500,
+        "core (10-tool) MCP schema serialized size {} bytes must be < 5,500",
+        core_json.len()
+    );
+
+    for tool in &full {
+        let name = tool["name"].as_str().unwrap();
+        assert!(
+            !tool["description"].as_str().unwrap_or("").trim().is_empty(),
+            "tool `{name}` must have a non-empty description"
+        );
+        assert_eq!(tool["inputSchema"]["type"], "object");
+        let ann = tool["annotations"].as_object().unwrap();
+        for key in [
+            "readOnlyHint",
+            "destructiveHint",
+            "idempotentHint",
+            "openWorldHint",
+        ] {
+            assert!(
+                ann.get(key).and_then(Value::as_bool).is_some(),
+                "tool `{name}` missing explicit boolean annotation `{key}`"
+            );
+        }
+    }
+
+    let find_tool = |name: &str| {
+        full.iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool `{name}`"))
+    };
+    let snap_props = &find_tool("hand_snapshot")["inputSchema"]["properties"];
+    assert_eq!(snap_props["include_nodes"]["type"], "boolean");
+    assert_eq!(snap_props["include_nodes"]["default"], false);
+    assert_eq!(snap_props["include_text"]["type"], "boolean");
+    assert_eq!(snap_props["include_text"]["default"], false);
+
+    for name in ["hand_navigate", "hand_act", "hand_batch"] {
+        let props = &find_tool(name)["inputSchema"]["properties"];
+        assert_eq!(
+            props["include_text"]["type"], "boolean",
+            "`{name}` must declare boolean `include_text`"
+        );
+        assert_eq!(
+            props["include_text"]["default"], false,
+            "`{name}.include_text` must default to false"
         );
     }
 }

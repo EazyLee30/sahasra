@@ -457,11 +457,12 @@ async fn execute_mcp(
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     if let Some(McpSubcommand::PrintConfig(cfg_args)) = args.subcommand {
-        let config_json = mcp::build_client_config_json(
+        let config_json = mcp::build_client_config_json_with_profile(
             cfg_args.client,
             socket,
             &args.enclave_allow,
             args.read_only,
+            args.profile,
         );
         let rendered = if out_cfg.json {
             output::format_success(out_cfg, &config_json, |_| String::new())
@@ -479,6 +480,7 @@ async fn execute_mcp(
         enclave_allow: args.enclave_allow,
         read_only: args.read_only,
         client_name: args.client_name,
+        profile: args.profile,
     };
     mcp::run_stdio(mcp_cfg, &client).await?;
     Ok(CommandOutcome::silent_ok())
