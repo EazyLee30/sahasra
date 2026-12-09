@@ -11,7 +11,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { buildSahasraMcpArgs, ensureSahasraBinary } from '../lib/launcher.mjs';
+import {
+  buildSahasraMcpArgs,
+  detectLauncherMetaFlag,
+  ensureSahasraBinary,
+} from '../lib/launcher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -21,8 +25,9 @@ const pkg = JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
 const userArgs = process.argv.slice(2);
 
 const binaryVersion = pkg.sahasraVersion || pkg.version;
+const metaFlag = detectLauncherMetaFlag(userArgs);
 
-if (userArgs.includes('--help') || userArgs.includes('-h')) {
+if (metaFlag === 'help') {
   process.stderr.write(
     [
       `sahasra-mcp v${pkg.version} (Sahasra binary v${binaryVersion}) — stdio MCP launcher for Sahasra`,
@@ -47,21 +52,29 @@ if (userArgs.includes('--help') || userArgs.includes('-h')) {
   process.exit(0);
 }
 
-if (userArgs.includes('--version') || userArgs.includes('-V')) {
+if (metaFlag === 'version') {
   process.stdout.write(`sahasra-mcp ${pkg.version} (sahasra ${binaryVersion})\n`);
   process.exit(0);
 }
 
+let binaryPath = null;
 try {
-  const binaryPath = await ensureSahasraBinary({
+  binaryPath = await ensureSahasraBinary({
     version: binaryVersion,
     packageRoot,
   });
   const args = buildSahasraMcpArgs(userArgs);
-  const child = spawn(binaryPath, args, {
-    stdio: 'inherit',
-    env: process.env,
-  });
+  let child;
+  try {
+    child = spawn(binaryPath, args, {
+      stdio: 'inherit',
+      env: process.env,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`[sahasra-mcp] Failed to spawn ${binaryPath}: ${message}\n`);
+    process.exit(1);
+  }
 
   const forwardSignal = (signal) => {
     try {
@@ -85,8 +98,8 @@ try {
     process.exit(code ?? 0);
   });
 } catch (err) {
-  process.stderr.write(
-    `[sahasra-mcp] Fatal: ${err instanceof Error ? err.message : String(err)}\n`,
-  );
+  const message = err instanceof Error ? err.message : String(err);
+  const context = binaryPath ? ` (${binaryPath})` : '';
+  process.stderr.write(`[sahasra-mcp] Fatal${context}: ${message}\n`);
   process.exit(1);
 }
