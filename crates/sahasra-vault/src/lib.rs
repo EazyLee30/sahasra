@@ -9,8 +9,9 @@ pub mod store;
 pub use audit_export::{
     AuditChainSummary, ChainTamperFailure, ChainTamperKind, ChainVerificationReport,
     GENESIS_PREV_HASH, REDACTED_VALUE, SignedAuditEntry, build_hash_chain, compute_sha256_hex,
-    export_audit_csv, export_audit_jsonl, redact_audit_metadata, summarize_hash_chain,
-    verify_hash_chain, verify_hash_chain_with_summary,
+    export_audit_csv, export_audit_jsonl, redact_audit_metadata, sign_audit_entry,
+    summarize_hash_chain, verify_hash_chain, verify_hash_chain_segment,
+    verify_hash_chain_with_summary,
 };
 pub use schema::{
     MIGRATIONS, Migration, PRAGMA_STATEMENTS, VAULT_SCHEMA_VERSION, apply_pragmas,

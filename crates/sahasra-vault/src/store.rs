@@ -4,6 +4,7 @@ use std::fmt;
 use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -18,8 +19,10 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
 use sqlx::{Row, SqlitePool};
+use tokio::sync::Mutex;
 use tracing::debug;
 
+use crate::audit_export::{GENESIS_PREV_HASH, SignedAuditEntry, sign_audit_entry};
 use crate::schema;
 
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -80,6 +83,7 @@ impl fmt::Debug for SessionCheckpoint {
 #[derive(Debug, Clone)]
 pub struct VaultStore {
     pool: SqlitePool,
+    audit_write_lock: Arc<Mutex<()>>,
 }
 
 impl VaultStore {
@@ -115,7 +119,10 @@ impl VaultStore {
         harden_db_file_permissions(path)?;
 
         debug!(path = %path.display(), "opened Sahasra SQLite WAL vault");
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            audit_write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Opens an isolated in-memory SQLite vault for fast unit and integration tests.
@@ -141,7 +148,10 @@ impl VaultStore {
             })?;
 
         schema::run_migrations(&pool).await?;
-        Ok(Self { pool })
+        Ok(Self {
+            pool,
+            audit_write_lock: Arc::new(Mutex::new(())),
+        })
     }
 
     /// Returns a reference to the underlying [`SqlitePool`].
@@ -167,8 +177,11 @@ impl VaultStore {
         })
     }
 
-    /// Gracefully closes all pooled SQLite connections.
+    /// Gracefully checkpoints the WAL (when file-backed) and closes all pooled SQLite connections.
     pub async fn close(&self) {
+        let _ = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE);")
+            .execute(&self.pool)
+            .await;
         self.pool.close().await;
     }
 
@@ -598,39 +611,112 @@ LIMIT ?1",
     // Audit log persistence & query
     // -------------------------------------------------------------------------
 
-    /// Appends a structured [`AuditRecord`] to `audit_events`.
+    /// Appends a structured [`AuditRecord`] to `audit_events`, atomically computing and persisting
+    /// its monotonic SHA-256 hash-chain columns `(sequence, prev_hash, entry_hash)` over redacted
+    /// metadata so out-of-band SQLite tampering is detectable on export.
     pub async fn insert_audit_record(&self, record: &AuditRecord) -> SahasraResult<()> {
+        let _write_guard = self.audit_write_lock.lock().await;
         let id = record.id.to_string();
         let timestamp = format_timestamp(record.timestamp);
         let hand_id = record.hand_id.as_ref().map(HandId::as_str);
-        let metadata_json = serde_json::to_string(&record.metadata).map_err(|err| {
+
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(|err| {
+                SahasraError::VaultError(format!(
+                    "failed to start transaction for audit event `{id}`: {err}"
+                ))
+            })?;
+
+        let tail = sqlx::query(
+            "\
+SELECT sequence, entry_hash
+FROM audit_events
+WHERE sequence IS NOT NULL
+ORDER BY sequence DESC
+LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to query audit chain head before inserting `{id}`: {err}"
+            ))
+        })?;
+
+        let (sequence, prev_hash) = match tail {
+            Some(row) => {
+                let last_seq_i64: i64 = row_get(&row, "sequence")?;
+                let last_seq = i64_to_u64("sequence", last_seq_i64)?;
+                let last_hash: Option<String> = row_get(&row, "entry_hash")?;
+                (
+                    last_seq.saturating_add(1),
+                    last_hash.unwrap_or_else(|| GENESIS_PREV_HASH.to_owned()),
+                )
+            }
+            None => (0, GENESIS_PREV_HASH.to_owned()),
+        };
+
+        let signed = sign_audit_entry(sequence, &prev_hash, record);
+        let metadata_json = serde_json::to_string(&signed.record.metadata).map_err(|err| {
             SahasraError::VaultError(format!(
                 "failed to serialize metadata for audit event `{id}`: {err}"
             ))
         })?;
+        let seq_i64 = u64_to_i64("sequence", signed.sequence)?;
 
         sqlx::query(
             "\
 INSERT INTO audit_events (
-    id, timestamp, enclave, hand_id, actor, action, outcome, metadata_json
+    id, timestamp, enclave, hand_id, actor, action, outcome, metadata_json,
+    sequence, prev_hash, entry_hash
 )
-VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .bind(&id)
         .bind(&timestamp)
-        .bind(&record.enclave)
+        .bind(&signed.record.enclave)
         .bind(hand_id)
-        .bind(&record.actor)
-        .bind(&record.action)
-        .bind(&record.outcome)
+        .bind(&signed.record.actor)
+        .bind(&signed.record.action)
+        .bind(&signed.record.outcome)
         .bind(&metadata_json)
-        .execute(&self.pool)
+        .bind(seq_i64)
+        .bind(&signed.prev_hash)
+        .bind(&signed.entry_hash)
+        .execute(&mut *tx)
         .await
         .map_err(|err| {
             SahasraError::VaultError(format!("failed to insert audit event `{id}`: {err}"))
         })?;
 
+        tx.commit().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to commit audit event `{id}`: {err}"))
+        })?;
+
         Ok(())
+    }
+
+    /// Loads all persisted audit entries in hash-chain sequence order along with their stored
+    /// `(sequence, prev_hash, entry_hash)` columns for cryptographic tamper verification.
+    pub async fn list_signed_audit_entries(&self) -> SahasraResult<Vec<SignedAuditEntry>> {
+        let rows = sqlx::query(
+            "\
+SELECT
+    id, timestamp, enclave, hand_id, actor, action, outcome, metadata_json,
+    sequence, prev_hash, entry_hash
+FROM audit_events
+ORDER BY COALESCE(sequence, -1) ASC, rowid ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!("failed to list signed audit entries: {err}"))
+        })?;
+
+        rows.iter().map(decode_signed_audit_row).collect()
     }
 
     /// Queries up to `limit` most recent [`AuditRecord`] entries, optionally filtered by `enclave`.
@@ -966,6 +1052,28 @@ fn decode_audit_row(row: &SqliteRow) -> SahasraResult<AuditRecord> {
         action,
         outcome,
         metadata,
+    })
+}
+
+fn decode_signed_audit_row(row: &SqliteRow) -> SahasraResult<SignedAuditEntry> {
+    let record = decode_audit_row(row)?;
+    let seq_raw: Option<i64> = row_get(row, "sequence")?;
+    let prev_hash_raw: Option<String> = row_get(row, "prev_hash")?;
+    let entry_hash_raw: Option<String> = row_get(row, "entry_hash")?;
+
+    // Missing/negative hash-chain metadata on a persisted row is preserved as sentinel values
+    // so `verify_hash_chain` deterministically flags out-of-band tampering (`chain_valid: false`).
+    let sequence = seq_raw
+        .and_then(|val| u64::try_from(val).ok())
+        .unwrap_or(u64::MAX);
+    let prev_hash = prev_hash_raw.unwrap_or_default();
+    let entry_hash = entry_hash_raw.unwrap_or_default();
+
+    Ok(SignedAuditEntry {
+        sequence,
+        prev_hash,
+        entry_hash,
+        record,
     })
 }
 
@@ -1737,5 +1845,186 @@ mod tests {
         assert!(reopened.delete_fleet_node("node-iad-1").await.unwrap());
         assert!(!reopened.delete_fleet_node("node-iad-1").await.unwrap());
         assert!(reopened.list_fleet_nodes().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn audit_hash_chain_persists_across_reopen_and_detects_sqlite_tampering() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("audit-chain-tamper.db");
+
+        {
+            let store = VaultStore::open(&db_path).await.unwrap();
+            for idx in 0..3_u32 {
+                let rec = AuditRecord::new(
+                    "work",
+                    Some(HandId::new(format!("h{idx}"))),
+                    "alice@example.com",
+                    format!("hand.op_{idx}"),
+                    "ok",
+                    serde_json::json!({
+                        "idx": idx,
+                        "authorization": "Bearer super-secret-value"
+                    }),
+                );
+                store.insert_audit_record(&rec).await.unwrap();
+            }
+
+            let signed = store.list_signed_audit_entries().await.unwrap();
+            assert_eq!(signed.len(), 3);
+            assert_eq!(signed[0].sequence, 0);
+            assert_eq!(signed[0].prev_hash, crate::audit_export::GENESIS_PREV_HASH);
+            assert_eq!(signed[1].sequence, 1);
+            assert_eq!(signed[1].prev_hash, signed[0].entry_hash);
+            assert_eq!(signed[2].sequence, 2);
+            assert_eq!(signed[2].prev_hash, signed[1].entry_hash);
+            assert!(
+                crate::audit_export::verify_hash_chain_segment(&signed, true).is_valid(),
+                "persisted audit chain should verify cleanly before reopen"
+            );
+            store.close().await;
+        }
+
+        // Reopen and append another record; chain must continue seamlessly from sequence 3.
+        let reopened = VaultStore::open(&db_path).await.unwrap();
+        let fourth = AuditRecord::new(
+            "work",
+            Some(HandId::new("h3")),
+            "bob@example.com",
+            "hand.op_3",
+            "ok",
+            serde_json::json!({ "idx": 3 }),
+        );
+        reopened.insert_audit_record(&fourth).await.unwrap();
+
+        let before_tamper = reopened.list_signed_audit_entries().await.unwrap();
+        assert_eq!(before_tamper.len(), 4);
+        assert_eq!(before_tamper[3].sequence, 3);
+        assert!(
+            crate::audit_export::verify_hash_chain_segment(&before_tamper, true).is_valid(),
+            "persisted audit chain should remain valid across reopen and append"
+        );
+
+        // Out-of-band SQLite tampering of an audited action must invalidate the chain at seq 1.
+        sqlx::query("UPDATE audit_events SET action = 'tampered.action' WHERE sequence = 1")
+            .execute(reopened.pool())
+            .await
+            .unwrap();
+
+        let after_tamper = reopened.list_signed_audit_entries().await.unwrap();
+        let verification = crate::audit_export::verify_hash_chain_segment(&after_tamper, true);
+        assert!(
+            !verification.is_valid(),
+            "out-of-band SQLite modification must fail persisted hash chain verification"
+        );
+        assert!(
+            verification.failures.iter().any(|f| f.index == 1
+                && f.sequence == 1
+                && f.kind == crate::audit_export::ChainTamperKind::EntryHashMismatch),
+            "expected EntryHashMismatch at index/sequence 1, got {:?}",
+            verification.failures
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_v2_audit_events_upgrade_to_v3_backfills_valid_hash_chain() {
+        let dir = TempDir::new().unwrap();
+        let db_path = dir.path().join("legacy-v2.db");
+
+        // Build a genuine V2 database (without sequence/prev_hash/entry_hash columns) containing
+        // two pre-existing audit rows.
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db_path)
+                .create_if_missing(true);
+            let pool = SqlitePoolOptions::new()
+                .max_connections(1)
+                .connect_with(opts)
+                .await
+                .unwrap();
+
+            sqlx::query(
+                "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL);",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+
+            for migration in &schema::MIGRATIONS[..2] {
+                for stmt in migration.statements {
+                    sqlx::query(stmt).execute(&pool).await.unwrap();
+                }
+                sqlx::query(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                )
+                .bind(i64::from(migration.version))
+                .bind(migration.name)
+                .bind(format_timestamp(Utc::now()))
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            let base = Utc::now();
+            for (idx, action) in ["legacy.first", "legacy.second"].iter().enumerate() {
+                let id = format!("00000000-0000-4000-8000-00000000000{}", idx + 1);
+                let ts =
+                    format_timestamp(base + ChronoDuration::seconds(i64::try_from(idx).unwrap()));
+                sqlx::query(
+                    "\
+INSERT INTO audit_events (id, timestamp, enclave, hand_id, actor, action, outcome, metadata_json)
+VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .bind(id)
+                .bind(ts)
+                .bind("default")
+                .bind(Some("h1"))
+                .bind("legacy-actor")
+                .bind(*action)
+                .bind("ok")
+                .bind(r#"{"legacy":true}"#)
+                .execute(&pool)
+                .await
+                .unwrap();
+            }
+
+            pool.close().await;
+        }
+
+        // Opening via VaultStore must apply V3 migration, backfill hash chain, and accept new rows.
+        let store = VaultStore::open(&db_path).await.unwrap();
+        assert_eq!(
+            schema::current_schema_version(store.pool()).await.unwrap(),
+            schema::VAULT_SCHEMA_VERSION
+        );
+
+        let backfilled = store.list_signed_audit_entries().await.unwrap();
+        assert_eq!(backfilled.len(), 2);
+        assert_eq!(backfilled[0].sequence, 0);
+        assert_eq!(backfilled[1].sequence, 1);
+        assert_eq!(backfilled[0].record.action, "legacy.first");
+        assert_eq!(backfilled[1].record.action, "legacy.second");
+        assert!(
+            crate::audit_export::verify_hash_chain_segment(&backfilled, true).is_valid(),
+            "backfilled legacy audit chain must verify cleanly"
+        );
+
+        let post_upgrade = AuditRecord::new(
+            "default",
+            Some(HandId::new("h2")),
+            "post-upgrade@test",
+            "post.upgrade",
+            "ok",
+            serde_json::json!({ "migrated": true }),
+        );
+        store.insert_audit_record(&post_upgrade).await.unwrap();
+
+        let all = store.list_signed_audit_entries().await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[2].sequence, 2);
+        assert_eq!(all[2].prev_hash, backfilled[1].entry_hash);
+        assert!(
+            crate::audit_export::verify_hash_chain_segment(&all, true).is_valid(),
+            "post-upgrade appended entry must chain cleanly off backfilled rows"
+        );
     }
 }

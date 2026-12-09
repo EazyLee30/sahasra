@@ -40,8 +40,8 @@ use hyper::body::Bytes;
 use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use sahasra_core::{
-    CreateHandRequest, EngineMode, HandId, HandState, InteractionMode, SahasraError, SahasraResult,
-    TakeoverRequest, sha256_bytes, sha256_hex,
+    CreateHandRequest, EngineMode, HandId, HandState, InteractionMode, PolicyAction, SahasraError,
+    SahasraResult, TakeoverRequest, sha256_bytes, sha256_hex, validate_enclave_name,
 };
 use sahasra_net::{
     EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
@@ -526,6 +526,24 @@ impl ScriptManager {
                 || self.backend.current_config().default_enclave,
                 ToOwned::to_owned,
             );
+        validate_enclave_name(&enclave)?;
+        self.backend
+            .check_enclave_policy(&enclave, PolicyAction::CreateHand)
+            .await?;
+
+        let source_hand_id = match req.source_hand_id {
+            Some(ref source_id) => {
+                let source_hand = self.backend.get_hand(source_id).await?;
+                if source_hand.enclave != enclave {
+                    return Err(SahasraError::PolicyDenied(format!(
+                        "source hand `{}` belongs to enclave `{}` and cannot be used from enclave `{enclave}`",
+                        source_hand.hand_id, source_hand.enclave
+                    )));
+                }
+                Some(source_hand.hand_id)
+            }
+            None => None,
+        };
         let notify_desktop = req.notify_desktop.unwrap_or(false);
 
         let resolved = self.resolve_execution_target(&req).await?;
@@ -543,7 +561,7 @@ impl ScriptManager {
                     enclave: enclave.clone(),
                     spec,
                     override_vars: req.vars,
-                    source_hand_id: req.source_hand_id,
+                    source_hand_id,
                     timeout_ms: req.timeout_ms,
                     materialize_browser: materialize,
                     notify_desktop,
@@ -564,7 +582,7 @@ impl ScriptManager {
                     content,
                     enclave: enclave.clone(),
                     vars: req.vars,
-                    source_hand_id: req.source_hand_id,
+                    source_hand_id,
                     timeout_ms: req.timeout_ms,
                     materialize_browser: materialize,
                     notify_desktop,
@@ -1196,7 +1214,14 @@ impl ScriptManager {
         source_hand_id: Option<&HandId>,
     ) -> SahasraResult<Vec<CookieRecord>> {
         if let Some(hand_id) = source_hand_id {
-            return self.backend.export_hand_cookies(hand_id).await;
+            let hand = self.backend.get_hand(hand_id).await?;
+            if hand.enclave != enclave {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "source hand `{}` belongs to enclave `{}` and cannot seed cookies into enclave `{enclave}`",
+                    hand.hand_id, hand.enclave
+                )));
+            }
+            return self.backend.export_hand_cookies(&hand.hand_id).await;
         }
         Ok(self
             .backend
@@ -1211,11 +1236,18 @@ impl ScriptManager {
     ) -> SahasraResult<MaterializedHandoff> {
         let hand_id = if let Some(existing_id) = params.source_hand_id {
             let hand = self.backend.get_hand(existing_id).await?;
+            if hand.enclave != params.enclave {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "source hand `{}` belongs to enclave `{}` and cannot be materialized in enclave `{}`",
+                    hand.hand_id, hand.enclave, params.enclave
+                )));
+            }
+            let canonical_id = hand.hand_id;
             if hand.state == HandState::Hibernated {
                 let _ = self
                     .backend
                     .resume(
-                        existing_id,
+                        &canonical_id,
                         ResumeRequest {
                             human_note: Some(format!("woken by script `{}`", params.label)),
                             snapshot: false,
@@ -1227,7 +1259,7 @@ impl ScriptManager {
                 let _ = self
                     .backend
                     .migrate_hand(
-                        existing_id,
+                        &canonical_id,
                         MigrateRequest {
                             target_mode: EngineMode::Full,
                             target_engine: None,
@@ -1239,7 +1271,7 @@ impl ScriptManager {
                     )
                     .await?;
             }
-            existing_id.clone()
+            canonical_id
         } else {
             let created = self
                 .backend

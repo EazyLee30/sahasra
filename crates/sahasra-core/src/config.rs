@@ -652,7 +652,8 @@ pub struct SwarmTaskSpec {
     pub timeout_secs: Option<u64>,
 }
 
-fn validate_enclave_name(name: &str) -> Result<(), SahasraError> {
+/// Validates that an enclave name is safe for filesystem paths, URLs, and isolation labels.
+pub fn validate_enclave_name(name: &str) -> Result<(), SahasraError> {
     if name.is_empty() || name.len() > 63 {
         return Err(SahasraError::InvalidConfig(format!(
             "enclave name `{name}` must be 1..=63 characters"

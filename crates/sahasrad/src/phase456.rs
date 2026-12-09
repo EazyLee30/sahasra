@@ -21,7 +21,8 @@ use chrono::{DateTime, Utc};
 use sahasra_core::{
     ActKind, AuditRecord, AuditSink, AuthContext, AuthProvider, BrowserEngine, CallerSource,
     DaemonEvent, EnclaveConfig, EngineMode, HandId, HandKind, HandState, PolicyAction,
-    PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SnapshotNode,
+    PolicyDecision, PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SnapshotNode,
+    validate_enclave_name,
 };
 use sahasra_net::{LoopbackProxyConfig, LoopbackProxyServer, UpstreamProxyConfig};
 use sahasra_swarm::{
@@ -37,6 +38,7 @@ use tokio::process::Command;
 use tokio::sync::{Mutex, RwLock, broadcast};
 
 use crate::integrations::NetPolicyGuard;
+use crate::phase7_control::RequestAuthContext;
 
 const MAX_DAG_WAIT_ACTION_MS: u64 = 2_000;
 const MAX_CLI_OUTPUT_BYTES: usize = 256 * 1024;
@@ -232,6 +234,8 @@ pub struct DagRunSummary {
     pub run_id: String,
     pub workflow_name: String,
     pub state: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enclaves: Vec<String>,
     #[serde(default)]
     pub pending_gates: Vec<String>,
     #[serde(default)]
@@ -251,6 +255,7 @@ pub struct DagRunSummary {
 
 struct DagExecContext<'a> {
     auth: &'a AuthContext,
+    caller_source: CallerSource,
     enclave_cfg: &'a EnclaveConfig,
     enclave: &'a str,
     hand_id: &'a HandId,
@@ -261,7 +266,8 @@ struct DagNodeExecutor {
     net_guard: Arc<NetPolicyGuard>,
     auth_provider: Arc<dyn AuthProvider>,
     audit_sink: Arc<dyn AuditSink>,
-    next_hand_seq: AtomicU64,
+    next_hand_seq: Arc<AtomicU64>,
+    caller: Option<RequestAuthContext>,
 }
 
 impl fmt::Debug for DagNodeExecutor {
@@ -279,34 +285,64 @@ impl DagNodeExecutor {
         net_guard: Arc<NetPolicyGuard>,
         auth_provider: Arc<dyn AuthProvider>,
         audit_sink: Arc<dyn AuditSink>,
+        next_hand_seq: Arc<AtomicU64>,
+        caller: Option<RequestAuthContext>,
     ) -> Self {
         Self {
             policy_hook,
             net_guard,
             auth_provider,
             audit_sink,
-            next_hand_seq: AtomicU64::new(0),
+            next_hand_seq,
+            caller,
+        }
+    }
+
+    async fn enforce_policy(
+        &self,
+        auth: &AuthContext,
+        caller_source: CallerSource,
+        enclave_cfg: &EnclaveConfig,
+        action: &PolicyAction,
+    ) -> SwarmResult<()> {
+        match self
+            .policy_hook
+            .enforce(auth, caller_source, enclave_cfg, action)
+            .await
+            .map_err(SwarmError::Core)?
+        {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                Err(SwarmError::Core(SahasraError::PolicyDenied(reason)))
+            }
         }
     }
 
     async fn execute_inner(&self, input: HandTaskInput) -> SwarmResult<HandTaskOutput> {
-        let auth = self
-            .auth_provider
-            .authenticate(None)
-            .await
-            .map_err(SwarmError::Core)?;
+        let (auth, caller_source) = match &self.caller {
+            Some(req_auth) => {
+                req_auth
+                    .require_enclave(&input.enclave)
+                    .map_err(SwarmError::Core)?;
+                (req_auth.auth.clone(), req_auth.caller_source)
+            }
+            None => (
+                self.auth_provider
+                    .authenticate(None)
+                    .await
+                    .map_err(SwarmError::Core)?,
+                CallerSource::HumanLocal,
+            ),
+        };
         let enclave_cfg = self.net_guard.resolve_enclave(&input.enclave).await;
 
-        let _ = self
-            .policy_hook
-            .enforce(
-                &auth,
-                CallerSource::HumanLocal,
-                &enclave_cfg,
-                &PolicyAction::CreateHand,
-            )
-            .await
-            .map_err(SwarmError::Core)?;
+        self.enforce_policy(
+            &auth,
+            caller_source,
+            &enclave_cfg,
+            &PolicyAction::CreateHand,
+        )
+        .await?;
 
         let seq = self
             .next_hand_seq
@@ -315,6 +351,7 @@ impl DagNodeExecutor {
         let hand_id = HandId::new(format!("dag-h{seq}"));
         let ctx = DagExecContext {
             auth: &auth,
+            caller_source,
             enclave_cfg: &enclave_cfg,
             enclave: &input.enclave,
             hand_id: &hand_id,
@@ -408,19 +445,16 @@ impl DagNodeExecutor {
 
         validate_cli_env(&input.task_id, &input.env)?;
 
-        let _ = self
-            .policy_hook
-            .enforce(
-                ctx.auth,
-                CallerSource::HumanLocal,
-                ctx.enclave_cfg,
-                &PolicyAction::ExecuteAction {
-                    action_name: format!("cli:{program}"),
-                    url: None,
-                },
-            )
-            .await
-            .map_err(SwarmError::Core)?;
+        self.enforce_policy(
+            ctx.auth,
+            ctx.caller_source,
+            ctx.enclave_cfg,
+            &PolicyAction::ExecuteAction {
+                action_name: format!("cli:{program}"),
+                url: None,
+            },
+        )
+        .await?;
 
         let exec =
             run_cli_subprocess(program, args, &input.env, &input.task_id, input.attempt).await?;
@@ -496,18 +530,15 @@ impl DagNodeExecutor {
     }
 
     async fn enforce_navigation(&self, ctx: &DagExecContext<'_>, url: &str) -> SwarmResult<()> {
-        let _ = self
-            .policy_hook
-            .enforce(
-                ctx.auth,
-                CallerSource::HumanLocal,
-                ctx.enclave_cfg,
-                &PolicyAction::Navigate {
-                    url: url.to_owned(),
-                },
-            )
-            .await
-            .map_err(SwarmError::Core)?;
+        self.enforce_policy(
+            ctx.auth,
+            ctx.caller_source,
+            ctx.enclave_cfg,
+            &PolicyAction::Navigate {
+                url: url.to_owned(),
+            },
+        )
+        .await?;
 
         match self
             .net_guard
@@ -546,20 +577,16 @@ impl DagNodeExecutor {
         action_name: &str,
         current_url: &str,
     ) -> SwarmResult<()> {
-        let _ = self
-            .policy_hook
-            .enforce(
-                ctx.auth,
-                CallerSource::HumanLocal,
-                ctx.enclave_cfg,
-                &PolicyAction::ExecuteAction {
-                    action_name: action_name.to_owned(),
-                    url: Some(current_url.to_owned()),
-                },
-            )
-            .await
-            .map_err(SwarmError::Core)?;
-        Ok(())
+        self.enforce_policy(
+            ctx.auth,
+            ctx.caller_source,
+            ctx.enclave_cfg,
+            &PolicyAction::ExecuteAction {
+                action_name: action_name.to_owned(),
+                url: Some(current_url.to_owned()),
+            },
+        )
+        .await
     }
 
     async fn apply_browser_action(
@@ -798,6 +825,7 @@ async fn read_optional_stream_bounded<R: AsyncRead + Unpin>(
 #[derive(Debug, Clone)]
 struct StoredDagRun {
     dag: WorkflowDag,
+    enclaves: Vec<String>,
     concurrency: usize,
     state: DagRunState,
     executed_waves: Vec<Vec<String>>,
@@ -806,12 +834,24 @@ struct StoredDagRun {
 }
 
 /// Control-plane service managing [`WorkflowDag`] execution, checkpointing, and human approval gates.
-#[derive(Debug)]
 pub struct DagService {
-    executor: Arc<dyn HandTaskExecutor>,
+    policy_hook: Arc<dyn PolicyEnforcementHook>,
+    net_guard: Arc<NetPolicyGuard>,
+    auth_provider: Arc<dyn AuthProvider>,
+    audit_sink: Arc<dyn AuditSink>,
+    next_hand_seq: Arc<AtomicU64>,
     events: broadcast::Sender<DaemonEvent>,
     runs: RwLock<BTreeMap<String, StoredDagRun>>,
     checkpoint_dir: Option<PathBuf>,
+}
+
+impl fmt::Debug for DagService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DagService")
+            .field("net_guard", &self.net_guard)
+            .field("checkpoint_dir", &self.checkpoint_dir)
+            .finish_non_exhaustive()
+    }
 }
 
 impl DagService {
@@ -824,18 +864,27 @@ impl DagService {
         auth_provider: Arc<dyn AuthProvider>,
         audit_sink: Arc<dyn AuditSink>,
     ) -> Self {
-        let executor: Arc<dyn HandTaskExecutor> = Arc::new(DagNodeExecutor::new(
+        Self {
             policy_hook,
             net_guard,
             auth_provider,
             audit_sink,
-        ));
-        Self {
-            executor,
+            next_hand_seq: Arc::new(AtomicU64::new(0)),
             events,
             runs: RwLock::new(BTreeMap::new()),
             checkpoint_dir: None,
         }
+    }
+
+    fn make_executor(&self, caller: Option<RequestAuthContext>) -> Arc<dyn HandTaskExecutor> {
+        Arc::new(DagNodeExecutor::new(
+            Arc::clone(&self.policy_hook),
+            Arc::clone(&self.net_guard),
+            Arc::clone(&self.auth_provider),
+            Arc::clone(&self.audit_sink),
+            Arc::clone(&self.next_hand_seq),
+            caller,
+        ))
     }
 
     /// Configures an optional directory for atomic `<run_id>.dag.json` checkpoint persistence.
@@ -905,6 +954,17 @@ impl DagService {
         req: DagRunRequest,
         default_enclave: &str,
     ) -> SahasraResult<DagRunSummary> {
+        self.start_run_with_caller(req, default_enclave, None).await
+    }
+
+    /// Validates, compiles, and executes a workflow DAG request under an optional authenticated
+    /// [`RequestAuthContext`].
+    pub async fn start_run_with_caller(
+        &self,
+        req: DagRunRequest,
+        default_enclave: &str,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
         if req.concurrency == 0 {
             return Err(SahasraError::InvalidConfig(
                 "DAG concurrency must be at least 1".to_owned(),
@@ -921,20 +981,64 @@ impl DagService {
                 (!trimmed.is_empty()).then_some(trimmed)
             })
             .unwrap_or("default");
+        validate_enclave_name(effective_enclave)?;
+
+        let mut participating = BTreeSet::new();
+        participating.insert(effective_enclave.to_owned());
 
         let mut specs = Vec::with_capacity(req.nodes.len());
         for node_dto in req.nodes {
-            specs.push(convert_dag_node_dto(node_dto, effective_enclave)?);
+            if let Some(node_enclave) = node_dto
+                .enclave
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                validate_enclave_name(node_enclave)?;
+                participating.insert(node_enclave.to_owned());
+            }
+            let spec = convert_dag_node_dto(node_dto, effective_enclave)?;
+            match &spec.kind {
+                DagNodeKind::Browser { enclave, .. } | DagNodeKind::Cli { enclave, .. } => {
+                    participating.insert(enclave.clone());
+                }
+                DagNodeKind::ApprovalGate { .. } => {}
+            }
+            specs.push(spec);
+        }
+
+        let enclaves: Vec<String> = participating.into_iter().collect();
+        if let Some(ref req_auth) = caller {
+            for enclave in &enclaves {
+                req_auth.require_enclave(enclave)?;
+                let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+                match self
+                    .policy_hook
+                    .enforce(
+                        &req_auth.auth,
+                        req_auth.caller_source,
+                        &enclave_cfg,
+                        &PolicyAction::CreateHand,
+                    )
+                    .await?
+                {
+                    PolicyDecision::Allow => {}
+                    PolicyDecision::Deny { reason }
+                    | PolicyDecision::RequireApproval { reason } => {
+                        return Err(SahasraError::PolicyDenied(reason));
+                    }
+                }
+            }
         }
 
         let dag = WorkflowDag::from_nodes(req.name, specs).map_err(map_dag_build_error)?;
-        let runner = DagRunner::new(Arc::clone(&self.executor), req.concurrency)
+        let runner = DagRunner::new(self.make_executor(caller), req.concurrency)
             .map_err(map_dag_build_error)?
             .with_event_sender(self.events.clone());
 
         let outcome = runner.execute(&dag).await.map_err(map_dag_runtime_error)?;
         self.persist_checkpoint(&outcome.checkpoint).await?;
-        let stored = stored_run_from_outcome(dag, req.concurrency, outcome);
+        let stored = stored_run_from_outcome(dag, enclaves, req.concurrency, outcome);
         let summary = build_dag_run_summary(&stored);
         let run_id = summary.run_id.clone();
 
@@ -976,6 +1080,19 @@ impl DagService {
         req: DagApproveRequest,
         default_reviewer: &str,
     ) -> SahasraResult<DagRunSummary> {
+        self.approve_node_with_caller(run_id, req, default_reviewer, None)
+            .await
+    }
+
+    /// Records a human approval or rejection decision under an optional authenticated
+    /// [`RequestAuthContext`] and resumes the DAG.
+    pub async fn approve_node_with_caller(
+        &self,
+        run_id: &str,
+        req: DagApproveRequest,
+        default_reviewer: &str,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
         let node_id = req.node_id.trim().to_owned();
         if node_id.is_empty() {
             return Err(SahasraError::InvalidConfig(
@@ -988,6 +1105,14 @@ impl DagService {
             let stored = runs
                 .get(run_id)
                 .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
+            if let Some(ref req_auth) = caller
+                && !req_auth.allows_all_enclaves(&stored.enclaves)
+            {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "principal `{}` is not permitted to approve DAG run `{run_id}`",
+                    req_auth.auth.principal
+                )));
+            }
             Arc::clone(&stored.op_lock)
         };
 
@@ -1041,7 +1166,7 @@ impl DagService {
                 .map_err(map_dag_approve_error)?;
         }
 
-        let runner = DagRunner::new(Arc::clone(&self.executor), concurrency)
+        let runner = DagRunner::new(self.make_executor(caller), concurrency)
             .map_err(map_dag_runtime_error)?
             .with_event_sender(self.events.clone());
 
@@ -1074,6 +1199,17 @@ impl DagService {
         run_id: &str,
         concurrency_override: Option<usize>,
     ) -> SahasraResult<DagRunSummary> {
+        self.resume_run_with_caller(run_id, concurrency_override, None)
+            .await
+    }
+
+    /// Resumes an existing workflow DAG run under an optional authenticated [`RequestAuthContext`].
+    pub async fn resume_run_with_caller(
+        &self,
+        run_id: &str,
+        concurrency_override: Option<usize>,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
         if concurrency_override == Some(0) {
             return Err(SahasraError::InvalidConfig(
                 "DAG concurrency must be at least 1".to_owned(),
@@ -1085,6 +1221,14 @@ impl DagService {
             let stored = runs
                 .get(run_id)
                 .ok_or_else(|| SahasraError::HandNotFound(format!("dag run `{run_id}`")))?;
+            if let Some(ref req_auth) = caller
+                && !req_auth.allows_all_enclaves(&stored.enclaves)
+            {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "principal `{}` is not permitted to resume DAG run `{run_id}`",
+                    req_auth.auth.principal
+                )));
+            }
             Arc::clone(&stored.op_lock)
         };
 
@@ -1108,7 +1252,7 @@ impl DagService {
             .unwrap_or(stored_checkpoint);
 
         let effective_concurrency = concurrency_override.unwrap_or(stored_concurrency);
-        let runner = DagRunner::new(Arc::clone(&self.executor), effective_concurrency)
+        let runner = DagRunner::new(self.make_executor(caller), effective_concurrency)
             .map_err(map_dag_runtime_error)?
             .with_event_sender(self.events.clone());
 
@@ -1143,6 +1287,7 @@ fn convert_dag_node_dto(dto: DagNodeSpecDto, default_enclave: &str) -> SahasraRe
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map_or_else(|| default_enclave.to_owned(), ToOwned::to_owned);
+    validate_enclave_name(&enclave)?;
 
     let kind = match kind_norm.as_str() {
         "browser" => {
@@ -1216,11 +1361,13 @@ fn convert_dag_node_dto(dto: DagNodeSpecDto, default_enclave: &str) -> SahasraRe
 
 fn stored_run_from_outcome(
     dag: WorkflowDag,
+    enclaves: Vec<String>,
     concurrency: usize,
     outcome: DagRunOutcome,
 ) -> StoredDagRun {
     StoredDagRun {
         dag,
+        enclaves,
         concurrency,
         state: outcome.state,
         executed_waves: outcome.executed_waves,
@@ -1314,6 +1461,7 @@ fn build_dag_run_summary(stored: &StoredDagRun) -> DagRunSummary {
         run_id: stored.checkpoint.run_id.clone(),
         workflow_name: stored.checkpoint.workflow_name.clone(),
         state: state_str.to_owned(),
+        enclaves: stored.enclaves.clone(),
         pending_gates,
         failed_nodes,
         rejected_gate,
@@ -1507,6 +1655,7 @@ struct StoredSyncGroup {
     group_id: String,
     leader: HandId,
     followers: Vec<HandId>,
+    enclaves: Vec<String>,
     jitter_min_ms: u64,
     jitter_max_ms: u64,
     broadcasts_sent: Arc<AtomicU64>,
@@ -1577,10 +1726,29 @@ impl MultiCursorService {
         &self,
         req: CreateMultiCursorGroupRequest,
     ) -> SahasraResult<MultiCursorGroupInfo> {
+        self.create_group_with_enclaves(req, Vec::new()).await
+    }
+
+    /// Creates a Multi-Cursor sync group while recording the authoritative participating enclaves
+    /// (`extra_enclaves` unioned with follower enclaves) for RBAC scope enforcement.
+    pub async fn create_group_with_enclaves(
+        &self,
+        req: CreateMultiCursorGroupRequest,
+        extra_enclaves: Vec<String>,
+    ) -> SahasraResult<MultiCursorGroupInfo> {
         let group_id = match req.group_id {
             Some(explicit) => explicit,
             None => self.allocate_group_id().await,
         };
+
+        let mut participating_enclaves = BTreeSet::new();
+        for enclave in extra_enclaves {
+            let trimmed = enclave.trim();
+            if !trimmed.is_empty() {
+                validate_enclave_name(trimmed)?;
+                participating_enclaves.insert(trimmed.to_owned());
+            }
+        }
 
         let mut resolved_followers = Vec::with_capacity(req.followers.len());
         for follower in req.followers {
@@ -1593,6 +1761,8 @@ impl MultiCursorService {
                             follower.hand_id
                         )));
                     }
+                    validate_enclave_name(trimmed)?;
+                    participating_enclaves.insert(trimmed.to_owned());
                     Some(self.net_guard.resolve_enclave(trimmed).await)
                 }
                 None => None,
@@ -1648,10 +1818,12 @@ impl MultiCursorService {
             created_at,
         };
 
+        let enclaves: Vec<String> = participating_enclaves.into_iter().collect();
         let stored = StoredSyncGroup {
             group_id: created_group_id.clone(),
             leader: req.leader,
             followers: follower_ids,
+            enclaves,
             jitter_min_ms: req.jitter_min_ms,
             jitter_max_ms: req.jitter_max_ms,
             broadcasts_sent,
@@ -1667,19 +1839,42 @@ impl MultiCursorService {
         Ok(info)
     }
 
+    /// Returns the participating enclaves recorded for `group_id`.
+    pub async fn group_enclaves(&self, group_id: &str) -> SahasraResult<Vec<String>> {
+        let groups = self.groups.read().await;
+        let group = groups.get(group_id).ok_or_else(|| {
+            SahasraError::HandNotFound(format!("multi-cursor group `{group_id}`"))
+        })?;
+        Ok(group.enclaves.clone())
+    }
+
     /// Lists all active Multi-Cursor sync groups in deterministic `group_id` order.
     pub async fn list_groups(&self) -> Vec<MultiCursorGroupInfo> {
+        self.list_groups_with_enclaves()
+            .await
+            .into_iter()
+            .map(|(info, _)| info)
+            .collect()
+    }
+
+    /// Lists all active Multi-Cursor sync groups paired with their participating enclaves.
+    pub async fn list_groups_with_enclaves(&self) -> Vec<(MultiCursorGroupInfo, Vec<String>)> {
         let groups = self.groups.read().await;
         groups
             .values()
-            .map(|group| MultiCursorGroupInfo {
-                group_id: group.group_id.clone(),
-                leader: group.leader.clone(),
-                followers: group.followers.clone(),
-                jitter_min_ms: group.jitter_min_ms,
-                jitter_max_ms: group.jitter_max_ms,
-                broadcasts_sent: group.broadcasts_sent.load(Ordering::Relaxed),
-                created_at: group.created_at,
+            .map(|group| {
+                (
+                    MultiCursorGroupInfo {
+                        group_id: group.group_id.clone(),
+                        leader: group.leader.clone(),
+                        followers: group.followers.clone(),
+                        jitter_min_ms: group.jitter_min_ms,
+                        jitter_max_ms: group.jitter_max_ms,
+                        broadcasts_sent: group.broadcasts_sent.load(Ordering::Relaxed),
+                        created_at: group.created_at,
+                    },
+                    group.enclaves.clone(),
+                )
             })
             .collect()
     }
@@ -2434,6 +2629,18 @@ impl Phase456Manager {
         self.dag.start_run(req, default_enclave).await
     }
 
+    /// Starts and executes a workflow DAG run under an authenticated caller context.
+    pub async fn start_dag_run_with_caller(
+        &self,
+        req: DagRunRequest,
+        default_enclave: &str,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
+        self.dag
+            .start_run_with_caller(req, default_enclave, caller)
+            .await
+    }
+
     /// Lists all tracked workflow DAG runs.
     pub async fn list_dag_runs(&self) -> Vec<DagRunSummary> {
         self.dag.list_runs().await
@@ -2454,6 +2661,19 @@ impl Phase456Manager {
         self.dag.approve_node(run_id, req, default_reviewer).await
     }
 
+    /// Approves or rejects an approval gate in `run_id` under an authenticated caller context.
+    pub async fn approve_dag_node_with_caller(
+        &self,
+        run_id: &str,
+        req: DagApproveRequest,
+        default_reviewer: &str,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
+        self.dag
+            .approve_node_with_caller(run_id, req, default_reviewer, caller)
+            .await
+    }
+
     /// Resumes a workflow DAG run from its durable or in-memory [`DagCheckpoint`].
     #[allow(clippy::needless_pass_by_value)]
     pub async fn resume_dag_run(
@@ -2464,6 +2684,19 @@ impl Phase456Manager {
         self.dag.resume_run(run_id, req.concurrency).await
     }
 
+    /// Resumes a workflow DAG run under an authenticated caller context.
+    #[allow(clippy::needless_pass_by_value)]
+    pub async fn resume_dag_run_with_caller(
+        &self,
+        run_id: &str,
+        req: DagResumeRequest,
+        caller: Option<RequestAuthContext>,
+    ) -> SahasraResult<DagRunSummary> {
+        self.dag
+            .resume_run_with_caller(run_id, req.concurrency, caller)
+            .await
+    }
+
     /// Creates a new Multi-Cursor synchronization group.
     pub async fn create_multicursor_group(
         &self,
@@ -2472,9 +2705,32 @@ impl Phase456Manager {
         self.multicursor.create_group(req).await
     }
 
+    /// Creates a new Multi-Cursor synchronization group with authoritative participating enclaves.
+    pub async fn create_multicursor_group_with_enclaves(
+        &self,
+        req: CreateMultiCursorGroupRequest,
+        extra_enclaves: Vec<String>,
+    ) -> SahasraResult<MultiCursorGroupInfo> {
+        self.multicursor
+            .create_group_with_enclaves(req, extra_enclaves)
+            .await
+    }
+
+    /// Returns the authoritative participating enclaves for a Multi-Cursor group.
+    pub async fn multicursor_group_enclaves(&self, group_id: &str) -> SahasraResult<Vec<String>> {
+        self.multicursor.group_enclaves(group_id).await
+    }
+
     /// Lists all active Multi-Cursor synchronization groups.
     pub async fn list_multicursor_groups(&self) -> Vec<MultiCursorGroupInfo> {
         self.multicursor.list_groups().await
+    }
+
+    /// Lists all active Multi-Cursor synchronization groups with their participating enclaves.
+    pub async fn list_multicursor_groups_with_enclaves(
+        &self,
+    ) -> Vec<(MultiCursorGroupInfo, Vec<String>)> {
+        self.multicursor.list_groups_with_enclaves().await
     }
 
     /// Broadcasts a semantic action across a Multi-Cursor group.

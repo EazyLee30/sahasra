@@ -1,22 +1,23 @@
 //! Axum HTTP router and `/v1/*` control-plane handlers for `sahasrad`.
 
+use std::collections::BTreeSet;
 use std::future;
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{Extension, Path, Query, Request, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, Method};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use sahasra_core::{
-    ActRequest, ActResponse, AuditRecord, CloudNodeSpec, ConsoleLogResponse, ConsoleQuery,
-    CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId, HandSummary,
-    HealthResponse, LicenseStatusResponse, NetworkLogResponse, NetworkQuery, PdfExportRequest,
-    PdfExportResponse, RbacPermission, SahasraError, ScreenshotRequest, ScreenshotResponse,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    ActRequest, ActResponse, AuditRecord, CallerSource, CloudNodeSpec, ConsoleLogResponse,
+    ConsoleQuery, CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId,
+    HandSummary, HealthResponse, LicenseStatusResponse, NetworkLogResponse, NetworkQuery,
+    PdfExportRequest, PdfExportResponse, RbacPermission, SahasraError, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, TakeoverRequest,
 };
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, McpToolCallResult,
@@ -24,7 +25,7 @@ use sahasra_runtime::{
 
 use crate::backend::{
     AuditQuery, HandListFilter, NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse,
-    TakeoverResponse,
+    SwarmRunStatusResponse, TakeoverResponse, scope_request_auth,
 };
 use crate::error::{
     ApiError, ApiResult, created_json, ok_json, parse_json_body, parse_optional_json_body,
@@ -38,7 +39,7 @@ use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
     LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
-    RbacStatusResponse, RegisterFleetNodeRequest, RevokeTokenResponse,
+    RbacStatusResponse, RegisterFleetNodeRequest, RequestAuthContext, RevokeTokenResponse,
 };
 use crate::phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
@@ -58,6 +59,7 @@ use crate::scripts::{
     UpsertScriptRequest,
 };
 use crate::state::AppState;
+use crate::uds::TcpTransportMarker;
 use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus,
@@ -163,6 +165,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 const MAX_AUTH_BODY_INSPECT_BYTES: usize = 4 * 1024 * 1024;
+const CALLER_SOURCE_HEADER: &str = "x-sahasra-caller";
 
 async fn rbac_auth_middleware(
     State(state): State<AppState>,
@@ -181,30 +184,48 @@ async fn rbac_auth_middleware(
         Ok(cred) => cred,
         Err(err) => return err.into_response(),
     };
+    let caller_source = derive_caller_source(&req, credential.is_some());
 
-    let permission = required_permission_for_route(&method, &path);
-    let target_enclave = match resolve_target_enclave(
-        &state,
-        &method,
-        &path,
-        &mut req,
-        credential.is_some(),
-    )
-    .await
-    {
-        Ok(enclave) => enclave,
-        Err(err) => return err.into_response(),
-    };
+    let permission = required_permission_for_route(&method, &path, req.uri().query());
+    let target_enclaves =
+        match resolve_target_enclaves(&state, &method, &path, &mut req, credential.is_some()).await
+        {
+            Ok(enclaves) => enclaves,
+            Err(err) => return err.into_response(),
+        };
 
-    if let Err(err) = state.backend().rbac_authorize_request(
+    let req_auth = match state.backend().rbac_authorize_request_with_context(
         credential.as_deref(),
         permission,
-        target_enclave.as_deref(),
+        &target_enclaves,
+        caller_source,
     ) {
-        return ApiError(err).into_response();
+        Ok(ctx) => ctx,
+        Err(err) => return ApiError(err).into_response(),
+    };
+
+    req.extensions_mut().insert(req_auth.clone());
+    scope_request_auth(req_auth, next.run(req)).await
+}
+
+fn derive_caller_source(req: &Request, has_credential: bool) -> CallerSource {
+    if let Some(raw_header) = req.headers().get(CALLER_SOURCE_HEADER)
+        && let Ok(raw_value) = raw_header.to_str()
+    {
+        match raw_value.trim().to_ascii_lowercase().as_str() {
+            "mcp" | "mcp_agent" | "mcp-agent" => return CallerSource::McpAgent,
+            "external" | "external_api" | "external-api" | "api" | "agent" => {
+                return CallerSource::ExternalApi;
+            }
+            _ => {}
+        }
     }
 
-    next.run(req).await
+    if has_credential || req.extensions().get::<TcpTransportMarker>().is_some() {
+        CallerSource::ExternalApi
+    } else {
+        CallerSource::HumanLocal
+    }
 }
 
 fn extract_request_credential(req: &Request, path: &str) -> Result<Option<String>, ApiError> {
@@ -235,8 +256,15 @@ fn is_websocket_route(path: &str) -> bool {
             .is_some_and(|hand_id| !hand_id.is_empty() && !hand_id.contains('/'))
 }
 
-fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission {
+fn required_permission_for_route(
+    method: &Method,
+    path: &str,
+    query: Option<&str>,
+) -> RbacPermission {
     if *method == Method::GET {
+        if is_hand_log_clear_route(path, query) {
+            return RbacPermission::ManageHands;
+        }
         if path == "/v1/enclaves" || path.starts_with("/v1/enclaves/") {
             return RbacPermission::ReadEnclaves;
         }
@@ -299,7 +327,31 @@ fn required_permission_for_route(method: &Method, path: &str) -> RbacPermission 
     RbacPermission::ManageFleet
 }
 
+fn is_hand_log_clear_route(path: &str, query: Option<&str>) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/hands/") else {
+        return false;
+    };
+    let Some((hand_id, action)) = rest.split_once('/') else {
+        return false;
+    };
+    if hand_id.is_empty() || !matches!(action, "console" | "network") {
+        return false;
+    }
+    let Some(raw_query) = query else {
+        return false;
+    };
+    query_param_values(raw_query, "clear")
+        .into_iter()
+        .any(|val| {
+            let trimmed = val.trim();
+            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+        })
+}
+
 fn is_hand_read_route(path: &str) -> bool {
+    if is_static_hand_subroute(path) {
+        return false;
+    }
     let Some(rest) = path.strip_prefix("/v1/hands/") else {
         return false;
     };
@@ -310,6 +362,9 @@ fn is_hand_read_route(path: &str) -> bool {
 }
 
 fn is_hand_takeover_route(path: &str) -> bool {
+    if is_static_hand_subroute(path) {
+        return false;
+    }
     let Some(rest) = path.strip_prefix("/v1/hands/") else {
         return false;
     };
@@ -319,13 +374,29 @@ fn is_hand_takeover_route(path: &str) -> bool {
     !hand_id.is_empty() && matches!(action, "takeover" | "resume" | "input")
 }
 
-async fn resolve_target_enclave(
+fn is_static_hand_subroute(path: &str) -> bool {
+    matches!(
+        path,
+        "/v1/hands/api/invoke"
+            | "/v1/hands/mcp/call"
+            | "/v1/hands/desktop/action"
+            | "/v1/hands/script/run"
+    )
+}
+
+fn is_enclave_query_filter_route(method: &Method, path: &str) -> bool {
+    *method == Method::GET && matches!(path, "/v1/hands" | "/v1/audit" | "/v1/audit/export")
+}
+
+async fn resolve_target_enclaves(
     state: &AppState,
     method: &Method,
     path: &str,
     req: &mut Request,
     has_credential: bool,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Vec<String>, ApiError> {
+    let mut targets = BTreeSet::new();
+
     if let Some(rest) = path.strip_prefix("/v1/enclaves/")
         && let Some(name) = rest
             .split('/')
@@ -333,45 +404,113 @@ async fn resolve_target_enclave(
             .map(str::trim)
             .filter(|s| !s.is_empty())
     {
-        return Ok(Some(percent_decode_query_value(name)));
+        targets.insert(percent_decode_query_value(name));
+        return Ok(targets.into_iter().collect());
     }
 
-    if let Some(query) = req.uri().query()
-        && let Some(enclave) = query_param_value(query, "enclave")
-    {
-        let trimmed = enclave.trim();
-        if !trimmed.is_empty() {
-            return Ok(Some(trimmed.to_owned()));
+    // Only read `?enclave=` on list/audit endpoints whose handlers actually filter by it.
+    if is_enclave_query_filter_route(method, path) {
+        if let Some(query) = req.uri().query() {
+            for enclave in query_param_values(query, "enclave") {
+                let trimmed = enclave.trim();
+                if !trimmed.is_empty() {
+                    targets.insert(trimmed.to_owned());
+                }
+            }
         }
+        return Ok(targets.into_iter().collect());
     }
 
     if !has_credential {
-        return Ok(None);
+        return Ok(Vec::new());
     }
 
-    if let Some(hand_id) = extract_hand_id_from_path(path)
-        && let Ok(summary) = state
+    if let Some(hand_id) = extract_hand_id_from_path(path) {
+        if let Ok(summary) = state
             .backend()
             .get_hand(&HandId::new(percent_decode_query_value(hand_id)))
             .await
+        {
+            targets.insert(summary.enclave);
+        }
+        return Ok(targets.into_iter().collect());
+    }
+
+    if let Some(schedule_id) = extract_first_segment_after(path, "/v1/schedules/") {
+        if let Ok(summary) = state
+            .scheduler()
+            .get_schedule(&percent_decode_query_value(schedule_id))
+            .await
+        {
+            targets.insert(summary.enclave);
+            if let Some(ref hid) = summary.hand_id
+                && let Ok(hand) = state.backend().get_hand(hid).await
+            {
+                targets.insert(hand.enclave);
+            }
+        }
+        return Ok(targets.into_iter().collect());
+    }
+
+    if let Some(run_id) = extract_first_segment_after(path, "/v1/dags/runs/") {
+        if let Ok(summary) = state
+            .backend()
+            .get_dag_run(&percent_decode_query_value(run_id))
+            .await
+        {
+            for enclave in summary.enclaves {
+                targets.insert(enclave);
+            }
+        }
+        return Ok(targets.into_iter().collect());
+    }
+
+    if let Some(swarm_id) = extract_first_segment_after(path, "/v1/swarms/")
+        .or_else(|| extract_first_segment_after(path, "/v1/swarm/runs/"))
     {
-        return Ok(Some(summary.enclave));
+        if let Ok(enclaves) = state
+            .backend()
+            .swarm_run_enclaves(&percent_decode_query_value(swarm_id))
+            .await
+        {
+            for enclave in enclaves {
+                targets.insert(enclave);
+            }
+        }
+        return Ok(targets.into_iter().collect());
+    }
+
+    if let Some(group_id) = extract_first_segment_after(path, "/v1/multicursor/groups/") {
+        if let Ok(enclaves) = state
+            .backend()
+            .multicursor_group_enclaves(&percent_decode_query_value(group_id))
+            .await
+        {
+            for enclave in enclaves {
+                targets.insert(enclave);
+            }
+        }
+        return Ok(targets.into_iter().collect());
     }
 
     if *method == Method::POST && is_enclave_body_post_route(path) {
-        return extract_enclave_from_post_body(state, path, req).await;
+        return extract_enclaves_from_post_body(state, path, req).await;
     }
 
-    Ok(None)
+    Ok(Vec::new())
+}
+
+fn extract_first_segment_after<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(prefix)?;
+    let seg = rest.split('/').next()?.trim();
+    (!seg.is_empty()).then_some(seg)
 }
 
 fn extract_hand_id_from_path(path: &str) -> Option<&str> {
-    let rest = path.strip_prefix("/v1/hands/")?;
-    let id = rest.split('/').next()?.trim();
-    if id.is_empty() || matches!(id, "api" | "mcp" | "desktop" | "script") {
+    if is_static_hand_subroute(path) {
         return None;
     }
-    Some(id)
+    extract_first_segment_after(path, "/v1/hands/")
 }
 
 fn is_enclave_body_post_route(path: &str) -> bool {
@@ -382,6 +521,8 @@ fn is_enclave_body_post_route(path: &str) -> bool {
             | "/v1/hands/mcp/call"
             | "/v1/hands/desktop/action"
             | "/v1/hands/script/run"
+            | "/v1/schedules"
+            | "/v1/multicursor/groups"
             | "/v1/swarms"
             | "/v1/swarm/runs"
             | "/v1/dags/runs"
@@ -389,11 +530,11 @@ fn is_enclave_body_post_route(path: &str) -> bool {
     )
 }
 
-async fn extract_enclave_from_post_body(
+async fn extract_enclaves_from_post_body(
     state: &AppState,
     path: &str,
     req: &mut Request,
-) -> Result<Option<String>, ApiError> {
+) -> Result<Vec<String>, ApiError> {
     let original = std::mem::replace(req, Request::new(Body::empty()));
     let (parts, body) = original.into_parts();
     let bytes = to_bytes(body, MAX_AUTH_BODY_INSPECT_BYTES)
@@ -407,27 +548,112 @@ async fn extract_enclave_from_post_body(
 
     let Ok(serde_json::Value::Object(map)) = serde_json::from_slice::<serde_json::Value>(&bytes)
     else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
 
-    if let Some(enclave) = map
-        .get("enclave")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Ok(Some(enclave.to_owned()));
-    }
-
-    let fallback = if path == "/v1/hands" {
+    let mut targets = BTreeSet::new();
+    let default_enclave = if matches!(path, "/v1/hands" | "/v1/schedules") {
         "default".to_owned()
     } else {
         state.backend().current_config().default_enclave
     };
-    Ok(Some(fallback))
+
+    match path {
+        "/v1/hands/script/run" => {
+            let root = non_empty_str_field(&map, "enclave").unwrap_or(&default_enclave);
+            targets.insert(root.to_owned());
+            if let Some(source_id) = non_empty_str_field(&map, "source_hand_id")
+                && let Ok(hand) = state.backend().get_hand(&HandId::new(source_id)).await
+            {
+                targets.insert(hand.enclave);
+            }
+        }
+        "/v1/schedules" => {
+            let root = non_empty_str_field(&map, "enclave").unwrap_or(&default_enclave);
+            targets.insert(root.to_owned());
+            if let Some(existing_id) = non_empty_str_field(&map, "existing_hand_id")
+                && let Ok(hand) = state.backend().get_hand(&HandId::new(existing_id)).await
+            {
+                targets.insert(hand.enclave);
+            }
+        }
+        "/v1/multicursor/groups" => {
+            if let Some(leader_id) = non_empty_str_field(&map, "leader")
+                && let Ok(hand) = state.backend().get_hand(&HandId::new(leader_id)).await
+            {
+                targets.insert(hand.enclave);
+            }
+            if let Some(followers) = map.get("followers").and_then(serde_json::Value::as_array) {
+                for follower in followers {
+                    if let Some(obj) = follower.as_object() {
+                        if let Some(enclave) = non_empty_str_field(obj, "enclave") {
+                            targets.insert(enclave.to_owned());
+                        }
+                        if let Some(hand_id) = non_empty_str_field(obj, "hand_id")
+                            && let Ok(hand) = state.backend().get_hand(&HandId::new(hand_id)).await
+                        {
+                            targets.insert(hand.enclave);
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                targets.insert(default_enclave);
+            }
+        }
+        "/v1/dags/runs" => {
+            let root = non_empty_str_field(&map, "enclave").unwrap_or(&default_enclave);
+            targets.insert(root.to_owned());
+            if let Some(nodes) = map.get("nodes").and_then(serde_json::Value::as_array) {
+                for node in nodes {
+                    if let Some(obj) = node.as_object()
+                        && let Some(enclave) = non_empty_str_field(obj, "enclave")
+                    {
+                        targets.insert(enclave.to_owned());
+                    }
+                }
+            }
+        }
+        "/v1/swarms" | "/v1/swarm/runs" => {
+            let root = non_empty_str_field(&map, "enclave")
+                .or_else(|| non_empty_str_field(&map, "default_enclave"))
+                .unwrap_or(&default_enclave);
+            targets.insert(root.to_owned());
+            if let Some(tasks) = map.get("tasks").and_then(serde_json::Value::as_array) {
+                for task in tasks {
+                    if let Some(obj) = task.as_object()
+                        && let Some(enclave) = non_empty_str_field(obj, "enclave")
+                    {
+                        targets.insert(enclave.to_owned());
+                    }
+                }
+            }
+        }
+        _ => {
+            let root = non_empty_str_field(&map, "enclave").unwrap_or(&default_enclave);
+            targets.insert(root.to_owned());
+        }
+    }
+
+    Ok(targets.into_iter().collect())
+}
+
+fn non_empty_str_field<'a>(
+    map: &'a serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<&'a str> {
+    map.get(key)
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn query_param_value(query: &str, expected_key: &str) -> Option<String> {
+    query_param_values(query, expected_key).into_iter().next()
+}
+
+fn query_param_values(query: &str, expected_key: &str) -> Vec<String> {
+    let mut values = Vec::new();
     for pair in query.split('&') {
         if pair.is_empty() {
             continue;
@@ -437,10 +663,10 @@ fn query_param_value(query: &str, expected_key: &str) -> Option<String> {
             None => (pair, ""),
         };
         if percent_decode_query_value(raw_key) == expected_key {
-            return Some(percent_decode_query_value(raw_val));
+            values.push(percent_decode_query_value(raw_val));
         }
     }
-    None
+    values
 }
 
 fn percent_decode_query_value(raw: &str) -> String {
@@ -716,28 +942,46 @@ async fn enforce_governor(
 async fn start_swarm_run(
     State(state): State<AppState>,
     body: Result<Bytes, BytesRejection>,
-) -> ApiResult<SwarmRunStatus> {
+) -> ApiResult<SwarmRunStatusResponse> {
     let bytes = extract_body(body)?;
     let req: SwarmRunRequest = parse_json_body(&bytes)?;
-    let status = state.backend().start_swarm_run(req).await?;
+    let status = state.backend().start_swarm_run_with_enclaves(req).await?;
     created_json(status)
 }
 
-async fn list_swarm_runs(State(state): State<AppState>) -> ApiResult<Vec<SwarmRunStatus>> {
-    let runs = state.backend().list_swarm_runs().await?;
+async fn list_swarm_runs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
+) -> ApiResult<Vec<SwarmRunStatusResponse>> {
+    let runs = state
+        .backend()
+        .list_swarm_runs_with_enclaves()
+        .await?
+        .into_iter()
+        .filter(|run| caller.allows_all_enclaves(&run.enclaves))
+        .collect();
     ok_json(runs)
 }
 
 async fn get_swarm_run(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> ApiResult<SwarmRunStatus> {
-    let status = state.backend().get_swarm_run(&id).await?;
+) -> ApiResult<SwarmRunStatusResponse> {
+    let status = state.backend().get_swarm_run_with_enclaves(&id).await?;
     ok_json(status)
 }
 
-async fn list_dag_runs(State(state): State<AppState>) -> ApiResult<Vec<DagRunSummary>> {
-    let runs = state.backend().list_dag_runs().await?;
+async fn list_dag_runs(
+    State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
+) -> ApiResult<Vec<DagRunSummary>> {
+    let runs = state
+        .backend()
+        .list_dag_runs()
+        .await?
+        .into_iter()
+        .filter(|run| caller.allows_all_enclaves(&run.enclaves))
+        .collect();
     ok_json(runs)
 }
 
@@ -925,8 +1169,16 @@ async fn plan_fleet_placement(
 
 async fn list_multicursor_groups(
     State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
 ) -> ApiResult<Vec<MultiCursorGroupInfo>> {
-    let groups = state.backend().list_multicursor_groups().await?;
+    let groups = state
+        .backend()
+        .list_multicursor_groups_with_enclaves()
+        .await?
+        .into_iter()
+        .filter(|(_, enclaves)| caller.allows_all_enclaves(enclaves))
+        .map(|(info, _)| info)
+        .collect();
     ok_json(groups)
 }
 
@@ -987,8 +1239,17 @@ async fn list_audit_records(
     ok_json(records)
 }
 
-async fn list_schedules(State(state): State<AppState>) -> ApiResult<Vec<ScheduleTaskSummary>> {
-    let tasks = state.scheduler().list_schedules().await;
+async fn list_schedules(
+    State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
+) -> ApiResult<Vec<ScheduleTaskSummary>> {
+    let tasks = state
+        .scheduler()
+        .list_schedules()
+        .await
+        .into_iter()
+        .filter(|task| caller.allows_enclave(&task.enclave))
+        .collect();
     ok_json(tasks)
 }
 
@@ -1004,25 +1265,33 @@ async fn create_schedule(
 
 async fn get_schedule(
     State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<ScheduleTaskSummary> {
     let summary = state.scheduler().get_schedule(&id).await?;
+    caller.require_enclave(&summary.enclave)?;
     ok_json(summary)
 }
 
 async fn trigger_schedule(
     State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<ScheduleTaskSummary> {
+    let current = state.scheduler().get_schedule(&id).await?;
+    caller.require_enclave(&current.enclave)?;
     let summary = state.scheduler().trigger_schedule(&id).await?;
     ok_json(summary)
 }
 
 async fn complete_schedule(
     State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<ScheduleTaskSummary> {
+    let current = state.scheduler().get_schedule(&id).await?;
+    caller.require_enclave(&current.enclave)?;
     let bytes = extract_body(body)?;
     let req: CompleteScheduleRequest = parse_optional_json_body(&bytes)?;
     let summary = state.scheduler().complete_schedule(&id, req).await?;
@@ -1031,8 +1300,11 @@ async fn complete_schedule(
 
 async fn cancel_schedule(
     State(state): State<AppState>,
+    Extension(caller): Extension<RequestAuthContext>,
     Path(id): Path<String>,
 ) -> ApiResult<CancelScheduleResponse> {
+    let current = state.scheduler().get_schedule(&id).await?;
+    caller.require_enclave(&current.enclave)?;
     let resp = state.scheduler().cancel_schedule(&id).await?;
     ok_json(resp)
 }

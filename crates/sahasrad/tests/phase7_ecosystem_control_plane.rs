@@ -446,6 +446,7 @@ const DAG_SUMMARY_KEYS: &[&str] = &[
     "run_id",
     "workflow_name",
     "state",
+    "enclaves",
     "pending_gates",
     "failed_nodes",
     "total_nodes",
@@ -1319,8 +1320,10 @@ async fn rest_rbac_mints_sha256_bearer_token_and_authenticates_status() -> TestR
         ],
         "RbacStatusResponse wire shape (authenticated)",
     )?;
-    assert!(authed.enabled);
-    assert_eq!(authed.mode, "bearer_rbac");
+    // Because `require_rbac` is false by default, status honestly reports `enabled: false`
+    // and `mode: "optional_bearer"` while still authenticating the supplied Bearer token.
+    assert!(!authed.enabled);
+    assert_eq!(authed.mode, "optional_bearer");
     assert_eq!(authed.token_count, 1);
     assert_eq!(authed.current_principal, "ops-alice@sahasra.dev");
     assert_eq!(authed.current_roles, vec!["operator".to_owned()]);
