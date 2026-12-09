@@ -6,7 +6,6 @@
  * all launcher diagnostics are written to `stderr`.
  */
 
-import { spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +14,7 @@ import {
   buildSahasraMcpArgs,
   detectLauncherMetaFlag,
   ensureSahasraBinary,
+  spawnSahasra,
 } from '../lib/launcher.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -64,39 +64,7 @@ try {
     packageRoot,
   });
   const args = buildSahasraMcpArgs(userArgs);
-  let child;
-  try {
-    child = spawn(binaryPath, args, {
-      stdio: 'inherit',
-      env: process.env,
-    });
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`[sahasra-mcp] Failed to spawn ${binaryPath}: ${message}\n`);
-    process.exit(1);
-  }
-
-  const forwardSignal = (signal) => {
-    try {
-      child.kill(signal);
-    } catch {
-      // Child already exited
-    }
-  };
-  process.on('SIGINT', () => forwardSignal('SIGINT'));
-  process.on('SIGTERM', () => forwardSignal('SIGTERM'));
-
-  child.on('error', (err) => {
-    process.stderr.write(`[sahasra-mcp] Failed to spawn ${binaryPath}: ${err.message}\n`);
-    process.exit(1);
-  });
-  child.on('exit', (code, signal) => {
-    if (signal) {
-      process.kill(process.pid, signal);
-      return;
-    }
-    process.exit(code ?? 0);
-  });
+  spawnSahasra(binaryPath, args);
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err);
   const context = binaryPath ? ` (${binaryPath})` : '';

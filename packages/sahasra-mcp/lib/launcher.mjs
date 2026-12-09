@@ -1,4 +1,4 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   accessSync,
@@ -575,6 +575,65 @@ export async function ensureSahasraBinary({
       // Ignore cleanup errors
     }
   }
+}
+
+/**
+ * Spawns `sahasra` with stdio inherited for pure JSON-RPC MCP traffic.
+ * Handles both synchronous `spawn()` throws (e.g. macOS `ENOEXEC`) and
+ * asynchronous child `error` events (e.g. `EACCES`, `ENOENT`), always
+ * including `binaryPath` on `stderr` and keeping `stdout` untouched.
+ */
+export function spawnSahasra(
+  binaryPath,
+  args,
+  {
+    spawnImpl = spawn,
+    env = process.env,
+    stderr = process.stderr,
+    onSignalRegister = (signal, handler) => process.on(signal, handler),
+    onExit = (code, signal) => {
+      if (signal) {
+        process.kill(process.pid, signal);
+        return;
+      }
+      process.exit(code ?? 0);
+    },
+    onSpawnError = () => process.exit(1),
+  } = {},
+) {
+  let child;
+  try {
+    child = spawnImpl(binaryPath, args, {
+      stdio: 'inherit',
+      env,
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    stderr.write(`[sahasra-mcp] Failed to spawn ${binaryPath}: ${message}\n`);
+    onSpawnError(err);
+    return null;
+  }
+
+  const forwardSignal = (signal) => {
+    try {
+      child.kill(signal);
+    } catch {
+      // Child already exited
+    }
+  };
+  onSignalRegister('SIGINT', () => forwardSignal('SIGINT'));
+  onSignalRegister('SIGTERM', () => forwardSignal('SIGTERM'));
+
+  child.on('error', (err) => {
+    const message = err instanceof Error ? err.message : String(err);
+    stderr.write(`[sahasra-mcp] Failed to spawn ${binaryPath}: ${message}\n`);
+    onSpawnError(err);
+  });
+  child.on('exit', (code, signal) => {
+    onExit(code, signal);
+  });
+
+  return child;
 }
 
 export function packageDirFromMetaUrl(metaUrl) {

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import {
   accessSync,
   chmodSync,
@@ -26,6 +27,7 @@ import {
   parseChecksumManifest,
   resolveLocalBinary,
   resolvePlatformAsset,
+  spawnSahasra,
   verifyBufferSha256,
 } from '../lib/launcher.mjs';
 
@@ -502,13 +504,54 @@ test('bin/sahasra-mcp.mjs honors standalone meta flags without hijacking option 
   }
 });
 
-test('bin/sahasra-mcp.mjs reports binaryPath on EACCES/ENOEXEC spawn errors with empty stdout', () => {
+test('spawnSahasra reports binaryPath on both synchronous throw (ENOEXEC) and async error (EACCES)', () => {
+  // 1. Synchronous spawn() throw (e.g. macOS posix_spawn ENOEXEC)
+  let syncStderr = '';
+  let syncFailed = 0;
+  const syncChild = spawnSahasra('/tmp/corrupt/sahasra', ['mcp'], {
+    spawnImpl: () => {
+      const err = new Error('spawn ENOEXEC');
+      err.code = 'ENOEXEC';
+      throw err;
+    },
+    stderr: { write: (chunk) => (syncStderr += chunk) },
+    onSignalRegister: () => {},
+    onSpawnError: () => {
+      syncFailed += 1;
+    },
+  });
+  assert.equal(syncChild, null);
+  assert.equal(syncFailed, 1);
+  assert.match(syncStderr, /\[sahasra-mcp\] Failed to spawn \/tmp\/corrupt\/sahasra: spawn ENOEXEC/);
+
+  // 2. Asynchronous child 'error' event (e.g. EACCES / ENOENT)
+  let asyncStderr = '';
+  let asyncFailed = 0;
+  const fakeChild = new EventEmitter();
+  fakeChild.kill = () => {};
+  const returned = spawnSahasra('/tmp/noexec/sahasra', ['mcp'], {
+    spawnImpl: () => fakeChild,
+    stderr: { write: (chunk) => (asyncStderr += chunk) },
+    onSignalRegister: () => {},
+    onSpawnError: () => {
+      asyncFailed += 1;
+    },
+  });
+  assert.equal(returned, fakeChild);
+  const eacces = new Error('spawn /tmp/noexec/sahasra EACCES');
+  eacces.code = 'EACCES';
+  fakeChild.emit('error', eacces);
+  assert.equal(asyncFailed, 1);
+  assert.match(asyncStderr, /\[sahasra-mcp\] Failed to spawn \/tmp\/noexec\/sahasra: .*EACCES/);
+});
+
+test('bin/sahasra-mcp.mjs reports binaryPath on EACCES/ENOENT/ENOEXEC spawn errors with empty stdout', () => {
   if (process.platform === 'win32') {
     return;
   }
   const tmp = mkdtempSync(join(tmpdir(), 'sahasra-mcp-spawn-err-'));
   try {
-    // EACCES: non-executable explicit SAHASRA_BIN
+    // EACCES: non-executable explicit SAHASRA_BIN (cross-platform on macOS + Linux)
     const nonExecBin = join(tmp, 'sahasra-chmod-644');
     writeFileSync(nonExecBin, '#!/bin/sh\necho nope\n');
     chmodSync(nonExecBin, 0o644);
@@ -525,22 +568,46 @@ test('bin/sahasra-mcp.mjs reports binaryPath on EACCES/ENOEXEC spawn errors with
     );
     assert.match(eaccesRes.stderr, /Failed to spawn/);
 
-    // ENOEXEC: executable file with invalid binary header
-    const badExecBin = join(tmp, 'sahasra-enoexec');
-    writeFileSync(badExecBin, Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]));
-    chmodSync(badExecBin, 0o755);
+    // ENOENT: executable with nonexistent interpreter shebang (cross-platform on macOS + Linux;
+    // unlike raw ENOEXEC, glibc execvp() on Linux does NOT fall back to /bin/sh on ENOENT).
+    const badInterpBin = join(tmp, 'sahasra-bad-interp');
+    writeFileSync(badInterpBin, '#!/nonexistent-sahasra-interpreter-00000\n');
+    chmodSync(badInterpBin, 0o755);
 
-    const enoexecRes = spawnSync(process.execPath, [binEntrypoint], {
+    const badInterpRes = spawnSync(process.execPath, [binEntrypoint], {
       encoding: 'utf8',
-      env: { ...process.env, SAHASRA_BIN: badExecBin },
+      env: { ...process.env, SAHASRA_BIN: badInterpBin },
     });
-    assert.equal(enoexecRes.status, 1);
-    assert.equal(enoexecRes.stdout, '');
+    assert.equal(badInterpRes.status, 1);
+    assert.equal(badInterpRes.stdout, '');
     assert.ok(
-      enoexecRes.stderr.includes(badExecBin),
-      `expected stderr to include binaryPath ${badExecBin}, got: ${enoexecRes.stderr}`,
+      badInterpRes.stderr.includes(badInterpBin),
+      `expected stderr to include binaryPath ${badInterpBin}, got: ${badInterpRes.stderr}`,
     );
-    assert.match(enoexecRes.stderr, /Failed to spawn/);
+    assert.match(badInterpRes.stderr, /Failed to spawn/);
+
+    // ENOEXEC: on macOS, libuv uses posix_spawn() and throws ENOEXEC synchronously from spawn().
+    // (On Linux, libuv calls glibc execvp(), which per POSIX intercepts kernel ENOEXEC and falls
+    // back to invoking `/bin/sh <file>`, exiting 127 rather than failing spawn(); the synchronous
+    // ENOEXEC throw path itself is tested cross-platform via spawnSahasra above.)
+    if (process.platform === 'darwin') {
+      const badExecBin = join(tmp, 'sahasra-enoexec');
+      writeFileSync(badExecBin, Buffer.from([0x00, 0x01, 0x02, 0x03, 0x04, 0x05]));
+      chmodSync(badExecBin, 0o755);
+
+      const enoexecRes = spawnSync(process.execPath, [binEntrypoint], {
+        encoding: 'utf8',
+        env: { ...process.env, SAHASRA_BIN: badExecBin },
+      });
+      assert.equal(enoexecRes.status, 1);
+      assert.equal(enoexecRes.stdout, '');
+      assert.ok(
+        enoexecRes.stderr.includes(badExecBin),
+        `expected stderr to include binaryPath ${badExecBin}, got: ${enoexecRes.stderr}`,
+      );
+      assert.match(enoexecRes.stderr, /Failed to spawn/);
+      assert.match(enoexecRes.stderr, /ENOEXEC/);
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
