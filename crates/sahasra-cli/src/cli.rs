@@ -961,7 +961,12 @@ pub struct McpArgs {
     pub transport: McpTransport,
 
     /// Comma-separated Enclave allowlist restricting visible/accessible Enclaves.
-    #[arg(long, value_delimiter = ',', value_name = "LIST")]
+    #[arg(
+        long,
+        value_delimiter = ',',
+        value_parser = trim_enclave_allow_entry,
+        value_name = "LIST"
+    )]
     pub enclave_allow: Vec<String>,
 
     /// Restrict MCP session to read-only observation tools (`hand_list`, `hand_snapshot`, `hand_inspect`, `swarm_status`, etc.).
@@ -979,6 +984,11 @@ pub struct McpArgs {
     /// Optional MCP utility subcommand (`print-config`).
     #[command(subcommand)]
     pub subcommand: Option<McpSubcommand>,
+}
+
+#[allow(clippy::unnecessary_wraps)] // `clap` `value_parser` requires a `Result` return type.
+fn trim_enclave_allow_entry(raw: &str) -> Result<String, std::convert::Infallible> {
+    Ok(raw.trim().to_owned())
 }
 
 /// Subcommands under `sahasra mcp`.
@@ -2635,6 +2645,34 @@ mod tests {
                 ..
             }) => {
                 assert_eq!(cfg.client, McpClientKind::Codex);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let trimmed_allow =
+            Cli::try_parse_from(["sahasra", "mcp", "--enclave-allow", " work , default "]).unwrap();
+        match trimmed_allow.command {
+            Command::Mcp(args) => {
+                assert_eq!(args.enclave_allow, vec!["work", "default"]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let empty_allow = Cli::try_parse_from(["sahasra", "mcp", "--enclave-allow", ""]).unwrap();
+        match empty_allow.command {
+            Command::Mcp(args) => {
+                assert!(!args.enclave_allow.is_empty());
+                assert_eq!(args.enclave_allow, vec![""]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let comma_only_allow =
+            Cli::try_parse_from(["sahasra", "mcp", "--enclave-allow", " , "]).unwrap();
+        match comma_only_allow.command {
+            Command::Mcp(args) => {
+                assert!(!args.enclave_allow.is_empty());
+                assert_eq!(args.enclave_allow, vec!["", ""]);
             }
             other => panic!("unexpected command: {other:?}"),
         }

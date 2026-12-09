@@ -85,6 +85,40 @@ pub fn resolve_socket_path(explicit: Option<&Path>) -> Result<PathBuf, CliError>
     Ok(paths.socket_path)
 }
 
+/// Returns `true` if `--json` appears in raw CLI arguments before any `--` terminator.
+pub fn has_json_flag<I, T>(args: I) -> bool
+where
+    I: IntoIterator<Item = T>,
+    T: AsRef<OsStr>,
+{
+    for arg in args.into_iter().skip(1) {
+        let s = arg.as_ref();
+        if s == OsStr::new("--") {
+            break;
+        }
+        if s == OsStr::new("--json") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Formats a `clap` argument-parsing error into the canonical `sahasra --json` error envelope.
+pub fn format_clap_json_error(err: &clap::Error) -> String {
+    let message = err.to_string();
+    let trimmed = message.trim();
+    let cli_err = CliError::usage(
+        "INVALID_CONFIG",
+        if trimmed.is_empty() {
+            "invalid CLI arguments".to_owned()
+        } else {
+            trimmed.to_owned()
+        },
+        None,
+    );
+    output::format_error(OutputConfig::new(true, false, true), &cli_err)
+}
+
 /// Executes a parsed [`Cli`] command, printing formatted output or errors, and returns the exit code.
 pub async fn run(cli: Cli) -> i32 {
     let out_cfg = OutputConfig::new(cli.json, cli.quiet, cli.no_color);
@@ -458,11 +492,12 @@ async fn execute_mcp(
     token: Option<&str>,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
+    let normalized_enclave_allow = mcp::normalize_enclave_allow(&args.enclave_allow);
     if let Some(McpSubcommand::PrintConfig(cfg_args)) = args.subcommand {
         let config_json = mcp::build_client_config_json_with_profile(
             cfg_args.client,
             socket,
-            &args.enclave_allow,
+            &normalized_enclave_allow,
             args.read_only,
             args.profile,
         );
@@ -479,7 +514,7 @@ async fn execute_mcp(
     let socket_path = resolve_socket_path(socket)?;
     let client = build_daemon_client(socket_path, token);
     let mcp_cfg = McpConfig {
-        enclave_allow: args.enclave_allow,
+        enclave_allow: normalized_enclave_allow,
         read_only: args.read_only,
         client_name: args.client_name,
         profile: args.profile,
@@ -564,6 +599,47 @@ async fn execute_top(
     }
 }
 
+fn resolve_upload_paths(files: Vec<String>) -> Result<Vec<String>, CliError> {
+    let mut cwd: Option<PathBuf> = None;
+    let mut resolved = Vec::with_capacity(files.len());
+    for raw in files {
+        if raw.trim().is_empty() {
+            return Err(CliError::usage(
+                "INVALID_CONFIG",
+                "upload file path must not be empty",
+                None,
+            ));
+        }
+        let path = Path::new(&raw);
+        if path.is_absolute() {
+            resolved.push(raw);
+        } else {
+            let base = if let Some(dir) = cwd.as_ref() {
+                dir
+            } else {
+                let dir = std::env::current_dir().map_err(|err| {
+                    CliError::Runtime(format!(
+                        "failed determining current working directory for upload path `{raw}`: {err}"
+                    ))
+                })?;
+                cwd.insert(dir)
+            };
+            resolved.push(join_relative_upload_path(base, path));
+        }
+    }
+    Ok(resolved)
+}
+
+fn join_relative_upload_path(base: &Path, rel: &Path) -> String {
+    let mut joined = base.to_path_buf();
+    for component in rel.components() {
+        if component != std::path::Component::CurDir {
+            joined.push(component.as_os_str());
+        }
+    }
+    joined.to_string_lossy().into_owned()
+}
+
 async fn execute_hand_operation(
     command: Command,
     client: &DaemonClient,
@@ -603,8 +679,13 @@ async fn execute_hand_operation(
             )))
         }
         Command::Act(args) => {
+            let mut action = ActKind::from(args.action);
+            if let ActKind::Upload { files, .. } = &mut action {
+                let original = std::mem::take(files);
+                *files = resolve_upload_paths(original)?;
+            }
             let req = ActRequest {
-                actions: vec![ActKind::from(args.action)],
+                actions: vec![action],
             };
             let resp = client.act_hand(&args.hand, &req).await?;
             Ok(CommandOutcome::ok(output::format_success(
@@ -3154,5 +3235,33 @@ mod tests {
                 .map(|s| s.to_string_lossy().into_owned())
                 .collect();
         assert_eq!(default_argv, vec!["--socket", "/tmp/sahasrad.sock"]);
+    }
+
+    #[test]
+    fn has_json_flag_respects_double_dash_terminator_and_upload_paths_join_relative() {
+        assert!(has_json_flag(["sahasra", "--json", "status"]));
+        assert!(has_json_flag(["sahasra", "hand", "inspect", "--json"]));
+        assert!(!has_json_flag(["sahasra", "status"]));
+        assert!(!has_json_flag(["sahasra", "exec", "--", "echo", "--json"]));
+
+        let base = Path::new("/tmp/fixtures");
+        assert_eq!(
+            join_relative_upload_path(base, Path::new("doc1.txt")),
+            "/tmp/fixtures/doc1.txt"
+        );
+        assert_eq!(
+            join_relative_upload_path(base, Path::new("./nested/doc2.txt")),
+            "/tmp/fixtures/nested/doc2.txt"
+        );
+        assert_eq!(
+            resolve_upload_paths(vec!["/abs/already.pdf".to_owned()]).unwrap(),
+            vec!["/abs/already.pdf".to_owned()]
+        );
+        assert_eq!(
+            resolve_upload_paths(vec!["   ".to_owned()])
+                .unwrap_err()
+                .exit_code(),
+            EXIT_USAGE_OR_CONFIG
+        );
     }
 }

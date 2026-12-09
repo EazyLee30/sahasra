@@ -461,6 +461,7 @@ fn handle_dag_create(state: &mut MockPhase456State, body: &str) -> (u16, String)
         run_id: run_id.clone(),
         workflow_name: req.name.clone(),
         state: run_state,
+        enclaves: req.enclave.iter().cloned().collect(),
         pending_gates,
         completed_nodes,
         total_nodes: nodes.len(),

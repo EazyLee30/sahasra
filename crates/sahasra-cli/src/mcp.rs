@@ -12,7 +12,7 @@ use sahasra_core::{
     InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
     SnapshotRequest, SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt as _, AsyncWrite, AsyncWriteExt as _, BufReader};
 
@@ -135,9 +135,24 @@ pub struct McpConfig {
 }
 
 impl McpConfig {
+    /// Returns `true` if `--enclave-allow` policy restriction is active.
+    pub fn has_enclave_policy(&self) -> bool {
+        !self.enclave_allow.is_empty()
+    }
+
     /// Returns `true` if `enclave` is permitted under `--enclave-allow`.
     pub fn is_enclave_allowed(&self, enclave: &str) -> bool {
-        self.enclave_allow.is_empty() || self.enclave_allow.iter().any(|allowed| allowed == enclave)
+        if self.enclave_allow.is_empty() {
+            return true;
+        }
+        let target = enclave.trim();
+        if target.is_empty() {
+            return false;
+        }
+        self.enclave_allow.iter().any(|allowed| {
+            let trimmed = allowed.trim();
+            !trimmed.is_empty() && trimmed == target
+        })
     }
 
     /// Returns `true` if `tool_name` is enabled under the configured [`McpProfile`].
@@ -160,6 +175,27 @@ impl McpConfig {
                 | "sahasra_audit_export"
                 | "sahasra_fleet_status"
         )
+    }
+}
+
+/// Normalizes `--enclave-allow` entries by trimming whitespace and dropping empty items
+/// while preserving fail-closed semantics when an explicit empty/whitespace-only list is given.
+pub fn normalize_enclave_allow(raw: &[String]) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut normalized = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if !trimmed.is_empty() && !normalized.iter().any(|existing| existing == trimmed) {
+            normalized.push(trimmed.to_owned());
+        }
+    }
+    if normalized.is_empty() {
+        // Keep a non-empty sentinel so explicit `--enclave-allow ""` / `" , "` stays fail-closed.
+        vec![String::new()]
+    } else {
+        normalized
     }
 }
 
@@ -200,9 +236,10 @@ pub fn build_client_config_json_with_profile(
         args.push("--socket".to_owned());
         args.push(socket_path.display().to_string());
     }
-    if !enclave_allow.is_empty() {
+    let normalized_enclave_allow = normalize_enclave_allow(enclave_allow);
+    if !normalized_enclave_allow.is_empty() {
         args.push("--enclave-allow".to_owned());
-        args.push(enclave_allow.join(","));
+        args.push(normalized_enclave_allow.join(","));
     }
     if read_only {
         args.push("--read-only".to_owned());
@@ -282,17 +319,6 @@ where
     Ok(())
 }
 
-#[derive(Debug, Deserialize)]
-struct JsonRpcRequest {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
-    #[serde(default)]
-    id: Option<Value>,
-    method: String,
-    #[serde(default)]
-    params: Value,
-}
-
 #[derive(Debug, Serialize)]
 struct McpToolErrorPayload {
     code: String,
@@ -307,12 +333,16 @@ enum McpToolOutput {
     Content(Vec<Value>),
 }
 
+const fn is_valid_jsonrpc_id(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_) | Value::Null)
+}
+
 async fn handle_raw_frame(
     raw: &str,
     config: &McpConfig,
     client: &mut DaemonClient,
 ) -> Option<Value> {
-    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+    let value: Value = match serde_json::from_str(raw) {
         Ok(parsed) => parsed,
         Err(err) => {
             tracing::warn!("invalid JSON-RPC frame on MCP stdin: {err}");
@@ -324,25 +354,66 @@ async fn handle_raw_frame(
         }
     };
 
+    let Some(obj) = value.as_object() else {
+        return Some(jsonrpc_error(
+            &Value::Null,
+            -32_600,
+            "Invalid Request: JSON-RPC frame must be a JSON object",
+        ));
+    };
+
+    let raw_id = obj.get("id");
+    if let Some(id_val) = raw_id
+        && !is_valid_jsonrpc_id(id_val)
+    {
+        return Some(jsonrpc_error(
+            &Value::Null,
+            -32_600,
+            "Invalid Request: `id` must be a string, number, or null",
+        ));
+    }
+    let error_id = raw_id.unwrap_or(&Value::Null);
+
+    if let Some(version) = obj.get("jsonrpc")
+        && version.as_str() != Some("2.0")
+    {
+        return Some(jsonrpc_error(
+            error_id,
+            -32_600,
+            "Invalid Request: `jsonrpc` must be \"2.0\"",
+        ));
+    }
+
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.trim().is_empty())
+    else {
+        return Some(jsonrpc_error(
+            error_id,
+            -32_600,
+            "Invalid Request: missing or non-string `method`",
+        ));
+    };
+
     // JSON-RPC 2.0 notifications omit `id` and must never receive a response.
-    let Some(id) = req.id else {
-        if req.method == "notifications/initialized" {
+    // An explicit `"id": null` IS a request and must receive a response with `"id": null`.
+    let Some(id) = raw_id else {
+        if method == "notifications/initialized" {
             tracing::debug!("MCP client sent notifications/initialized");
         } else {
-            tracing::debug!("ignoring JSON-RPC notification `{}`", req.method);
+            tracing::debug!("ignoring JSON-RPC notification `{method}`");
         }
         return None;
     };
 
-    let response = match req.method.as_str() {
-        "initialize" => handle_initialize(&id, &req.params, config, client),
-        "ping" => jsonrpc_ok(&id, &json!({})),
-        "tools/list" => jsonrpc_ok(
-            &id,
-            &json!({ "tools": tool_definitions_for_profile(config.profile) }),
-        ),
-        "tools/call" => handle_tools_call(&id, &req.params, config, client).await,
-        other => jsonrpc_error(&id, -32_601, &format!("Method not found: `{other}`")),
+    let params = obj.get("params").unwrap_or(&Value::Null);
+    let response = match method {
+        "initialize" => handle_initialize(id, params, config, client),
+        "ping" => jsonrpc_ok(id, &json!({})),
+        "tools/list" => jsonrpc_ok(id, &json!({ "tools": tool_definitions_for_config(config) })),
+        "tools/call" => handle_tools_call(id, params, config, client).await,
+        other => jsonrpc_error(id, -32_601, &format!("Method not found: `{other}`")),
     };
     Some(response)
 }
@@ -353,6 +424,10 @@ fn handle_initialize(
     config: &McpConfig,
     client: &mut DaemonClient,
 ) -> Value {
+    if !params.is_null() && !params.is_object() {
+        return jsonrpc_error(id, -32_602, "initialize `params` must be a JSON object");
+    }
+
     if config.client_name.is_none()
         && let Some(name) = params
             .get("clientInfo")
@@ -392,7 +467,10 @@ async fn handle_tools_call(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Value {
-    let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+    let Some(params_obj) = params.as_object() else {
+        return jsonrpc_error(id, -32_602, "tools/call requires object `params`");
+    };
+    let Some(tool_name) = params_obj.get("name").and_then(Value::as_str) else {
         return jsonrpc_error(id, -32_602, "tools/call requires string `params.name`");
     };
     if !ALL_TOOL_NAMES.contains(&tool_name) {
@@ -409,10 +487,17 @@ async fn handle_tools_call(
         );
     }
 
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
+    let args = match params_obj.get("arguments") {
+        None | Some(Value::Null) => json!({}),
+        Some(val) if val.is_object() => val.clone(),
+        Some(_) => {
+            return jsonrpc_error(
+                id,
+                -32_602,
+                "tools/call `params.arguments` must be a JSON object",
+            );
+        }
+    };
 
     if config.read_only && !McpConfig::is_read_only_tool(tool_name) {
         let hand_id = args
@@ -455,13 +540,13 @@ async fn dispatch_mcp_tool(
         "hand_act" => call_hand_act(args, config, client).await?,
         "hand_batch" => call_hand_batch(args, config, client).await?,
         "swarm_run" => call_swarm_run(args, config, client).await?,
-        "swarm_status" => call_swarm_status(args, client).await?,
+        "swarm_status" => call_swarm_status(args, config, client).await?,
         "hand_request_takeover" => call_hand_request_takeover(args, config, client).await?,
         "hand_close" => call_hand_close(args, config, client).await?,
         "hand_hibernate" => call_hand_hibernate(args, config, client).await?,
         "hand_migrate" => call_hand_migrate(args, config, client).await?,
         "dag_run" => call_dag_run(args, config, client).await?,
-        "dag_approve" => call_dag_approve(args, client).await?,
+        "dag_approve" => call_dag_approve(args, config, client).await?,
         "sahasra_engines_matrix" => call_sahasra_engines_matrix(client).await?,
         "sahasra_audit_export" => call_sahasra_audit_export(args, config, client).await?,
         "sahasra_api_invoke" => call_sahasra_api_invoke(args, config, client).await?,
@@ -490,7 +575,7 @@ async fn ensure_hand_enclave_allowed(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<(), McpToolErrorPayload> {
-    if config.enclave_allow.is_empty() {
+    if !config.has_enclave_policy() {
         return Ok(());
     }
     let hand = client
@@ -503,25 +588,135 @@ async fn ensure_hand_enclave_allowed(
     Ok(())
 }
 
+fn ensure_enclaves_scope_allowed(
+    resource_label: &str,
+    enclaves: &[String],
+    config: &McpConfig,
+) -> Result<(), McpToolErrorPayload> {
+    if !config.has_enclave_policy() {
+        return Ok(());
+    }
+    if enclaves.is_empty() {
+        return Err(McpToolErrorPayload {
+            code: "POLICY_FORBIDDEN".to_owned(),
+            message: format!(
+                "{resource_label} enclave scope is unavailable; access denied under `--enclave-allow` policy"
+            ),
+            hand_id: None,
+            snapshot_rev: None,
+            suggested_action:
+                "Restrict operations to Enclaves granted in `--enclave-allow` or upgrade `sahasrad` to report run enclave scope."
+                    .to_owned(),
+        });
+    }
+    for raw in enclaves {
+        let enclave = raw.trim();
+        if enclave.is_empty() || !config.is_enclave_allowed(enclave) {
+            return Err(policy_forbidden_enclave(enclave, None));
+        }
+    }
+    Ok(())
+}
+
+fn get_non_null_alias<'a>(args: &'a Value, primary: &str, alias: &str) -> Option<&'a Value> {
+    match args.get(primary) {
+        Some(v) if !v.is_null() => Some(v),
+        _ => args.get(alias).filter(|v| !v.is_null()),
+    }
+}
+
+fn parse_optional_bool_for(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<bool>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| invalid_arg_error(&format!("`{field}` must be a boolean"), hand_id)),
+    }
+}
+
+fn parse_optional_u64(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<u64>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw.as_u64().map(Some).ok_or_else(|| {
+            invalid_arg_error(
+                &format!("`{field}` must be a non-negative integer"),
+                hand_id,
+            )
+        }),
+    }
+}
+
+fn parse_optional_usize(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<usize>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => raw
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .map(Some)
+            .ok_or_else(|| {
+                invalid_arg_error(
+                    &format!("`{field}` must be a non-negative integer"),
+                    hand_id,
+                )
+            }),
+    }
+}
+
+fn parse_optional_positive_u32(
+    args: &Value,
+    field: &str,
+    hand_id: Option<&str>,
+) -> Result<Option<u32>, McpToolErrorPayload> {
+    match args.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(raw) => {
+            let parsed = raw
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| {
+                    invalid_arg_error(&format!("`{field}` must be a positive integer"), hand_id)
+                })?;
+            if parsed == 0 {
+                return Err(invalid_arg_error(
+                    &format!("`{field}` must be at least 1"),
+                    hand_id,
+                ));
+            }
+            Ok(Some(parsed))
+        }
+    }
+}
+
 async fn call_hand_create(
     args: &Value,
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
-    let enclave = args
-        .get("enclave")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_owned();
+    let enclave =
+        parse_optional_trimmed_str(args, "enclave", None)?.unwrap_or_else(|| "default".to_owned());
     if !config.is_enclave_allowed(&enclave) {
         return Err(policy_forbidden_enclave(&enclave, None));
     }
 
-    let engine_str = args
-        .get("engine")
-        .or_else(|| args.get("engine_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("full");
+    let engine_str = match get_non_null_alias(args, "engine", "engine_mode") {
+        None => "full",
+        Some(raw) => raw
+            .as_str()
+            .ok_or_else(|| invalid_arg_error("`engine` must be `full` or `eco`", None))?,
+    };
     let engine_mode = match engine_str {
         "full" => EngineMode::Full,
         "eco" => EngineMode::Eco,
@@ -533,11 +728,12 @@ async fn call_hand_create(
         }
     };
 
-    let interaction_str = args
-        .get("interaction")
-        .or_else(|| args.get("interaction_mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("headless");
+    let interaction_str = match get_non_null_alias(args, "interaction", "interaction_mode") {
+        None => "headless",
+        Some(raw) => raw.as_str().ok_or_else(|| {
+            invalid_arg_error("`interaction` must be `headless` or `observe`", None)
+        })?,
+    };
     let interaction_mode = match interaction_str {
         "headless" => InteractionMode::Headless,
         "observe" => InteractionMode::Observe,
@@ -549,16 +745,9 @@ async fn call_hand_create(
         }
     };
 
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("hand-mcp")
-        .to_owned();
-    let url = args
-        .get("url")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
+    let name =
+        parse_optional_trimmed_str(args, "name", None)?.unwrap_or_else(|| "hand-mcp".to_owned());
+    let url = parse_optional_raw_str(args, "url", None)?;
 
     let req = CreateHandRequest {
         name,
@@ -579,24 +768,24 @@ async fn call_hand_list(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
-    let enclave_filter = args.get("enclave").and_then(Value::as_str);
-    if let Some(requested_enclave) = enclave_filter
+    let enclave_filter = parse_optional_trimmed_str(args, "enclave", None)?;
+    if let Some(requested_enclave) = enclave_filter.as_deref()
         && !config.is_enclave_allowed(requested_enclave)
     {
         return Err(policy_forbidden_enclave(requested_enclave, None));
     }
 
-    let state_filter = args
-        .get("state_filter")
-        .or_else(|| args.get("state"))
-        .and_then(Value::as_str);
-    let include_hibernated = args
-        .get("include_hibernated")
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let state_filter = match get_non_null_alias(args, "state_filter", "state") {
+        None => None,
+        Some(raw) => Some(
+            raw.as_str()
+                .ok_or_else(|| invalid_arg_error("`state_filter` must be a string", None))?,
+        ),
+    };
+    let include_hibernated = parse_optional_bool(args, "include_hibernated")?.unwrap_or(true);
 
     let mut hands = client
-        .list_hands(state_filter, enclave_filter)
+        .list_hands(state_filter, enclave_filter.as_deref())
         .await
         .map_err(|err| cli_error_to_mcp(&err, None))?;
 
@@ -640,9 +829,15 @@ async fn call_hand_navigate(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    ensure_hand_enclave_allowed(hand_id, config, client).await?;
-
-    let action = args.get("action").and_then(Value::as_str).unwrap_or("goto");
+    let action = match args.get("action") {
+        None | Some(Value::Null) => "goto",
+        Some(raw) => raw.as_str().ok_or_else(|| {
+            invalid_arg_error(
+                "`action` must be a string (`goto`, `back`, `forward`, or `reload`)",
+                Some(hand_id),
+            )
+        })?,
+    };
     let act_kind = match action {
         "goto" => {
             let url = required_str(args, "url", Some(hand_id))?.to_owned();
@@ -664,6 +859,14 @@ async fn call_hand_navigate(
             ));
         }
     };
+    let return_snapshot =
+        parse_optional_bool_for(args, "return_snapshot", Some(hand_id))?.unwrap_or(false);
+    let include_text =
+        parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
+    let include_iframes =
+        parse_optional_bool_for(args, "include_iframes", Some(hand_id))?.unwrap_or(false);
+
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
     let act_resp = client
         .act_hand(
@@ -675,16 +878,7 @@ async fn call_hand_navigate(
         .await
         .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
 
-    let return_snapshot = args
-        .get("return_snapshot")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if return_snapshot {
-        let include_text = args
-            .get("include_text")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let snapshot = client
             .snapshot_hand(
                 hand_id,
@@ -715,9 +909,14 @@ async fn call_hand_snapshot(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let mode = match args.get("mode").and_then(Value::as_str).unwrap_or("full") {
+    let mode_str = match args.get("mode") {
+        None | Some(Value::Null) => "full",
+        Some(raw) => raw.as_str().ok_or_else(|| {
+            invalid_arg_error("`mode` must be a string (`full` or `diff`)", Some(hand_id))
+        })?,
+    };
+    let mode = match mode_str {
         "full" => SnapshotMode::Full,
         "diff" => SnapshotMode::Diff,
         other => {
@@ -727,22 +926,18 @@ async fn call_hand_snapshot(
             ));
         }
     };
-    let since_rev = args.get("since_rev").and_then(Value::as_u64);
-    let max_nodes = args
-        .get("max_nodes")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
+    let since_rev = parse_optional_u64(args, "since_rev", Some(hand_id))?;
+    let max_nodes = parse_optional_usize(args, "max_nodes", Some(hand_id))?;
 
-    let include_text = args
-        .get("include_text")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let include_nodes = args
-        .get("include_nodes")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let include_text =
+        parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
+    let include_nodes =
+        parse_optional_bool_for(args, "include_nodes", Some(hand_id))?.unwrap_or(false);
     let selector = parse_optional_trimmed_str(args, "selector", Some(hand_id))?;
-    let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
+    let include_iframes =
+        parse_optional_bool_for(args, "include_iframes", Some(hand_id))?.unwrap_or(false);
+
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
     let req = SnapshotRequest {
         mode,
@@ -1004,9 +1199,16 @@ async fn call_hand_act(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let act_kind = parse_mcp_action(args, Some(hand_id))?;
+    let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
+    let include_text =
+        parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
+    let include_iframes =
+        parse_optional_bool_for(args, "include_iframes", Some(hand_id))?.unwrap_or(false);
+    let expected_rev = parse_optional_u64(args, "expected_rev", Some(hand_id))?;
+
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let act_kind = parse_mcp_action(args, Some(hand_id))?;
     let resp = client
         .act_hand(
             hand_id,
@@ -1017,22 +1219,13 @@ async fn call_hand_act(
         .await
         .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
 
-    let return_diff = args
-        .get("return_diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if return_diff {
-        let include_text = args
-            .get("include_text")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
                 &SnapshotRequest {
                     mode: SnapshotMode::Diff,
-                    since_rev: args.get("expected_rev").and_then(Value::as_u64),
+                    since_rev: expected_rev,
                     max_nodes: None,
                     include_text,
                     selector: None,
@@ -1059,11 +1252,8 @@ async fn call_hand_batch(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let steps_val = args
-        .get("steps")
-        .or_else(|| args.get("actions"))
+    let steps_val = get_non_null_alias(args, "steps", "actions")
         .and_then(Value::as_array)
         .ok_or_else(|| {
             invalid_arg_error(
@@ -1083,27 +1273,27 @@ async fn call_hand_batch(
         actions.push(parse_mcp_action(step, Some(hand_id))?);
     }
 
+    let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
+    let include_text =
+        parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
+    let include_iframes =
+        parse_optional_bool_for(args, "include_iframes", Some(hand_id))?.unwrap_or(false);
+    let expected_rev = parse_optional_u64(args, "expected_rev", Some(hand_id))?;
+
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
+
     let resp = client
         .batch_hand(hand_id, &ActRequest { actions })
         .await
         .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
 
-    let return_diff = args
-        .get("return_diff")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
     if return_diff {
-        let include_text = args
-            .get("include_text")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let include_iframes = parse_optional_bool(args, "include_iframes")?.unwrap_or(false);
         let diff = client
             .snapshot_hand(
                 hand_id,
                 &SnapshotRequest {
                     mode: SnapshotMode::Diff,
-                    since_rev: args.get("expected_rev").and_then(Value::as_u64),
+                    since_rev: expected_rev,
                     max_nodes: None,
                     include_text,
                     selector: None,
@@ -1129,23 +1319,13 @@ async fn call_swarm_run(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
-    let enclave = args
-        .get("enclave")
-        .and_then(Value::as_str)
-        .unwrap_or("default")
-        .to_owned();
+    let enclave =
+        parse_optional_trimmed_str(args, "enclave", None)?.unwrap_or_else(|| "default".to_owned());
     if !config.is_enclave_allowed(&enclave) {
         return Err(policy_forbidden_enclave(&enclave, None));
     }
 
-    let concurrency = args
-        .get("concurrency")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(4);
-    if concurrency == 0 {
-        return Err(invalid_arg_error("`concurrency` must be at least 1", None));
-    }
+    let concurrency = parse_optional_positive_usize(args, "concurrency", None)?.unwrap_or(4);
 
     let tasks_raw = args
         .get("tasks")
@@ -1182,14 +1362,20 @@ async fn call_swarm_run(
 
 async fn call_swarm_status(
     args: &Value,
+    config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let swarm_id = required_str(args, "swarm_id", None)?;
-    let status = client
-        .get_swarm(swarm_id)
+    let include_results = parse_optional_bool(args, "include_results")?.unwrap_or(true);
+    let mut scoped = client
+        .get_swarm_with_scope(swarm_id)
         .await
         .map_err(|err| cli_error_to_mcp(&err, None))?;
-    serde_json::to_value(status).map_err(|err| internal_mcp_error(&err.to_string(), None))
+    ensure_enclaves_scope_allowed(&format!("swarm `{swarm_id}`"), &scoped.enclaves, config)?;
+    if !include_results {
+        scoped.status.results.clear();
+    }
+    serde_json::to_value(scoped.status).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
 async fn call_hand_request_takeover(
@@ -1198,12 +1384,10 @@ async fn call_hand_request_takeover(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let reason = parse_optional_raw_str(args, "reason", Some(hand_id))?;
+    let _category = parse_optional_trimmed_str(args, "category", Some(hand_id))?;
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
     let hand = client
         .takeover_hand(hand_id, &TakeoverRequest { reason })
         .await
@@ -1217,9 +1401,20 @@ async fn call_hand_close(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let mode = match args.get("mode") {
+        None | Some(Value::Null) => "close",
+        Some(raw) => raw.as_str().ok_or_else(|| {
+            invalid_arg_error("`mode` must be `close` or `hibernate`", Some(hand_id))
+        })?,
+    };
+    if !matches!(mode, "close" | "hibernate") {
+        return Err(invalid_arg_error(
+            &format!("invalid `mode` `{mode}`; expected `close` or `hibernate`"),
+            Some(hand_id),
+        ));
+    }
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let mode = args.get("mode").and_then(Value::as_str).unwrap_or("close");
     match mode {
         "close" => {
             let hand = client
@@ -1237,10 +1432,7 @@ async fn call_hand_close(
             serde_json::to_value(resp)
                 .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
         }
-        other => Err(invalid_arg_error(
-            &format!("invalid `mode` `{other}`; expected `close` or `hibernate`"),
-            Some(hand_id),
-        )),
+        _ => unreachable!(),
     }
 }
 
@@ -1250,15 +1442,11 @@ async fn call_hand_hibernate(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let reason = parse_optional_trimmed_str(args, "reason", Some(hand_id))?;
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     let hand = client
-        .hibernate_hand_with_reason(hand_id, reason)
+        .hibernate_hand_with_reason(hand_id, reason.as_deref())
         .await
         .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
     serde_json::to_value(hand).map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
@@ -1270,11 +1458,8 @@ async fn call_hand_migrate(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let mode_str = args
-        .get("to")
-        .or_else(|| args.get("target_mode"))
+    let mode_str = get_non_null_alias(args, "to", "target_mode")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1295,19 +1480,23 @@ async fn call_hand_migrate(
         }
     };
 
-    let target_engine = args
-        .get("engine")
-        .or_else(|| args.get("target_engine"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
-    let reason = args
-        .get("reason")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let target_engine = match get_non_null_alias(args, "engine", "target_engine") {
+        None => None,
+        Some(raw) => {
+            let s = raw
+                .as_str()
+                .ok_or_else(|| invalid_arg_error("`engine` must be a string", Some(hand_id)))?;
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+    };
+    let reason = parse_optional_trimmed_str(args, "reason", Some(hand_id))?;
+
+    ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
     let req = MigrateHandRequest {
         target_mode,
@@ -1326,40 +1515,16 @@ async fn call_dag_run(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
-    let enclave = args
-        .get("enclave")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_owned();
+    let enclave =
+        parse_optional_trimmed_str(args, "enclave", None)?.unwrap_or_else(|| "default".to_owned());
     if !config.is_enclave_allowed(&enclave) {
         return Err(policy_forbidden_enclave(&enclave, None));
     }
 
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("mcp-dag")
-        .to_owned();
+    let name =
+        parse_optional_trimmed_str(args, "name", None)?.unwrap_or_else(|| "mcp-dag".to_owned());
 
-    let max_parallel = match args.get("max_parallel") {
-        None | Some(Value::Null) => None,
-        Some(raw) => {
-            let parsed = raw
-                .as_u64()
-                .and_then(|v| usize::try_from(v).ok())
-                .ok_or_else(|| {
-                    invalid_arg_error("`max_parallel` must be a positive integer", None)
-                })?;
-            if parsed == 0 {
-                return Err(invalid_arg_error("`max_parallel` must be at least 1", None));
-            }
-            Some(parsed)
-        }
-    };
+    let max_parallel = parse_optional_positive_usize(args, "max_parallel", None)?;
 
     let nodes = args
         .get("nodes")
@@ -1409,12 +1574,11 @@ async fn call_dag_run(
 
 async fn call_dag_approve(
     args: &Value,
+    config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let run_id = required_str(args, "run_id", None)?;
-    let node_id = args
-        .get("node_id")
-        .or_else(|| args.get("node"))
+    let node_id = get_non_null_alias(args, "node_id", "node")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1425,18 +1589,20 @@ async fn call_dag_approve(
             )
         })?
         .to_owned();
-    let approved = match args.get("approved") {
-        None | Some(Value::Null) => true,
-        Some(raw) => raw
-            .as_bool()
-            .ok_or_else(|| invalid_arg_error("`approved` must be a boolean", None))?,
-    };
-    let note = args
-        .get("note")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToOwned::to_owned);
+    let approved = parse_optional_bool(args, "approved")?.unwrap_or(true);
+    let note = parse_optional_trimmed_str(args, "note", None)?;
+
+    if config.has_enclave_policy() {
+        let existing_run = client
+            .get_dag_run(run_id)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, None))?;
+        ensure_enclaves_scope_allowed(
+            &format!("DAG run `{run_id}`"),
+            &existing_run.enclaves,
+            config,
+        )?;
+    }
 
     let req = DagApproveRequest {
         node_id,
@@ -1505,7 +1671,7 @@ async fn call_sahasra_audit_export(
         if !config.is_enclave_allowed(requested_enclave) {
             return Err(policy_forbidden_enclave(requested_enclave, None));
         }
-    } else if !config.enclave_allow.is_empty() {
+    } else if config.has_enclave_policy() {
         return Err(McpToolErrorPayload {
             code: "POLICY_FORBIDDEN".to_owned(),
             message:
@@ -1564,6 +1730,9 @@ async fn call_sahasra_api_invoke(
     }
 
     let hand_id = parse_optional_trimmed_str(args, "hand_id", None)?;
+    if let Some(hid) = hand_id.as_deref() {
+        ensure_hand_enclave_allowed(hid, config, client).await?;
+    }
     let request = parse_mcp_api_request_spec(args, hand_id.as_deref())?;
     let req = InvokeApiHandRequest {
         enclave: Some(enclave),
@@ -1681,58 +1850,34 @@ async fn call_sahasra_fleet_status(client: &DaemonClient) -> Result<Value, McpTo
     serde_json::to_value(snapshot).map_err(|err| internal_mcp_error(&err.to_string(), None))
 }
 
-fn build_schedule_watch_trigger(args: &Value) -> WatchTriggerDto {
-    if let Some(run_at) = args
-        .get("run_at")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return WatchTriggerDto::At {
-            run_at: run_at.to_owned(),
-            prewarm_secs: args
-                .get("prewarm_secs")
-                .and_then(Value::as_u64)
-                .unwrap_or(15),
-        };
+fn build_schedule_watch_trigger(args: &Value) -> Result<WatchTriggerDto, McpToolErrorPayload> {
+    if let Some(run_at) = parse_optional_trimmed_str(args, "run_at", None)? {
+        return Ok(WatchTriggerDto::At {
+            run_at,
+            prewarm_secs: parse_optional_u64(args, "prewarm_secs", None)?.unwrap_or(15),
+        });
     }
 
-    let condition = if let Some(needle) = args
-        .get("until_text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    let condition = if let Some(needle) = parse_optional_trimmed_str(args, "until_text", None)? {
         WatchConditionDto::TextContains {
-            needle: needle.to_owned(),
+            needle,
             case_sensitive: false,
         }
-    } else if let Some(needle) = args
-        .get("until_absent")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    } else if let Some(needle) = parse_optional_trimmed_str(args, "until_absent", None)? {
         WatchConditionDto::TextAbsent {
-            needle: needle.to_owned(),
+            needle,
             case_sensitive: false,
         }
     } else {
         WatchConditionDto::Always
     };
 
-    WatchTriggerDto::Poll {
-        interval_ms: args
-            .get("interval_ms")
-            .and_then(Value::as_u64)
-            .unwrap_or(2_000),
-        max_attempts: args
-            .get("max_attempts")
-            .and_then(Value::as_u64)
-            .and_then(|v| u32::try_from(v).ok()),
+    Ok(WatchTriggerDto::Poll {
+        interval_ms: parse_optional_u64(args, "interval_ms", None)?.unwrap_or(2_000),
+        max_attempts: parse_optional_positive_u32(args, "max_attempts", None)?,
         watch_mode: EngineMode::Eco,
         condition,
-    }
+    })
 }
 
 async fn call_sahasra_schedule_watch(
@@ -1752,41 +1897,27 @@ async fn call_sahasra_schedule_watch(
             )
         })?
         .to_owned();
-    let name = args
-        .get("name")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("mcp-order-watch")
-        .to_owned();
-    let enclave = args
-        .get("enclave")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("default")
-        .to_owned();
+    let name = parse_optional_trimmed_str(args, "name", None)?
+        .unwrap_or_else(|| "mcp-order-watch".to_owned());
+    let enclave =
+        parse_optional_trimmed_str(args, "enclave", None)?.unwrap_or_else(|| "default".to_owned());
     if !config.is_enclave_allowed(&enclave) {
         return Err(policy_forbidden_enclave(&enclave, None));
     }
 
-    let trigger = build_schedule_watch_trigger(args);
-    let pre_payment_actions = args
-        .get("clicks")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| WatchActionStepDto::ClickText {
-                    name_contains: s.to_owned(),
-                    role: None,
-                })
-                .collect()
+    let existing_hand_id = parse_optional_trimmed_str(args, "hand_id", None)?;
+    if let Some(hand_id) = existing_hand_id.as_deref() {
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+    }
+
+    let trigger = build_schedule_watch_trigger(args)?;
+    let pre_payment_actions = parse_optional_string_array(args, "clicks")?
+        .into_iter()
+        .map(|s| WatchActionStepDto::ClickText {
+            name_contains: s,
+            role: None,
         })
-        .unwrap_or_default();
+        .collect();
 
     let execution_profile = parse_mcp_execution_profile(args)?;
     let calibrate_server_clock = parse_optional_bool(args, "calibrate_server_clock")?;
@@ -1795,24 +1926,17 @@ async fn call_sahasra_schedule_watch(
     let script_name = parse_optional_trimmed_str(args, "script_name", None)?;
     let script_pipeline = parse_optional_json_object(args, "script_pipeline", None)?;
     let script_vars = parse_mcp_string_map(args.get("script_vars"), "script_vars", None)?;
+    let notify_desktop = parse_optional_bool(args, "notify_desktop")?.unwrap_or(true);
 
     let req = CreateScheduleRequestDto {
         name,
         enclave: Some(enclave),
         url,
-        existing_hand_id: args
-            .get("hand_id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned),
+        existing_hand_id,
         trigger,
         pre_payment_actions,
         handoff_mode: "wait_for_human_payment".to_owned(),
-        notify_desktop: args
-            .get("notify_desktop")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
+        notify_desktop,
         captcha_guard_keywords: Vec::new(),
         execution_profile,
         calibrate_server_clock,
@@ -1931,13 +2055,7 @@ fn parse_mcp_protocol_action(
 }
 
 fn parse_optional_bool(args: &Value, field: &str) -> Result<Option<bool>, McpToolErrorPayload> {
-    match args.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(raw) => raw
-            .as_bool()
-            .map(Some)
-            .ok_or_else(|| invalid_arg_error(&format!("`{field}` must be a boolean"), None)),
-    }
+    parse_optional_bool_for(args, field, None)
 }
 
 fn parse_optional_http_status(
@@ -2560,19 +2678,33 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
     {
-        if let ActKind::Upload { handle, files } = &kind {
-            if handle.trim().is_empty() {
+        match &kind {
+            ActKind::Click { handle }
+            | ActKind::Type { handle, .. }
+            | ActKind::Hover { handle }
+            | ActKind::Select { handle, .. }
+                if handle.trim().is_empty() =>
+            {
                 return Err(invalid_arg_error(
-                    "`upload` requires non-empty `handle`",
+                    "action requires a non-empty `handle`",
                     hand_id,
                 ));
             }
-            if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
-                return Err(invalid_arg_error(
-                    "`upload` requires a non-empty `files` array of file paths",
-                    hand_id,
-                ));
+            ActKind::Upload { handle, files } => {
+                if handle.trim().is_empty() {
+                    return Err(invalid_arg_error(
+                        "`upload` requires non-empty `handle`",
+                        hand_id,
+                    ));
+                }
+                if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
+                    return Err(invalid_arg_error(
+                        "`upload` requires a non-empty `files` array of file paths",
+                        hand_id,
+                    ));
+                }
             }
+            _ => {}
         }
         return Ok(kind);
     }
@@ -2586,33 +2718,18 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
             let url = required_str(val, "url", hand_id)?.to_owned();
             Ok(ActKind::Navigate { url })
         }
-        "click" => {
-            let handle = val
-                .get("ref")
-                .or_else(|| val.get("handle"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| invalid_arg_error("`click` requires `ref` or `handle`", hand_id))?
-                .to_owned();
-            Ok(ActKind::Click { handle })
-        }
+        "click" => Ok(ActKind::Click {
+            handle: required_action_handle(val, "`click`", hand_id)?,
+        }),
         "type" | "fill" => {
-            let handle = val
-                .get("ref")
-                .or_else(|| val.get("handle"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| {
-                    invalid_arg_error("`type`/`fill` requires `ref` or `handle`", hand_id)
-                })?
-                .to_owned();
-            let text = val
-                .get("text")
-                .or_else(|| val.get("value"))
+            let handle = required_action_handle(val, "`type`/`fill`", hand_id)?;
+            let text = get_non_null_alias(val, "text", "value")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
                     invalid_arg_error("`type`/`fill` requires `text` or `value`", hand_id)
                 })?
                 .to_owned();
-            let submit = val.get("submit").and_then(Value::as_bool).unwrap_or(false);
+            let submit = parse_optional_bool_for(val, "submit", hand_id)?.unwrap_or(false);
             Ok(ActKind::Type {
                 handle,
                 text,
@@ -2624,11 +2741,12 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
             Ok(ActKind::Key { key })
         }
         "wait" | "wait_ms" => {
-            let ms = val
-                .get("ms")
-                .or_else(|| val.get("timeout_ms"))
-                .and_then(Value::as_u64)
-                .unwrap_or(500);
+            let ms = match get_non_null_alias(val, "ms", "timeout_ms") {
+                None => 500,
+                Some(raw) => raw.as_u64().ok_or_else(|| {
+                    invalid_arg_error("`ms` must be a non-negative integer", hand_id)
+                })?,
+            };
             Ok(ActKind::WaitMs { ms })
         }
         "eval" => {
@@ -2640,9 +2758,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         }),
         "select" => {
             let handle = required_action_handle(val, "`select`", hand_id)?;
-            let value = val
-                .get("value")
-                .or_else(|| val.get("text"))
+            let value = get_non_null_alias(val, "value", "text")
                 .and_then(Value::as_str)
                 .ok_or_else(|| invalid_arg_error("`select` requires `value` or `text`", hand_id))?
                 .to_owned();
@@ -2702,9 +2818,7 @@ fn parse_mcp_upload_action(
             vec![single.clone()]
         }
         Some(Value::Null) | None => {
-            let single = val
-                .get("file")
-                .or_else(|| val.get("path"))
+            let single = get_non_null_alias(val, "file", "path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
@@ -2730,15 +2844,14 @@ fn required_action_handle(
     action_label: &str,
     hand_id: Option<&str>,
 ) -> Result<String, McpToolErrorPayload> {
-    val.get("ref")
-        .or_else(|| val.get("handle"))
+    get_non_null_alias(val, "ref", "handle")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .ok_or_else(|| {
             invalid_arg_error(
-                &format!("{action_label} requires `ref` or `handle`"),
+                &format!("{action_label} requires non-empty `ref` or `handle`"),
                 hand_id,
             )
         })
@@ -2748,8 +2861,8 @@ fn parse_mcp_scroll_action(
     val: &Value,
     hand_id: Option<&str>,
 ) -> Result<ActKind, McpToolErrorPayload> {
-    let handle = match val.get("ref").or_else(|| val.get("handle")) {
-        None | Some(Value::Null) => None,
+    let handle = match get_non_null_alias(val, "ref", "handle") {
+        None => None,
         Some(raw) => {
             let Some(s) = raw.as_str() else {
                 return Err(invalid_arg_error(
@@ -2765,10 +2878,10 @@ fn parse_mcp_scroll_action(
             }
         }
     };
-    let horizontal_raw = val.get("delta_x").or_else(|| val.get("dx"));
-    let vertical_raw = val.get("delta_y").or_else(|| val.get("dy"));
-    let horizontal_set = horizontal_raw.is_some_and(|v| !v.is_null());
-    let vertical_set = vertical_raw.is_some_and(|v| !v.is_null());
+    let horizontal_raw = get_non_null_alias(val, "delta_x", "dx");
+    let vertical_raw = get_non_null_alias(val, "delta_y", "dy");
+    let horizontal_set = horizontal_raw.is_some();
+    let vertical_set = vertical_raw.is_some();
     let delta_x = parse_optional_i32(horizontal_raw, "delta_x", hand_id)?.unwrap_or(0);
     let mut delta_y = parse_optional_i32(vertical_raw, "delta_y", hand_id)?.unwrap_or(0);
     if !horizontal_set && !vertical_set && handle.is_none() {
@@ -2790,7 +2903,7 @@ fn parse_mcp_wait_action(
     match action {
         "wait_for_text" | "wait_text" => {
             let text = required_str(val, "text", hand_id)?.to_owned();
-            let absent = parse_optional_bool(val, "absent")?.unwrap_or(false);
+            let absent = parse_optional_bool_for(val, "absent", hand_id)?.unwrap_or(false);
             Ok(ActKind::WaitForText {
                 text,
                 absent,
@@ -2798,9 +2911,7 @@ fn parse_mcp_wait_action(
             })
         }
         "wait_for_url" | "wait_url" => {
-            let pattern = val
-                .get("pattern")
-                .or_else(|| val.get("url"))
+            let pattern = get_non_null_alias(val, "pattern", "url")
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -2844,8 +2955,8 @@ fn parse_optional_wait_timeout_ms(
     val: &Value,
     hand_id: Option<&str>,
 ) -> Result<u64, McpToolErrorPayload> {
-    match val.get("timeout_ms").or_else(|| val.get("ms")) {
-        None | Some(Value::Null) => Ok(5_000),
+    match get_non_null_alias(val, "timeout_ms", "ms") {
+        None => Ok(5_000),
         Some(raw) => raw.as_u64().ok_or_else(|| {
             invalid_arg_error("`timeout_ms` must be a non-negative integer", hand_id)
         }),
@@ -2857,27 +2968,21 @@ fn parse_swarm_task_spec(val: &Value, index: usize) -> Result<SwarmTaskSpec, Mcp
         return Ok(spec);
     }
 
-    let id = val
-        .get("id")
-        .and_then(Value::as_str)
-        .map_or_else(|| format!("t{}", index + 1), ToOwned::to_owned);
+    let id =
+        parse_optional_trimmed_str(val, "id", None)?.unwrap_or_else(|| format!("t{}", index + 1));
     let url = required_str(val, "url", None)?.to_owned();
-    let name = val
-        .get("name")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let enclave = val
-        .get("enclave")
-        .and_then(Value::as_str)
-        .map(ToOwned::to_owned);
-    let timeout_secs = val.get("timeout_secs").and_then(Value::as_u64);
+    let name = parse_optional_raw_str(val, "name", None)?;
+    let enclave = parse_optional_trimmed_str(val, "enclave", None)?;
+    let timeout_secs = parse_optional_positive_u64(val, "timeout_secs", None)?;
     let mut actions = Vec::new();
-    if let Some(raw_steps) = val
-        .get("actions")
-        .or_else(|| val.get("steps"))
-        .and_then(Value::as_array)
-    {
-        for step in raw_steps {
+    if let Some(raw_steps) = get_non_null_alias(val, "actions", "steps") {
+        let Some(arr) = raw_steps.as_array() else {
+            return Err(invalid_arg_error(
+                "swarm task `actions`/`steps` must be an array",
+                None,
+            ));
+        };
+        for step in arr {
             actions.push(parse_mcp_action(step, None)?);
         }
     }
@@ -3098,10 +3203,24 @@ pub fn tool_definitions_for_profile(profile: McpProfile) -> Vec<Value> {
     }
 }
 
+/// Returns the JSON Schema definitions enabled for the active [`McpConfig`]
+/// (applying both `--profile` and `--read-only` filtering).
+pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
+    let mut defs = tool_definitions_for_profile(config.profile);
+    if config.read_only {
+        defs.retain(|def| {
+            def.get("name")
+                .and_then(Value::as_str)
+                .is_some_and(McpConfig::is_read_only_tool)
+        });
+    }
+    defs
+}
+
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/network/screenshot/pdf",
+        "description": "Inspect console/net/img/pdf",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3125,7 +3244,8 @@ fn wave_l_tool_definitions() -> Vec<Value> {
                 "landscape": { "type": "boolean" },
                 "print_background": { "type": "boolean" },
                 "scale": { "type": "number" },
-                "page_ranges": { "type": "string" }
+                "page_ranges": { "type": "string" },
+                "prefer_css_page_size": { "type": "boolean" }
             },
             "required": ["hand_id", "kind"]
         }
@@ -3446,7 +3566,7 @@ fn phase456_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_hibernate",
-            "description": "Checkpoint & hibernate Hand",
+            "description": "Hibernate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3464,7 +3584,7 @@ fn phase456_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_migrate",
-            "description": "Migrate Hand eco/full",
+            "description": "Migrate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3532,7 +3652,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_create",
-            "description": "Create browser Hand",
+            "description": "Create Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3553,7 +3673,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_list",
-            "description": "List Hands and RAM",
+            "description": "List Hands",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3571,7 +3691,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_navigate",
-            "description": "Navigate Hand URL/history",
+            "description": "Navigate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3582,17 +3702,18 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"], "default": "goto" },
+                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"] },
                     "url": { "type": "string" },
-                    "return_snapshot": { "type": "boolean", "default": false },
-                    "include_text": { "type": "boolean", "default": false }
+                    "return_snapshot": { "type": "boolean" },
+                    "include_text": { "type": "boolean", "default": false },
+                    "include_iframes": { "type": "boolean" }
                 },
                 "required": ["hand_id"]
             }
         }),
         json!({
             "name": "hand_snapshot",
-            "description": "Capture AXTree snapshot/diff",
+            "description": "AXTree snapshot/diff",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -3608,16 +3729,8 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                     "max_nodes": { "type": "integer" },
                     "include_text": { "type": "boolean", "default": false },
                     "selector": { "type": "string" },
-                    "include_iframes": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Pierce child iframes"
-                    },
-                    "include_nodes": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Include nodes[]"
-                    }
+                    "include_iframes": { "type": "boolean", "default": false },
+                    "include_nodes": { "type": "boolean", "default": false }
                 },
                 "required": ["hand_id"]
             }
@@ -3661,6 +3774,7 @@ fn hand_act_tool_definition() -> Value {
                     ]
                 },
                 "ref": { "type": "string" },
+                "url": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
                 "text": { "type": "string" },
                 "value": { "type": "string" },
@@ -3676,7 +3790,8 @@ fn hand_act_tool_definition() -> Value {
                 "expression": { "type": "string" },
                 "expected_rev": { "type": "integer" },
                 "return_diff": { "type": "boolean" },
-                "include_text": { "type": "boolean", "default": false }
+                "include_text": { "type": "boolean", "default": false },
+                "include_iframes": { "type": "boolean" }
             },
             "required": ["hand_id", "action"]
         }
@@ -3687,7 +3802,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Batch: click/type/hover/select/scroll/upload/wait_for_*",
+            "description": "Run Hand action batch",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3701,6 +3816,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                     "expected_rev": { "type": "integer" },
                     "return_diff": { "type": "boolean" },
                     "include_text": { "type": "boolean", "default": false },
+                    "include_iframes": { "type": "boolean" },
                     "steps": { "type": "array", "minItems": 1, "items": { "type": "object" } }
                 },
                 "required": ["hand_id", "steps"]
@@ -3727,7 +3843,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_request_takeover",
-            "description": "Request human Takeover",
+            "description": "Request Takeover",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -3746,7 +3862,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "hand_close",
-            "description": "Close or hibernate Hand",
+            "description": "Close/hibernate Hand",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
