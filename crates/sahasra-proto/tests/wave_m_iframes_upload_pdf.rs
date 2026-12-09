@@ -435,6 +435,7 @@ async fn native_http_eco_srcdoc_iframes_and_upload() -> TestResult {
         .map(|n| n.handle.clone())
         .ok_or("missing Card Number handle inside srcdoc iframe")?;
 
+    let invoice_file = TempFileGuard::create("invoice.pdf", b"%PDF-1.4\n%%EOF\n")?;
     driver
         .act(
             &hand,
@@ -442,7 +443,7 @@ async fn native_http_eco_srcdoc_iframes_and_upload() -> TestResult {
                 actions: vec![
                     ActKind::Upload {
                         handle: file_handle.clone(),
-                        files: vec!["/docs/invoice.pdf".to_owned()],
+                        files: vec![invoice_file.path_string()],
                     },
                     ActKind::Type {
                         handle: card_handle,

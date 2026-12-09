@@ -88,6 +88,7 @@ struct HandSnapshotState {
     current_rev: u64,
     next_elem_seq: u64,
     invalidated: bool,
+    has_full_baseline: bool,
     active_handles: BTreeMap<String, ActiveHandleEntry>,
     dom_id_to_handle: HashMap<i64, String>,
     key_to_handle: HashMap<(String, String, usize), String>,
@@ -123,6 +124,7 @@ impl HandSnapshotState {
             current_rev: 0,
             next_elem_seq: 1,
             invalidated: false,
+            has_full_baseline: false,
             active_handles: BTreeMap::new(),
             dom_id_to_handle: HashMap::new(),
             key_to_handle: HashMap::new(),
@@ -141,6 +143,7 @@ impl HandSnapshotState {
         self.dom_id_to_handle.clear();
         self.key_to_handle.clear();
         self.invalidated = true;
+        self.has_full_baseline = false;
     }
 
     fn prune_history(&mut self) {
@@ -196,6 +199,113 @@ impl HandSnapshotState {
 
         (next_nodes, next_entries, next_dom_map, next_key_map)
     }
+    fn capture_partial(
+        &mut self,
+        hand_id: &HandId,
+        url: &str,
+        title: &str,
+        kept_full: &[PreparedNode],
+        req: &SnapshotRequest,
+        is_scoped: bool,
+    ) -> SnapshotResponse {
+        let kept_slice = match req.max_nodes {
+            Some(limit) if limit < kept_full.len() => &kept_full[..limit],
+            _ => kept_full,
+        };
+        let (next_nodes, next_entries, next_dom_map, next_key_map) =
+            self.assign_handles(hand_id, kept_slice);
+
+        let prev_latest_rev = self.current_rev;
+        let response_rev = if !self.invalidated && prev_latest_rev > 0 {
+            prev_latest_rev
+        } else {
+            let bumped = prev_latest_rev.saturating_add(1);
+            self.current_rev = bumped;
+            self.invalidated = false;
+            bumped
+        };
+
+        for (handle, backend_dom_node_id, bounds, node) in next_entries {
+            self.active_handles.insert(
+                handle,
+                ActiveHandleEntry {
+                    rev: response_rev,
+                    backend_dom_node_id,
+                    bounds,
+                    node,
+                },
+            );
+        }
+        self.dom_id_to_handle.extend(next_dom_map);
+        for (key, handle) in next_key_map {
+            if is_scoped {
+                self.key_to_handle.entry(key).or_insert(handle);
+            } else {
+                self.key_to_handle.insert(key, handle);
+            }
+        }
+
+        match req.mode {
+            SnapshotMode::Full => {
+                let text = render_full_snapshot(hand_id, response_rev, url, title, &next_nodes);
+                SnapshotResponse {
+                    hand_id: hand_id.clone(),
+                    rev: response_rev,
+                    url: url.to_owned(),
+                    title: title.to_owned(),
+                    changed: true,
+                    mode: SnapshotMode::Full,
+                    nodes: next_nodes,
+                    removed_handles: Vec::new(),
+                    text,
+                }
+            }
+            SnapshotMode::Diff => {
+                let baseline_rev = req.since_rev.unwrap_or(prev_latest_rev);
+                let baseline = if baseline_rev > 0 {
+                    self.history.get(&baseline_rev).cloned()
+                } else {
+                    None
+                };
+                if !is_scoped && let Some(ref base) = baseline {
+                    let (full_nodes, full_entries, full_dom_map, full_key_map) =
+                        self.assign_handles(hand_id, kept_full);
+                    for (handle, backend_dom_node_id, bounds, node) in full_entries {
+                        self.active_handles.insert(
+                            handle,
+                            ActiveHandleEntry {
+                                rev: response_rev,
+                                backend_dom_node_id,
+                                bounds,
+                                node,
+                            },
+                        );
+                    }
+                    self.dom_id_to_handle.extend(full_dom_map);
+                    self.key_to_handle.extend(full_key_map);
+                    build_diff_response(
+                        hand_id,
+                        baseline_rev,
+                        Some(base),
+                        response_rev,
+                        url,
+                        title,
+                        &full_nodes,
+                    )
+                } else {
+                    build_diff_response(
+                        hand_id,
+                        baseline_rev,
+                        baseline.as_ref(),
+                        response_rev,
+                        url,
+                        title,
+                        &next_nodes,
+                    )
+                }
+            }
+        }
+    }
 }
 
 /// Stateful per-hand AXTree compactor, stable `@hN:eM` handle registry, and Delta Diff engine.
@@ -243,21 +353,32 @@ impl SnapshotEngine {
     ) -> SnapshotResponse {
         let state = self.hands.entry(hand_id.clone()).or_default();
 
-        let mut kept = compact_raw_nodes(
+        let kept_full = compact_raw_nodes(
             raw_nodes,
             CompactOptions {
                 include_text: req.include_text,
                 include_iframes: req.include_iframes,
             },
         );
-        let limit = req.max_nodes.unwrap_or(usize::MAX);
-        kept.truncate(limit);
+        let is_scoped = req
+            .selector
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let is_truncated = req.max_nodes.is_some_and(|limit| limit < kept_full.len());
+        if is_scoped || is_truncated {
+            // Preserve all existing page handles and the full-page `--diff` baseline when
+            // capturing scoped (`--selector`) or truncated (`--max-nodes`) snapshots.
+            return state.capture_partial(hand_id, url, title, &kept_full, req, is_scoped);
+        }
 
         let (next_nodes, next_entries, next_dom_map, next_key_map) =
-            state.assign_handles(hand_id, &kept);
+            state.assign_handles(hand_id, &kept_full);
 
         let prev_latest_rev = state.current_rev;
-        let unchanged_vs_latest = !state.invalidated
+
+        let unchanged_vs_latest = state.has_full_baseline
+            && !state.invalidated
             && prev_latest_rev > 0
             && state.history.get(&prev_latest_rev).is_some_and(|prev| {
                 prev.url == url && prev.title == title && prev.nodes == next_nodes
@@ -269,6 +390,7 @@ impl SnapshotEngine {
             let bumped = prev_latest_rev.saturating_add(1);
             state.current_rev = bumped;
             state.invalidated = false;
+            state.has_full_baseline = true;
             state.history.insert(
                 bumped,
                 StoredSnapshot {

@@ -225,12 +225,27 @@ async fn verify_mock_negative_waits_and_screenshots(
     assert_eq!((jpeg.width, jpeg.height), (1, 1));
     assert!(jpeg.byte_len > 10);
 
+    let webp = driver
+        .capture_screenshot(
+            hand,
+            &ScreenshotRequest {
+                format: "webp".to_owned(),
+                quality: Some(80),
+                ..ScreenshotRequest::default()
+            },
+        )
+        .await?;
+    assert_eq!(webp.format, "webp");
+    assert_eq!(webp.mime_type, "image/webp");
+    assert_eq!((webp.width, webp.height), (1, 1));
+    assert!(webp.byte_len >= 24);
+
     let invalid = expect_err(
         driver
             .capture_screenshot(
                 hand,
                 &ScreenshotRequest {
-                    format: "webp".to_owned(),
+                    format: "bmp".to_owned(),
                     ..ScreenshotRequest::default()
                 },
             )
@@ -381,8 +396,11 @@ async fn verify_mock_network_logs(driver: &MockBrowserDriver, hand: &HandId) -> 
             },
         )
         .await?;
-    assert_eq!(net_failed.entries.len(), 1);
-    assert_eq!(net_failed.entries[0].request_id, "r3");
+    assert_eq!(net_failed.entries.len(), 2);
+    assert_eq!(net_failed.entries[0].request_id, "r2");
+    assert_eq!(net_failed.entries[0].status, Some(500));
+    assert_eq!(net_failed.entries[1].request_id, "r3");
+    assert!(net_failed.entries[1].failed);
     assert_eq!(
         driver
             .network_logs(hand, &NetworkQuery::default())

@@ -28,6 +28,7 @@ use crate::driver::{
 const MOCK_SCREENCAST_CAPACITY: usize = 32;
 const MOCK_PNG_1X1_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
 const MOCK_JPEG_1X1_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+const MOCK_WEBP_1X1_B64: &str = "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
 /// Base64 encoding of `%PDF-1.4\n%%EOF\n` (15 bytes).
 const MOCK_PDF_B64: &str = "JVBERi0xLjQKJSVFT0YK";
 
@@ -609,10 +610,10 @@ impl BrowserDriver for MockBrowserDriver {
         let st = self.state.lock().await;
         st.ensure_open()?;
         let (format, mime_type) = normalize_screenshot_format(&req.format)?;
-        let data_b64 = if format == "jpeg" {
-            MOCK_JPEG_1X1_B64
-        } else {
-            MOCK_PNG_1X1_B64
+        let data_b64 = match format {
+            "jpeg" => MOCK_JPEG_1X1_B64,
+            "webp" => MOCK_WEBP_1X1_B64,
+            _ => MOCK_PNG_1X1_B64,
         };
         let bytes = decode_base64(data_b64).unwrap_or_default();
         let (width, height) = parse_image_dimensions(format, &bytes).unwrap_or((1, 1));

@@ -1595,6 +1595,7 @@ fn assert_all_handles_resolve(
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
     let fixture = build_saas_dashboard_fixture();
     let raw_nodes = parse_cdp_ax_tree(&fixture.base_payload);
@@ -1643,11 +1644,12 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
     assert_eq!(trunc_15.nodes, full.nodes[..15]);
     assert_all_handles_resolve(&engine, &trunc_15, &full_dom_ids[..15]);
 
-    for dropped in &full.nodes[15..] {
-        let err = engine
-            .resolve_handle(&dropped.handle, Some(trunc_15.rev))
-            .expect_err("truncated handle must not remain active in registry");
-        assert!(err.to_string().contains(STALE_ELEMENT_REF_CODE));
+    // Truncated snapshots preserve all previously registered handles and the full-page baseline.
+    for remaining in &full.nodes[15..] {
+        let resolved = engine
+            .resolve_handle(&remaining.handle, Some(trunc_15.rev))
+            .expect("truncated snapshot must preserve existing page handles");
+        assert_eq!(resolved.handle, remaining.handle);
     }
 
     let same_trunc = engine.capture(
@@ -1683,10 +1685,31 @@ fn w2_gate_max_nodes_truncation_is_deterministic_and_preserves_handle_lookup() {
         },
     );
     assert!(trunc_zero.nodes.is_empty());
-    let err_zero = engine
+    let preserved = engine
         .resolve_handle(&trunc_15.nodes[0].handle, Some(trunc_zero.rev))
-        .expect_err("zero-node snapshot must clear active handles");
-    assert!(err_zero.to_string().contains(STALE_ELEMENT_REF_CODE));
+        .expect("zero-node truncated snapshot must preserve active page handles");
+    assert_eq!(preserved.handle, trunc_15.nodes[0].handle);
+
+    let full_diff_after_partial = engine.capture(
+        &hand,
+        fixture.url,
+        fixture.title,
+        &raw_nodes,
+        &SnapshotRequest {
+            mode: SnapshotMode::Diff,
+            since_rev: None,
+            max_nodes: None,
+            include_text: false,
+            selector: None,
+            include_iframes: false,
+        },
+    );
+    assert!(
+        !full_diff_after_partial.changed,
+        "truncated snapshots must not corrupt the full-page diff baseline"
+    );
+    assert_eq!(full_diff_after_partial.rev, full.rev);
+    assert!(full_diff_after_partial.text.is_empty());
 
     let restored = engine.capture(
         &hand,

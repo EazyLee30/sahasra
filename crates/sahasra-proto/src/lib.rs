@@ -27,4 +27,6 @@ pub use eco::{
     probe_cdp_capabilities,
 };
 pub use mock::{MockBrowserDriver, MockPage};
-pub use native_eco::{NativeHttpEcoConfig, NativeHttpEcoDriver, parse_html_to_ax_nodes};
+pub use native_eco::{
+    NativeHttpEcoConfig, NativeHttpEcoDriver, UrlPolicyValidator, parse_html_to_ax_nodes,
+};

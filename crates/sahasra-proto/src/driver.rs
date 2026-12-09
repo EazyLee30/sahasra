@@ -319,8 +319,9 @@ pub struct KeyInputEvent {
 impl KeyInputEvent {
     /// Constructs a `keyDown` event for a named key (e.g. `"Enter"`, `"Escape"`, `"a"`).
     pub fn key_down(key: impl Into<String>) -> Self {
-        let key = key.into();
-        let (code, vk, text) = key_metadata(&key);
+        let raw_key = key.into();
+        let (code, vk, text) = key_metadata(&raw_key);
+        let key = normalize_key_name(raw_key);
         Self {
             kind: KeyEventKind::Down,
             key,
@@ -333,8 +334,9 @@ impl KeyInputEvent {
 
     /// Constructs a `keyUp` event for a named key.
     pub fn key_up(key: impl Into<String>) -> Self {
-        let key = key.into();
-        let (code, vk, _) = key_metadata(&key);
+        let raw_key = key.into();
+        let (code, vk, _) = key_metadata(&raw_key);
+        let key = normalize_key_name(raw_key);
         Self {
             kind: KeyEventKind::Up,
             key,
@@ -359,29 +361,71 @@ impl KeyInputEvent {
     }
 }
 
+fn normalize_key_name(key: String) -> String {
+    match key.as_str() {
+        "\n" | "\r" => "Enter".to_owned(),
+        "\t" => "Tab".to_owned(),
+        _ => key,
+    }
+}
+
 fn key_metadata(key: &str) -> (Option<String>, Option<i32>, Option<String>) {
     match key {
-        "Enter" => (Some("Enter".to_owned()), Some(13), Some("\r".to_owned())),
-        "Tab" => (Some("Tab".to_owned()), Some(9), None),
+        "Enter" | "\n" | "\r" => (Some("Enter".to_owned()), Some(13), Some("\r".to_owned())),
+        "Tab" | "\t" => (Some("Tab".to_owned()), Some(9), None),
         "Escape" => (Some("Escape".to_owned()), Some(27), None),
         "Backspace" => (Some("Backspace".to_owned()), Some(8), None),
         "Delete" => (Some("Delete".to_owned()), Some(46), None),
+        "Insert" => (Some("Insert".to_owned()), Some(45), None),
+        "Home" => (Some("Home".to_owned()), Some(36), None),
+        "End" => (Some("End".to_owned()), Some(35), None),
+        "PageUp" => (Some("PageUp".to_owned()), Some(33), None),
+        "PageDown" => (Some("PageDown".to_owned()), Some(34), None),
         "ArrowUp" => (Some("ArrowUp".to_owned()), Some(38), None),
         "ArrowDown" => (Some("ArrowDown".to_owned()), Some(40), None),
         "ArrowLeft" => (Some("ArrowLeft".to_owned()), Some(37), None),
         "ArrowRight" => (Some("ArrowRight".to_owned()), Some(39), None),
         "Space" | " " => (Some("Space".to_owned()), Some(32), Some(" ".to_owned())),
         other if other.chars().count() == 1 => {
-            let vk = other.chars().next().and_then(|c| {
-                if c.is_ascii() {
-                    Some(i32::from(c.to_ascii_uppercase() as u8))
-                } else {
-                    None
-                }
-            });
-            (None, vk, Some(other.to_owned()))
+            let Some(ch) = other.chars().next() else {
+                return (None, None, None);
+            };
+            let (code, vk) = single_char_code_and_vk(ch);
+            (code, vk, Some(other.to_owned()))
         }
         _ => (None, None, None),
+    }
+}
+
+fn single_char_code_and_vk(ch: char) -> (Option<String>, Option<i32>) {
+    match ch {
+        'a'..='z' | 'A'..='Z' => {
+            let upper = ch.to_ascii_uppercase();
+            (Some(format!("Key{upper}")), Some(i32::from(upper as u8)))
+        }
+        '0'..='9' => (Some(format!("Digit{ch}")), Some(i32::from(ch as u8))),
+        '!' => (Some("Digit1".to_owned()), Some(49)),
+        '@' => (Some("Digit2".to_owned()), Some(50)),
+        '#' => (Some("Digit3".to_owned()), Some(51)),
+        '$' => (Some("Digit4".to_owned()), Some(52)),
+        '%' => (Some("Digit5".to_owned()), Some(53)),
+        '^' => (Some("Digit6".to_owned()), Some(54)),
+        '&' => (Some("Digit7".to_owned()), Some(55)),
+        '*' => (Some("Digit8".to_owned()), Some(56)),
+        '(' => (Some("Digit9".to_owned()), Some(57)),
+        ')' => (Some("Digit0".to_owned()), Some(48)),
+        ';' | ':' => (Some("Semicolon".to_owned()), Some(186)),
+        '=' | '+' => (Some("Equal".to_owned()), Some(187)),
+        ',' | '<' => (Some("Comma".to_owned()), Some(188)),
+        '-' | '_' => (Some("Minus".to_owned()), Some(189)),
+        '.' | '>' => (Some("Period".to_owned()), Some(190)),
+        '/' | '?' => (Some("Slash".to_owned()), Some(191)),
+        '`' | '~' => (Some("Backquote".to_owned()), Some(192)),
+        '[' | '{' => (Some("BracketLeft".to_owned()), Some(219)),
+        '\\' | '|' => (Some("Backslash".to_owned()), Some(220)),
+        ']' | '}' => (Some("BracketRight".to_owned()), Some(221)),
+        '\'' | '"' => (Some("Quote".to_owned()), Some(222)),
+        _ => (None, None),
     }
 }
 
