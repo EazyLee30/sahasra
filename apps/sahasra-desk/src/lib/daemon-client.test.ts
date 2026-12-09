@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, test } from 'bun:test';
 import {
   auditRecordToEventDto,
+  buildDefaultDeskDagNodes,
   buildMultiCursorTargets,
   createDaemonClient,
   daemonEventToDto,
@@ -12,6 +13,8 @@ import {
   normalizeConsoleEntry,
   normalizeConsoleLogResponse,
   normalizeDeleteScriptResponse,
+  normalizeEnclaveProxyStatus,
+  normalizeMigrationReport,
   normalizeNetworkEntry,
   normalizeNetworkLogResponse,
   normalizeOtaApplyResponse,
@@ -30,6 +33,8 @@ import {
   normalizeScriptSummary,
   normalizeStopScriptRecordingResponse,
   parseProtocolPipelineInput,
+  requestLiveResume,
+  requestLiveTakeover,
   validateHandIdInput,
 } from './daemon-client';
 import {
@@ -1504,8 +1509,9 @@ describe('DaemonControlClient — Phase 6 Enclave Proxy (Fail-Closed)', () => {
     const startReq = requests.find((r) => r.url.endsWith('/v1/enclaves/staging/proxy/start'));
     expect(startReq?.method).toBe('POST');
     expect(startReq?.body).toEqual({
-      upstream_url: 'http://127.0.0.1:8890',
-      fail_closed: true,
+      routing_mode: 'proxy',
+      upstream_endpoint: 'http://127.0.0.1:8890',
+      strict_isolation: true,
     });
 
     const stopReq = requests.find((r) => r.url.endsWith('/v1/enclaves/staging/proxy/stop'));
@@ -6592,11 +6598,21 @@ describe('DaemonControlClient — Wave M Live DevTools & Export', () => {
     expect(badIdErr).not.toBeNull();
   });
 
-  test('live-http calls /v1/hands/{id}/console|network|screenshot|pdf with query params/bodies and falls back cleanly on error', async () => {
-    let failNext = false;
+  test('live-http calls /v1/hands/{id}/console|network|screenshot|pdf with query params/bodies and propagates real HTTP errors without demo fallback', async () => {
+    let failStatus: number | null = null;
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
-      if (failNext) {
-        throw new Error('ECONNREFUSED');
+      if (failStatus !== null) {
+        return makeJsonResponse(
+          {
+            ok: false,
+            data: null,
+            error: {
+              code: failStatus === 404 ? 'HAND_NOT_FOUND' : failStatus === 403 ? 'POLICY_DENIED' : 'INTERNAL',
+              message: `Daemon failed with HTTP ${failStatus}`,
+            },
+          },
+          failStatus
+        );
       }
       if (url.includes('/v1/hands/h7/console') && method === 'GET') {
         return makeJsonResponse({
@@ -6745,24 +6761,39 @@ describe('DaemonControlClient — Wave M Live DevTools & Export', () => {
       prefer_css_page_size: false,
     });
 
-    // Live HTTP failure falls back seamlessly to simulated DevTools & export payloads
-    failNext = true;
-    const fallbackConsole = await client.getConsoleLogs('h7');
-    expect(fallbackConsole.entries.length).toBeGreaterThan(0);
-    const fallbackNet = await client.getNetworkLogs('h7');
-    expect(fallbackNet.entries.length).toBeGreaterThan(0);
-    const fallbackShot = await client.captureScreenshot('h7', { format: 'png' });
-    expect(fallbackShot.width).toBe(1280);
-    expect(fallbackShot.height).toBe(720);
-    const fallbackPdf = await client.capturePdf('h7', { print_background: true });
-    expect(atob(fallbackPdf.data_b64).startsWith('%PDF-1.4')).toBe(true);
+    // Live HTTP 404 / 403 / 500 errors MUST propagate when connected (never fabricate fake demo logs/PNG/PDF)
+    const emittedOnError: DaemonEventDto[] = [];
+    const unsubscribe = client.subscribeEvents((ev) => emittedOnError.push(ev));
+    try {
+      failStatus = 404;
+      await expect(client.getConsoleLogs('h-missing')).rejects.toThrow('Daemon failed with HTTP 404');
+      await expect(client.getNetworkLogs('h-missing')).rejects.toThrow('Daemon failed with HTTP 404');
+      await expect(client.captureScreenshot('h-missing', { format: 'png' })).rejects.toThrow(
+        'Daemon failed with HTTP 404'
+      );
+      await expect(client.capturePdf('h-missing', { print_background: true })).rejects.toThrow(
+        'Daemon failed with HTTP 404'
+      );
+
+      failStatus = 403;
+      await expect(client.getConsoleLogs('h7')).rejects.toThrow('Daemon failed with HTTP 403');
+      await expect(client.capturePdf('h7')).rejects.toThrow('Daemon failed with HTTP 403');
+
+      failStatus = 500;
+      await expect(client.getNetworkLogs('h7')).rejects.toThrow('Daemon failed with HTTP 500');
+      await expect(client.captureScreenshot('h7')).rejects.toThrow('Daemon failed with HTTP 500');
+
+      expect(emittedOnError).toHaveLength(0);
+    } finally {
+      unsubscribe();
+    }
   });
 
-  test('live-tauri invokes DevTools & Export commands and falls back cleanly if bridge command is unavailable', async () => {
+  test('live-tauri invokes DevTools & Export commands, forwards bearerToken when configured, and propagates live IPC errors', async () => {
     let failBridge = false;
     const { client, calls } = await connectClientToMockTauri(async (cmd) => {
       if (failBridge) {
-        throw new Error(`Command ${cmd} not registered`);
+        throw new Error(`sahasrad API error (HTTP 404, HAND_NOT_FOUND): hand not found (${cmd})`);
       }
       if (cmd === 'get_hand_console_logs') {
         return {
@@ -6826,6 +6857,8 @@ describe('DaemonControlClient — Wave M Live DevTools & Export', () => {
       throw new Error(`Unexpected command: ${cmd}`);
     });
 
+    client.setConfig({ bearerToken: 'shs_live_rbac_token' });
+
     const c = await client.getConsoleLogs('h3', { level: 'warn' });
     expect(c.entries[0]?.text).toBe('UDS warning');
     const n = await client.getNetworkLogs('h3', { limit: 10 });
@@ -6835,15 +6868,381 @@ describe('DaemonControlClient — Wave M Live DevTools & Export', () => {
     const p = await client.capturePdf('h3', { print_background: true });
     expect(p.byte_len).toBe(14);
 
-    expect(calls.some((call) => call.cmd === 'get_hand_console_logs')).toBe(true);
-    expect(calls.some((call) => call.cmd === 'get_hand_network_logs')).toBe(true);
-    expect(calls.some((call) => call.cmd === 'capture_hand_screenshot')).toBe(true);
-    expect(calls.some((call) => call.cmd === 'capture_hand_pdf')).toBe(true);
+    const consoleCall = calls.find((call) => call.cmd === 'get_hand_console_logs');
+    const netCall = calls.find((call) => call.cmd === 'get_hand_network_logs');
+    const shotCall = calls.find((call) => call.cmd === 'capture_hand_screenshot');
+    const pdfCall = calls.find((call) => call.cmd === 'capture_hand_pdf');
+    expect(consoleCall?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      query: { level: 'warn' },
+      bearerToken: 'shs_live_rbac_token',
+    });
+    expect(netCall?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      query: { limit: 10 },
+      bearerToken: 'shs_live_rbac_token',
+    });
+    expect(shotCall?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      payload: { format: 'png' },
+      bearerToken: 'shs_live_rbac_token',
+    });
+    expect(pdfCall?.args).toEqual({
+      endpoint: null,
+      handId: 'h3',
+      payload: { print_background: true },
+      bearerToken: 'shs_live_rbac_token',
+    });
 
     failBridge = true;
-    const fallbackShot = await client.captureScreenshot('h3', { format: 'png' });
-    expect(fallbackShot.width).toBe(1280);
-    const fallbackPdf = await client.capturePdf('h3');
-    expect(atob(fallbackPdf.data_b64).startsWith('%PDF-1.4')).toBe(true);
+    await expect(client.getConsoleLogs('h3')).rejects.toThrow('HTTP 404');
+    await expect(client.getNetworkLogs('h3')).rejects.toThrow('HTTP 404');
+    await expect(client.captureScreenshot('h3', { format: 'png' })).rejects.toThrow('HTTP 404');
+    await expect(client.capturePdf('h3')).rejects.toThrow('HTTP 404');
+  });
+});
+
+describe('Issue #46 regressions — RBAC 401/403, live takeover/resume, proxy & migration DTOs, DAG nodes & errors', () => {
+  test('fetchSnapshot(true) surfaces HTTP 403/401 from /v1/hands as auth/RBAC error instead of online', async () => {
+    for (const status of [401, 403] as const) {
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/v1/health')) {
+          return makeJsonResponse({
+            ok: true,
+            data: { status: 'ok', version: '1.3.4', pid: 42, uptime_secs: 10, driver: 'simulated' },
+            error: null,
+          });
+        }
+        if (url.endsWith('/v1/hands')) {
+          return makeJsonResponse(
+            {
+              ok: false,
+              data: null,
+              error: {
+                code: status === 401 ? 'UNAUTHORIZED' : 'POLICY_DENIED',
+                message: `RBAC denied (${status})`,
+              },
+            },
+            status
+          );
+        }
+        return makeJsonResponse({ ok: false, data: null, error: { message: 'Forbidden' } }, status);
+      }) as unknown as typeof fetch;
+
+      const client = createDaemonClient({ baseUrl: 'http://127.0.0.1:47821', bearerToken: '' });
+      const snap = await client.fetchSnapshot(true, INITIAL_DEMO_HANDS);
+
+      expect(snap.daemonConnected).toBe(false);
+      expect(snap.mode).toBe('demo-simulation');
+      expect(snap.fallbackReason).toContain(`HTTP ${status}`);
+      expect(snap.fallbackReason).toContain('RBAC');
+      expect(snap.authError).toBe(snap.fallbackReason);
+      expect(client.daemonConnected).toBe(false);
+
+      await expect(fetchLiveDaemonSnapshot(client.getConfig())).rejects.toThrow(`HTTP ${status}`);
+    }
+  });
+
+  test('fetchSnapshot(true) in live-tauri surfaces RBAC 403 from list_hands and returns empty hands array when 0 live hands exist', async () => {
+    setMockTauriInvoke(async (cmd) => {
+      if (cmd === 'daemon_health') {
+        return {
+          daemon_connected: true,
+          status: 'ok',
+          daemon_version: '1.3.4',
+          pid: 55,
+          uptime_sec: 12,
+          socket_path: '/tmp/sahasrad.sock',
+          available_engines: ['full'],
+          active_hands: 0,
+          max_hands: 12,
+          ram_budget: { used_mb: 0, limit_mb: 4096, ratio: 0, watermark: 'normal' },
+          edition: 'community',
+          driver: 'chromium',
+        };
+      }
+      if (cmd === 'list_hands') {
+        throw new Error('sahasrad API error (HTTP 403, POLICY_DENIED): missing bearer token');
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const rbacClient = createDaemonClient();
+    const rbacSnap = await rbacClient.fetchSnapshot(true, INITIAL_DEMO_HANDS);
+    expect(rbacSnap.daemonConnected).toBe(false);
+    expect(rbacSnap.authError).toContain('HTTP 403');
+    expect(rbacSnap.fallbackReason).toContain('missing bearer token');
+
+    // Now test 0 live hands with valid auth: snapshot.hands must be [] (not demo hands) and driver preserved
+    setMockTauriInvoke(async (cmd) => {
+      if (cmd === 'daemon_health') {
+        return {
+          daemon_connected: true,
+          status: 'ok',
+          daemon_version: '1.3.4',
+          pid: 55,
+          uptime_sec: 12,
+          socket_path: '/tmp/sahasrad.sock',
+          available_engines: ['full'],
+          active_hands: 0,
+          max_hands: 12,
+          ram_budget: { used_mb: 0, limit_mb: 4096, ratio: 0, watermark: 'normal' },
+          edition: 'community',
+          driver: 'chromium',
+        };
+      }
+      if (cmd === 'list_hands') {
+        return { daemon_connected: true, hands: [] };
+      }
+      if (cmd === 'license_status') {
+        return { daemon_connected: true, edition: 'community' };
+      }
+      if (cmd === 'list_audit_events') {
+        return { daemon_connected: true, events: [] };
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+
+    const emptyClient = createDaemonClient();
+    const emptySnap = await emptyClient.fetchSnapshot(true, INITIAL_DEMO_HANDS);
+    expect(emptySnap.daemonConnected).toBe(true);
+    expect(emptySnap.authError).toBeNull();
+    expect(emptySnap.fallbackReason).toBeNull();
+    expect(emptySnap.hands).toEqual([]);
+    expect(emptySnap.health.driver).toBe('chromium');
+  });
+
+  test('requestLiveTakeover and requestLiveResume normalize lowercase HandState and pause_reason in live-http mode', async () => {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/hands/h1/takeover') && init?.method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            state: 'paused',
+            interaction_mode: 'takeover',
+            takeover_token: 'tk_live_http_1',
+            agent_queue_frozen: true,
+            zero_restart: true,
+            reason: 'Solve MFA',
+            url: 'https://example.com/mfa',
+          },
+          error: null,
+        });
+      }
+      if (url.endsWith('/v1/hands/h1/resume') && init?.method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            hand_id: 'h1',
+            previous_state: 'hibernated',
+            state: 'running',
+            interaction_mode: 'observe',
+            url: 'https://example.com/dashboard',
+            snapshot_rev: 9,
+            human_note: 'Woke from Control Deck',
+            agent_queue_frozen: false,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    }) as unknown as typeof fetch;
+
+    const cfg = { baseUrl: 'http://127.0.0.1:47821', bearerToken: '' };
+    const takeover = await requestLiveTakeover(cfg, 'h1', 'Solve MFA');
+    expect(takeover).toEqual({
+      hand_id: 'h1',
+      state: 'Paused',
+      pause_reason: 'Takeover',
+      takeover_token: 'tk_live_http_1',
+      agent_queue_frozen: true,
+      zero_restart: true,
+    });
+
+    const resumed = await requestLiveResume(cfg, 'h1', 'Woke from Control Deck', true);
+    expect(resumed).toEqual({
+      hand_id: 'h1',
+      previous_state: 'Hibernated',
+      state: 'Running',
+      url: 'https://example.com/dashboard',
+      snapshot_rev: 9,
+      human_note: 'Woke from Control Deck',
+    });
+  });
+
+  test('resumeHand propagates daemon errors when connected (used by handleWakeHand)', async () => {
+    const { client } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/hands/h8/resume') && method === 'POST') {
+        return makeJsonResponse(
+          { ok: false, data: null, error: { code: 'HAND_NOT_FOUND', message: 'hand h8 missing' } },
+          404
+        );
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    await expect(client.resumeHand('h8', 'wake', true)).rejects.toThrow('hand h8 missing');
+  });
+
+  test('toggleEnclaveProxy sends StartProxyRequest fields and normalizeEnclaveProxyStatus reads requests_allowed/requests_blocked', async () => {
+    const { client, requests } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/enclaves/research/proxy/start') && method === 'POST') {
+        return makeJsonResponse({
+          ok: true,
+          data: {
+            enclave: 'research',
+            running: true,
+            listen_addr: '127.0.0.1:50123',
+            routing_mode: 'direct',
+            fail_closed: true,
+            upstream_configured: false,
+            upstream_healthy: true,
+            requests_allowed: 412,
+            requests_blocked: 19,
+            fail_closed_blocks: 3,
+            active_tunnels: 2,
+          },
+          error: null,
+        });
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+
+    const directStatus = await client.toggleEnclaveProxy('research', true, {
+      failClosed: true,
+    });
+    expect(directStatus.allowed_requests).toBe(412);
+    expect(directStatus.blocked_requests).toBe(19);
+    expect(requests.at(-1)?.body).toEqual({
+      routing_mode: 'direct',
+      strict_isolation: true,
+    });
+
+    await client.toggleEnclaveProxy('research', true, {
+      upstreamUrl: 'http://127.0.0.1:8899',
+      failClosed: false,
+    });
+    expect(requests.at(-1)?.body).toEqual({
+      routing_mode: 'proxy',
+      upstream_endpoint: 'http://127.0.0.1:8899',
+    });
+
+    // Direct normalizer check for both sahasrad canonical keys and legacy keys
+    const canonical = normalizeEnclaveProxyStatus(
+      {
+        enclave: 'work',
+        running: true,
+        requests_allowed: 77,
+        requests_blocked: 5,
+      },
+      'work'
+    );
+    expect(canonical?.allowed_requests).toBe(77);
+    expect(canonical?.blocked_requests).toBe(5);
+
+    const legacy = normalizeEnclaveProxyStatus(
+      {
+        enclave: 'work',
+        running: true,
+        allowed_requests: 33,
+        blocked_requests: 2,
+      },
+      'work'
+    );
+    expect(legacy?.allowed_requests).toBe(33);
+    expect(legacy?.blocked_requests).toBe(2);
+  });
+
+  test('buildDefaultDeskDagNodes creates valid flat nodes and startDagRun propagates HTTP 4xx/5xx & Tauri errors when connected', async () => {
+    const defaultNodes = buildDefaultDeskDagNodes('release-v2', 'staging');
+    expect(defaultNodes.length).toBeGreaterThanOrEqual(3);
+    expect(defaultNodes[0]).toMatchObject({
+      id: 'browser-preflight',
+      kind: 'browser',
+      enclave: 'staging',
+      depends_on: [],
+    });
+    expect(defaultNodes[0]?.url).toMatch(/^https:\/\//);
+    expect(defaultNodes[1]).toMatchObject({
+      id: 'operator-approval-gate',
+      kind: 'approval',
+      depends_on: ['browser-preflight'],
+    });
+    expect(defaultNodes[1]?.prompt).toContain('release-v2');
+
+    // live-http: HTTP 400 propagates instead of fabricating a local demo DAG
+    const { client: httpClient } = await connectClientToMockHttp((url, method) => {
+      if (url.endsWith('/v1/dags/runs') && method === 'POST') {
+        return makeJsonResponse(
+          {
+            ok: false,
+            data: null,
+            error: { code: 'INVALID_CONFIG', message: 'missing field `nodes`' },
+          },
+          400
+        );
+      }
+      return makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404);
+    });
+    await expect(
+      httpClient.startDagRun({ workflow_name: 'bad-dag', enclave: 'staging' })
+    ).rejects.toThrow('missing field `nodes`');
+
+    // live-tauri: daemon error propagates instead of fabricating a local demo DAG
+    const { client: tauriClient } = await connectClientToMockTauri(async (cmd) => {
+      if (cmd === 'start_dag_run') {
+        throw new Error('sahasrad API error (HTTP 400, INVALID_CONFIG): nodes must not be empty');
+      }
+      throw new Error(`Unexpected command: ${cmd}`);
+    });
+    await expect(
+      tauriClient.startDagRun({ workflow_name: 'bad-tauri-dag', enclave: 'staging' })
+    ).rejects.toThrow('nodes must not be empty');
+  });
+
+  test('normalizeMigrationReport reads sahasrad local_storage_migrated and non_migratable_items aliases', () => {
+    const liveReport = normalizeMigrationReport(
+      {
+        hand_id: 'h2',
+        from_mode: 'full',
+        to_mode: 'eco',
+        from_engine: 'chromium',
+        to_engine: 'native_http_eco',
+        url: 'https://example.com/cart',
+        url_preserved: true,
+        cookies_migrated: 14,
+        local_storage_migrated: 9,
+        duration_ms: 85,
+        warnings: ['IndexedDB not migrated'],
+        non_migratable_items: ['indexeddb', 'service_worker'],
+      },
+      'h2',
+      'eco'
+    );
+    expect(liveReport).not.toBeNull();
+    expect(liveReport?.local_storage_keys_migrated).toBe(9);
+    expect(liveReport?.degradations).toEqual(['indexeddb', 'service_worker']);
+
+    const canonicalReport = normalizeMigrationReport(
+      {
+        hand_id: 'h2',
+        local_storage_keys_migrated: 12,
+        local_storage_migrated: 4,
+        degradations: ['webgl_context'],
+        non_migratable_items: ['indexeddb'],
+      },
+      'h2',
+      'eco'
+    );
+    expect(canonicalReport?.local_storage_keys_migrated).toBe(12);
+    expect(canonicalReport?.degradations).toEqual(['webgl_context']);
   });
 });

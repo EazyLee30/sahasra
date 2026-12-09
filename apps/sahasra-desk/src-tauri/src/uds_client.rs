@@ -18,6 +18,9 @@ use serde::{Deserialize, Serialize};
 /// Default socket read/write timeout for local daemon calls.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(2_500);
 
+/// Extended socket read/write timeout for heavyweight export calls (screenshot / PDF).
+pub const EXPORT_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Default loopback TCP endpoint used on non-Unix platforms (Windows) when
 /// neither `SAHASRA_SOCKET` nor `SAHASRA_LISTEN_TCP` is set.
 pub const DEFAULT_WINDOWS_TCP_ENDPOINT: &str = "127.0.0.1:8787";
@@ -418,17 +421,73 @@ impl fmt::Display for UdsError {
 
 impl std::error::Error for UdsError {}
 
+/// Normalizes an optional Bearer token, stripping optional leading `"Bearer "` prefix
+/// and surrounding spaces/tabs while preserving control characters so HTTP header
+/// validation rejects header-injection attempts explicitly.
+pub fn normalize_optional_bearer_token(token: Option<String>) -> Option<String> {
+    let raw = token?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let start_trimmed = raw.trim_start_matches([' ', '\t']);
+    let bytes = start_trimmed.as_bytes();
+    let without_prefix = if bytes.len() > 6
+        && bytes[..6].eq_ignore_ascii_case(b"bearer")
+        && matches!(bytes[6], b' ' | b'\t')
+    {
+        &start_trimmed[6..]
+    } else {
+        start_trimmed
+    };
+    let normalized = without_prefix.trim_matches([' ', '\t']);
+    if normalized.trim().is_empty() {
+        None
+    } else {
+        Some(normalized.to_owned())
+    }
+}
+
+/// Pure helper resolving an optional Bearer token from environment values without reading global env.
+pub fn resolve_bearer_token_from(
+    token_env: Option<&str>,
+    fallback_token_env: Option<&str>,
+) -> Option<String> {
+    normalize_optional_bearer_token(token_env.map(ToOwned::to_owned))
+        .or_else(|| normalize_optional_bearer_token(fallback_token_env.map(ToOwned::to_owned)))
+}
+
+/// Resolves an optional RBAC Bearer token from `SAHASRA_TOKEN` (falling back to `SAHASRA_DAEMON_TOKEN`).
+pub fn resolve_bearer_token() -> Option<String> {
+    let primary = std::env::var("SAHASRA_TOKEN").ok();
+    let fallback = std::env::var("SAHASRA_DAEMON_TOKEN").ok();
+    resolve_bearer_token_from(primary.as_deref(), fallback.as_deref())
+}
+
 /// Synchronous pure-`std` HTTP/1.1 client speaking to `sahasrad` over a Unix Domain Socket.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct UdsClient {
     socket_path: PathBuf,
     timeout: Duration,
+    bearer_token: Option<String>,
+}
+
+impl fmt::Debug for UdsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UdsClient")
+            .field("socket_path", &self.socket_path)
+            .field("timeout", &self.timeout)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 impl UdsClient {
-    /// Builds a client using [`resolve_socket_path`] and [`DEFAULT_TIMEOUT`].
+    /// Builds a client using [`resolve_socket_path`], [`DEFAULT_TIMEOUT`], and [`resolve_bearer_token`].
     pub fn from_env() -> Self {
-        Self::new(resolve_socket_path())
+        Self::new(resolve_socket_path()).with_bearer_token(resolve_bearer_token())
     }
 
     /// Builds a client for a specific socket path using [`DEFAULT_TIMEOUT`].
@@ -436,6 +495,7 @@ impl UdsClient {
         Self {
             socket_path: socket_path.into(),
             timeout: DEFAULT_TIMEOUT,
+            bearer_token: None,
         }
     }
 
@@ -444,7 +504,27 @@ impl UdsClient {
         Self {
             socket_path: socket_path.into(),
             timeout,
+            bearer_token: None,
         }
+    }
+
+    /// Overrides the client's socket read/write timeout.
+    #[must_use]
+    pub const fn with_timeout_duration(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Configures an optional Bearer token forwarded as `Authorization: Bearer <token>`.
+    #[must_use]
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = normalize_optional_bearer_token(token);
+        self
+    }
+
+    /// Returns the configured Bearer token, if any.
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.bearer_token.as_deref()
     }
 
     /// Returns the configured socket path.
@@ -489,7 +569,8 @@ impl UdsClient {
         path: &str,
         json_body: Option<&[u8]>,
     ) -> Result<HttpResponse, UdsError> {
-        let request_bytes = build_http_request(method, path, json_body)?;
+        let request_bytes =
+            build_http_request_with_auth(method, path, json_body, self.bearer_token.as_deref())?;
 
         match parse_transport_endpoint(&self.socket_path)? {
             TransportEndpoint::Tcp(addr) => self.request_over_tcp(addr, &request_bytes),
@@ -571,6 +652,16 @@ pub fn build_http_request(
     path: &str,
     json_body: Option<&[u8]>,
 ) -> Result<Vec<u8>, UdsError> {
+    build_http_request_with_auth(method, path, json_body, None)
+}
+
+/// Formats an HTTP/1.1 request with optional `Authorization: Bearer <token>` header.
+pub fn build_http_request_with_auth(
+    method: HttpMethod,
+    path: &str,
+    json_body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+) -> Result<Vec<u8>, UdsError> {
     if !path.starts_with('/') {
         return Err(UdsError::InvalidRequest(format!(
             "HTTP target path must start with `/`, got `{path}`"
@@ -590,6 +681,15 @@ pub fn build_http_request(
         method.as_str(),
         path
     );
+    if let Some(token) = bearer_token {
+        if token.is_empty() || !token.is_ascii() || token.chars().any(char::is_control) {
+            return Err(UdsError::InvalidRequest(
+                "invalid Bearer token: must be non-empty ASCII without control characters"
+                    .to_owned(),
+            ));
+        }
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     if let Some(payload) = json_body {
         head.push_str("Content-Type: application/json\r\n");
         head.push_str(&format!("Content-Length: {}\r\n", payload.len()));
@@ -1624,5 +1724,67 @@ mod tcp_tests {
             .unwrap_err();
         assert!(matches!(offline_err, UdsError::ConnectionRefused(_)));
         assert!(offline_err.is_offline());
+    }
+
+    #[test]
+    fn bearer_token_normalization_debug_redaction_and_header_forwarding() {
+        assert_eq!(
+            normalize_optional_bearer_token(Some("  shs_tok_1  ".to_owned())),
+            Some("shs_tok_1".to_owned())
+        );
+        assert_eq!(
+            normalize_optional_bearer_token(Some("Bearer shs_tok_2".to_owned())),
+            Some("shs_tok_2".to_owned())
+        );
+        assert_eq!(
+            normalize_optional_bearer_token(Some("bearer   shs_tok_3 ".to_owned())),
+            Some("shs_tok_3".to_owned())
+        );
+        assert_eq!(
+            normalize_optional_bearer_token(Some("   \t  ".to_owned())),
+            None
+        );
+        assert_eq!(
+            resolve_bearer_token_from(None, Some("shs_fallback")),
+            Some("shs_fallback".to_owned())
+        );
+        assert_eq!(
+            resolve_bearer_token_from(Some("shs_primary"), Some("shs_fallback")),
+            Some("shs_primary".to_owned())
+        );
+
+        let resp_body = r#"{"ok":true,"data":{"authorized":true},"error":null}"#;
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            resp_body.len(),
+            resp_body
+        );
+        let (addr, handle) = spawn_tcp_single_response(raw_resp.into_bytes());
+        let client = UdsClient::new(format!("http://{addr}"))
+            .with_bearer_token(Some("Bearer shs_secret_abc".to_owned()));
+        let debug_repr = format!("{client:?}");
+        assert!(!debug_repr.contains("shs_secret_abc"));
+        assert!(debug_repr.contains("<redacted>"));
+
+        let data: serde_json::Value = client.get_json("/v1/hands").unwrap();
+        let captured = handle.join().unwrap();
+        assert_eq!(data["authorized"], true);
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer shs_secret_abc")
+        );
+
+        // Control chars / CR-LF injection rejected before dialing
+        for bad in ["tok\r\nX-Injected: 1", "tok\nnext", "non-ascii-\u{00e9}"] {
+            let bad_client =
+                UdsClient::new(format!("http://{addr}")).with_bearer_token(Some(bad.to_owned()));
+            let err = bad_client
+                .get_json::<serde_json::Value>("/v1/hands")
+                .unwrap_err();
+            assert!(
+                matches!(err, UdsError::InvalidRequest(_)),
+                "expected InvalidRequest for `{bad:?}`, got {err:?}"
+            );
+        }
     }
 }

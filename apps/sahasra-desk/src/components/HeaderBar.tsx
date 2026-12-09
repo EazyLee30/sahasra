@@ -503,7 +503,9 @@ export function HeaderBar({
           {liveError ? (
             <div className="live-config-fields">
               <span className="live-fallback-note" role="status">
-                Daemon offline — running interactive DEMO · SIM fallback ({liveError})
+                {/authentication|rbac|401|403/i.test(liveError)
+                  ? `Authentication / RBAC error — ${liveError}`
+                  : `Daemon offline — running interactive DEMO · SIM fallback (${liveError})`}
               </span>
               <button
                 type="button"

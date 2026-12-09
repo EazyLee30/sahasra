@@ -6,10 +6,12 @@
 
 pub mod uds_client;
 
+use std::fmt::Write as _;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::uds_client::{UdsClient, UdsError};
+use crate::uds_client::{EXPORT_TIMEOUT, UdsClient, UdsError, resolve_bearer_token};
 
 const DEFAULT_MAX_HANDS: u32 = 12;
 const DEFAULT_RAM_LIMIT_MB: u64 = 4096;
@@ -40,6 +42,8 @@ pub struct DaemonHealthDto {
     pub max_hands: u32,
     pub ram_budget: RamBudgetDto,
     pub edition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
     pub error_message: Option<String>,
 }
 
@@ -63,6 +67,7 @@ impl DaemonHealthDto {
                 last_eviction_hand_id: None,
             },
             edition: "community".to_owned(),
+            driver: None,
             error_message: Some(error_message),
         }
     }
@@ -310,6 +315,7 @@ fn normalize_health_payload(raw: &Value, fallback_socket: &str) -> DaemonHealthD
     let edition = value_as_nonempty_str(raw.get("edition"))
         .map(|value| value.to_ascii_lowercase())
         .unwrap_or_else(|| "community".to_owned());
+    let driver = value_as_nonempty_str(raw.get("driver"));
 
     DaemonHealthDto {
         daemon_connected: true,
@@ -329,6 +335,7 @@ fn normalize_health_payload(raw: &Value, fallback_socket: &str) -> DaemonHealthD
             last_eviction_hand_id,
         },
         edition,
+        driver,
         error_message: None,
     }
 }
@@ -780,12 +787,24 @@ fn toggle_enclave_proxy_with_client(
     let valid_enclave = validate_path_segment("enclave", &enclave)?;
     let (action, body) = if start {
         let mut map = Map::new();
+        let clean_upstream = clean_optional_str(upstream_url);
+        let routing_mode = if clean_upstream.is_some() {
+            "proxy"
+        } else {
+            "direct"
+        };
         map.insert(
-            "fail_closed".to_owned(),
-            Value::Bool(fail_closed.unwrap_or(true)),
+            "routing_mode".to_owned(),
+            Value::String(routing_mode.to_owned()),
         );
-        if let Some(clean_upstream) = clean_optional_str(upstream_url) {
-            map.insert("upstream_url".to_owned(), Value::String(clean_upstream));
+        if let Some(upstream_endpoint) = clean_upstream {
+            map.insert(
+                "upstream_endpoint".to_owned(),
+                Value::String(upstream_endpoint),
+            );
+        }
+        if fail_closed.unwrap_or(true) {
+            map.insert("strict_isolation".to_owned(), Value::Bool(true));
         }
         ("start", Value::Object(map))
     } else {
@@ -1344,7 +1363,14 @@ fn ota_set_policy_with_client(
 }
 
 fn uds_client_for_endpoint(endpoint: Option<String>) -> UdsClient {
-    match clean_optional_str(endpoint) {
+    uds_client_for_endpoint_and_token(endpoint, None)
+}
+
+fn uds_client_for_endpoint_and_token(
+    endpoint: Option<String>,
+    bearer_token: Option<String>,
+) -> UdsClient {
+    let base = match clean_optional_str(endpoint) {
         Some(raw) => {
             let home_dir = std::env::var("HOME")
                 .ok()
@@ -1363,7 +1389,216 @@ fn uds_client_for_endpoint(endpoint: Option<String>) -> UdsClient {
             UdsClient::new(resolved)
         }
         None => UdsClient::from_env(),
+    };
+    let effective_token = crate::uds_client::normalize_optional_bearer_token(bearer_token)
+        .or_else(resolve_bearer_token);
+    base.with_bearer_token(effective_token)
+}
+
+fn encode_query_component(raw: &str) -> String {
+    let mut encoded = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            let _ = write!(encoded, "%{byte:02X}");
+        }
     }
+    encoded
+}
+
+fn get_hand_console_logs_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    query: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let mut path = format!("/v1/hands/{valid_id}/console");
+    let mut sep = '?';
+
+    match query {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            if let Some(raw_level) = map.get("level") {
+                match raw_level {
+                    Value::Null => {}
+                    Value::String(level) => {
+                        let trimmed = level.trim();
+                        if !trimmed.is_empty() {
+                            let _ = write!(path, "{sep}level={}", encode_query_component(trimmed));
+                            sep = '&';
+                        }
+                    }
+                    _ => return Err("console query `level` must be a string".to_owned()),
+                }
+            }
+            if let Some(raw_limit) = map.get("limit") {
+                match raw_limit {
+                    Value::Null => {}
+                    Value::Number(num) => {
+                        let Some(limit) = num.as_u64() else {
+                            return Err(
+                                "console query `limit` must be a non-negative integer".to_owned()
+                            );
+                        };
+                        let _ = write!(path, "{sep}limit={limit}");
+                        sep = '&';
+                    }
+                    _ => {
+                        return Err(
+                            "console query `limit` must be a non-negative integer".to_owned()
+                        );
+                    }
+                }
+            }
+            if let Some(raw_clear) = map.get("clear") {
+                match raw_clear {
+                    Value::Null => {}
+                    Value::Bool(clear) => {
+                        if *clear {
+                            let _ = write!(path, "{sep}clear=true");
+                        }
+                    }
+                    _ => return Err("console query `clear` must be a boolean".to_owned()),
+                }
+            }
+        }
+        Some(_) => return Err("console logs query must be a JSON object".to_owned()),
+    }
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn get_hand_network_logs_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    query: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let mut path = format!("/v1/hands/{valid_id}/network");
+    let mut sep = '?';
+
+    match query {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            if let Some(raw_status) = map.get("status_min") {
+                match raw_status {
+                    Value::Null => {}
+                    Value::Number(num) => {
+                        let Some(status_min) = num.as_u64().and_then(|v| u16::try_from(v).ok())
+                        else {
+                            return Err(
+                                "network query `status_min` must be an integer between 0 and 65535"
+                                    .to_owned(),
+                            );
+                        };
+                        let _ = write!(path, "{sep}status_min={status_min}");
+                        sep = '&';
+                    }
+                    _ => {
+                        return Err(
+                            "network query `status_min` must be an integer between 0 and 65535"
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            if let Some(raw_url_contains) = map.get("url_contains") {
+                match raw_url_contains {
+                    Value::Null => {}
+                    Value::String(url_contains) => {
+                        let trimmed = url_contains.trim();
+                        if !trimmed.is_empty() {
+                            let _ = write!(
+                                path,
+                                "{sep}url_contains={}",
+                                encode_query_component(trimmed)
+                            );
+                            sep = '&';
+                        }
+                    }
+                    _ => return Err("network query `url_contains` must be a string".to_owned()),
+                }
+            }
+            if let Some(raw_failed_only) = map.get("failed_only") {
+                match raw_failed_only {
+                    Value::Null => {}
+                    Value::Bool(failed_only) => {
+                        if *failed_only {
+                            let _ = write!(path, "{sep}failed_only=true");
+                            sep = '&';
+                        }
+                    }
+                    _ => return Err("network query `failed_only` must be a boolean".to_owned()),
+                }
+            }
+            if let Some(raw_limit) = map.get("limit") {
+                match raw_limit {
+                    Value::Null => {}
+                    Value::Number(num) => {
+                        let Some(limit) = num.as_u64() else {
+                            return Err(
+                                "network query `limit` must be a non-negative integer".to_owned()
+                            );
+                        };
+                        let _ = write!(path, "{sep}limit={limit}");
+                        sep = '&';
+                    }
+                    _ => {
+                        return Err(
+                            "network query `limit` must be a non-negative integer".to_owned()
+                        );
+                    }
+                }
+            }
+            if let Some(raw_clear) = map.get("clear") {
+                match raw_clear {
+                    Value::Null => {}
+                    Value::Bool(clear) => {
+                        if *clear {
+                            let _ = write!(path, "{sep}clear=true");
+                        }
+                    }
+                    _ => return Err("network query `clear` must be a boolean".to_owned()),
+                }
+            }
+        }
+        Some(_) => return Err("network logs query must be a JSON object".to_owned()),
+    }
+
+    map_bridge_result(client.get_json::<Value>(&path))
+}
+
+fn capture_hand_screenshot_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let body = match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(obj) if obj.is_object() => obj,
+        Some(_) => return Err("screenshot payload must be a JSON object".to_owned()),
+    };
+    let path = format!("/v1/hands/{valid_id}/screenshot");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
+}
+
+fn capture_hand_pdf_with_client(
+    client: &UdsClient,
+    hand_id: String,
+    payload: Option<Value>,
+) -> Result<BridgeResponseDto, String> {
+    let valid_id = validate_hand_id(&hand_id)?;
+    let body = match payload {
+        None | Some(Value::Null) => json!({}),
+        Some(obj) if obj.is_object() => obj,
+        Some(_) => return Err("pdf export payload must be a JSON object".to_owned()),
+    };
+    let path = format!("/v1/hands/{valid_id}/pdf");
+
+    map_bridge_result(client.post_json::<Value, Value>(&path, &body))
 }
 
 fn start_script_recording_with_client(
@@ -1767,6 +2002,64 @@ fn stop_script_recording(
     stop_script_recording_with_client(&uds_client_for_endpoint(endpoint), hand_id, payload)
 }
 
+#[tauri::command]
+fn get_hand_console_logs(
+    endpoint: Option<String>,
+    hand_id: String,
+    query: Option<Value>,
+    bearer_token: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    get_hand_console_logs_with_client(
+        &uds_client_for_endpoint_and_token(endpoint, bearer_token),
+        hand_id,
+        query,
+    )
+}
+
+#[tauri::command]
+fn get_hand_network_logs(
+    endpoint: Option<String>,
+    hand_id: String,
+    query: Option<Value>,
+    bearer_token: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    get_hand_network_logs_with_client(
+        &uds_client_for_endpoint_and_token(endpoint, bearer_token),
+        hand_id,
+        query,
+    )
+}
+
+#[tauri::command]
+fn capture_hand_screenshot(
+    endpoint: Option<String>,
+    hand_id: String,
+    payload: Option<Value>,
+    bearer_token: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    capture_hand_screenshot_with_client(
+        &uds_client_for_endpoint_and_token(endpoint, bearer_token)
+            .with_timeout_duration(EXPORT_TIMEOUT),
+        hand_id,
+        payload,
+    )
+}
+
+#[tauri::command]
+fn capture_hand_pdf(
+    endpoint: Option<String>,
+    hand_id: String,
+    payload: Option<Value>,
+    bearer_token: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    capture_hand_pdf_with_client(
+        &uds_client_for_endpoint_and_token(endpoint, bearer_token)
+            .with_timeout_duration(EXPORT_TIMEOUT),
+        hand_id,
+        payload,
+    )
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default().invoke_handler(tauri::generate_handler![
@@ -1823,6 +2116,10 @@ pub fn run() {
         start_script_recording,
         get_script_recording_status,
         stop_script_recording,
+        get_hand_console_logs,
+        get_hand_network_logs,
+        capture_hand_screenshot,
+        capture_hand_pdf,
     ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
@@ -2709,15 +3006,43 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Value>(&req_body).unwrap(),
             json!({
-                "fail_closed": false,
-                "upstream_url": "http://127.0.0.1:8888",
+                "routing_mode": "proxy",
+                "upstream_endpoint": "http://127.0.0.1:8888",
             })
         );
         assert!(res.daemon_connected);
         assert!(res.ok);
         assert_eq!(res.data.unwrap()["running"], true);
 
-        // Start with default fail_closed (None -> true) and blank upstream_url omitted
+        // Start with explicit upstream_url and fail_closed = Some(true)
+        let sock_strict = TestSocket::new("pxtg1b");
+        let handle = serve_once(
+            &sock_strict,
+            "200 OK",
+            r#"{"ok":true,"data":{"enclave":"work","running":true,"fail_closed":true,"routing_mode":"proxy","listen_addr":"127.0.0.1:49103"},"error":null}"#,
+        );
+        let res_strict = toggle_enclave_proxy_with_client(
+            &sock_strict.client(),
+            "work".to_owned(),
+            true,
+            Some("http://127.0.0.1:8889".to_owned()),
+            Some(true),
+        )
+        .unwrap();
+        let (req_line, req_body) = handle.join().unwrap();
+        assert_eq!(req_line, "POST /v1/enclaves/work/proxy/start HTTP/1.1");
+        assert_eq!(
+            serde_json::from_str::<Value>(&req_body).unwrap(),
+            json!({
+                "routing_mode": "proxy",
+                "upstream_endpoint": "http://127.0.0.1:8889",
+                "strict_isolation": true,
+            })
+        );
+        assert!(res_strict.daemon_connected);
+        assert!(res_strict.ok);
+
+        // Start with default fail_closed (None -> strict_isolation: true) and blank upstream_url -> direct mode
         let sock2 = TestSocket::new("pxtg2");
         let handle = serve_once(
             &sock2,
@@ -2736,7 +3061,10 @@ mod tests {
         assert_eq!(req_line, "POST /v1/enclaves/work/proxy/start HTTP/1.1");
         assert_eq!(
             serde_json::from_str::<Value>(&req_body).unwrap(),
-            json!({ "fail_closed": true })
+            json!({
+                "routing_mode": "direct",
+                "strict_isolation": true,
+            })
         );
         assert!(res2.daemon_connected);
         assert!(res2.ok);
@@ -4812,5 +5140,326 @@ mod wave_e_tests {
         let err = stop_script_recording_with_client(&c_err, "h3".to_owned(), None).unwrap_err();
         let _ = h_err.join().unwrap();
         assert!(err.contains("hand h3 is not actively recording"));
+    }
+
+    struct CapturedTcpRequest {
+        req_line: String,
+        headers: std::collections::BTreeMap<String, String>,
+        body: String,
+    }
+
+    fn serve_tcp_once_with_headers(
+        status: &str,
+        body: &str,
+    ) -> (UdsClient, thread::JoinHandle<CapturedTcpRequest>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut content_len = 0usize;
+            let mut headers = std::collections::BTreeMap::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    let key = k.trim().to_ascii_lowercase();
+                    let val = v.trim().to_owned();
+                    if key == "content-length" {
+                        content_len = val.parse().unwrap_or(0);
+                    }
+                    headers.insert(key, val);
+                }
+            }
+            let mut req_body = vec![0u8; content_len];
+            if content_len > 0 {
+                reader.read_exact(&mut req_body).unwrap();
+            }
+            drop(reader);
+            stream.write_all(response.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            CapturedTcpRequest {
+                req_line: req_line.trim().to_owned(),
+                headers,
+                body: String::from_utf8(req_body).unwrap(),
+            }
+        });
+        (UdsClient::new(format!("http://{addr}")), handle)
+    }
+
+    #[test]
+    fn daemon_health_preserves_driver_and_omits_when_absent() {
+        let (client_chromium, handle) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"status":"ok","version":"1.3.4","pid":700,"uptime_secs":12,"edition":"community","active_hands":1,"total_rss_mb":128,"max_ram_mb":4096,"socket_path":"/tmp/sahasrad.sock","driver":"chromium"},"error":null}"#,
+        );
+        let dto = daemon_health_with_client(&client_chromium).unwrap();
+        let _ = handle.join().unwrap();
+        assert_eq!(dto.driver.as_deref(), Some("chromium"));
+        let serialized = serde_json::to_value(&dto).unwrap();
+        assert_eq!(serialized["driver"], "chromium");
+
+        let (client_missing_driver, handle2) = serve_tcp_once(
+            "200 OK",
+            r#"{"ok":true,"data":{"status":"ok","version":"1.3.4","pid":701,"uptime_secs":5,"edition":"community","active_hands":0,"total_rss_mb":0,"max_ram_mb":4096,"socket_path":"/tmp/sahasrad.sock","driver":"   "},"error":null}"#,
+        );
+        let dto_none = daemon_health_with_client(&client_missing_driver).unwrap();
+        let _ = handle2.join().unwrap();
+        assert!(dto_none.driver.is_none());
+        let serialized_none = serde_json::to_value(&dto_none).unwrap();
+        assert!(serialized_none.get("driver").is_none());
+
+        let offline =
+            DaemonHealthDto::offline("/tmp/missing.sock".to_owned(), "offline".to_owned());
+        assert!(offline.driver.is_none());
+        assert!(
+            serde_json::to_value(&offline)
+                .unwrap()
+                .get("driver")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wave_m_devtools_and_export_commands_validate_encode_forward_auth_and_handle_errors() {
+        let closed_port = {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let offline_endpoint = format!("http://127.0.0.1:{closed_port}");
+        let offline_client = UdsClient::new(&offline_endpoint);
+
+        // Path traversal & invalid hand_id rejected on all 4 commands
+        for bad_id in ["", "   ", "../h1", "h1/extra", "h1?x=1", "h 1"] {
+            assert!(
+                get_hand_console_logs_with_client(&offline_client, bad_id.to_owned(), None)
+                    .is_err()
+            );
+            assert!(
+                get_hand_network_logs_with_client(&offline_client, bad_id.to_owned(), None)
+                    .is_err()
+            );
+            assert!(
+                capture_hand_screenshot_with_client(&offline_client, bad_id.to_owned(), None)
+                    .is_err()
+            );
+            assert!(
+                capture_hand_pdf_with_client(&offline_client, bad_id.to_owned(), None).is_err()
+            );
+        }
+
+        // Non-object query / payload rejected
+        assert!(
+            get_hand_console_logs_with_client(
+                &offline_client,
+                "h1".to_owned(),
+                Some(json!(["bad"]))
+            )
+            .is_err()
+        );
+        assert!(
+            get_hand_console_logs_with_client(
+                &offline_client,
+                "h1".to_owned(),
+                Some(json!({ "limit": -5 }))
+            )
+            .is_err()
+        );
+        assert!(
+            get_hand_network_logs_with_client(
+                &offline_client,
+                "h1".to_owned(),
+                Some(json!({ "status_min": 99999 }))
+            )
+            .is_err()
+        );
+        assert!(
+            capture_hand_screenshot_with_client(
+                &offline_client,
+                "h1".to_owned(),
+                Some(json!("invalid"))
+            )
+            .is_err()
+        );
+        assert!(
+            capture_hand_pdf_with_client(&offline_client, "h1".to_owned(), Some(json!(42)))
+                .is_err()
+        );
+
+        // 1. get_hand_console_logs with URL-encoded query params + Bearer token forwarding
+        let (c_con, h_con) = serve_tcp_once_with_headers(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","entries":[{"level":"error","text":"boom","timestamp_ms":1700001000000}],"total_captured":1},"error":null}"#,
+        );
+        let con_res = get_hand_console_logs(
+            Some(c_con.socket_path_display()),
+            "h7".to_owned(),
+            Some(json!({ "level": "err or/warn", "limit": 25, "clear": true })),
+            Some("shs_wave_m_tok".to_owned()),
+        )
+        .unwrap();
+        let captured = h_con.join().unwrap();
+        assert_eq!(
+            captured.req_line,
+            "GET /v1/hands/h7/console?level=err%20or%2Fwarn&limit=25&clear=true HTTP/1.1"
+        );
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer shs_wave_m_tok")
+        );
+        assert!(captured.body.is_empty());
+        assert!(con_res.daemon_connected);
+        assert!(con_res.ok);
+        assert_eq!(con_res.data.unwrap()["total_captured"], 1);
+
+        // 2. get_hand_network_logs with URL-encoded url_contains + all query flags + Bearer token
+        let (c_net, h_net) = serve_tcp_once_with_headers(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","entries":[{"request_id":"r1","method":"POST","url":"https://api.example.com/v1/pay?a=1&b=2","status":502,"failed":true,"timestamp_ms":1700001000100}],"total_captured":4},"error":null}"#,
+        );
+        let net_res = get_hand_network_logs(
+            Some(c_net.socket_path_display()),
+            "h7".to_owned(),
+            Some(json!({
+                "status_min": 400,
+                "url_contains": "/v1/pay?a=1&b=2",
+                "failed_only": true,
+                "limit": 50,
+                "clear": true
+            })),
+            Some("Bearer shs_wave_m_net".to_owned()),
+        )
+        .unwrap();
+        let captured = h_net.join().unwrap();
+        assert_eq!(
+            captured.req_line,
+            "GET /v1/hands/h7/network?status_min=400&url_contains=%2Fv1%2Fpay%3Fa%3D1%26b%3D2&failed_only=true&limit=50&clear=true HTTP/1.1"
+        );
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer shs_wave_m_net")
+        );
+        assert!(captured.body.is_empty());
+        assert!(net_res.daemon_connected);
+        assert!(net_res.ok);
+        assert_eq!(net_res.data.unwrap()["total_captured"], 4);
+
+        // 3. capture_hand_screenshot POST payload + Bearer token
+        let shot_payload = json!({
+            "full_page": true,
+            "format": "png",
+            "quality": 90,
+            "selector": "#checkout"
+        });
+        let (c_shot, h_shot) = serve_tcp_once_with_headers(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","format":"png","mime_type":"image/png","width":1280,"height":720,"byte_len":10,"data_b64":"c2NyZWVuc2hvdA=="},"error":null}"#,
+        );
+        let shot_res = capture_hand_screenshot(
+            Some(c_shot.socket_path_display()),
+            "h7".to_owned(),
+            Some(shot_payload.clone()),
+            Some("shs_wave_m_shot".to_owned()),
+        )
+        .unwrap();
+        let captured = h_shot.join().unwrap();
+        assert_eq!(captured.req_line, "POST /v1/hands/h7/screenshot HTTP/1.1");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer shs_wave_m_shot")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&captured.body).unwrap(),
+            shot_payload
+        );
+        assert!(shot_res.daemon_connected);
+        assert!(shot_res.ok);
+        assert_eq!(shot_res.data.unwrap()["width"], 1280);
+
+        // 4. capture_hand_pdf POST payload (and None -> {}) + Bearer token
+        let pdf_payload = json!({
+            "landscape": true,
+            "print_background": true,
+            "scale": 0.9,
+            "page_ranges": "1-2",
+            "prefer_css_page_size": false
+        });
+        let (c_pdf, h_pdf) = serve_tcp_once_with_headers(
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","mime_type":"application/pdf","byte_len":16,"data_b64":"JVBERi0xLjQKJSVFT0YK"},"error":null}"#,
+        );
+        let pdf_res = capture_hand_pdf(
+            Some(c_pdf.socket_path_display()),
+            "h7".to_owned(),
+            Some(pdf_payload.clone()),
+            Some("shs_wave_m_pdf".to_owned()),
+        )
+        .unwrap();
+        let captured = h_pdf.join().unwrap();
+        assert_eq!(captured.req_line, "POST /v1/hands/h7/pdf HTTP/1.1");
+        assert_eq!(
+            captured.headers.get("authorization").map(String::as_str),
+            Some("Bearer shs_wave_m_pdf")
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&captured.body).unwrap(),
+            pdf_payload
+        );
+        assert!(pdf_res.daemon_connected);
+        assert!(pdf_res.ok);
+        assert_eq!(pdf_res.data.unwrap()["mime_type"], "application/pdf");
+
+        // HTTP 404 / 403 / 500 errors propagate as Err on all 4 commands
+        let (c_404, h_404) = serve_tcp_once(
+            "404 Not Found",
+            r#"{"ok":false,"data":null,"error":{"code":"HAND_NOT_FOUND","message":"hand h-missing not found","retryable":false}}"#,
+        );
+        let err_404 =
+            get_hand_console_logs_with_client(&c_404, "h-missing".to_owned(), None).unwrap_err();
+        let _ = h_404.join().unwrap();
+        assert!(err_404.contains("HTTP 404"));
+        assert!(err_404.contains("hand h-missing not found"));
+
+        let (c_403, h_403) = serve_tcp_once(
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"RBAC denied","retryable":false}}"#,
+        );
+        let err_403 =
+            capture_hand_screenshot_with_client(&c_403, "h7".to_owned(), None).unwrap_err();
+        let _ = h_403.join().unwrap();
+        assert!(err_403.contains("HTTP 403"));
+        assert!(err_403.contains("RBAC denied"));
+
+        let (c_500, h_500) = serve_tcp_once(
+            "500 Internal Server Error",
+            r#"{"ok":false,"data":null,"error":{"code":"INTERNAL","message":"print engine failed","retryable":false}}"#,
+        );
+        let err_500 = capture_hand_pdf_with_client(&c_500, "h7".to_owned(), None).unwrap_err();
+        let _ = h_500.join().unwrap();
+        assert!(err_500.contains("HTTP 500"));
+        assert!(err_500.contains("print engine failed"));
+
+        // Offline daemon returns daemon_connected: false, ok: false
+        for off in [
+            get_hand_console_logs_with_client(&offline_client, "h7".to_owned(), None).unwrap(),
+            get_hand_network_logs_with_client(&offline_client, "h7".to_owned(), None).unwrap(),
+            capture_hand_screenshot_with_client(&offline_client, "h7".to_owned(), None).unwrap(),
+            capture_hand_pdf_with_client(&offline_client, "h7".to_owned(), None).unwrap(),
+        ] {
+            assert!(!off.daemon_connected);
+            assert!(!off.ok);
+            assert!(off.data.is_none());
+            assert!(off.error_message.is_some());
+        }
     }
 }
