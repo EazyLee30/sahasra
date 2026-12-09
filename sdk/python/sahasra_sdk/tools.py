@@ -20,6 +20,7 @@ import math
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 from .errors import SahasraApiError
+from .types import _normalize_protocol_pipeline
 
 if TYPE_CHECKING:
     from .async_client import AsyncSahasraClient
@@ -64,6 +65,7 @@ EXTENDED_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_schedule_create",
     "sahasra_script_run",
     "sahasra_script_record",
+    "hand_inspect",
 )
 
 READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -80,6 +82,7 @@ EXTENDED_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
     "sahasra_fleet_status",
     "sahasra_update_status",
     "sahasra_schedule_list",
+    "hand_inspect",
 )
 
 ALL_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
@@ -1068,6 +1071,8 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "enum": [
                         "protocol_pipeline",
                         "python",
+                        "bun",
+                        "node",
                         "typescript",
                         "javascript",
                         "shell",
@@ -1188,6 +1193,92 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["hand_id", "action"],
+        },
+    },
+    {
+        "name": "hand_inspect",
+        "description": (
+            "Read-only DevTools inspection of a Hand (`console`, `network`, "
+            "`screenshot`, or `pdf`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "hand_id": {
+                    "type": "string",
+                    "description": "Target Hand ID or name",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["console", "network", "screenshot", "pdf"],
+                    "description": "Inspection kind (`console`, `network`, `screenshot`, or `pdf`)",
+                },
+                "level": {
+                    "type": "string",
+                    "description": "Optional console log level filter (`log`, `info`, `warn`, `error`, `debug`)",
+                },
+                "status_min": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "maximum": 599,
+                    "description": "Minimum HTTP status code filter for `network` logs",
+                },
+                "url_contains": {
+                    "type": "string",
+                    "description": "Substring filter on request URL for `network` logs",
+                },
+                "failed_only": {
+                    "type": "boolean",
+                    "description": "Only return failed network requests when kind=network",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Maximum number of console/network entries to return",
+                },
+                "full_page": {
+                    "type": "boolean",
+                    "description": "Capture full scrollable page when kind=screenshot",
+                },
+                "format": {
+                    "type": "string",
+                    "enum": ["png", "jpeg"],
+                    "description": "Image encoding format when kind=screenshot",
+                },
+                "quality": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 100,
+                    "description": "JPEG quality (1..100) when kind=screenshot and format=jpeg",
+                },
+                "selector": {
+                    "type": "string",
+                    "description": "Optional CSS selector to clip screenshot to",
+                },
+                "landscape": {
+                    "type": "boolean",
+                    "description": "Export landscape orientation when kind=pdf",
+                },
+                "print_background": {
+                    "type": "boolean",
+                    "description": "Include CSS backgrounds when kind=pdf",
+                },
+                "scale": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 2.0,
+                    "description": "PDF rendering scale factor (0.1..2.0) when kind=pdf",
+                },
+                "page_ranges": {
+                    "type": "string",
+                    "description": "Optional page range selector (e.g. `1-3, 5`) when kind=pdf",
+                },
+                "prefer_css_page_size": {
+                    "type": "boolean",
+                    "description": "Honor CSS `@page` size declarations when kind=pdf",
+                },
+            },
+            "required": ["hand_id", "kind"],
         },
     },
 )
@@ -2036,7 +2127,9 @@ def _extract_schedule_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
     if "script_pipeline" in args and args["script_pipeline"] is not None:
         if not isinstance(args["script_pipeline"], Mapping):
             raise _invalid_config("Argument `script_pipeline` must be a JSON object")
-        payload["script_pipeline"] = dict(args["script_pipeline"])
+        payload["script_pipeline"] = _normalize_protocol_pipeline(
+            args["script_pipeline"]
+        )
     if "script_vars" in args and args["script_vars"] is not None:
         if not isinstance(args["script_vars"], Mapping):
             raise _invalid_config("Argument `script_vars` must be a JSON object")
@@ -2108,13 +2201,15 @@ def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
         if normalized_kind not in (
             "protocol_pipeline",
             "python",
+            "bun",
+            "node",
             "typescript",
             "javascript",
             "shell",
         ):
             raise _invalid_config(
                 f"Invalid script kind `{kind}`; expected protocol_pipeline, python, "
-                "typescript, javascript, or shell"
+                "bun, node, typescript, javascript, or shell"
             )
         kind = normalized_kind
     content = _opt_str(args, "content", allow_empty=True)
@@ -2123,7 +2218,7 @@ def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
     if raw_pipeline is not None:
         if not isinstance(raw_pipeline, Mapping):
             raise _invalid_config("Argument `pipeline` must be a JSON object")
-        pipeline = dict(raw_pipeline)
+        pipeline = _normalize_protocol_pipeline(raw_pipeline)
 
     if script_name is None and content is None and pipeline is None:
         raise _invalid_config(
@@ -2166,48 +2261,68 @@ def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _extract_script_record_params(args: Mapping[str, Any]) -> dict[str, Any]:
+def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
     hand_id = _require_str(args, "hand_id")
-    raw_action = _require_str(args, "action").strip().lower()
-    if raw_action not in ("start", "status", "stop"):
+    kind = _require_str(args, "kind").strip().lower()
+    if _opt_bool(args, "clear") is True:
         raise _invalid_config(
-            f"Invalid recorder action `{raw_action}`; expected `start`, `status`, or `stop`"
+            "`hand_inspect` is strictly read-only and does not support `clear`"
         )
 
-    out: dict[str, Any] = {"hand_id": hand_id, "action": raw_action}
-    if raw_action == "start":
-        raw_hosts = args.get("include_hosts")
-        include_hosts: Optional[list[str]] = None
-        if raw_hosts is not None:
-            if not isinstance(raw_hosts, list) or not all(
-                isinstance(h, str) and h.strip() for h in raw_hosts
-            ):
+    if kind == "console":
+        return {
+            "hand_id": hand_id,
+            "kind": "console",
+            "level": _opt_str(args, "level"),
+            "limit": _opt_int(args, "limit", minimum=1),
+        }
+
+    if kind == "network":
+        return {
+            "hand_id": hand_id,
+            "kind": "network",
+            "status_min": _opt_int(args, "status_min", minimum=100, maximum=599),
+            "url_contains": _opt_str(args, "url_contains"),
+            "failed_only": _opt_bool(args, "failed_only"),
+            "limit": _opt_int(args, "limit", minimum=1),
+        }
+
+    if kind == "screenshot":
+        fmt = _opt_str(args, "format")
+        if fmt is not None:
+            fmt = fmt.strip().lower()
+            if fmt not in ("png", "jpeg"):
                 raise _invalid_config(
-                    "Argument `include_hosts` must be a list of non-empty strings"
+                    f"Invalid screenshot `format` `{fmt}`; expected `png` or `jpeg`"
                 )
-            include_hosts = list(raw_hosts)
-        out["include_hosts"] = include_hosts
-        out["ignore_static_assets"] = _opt_bool(args, "ignore_static_assets")
-        out["max_entries"] = _opt_int(args, "max_entries", minimum=1)
-        return out
+        return {
+            "hand_id": hand_id,
+            "kind": "screenshot",
+            "full_page": _opt_bool(args, "full_page"),
+            "format": fmt,
+            "quality": _opt_int(args, "quality", minimum=1, maximum=100),
+            "selector": _opt_str(args, "selector"),
+        }
 
-    if raw_action == "stop":
-        min_status = _opt_int(args, "min_status", minimum=100, maximum=599)
-        max_status = _opt_int(args, "max_status", minimum=100, maximum=599)
-        if min_status is not None and max_status is not None and min_status > max_status:
+    if kind == "pdf":
+        scale = _opt_finite_number(args, "scale")
+        if scale is not None and not (0.1 <= scale <= 2.0):
             raise _invalid_config(
-                f"Argument `min_status` ({min_status}) must be <= `max_status` ({max_status})"
+                "Argument `scale` must be a finite number between 0.1 and 2.0"
             )
-        out["script_name"] = _opt_str(args, "script_name")
-        out["description"] = _opt_str(args, "description")
-        out["save_script"] = _opt_bool(args, "save_script")
-        out["save_cookies_to_vault"] = _opt_bool(args, "save_cookies_to_vault")
-        out["vault_session_key"] = _opt_str(args, "vault_session_key")
-        out["min_status"] = min_status
-        out["max_status"] = max_status
-        return out
+        return {
+            "hand_id": hand_id,
+            "kind": "pdf",
+            "landscape": _opt_bool(args, "landscape"),
+            "print_background": _opt_bool(args, "print_background"),
+            "scale": scale,
+            "page_ranges": _opt_str(args, "page_ranges"),
+            "prefer_css_page_size": _opt_bool(args, "prefer_css_page_size"),
+        }
 
-    return out
+    raise _invalid_config(
+        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, or `pdf`"
+    )
 
 
 def _wrap_result(name: str, result: Any) -> dict[str, Any]:
@@ -2321,7 +2436,11 @@ def dispatch_tool_call(
 
     if name == "swarm_status":
         swarm_id = _require_str(args, "swarm_id")
-        return _wrap_result(name, client.get_swarm_run(swarm_id))
+        include_results = bool(_opt_bool(args, "include_results", default=True))
+        serialized = _serialize_value(client.get_swarm_run(swarm_id))
+        if not include_results and isinstance(serialized, dict):
+            serialized.pop("results", None)
+        return {"tool": name, "result": serialized}
 
     if name == "hand_request_takeover":
         hand_id = _require_str(args, "hand_id")
@@ -2503,6 +2622,54 @@ def dispatch_tool_call(
             ),
         )
 
+    if name == "hand_inspect":
+        params = _extract_hand_inspect_params(args)
+        kind = params["kind"]
+        if kind == "console":
+            return _wrap_result(
+                name,
+                client.console_logs(
+                    params["hand_id"],
+                    level=params["level"],
+                    limit=params["limit"],
+                    clear=False,
+                ),
+            )
+        if kind == "network":
+            return _wrap_result(
+                name,
+                client.network_logs(
+                    params["hand_id"],
+                    status_min=params["status_min"],
+                    url_contains=params["url_contains"],
+                    failed_only=params["failed_only"],
+                    limit=params["limit"],
+                    clear=False,
+                ),
+            )
+        if kind == "screenshot":
+            return _wrap_result(
+                name,
+                client.screenshot(
+                    params["hand_id"],
+                    full_page=params["full_page"],
+                    format=params["format"],
+                    quality=params["quality"],
+                    selector=params["selector"],
+                ),
+            )
+        return _wrap_result(
+            name,
+            client.pdf(
+                params["hand_id"],
+                landscape=params["landscape"],
+                print_background=params["print_background"],
+                scale=params["scale"],
+                page_ranges=params["page_ranges"],
+                prefer_css_page_size=params["prefer_css_page_size"],
+            ),
+        )
+
     raise _invalid_config(f"Unknown Sahasra tool: {name!r}")
 
 
@@ -2610,7 +2777,11 @@ async def async_dispatch_tool_call(
 
     if name == "swarm_status":
         swarm_id = _require_str(args, "swarm_id")
-        return _wrap_result(name, await client.get_swarm_run(swarm_id))
+        include_results = bool(_opt_bool(args, "include_results", default=True))
+        serialized = _serialize_value(await client.get_swarm_run(swarm_id))
+        if not include_results and isinstance(serialized, dict):
+            serialized.pop("results", None)
+        return {"tool": name, "result": serialized}
 
     if name == "hand_request_takeover":
         hand_id = _require_str(args, "hand_id")
@@ -2789,6 +2960,54 @@ async def async_dispatch_tool_call(
                 vault_session_key=params["vault_session_key"],
                 min_status=params["min_status"],
                 max_status=params["max_status"],
+            ),
+        )
+
+    if name == "hand_inspect":
+        params = _extract_hand_inspect_params(args)
+        kind = params["kind"]
+        if kind == "console":
+            return _wrap_result(
+                name,
+                await client.console_logs(
+                    params["hand_id"],
+                    level=params["level"],
+                    limit=params["limit"],
+                    clear=False,
+                ),
+            )
+        if kind == "network":
+            return _wrap_result(
+                name,
+                await client.network_logs(
+                    params["hand_id"],
+                    status_min=params["status_min"],
+                    url_contains=params["url_contains"],
+                    failed_only=params["failed_only"],
+                    limit=params["limit"],
+                    clear=False,
+                ),
+            )
+        if kind == "screenshot":
+            return _wrap_result(
+                name,
+                await client.screenshot(
+                    params["hand_id"],
+                    full_page=params["full_page"],
+                    format=params["format"],
+                    quality=params["quality"],
+                    selector=params["selector"],
+                ),
+            )
+        return _wrap_result(
+            name,
+            await client.pdf(
+                params["hand_id"],
+                landscape=params["landscape"],
+                print_background=params["print_background"],
+                scale=params["scale"],
+                page_ranges=params["page_ranges"],
+                prefer_css_page_size=params["prefer_css_page_size"],
             ),
         )
 

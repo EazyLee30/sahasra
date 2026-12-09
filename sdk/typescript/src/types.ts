@@ -375,7 +375,16 @@ export interface ActRequest {
   actions: ActKind[];
 }
 
-/** Response DTO for `POST /v1/hands/{id}/act`, `POST /v1/hands/{id}/batch`, and `POST /v1/hands/{id}/navigate`. */
+/** Response DTO for `POST /v1/hands/{id}/navigate`. */
+export interface NavigateResponse {
+  hand_id: HandId;
+  url: string;
+  title: string;
+  snapshot_rev: number;
+  applied?: number;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`. */
 export interface ActResponse {
   hand_id: HandId;
   applied: number;
@@ -388,6 +397,18 @@ export interface ActResponse {
 /** Request DTO for `POST /v1/hands/{id}/takeover`. */
 export interface TakeoverRequest {
   reason?: string | null;
+}
+
+/** Response DTO for `POST /v1/hands/{id}/takeover`. */
+export interface TakeoverResponse {
+  hand_id: HandId;
+  state: HandState;
+  interaction_mode: InteractionMode;
+  takeover_token: string;
+  agent_queue_frozen: boolean;
+  zero_restart: boolean;
+  reason: string;
+  url: string | null;
 }
 
 /** Request DTO for `POST /v1/hands/{id}/resume`. */
@@ -513,10 +534,12 @@ export interface HibernateHandResponse {
   state: HandState;
   previous_state?: HandState;
   rss_mb: number;
-  pid: number | null;
+  pid?: number | null;
   child_processes?: number;
   freed_rss_mb?: number;
   checkpoint_saved?: boolean;
+  cookies_saved?: number;
+  local_storage_keys?: number;
   checkpoint_path?: string | null;
   checkpoint?: HandCheckpoint | null;
   url?: string | null;
@@ -529,21 +552,24 @@ export interface HibernateHandResponse {
 /**
  * Response DTO for `POST /v1/hands/{id}/resume`.
  *
- * Extends {@link HandSummary} with optional takeover release and hibernation
- * checkpoint wake-recovery telemetry fields.
+ * Matches `sahasrad`'s standalone `ResumeResponse` wire schema.
  */
-export interface ResumeHandResponse extends HandSummary {
-  previous_state?: HandState;
-  restored_from_checkpoint?: boolean;
-  cookies_restored?: number;
-  cookies_expected?: number;
-  local_storage_restored?: number;
-  local_storage_expected?: number;
-  cookie_url_recovery_pct?: number;
-  local_storage_recovery_pct?: number;
-  human_note?: string | null;
-  agent_queue_frozen?: boolean;
+export interface ResumeHandResponse {
+  hand_id: HandId;
+  previous_state: HandState;
+  state: HandState;
+  interaction_mode: InteractionMode;
+  url: string | null;
+  snapshot_rev: number;
+  human_note: string | null;
+  agent_queue_frozen: boolean;
+  restored_from_checkpoint: boolean;
+  cookies_restored: number;
+  local_storage_restored: number;
 }
+
+/** Alias for {@link ResumeHandResponse} matching Rust/Python naming. */
+export type ResumeResponse = ResumeHandResponse;
 
 // ---------------------------------------------------------------------------
 // Eco <-> Full Engine Migration (`POST /v1/hands/{id}/migrate`)
@@ -587,31 +613,58 @@ export type MigrateHandResponse = MigrationReport;
 // Workflow DAG Runs & Approval Gates (`crates/sahasra-swarm/src/{dag,checkpoint}.rs`)
 // ---------------------------------------------------------------------------
 
-/** Execution behavior and payload of an individual workflow DAG node. */
-export type DagNodeKind =
+/** Supported flat `kind` discriminator strings accepted by `sahasrad`'s `DagNodeSpecDto`. */
+export type DagNodeKindName =
+  | 'browser'
+  | 'cli'
+  | 'approval'
+  | 'approval_gate'
+  | 'api'
+  | 'mcp'
+  | 'desktop'
+  | 'script'
+  | (string & {});
+
+/**
+ * Legacy nested object form of `DagNodeSpec.kind`.
+ *
+ * Automatically flattened onto `sahasrad`'s `DagNodeSpecDto` wire schema by
+ * `SahasraClient.startDagRun()`.
+ */
+export type LegacyDagNodeKind =
   | {
       kind: 'browser';
-      enclave: string;
+      enclave?: string;
       url: string;
       actions?: ActKind[];
     }
   | {
       kind: 'cli';
-      enclave: string;
+      enclave?: string;
       command: string[];
       env?: Record<string, string>;
     }
   | {
-      kind: 'approval_gate';
+      kind: 'approval' | 'approval_gate';
       prompt: string;
       required_reviewers?: number;
     };
 
-/** Declarative specification of a single node inside a workflow DAG. */
+/** Execution behavior discriminator of an individual workflow DAG node (flat string or legacy nested object). */
+export type DagNodeKind = DagNodeKindName | LegacyDagNodeKind;
+
+/** Declarative specification of a single node inside a workflow DAG (`DagNodeSpecDto`). */
 export interface DagNodeSpec {
   id: string;
   name?: string | null;
   kind: DagNodeKind;
+  enclave?: string | null;
+  url?: string | null;
+  actions?: ActKind[];
+  command?: string[];
+  env?: Record<string, string>;
+  prompt?: string | null;
+  required_reviewers?: number;
   depends_on?: string[];
   timeout_ms?: number | null;
   retry_max?: number;
@@ -661,7 +714,11 @@ export interface DagCheckpoint {
   approvals: Record<string, ApprovalDecisionRecord>;
 }
 
-/** Terminal or paused outcome state of a workflow DAG execution pass. */
+/**
+ * Terminal or paused outcome state of the internal swarm DAG engine.
+ *
+ * @deprecated HTTP `/v1/dags/runs*` endpoints return {@link DagRunSummary} with a flat string `state`.
+ */
 export type DagRunState =
   | {
       state: 'completed';
@@ -680,7 +737,11 @@ export type DagRunState =
       reason: string;
     };
 
-/** Full structured report returned by `POST/GET /v1/dags/runs` and approval endpoints. */
+/**
+ * Legacy internal DAG outcome shape.
+ *
+ * @deprecated HTTP `/v1/dags/runs*` endpoints return {@link DagRunSummary}.
+ */
 export interface DagRunOutcome {
   run_id: string;
   workflow_name: string;
@@ -692,7 +753,8 @@ export interface DagRunOutcome {
 
 /** Request DTO for `POST /v1/dags/runs`. */
 export interface StartDagRunRequest {
-  workflow_name: string;
+  name?: string;
+  workflow_name?: string;
   nodes: DagNodeSpec[];
   concurrency?: number;
   enclave?: string;
@@ -703,7 +765,7 @@ export interface StartDagRunRequest {
 export interface ApproveDagNodeRequest {
   node_id: string;
   approved: boolean;
-  reviewer: string;
+  reviewer?: string | null;
   note?: string | null;
   resume?: boolean;
 }
@@ -727,7 +789,7 @@ export interface DagNodeStatusDto {
   finished_at?: string | null;
 }
 
-/** Structured summary DTO returned by `POST /v1/dags/runs/{id}/resume`. */
+/** Structured summary DTO returned by all `/v1/dags/runs*` control-plane endpoints. */
 export interface DagRunSummary {
   run_id: string;
   workflow_name: string;
@@ -795,15 +857,16 @@ export type FollowerDeliveryStatus =
   | 'template_error'
   | 'no_subscribers';
 
-/** Structured delivery receipt for one follower hand in a Multi-Cursor broadcast. */
+/** Structured delivery receipt for one follower hand in a Multi-Cursor broadcast (`MultiCursorDeliveryDto`). */
 export interface FollowerReceipt {
   hand_id: HandId;
   status: FollowerDeliveryStatus;
-  redacted_summary: string | null;
-  error: string | null;
+  redacted_summary?: string | null;
+  error?: string | null;
+  jitter_ms?: number;
 }
 
-/** Aggregated delivery receipt returned by `POST /v1/multicursor/groups/{id}/broadcast`. */
+/** Aggregated delivery receipt returned by `POST /v1/multicursor/groups/{id}/broadcast` (`MultiCursorBroadcastSummary`). */
 export interface BroadcastReceipt {
   seq: number;
   group_id: string;
@@ -812,20 +875,25 @@ export interface BroadcastReceipt {
   delivered: number;
   skipped: number;
   failed: number;
-  followers: FollowerReceipt[];
+  deliveries: FollowerReceipt[];
   timestamp: string;
 }
 
 /** Per-follower enrollment specification for creating a Multi-Cursor sync group. */
 export interface MultiCursorFollowerSpec {
   hand_id: HandId;
+  enclave?: string | null;
+  vars?: Record<string, string>;
+  secrets?: Record<string, string>;
+  /** @deprecated Legacy alias normalized to `vars` by `SahasraClient.createMultiCursorGroup()`. */
   variables?: Record<string, string>;
+  /** @deprecated Legacy field kept for backwards compatibility; ignored on wire by `sahasrad`. */
   state?: FollowerState;
 }
 
 /** Request DTO for `POST /v1/multicursor/groups`. */
 export interface CreateMultiCursorGroupRequest {
-  group_id: string;
+  group_id?: string | null;
   leader: HandId;
   followers?: Array<HandId | MultiCursorFollowerSpec>;
   jitter_min_ms?: number;
@@ -841,6 +909,7 @@ export interface MultiCursorGroupSummary {
   follower_states?: Record<string, FollowerState>;
   jitter_min_ms: number;
   jitter_max_ms: number;
+  broadcasts_sent?: number;
   channel_capacity?: number;
   seq?: number;
   created_at?: string;
@@ -849,11 +918,14 @@ export interface MultiCursorGroupSummary {
 /** Request DTO for `POST /v1/multicursor/groups/{id}/broadcast`. */
 export interface BroadcastMultiCursorRequest {
   action: SemanticAction;
-  variables?: Record<string, Record<string, string>>;
+  extra_vars?: Record<string, string>;
+  extra_secrets?: Record<string, string>;
+  /** @deprecated Legacy alias normalized to `extra_vars` by `SahasraClient.broadcastMultiCursor()`. */
+  variables?: Record<string, string> | Record<string, Record<string, string>>;
 }
 
 // ---------------------------------------------------------------------------
-// Enclave Proxy Management (`crates/sahasra-net/src/proxy.rs`)
+// Enclave Proxy Management (`crates/sahasrad/src/phase456.rs`)
 // ---------------------------------------------------------------------------
 
 /** Optional HTTP Basic authentication credentials for an upstream proxy. */
@@ -862,7 +934,11 @@ export interface ProxyBasicAuth {
   password: string;
 }
 
-/** Live atomic telemetry counters exposed by an enclave loopback proxy server. */
+/**
+ * Legacy nested telemetry counter structure.
+ *
+ * @deprecated `sahasrad` returns flat telemetry counters directly on {@link EnclaveProxyStatus}.
+ */
 export interface ProxyStats {
   allowed_requests: number;
   blocked_requests: number;
@@ -874,34 +950,33 @@ export interface ProxyStats {
 export interface StartEnclaveProxyRequest {
   port?: number;
   upstream_endpoint?: string | null;
+  upstream_username?: string | null;
+  upstream_password?: string | null;
+  routing_mode?: RoutingMode;
+  upstream_healthy?: boolean;
+  allow_domains?: string[];
+  deny_domains?: string[];
+  /** @deprecated Legacy nested credentials mapped to `upstream_username` / `upstream_password` by `startEnclaveProxy()`. */
   basic_auth?: ProxyBasicAuth | null;
   fail_closed?: boolean;
   connect_timeout_ms?: number;
-  routing_mode?: RoutingMode;
   strict_isolation?: boolean;
   isolation_level?: IsolationLevel;
-  allow_domains?: string[];
-  deny_domains?: string[];
 }
 
-/** Status DTO returned by Enclave Proxy start, stop, and status endpoints. */
+/** Flat status and telemetry DTO returned by Enclave Proxy start, stop, and status endpoints. */
 export interface EnclaveProxyStatus {
   enclave: string;
   running: boolean;
-  listen_addr: string | null;
-  port: number | null;
-  proxy_url?: string | null;
+  listen_addr?: string | null;
   routing_mode: RoutingMode;
-  isolation_level: IsolationLevel;
   fail_closed: boolean;
-  upstream_endpoint?: string | null;
+  upstream_configured: boolean;
   upstream_healthy: boolean;
-  dns_mode?: string | null;
-  webrtc_policy?: string | null;
-  strict_isolation?: boolean;
-  stats: ProxyStats;
-  started_at?: string | null;
-  stopped_at?: string | null;
+  requests_allowed: number;
+  requests_blocked: number;
+  fail_closed_blocks: number;
+  active_tunnels: number;
 }
 
 // ---------------------------------------------------------------------------
@@ -917,8 +992,9 @@ export interface ShutdownDaemonRequest {
 
 /** Response DTO for `POST /v1/shutdown`. */
 export interface ShutdownDaemonResponse {
-  status: string;
-  shutting_down?: boolean;
+  shutting_down: boolean;
+  closed_hands: number;
+  status?: string;
   force?: boolean;
   active_hands_closed?: number;
   message?: string | null;
@@ -1866,12 +1942,14 @@ export interface ConfigReloadResponse {
 export type ScriptKind =
   | 'protocol_pipeline'
   | 'python'
+  | 'bun'
+  | 'node'
   | 'typescript'
   | 'javascript'
   | 'shell';
 
 /** Provenance of a registered or ad-hoc Sahasra script. */
-export type ScriptSource = 'disk' | 'file' | 'api' | 'inline' | 'builtin' | 'registry';
+export type ScriptSource = 'user' | 'builtin' | 'disk' | 'file' | 'api' | 'inline' | 'registry';
 
 /** Structured handoff directive emitted by a script or protocol pipeline upon completion. */
 export type ScriptHandoffAction =
@@ -1879,25 +1957,33 @@ export type ScriptHandoffAction =
   | 'done'
   | 'handoff_payment'
   | 'handoff_review'
-  | 'halt_verification';
+  | 'halt_verification'
+  | 'retry';
 
 /** Single HTTP request step inside a declarative zero-browser {@link ProtocolPipelineSpec}. */
 export interface ProtocolPipelineStep {
-  id: string;
-  name?: string | null;
+  name: string;
   url: string;
   method?: string;
   headers?: Record<string, string>;
   body?: string | null;
+  expect_status_min?: number;
+  expect_status_max?: number;
   expected_status_min?: number;
   expected_status_max?: number;
+  extract_json?: Record<string, string>;
   extract?: Record<string, string>;
+  extract_header?: Record<string, string>;
+  extract_cookie?: Record<string, string>;
+  timeout_ms?: number | null;
+  /** @deprecated Legacy alias normalized to `name` when sent to `sahasrad`. */
+  id?: string;
+  /** @deprecated Legacy alias normalized to `extract_header` when sent to `sahasrad`. */
   extract_headers?: Record<string, string>;
   match_json_path?: string | null;
   match_contains?: string | null;
   absent_contains?: string | null;
   respect_etag?: boolean;
-  timeout_ms?: number | null;
   delay_ms?: number | null;
 }
 
@@ -1910,6 +1996,9 @@ export interface ProtocolPipelineSpec {
   vars?: Record<string, string>;
   headers?: Record<string, string>;
   steps: ProtocolPipelineStep[];
+  handoff_checkout_var?: string | null;
+  handoff_order_id_var?: string | null;
+  materialize_browser_on_handoff?: boolean;
   handoff_action?: ScriptHandoffAction | (string & {}) | null;
   checkout_url_template?: string | null;
   order_id_template?: string | null;
@@ -1980,16 +2069,12 @@ export interface ScriptRunRequest {
 
 /** Per-step telemetry recorded during execution of a {@link ProtocolPipelineSpec}. */
 export interface PipelineStepTelemetry {
-  step_id: string;
-  name?: string | null;
+  name: string;
   method: string;
   url: string;
   status_code?: number | null;
-  ok: boolean;
   latency_ms: number;
-  extracted_keys?: string[];
-  etag_hit?: boolean;
-  halted_for_verification?: boolean;
+  extracted_keys: string[];
   error?: string | null;
 }
 

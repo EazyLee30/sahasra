@@ -830,7 +830,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(CANONICAL_TOOL_NAMES, expected_14)
         self.assertEqual(len(CANONICAL_TOOL_NAMES), 14)
-        self.assertEqual(len(EXTENDED_TOOL_NAMES), 16)
+        self.assertEqual(len(EXTENDED_TOOL_NAMES), 17)
         self.assertEqual(
             EXTENDED_TOOL_NAMES,
             (
@@ -850,6 +850,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_schedule_create",
                 "sahasra_script_run",
                 "sahasra_script_record",
+                "hand_inspect",
             ),
         )
         self.assertEqual(READ_ONLY_TOOL_NAMES, ("hand_list", "hand_snapshot", "swarm_status"))
@@ -863,6 +864,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_fleet_status",
                 "sahasra_update_status",
                 "sahasra_schedule_list",
+                "hand_inspect",
             ),
         )
         self.assertEqual(
@@ -878,6 +880,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                 "sahasra_fleet_status",
                 "sahasra_update_status",
                 "sahasra_schedule_list",
+                "hand_inspect",
             ),
         )
 
@@ -911,7 +914,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             list(READ_ONLY_TOOL_NAMES),
         )
         openai_extended = get_openai_tool_schemas(include_extended=True)
-        self.assertEqual(len(openai_extended), 30)
+        self.assertEqual(len(openai_extended), 31)
         extended_names = [t["function"]["name"] for t in openai_extended]
         for new_tool in (
             "sahasra_engines_matrix",
@@ -925,8 +928,21 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             "sahasra_schedule_create",
             "sahasra_script_run",
             "sahasra_script_record",
+            "hand_inspect",
         ):
             self.assertIn(new_tool, extended_names)
+
+        inspect_mcp = next(
+            t
+            for t in get_mcp_tool_descriptors(include_extended=True)
+            if t["name"] == "hand_inspect"
+        )
+        self.assertEqual(
+            inspect_mcp["inputSchema"]["properties"]["kind"]["enum"],
+            ["console", "network", "screenshot", "pdf"],
+        )
+        self.assertEqual(inspect_mcp["inputSchema"]["required"], ["hand_id", "kind"])
+        self.assertNotIn("clear", inspect_mcp["inputSchema"]["properties"])
 
         self.assertEqual(
             [
@@ -1679,6 +1695,228 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                     read_only=True,
                 )
             self.assertEqual(denied.exception.code, "POLICY_DENIED")
+
+    async def test_hand_inspect_sync_and_async_all_kinds_and_validation(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
+            # 1. console (read_only=True allowed)
+            con = dispatch_tool_call(
+                client,
+                "hand_inspect",
+                {"hand_id": "h1", "kind": "console", "level": "error", "limit": 5},
+                read_only=True,
+            )
+            self.assertEqual(con["tool"], "hand_inspect")
+            self.assertEqual(con["result"]["hand_id"], "h1")
+            self.assertEqual(self.fixture.state.last_request()["query"]["clear"], ["false"])
+            self.assertEqual(self.fixture.state.last_request()["query"]["level"], ["error"])
+            self.assertEqual(self.fixture.state.last_request()["query"]["limit"], ["5"])
+            json.dumps(con)
+
+            # 2. network (read_only=True allowed)
+            net = dispatch_tool_call(
+                client,
+                "hand_inspect",
+                {
+                    "hand_id": "h1",
+                    "kind": "network",
+                    "status_min": 400,
+                    "url_contains": "/api/",
+                    "failed_only": True,
+                    "limit": 10,
+                },
+                read_only=True,
+            )
+            self.assertEqual(net["tool"], "hand_inspect")
+            self.assertEqual(net["result"]["hand_id"], "h1")
+            self.assertEqual(self.fixture.state.last_request()["query"]["clear"], ["false"])
+            self.assertEqual(self.fixture.state.last_request()["query"]["status_min"], ["400"])
+            self.assertEqual(self.fixture.state.last_request()["query"]["failed_only"], ["true"])
+            json.dumps(net)
+
+            # 3. screenshot
+            shot = dispatch_tool_call(
+                client,
+                "hand_inspect",
+                {
+                    "hand_id": "h1",
+                    "kind": "screenshot",
+                    "full_page": True,
+                    "format": "jpeg",
+                    "quality": 85,
+                    "selector": "#app",
+                },
+                read_only=True,
+            )
+            self.assertEqual(shot["tool"], "hand_inspect")
+            self.assertEqual(shot["result"]["format"], "jpeg")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "full_page": True,
+                    "format": "jpeg",
+                    "quality": 85,
+                    "selector": "#app",
+                },
+            )
+            json.dumps(shot)
+
+            # 4. pdf
+            pdf = dispatch_tool_call(
+                client,
+                "hand_inspect",
+                {
+                    "hand_id": "h1",
+                    "kind": "pdf",
+                    "landscape": True,
+                    "print_background": False,
+                    "scale": 1.25,
+                    "page_ranges": "1-2",
+                    "prefer_css_page_size": True,
+                },
+                read_only=True,
+            )
+            self.assertEqual(pdf["tool"], "hand_inspect")
+            self.assertEqual(pdf["result"]["mime_type"], "application/pdf")
+            self.assertEqual(
+                self.fixture.state.last_request()["body"],
+                {
+                    "landscape": True,
+                    "print_background": False,
+                    "scale": 1.25,
+                    "page_ranges": "1-2",
+                    "prefer_css_page_size": True,
+                },
+            )
+            json.dumps(pdf)
+
+            # 5. Strictly read-only: clear=True rejected; invalid kind / format / scale rejected
+            for bad_args in (
+                {"hand_id": "h1", "kind": "console", "clear": True},
+                {"hand_id": "h1", "kind": "dom"},
+                {"hand_id": "h1", "kind": "screenshot", "format": "webp"},
+                {"hand_id": "h1", "kind": "screenshot", "quality": 0},
+                {"hand_id": "h1", "kind": "pdf", "scale": 3.0},
+                {"hand_id": "h1", "kind": "pdf", "scale": 0.05},
+                {"hand_id": "h1", "kind": "network", "status_min": 50},
+            ):
+                with self.assertRaises(SahasraApiError) as err:
+                    dispatch_tool_call(client, "hand_inspect", bad_args, read_only=True)
+                self.assertEqual(err.exception.code, "INVALID_CONFIG")
+
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url, timeout=5.0
+        ) as aclient:
+            for kind in ("console", "network", "screenshot", "pdf"):
+                res = await async_dispatch_tool_call(
+                    aclient,
+                    "hand_inspect",
+                    {"hand_id": "h1", "kind": kind},
+                    read_only=True,
+                )
+                self.assertEqual(res["tool"], "hand_inspect")
+                self.assertEqual(res["result"]["hand_id"], "h1")
+                json.dumps(res)
+
+            with self.assertRaises(SahasraApiError) as bad_clear:
+                await async_dispatch_tool_call(
+                    aclient,
+                    "hand_inspect",
+                    {"hand_id": "h1", "kind": "network", "clear": True},
+                    read_only=True,
+                )
+            self.assertEqual(bad_clear.exception.code, "INVALID_CONFIG")
+
+    async def test_swarm_status_include_results_and_pipeline_normalization_sync_async(
+        self,
+    ) -> None:
+        with SahasraClient(base_url=self.fixture.base_url, timeout=5.0) as client:
+            # Default include_results=True preserves results
+            default_sw = dispatch_tool_call(
+                client, "swarm_status", {"swarm_id": "sw-01"}, read_only=True
+            )
+            self.assertIn("results", default_sw["result"])
+            self.assertIsInstance(default_sw["result"]["results"], list)
+
+            # Explicit include_results=True preserves results
+            true_sw = dispatch_tool_call(
+                client,
+                "swarm_status",
+                {"swarm_id": "sw-01", "include_results": True},
+                read_only=True,
+            )
+            self.assertIn("results", true_sw["result"])
+
+            # Explicit include_results=False strips results
+            false_sw = dispatch_tool_call(
+                client,
+                "swarm_status",
+                {"swarm_id": "sw-01", "include_results": False},
+                read_only=True,
+            )
+            self.assertNotIn("results", false_sw["result"])
+            self.assertEqual(false_sw["result"]["swarm_id"], "sw-01")
+
+            # Non-boolean include_results rejected
+            with self.assertRaises(SahasraApiError) as bad_inc:
+                dispatch_tool_call(
+                    client,
+                    "swarm_status",
+                    {"swarm_id": "sw-01", "include_results": "no"},
+                    read_only=True,
+                )
+            self.assertEqual(bad_inc.exception.code, "INVALID_CONFIG")
+
+            # sahasra_script_run normalizes legacy id -> name & extract_headers -> extract_header
+            dispatch_tool_call(
+                client,
+                "sahasra_script_run",
+                {
+                    "kind": "protocol_pipeline",
+                    "pipeline": {
+                        "steps": [
+                            {
+                                "id": "legacy_step",
+                                "method": "GET",
+                                "url": "https://shop.example/api/stock",
+                                "extract_headers": {"etag": "etag"},
+                            }
+                        ]
+                    },
+                    "materialize_browser_on_handoff": False,
+                },
+            )
+            sent_steps = self.fixture.state.last_request()["body"]["pipeline"]["steps"]
+            self.assertEqual(
+                sent_steps,
+                [
+                    {
+                        "name": "legacy_step",
+                        "method": "GET",
+                        "url": "https://shop.example/api/stock",
+                        "extract_header": {"etag": "etag"},
+                    }
+                ],
+            )
+
+        async with AsyncSahasraClient(
+            base_url=self.fixture.base_url, timeout=5.0
+        ) as aclient:
+            async_true = await async_dispatch_tool_call(
+                aclient,
+                "swarm_status",
+                {"swarm_id": "sw-01", "include_results": True},
+                read_only=True,
+            )
+            self.assertIn("results", async_true["result"])
+
+            async_false = await async_dispatch_tool_call(
+                aclient,
+                "swarm_status",
+                {"swarm_id": "sw-01", "include_results": False},
+                read_only=True,
+            )
+            self.assertNotIn("results", async_false["result"])
+            self.assertEqual(async_false["result"]["swarm_id"], "sw-01")
 
 
 if __name__ == "__main__":
