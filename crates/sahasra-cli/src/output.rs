@@ -1810,6 +1810,7 @@ mod tests {
             run_id: "dag-01".to_owned(),
             workflow_name: "deploy".to_owned(),
             state: serde_json::json!({"state": "paused_for_approval", "pending_gates": ["gate-1"]}),
+            enclaves: Vec::new(),
             pending_gates: vec!["gate-1".to_owned()],
             completed_nodes: 1,
             total_nodes: 3,

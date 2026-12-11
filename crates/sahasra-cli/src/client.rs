@@ -338,6 +338,8 @@ pub struct DagRunSummary {
     pub workflow_name: String,
     pub state: serde_json::Value,
     #[serde(default)]
+    pub enclaves: Vec<String>,
+    #[serde(default)]
     pub pending_gates: Vec<String>,
     #[serde(default)]
     pub completed_nodes: usize,
@@ -345,6 +347,13 @@ pub struct DagRunSummary {
     pub total_nodes: usize,
     #[serde(default)]
     pub nodes: Vec<DagNodeSummary>,
+}
+
+/// [`SwarmRunStatus`] paired with optional participating Enclave scope metadata from `sahasrad`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmStatusWithScope {
+    pub status: SwarmRunStatus,
+    pub enclaves: Vec<String>,
 }
 
 impl DagRunSummary {
@@ -1826,13 +1835,15 @@ impl DaemonClient {
 
     /// `GET /v1/hands/{id}`
     pub async fn get_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
-        let path = format!("/v1/hands/{}", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}", encode_uri_component(valid_hand));
         self.get(&path).await
     }
 
     /// `DELETE /v1/hands/{id}`
     pub async fn delete_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
-        let path = format!("/v1/hands/{}", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}", encode_uri_component(valid_hand));
         self.request::<(), HandSummary>(Method::DELETE, &path, None)
             .await
     }
@@ -1843,19 +1854,22 @@ impl DaemonClient {
         hand: &str,
         req: &SnapshotRequest,
     ) -> Result<SnapshotResponse, CliError> {
-        let path = format!("/v1/hands/{}/snapshot", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/snapshot", encode_uri_component(valid_hand));
         self.post(&path, req).await
     }
 
     /// `POST /v1/hands/{id}/act`
     pub async fn act_hand(&self, hand: &str, req: &ActRequest) -> Result<ActResponse, CliError> {
-        let path = format!("/v1/hands/{}/act", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/act", encode_uri_component(valid_hand));
         self.post(&path, req).await
     }
 
     /// `POST /v1/hands/{id}/batch`
     pub async fn batch_hand(&self, hand: &str, req: &ActRequest) -> Result<ActResponse, CliError> {
-        let path = format!("/v1/hands/{}/batch", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/batch", encode_uri_component(valid_hand));
         self.post(&path, req).await
     }
 
@@ -1865,7 +1879,8 @@ impl DaemonClient {
         hand: &str,
         req: &TakeoverRequest,
     ) -> Result<TakeoverHandResponse, CliError> {
-        let path = format!("/v1/hands/{}/takeover", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/takeover", encode_uri_component(valid_hand));
         let wire: TakeoverWireResponse = self.post(&path, req).await?;
         Ok(TakeoverHandResponse::from(wire))
     }
@@ -1876,7 +1891,8 @@ impl DaemonClient {
         hand: &str,
         req: &ResumeRequest,
     ) -> Result<ResumeHandResponse, CliError> {
-        let path = format!("/v1/hands/{}/resume", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/resume", encode_uri_component(valid_hand));
         let wire: ResumeWireResponse = self.post(&path, req).await?;
         Ok(ResumeHandResponse::from(wire))
     }
@@ -1892,7 +1908,8 @@ impl DaemonClient {
         hand: &str,
         reason: Option<&str>,
     ) -> Result<HibernateHandResponse, CliError> {
-        let path = format!("/v1/hands/{}/hibernate", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/hibernate", encode_uri_component(valid_hand));
         let req = HibernateHandRequest {
             reason: reason.map(ToOwned::to_owned),
         };
@@ -1906,7 +1923,8 @@ impl DaemonClient {
         hand: &str,
         req: &MigrateHandRequest,
     ) -> Result<MigrateHandResponse, CliError> {
-        let path = format!("/v1/hands/{}/migrate", encode_uri_component(hand));
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/migrate", encode_uri_component(valid_hand));
         let wire: MigrateWireResponse = self.post(&path, req).await?;
         Ok(MigrateHandResponse::from(wire))
     }
@@ -1995,6 +2013,30 @@ impl DaemonClient {
     pub async fn get_swarm(&self, swarm_id: &str) -> Result<SwarmRunStatus, CliError> {
         let path = format!("/v1/swarms/{}", encode_uri_component(swarm_id));
         self.get(&path).await
+    }
+
+    /// `GET /v1/swarms/{id}` also capturing optional participating `enclaves` scope metadata.
+    pub async fn get_swarm_with_scope(
+        &self,
+        swarm_id: &str,
+    ) -> Result<SwarmStatusWithScope, CliError> {
+        let path = format!("/v1/swarms/{}", encode_uri_component(swarm_id));
+        let raw: serde_json::Value = self.get(&path).await?;
+        let enclaves = match raw.get("enclaves") {
+            Some(serde_json::Value::Array(items))
+                if items.iter().all(serde_json::Value::is_string) =>
+            {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(ToOwned::to_owned))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let status: SwarmRunStatus = serde_json::from_value(raw).map_err(|err| {
+            CliError::Runtime(format!("failed decoding swarm status response: {err}"))
+        })?;
+        Ok(SwarmStatusWithScope { status, enclaves })
     }
 
     /// `GET /v1/engines`
@@ -4448,5 +4490,124 @@ mod tests {
                 .exit_code(),
             EXIT_USAGE_OR_CONFIG
         );
+    }
+
+    #[tokio::test]
+    async fn all_hand_route_methods_reject_invalid_hand_path_segments_before_io() {
+        let client = DaemonClient::new("/tmp/sahasra-nonexistent-validation-check.sock");
+        let snap_req = SnapshotRequest::default();
+        let act_req = ActRequest {
+            actions: Vec::new(),
+        };
+        let takeover_req = TakeoverRequest { reason: None };
+        let resume_req = ResumeRequest::default();
+        let migrate_req = MigrateHandRequest {
+            target_mode: EngineMode::Eco,
+            target_engine: None,
+            reason: None,
+        };
+
+        for bad_hand in ["", "   ", ".", "..", "../h1", "h1/act", "h1\\act", "h1\n"] {
+            assert_eq!(
+                client.get_hand(bad_hand).await.unwrap_err().exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client.delete_hand(bad_hand).await.unwrap_err().exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .snapshot_hand(bad_hand, &snap_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .act_hand(bad_hand, &act_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .batch_hand(bad_hand, &act_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .takeover_hand(bad_hand, &takeover_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .resume_hand(bad_hand, &resume_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .hibernate_hand(bad_hand)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .hibernate_hand_with_reason(bad_hand, Some("idle"))
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+            assert_eq!(
+                client
+                    .migrate_hand(bad_hand, &migrate_req)
+                    .await
+                    .unwrap_err()
+                    .exit_code(),
+                EXIT_USAGE_OR_CONFIG
+            );
+        }
+    }
+
+    #[test]
+    fn dag_run_summary_deserializes_optional_enclaves_scope() {
+        let with_enclaves: DagRunSummary = serde_json::from_str(
+            r#"{
+                "run_id": "dag-1",
+                "workflow_name": "wf",
+                "state": "paused_for_approval",
+                "enclaves": ["work", "staging"],
+                "pending_gates": ["g1"],
+                "completed_nodes": 1,
+                "total_nodes": 2,
+                "nodes": []
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(with_enclaves.enclaves, vec!["work", "staging"]);
+
+        let legacy: DagRunSummary = serde_json::from_str(
+            r#"{
+                "run_id": "dag-2",
+                "workflow_name": "wf",
+                "state": "completed"
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.enclaves.is_empty());
     }
 }

@@ -1912,6 +1912,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     assert_eq!(inspect_props["print_background"]["type"], "boolean");
     assert_eq!(inspect_props["scale"]["type"], "number");
     assert_eq!(inspect_props["page_ranges"]["type"], "string");
+    assert_eq!(inspect_props["prefer_css_page_size"]["type"], "boolean");
     assert!(
         inspect_props.get("clear").is_none(),
         "MCP `hand_inspect` must stay strictly read-only and never expose `clear`"
@@ -1934,6 +1935,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         );
     }
     assert_eq!(act_props["files"]["type"], "array");
+    assert_eq!(act_props["url"]["type"], "string");
 
     for name in ["hand_navigate", "hand_act", "hand_batch"] {
         let props = &find_tool(name)["inputSchema"]["properties"];
@@ -1944,6 +1946,10 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         assert_eq!(
             props["include_text"]["default"], false,
             "`{name}.include_text` must default to false"
+        );
+        assert_eq!(
+            props["include_iframes"]["type"], "boolean",
+            "`{name}` must declare boolean `include_iframes`"
         );
     }
 }

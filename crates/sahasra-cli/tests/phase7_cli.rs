@@ -338,6 +338,7 @@ fn handle_dag_resume(state: &mut MockPhase7State, run_id: &str, body: &str) -> (
         run_id: run_id.to_owned(),
         workflow_name: "resumed-pipeline".to_owned(),
         state: json!("completed"),
+        enclaves: vec!["default".to_owned()],
         pending_gates: Vec::new(),
         completed_nodes: 2,
         total_nodes: 2,
