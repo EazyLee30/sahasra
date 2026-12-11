@@ -23,7 +23,7 @@ import type {
   CreateHandRequest,
   CreateMultiCursorGroupRequest,
   DaemonEvent,
-  DagRunOutcome,
+  DagNodeSpec,
   DagRunSummary,
   DeleteHandResponse,
   DeleteScriptResponse,
@@ -51,8 +51,10 @@ import type {
   MigrationReport,
   MintRbacTokenRequest,
   MintTokenResponse,
+  MultiCursorFollowerSpec,
   MultiCursorGroupSummary,
   NavigateRequest,
+  NavigateResponse,
   NetworkLogResponse,
   NetworkQuery,
   CancelScheduleResponse,
@@ -72,6 +74,7 @@ import type {
   PdfExportRequest,
   PdfExportResponse,
   PlanFleetPlacementRequest,
+  ProtocolPipelineSpec,
   RamGovernorEnforceRequest,
   RamGovernorEnforceResponse,
   RamGovernorStatus,
@@ -103,6 +106,7 @@ import type {
   SwarmRunRequest,
   SwarmRunStatus,
   TakeoverRequest,
+  TakeoverResponse,
   UpsertScriptRequest,
   VerifyLicenseRequest,
 } from './types.ts';
@@ -321,6 +325,145 @@ function unwrapCollection<T>(
   });
 }
 
+function normalizeDagNodeSpec(node: DagNodeSpec): Record<string, unknown> {
+  if (isRecord(node.kind)) {
+    const { kind: nestedKind, ...nestedFields } = node.kind;
+    const out: Record<string, unknown> = { ...nestedFields };
+    for (const [key, value] of Object.entries(node)) {
+      if (key === 'kind' || value === undefined) continue;
+      out[key] = value;
+    }
+    out.kind = nestedKind;
+    return out;
+  }
+  return { ...node };
+}
+
+function normalizeStartDagRunRequest(req: StartDagRunRequest): Record<string, unknown> {
+  const { workflow_name, name, nodes, ...rest } = req;
+  const out: Record<string, unknown> = {
+    ...rest,
+    nodes: Array.isArray(nodes) ? nodes.map(normalizeDagNodeSpec) : nodes,
+  };
+  if (name !== undefined) {
+    out.name = name;
+  } else if (workflow_name !== undefined) {
+    out.name = workflow_name;
+  }
+  return out;
+}
+
+function normalizeMultiCursorFollower(
+  entry: HandId | MultiCursorFollowerSpec,
+): Record<string, unknown> {
+  if (typeof entry === 'string') {
+    return { hand_id: entry };
+  }
+  const { variables, vars, ...rest } = entry;
+  const out: Record<string, unknown> = { ...rest };
+  if (variables !== undefined || vars !== undefined) {
+    out.vars = {
+      ...(isRecord(variables) ? (variables as Record<string, string>) : {}),
+      ...(isRecord(vars) ? (vars as Record<string, string>) : {}),
+    };
+  }
+  return out;
+}
+
+function normalizeCreateMultiCursorGroupRequest(
+  req: CreateMultiCursorGroupRequest,
+): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...req };
+  if (Array.isArray(req.followers)) {
+    out.followers = req.followers.map(normalizeMultiCursorFollower);
+  }
+  return out;
+}
+
+function normalizeBroadcastMultiCursorRequest(
+  req: BroadcastMultiCursorRequest,
+): Record<string, unknown> {
+  const { variables, extra_vars, extra_secrets, ...rest } = req;
+  const out: Record<string, unknown> = { ...rest };
+  let resolvedExtraVars: Record<string, string> | undefined;
+  if (isRecord(variables)) {
+    const mapped: Record<string, string> = {};
+    for (const [key, value] of Object.entries(variables)) {
+      if (typeof value === 'string') {
+        mapped[key] = value;
+      } else if (isRecord(value)) {
+        for (const [innerKey, innerVal] of Object.entries(value)) {
+          if (typeof innerVal === 'string') {
+            mapped[innerKey] = innerVal;
+          }
+        }
+      }
+    }
+    if (Object.keys(mapped).length > 0) {
+      resolvedExtraVars = mapped;
+    }
+  }
+  if (extra_vars !== undefined) {
+    resolvedExtraVars = { ...(resolvedExtraVars ?? {}), ...extra_vars };
+  }
+  if (resolvedExtraVars !== undefined) {
+    out.extra_vars = resolvedExtraVars;
+  }
+  if (extra_secrets !== undefined) {
+    out.extra_secrets = extra_secrets;
+  }
+  return out;
+}
+
+function normalizeStartEnclaveProxyRequest(
+  req?: StartEnclaveProxyRequest,
+): Record<string, unknown> {
+  if (!req) {
+    return {};
+  }
+  const { basic_auth, ...rest } = req;
+  const out: Record<string, unknown> = { ...rest };
+  if (basic_auth && isRecord(basic_auth)) {
+    if (out.upstream_username === undefined && typeof basic_auth.username === 'string') {
+      out.upstream_username = basic_auth.username;
+    }
+    if (out.upstream_password === undefined && typeof basic_auth.password === 'string') {
+      out.upstream_password = basic_auth.password;
+    }
+  }
+  return out;
+}
+
+function normalizeProtocolPipelineStep(step: unknown): unknown {
+  if (!isRecord(step)) {
+    return step;
+  }
+  const { id, extract_headers, ...rest } = step;
+  const out: Record<string, unknown> = { ...rest };
+  const hasName = typeof out.name === 'string' && out.name.trim().length > 0;
+  if (!hasName && typeof id === 'string' && id.trim().length > 0) {
+    out.name = id;
+  }
+  if (isRecord(extract_headers)) {
+    const existing = isRecord(out.extract_header)
+      ? (out.extract_header as Record<string, string>)
+      : {};
+    out.extract_header = {
+      ...(extract_headers as Record<string, string>),
+      ...existing,
+    };
+  }
+  return out;
+}
+
+function normalizeProtocolPipeline(pipeline: ProtocolPipelineSpec): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...pipeline };
+  if (Array.isArray(pipeline.steps)) {
+    out.steps = pipeline.steps.map(normalizeProtocolPipelineStep);
+  }
+  return out;
+}
+
 /**
  * Zero-dependency TypeScript client for the Sahasra Control Plane (`sahasrad`).
  *
@@ -425,9 +568,14 @@ export class SahasraClient {
     handId: HandId,
     req: NavigateRequest,
     options?: CallSignalOrOptions,
-  ): Promise<ActResponse> {
+  ): Promise<NavigateResponse> {
     const id = encodePathSegment(handId, 'handId');
-    return this.request<ActResponse>('POST', `/v1/hands/${id}/navigate`, { body: req }, options);
+    return this.request<NavigateResponse>(
+      'POST',
+      `/v1/hands/${id}/navigate`,
+      { body: req },
+      options,
+    );
   }
 
   /** `POST /v1/hands/{id}/snapshot` — Captures a compact AXTree full snapshot or delta diff. */
@@ -478,9 +626,9 @@ export class SahasraClient {
     handId: HandId,
     req?: TakeoverRequest,
     options?: CallSignalOrOptions,
-  ): Promise<HandSummary> {
+  ): Promise<TakeoverResponse> {
     const id = encodePathSegment(handId, 'handId');
-    return this.request<HandSummary>(
+    return this.request<TakeoverResponse>(
       'POST',
       `/v1/hands/${id}/takeover`,
       { body: req ?? {} },
@@ -613,25 +761,30 @@ export class SahasraClient {
   async startDagRun(
     req: StartDagRunRequest,
     options?: CallSignalOrOptions,
-  ): Promise<DagRunOutcome> {
-    return this.request<DagRunOutcome>('POST', '/v1/dags/runs', { body: req }, options);
+  ): Promise<DagRunSummary> {
+    return this.request<DagRunSummary>(
+      'POST',
+      '/v1/dags/runs',
+      { body: normalizeStartDagRunRequest(req) },
+      options,
+    );
   }
 
   /** `GET /v1/dags/runs` — Lists active and historical workflow DAG runs. */
-  async listDagRuns(options?: CallSignalOrOptions): Promise<DagRunOutcome[]> {
-    const data = await this.request<DagRunOutcome[] | { runs: DagRunOutcome[] }>(
+  async listDagRuns(options?: CallSignalOrOptions): Promise<DagRunSummary[]> {
+    const data = await this.request<DagRunSummary[] | { runs: DagRunSummary[] }>(
       'GET',
       '/v1/dags/runs',
       undefined,
       options,
     );
-    return unwrapCollection<DagRunOutcome>(data, 'runs', 'GET /v1/dags/runs');
+    return unwrapCollection<DagRunSummary>(data, 'runs', 'GET /v1/dags/runs');
   }
 
   /** `GET /v1/dags/runs/{id}` — Fetches the latest outcome and checkpoint for a workflow DAG run. */
-  async getDagRun(runId: string, options?: CallSignalOrOptions): Promise<DagRunOutcome> {
+  async getDagRun(runId: string, options?: CallSignalOrOptions): Promise<DagRunSummary> {
     const id = encodePathSegment(runId, 'runId');
-    return this.request<DagRunOutcome>('GET', `/v1/dags/runs/${id}`, undefined, options);
+    return this.request<DagRunSummary>('GET', `/v1/dags/runs/${id}`, undefined, options);
   }
 
   /** `POST /v1/dags/runs/{id}/approve` — Records a reviewer approval or rejection for a paused DAG gate. */
@@ -639,9 +792,9 @@ export class SahasraClient {
     runId: string,
     req: ApproveDagNodeRequest,
     options?: CallSignalOrOptions,
-  ): Promise<DagRunOutcome> {
+  ): Promise<DagRunSummary> {
     const id = encodePathSegment(runId, 'runId');
-    return this.request<DagRunOutcome>(
+    return this.request<DagRunSummary>(
       'POST',
       `/v1/dags/runs/${id}/approve`,
       { body: req },
@@ -672,7 +825,7 @@ export class SahasraClient {
     return this.request<MultiCursorGroupSummary>(
       'POST',
       '/v1/multicursor/groups',
-      { body: req },
+      { body: normalizeCreateMultiCursorGroupRequest(req) },
       options,
     );
   }
@@ -701,7 +854,7 @@ export class SahasraClient {
     return this.request<BroadcastReceipt>(
       'POST',
       `/v1/multicursor/groups/${id}/broadcast`,
-      { body: req },
+      { body: normalizeBroadcastMultiCursorRequest(req) },
       options,
     );
   }
@@ -716,7 +869,7 @@ export class SahasraClient {
     return this.request<EnclaveProxyStatus>(
       'POST',
       `/v1/enclaves/${name}/proxy/start`,
-      { body: req ?? {} },
+      { body: normalizeStartEnclaveProxyRequest(req) },
       options,
     );
   }
@@ -1016,7 +1169,11 @@ export class SahasraClient {
     req: CreateScheduleRequest,
     options?: CallSignalOrOptions,
   ): Promise<ScheduleTaskSummary> {
-    return this.request<ScheduleTaskSummary>('POST', '/v1/schedules', { body: req }, options);
+    const body =
+      req.script_pipeline != null
+        ? { ...req, script_pipeline: normalizeProtocolPipeline(req.script_pipeline) }
+        : req;
+    return this.request<ScheduleTaskSummary>('POST', '/v1/schedules', { body }, options);
   }
 
   /** `GET /v1/schedules` — Lists all scheduled watch-and-order tasks. */
@@ -1183,7 +1340,9 @@ export class SahasraClient {
     req: UpsertScriptRequest,
     options?: CallSignalOrOptions,
   ): Promise<ScriptRecord> {
-    return this.request<ScriptRecord>('POST', '/v1/scripts', { body: req }, options);
+    const body =
+      req.pipeline != null ? { ...req, pipeline: normalizeProtocolPipeline(req.pipeline) } : req;
+    return this.request<ScriptRecord>('POST', '/v1/scripts', { body }, options);
   }
 
   /** `DELETE /v1/scripts/{name}` — Deletes a registered script from the daemon script registry. */
@@ -1205,7 +1364,9 @@ export class SahasraClient {
     req: ScriptRunRequest,
     options?: CallSignalOrOptions,
   ): Promise<ScriptRunResult> {
-    return this.request<ScriptRunResult>('POST', '/v1/hands/script/run', { body: req }, options);
+    const body =
+      req.pipeline != null ? { ...req, pipeline: normalizeProtocolPipeline(req.pipeline) } : req;
+    return this.request<ScriptRunResult>('POST', '/v1/hands/script/run', { body }, options);
   }
 
   /** `POST /v1/hands/{id}/record/start` — Starts capturing HTTP traffic on a Hand for zero-browser script synthesis. */

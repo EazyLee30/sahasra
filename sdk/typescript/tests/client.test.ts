@@ -39,7 +39,6 @@ import {
   type CreateScheduleRequest,
   type DaemonEvent,
   type DagCheckpoint,
-  type DagRunOutcome,
   type DagRunSummary,
   type DeleteHandResponse,
   type DeleteScriptResponse,
@@ -90,6 +89,7 @@ import {
   type MintRbacTokenRequest,
   type MintTokenResponse,
   type MultiCursorGroupSummary,
+  type NavigateResponse,
   type NetworkEntry,
   type NetworkLogResponse,
   type NetworkQuery,
@@ -124,6 +124,7 @@ import {
   type StopScriptRecordingRequest,
   type StopScriptRecordingResponse,
   type SwarmRunStatus,
+  type TakeoverResponse,
   type UpsertScriptRequest,
   type VerifyLicenseRequest,
   type WebSocketFactoryOptions,
@@ -347,10 +348,11 @@ function makeHibernateHandResponse(
     state: 'hibernated',
     previous_state: 'running',
     rss_mb: 0,
-    pid: null,
     child_processes: 0,
     freed_rss_mb: 148,
     checkpoint_saved: true,
+    cookies_saved: 3,
+    local_storage_keys: 5,
     checkpoint_path: `/tmp/sahasra/checkpoints/${handId}.json`,
     checkpoint: makeHandCheckpoint(handId),
     url: 'https://example.com/session',
@@ -445,22 +447,6 @@ function makeDagCheckpoint(
   };
 }
 
-function makeDagRunOutcome(
-  runId = 'dag_01',
-  overrides: Partial<DagRunOutcome> = {},
-): DagRunOutcome {
-  const workflowName = overrides.workflow_name ?? 'release-pipeline';
-  return {
-    run_id: runId,
-    workflow_name: workflowName,
-    state: { state: 'paused_for_approval', pending_gates: ['gate_deploy'] },
-    executed_waves: [['fetch_docs']],
-    skipped_nodes: [],
-    checkpoint: makeDagCheckpoint(runId, workflowName),
-    ...overrides,
-  };
-}
-
 function makeMultiCursorGroupSummary(
   groupId = 'mc_01',
   overrides: Partial<MultiCursorGroupSummary> = {},
@@ -496,30 +482,34 @@ function makeBroadcastReceipt(
     delivered: 1,
     skipped: 2,
     failed: 1,
-    followers: [
+    deliveries: [
       {
         hand_id: 'h2',
         status: 'delivered',
         redacted_summary: 'type "••••••••" into @h2:e1',
         error: null,
+        jitter_ms: 12,
       },
       {
         hand_id: 'h3',
         status: 'skipped_paused',
         redacted_summary: null,
         error: null,
+        jitter_ms: 0,
       },
       {
         hand_id: 'h4',
         status: 'skipped_takeover',
         redacted_summary: null,
         error: null,
+        jitter_ms: 0,
       },
       {
         hand_id: 'h5',
         status: 'template_error',
         redacted_summary: null,
         error: 'missing template variable `account_code` for follower h5',
+        jitter_ms: 0,
       },
     ],
     timestamp: ISO_NOW,
@@ -535,24 +525,14 @@ function makeEnclaveProxyStatus(
     enclave,
     running: true,
     listen_addr: '127.0.0.1:18443',
-    port: 18443,
-    proxy_url: 'http://127.0.0.1:18443',
     routing_mode: 'proxy',
-    isolation_level: 'l2',
     fail_closed: true,
-    upstream_endpoint: 'http://upstream.internal:3128',
+    upstream_configured: true,
     upstream_healthy: true,
-    dns_mode: 'proxy_only',
-    webrtc_policy: 'disable_non_proxied_udp',
-    strict_isolation: true,
-    stats: {
-      allowed_requests: 14,
-      blocked_requests: 2,
-      fail_closed_blocks: 1,
-      active_tunnels: 3,
-    },
-    started_at: ISO_NOW,
-    stopped_at: null,
+    requests_allowed: 14,
+    requests_blocked: 2,
+    fail_closed_blocks: 1,
+    active_tunnels: 3,
     ...overrides,
   };
 }
@@ -561,8 +541,9 @@ function makeShutdownDaemonResponse(
   overrides: Partial<ShutdownDaemonResponse> = {},
 ): ShutdownDaemonResponse {
   return {
-    status: 'shutting_down',
     shutting_down: true,
+    closed_hands: 2,
+    status: 'shutting_down',
     force: false,
     active_hands_closed: 2,
     message: 'graceful shutdown initiated',
@@ -1557,10 +1538,10 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             url.pathname.slice('/v1/hands/'.length, -'/navigate'.length),
           );
           const navBody = body as { url?: string };
-          const res: ActResponse = {
+          const res: NavigateResponse = {
             hand_id: handId,
-            applied: 1,
             url: navBody.url ?? 'https://example.com',
+            title: 'Checkout',
             snapshot_rev: 5,
           };
           return jsonEnvelope(res);
@@ -1615,13 +1596,18 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           const handId = decodeURIComponent(
             url.pathname.slice('/v1/hands/'.length, -'/takeover'.length),
           );
-          return jsonEnvelope(
-            makeHandSummary({
-              hand_id: handId,
-              state: 'paused',
-              interaction_mode: 'takeover',
-            }),
-          );
+          const takeoverBody = (body ?? {}) as { reason?: string | null };
+          const res: TakeoverResponse = {
+            hand_id: handId,
+            state: 'paused',
+            interaction_mode: 'takeover',
+            takeover_token: 'tok_takeover_01',
+            agent_queue_frozen: true,
+            zero_restart: true,
+            reason: takeoverBody.reason ?? 'human takeover requested',
+            url: 'https://example.com/checkout',
+          };
+          return jsonEnvelope(res);
         }
         if (
           req.method === 'POST' &&
@@ -1638,35 +1624,34 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           };
           if (resumeBody.from_hibernate) {
             const woke: ResumeHandResponse = {
-              ...makeHandSummary({
-                hand_id: handId,
-                state: 'running',
-                interaction_mode: 'headless',
-                url: 'https://example.com/session',
-                title: 'Session Dashboard',
-                snapshot_rev: 10,
-              }),
+              hand_id: handId,
               previous_state: 'hibernated',
-              restored_from_checkpoint: true,
-              cookies_restored: 1,
-              cookies_expected: 1,
-              local_storage_restored: 2,
-              local_storage_expected: 2,
-              cookie_url_recovery_pct: 100,
-              local_storage_recovery_pct: 100,
+              state: 'running',
+              interaction_mode: 'headless',
+              url: 'https://example.com/session',
+              snapshot_rev: 10,
               human_note: resumeBody.human_note ?? resumeBody.note ?? null,
               agent_queue_frozen: false,
+              restored_from_checkpoint: true,
+              cookies_restored: 1,
+              local_storage_restored: 2,
             };
             return jsonEnvelope(woke);
           }
-          return jsonEnvelope(
-            makeHandSummary({
-              hand_id: handId,
-              state: 'running',
-              interaction_mode: 'headless',
-              snapshot_rev: 8,
-            }),
-          );
+          const resumed: ResumeHandResponse = {
+            hand_id: handId,
+            previous_state: 'paused',
+            state: 'running',
+            interaction_mode: 'headless',
+            url: 'https://example.com/checkout',
+            snapshot_rev: 8,
+            human_note: resumeBody.human_note ?? resumeBody.note ?? null,
+            agent_queue_frozen: false,
+            restored_from_checkpoint: false,
+            cookies_restored: 0,
+            local_storage_restored: 0,
+          };
+          return jsonEnvelope(resumed);
         }
         if (
           req.method === 'POST' &&
@@ -1741,20 +1726,36 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
         if (req.method === 'POST' && url.pathname === '/v1/dags/runs') {
           const dagReq = body as StartDagRunRequest;
           const runId = dagReq.run_id ?? 'dag_created_01';
+          const wfName = dagReq.name ?? dagReq.workflow_name ?? 'release-pipeline';
           return jsonEnvelope(
-            makeDagRunOutcome(runId, {
-              workflow_name: dagReq.workflow_name,
-              checkpoint: makeDagCheckpoint(runId, dagReq.workflow_name),
+            makeDagRunSummary(runId, {
+              workflow_name: wfName,
+              state: 'paused_for_approval',
+              pending_gates: ['gate_deploy'],
+              total_nodes: 3,
+              completed_nodes: 1,
+              executed_waves: [['fetch_docs']],
+              checkpoint: makeDagCheckpoint(runId, wfName),
             }),
             201,
           );
         }
         if (req.method === 'GET' && url.pathname === '/v1/dags/runs') {
           const runs = [
-            makeDagRunOutcome('dag_01'),
-            makeDagRunOutcome('dag_02', {
+            makeDagRunSummary('dag_01', {
+              workflow_name: 'release-pipeline',
+              state: 'paused_for_approval',
+              pending_gates: ['gate_deploy'],
+              total_nodes: 3,
+              completed_nodes: 1,
+              executed_waves: [['fetch_docs']],
+            }),
+            makeDagRunSummary('dag_02', {
               workflow_name: 'nightly-audit',
-              state: { state: 'completed' },
+              state: 'completed',
+              pending_gates: [],
+              total_nodes: 2,
+              completed_nodes: 2,
               executed_waves: [['fetch_docs'], ['deploy_cli']],
             }),
           ];
@@ -1776,16 +1777,22 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           const decision = {
             node_id: approveReq.node_id,
             approved: approveReq.approved,
-            reviewer: approveReq.reviewer,
+            reviewer: approveReq.reviewer ?? 'reviewer@sahasra.dev',
             note: approveReq.note ?? null,
             decided_at: ISO_NOW,
           };
           if (approveReq.approved) {
             return jsonEnvelope(
-              makeDagRunOutcome(runId, {
-                state: { state: 'completed' },
+              makeDagRunSummary(runId, {
+                workflow_name: 'release-pipeline',
+                state: 'completed',
+                pending_gates: [],
+                failed_nodes: [],
+                rejected_gate: null,
+                rejection_reason: null,
+                total_nodes: 3,
+                completed_nodes: 3,
                 executed_waves: [['fetch_docs'], [approveReq.node_id], ['deploy_cli']],
-                skipped_nodes: [],
                 checkpoint: {
                   ...baseCheckpoint,
                   nodes: {
@@ -1821,14 +1828,16 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             );
           }
           return jsonEnvelope(
-            makeDagRunOutcome(runId, {
-              state: {
-                state: 'rejected',
-                gate_id: approveReq.node_id,
-                reason: approveReq.note ?? 'rejected by reviewer',
-              },
+            makeDagRunSummary(runId, {
+              workflow_name: 'release-pipeline',
+              state: 'rejected',
+              pending_gates: [],
+              failed_nodes: [],
+              rejected_gate: approveReq.node_id,
+              rejection_reason: approveReq.note ?? 'rejected by reviewer',
+              total_nodes: 3,
+              completed_nodes: 1,
               executed_waves: [['fetch_docs']],
-              skipped_nodes: ['deploy_cli'],
               checkpoint: {
                 ...baseCheckpoint,
                 nodes: {
@@ -1865,7 +1874,16 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
         }
         if (req.method === 'GET' && url.pathname.startsWith('/v1/dags/runs/')) {
           const runId = decodeURIComponent(url.pathname.slice('/v1/dags/runs/'.length));
-          return jsonEnvelope(makeDagRunOutcome(runId));
+          return jsonEnvelope(
+            makeDagRunSummary(runId, {
+              workflow_name: 'release-pipeline',
+              state: 'paused_for_approval',
+              pending_gates: ['gate_deploy'],
+              total_nodes: 3,
+              completed_nodes: 1,
+              executed_waves: [['fetch_docs']],
+            }),
+          );
         }
         if (req.method === 'POST' && url.pathname === '/v1/multicursor/groups') {
           const mcReq = body as CreateMultiCursorGroupRequest;
@@ -1881,12 +1899,13 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             }
           }
           return jsonEnvelope(
-            makeMultiCursorGroupSummary(mcReq.group_id, {
+            makeMultiCursorGroupSummary(mcReq.group_id ?? 'mc_auto_01', {
               leader: mcReq.leader,
               followers: followerIds,
               follower_states: followerStates,
               jitter_min_ms: mcReq.jitter_min_ms ?? 10,
               jitter_max_ms: mcReq.jitter_max_ms ?? 30,
+              broadcasts_sent: 0,
               channel_capacity: mcReq.channel_capacity ?? 64,
             }),
             201,
@@ -1916,7 +1935,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
               ? 'type "••••••••" into @h2:e1'
               : `${broadcastReq.action.kind} executed`;
           const receipt = makeBroadcastReceipt(groupId);
-          const firstFollower = receipt.followers[0];
+          const firstFollower = receipt.deliveries[0];
           if (firstFollower) {
             firstFollower.redacted_summary = summary;
           }
@@ -1932,18 +1951,15 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           );
           const proxyReq = (body ?? {}) as StartEnclaveProxyRequest;
           const port = proxyReq.port ?? 18443;
+          const routingMode = proxyReq.routing_mode ?? 'proxy';
           return jsonEnvelope(
             makeEnclaveProxyStatus(enclave, {
               running: true,
               listen_addr: `127.0.0.1:${port}`,
-              port,
-              proxy_url: `http://127.0.0.1:${port}`,
-              routing_mode: proxyReq.routing_mode ?? 'proxy',
-              isolation_level: proxyReq.isolation_level ?? 'l2',
-              fail_closed: proxyReq.fail_closed ?? true,
-              upstream_endpoint: proxyReq.upstream_endpoint ?? 'http://upstream.internal:3128',
-              strict_isolation: proxyReq.strict_isolation ?? true,
-              stopped_at: null,
+              routing_mode: routingMode,
+              fail_closed: routingMode === 'proxy',
+              upstream_configured: Boolean(proxyReq.upstream_endpoint),
+              upstream_healthy: proxyReq.upstream_healthy ?? true,
             }),
           );
         }
@@ -1959,16 +1975,11 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
             makeEnclaveProxyStatus(enclave, {
               running: false,
               listen_addr: null,
-              port: null,
-              proxy_url: null,
               upstream_healthy: false,
-              stats: {
-                allowed_requests: 14,
-                blocked_requests: 2,
-                fail_closed_blocks: 3,
-                active_tunnels: 0,
-              },
-              stopped_at: ISO_NOW,
+              requests_allowed: 14,
+              requests_blocked: 2,
+              fail_closed_blocks: 3,
+              active_tunnels: 0,
             }),
           );
         }
@@ -2456,7 +2467,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       timeout_ms: 10_000,
     });
     expect(nav.hand_id).toBe('h1');
-    expect(nav.applied).toBe(1);
+    expect(nav.url).toBe('https://example.com/checkout');
+    expect(nav.title).toBe('Checkout');
     expect(nav.snapshot_rev).toBe(5);
     expect(recordedRequests[0]?.method).toBe('POST');
     expect(recordedRequests[0]?.pathname).toBe('/v1/hands/h1/navigate');
@@ -2509,13 +2521,21 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     const paused = await client.takeover('h1', { reason: 'solve 2FA challenge' });
     expect(paused.state).toBe('paused');
     expect(paused.interaction_mode).toBe('takeover');
+    expect(paused.takeover_token).toBe('tok_takeover_01');
+    expect(paused.agent_queue_frozen).toBe(true);
+    expect(paused.zero_restart).toBe(true);
+    expect(paused.reason).toBe('solve 2FA challenge');
     expect(recordedRequests[5]?.pathname).toBe('/v1/hands/h1/takeover');
     expect(recordedRequests[5]?.body).toEqual({ reason: 'solve 2FA challenge' });
 
     const resumed = await client.resume('h1', { note: '2FA completed', snapshot: true });
+    expect(resumed.previous_state).toBe('paused');
     expect(resumed.state).toBe('running');
     expect(resumed.interaction_mode).toBe('headless');
     expect(resumed.snapshot_rev).toBe(8);
+    expect(resumed.human_note).toBe('2FA completed');
+    expect(resumed.agent_queue_frozen).toBe(false);
+    expect(resumed.restored_from_checkpoint).toBe(false);
     expect(recordedRequests[6]?.pathname).toBe('/v1/hands/h1/resume');
     expect(recordedRequests[6]?.body).toEqual({ note: '2FA completed', snapshot: true });
   });
@@ -2857,9 +2877,11 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(defaultHib.hand_id).toBe('h1');
     expect(defaultHib.state).toBe('hibernated');
     expect(defaultHib.rss_mb).toBe(0);
-    expect(defaultHib.pid).toBeNull();
+    expect(defaultHib.pid).toBeUndefined();
     expect(defaultHib.child_processes).toBe(0);
     expect(defaultHib.checkpoint_saved).toBe(true);
+    expect(defaultHib.cookies_saved).toBe(3);
+    expect(defaultHib.local_storage_keys).toBe(5);
     expect(defaultHib.checkpoint?.schema_version).toBe(1);
     expect(defaultHib.checkpoint?.cookies_manifest[0]?.name).toBe('sid');
     expect(defaultHib.checkpoint?.storage_manifest[0]?.local_storage_keys).toEqual([
@@ -2887,7 +2909,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(recordedRequests[1]?.headers['x-phase']).toBe('phase-4');
     expect(recordedRequests[1]?.body).toEqual({ reason: 'ram_pressure', save_checkpoint: true });
 
-    // Wake from hibernation via resume() returning ResumeHandResponse telemetry
+    // Wake from hibernation via resume() returning standalone ResumeHandResponse
     const woke: ResumeHandResponse = await client.resume(encodedHandId, {
       from_hibernate: true,
       human_note: 'wake verified',
@@ -2898,11 +2920,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(woke.previous_state).toBe('hibernated');
     expect(woke.restored_from_checkpoint).toBe(true);
     expect(woke.cookies_restored).toBe(1);
-    expect(woke.cookies_expected).toBe(1);
     expect(woke.local_storage_restored).toBe(2);
-    expect(woke.local_storage_expected).toBe(2);
-    expect(woke.cookie_url_recovery_pct).toBe(100);
-    expect(woke.local_storage_recovery_pct).toBe(100);
     expect(woke.human_note).toBe('wake verified');
     expect(woke.agent_queue_frozen).toBe(false);
     expect(recordedRequests[2]?.pathname).toBe(
@@ -3012,23 +3030,56 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     const started = await client.startDagRun(startReq);
     expect(started.run_id).toBe('dag_release_01');
     expect(started.workflow_name).toBe('release-pipeline');
-    expect(started.state).toEqual({
-      state: 'paused_for_approval',
-      pending_gates: ['gate_deploy'],
-    });
+    expect(started.state).toBe('paused_for_approval');
+    expect(started.pending_gates).toEqual(['gate_deploy']);
     expect(started.executed_waves).toEqual([['fetch_docs']]);
     expect(started.checkpoint.nodes['gate_deploy']?.status).toBe('waiting_approval');
     expect(recordedRequests[0]?.method).toBe('POST');
     expect(recordedRequests[0]?.pathname).toBe('/v1/dags/runs');
     expect(recordedRequests[0]?.headers['authorization']).toBe(`Bearer ${TEST_TOKEN}`);
-    expect(recordedRequests[0]?.body).toEqual(startReq);
+    // Legacy nested `node.kind` objects are flattened to sahasrad's flat DagNodeSpecDto on wire
+    expect(recordedRequests[0]?.body).toEqual({
+      name: 'release-pipeline',
+      concurrency: 3,
+      enclave: 'ops',
+      run_id: 'dag_release_01',
+      nodes: [
+        {
+          id: 'fetch_docs',
+          name: 'Fetch release notes',
+          kind: 'browser',
+          enclave: 'ops',
+          url: 'https://example.com/releases',
+          actions: [{ kind: 'wait_ms', ms: 50 }],
+          timeout_ms: 15_000,
+          retry_max: 2,
+        },
+        {
+          id: 'gate_deploy',
+          name: 'Production Approval',
+          kind: 'approval_gate',
+          prompt: 'Approve production deployment?',
+          required_reviewers: 1,
+          depends_on: ['fetch_docs'],
+        },
+        {
+          id: 'deploy_cli',
+          name: 'Run deploy script',
+          kind: 'cli',
+          enclave: 'ops',
+          command: ['deploy-tool', '--env', 'prod'],
+          env: { RELEASE_CHANNEL: 'stable' },
+          depends_on: ['gate_deploy'],
+        },
+      ],
+    });
 
     // listDagRuns plain array
     listDagRunsMode = 'plain';
     const runsPlain = await client.listDagRuns();
     expect(runsPlain).toHaveLength(2);
     expect(runsPlain[0]?.run_id).toBe('dag_01');
-    expect(runsPlain[1]?.state).toEqual({ state: 'completed' });
+    expect(runsPlain[1]?.state).toBe('completed');
     expect(recordedRequests[1]?.method).toBe('GET');
     expect(recordedRequests[1]?.pathname).toBe('/v1/dags/runs');
 
@@ -3042,10 +3093,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     // getDagRun with URL-encoded special characters
     const fetched = await client.getDagRun(encodedRunId);
     expect(fetched.run_id).toBe(encodedRunId);
-    expect(fetched.state).toEqual({
-      state: 'paused_for_approval',
-      pending_gates: ['gate_deploy'],
-    });
+    expect(fetched.state).toBe('paused_for_approval');
+    expect(fetched.pending_gates).toEqual(['gate_deploy']);
     expect(recordedRequests[3]?.method).toBe('GET');
     expect(recordedRequests[3]?.pathname).toBe(`/v1/dags/runs/${encodeURIComponent(encodedRunId)}`);
 
@@ -3058,7 +3107,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       resume: true,
     });
     expect(approved.run_id).toBe(encodedRunId);
-    expect(approved.state).toEqual({ state: 'completed' });
+    expect(approved.state).toBe('completed');
     expect(approved.executed_waves).toEqual([['fetch_docs'], ['gate_deploy'], ['deploy_cli']]);
     expect(approved.checkpoint.approvals['gate_deploy']?.approved).toBe(true);
     expect(approved.checkpoint.approvals['gate_deploy']?.reviewer).toBe('alice@sahasra.dev');
@@ -3076,7 +3125,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       resume: true,
     });
 
-    // approveDagNode -> rejected -> rejected state with skipped downstream nodes
+    // approveDagNode -> rejected -> rejected state with rejected_gate & rejection_reason
     const rejected = await client.approveDagNode('dag_release_01', {
       node_id: 'gate_deploy',
       approved: false,
@@ -3084,12 +3133,9 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       note: 'Missing rollback plan',
       resume: false,
     });
-    expect(rejected.state).toEqual({
-      state: 'rejected',
-      gate_id: 'gate_deploy',
-      reason: 'Missing rollback plan',
-    });
-    expect(rejected.skipped_nodes).toEqual(['deploy_cli']);
+    expect(rejected.state).toBe('rejected');
+    expect(rejected.rejected_gate).toBe('gate_deploy');
+    expect(rejected.rejection_reason).toBe('Missing rollback plan');
     expect(rejected.checkpoint.nodes['gate_deploy']?.status).toBe('rejected');
     expect(rejected.checkpoint.nodes['deploy_cli']?.status).toBe('skipped');
     expect(rejected.checkpoint.approvals['gate_deploy']?.approved).toBe(false);
@@ -3107,7 +3153,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
         'h2',
         { hand_id: 'h3', state: 'paused' },
         { hand_id: 'h4', state: 'takeover' },
-        { hand_id: 'h5', variables: { region: 'eu-west' }, state: 'active' },
+        { hand_id: 'h5', variables: { region: 'eu-west' }, secrets: { token: 'sec-1' }, state: 'active' },
       ],
       jitter_min_ms: 20,
       jitter_max_ms: 60,
@@ -3128,6 +3174,20 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(recordedRequests[0]?.method).toBe('POST');
     expect(recordedRequests[0]?.pathname).toBe('/v1/multicursor/groups');
     expect(recordedRequests[0]?.headers['authorization']).toBe(`Bearer ${TEST_TOKEN}`);
+    // String follower "h2" normalized to { hand_id: "h2" }, legacy `variables` normalized to `vars`
+    expect(recordedRequests[0]?.body).toEqual({
+      group_id: encodedGroupId,
+      leader: 'h1',
+      followers: [
+        { hand_id: 'h2' },
+        { hand_id: 'h3', state: 'paused' },
+        { hand_id: 'h4', state: 'takeover' },
+        { hand_id: 'h5', vars: { region: 'eu-west' }, secrets: { token: 'sec-1' }, state: 'active' },
+      ],
+      jitter_min_ms: 20,
+      jitter_max_ms: 60,
+      channel_capacity: 128,
+    });
 
     // listMultiCursorGroups plain array
     listMultiCursorGroupsMode = 'plain';
@@ -3152,9 +3212,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
         text_template: '{{account_code}}',
         submit: true,
       },
-      variables: {
-        h2: { account_code: 'ACME-001' },
-      },
+      extra_vars: { account_code: 'ACME-001' },
+      extra_secrets: { api_key: 'sk-redacted' },
     };
     const receipt = await client.broadcastMultiCursor(encodedGroupId, typeBroadcastReq);
     expect(receipt.group_id).toBe(encodedGroupId);
@@ -3164,14 +3223,15 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(receipt.delivered).toBe(1);
     expect(receipt.skipped).toBe(2);
     expect(receipt.failed).toBe(1);
-    expect(receipt.followers.map((f) => f.status)).toEqual([
+    expect(receipt.deliveries.map((f) => f.status)).toEqual([
       'delivered',
       'skipped_paused',
       'skipped_takeover',
       'template_error',
     ]);
-    expect(receipt.followers[0]?.redacted_summary).toBe('type "••••••••" into @h2:e1');
-    expect(receipt.followers[3]?.error).toContain('account_code');
+    expect(receipt.deliveries[0]?.redacted_summary).toBe('type "••••••••" into @h2:e1');
+    expect(receipt.deliveries[0]?.jitter_ms).toBe(12);
+    expect(receipt.deliveries[3]?.error).toContain('account_code');
     expect(recordedRequests[3]?.method).toBe('POST');
     expect(recordedRequests[3]?.pathname).toBe(
       `/v1/multicursor/groups/${encodeURIComponent(encodedGroupId)}/broadcast`,
@@ -3189,7 +3249,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     for (const action of otherActions) {
       const res = await client.broadcastMultiCursor('mc_01', { action });
       expect(res.group_id).toBe('mc_01');
-      expect(res.followers[0]?.redacted_summary).toBe(`${action.kind} executed`);
+      expect(res.deliveries[0]?.redacted_summary).toBe(`${action.kind} executed`);
     }
     expect(recordedRequests).toHaveLength(8);
   });
@@ -3202,51 +3262,52 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     const defaultProxy = await client.startEnclaveProxy('research');
     expect(defaultProxy.enclave).toBe('research');
     expect(defaultProxy.running).toBe(true);
-    expect(defaultProxy.port).toBe(18443);
+    expect(defaultProxy.listen_addr).toBe('127.0.0.1:18443');
     expect(defaultProxy.fail_closed).toBe(true);
     expect(recordedRequests[0]?.method).toBe('POST');
     expect(recordedRequests[0]?.pathname).toBe('/v1/enclaves/research/proxy/start');
     expect(recordedRequests[0]?.headers['authorization']).toBe(`Bearer ${TEST_TOKEN}`);
     expect(recordedRequests[0]?.body).toEqual({});
 
-    // startEnclaveProxy with URL-encoded enclave name and explicit configuration
+    // startEnclaveProxy with URL-encoded enclave name and legacy basic_auth mapped to flat upstream_username/password
     const proxyReq: StartEnclaveProxyRequest = {
       port: 19443,
       upstream_endpoint: 'http://corp-proxy.internal:8080',
       basic_auth: { username: 'svc-enclave', password: 'redacted-password' },
-      fail_closed: true,
-      connect_timeout_ms: 3000,
       routing_mode: 'proxy',
-      strict_isolation: true,
-      isolation_level: 'l2',
       allow_domains: ['api.example.com'],
       deny_domains: ['evil.example'],
     };
     const startedProxy = await client.startEnclaveProxy(encodedEnclave, proxyReq);
     expect(startedProxy.enclave).toBe(encodedEnclave);
     expect(startedProxy.running).toBe(true);
-    expect(startedProxy.port).toBe(19443);
     expect(startedProxy.listen_addr).toBe('127.0.0.1:19443');
-    expect(startedProxy.proxy_url).toBe('http://127.0.0.1:19443');
-    expect(startedProxy.strict_isolation).toBe(true);
-    expect(startedProxy.isolation_level).toBe('l2');
+    expect(startedProxy.routing_mode).toBe('proxy');
+    expect(startedProxy.fail_closed).toBe(true);
+    expect(startedProxy.upstream_configured).toBe(true);
     expect(startedProxy.upstream_healthy).toBe(true);
     expect(recordedRequests[1]?.method).toBe('POST');
     expect(recordedRequests[1]?.pathname).toBe(
       `/v1/enclaves/${encodeURIComponent(encodedEnclave)}/proxy/start`,
     );
-    expect(recordedRequests[1]?.body).toEqual(proxyReq);
+    expect(recordedRequests[1]?.body).toEqual({
+      port: 19443,
+      upstream_endpoint: 'http://corp-proxy.internal:8080',
+      upstream_username: 'svc-enclave',
+      upstream_password: 'redacted-password',
+      routing_mode: 'proxy',
+      allow_domains: ['api.example.com'],
+      deny_domains: ['evil.example'],
+    });
 
-    // getEnclaveProxyStatus with URL-encoded enclave name
+    // getEnclaveProxyStatus with URL-encoded enclave name (flat telemetry fields)
     const status = await client.getEnclaveProxyStatus(encodedEnclave);
     expect(status.enclave).toBe(encodedEnclave);
     expect(status.running).toBe(true);
-    expect(status.stats).toEqual({
-      allowed_requests: 14,
-      blocked_requests: 2,
-      fail_closed_blocks: 1,
-      active_tunnels: 3,
-    });
+    expect(status.requests_allowed).toBe(14);
+    expect(status.requests_blocked).toBe(2);
+    expect(status.fail_closed_blocks).toBe(1);
+    expect(status.active_tunnels).toBe(3);
     expect(recordedRequests[2]?.method).toBe('GET');
     expect(recordedRequests[2]?.pathname).toBe(
       `/v1/enclaves/${encodeURIComponent(encodedEnclave)}/proxy/status`,
@@ -3257,9 +3318,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(stopped.enclave).toBe(encodedEnclave);
     expect(stopped.running).toBe(false);
     expect(stopped.listen_addr).toBeNull();
-    expect(stopped.port).toBeNull();
-    expect(stopped.stats.active_tunnels).toBe(0);
-    expect(stopped.stopped_at).toBe(ISO_NOW);
+    expect(stopped.active_tunnels).toBe(0);
+    expect(stopped.fail_closed_blocks).toBe(3);
     expect(recordedRequests[3]?.method).toBe('POST');
     expect(recordedRequests[3]?.pathname).toBe(
       `/v1/enclaves/${encodeURIComponent(encodedEnclave)}/proxy/stop`,
@@ -3268,10 +3328,10 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
 
     // shutdownDaemon with default omitted body -> sends `{}`
     const gracefulShutdown = await client.shutdownDaemon();
-    expect(gracefulShutdown.status).toBe('shutting_down');
     expect(gracefulShutdown.shutting_down).toBe(true);
+    expect(gracefulShutdown.closed_hands).toBe(2);
+    expect(gracefulShutdown.status).toBe('shutting_down');
     expect(gracefulShutdown.force).toBe(false);
-    expect(gracefulShutdown.active_hands_closed).toBe(2);
     expect(recordedRequests[4]?.method).toBe('POST');
     expect(recordedRequests[4]?.pathname).toBe('/v1/shutdown');
     expect(recordedRequests[4]?.body).toEqual({});
@@ -4400,9 +4460,12 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
 
         if (req.method === 'POST' && url.pathname === '/v1/dags/runs') {
           const dagReq = parsedBody as StartDagRunRequest;
+          const wfName = dagReq.name ?? dagReq.workflow_name ?? 'uds-dag';
           return jsonEnvelope(
-            makeDagRunOutcome(dagReq.run_id ?? 'dag_uds_01', {
-              workflow_name: dagReq.workflow_name,
+            makeDagRunSummary(dagReq.run_id ?? 'dag_uds_01', {
+              workflow_name: wfName,
+              state: 'paused_for_approval',
+              pending_gates: ['gate_deploy'],
             }),
             201,
             undefined,
@@ -4440,8 +4503,6 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
             makeEnclaveProxyStatus(enclave, {
               running: true,
               listen_addr: `127.0.0.1:${port}`,
-              port,
-              proxy_url: `http://127.0.0.1:${port}`,
             }),
             200,
             undefined,
@@ -4477,9 +4538,7 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
             makeEnclaveProxyStatus(enclave, {
               running: false,
               listen_addr: null,
-              port: null,
-              proxy_url: null,
-              stopped_at: ISO_NOW,
+              active_tunnels: 0,
             }),
             200,
             undefined,
@@ -4837,7 +4896,9 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
     expect(hib.hand_id).toBe('h-uds-1');
     expect(hib.state).toBe('hibernated');
     expect(hib.rss_mb).toBe(0);
-    expect(hib.pid).toBeNull();
+    expect(hib.pid).toBeUndefined();
+    expect(hib.cookies_saved).toBe(3);
+    expect(hib.local_storage_keys).toBe(5);
     expect(hib.child_processes).toBe(0);
 
     const mig = await client.migrateHand('h-uds-1', {
@@ -4850,34 +4911,33 @@ describe('Sahasra TypeScript SDK — Genuine Unix Domain Socket (UDS) Transport'
     expect(mig.migrated).toBe(true);
 
     const dag = await client.startDagRun({
-      workflow_name: 'uds-dag',
+      name: 'uds-dag',
       run_id: 'dag_uds_01',
       nodes: [
         {
           id: 'gate_1',
-          kind: { kind: 'approval_gate', prompt: 'Proceed?' },
+          kind: 'approval',
+          prompt: 'Proceed?',
         },
       ],
     });
     expect(dag.run_id).toBe('dag_uds_01');
-    expect(dag.state).toEqual({
-      state: 'paused_for_approval',
-      pending_gates: ['gate_deploy'],
-    });
+    expect(dag.state).toBe('paused_for_approval');
+    expect(dag.pending_gates).toEqual(['gate_deploy']);
 
     const mc = await client.broadcastMultiCursor('mc-uds', {
       action: { kind: 'key', key: 'Enter' },
     });
     expect(mc.group_id).toBe('mc-uds');
-    expect(mc.followers).toHaveLength(4);
+    expect(mc.deliveries).toHaveLength(4);
 
     const proxyStarted = await client.startEnclaveProxy('uds-enclave', {
       port: 19999,
-      fail_closed: true,
+      routing_mode: 'proxy',
     });
     expect(proxyStarted.enclave).toBe('uds-enclave');
     expect(proxyStarted.running).toBe(true);
-    expect(proxyStarted.port).toBe(19999);
+    expect(proxyStarted.listen_addr).toBe('127.0.0.1:19999');
 
     const proxyStatus = await client.getEnclaveProxyStatus('uds-enclave');
     expect(proxyStatus.enclave).toBe('uds-enclave');
@@ -5664,17 +5724,16 @@ describe('Wave F Zero-Browser Script Engine, Auto-OTA Policy & Hot-Upgrade Recov
 
   const sampleSteps: ProtocolPipelineStep[] = [
     {
-      id: 'fetch_session',
       name: 'Fetch Session',
       method: 'GET',
       url: 'https://shop.example/api/session',
-      expected_status_min: 200,
-      expected_status_max: 299,
-      extract: { csrf_token: 'data.csrf_token' },
+      expect_status_min: 200,
+      expect_status_max: 299,
+      extract_json: { csrf_token: 'data.csrf_token' },
+      extract_header: { req_id: 'x-request-id' },
       respect_etag: true,
     },
     {
-      id: 'create_order',
       name: 'Create Order',
       method: 'POST',
       url: 'https://shop.example/api/orders',
@@ -5686,9 +5745,9 @@ describe('Wave F Zero-Browser Script Engine, Auto-OTA Policy & Hot-Upgrade Recov
         'X-Idempotency-Key': '{{uuid}}',
       },
       body: '{"sku":"{{sku}}","qty":{{qty}}}',
-      expected_status_min: 200,
-      expected_status_max: 299,
-      extract: { order_id: 'data.order_id', checkout_url: 'data.checkout_url' },
+      expect_status_min: 200,
+      expect_status_max: 299,
+      extract_json: { order_id: 'data.order_id', checkout_url: 'data.checkout_url' },
     },
   ];
 
@@ -5839,29 +5898,21 @@ describe('Wave F Zero-Browser Script Engine, Auto-OTA Policy & Hot-Upgrade Recov
           const materialize = body.materialize_browser_on_handoff === true;
           const stepTelemetry: PipelineStepTelemetry[] = [
             {
-              step_id: 'fetch_session',
               name: 'Fetch Session',
               method: 'GET',
               url: 'https://shop.example/api/session',
               status_code: 200,
-              ok: true,
-              latency_ms: 1.4,
+              latency_ms: 1,
               extracted_keys: ['csrf_token'],
-              etag_hit: false,
-              halted_for_verification: false,
               error: null,
             },
             {
-              step_id: 'create_order',
               name: 'Create Order',
               method: 'POST',
               url: 'https://shop.example/api/orders',
               status_code: 201,
-              ok: true,
-              latency_ms: 2.3,
+              latency_ms: 2,
               extracted_keys: ['order_id', 'checkout_url'],
-              etag_hit: false,
-              halted_for_verification: false,
               error: null,
             },
           ];
@@ -6232,18 +6283,18 @@ describe('SahasraClient Wave G Zero-Browser Script Recorder', () => {
     enclave: 'shop',
     steps: [
       {
-        id: 'step_1',
+        name: 'step_1',
         method: 'GET',
         url: 'https://shop.example/api/session',
-        extract: { csrf_token: 'data.csrf_token' },
+        extract_json: { csrf_token: 'data.csrf_token' },
       },
       {
-        id: 'step_2',
+        name: 'step_2',
         method: 'POST',
         url: 'https://shop.example/api/orders',
         headers: { 'X-CSRF-Token': '{{csrf_token}}' },
         body: '{"sku":"LIMITED-01"}',
-        extract: {
+        extract_json: {
           order_id: 'data.order_id',
           checkout_url: 'data.checkout_url',
         },
@@ -7139,5 +7190,330 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
         }
       }
     }
+  });
+});
+
+describe('Issue #45 — TypeScript SDK wire DTO parity & legacy normalization', () => {
+  let parityServer: ReturnType<typeof Bun.serve>;
+  let parityBaseUrl = '';
+  const observed: Array<{ method: string; pathname: string; body: unknown }> = [];
+
+  beforeAll(() => {
+    parityServer = Bun.serve({
+      hostname: '127.0.0.1',
+      port: 0,
+      async fetch(req: Request): Promise<Response> {
+        const url = new URL(req.url);
+        const text = req.method === 'GET' ? '' : await req.text();
+        const body = text.trim().length > 0 ? (JSON.parse(text) as unknown) : undefined;
+        observed.push({ method: req.method, pathname: url.pathname, body });
+
+        const ok = (data: unknown, status = 200) =>
+          new Response(
+            JSON.stringify({
+              ok: true,
+              data,
+              error: null,
+              meta: { request_id: 'req_issue45', daemon_version: '1.3.4' },
+            }),
+            { status, headers: { 'content-type': 'application/json' } },
+          );
+
+        if (req.method === 'POST' && url.pathname === '/v1/dags/runs') {
+          return ok(
+            makeDagRunSummary('dag_p45', {
+              workflow_name: 'parity-dag',
+              state: 'completed',
+              pending_gates: [],
+            }),
+            201,
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/multicursor/groups') {
+          return ok(
+            makeMultiCursorGroupSummary('mc_p45', {
+              leader: 'h1',
+              followers: ['h2', 'h3'],
+              broadcasts_sent: 0,
+            }),
+            201,
+          );
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/multicursor/groups/mc_p45/broadcast') {
+          return ok(makeBroadcastReceipt('mc_p45'));
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/enclaves/p45/proxy/start') {
+          return ok(makeEnclaveProxyStatus('p45'));
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/scripts') {
+          return ok({
+            name: 'legacy-pipe',
+            kind: 'protocol_pipeline',
+            description: 'normalized',
+            source: 'user',
+            pipeline: (body as { pipeline?: unknown })?.pipeline ?? null,
+            tags: [],
+            updated_at: ISO_NOW,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/script/run') {
+          return ok({
+            run_id: 'srun_p45',
+            script_name: null,
+            kind: 'protocol_pipeline',
+            enclave: 'default',
+            ok: true,
+            browser_launched: false,
+            hand_id: null,
+            takeover_token: null,
+            handoff_action: 'done',
+            checkout_url: null,
+            order_id: null,
+            extracted_vars: { req_id: 'r-1' },
+            steps: [
+              {
+                name: 'legacy_step_1',
+                method: 'GET',
+                url: 'https://shop.example/ping',
+                status_code: 200,
+                latency_ms: 4,
+                extracted_keys: ['req_id'],
+                error: null,
+              },
+            ],
+            total_latency_ms: 4,
+            error: null,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/schedules') {
+          return ok({
+            schedule_id: 'sch_p45',
+            name: 'legacy-sched',
+            enclave: 'default',
+            url: 'https://shop.example/drop',
+            state: 'waiting',
+            created_at: ISO_NOW,
+            updated_at: ISO_NOW,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/hands/h1/hibernate') {
+          return ok({
+            hand_id: 'h1',
+            previous_state: 'running',
+            state: 'hibernated',
+            child_processes: 0,
+            rss_mb: 0,
+            checkpoint_saved: true,
+            url: 'https://example.com',
+            cookies_saved: 4,
+            local_storage_keys: 7,
+          });
+        }
+        if (req.method === 'POST' && url.pathname === '/v1/shutdown') {
+          return ok({
+            shutting_down: true,
+            closed_hands: 3,
+          });
+        }
+        return new Response('not found', { status: 404 });
+      },
+    });
+    parityBaseUrl = `http://127.0.0.1:${parityServer.port}`;
+  });
+
+  afterAll(() => {
+    parityServer.stop(true);
+  });
+
+  beforeEach(() => {
+    observed.length = 0;
+  });
+
+  test('normalizes flat & legacy DAG, Multi-Cursor, Proxy, Pipeline, Hibernate, and Shutdown wire contracts', async () => {
+    const client = new SahasraClient({ baseUrl: parityBaseUrl });
+
+    // 1. Flat DagNodeSpec + name
+    const flatDag = await client.startDagRun({
+      name: 'parity-dag',
+      concurrency: 2,
+      enclave: 'ops',
+      nodes: [
+        {
+          id: 'b1',
+          kind: 'browser',
+          enclave: 'ops',
+          url: 'https://example.com',
+          actions: [{ kind: 'wait_ms', ms: 10 }],
+        },
+        {
+          id: 'g1',
+          kind: 'approval',
+          prompt: 'Ship?',
+          depends_on: ['b1'],
+        },
+      ],
+    });
+    expect(flatDag.state).toBe('completed');
+    expect(observed[0]?.body).toEqual({
+      name: 'parity-dag',
+      concurrency: 2,
+      enclave: 'ops',
+      nodes: [
+        {
+          id: 'b1',
+          kind: 'browser',
+          enclave: 'ops',
+          url: 'https://example.com',
+          actions: [{ kind: 'wait_ms', ms: 10 }],
+        },
+        {
+          id: 'g1',
+          kind: 'approval',
+          prompt: 'Ship?',
+          depends_on: ['b1'],
+        },
+      ],
+    });
+
+    // 2. Multi-Cursor string follower + legacy variables -> vars & broadcast legacy variables -> extra_vars
+    await client.createMultiCursorGroup({
+      group_id: 'mc_p45',
+      leader: 'h1',
+      followers: [
+        'h2',
+        {
+          hand_id: 'h3',
+          enclave: 'sales',
+          variables: { a: 'old', b: 'from-legacy' },
+          vars: { a: 'explicit-wins' },
+          secrets: { token: 'sec' },
+        },
+      ],
+    });
+    expect(observed[1]?.body).toEqual({
+      group_id: 'mc_p45',
+      leader: 'h1',
+      followers: [
+        { hand_id: 'h2' },
+        {
+          hand_id: 'h3',
+          enclave: 'sales',
+          vars: { a: 'explicit-wins', b: 'from-legacy' },
+          secrets: { token: 'sec' },
+        },
+      ],
+    });
+
+    const bcast = await client.broadcastMultiCursor('mc_p45', {
+      action: { kind: 'key', key: 'Enter' },
+      variables: { h2: { coupon: 'LEGACY20' } },
+      extra_vars: { region: 'us' },
+      extra_secrets: { pin: '1234' },
+    });
+    expect(bcast.deliveries).toHaveLength(4);
+    expect(observed[2]?.body).toEqual({
+      action: { kind: 'key', key: 'Enter' },
+      extra_vars: { coupon: 'LEGACY20', region: 'us' },
+      extra_secrets: { pin: '1234' },
+    });
+
+    // 3. Proxy flat upstream_username overrides basic_auth, basic_auth fills missing password
+    await client.startEnclaveProxy('p45', {
+      upstream_endpoint: 'http://proxy.local:8080',
+      upstream_username: 'explicit-user',
+      basic_auth: { username: 'legacy-user', password: 'legacy-password' },
+      routing_mode: 'proxy',
+    });
+    expect(observed[3]?.body).toEqual({
+      upstream_endpoint: 'http://proxy.local:8080',
+      upstream_username: 'explicit-user',
+      upstream_password: 'legacy-password',
+      routing_mode: 'proxy',
+    });
+
+    // 4. ProtocolPipelineStep legacy id -> name & extract_headers -> extract_header across saveScript, runScript, createSchedule
+    const legacyStep = {
+      id: 'legacy_step_1',
+      method: 'GET',
+      url: 'https://shop.example/ping',
+      extract_headers: { req_id: 'x-request-id', trace: 'x-trace-id' },
+      extract_header: { req_id: 'x-explicit-id' },
+    } as unknown as ProtocolPipelineStep;
+
+    await client.saveScript({
+      name: 'legacy-pipe',
+      kind: 'protocol_pipeline',
+      pipeline: { steps: [legacyStep] },
+    });
+    expect(observed[4]?.body).toEqual({
+      name: 'legacy-pipe',
+      kind: 'protocol_pipeline',
+      pipeline: {
+        steps: [
+          {
+            name: 'legacy_step_1',
+            method: 'GET',
+            url: 'https://shop.example/ping',
+            extract_header: { req_id: 'x-explicit-id', trace: 'x-trace-id' },
+          },
+        ],
+      },
+    });
+
+    const runRes = await client.runScript({
+      kind: 'protocol_pipeline',
+      pipeline: { steps: [legacyStep] },
+    });
+    expect(runRes.steps[0]).toEqual({
+      name: 'legacy_step_1',
+      method: 'GET',
+      url: 'https://shop.example/ping',
+      status_code: 200,
+      latency_ms: 4,
+      extracted_keys: ['req_id'],
+      error: null,
+    });
+    expect(observed[5]?.body).toEqual({
+      kind: 'protocol_pipeline',
+      pipeline: {
+        steps: [
+          {
+            name: 'legacy_step_1',
+            method: 'GET',
+            url: 'https://shop.example/ping',
+            extract_header: { req_id: 'x-explicit-id', trace: 'x-trace-id' },
+          },
+        ],
+      },
+    });
+
+    await client.createSchedule({
+      name: 'legacy-sched',
+      url: 'https://shop.example/drop',
+      trigger: { kind: 'poll', interval_ms: 1000 },
+      execution_profile: 'script_pipeline',
+      script_pipeline: { steps: [legacyStep] },
+    });
+    expect((observed[6]?.body as { script_pipeline: unknown }).script_pipeline).toEqual({
+      steps: [
+        {
+          name: 'legacy_step_1',
+          method: 'GET',
+          url: 'https://shop.example/ping',
+          extract_header: { req_id: 'x-explicit-id', trace: 'x-trace-id' },
+        },
+      ],
+    });
+
+    // 5. Minimal sahasrad HibernateResponse (no pid) and ShutdownResponse (no status)
+    const hib = await client.hibernateHand('h1');
+    expect(hib.pid).toBeUndefined();
+    expect(hib.cookies_saved).toBe(4);
+    expect(hib.local_storage_keys).toBe(7);
+
+    const sd = await client.shutdownDaemon();
+    expect(sd.shutting_down).toBe(true);
+    expect(sd.closed_hands).toBe(3);
+    expect(sd.status).toBeUndefined();
   });
 });

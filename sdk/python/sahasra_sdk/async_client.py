@@ -118,6 +118,7 @@ from .types import (
     TakeoverRequest,
     TakeoverResponse,
     VerifyLicenseRequest,
+    _normalize_protocol_pipeline,
 )
 from .ws import async_subscribe_events as _ws_async_subscribe_events
 from .ws import async_subscribe_screencast as _ws_async_subscribe_screencast
@@ -1059,7 +1060,11 @@ class AsyncSahasraClient:
         if script_name is not None:
             body["script_name"] = script_name
         if script_pipeline is not None:
-            body["script_pipeline"] = dict(script_pipeline)
+            body["script_pipeline"] = _normalize_protocol_pipeline(script_pipeline)
+        elif isinstance(body.get("script_pipeline"), Mapping):
+            body["script_pipeline"] = _normalize_protocol_pipeline(
+                body["script_pipeline"]
+            )
         if script_vars is not None:
             body["script_vars"] = dict(script_vars)
         data = await self._transport.request("POST", "/v1/schedules", body=body)

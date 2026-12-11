@@ -92,6 +92,7 @@ from .types import (
     TakeoverRequest,
     TakeoverResponse,
     VerifyLicenseRequest,
+    _normalize_protocol_pipeline,
 )
 from .ws import subscribe_events as _ws_subscribe_events
 from .ws import subscribe_screencast as _ws_subscribe_screencast
@@ -583,7 +584,13 @@ def _build_save_script_payload(
     if content is not _UNSET:
         payload["content"] = content
     if pipeline is not _UNSET:
-        payload["pipeline"] = dict(pipeline) if isinstance(pipeline, Mapping) else pipeline
+        payload["pipeline"] = (
+            _normalize_protocol_pipeline(pipeline)
+            if isinstance(pipeline, Mapping)
+            else pipeline
+        )
+    elif isinstance(payload.get("pipeline"), Mapping):
+        payload["pipeline"] = _normalize_protocol_pipeline(payload["pipeline"])
     if tags is not None:
         payload["tags"] = list(tags)
 
@@ -632,7 +639,9 @@ def _build_run_script_payload(
     if content is not None:
         payload["content"] = content
     if pipeline is not None:
-        payload["pipeline"] = dict(pipeline)
+        payload["pipeline"] = _normalize_protocol_pipeline(pipeline)
+    elif isinstance(payload.get("pipeline"), Mapping):
+        payload["pipeline"] = _normalize_protocol_pipeline(payload["pipeline"])
     if enclave is not None:
         payload["enclave"] = enclave
     if source_hand_id is not None:
@@ -1772,7 +1781,11 @@ class SahasraClient:
         if script_name is not None:
             body["script_name"] = script_name
         if script_pipeline is not None:
-            body["script_pipeline"] = dict(script_pipeline)
+            body["script_pipeline"] = _normalize_protocol_pipeline(script_pipeline)
+        elif isinstance(body.get("script_pipeline"), Mapping):
+            body["script_pipeline"] = _normalize_protocol_pipeline(
+                body["script_pipeline"]
+            )
         if script_vars is not None:
             body["script_vars"] = dict(script_vars)
         data = self._transport.request("POST", "/v1/schedules", body=body)

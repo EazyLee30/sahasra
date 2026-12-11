@@ -4571,16 +4571,19 @@ OtaState = Literal[
 ScriptKind = Literal[
     "protocol_pipeline",
     "python",
+    "bun",
+    "node",
     "typescript",
     "javascript",
     "shell",
 ]
 ScriptSource = Literal[
+    "user",
+    "builtin",
     "disk",
     "file",
     "api",
     "inline",
-    "builtin",
     "registry",
 ]
 ScriptHandoffAction = Literal[
@@ -4589,6 +4592,7 @@ ScriptHandoffAction = Literal[
     "handoff_payment",
     "handoff_review",
     "halt_verification",
+    "retry",
 ]
 
 
@@ -4808,24 +4812,33 @@ class ConfigReloadResponse(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 
 
-class ProtocolPipelineStep(TypedDict, total=False):
+class _ProtocolPipelineStepRequired(TypedDict):
+    name: str
+    url: str
+
+
+class ProtocolPipelineStep(_ProtocolPipelineStepRequired, total=False):
     """Single HTTP request step inside a zero-browser ``ProtocolPipelineSpec``."""
 
-    id: str
-    name: Optional[str]
-    url: str
     method: str
     headers: dict[str, str]
     body: Optional[str]
+    expect_status_min: int
+    expect_status_max: int
     expected_status_min: int
     expected_status_max: int
+    extract_json: dict[str, str]
     extract: dict[str, str]
+    extract_header: dict[str, str]
+    extract_cookie: dict[str, str]
+    timeout_ms: Optional[int]
+    # Legacy aliases normalized to `name` / `extract_header` before wire dispatch:
+    id: str
     extract_headers: dict[str, str]
     match_json_path: Optional[str]
     match_contains: Optional[str]
     absent_contains: Optional[str]
     respect_etag: bool
-    timeout_ms: Optional[int]
     delay_ms: Optional[int]
 
 
@@ -4839,6 +4852,9 @@ class ProtocolPipelineSpec(TypedDict, total=False):
     vars: dict[str, str]
     headers: dict[str, str]
     steps: list[ProtocolPipelineStep]
+    handoff_checkout_var: Optional[str]
+    handoff_order_id_var: Optional[str]
+    materialize_browser_on_handoff: bool
     handoff_action: Optional[str]
     checkout_url_template: Optional[str]
     order_id_template: Optional[str]
@@ -4847,6 +4863,43 @@ class ProtocolPipelineSpec(TypedDict, total=False):
     captcha_guard_keywords: list[str]
     respect_retry_after: bool
     timeout_ms: Optional[int]
+
+
+def _normalize_protocol_pipeline_step(step: Any) -> Any:
+    """Normalize legacy ``id`` / ``extract_headers`` keys to ``sahasrad`` wire names."""
+    if not isinstance(step, Mapping):
+        return step
+    out: dict[str, Any] = dict(step)
+    legacy_id = out.pop("id", None)
+    existing_name = out.get("name")
+    if (
+        (
+            existing_name is None
+            or (isinstance(existing_name, str) and not existing_name.strip())
+        )
+        and isinstance(legacy_id, str)
+        and legacy_id.strip()
+    ):
+        out["name"] = legacy_id
+    legacy_headers = out.pop("extract_headers", None)
+    if isinstance(legacy_headers, Mapping):
+        existing_header = out.get("extract_header")
+        merged: dict[str, Any] = dict(legacy_headers)
+        if isinstance(existing_header, Mapping):
+            merged.update(existing_header)
+        out["extract_header"] = merged
+    return out
+
+
+def _normalize_protocol_pipeline(pipeline: Any) -> Any:
+    """Return a wire-normalized shallow copy of a ``ProtocolPipelineSpec`` mapping."""
+    if not isinstance(pipeline, Mapping):
+        return pipeline
+    out: dict[str, Any] = dict(pipeline)
+    raw_steps = out.get("steps")
+    if isinstance(raw_steps, (list, tuple)):
+        out["steps"] = [_normalize_protocol_pipeline_step(step) for step in raw_steps]
+    return out
 
 
 class CreateScheduleRequest(TypedDict, total=False):
@@ -4933,19 +4986,18 @@ class ScriptRunRequest(TypedDict, total=False):
     notify_desktop: bool
 
 
-class PipelineStepTelemetry(TypedDict, total=False):
-    """Per-step execution telemetry emitted inside ``ScriptRunResult.steps``."""
-
-    step_id: str
-    name: Optional[str]
+class _PipelineStepTelemetryRequired(TypedDict):
+    name: str
     method: str
     url: str
+    latency_ms: int
+
+
+class PipelineStepTelemetry(_PipelineStepTelemetryRequired, total=False):
+    """Per-step execution telemetry emitted inside ``ScriptRunResult.steps``."""
+
     status_code: Optional[int]
-    ok: bool
-    latency_ms: float
     extracted_keys: list[str]
-    etag_hit: bool
-    halted_for_verification: bool
     error: Optional[str]
 
 

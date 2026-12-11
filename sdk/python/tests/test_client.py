@@ -4195,9 +4195,30 @@ class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase)
                     "method": "GET",
                     "url": "https://shop.example/api/session",
                     "extract": {"csrf_token": "data.csrf_token"},
+                    "extract_headers": {"req_id": "x-request-id"},
                 },
                 {
                     "id": "create_order",
+                    "method": "POST",
+                    "url": "https://shop.example/api/orders",
+                    "body": '{"sku":"{{sku}}"}',
+                    "extract": {"order_id": "data.order_id", "checkout_url": "data.checkout_url"},
+                },
+            ],
+            "handoff_action": "handoff_payment",
+        }
+        expected_normalized_pipeline = {
+            "name": "order-pipeline",
+            "steps": [
+                {
+                    "name": "fetch_session",
+                    "method": "GET",
+                    "url": "https://shop.example/api/session",
+                    "extract": {"csrf_token": "data.csrf_token"},
+                    "extract_header": {"req_id": "x-request-id"},
+                },
+                {
+                    "name": "create_order",
                     "method": "POST",
                     "url": "https://shop.example/api/orders",
                     "body": '{"sku":"{{sku}}"}',
@@ -4228,6 +4249,10 @@ class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(saved["name"], "shop/drop v1")
             self.assertEqual(saved["kind"], "protocol_pipeline")
             self.assertEqual(saved["tags"], ["shop", "zero-browser"])
+            self.assertEqual(
+                self.fixture.state.last_request()["body"]["pipeline"],
+                expected_normalized_pipeline,
+            )
 
             saved_map = client.save_script(
                 {"name": "watcher", "kind": "python", "content": "print('{}')"}
@@ -4275,6 +4300,10 @@ class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(zero_run["handoff_action"], "done")
             self.assertEqual(zero_run["extracted_vars"]["sku"], "DROP-77")
             self.assertEqual(len(zero_run["steps"]), 2)
+            self.assertEqual(
+                self.fixture.state.last_request()["body"]["pipeline"],
+                expected_normalized_pipeline,
+            )
 
             handoff_run = client.run_script(
                 {
@@ -4345,7 +4374,25 @@ class TestWaveFScriptEngineAndAutoOtaSyncAsync(unittest.IsolatedAsyncioTestCase)
             self.assertEqual(sched["script_name"], "multi-step-order-pipeline")
             last_body = self.fixture.state.last_request()["body"]
             self.assertEqual(last_body["script_vars"], {"sku": "DROP-77"})
-            self.assertEqual(last_body["script_pipeline"], pipeline)
+            self.assertEqual(
+                last_body["script_pipeline"], expected_normalized_pipeline
+            )
+
+            # Verify Issue #45 TypedDict schemas for ProtocolPipelineStep & PipelineStepTelemetry
+            from sahasra_sdk.types import PipelineStepTelemetry, ProtocolPipelineStep
+
+            self.assertEqual(
+                ProtocolPipelineStep.__required_keys__, frozenset({"name", "url"})
+            )
+            self.assertIn("extract_header", ProtocolPipelineStep.__optional_keys__)
+            self.assertEqual(
+                PipelineStepTelemetry.__required_keys__,
+                frozenset({"name", "method", "url", "latency_ms"}),
+            )
+            self.assertEqual(
+                PipelineStepTelemetry.__optional_keys__,
+                frozenset({"status_code", "extracted_keys", "error"}),
+            )
 
     async def test_async_scripts_auto_ota_policy_and_script_schedule(self) -> None:
         async with AsyncSahasraClient(
