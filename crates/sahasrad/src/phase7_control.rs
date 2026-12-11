@@ -916,7 +916,6 @@ fn generate_bearer_token(seq: u64, principal: &str) -> String {
     generate_fallback_bearer_token(seq, principal)
 }
 
-#[cfg(unix)]
 fn validate_mint_caller_scope(
     requested_role: RbacRole,
     deduped_enclaves: &[String],
@@ -954,6 +953,7 @@ fn validate_mint_caller_scope(
     Ok(())
 }
 
+#[cfg(unix)]
 fn read_os_urandom_32() -> std::io::Result<[u8; 32]> {
     use std::io::Read as _;
 
