@@ -6,16 +6,20 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
+use std::io::Read as _;
 use std::net::IpAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use encoding_rs::Encoding;
+use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, header};
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, BrowserEngine, HandId, SahasraError, SahasraResult,
-    SnapshotRequest, SnapshotResponse,
+    ActKind, ActRequest, ActResponse, BrowserEngine, HandId, NetworkEntry, NetworkLogResponse,
+    NetworkQuery, SahasraError, SahasraResult, SnapshotRequest, SnapshotResponse,
 };
 use sahasra_net::{
     EnvProxyConfig, EnvProxyHttpsClient, apply_http_proxy_auth_if_needed,
@@ -27,7 +31,10 @@ use tokio::sync::{Mutex, broadcast};
 use tracing::debug;
 
 use crate::axtree::{RawAxNode, SnapshotEngine, has_compactable_nodes};
-use crate::cdp::{MAX_IFRAMES_PER_SNAPSHOT, validate_and_format_upload_basenames};
+use crate::cdp::{
+    MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries,
+    validate_and_canonicalize_upload_files, validate_and_format_upload_basenames,
+};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
@@ -64,6 +71,12 @@ impl Default for NativeHttpEcoConfig {
     }
 }
 
+/// Synchronous URL policy callback invoked before every outbound HTTP/HTTPS request
+/// (initial navigations, HTTP redirects, link clicks, and form submissions).
+///
+/// Returning `Err(reason)` blocks the outbound request with [`SahasraError::NetworkBlocked`].
+pub type UrlPolicyValidator = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
 /// Pure-Rust, zero-Chromium ultra-lightweight Eco [`BrowserDriver`].
 ///
 /// Executes real HTTP/1.1 navigations (`http://`), `data:text/html,...`, and
@@ -73,6 +86,7 @@ impl Default for NativeHttpEcoConfig {
 pub struct NativeHttpEcoDriver {
     config: NativeHttpEcoConfig,
     proxy_config: Option<EnvProxyConfig>,
+    url_policy: Option<UrlPolicyValidator>,
     http_client: EnvProxyHttpsClient<Full<Bytes>>,
     state: Mutex<NativeDriverState>,
 }
@@ -81,6 +95,7 @@ impl fmt::Debug for NativeHttpEcoDriver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativeHttpEcoDriver")
             .field("config", &self.config)
+            .field("has_url_policy", &self.url_policy.is_some())
             .field("memory_rss_mb", &Self::memory_rss_mb(self))
             .finish_non_exhaustive()
     }
@@ -105,6 +120,7 @@ impl NativeHttpEcoDriver {
         Self {
             config,
             proxy_config: None,
+            url_policy: None,
             http_client,
             state: Mutex::new(NativeDriverState::new()),
         }
@@ -118,9 +134,17 @@ impl NativeHttpEcoDriver {
         Self {
             config,
             proxy_config: Some(proxy_config),
+            url_policy: None,
             http_client,
             state: Mutex::new(NativeDriverState::new()),
         }
+    }
+
+    /// Attaches a URL policy validator callback enforced before every outbound HTTP/HTTPS
+    /// request (including initial navigations, redirects, link clicks, and form submissions).
+    pub fn with_url_policy(mut self, validator: UrlPolicyValidator) -> Self {
+        self.url_policy = Some(validator);
+        self
     }
 
     /// Returns the immutable configuration for this driver.
@@ -333,11 +357,45 @@ impl NativeHttpEcoDriver {
         self.fetch_http(trimmed, method, body).await
     }
 
+    fn enforce_url_policy(&self, url: &str) -> SahasraResult<()> {
+        if let Some(ref validator) = self.url_policy
+            && let Err(reason) = validator(url)
+        {
+            return Err(SahasraError::NetworkBlocked(reason));
+        }
+        Ok(())
+    }
+
+    async fn record_http_network_outcome(
+        &self,
+        method: &Method,
+        url: &str,
+        started: Instant,
+        timestamp_ms: u64,
+        outcome: HttpNetworkOutcome,
+    ) {
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).ok();
+        let mut st = self.state.lock().await;
+        if st.closed {
+            return;
+        }
+        st.record_network_entry(
+            method.as_str(),
+            url,
+            outcome.status,
+            outcome.mime_type,
+            duration_ms,
+            outcome.failed,
+            outcome.error_text,
+            timestamp_ms,
+        );
+    }
+
     async fn fetch_http(
         &self,
         initial_url: &str,
         initial_method: Method,
-        initial_body: Option<(Bytes, &'static str)>,
+        initial_body: Option<RequestBody>,
     ) -> SahasraResult<FetchedPage> {
         let mut current_url = initial_url.to_owned();
         let mut method = initial_method;
@@ -345,47 +403,75 @@ impl NativeHttpEcoDriver {
 
         for redirect_count in 0..=self.config.max_redirects {
             let parsed = validate_http_url(&current_url)?;
+            let started = Instant::now();
+            let timestamp_ms = now_epoch_ms();
+
             let response = self
-                .send_single_http_request(&current_url, &parsed, &method, body.as_ref())
+                .dispatch_policy_checked_request(
+                    &current_url,
+                    &parsed,
+                    &method,
+                    body.as_ref(),
+                    started,
+                    timestamp_ms,
+                )
                 .await?;
             let status = response.status();
+            let mime_type = extract_mime_type(response.headers());
             self.capture_response_cookies(&parsed, response.headers())
                 .await?;
 
             if is_redirect_status(status)
                 && let Some(loc_val) = response.headers().get(header::LOCATION)
             {
-                if redirect_count >= self.config.max_redirects {
-                    return Err(SahasraError::ProtocolError(format!(
-                        "exceeded max_redirects ({}) while navigating to `{initial_url}`",
-                        self.config.max_redirects
-                    )));
-                }
-                let loc_str = loc_val.to_str().map_err(|err| {
-                    SahasraError::ProtocolError(format!(
-                        "invalid Location header from `{current_url}`: {err}"
-                    ))
-                })?;
-                let next_url = resolve_url(&current_url, loc_str)?;
-                debug!(
-                    from = %current_url,
-                    to = %next_url,
-                    status = status.as_u16(),
-                    hop = redirect_count + 1,
-                    "following HTTP redirect"
-                );
-                if status == StatusCode::SEE_OTHER
-                    || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
-                        && method == Method::POST)
-                {
-                    method = Method::GET;
-                    body = None;
-                }
-                current_url = next_url;
+                self.record_http_network_outcome(
+                    &method,
+                    &current_url,
+                    started,
+                    timestamp_ms,
+                    HttpNetworkOutcome::ok(status.as_u16(), mime_type),
+                )
+                .await;
+                (current_url, method, body) = self.resolve_redirect_hop(
+                    initial_url,
+                    &current_url,
+                    status,
+                    loc_val,
+                    redirect_count,
+                    method,
+                    body,
+                )?;
                 continue;
             }
 
-            let html = self.read_response_body(&current_url, response).await?;
+            let html = match self.read_response_body(&current_url, response).await {
+                Ok(text) => {
+                    self.record_http_network_outcome(
+                        &method,
+                        &current_url,
+                        started,
+                        timestamp_ms,
+                        HttpNetworkOutcome::ok(status.as_u16(), mime_type),
+                    )
+                    .await;
+                    text
+                }
+                Err(err) => {
+                    self.record_http_network_outcome(
+                        &method,
+                        &current_url,
+                        started,
+                        timestamp_ms,
+                        HttpNetworkOutcome::failed(
+                            Some(status.as_u16()),
+                            mime_type,
+                            err.to_string(),
+                        ),
+                    )
+                    .await;
+                    return Err(err);
+                }
+            };
             return Ok(FetchedPage {
                 final_url: current_url,
                 status: status.as_u16(),
@@ -397,6 +483,86 @@ impl NativeHttpEcoDriver {
             "exceeded max_redirects ({}) while navigating to `{initial_url}`",
             self.config.max_redirects
         )))
+    }
+
+    async fn dispatch_policy_checked_request(
+        &self,
+        current_url: &str,
+        parsed: &ParsedUrl,
+        method: &Method,
+        body: Option<&RequestBody>,
+        started: Instant,
+        timestamp_ms: u64,
+    ) -> SahasraResult<hyper::Response<hyper::body::Incoming>> {
+        if let Err(err) = self.enforce_url_policy(current_url) {
+            self.record_http_network_outcome(
+                method,
+                current_url,
+                started,
+                timestamp_ms,
+                HttpNetworkOutcome::failed(None, None, err.to_string()),
+            )
+            .await;
+            return Err(err);
+        }
+
+        match self
+            .send_single_http_request(current_url, parsed, method, body)
+            .await
+        {
+            Ok(resp) => Ok(resp),
+            Err(err) => {
+                self.record_http_network_outcome(
+                    method,
+                    current_url,
+                    started,
+                    timestamp_ms,
+                    HttpNetworkOutcome::failed(None, None, err.to_string()),
+                )
+                .await;
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_redirect_hop(
+        &self,
+        initial_url: &str,
+        current_url: &str,
+        status: StatusCode,
+        loc_val: &header::HeaderValue,
+        redirect_count: usize,
+        mut method: Method,
+        mut body: Option<RequestBody>,
+    ) -> SahasraResult<(String, Method, Option<RequestBody>)> {
+        if redirect_count >= self.config.max_redirects {
+            return Err(SahasraError::ProtocolError(format!(
+                "exceeded max_redirects ({}) while navigating to `{initial_url}`",
+                self.config.max_redirects
+            )));
+        }
+        let loc_str = loc_val.to_str().map_err(|err| {
+            SahasraError::ProtocolError(format!(
+                "invalid Location header from `{current_url}`: {err}"
+            ))
+        })?;
+        let next_url = resolve_url(current_url, loc_str)?;
+        debug!(
+            from = %current_url,
+            to = %next_url,
+            status = status.as_u16(),
+            hop = redirect_count + 1,
+            "following HTTP redirect"
+        );
+        if status == StatusCode::SEE_OTHER
+            || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
+                && method == Method::POST)
+        {
+            method = Method::GET;
+            body = None;
+        }
+        Ok((next_url, method, body))
     }
 
     async fn send_single_http_request(
@@ -466,7 +632,7 @@ impl NativeHttpEcoDriver {
                 header::ACCEPT,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
-            .header(header::ACCEPT_ENCODING, "identity");
+            .header(header::ACCEPT_ENCODING, "gzip, deflate");
 
         if let Some(cookie_val) = cookie_header {
             builder = builder.header(header::COOKIE, cookie_val);
@@ -502,6 +668,13 @@ impl NativeHttpEcoDriver {
             )));
         }
 
+        let content_encodings = parse_content_encodings(response.headers());
+        let content_type = response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+
         let mut body = response.into_body();
         let mut buf = Vec::new();
         let read_fut = async {
@@ -532,7 +705,8 @@ impl NativeHttpEcoDriver {
                 ))
             })??;
 
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        let decompressed = decompress_response_bytes(url, buf, &content_encodings, max_bytes)?;
+        Ok(decode_html_bytes(&decompressed, content_type.as_deref()))
     }
 
     async fn execute_form_submission(&self, plan: FormSubmissionPlan) -> SahasraResult<()> {
@@ -815,6 +989,26 @@ impl BrowserDriver for NativeHttpEcoDriver {
         ))
     }
 
+    async fn network_logs(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkQuery,
+    ) -> SahasraResult<NetworkLogResponse> {
+        let mut st = self.state.lock().await;
+        st.ensure_open()?;
+        let entries = filter_network_entries(&st.network_entries, query);
+        let total_captured = st.total_network_captured;
+        if query.clear {
+            st.network_entries.clear();
+            st.total_network_captured = 0;
+        }
+        Ok(NetworkLogResponse {
+            hand_id: hand_id.clone(),
+            entries,
+            total_captured,
+        })
+    }
+
     async fn close(&self) -> SahasraResult<()> {
         let mut st = self.state.lock().await;
         st.closed = true;
@@ -833,6 +1027,8 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.focused_dom_id = None;
         st.clicked_handles.clear();
         st.recorded_keys.clear();
+        st.network_entries.clear();
+        st.total_network_captured = 0;
         Ok(())
     }
 }
@@ -865,6 +1061,35 @@ enum HistoryCommitMode {
     ReplaceCurrent,
 }
 
+type RequestBody = (Bytes, &'static str);
+
+struct HttpNetworkOutcome {
+    status: Option<u16>,
+    mime_type: Option<String>,
+    failed: bool,
+    error_text: Option<String>,
+}
+
+impl HttpNetworkOutcome {
+    const fn ok(status: u16, mime_type: Option<String>) -> Self {
+        Self {
+            status: Some(status),
+            mime_type,
+            failed: false,
+            error_text: None,
+        }
+    }
+
+    const fn failed(status: Option<u16>, mime_type: Option<String>, error_text: String) -> Self {
+        Self {
+            status,
+            mime_type,
+            failed: true,
+            error_text: Some(error_text),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct FetchedPage {
     final_url: String,
@@ -891,6 +1116,7 @@ struct ParsedSrcdocFrame {
     owner_dom_idx: usize,
     label: String,
     nodes: Vec<RawAxNode>,
+    visible_text: String,
 }
 
 #[derive(Debug)]
@@ -914,6 +1140,9 @@ struct NativeDriverState {
     session_storage: BTreeMap<String, BTreeMap<String, String>>,
     clicked_handles: Vec<String>,
     recorded_keys: Vec<String>,
+    network_entries: VecDeque<NetworkEntry>,
+    total_network_captured: usize,
+    next_network_req_seq: u64,
     next_nav_seq: u64,
     closed: bool,
 }
@@ -940,9 +1169,44 @@ impl NativeDriverState {
             session_storage: BTreeMap::new(),
             clicked_handles: Vec::new(),
             recorded_keys: Vec::new(),
+            network_entries: VecDeque::new(),
+            total_network_captured: 0,
+            next_network_req_seq: 0,
             next_nav_seq: 0,
             closed: false,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_network_entry(
+        &mut self,
+        method: &str,
+        url: &str,
+        status: Option<u16>,
+        mime_type: Option<String>,
+        duration_ms: Option<u64>,
+        failed: bool,
+        error_text: Option<String>,
+        timestamp_ms: u64,
+    ) {
+        self.next_network_req_seq = self.next_network_req_seq.saturating_add(1);
+        let entry = NetworkEntry {
+            request_id: format!("eco-req-{}", self.next_network_req_seq),
+            method: method.to_owned(),
+            url: url.to_owned(),
+            status,
+            mime_type,
+            resource_type: Some("Document".to_owned()),
+            duration_ms,
+            failed,
+            error_text,
+            timestamp_ms,
+        };
+        if self.network_entries.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            self.network_entries.pop_front();
+        }
+        self.network_entries.push_back(entry);
+        self.total_network_captured = self.total_network_captured.saturating_add(1);
     }
 
     fn ensure_open(&self) -> SahasraResult<()> {
@@ -1017,6 +1281,26 @@ impl NativeDriverState {
             loader_id: Some(format!("native-eco-loader-{nav_seq}")),
             http_status,
         }
+    }
+
+    fn find_node(&self, dom_id: i64) -> Option<&RawAxNode> {
+        if let Some(node) = self
+            .current_nodes
+            .iter()
+            .find(|n| n.backend_dom_node_id == Some(dom_id))
+        {
+            return Some(node);
+        }
+        for frame in &self.iframe_frames {
+            if let Some(node) = frame
+                .nodes
+                .iter()
+                .find(|n| n.backend_dom_node_id == Some(dom_id))
+            {
+                return Some(node);
+            }
+        }
+        None
     }
 
     fn find_node_mut(
@@ -1115,11 +1399,20 @@ impl NativeDriverState {
         handle: &str,
         files: &[String],
     ) -> SahasraResult<()> {
+        let _canonical = validate_and_canonicalize_upload_files(files)?;
         let basenames = validate_and_format_upload_basenames(files)?;
         let resolved = self
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
         let dom_id = resolved.backend_dom_node_id;
+        let is_file = dom_id
+            .and_then(|id| self.elements.get(&id))
+            .is_some_and(InteractiveElementMeta::is_file_input);
+        if !is_file {
+            return Err(SahasraError::ProtocolError(format!(
+                "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
+            )));
+        }
         if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
             node.value = Some(basenames);
         }
@@ -1247,6 +1540,27 @@ impl NativeDriverState {
             {
                 rendered.push('\n');
                 rendered.push_str(val);
+            }
+        }
+        for frame in &self.iframe_frames {
+            if !frame.visible_text.is_empty() {
+                rendered.push('\n');
+                rendered.push_str(&frame.visible_text);
+            }
+            for node in &frame.nodes {
+                if node.hidden || node.ignored {
+                    continue;
+                }
+                if !node.name.is_empty() {
+                    rendered.push('\n');
+                    rendered.push_str(&node.name);
+                }
+                if let Some(val) = &node.value
+                    && !val.is_empty()
+                {
+                    rendered.push('\n');
+                    rendered.push_str(val);
+                }
             }
         }
         let found = rendered.contains(text);
@@ -1382,7 +1696,11 @@ impl NativeDriverState {
             Vec::new()
         };
 
-        for node in &mut self.current_nodes {
+        for node in self.current_nodes.iter_mut().chain(
+            self.iframe_frames
+                .iter_mut()
+                .flat_map(|f| f.nodes.iter_mut()),
+        ) {
             if node.backend_dom_node_id == Some(target_id) {
                 node.value = Some("true".to_owned());
             } else if let Some(id) = node.backend_dom_node_id
@@ -1406,7 +1724,11 @@ impl NativeDriverState {
             })
             .collect();
 
-        for node in &mut self.current_nodes {
+        for node in self.current_nodes.iter_mut().chain(
+            self.iframe_frames
+                .iter_mut()
+                .flat_map(|f| f.nodes.iter_mut()),
+        ) {
             if let Some(id) = node.backend_dom_node_id
                 && control_ids.contains(&id)
                 && let Some(meta) = self.elements.get(&id)
@@ -1426,7 +1748,16 @@ impl NativeDriverState {
         })?;
 
         let action_url = if form.action.trim().is_empty() {
-            strip_fragment(&self.current_url).to_owned()
+            let fallback = strip_fragment(&self.current_url);
+            if !starts_with_ignore_ascii_case(fallback, "http://")
+                && !starts_with_ignore_ascii_case(fallback, "https://")
+            {
+                return Err(SahasraError::ProtocolError(format!(
+                    "cannot submit form without an explicit HTTP(S) action from non-HTTP document `{}`",
+                    self.current_url
+                )));
+            }
+            fallback.to_owned()
         } else {
             resolve_url(&self.current_url, &form.action)?
         };
@@ -1452,11 +1783,7 @@ impl NativeDriverState {
                     if field_name.is_empty() {
                         continue;
                     }
-                    let node_val = self
-                        .current_nodes
-                        .iter()
-                        .find(|n| n.backend_dom_node_id == Some(*dom_id))
-                        .and_then(|n| n.value.clone());
+                    let node_val = self.find_node(*dom_id).and_then(|n| n.value.clone());
 
                     if meta.is_checkbox() || meta.is_radio() {
                         if node_val.as_deref() == Some("true") {
@@ -1831,6 +2158,291 @@ fn parse_js_string_args(args_str: &str) -> SahasraResult<Vec<String>> {
         }
     }
     Ok(out)
+}
+
+// ============================================================================
+// HTTP Response Decompression, Charset Sniffing & Network Metadata Helpers
+// ============================================================================
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+fn extract_mime_type(headers: &hyper::HeaderMap) -> Option<String> {
+    let raw = headers.get(header::CONTENT_TYPE)?.to_str().ok()?;
+    let media = raw.split(';').next()?.trim();
+    (!media.is_empty()).then(|| media.to_ascii_lowercase())
+}
+
+fn parse_content_encodings(headers: &hyper::HeaderMap) -> Vec<String> {
+    let mut encodings = Vec::new();
+    for val in headers.get_all(header::CONTENT_ENCODING) {
+        if let Ok(raw) = val.to_str() {
+            for token in raw.split(',') {
+                let norm = token.trim().to_ascii_lowercase();
+                if !norm.is_empty() && norm != "identity" {
+                    encodings.push(norm);
+                }
+            }
+        }
+    }
+    encodings
+}
+
+enum DecompressError {
+    ExceededLimit,
+    Io(std::io::Error),
+}
+
+fn read_bounded_decompressed<R: std::io::Read>(
+    reader: R,
+    max_bytes: usize,
+) -> Result<Vec<u8>, DecompressError> {
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut limited = reader.take(cap);
+    let mut out = Vec::new();
+    limited.read_to_end(&mut out).map_err(DecompressError::Io)?;
+    if out.len() > max_bytes {
+        return Err(DecompressError::ExceededLimit);
+    }
+    Ok(out)
+}
+
+fn decompress_response_bytes(
+    url: &str,
+    mut bytes: Vec<u8>,
+    encodings: &[String],
+    max_bytes: usize,
+) -> SahasraResult<Vec<u8>> {
+    if encodings.is_empty() || bytes.is_empty() {
+        return Ok(bytes);
+    }
+
+    for enc in encodings.iter().rev() {
+        bytes = match enc.as_str() {
+            "gzip" | "x-gzip" => {
+                match read_bounded_decompressed(GzDecoder::new(bytes.as_slice()), max_bytes) {
+                    Ok(out) => out,
+                    Err(DecompressError::ExceededLimit) => {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "decompressed gzip response body from `{url}` exceeds max_body_bytes ({max_bytes})"
+                        )));
+                    }
+                    Err(DecompressError::Io(err)) => {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "failed to decompress gzip response from `{url}`: {err}"
+                        )));
+                    }
+                }
+            }
+            "deflate" => {
+                match read_bounded_decompressed(ZlibDecoder::new(bytes.as_slice()), max_bytes) {
+                    Ok(out) => out,
+                    Err(DecompressError::ExceededLimit) => {
+                        return Err(SahasraError::ProtocolError(format!(
+                            "decompressed deflate response body from `{url}` exceeds max_body_bytes ({max_bytes})"
+                        )));
+                    }
+                    Err(DecompressError::Io(zlib_err)) => {
+                        match read_bounded_decompressed(
+                            DeflateDecoder::new(bytes.as_slice()),
+                            max_bytes,
+                        ) {
+                            Ok(out) => out,
+                            Err(DecompressError::ExceededLimit) => {
+                                return Err(SahasraError::ProtocolError(format!(
+                                    "decompressed deflate response body from `{url}` exceeds max_body_bytes ({max_bytes})"
+                                )));
+                            }
+                            Err(DecompressError::Io(raw_err)) => {
+                                return Err(SahasraError::ProtocolError(format!(
+                                    "failed to decompress deflate response from `{url}`: zlib={zlib_err}; raw={raw_err}"
+                                )));
+                            }
+                        }
+                    }
+                }
+            }
+            "identity" | "" => bytes,
+            other => {
+                return Err(SahasraError::ProtocolError(format!(
+                    "unsupported Content-Encoding `{other}` from `{url}`"
+                )));
+            }
+        };
+    }
+
+    Ok(bytes)
+}
+
+fn decode_html_bytes(bytes: &[u8], content_type: Option<&str>) -> String {
+    if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
+        let (cow, _) = enc.decode_without_bom_handling(&bytes[bom_len..]);
+        return cow.into_owned();
+    }
+
+    if let Some(ct) = content_type
+        && let Some(label) = extract_charset_from_content_type(ct)
+        && let Some(enc) = Encoding::for_label(label.as_bytes())
+    {
+        let (cow, _) = enc.decode_without_bom_handling(bytes);
+        return cow.into_owned();
+    }
+
+    let sniff_window = &bytes[..bytes.len().min(4096)];
+    if let Some(label) = sniff_meta_charset(sniff_window)
+        && let Some(enc) = Encoding::for_label(label.as_bytes())
+        && enc != encoding_rs::UTF_16LE
+        && enc != encoding_rs::UTF_16BE
+    {
+        let (cow, _) = enc.decode_without_bom_handling(bytes);
+        return cow.into_owned();
+    }
+
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn extract_charset_from_content_type(content_type: &str) -> Option<&str> {
+    for part in content_type.split(';') {
+        let trimmed = part.trim();
+        if let Some((key, raw_val)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("charset")
+        {
+            let val = raw_val.trim().trim_matches('"').trim_matches('\'').trim();
+            if !val.is_empty() {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn sniff_meta_charset(head_bytes: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let len = head_bytes.len();
+    while pos < len {
+        if head_bytes[pos] != b'<' {
+            pos += 1;
+            continue;
+        }
+        if head_bytes[pos..].starts_with(b"<!--") {
+            pos += 4;
+            while pos + 2 < len && &head_bytes[pos..pos + 3] != b"-->" {
+                pos += 1;
+            }
+            pos = (pos + 3).min(len);
+            continue;
+        }
+        if pos + 5 < len
+            && head_bytes[pos + 1..pos + 5].eq_ignore_ascii_case(b"meta")
+            && (head_bytes[pos + 5].is_ascii_whitespace() || head_bytes[pos + 5] == b'/')
+        {
+            let mut tag_end = pos + 5;
+            let mut quote: Option<u8> = None;
+            while tag_end < len {
+                let b = head_bytes[tag_end];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    break;
+                }
+                tag_end += 1;
+            }
+            if tag_end >= len {
+                break;
+            }
+            let attr_slice = String::from_utf8_lossy(&head_bytes[pos + 5..tag_end]);
+            let attrs = parse_meta_tag_attrs(&attr_slice);
+            if let Some(charset) = attrs
+                .get("charset")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(charset.to_owned());
+            }
+            if attrs
+                .get("http-equiv")
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("content-type"))
+                && let Some(content) = attrs.get("content")
+                && let Some(charset) = extract_charset_from_content_type(content)
+            {
+                return Some(charset.to_owned());
+            }
+            pos = tag_end + 1;
+            continue;
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn parse_meta_tag_attrs(raw: &str) -> HashMap<String, String> {
+    let mut attrs = HashMap::new();
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+
+    while pos < len {
+        while pos < len && (bytes[pos].is_ascii_whitespace() || bytes[pos] == b'/') {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        let name_start = pos;
+        while pos < len
+            && !bytes[pos].is_ascii_whitespace()
+            && bytes[pos] != b'='
+            && bytes[pos] != b'/'
+        {
+            pos += 1;
+        }
+        let name = raw[name_start..pos].to_ascii_lowercase();
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        let val = if pos < len && bytes[pos] == b'=' {
+            pos += 1;
+            while pos < len && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < len && (bytes[pos] == b'"' || bytes[pos] == b'\'') {
+                let quote = bytes[pos];
+                pos += 1;
+                let val_start = pos;
+                while pos < len && bytes[pos] != quote {
+                    pos += 1;
+                }
+                let slice = &raw[val_start..pos];
+                if pos < len {
+                    pos += 1;
+                }
+                slice.to_owned()
+            } else {
+                let val_start = pos;
+                while pos < len && !bytes[pos].is_ascii_whitespace() && bytes[pos] != b'/' {
+                    pos += 1;
+                }
+                raw[val_start..pos].to_owned()
+            }
+        } else {
+            String::new()
+        };
+        if !name.is_empty() {
+            attrs.insert(name, val);
+        }
+    }
+    attrs
 }
 
 // ============================================================================
@@ -2678,6 +3290,10 @@ struct InteractiveElementMeta {
 }
 
 impl InteractiveElementMeta {
+    fn is_file_input(&self) -> bool {
+        self.tag == "input" && self.input_type.as_deref() == Some("file")
+    }
+
     fn is_checkbox(&self) -> bool {
         self.tag == "input" && self.input_type.as_deref() == Some("checkbox")
     }
@@ -2763,8 +3379,20 @@ impl DomNode {
 fn parse_html_document(html: &str) -> ParsedDocument {
     let mut next_dom_id = 1i64;
     let mut parsed = parse_html_document_core(html, &mut next_dom_id, true);
-    let iframe_frames =
-        extract_srcdoc_iframe_frames(&parsed.dom_nodes, &mut next_dom_id, &mut parsed.elements);
+    let mut next_form_id = parsed
+        .forms
+        .keys()
+        .copied()
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let iframe_frames = extract_srcdoc_iframe_frames(
+        &parsed.dom_nodes,
+        &mut next_dom_id,
+        &mut next_form_id,
+        &mut parsed.elements,
+        &mut parsed.forms,
+    );
     parsed.iframe_frames = iframe_frames;
     parsed
 }
@@ -2856,7 +3484,9 @@ fn parse_html_document_core(html: &str, next_dom_id: &mut i64, keep_forms: bool)
 fn extract_srcdoc_iframe_frames(
     root_dom_nodes: &[DomNode],
     next_dom_id: &mut i64,
+    next_form_id: &mut usize,
     elements: &mut HashMap<i64, InteractiveElementMeta>,
+    forms: &mut HashMap<usize, FormMeta>,
 ) -> Vec<ParsedSrcdocFrame> {
     const MAX_SRCDOC_DEPTH: usize = 4;
 
@@ -2875,7 +3505,24 @@ fn extract_srcdoc_iframe_frames(
         if frames.len() >= MAX_IFRAMES_PER_SNAPSHOT {
             break;
         }
-        let sub = parse_html_document_core(&srcdoc_html, next_dom_id, false);
+        let mut sub = parse_html_document_core(&srcdoc_html, next_dom_id, true);
+
+        let mut form_id_remap: HashMap<usize, usize> = HashMap::with_capacity(sub.forms.len());
+        let mut sorted_form_ids: Vec<usize> = sub.forms.keys().copied().collect();
+        sorted_form_ids.sort_unstable();
+        for old_fid in sorted_form_ids {
+            if let Some(form_meta) = sub.forms.remove(&old_fid) {
+                let new_fid = *next_form_id;
+                *next_form_id = next_form_id.saturating_add(1);
+                form_id_remap.insert(old_fid, new_fid);
+                forms.insert(new_fid, form_meta);
+            }
+        }
+        for meta in sub.elements.values_mut() {
+            if let Some(old_fid) = meta.form_id {
+                meta.form_id = form_id_remap.get(&old_fid).copied();
+            }
+        }
         elements.extend(sub.elements);
 
         if depth < MAX_SRCDOC_DEPTH {
@@ -2895,10 +3542,18 @@ fn extract_srcdoc_iframe_frames(
             }
         }
 
+        let mut visible_text = String::new();
+        if !sub.title.is_empty() {
+            visible_text.push_str(&sub.title);
+            visible_text.push('\n');
+        }
+        collect_visible_dom_text(&sub.dom_nodes, 0, &mut visible_text);
+
         frames.push(ParsedSrcdocFrame {
             owner_dom_idx,
             label,
             nodes: sub.nodes,
+            visible_text,
         });
     }
 
@@ -2948,16 +3603,140 @@ fn collect_visible_dom_text(dom_nodes: &[DomNode], idx: usize, out: &mut String)
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SelectorCombinator {
+    Descendant,
+    Child,
+}
+
+#[derive(Debug, Clone)]
+struct SelectorSegment<'a> {
+    compound: &'a str,
+    combinator_from_prev: Option<SelectorCombinator>,
+}
+
+fn split_selector_list(selector: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let bytes = selector.as_bytes();
+    let mut start = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut quote: Option<u8> = None;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' if bracket_depth > 0 => quote = Some(b),
+            b'[' => bracket_depth = bracket_depth.saturating_add(1),
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if bracket_depth == 0 => {
+                parts.push(&selector[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&selector[start..]);
+    parts
+}
+
+fn parse_selector_chain(branch: &str) -> Option<Vec<SelectorSegment<'_>>> {
+    let trimmed = branch.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let len = bytes.len();
+    let mut pos = 0usize;
+    let mut segments = Vec::new();
+    let mut pending_combinator: Option<SelectorCombinator> = None;
+
+    while pos < len {
+        while pos < len && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= len {
+            break;
+        }
+        if bytes[pos] == b'>' {
+            if segments.is_empty() || pending_combinator == Some(SelectorCombinator::Child) {
+                return None;
+            }
+            pending_combinator = Some(SelectorCombinator::Child);
+            pos += 1;
+            continue;
+        }
+
+        let start = pos;
+        let mut bracket_depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while pos < len {
+            let b = bytes[pos];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+                pos += 1;
+                continue;
+            }
+            match b {
+                b'"' | b'\'' if bracket_depth > 0 => {
+                    quote = Some(b);
+                    pos += 1;
+                }
+                b'[' => {
+                    bracket_depth = bracket_depth.saturating_add(1);
+                    pos += 1;
+                }
+                b']' => {
+                    bracket_depth = bracket_depth.saturating_sub(1);
+                    pos += 1;
+                }
+                b'>' if bracket_depth == 0 => break,
+                b if bracket_depth == 0 && b.is_ascii_whitespace() => break,
+                _ => pos += 1,
+            }
+        }
+        if bracket_depth != 0 || quote.is_some() {
+            return None;
+        }
+
+        let compound = &trimmed[start..pos];
+        if compound.is_empty() {
+            return None;
+        }
+        let combinator_from_prev = if segments.is_empty() {
+            None
+        } else {
+            Some(pending_combinator.unwrap_or(SelectorCombinator::Descendant))
+        };
+        segments.push(SelectorSegment {
+            compound,
+            combinator_from_prev,
+        });
+        pending_combinator = None;
+    }
+
+    if pending_combinator == Some(SelectorCombinator::Child) || segments.is_empty() {
+        return None;
+    }
+    Some(segments)
+}
+
 fn find_dom_node_by_selector(dom_nodes: &[DomNode], selector: &str) -> Option<usize> {
     let selector = selector.trim();
     if selector.is_empty() || dom_nodes.len() <= 1 {
         return None;
     }
 
-    let chains: Vec<Vec<&str>> = selector
-        .split(',')
-        .map(|part| part.split_whitespace().collect::<Vec<_>>())
-        .filter(|parts| !parts.is_empty())
+    let chains: Vec<Vec<SelectorSegment<'_>>> = split_selector_list(selector)
+        .into_iter()
+        .filter_map(parse_selector_chain)
         .collect();
     if chains.is_empty() {
         return None;
@@ -2970,32 +3749,41 @@ fn find_dom_node_by_selector(dom_nodes: &[DomNode], selector: &str) -> Option<us
     })
 }
 
-fn dom_node_matches_chain(dom_nodes: &[DomNode], idx: usize, chain: &[&str]) -> bool {
-    let Some((&last, ancestors)) = chain.split_last() else {
+fn dom_node_matches_chain(
+    dom_nodes: &[DomNode],
+    idx: usize,
+    chain: &[SelectorSegment<'_>],
+) -> bool {
+    let Some((last, rest)) = chain.split_last() else {
         return false;
     };
-    if !dom_node_matches_compound(&dom_nodes[idx], last) {
+    if !dom_node_matches_compound(&dom_nodes[idx], last.compound) {
         return false;
     }
-    let mut cur = dom_nodes[idx].parent;
-    for &part in ancestors.iter().rev() {
-        let mut found = false;
-        while let Some(p_idx) = cur {
-            if p_idx == 0 {
-                break;
-            }
-            if dom_node_matches_compound(&dom_nodes[p_idx], part) {
-                cur = dom_nodes[p_idx].parent;
-                found = true;
-                break;
-            }
-            cur = dom_nodes[p_idx].parent;
+    if rest.is_empty() {
+        return true;
+    }
+    match last.combinator_from_prev {
+        Some(SelectorCombinator::Child) => {
+            let Some(parent_idx) = dom_nodes[idx].parent.filter(|&p| p != 0) else {
+                return false;
+            };
+            dom_node_matches_chain(dom_nodes, parent_idx, rest)
         }
-        if !found {
-            return false;
+        Some(SelectorCombinator::Descendant) | None => {
+            let mut cur = dom_nodes[idx].parent;
+            while let Some(p_idx) = cur {
+                if p_idx == 0 {
+                    break;
+                }
+                if dom_node_matches_chain(dom_nodes, p_idx, rest) {
+                    return true;
+                }
+                cur = dom_nodes[p_idx].parent;
+            }
+            false
         }
     }
-    true
 }
 
 fn dom_node_matches_compound(node: &DomNode, compound: &str) -> bool {

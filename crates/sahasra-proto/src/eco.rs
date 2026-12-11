@@ -720,23 +720,7 @@ impl EcoCdpDriver {
                     .dispatch_pointer_input(PointerInputEvent::up(x, y, MouseButton::Left))
                     .await?;
             }
-            for ch in text.chars() {
-                let s = ch.to_string();
-                let mut down = KeyInputEvent::key_down(&s);
-                down.text = Some(s.clone());
-                self.inner.dispatch_key_input(down).await?;
-                self.inner
-                    .dispatch_key_input(KeyInputEvent::key_up(&s))
-                    .await?;
-            }
-            if submit {
-                self.inner
-                    .dispatch_key_input(KeyInputEvent::key_down("Enter"))
-                    .await?;
-                self.inner
-                    .dispatch_key_input(KeyInputEvent::key_up("Enter"))
-                    .await?;
-            }
+            self.inner.type_text(text, submit).await?;
             return Ok(());
         }
 
@@ -2086,15 +2070,7 @@ async fn evaluate_cdp_js(client: &CdpClient, expression: &str) -> SahasraResult<
         .await?;
 
     if let Some(exc) = res.get("exceptionDetails").filter(|v| !v.is_null()) {
-        let msg = exc
-            .get("text")
-            .and_then(Value::as_str)
-            .or_else(|| {
-                exc.get("exception")
-                    .and_then(|e| e.get("description"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or("JavaScript evaluation threw an exception");
+        let msg = crate::cdp::extract_eval_exception_message(exc);
         return Err(SahasraError::ProtocolError(format!(
             "Runtime.evaluate exception: {msg}"
         )));

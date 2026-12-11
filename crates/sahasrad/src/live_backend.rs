@@ -2038,7 +2038,8 @@ impl LiveChromiumBackend {
         }
 
         if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
-            return launch_initial_native_eco(validated.url.as_deref()).await;
+            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
+            return launch_initial_native_eco(validated.url.as_deref(), &enclave_cfg).await;
         }
 
         if self.probe_os_processes {
@@ -3622,7 +3623,8 @@ impl LiveChromiumBackend {
         }
 
         if should_use_native_eco(engine_mode, Some(&storage.url), target_engine) {
-            let driver = Arc::new(NativeHttpEcoDriver::new());
+            let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+            let driver = Arc::new(build_native_eco_driver_for_enclave(&enclave_cfg));
             let restored = restore_storage_to_native_eco(&driver, storage).await?;
             let rss_mb = driver
                 .memory_rss_mb()
@@ -7131,10 +7133,29 @@ async fn restore_storage_to_external_eco(
     })
 }
 
+fn build_native_eco_driver_for_enclave(enclave_cfg: &EnclaveConfig) -> NativeHttpEcoDriver {
+    let enclave_name = enclave_cfg.enclave.name.clone();
+    let evaluator = sahasra_net::NetworkPolicyEvaluator::new(enclave_cfg.network.clone());
+    NativeHttpEcoDriver::new().with_url_policy(Arc::new(move |url: &str| {
+        let Some((host, port)) = NetPolicyGuard::parse_url_host_port(url) else {
+            return Err(format!(
+                "enclave `{enclave_name}` blocked unparseable URL `{url}`"
+            ));
+        };
+        match evaluator.evaluate(&host, port) {
+            sahasra_net::NetworkDecision::Allow { .. } => Ok(()),
+            sahasra_net::NetworkDecision::Block { reason, .. } => Err(format!(
+                "enclave `{enclave_name}` blocked outbound request to `{host}:{port}`: {reason}"
+            )),
+        }
+    }))
+}
+
 async fn launch_initial_native_eco(
     initial_url: Option<&str>,
+    enclave_cfg: &EnclaveConfig,
 ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
-    let driver = Arc::new(NativeHttpEcoDriver::new());
+    let driver = Arc::new(build_native_eco_driver_for_enclave(enclave_cfg));
     if let Some(url) = initial_url {
         driver.navigate(url).await?;
     }
