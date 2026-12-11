@@ -15,7 +15,7 @@
 //! PID, sampling falls back to [`SysinfoMemorySampler`] (root process RSS in MiB). On
 //! non-Unix platforms, RSS is sampled directly via [`SysinfoMemorySampler`].
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener};
@@ -37,7 +37,7 @@ use sahasra_core::{
     NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PdfExportRequest,
     PdfExportResponse, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
     SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
 };
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
@@ -52,22 +52,26 @@ use sahasra_runtime::{
     discover_eco_binary, discover_eco_binary_with,
 };
 use sahasra_swarm::{SemanticAction, SwarmSchedulerConfig};
-use sahasra_vault::SessionCheckpoint;
+use sahasra_vault::{GENESIS_PREV_HASH, SessionCheckpoint, SignedAuditEntry, sign_audit_entry};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex as TokioMutex, RwLock, broadcast, mpsc};
+use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, NavigateAction, NavigateRequest,
-    NavigateResponse, ResumeRequest, ResumeResponse, TakeoverResponse,
+    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, MAX_WAIT_ACTION_MS,
+    MultiCursorGroupWithEnclaves, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
+    ResumeResponse, SwarmRunStatusResponse, TakeoverResponse, collect_swarm_enclaves,
+    current_request_auth, enforce_policy_or_deny, filter_audit_records, validate_hand_name,
 };
 use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
 use crate::phase7_control::{
     ApiHandInvokeRequest, AuditExportQuery, AuditExportResponse, DeleteFleetNodeResponse,
     DesktopHandActionRequest, EnclaveIsolationReport, FleetPlanRequest, LicenseKeyRequest,
     LicenseVerifyResponse, McpHandCallRequest, MintTokenRequest, MintTokenResponse,
-    Phase7EcosystemManager, RbacStatusResponse, RegisterFleetNodeRequest, RevokeTokenResponse,
+    Phase7EcosystemManager, RbacStatusResponse, RegisterFleetNodeRequest, RequestAuthContext,
+    RevokeTokenResponse,
 };
 use crate::phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagResumeRequest, DagRunRequest,
@@ -89,7 +93,6 @@ use crate::v02_controls::{
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
-const MAX_WAIT_ACTION_MS: u64 = 2_000;
 const MAX_WAIT_CONDITION_MS: u64 = 30_000;
 const FULL_ENGINE_ESTIMATED_RAM_MB: u64 = 160;
 const ECO_ENGINE_ESTIMATED_RAM_MB: u64 = 2;
@@ -525,6 +528,7 @@ struct LiveHandEntry {
     hand_id: HandId,
     runtime: RwLock<Option<LiveBrowserRuntime>>,
     op_lock: TokioMutex<()>,
+    cancel: CancellationToken,
     meta: RwLock<LiveHandMeta>,
 }
 
@@ -563,9 +567,12 @@ impl fmt::Debug for LiveHandEntry {
 #[derive(Debug, Default)]
 struct LiveStore {
     next_hand_seq: u64,
+    next_audit_seq: u64,
+    last_audit_hash: String,
     hands: BTreeMap<HandId, Arc<LiveHandEntry>>,
     swarms: BTreeMap<String, SwarmRunStatus>,
-    audit_log: VecDeque<AuditRecord>,
+    swarm_enclaves: HashMap<String, Vec<String>>,
+    audit_chain: VecDeque<SignedAuditEntry>,
     enclave_cookies: BTreeMap<String, Vec<CookieRecord>>,
 }
 
@@ -579,7 +586,7 @@ struct ValidatedCreateHand {
 
 struct AdmittedCreateHand {
     validated: ValidatedCreateHand,
-    auth: AuthContext,
+    req_auth: RequestAuthContext,
     estimated_ram_mb: u64,
     target: OverflowTarget,
     spawn_guard: InFlightSpawnGuard,
@@ -1243,6 +1250,9 @@ impl LiveChromiumBackend {
 
         let cleanup_registry = Arc::clone(&self.cleanup_registry);
         let probe_os_processes = self.probe_os_processes;
+        for entry in &entries {
+            entry.cancel.cancel();
+        }
         join_all(entries.into_iter().map(|entry| {
             terminate_live_hand(entry, Arc::clone(&cleanup_registry), probe_os_processes)
         }))
@@ -1302,13 +1312,62 @@ impl LiveChromiumBackend {
         closed_hands
     }
 
+    async fn resolve_request_auth(&self) -> SahasraResult<RequestAuthContext> {
+        if let Some(ctx) = current_request_auth() {
+            return Ok(ctx);
+        }
+        let auth = self.auth_provider.authenticate(None).await?;
+        Ok(RequestAuthContext::local_unscoped(
+            auth,
+            CallerSource::HumanLocal,
+        ))
+    }
+
+    async fn check_enclave_access(
+        &self,
+        req_auth: &RequestAuthContext,
+        enclave: &str,
+        action: Option<&PolicyAction>,
+    ) -> SahasraResult<EnclaveConfig> {
+        req_auth.require_enclave(enclave)?;
+        let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+        if let Some(act) = action {
+            enforce_policy_or_deny(
+                &*self.policy_hook,
+                &req_auth.auth,
+                req_auth.caller_source,
+                &enclave_cfg,
+                act,
+            )
+            .await?;
+        } else if !self
+            .policy_hook
+            .is_enclave_visible(req_auth.caller_source, &enclave_cfg)
+        {
+            return Err(SahasraError::PolicyDenied(format!(
+                "enclave `{enclave}` is not accessible to caller source `{:?}`",
+                req_auth.caller_source
+            )));
+        }
+        Ok(enclave_cfg)
+    }
+
     async fn record_audit(&self, record: AuditRecord) -> SahasraResult<()> {
         if self.audit_capacity > 0 {
             let mut store = self.store.write().await;
-            while store.audit_log.len() >= self.audit_capacity {
-                store.audit_log.pop_front();
+            let seq = store.next_audit_seq;
+            let prev_hash = if seq == 0 {
+                GENESIS_PREV_HASH.to_owned()
+            } else {
+                store.last_audit_hash.clone()
+            };
+            let signed = sign_audit_entry(seq, &prev_hash, &record);
+            store.next_audit_seq = seq.saturating_add(1);
+            store.last_audit_hash.clone_from(&signed.entry_hash);
+            while store.audit_chain.len() >= self.audit_capacity {
+                store.audit_chain.pop_front();
             }
-            store.audit_log.push_back(record.clone());
+            store.audit_chain.push_back(signed);
         }
 
         self.audit_sink.record(&record).await?;
@@ -1428,67 +1487,76 @@ impl LiveChromiumBackend {
 
     async fn enforce_action_policies(
         &self,
-        auth: &AuthContext,
+        req_auth: &RequestAuthContext,
         enclave_cfg: &EnclaveConfig,
         current_url: Option<String>,
         actions: &[ActKind],
     ) -> SahasraResult<()> {
+        let mut active_url = current_url;
         for action in actions {
             let policy_action = match action {
-                ActKind::Navigate { url } => PolicyAction::Navigate { url: url.clone() },
+                ActKind::Navigate { url } => {
+                    let trimmed = url.trim().to_owned();
+                    active_url = Some(trimmed.clone());
+                    PolicyAction::Navigate { url: trimmed }
+                }
                 ActKind::Click { .. } => PolicyAction::ExecuteAction {
                     action_name: "click".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Type { .. } => PolicyAction::ExecuteAction {
                     action_name: "type".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Key { .. } => PolicyAction::ExecuteAction {
                     action_name: "key".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::WaitMs { .. } => PolicyAction::ExecuteAction {
                     action_name: "wait_ms".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Eval { .. } => PolicyAction::ExecuteAction {
                     action_name: "eval".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Hover { .. } => PolicyAction::ExecuteAction {
                     action_name: "hover".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Select { .. } => PolicyAction::ExecuteAction {
                     action_name: "select".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Scroll { .. } => PolicyAction::ExecuteAction {
                     action_name: "scroll".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::WaitForText { .. } => PolicyAction::ExecuteAction {
                     action_name: "wait_for_text".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::WaitForUrl { .. } => PolicyAction::ExecuteAction {
                     action_name: "wait_for_url".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
                     action_name: "wait_for_selector".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
                 ActKind::Upload { .. } => PolicyAction::ExecuteAction {
                     action_name: "upload".to_owned(),
-                    url: current_url.clone(),
+                    url: active_url.clone(),
                 },
             };
-            let _ = self
-                .policy_hook
-                .enforce(auth, CallerSource::HumanLocal, enclave_cfg, &policy_action)
-                .await?;
+            enforce_policy_or_deny(
+                &*self.policy_hook,
+                &req_auth.auth,
+                req_auth.caller_source,
+                enclave_cfg,
+                &policy_action,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1597,6 +1665,96 @@ impl LiveChromiumBackend {
         format!("tk_{seq}")
     }
 
+    async fn ensure_unique_hand_name(
+        entries: &[Arc<LiveHandEntry>],
+        name: &str,
+        enclave: &str,
+        req_auth: &RequestAuthContext,
+    ) -> SahasraResult<()> {
+        for entry in entries {
+            let meta = entry.meta.read().await;
+            if meta.summary.state != HandState::Closed && meta.summary.name == name {
+                let same_visible_enclave = meta.summary.enclave == enclave
+                    && req_auth.allows_enclave(&meta.summary.enclave);
+                if same_visible_enclave {
+                    return Err(SahasraError::InvalidConfig(format!(
+                        "hand name `{name}` is already in use by active hand `{}`; choose a unique name or close `{}` first",
+                        meta.summary.hand_id, meta.summary.hand_id
+                    )));
+                }
+                return Err(SahasraError::InvalidConfig(format!(
+                    "hand name `{name}` is already in use; choose a unique name"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    async fn enforce_act_network_urls(
+        &self,
+        enclave_name: &str,
+        canonical_id: &HandId,
+        principal: &str,
+        actions: &[ActKind],
+    ) -> SahasraResult<()> {
+        for action in actions {
+            if let ActKind::Navigate { url } = action {
+                self.enforce_network_url(
+                    enclave_name,
+                    url.trim(),
+                    Some(canonical_id.clone()),
+                    principal,
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn persist_and_emit_migration(
+        &self,
+        hand_id: &HandId,
+        outcome: &LiveMigrationOutcome,
+        reason: Option<&str>,
+    ) -> SahasraResult<()> {
+        if let Some(vault) = &self.vault {
+            vault.persist_hand(&outcome.summary).await?;
+            save_storage_checkpoint_to_vault(
+                vault,
+                hand_id,
+                &outcome.summary.enclave,
+                &outcome.storage,
+                json!({
+                    "event": "migrate",
+                    "from_mode": outcome.from_mode,
+                    "to_mode": outcome.to_mode,
+                    "from_engine": outcome.from_engine,
+                    "to_engine": outcome.summary.engine,
+                    "pid": outcome.summary.pid,
+                    "reason": reason,
+                }),
+            )
+            .await?;
+        }
+
+        self.emit_event(DaemonEvent::HandStateChanged {
+            hand_id: hand_id.clone(),
+            from: outcome.previous_state,
+            to: outcome.summary.state,
+            interaction_mode: outcome.summary.interaction_mode,
+            url: outcome.summary.url.clone(),
+            rss_mb: outcome.summary.rss_mb,
+            reason: reason.map(ToOwned::to_owned).or_else(|| {
+                Some(format!(
+                    "migrate:{:?}->{:?}",
+                    outcome.from_mode, outcome.to_mode
+                ))
+            }),
+            timestamp: outcome.summary.updated_at,
+        });
+        Ok(())
+    }
+
     async fn admit_create_hand(&self, req: CreateHandRequest) -> SahasraResult<AdmittedCreateHand> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err(SahasraError::Internal(
@@ -1607,15 +1765,13 @@ impl LiveChromiumBackend {
         let validated = validate_create_hand_request(req)?;
         let gate = self.phase7.license().current_gate();
         gate.require(CommercialFeature::CoreRuntime)?;
-        let auth = self.auth_provider.authenticate(None).await?;
-        let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
-        let _ = self
-            .policy_hook
-            .enforce(
-                &auth,
-                CallerSource::HumanLocal,
-                &enclave_cfg,
-                &PolicyAction::CreateHand,
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let enclave_cfg = self
+            .check_enclave_access(
+                &req_auth,
+                &validated.enclave,
+                Some(&PolicyAction::CreateHand),
             )
             .await?;
 
@@ -1628,21 +1784,27 @@ impl LiveChromiumBackend {
         }
 
         if let Some(ref url) = validated.url {
+            enforce_policy_or_deny(
+                &*self.policy_hook,
+                auth,
+                req_auth.caller_source,
+                &enclave_cfg,
+                &PolicyAction::Navigate { url: url.clone() },
+            )
+            .await?;
             self.enforce_network_url(&validated.enclave, url, None, &auth.principal)
                 .await?;
         }
 
         let estimated_ram_mb = estimated_ram_mb_for(validated.engine_mode);
         let existing_entries = self.snapshot_live_entries().await;
-        for entry in &existing_entries {
-            let meta = entry.meta.read().await;
-            if meta.summary.state != HandState::Closed && meta.summary.name == validated.name {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "hand name `{}` is already in use by active hand `{}`; choose a unique name or close `{}` first",
-                    validated.name, meta.summary.hand_id, meta.summary.hand_id
-                )));
-            }
-        }
+        Self::ensure_unique_hand_name(
+            &existing_entries,
+            &validated.name,
+            &validated.enclave,
+            &req_auth,
+        )
+        .await?;
         let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
@@ -1687,7 +1849,7 @@ impl LiveChromiumBackend {
 
         Ok(AdmittedCreateHand {
             validated,
-            auth,
+            req_auth,
             estimated_ram_mb,
             target,
             spawn_guard,
@@ -2136,7 +2298,7 @@ impl LiveChromiumBackend {
     async fn create_hand_inner(&self, req: CreateHandRequest) -> SahasraResult<HandSummary> {
         let AdmittedCreateHand {
             validated,
-            auth,
+            req_auth,
             estimated_ram_mb,
             target,
             mut spawn_guard,
@@ -2154,6 +2316,7 @@ impl LiveChromiumBackend {
 
         let (summary, ram_warning) = self
             .register_launched_hand(
+                &req_auth,
                 LaunchedHandRegistration {
                     hand_id,
                     validated,
@@ -2169,7 +2332,7 @@ impl LiveChromiumBackend {
             .await?;
 
         if let Err(err) = self
-            .finalize_created_hand(&summary, ram_warning, &auth.principal)
+            .finalize_created_hand(&summary, ram_warning, &req_auth.auth.principal)
             .await
         {
             let removed = {
@@ -2177,6 +2340,7 @@ impl LiveChromiumBackend {
                 store.hands.remove(&summary.hand_id)
             };
             if let Some(entry) = removed {
+                entry.cancel.cancel();
                 terminate_live_hand(
                     entry,
                     Arc::clone(&self.cleanup_registry),
@@ -2191,6 +2355,7 @@ impl LiveChromiumBackend {
 
     async fn register_launched_hand(
         &self,
+        req_auth: &RequestAuthContext,
         reg_input: LaunchedHandRegistration,
         spawn_guard: &mut InFlightSpawnGuard,
     ) -> SahasraResult<(HandSummary, Option<DaemonEvent>)> {
@@ -2217,20 +2382,17 @@ impl LiveChromiumBackend {
             return Err(self.abort_launch(reg_input, spawn_guard, err).await);
         }
 
-        for existing in store.hands.values() {
-            let meta = existing.meta.read().await;
-            if meta.summary.state != HandState::Closed
-                && meta.summary.name == reg_input.validated.name
-            {
-                let conflict_id = meta.summary.hand_id.clone();
-                drop(meta);
-                drop(store);
-                let err = SahasraError::InvalidConfig(format!(
-                    "hand name `{}` is already in use by active hand `{conflict_id}`; choose a unique name or close `{conflict_id}` first",
-                    reg_input.validated.name
-                ));
-                return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-            }
+        let existing_values: Vec<Arc<LiveHandEntry>> = store.hands.values().cloned().collect();
+        if let Err(err) = Self::ensure_unique_hand_name(
+            &existing_values,
+            &reg_input.validated.name,
+            &reg_input.validated.enclave,
+            req_auth,
+        )
+        .await
+        {
+            drop(store);
+            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
         }
 
         let (active_hands, current_ram_mb) = active_hands_and_ram(&store).await;
@@ -2269,6 +2431,7 @@ impl LiveChromiumBackend {
             hand_id: reg_input.hand_id.clone(),
             runtime: RwLock::new(Some(reg_input.runtime)),
             op_lock: TokioMutex::new(()),
+            cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
                 summary: summary.clone(),
                 agent_queue_frozen,
@@ -2420,28 +2583,38 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: NavigateRequest,
     ) -> SahasraResult<NavigateResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let goto_url = resolve_goto_url(&req)?;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
 
-        let enclave_name = {
+        let (enclave_name, current_url) = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
-            meta.summary.enclave.clone()
+            (meta.summary.enclave.clone(), meta.summary.url.clone())
         };
 
         if let Some(ref url) = goto_url {
-            let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
             let _ = self
-                .policy_hook
-                .enforce(
-                    &auth,
-                    CallerSource::HumanLocal,
-                    &enclave_cfg,
-                    &PolicyAction::Navigate { url: url.clone() },
+                .check_enclave_access(
+                    &req_auth,
+                    &enclave_name,
+                    Some(&PolicyAction::Navigate { url: url.clone() }),
                 )
                 .await?;
             self.enforce_network_url(&enclave_name, url, Some(hand_id.clone()), &auth.principal)
+                .await?;
+        } else {
+            let _ = self
+                .check_enclave_access(
+                    &req_auth,
+                    &enclave_name,
+                    Some(&PolicyAction::ExecuteAction {
+                        action_name: format!("navigate:{}", navigate_action_label(req.action)),
+                        url: current_url,
+                    }),
+                )
                 .await?;
         }
 
@@ -2513,6 +2686,15 @@ impl LiveChromiumBackend {
         Option<AuditRecord>,
     ) {
         let _op_guard = entry.op_lock.lock().await;
+        if entry.cancel.is_cancelled() {
+            return (
+                Err(SahasraError::HandNotFound(format!(
+                    "hand `{}` closed during navigation",
+                    entry.hand_id
+                ))),
+                None,
+            );
+        }
         let previous_url = {
             let meta = entry.meta.read().await;
             if let Err(err) = require_running_state(meta.summary.state) {
@@ -2529,8 +2711,18 @@ impl LiveChromiumBackend {
             Err(err) => return (Err(err), None),
         };
 
-        let BrowserNavOutcome { result, net_audit } = self
-            .execute_browser_navigation(
+        let BrowserNavOutcome { result, net_audit } = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => {
+                return (
+                    Err(SahasraError::HandNotFound(format!(
+                        "hand `{}` closed during navigation",
+                        entry.hand_id
+                    ))),
+                    None,
+                );
+            }
+            outcome = self.execute_browser_navigation(
                 &entry.hand_id,
                 &driver,
                 enclave_name,
@@ -2538,8 +2730,8 @@ impl LiveChromiumBackend {
                 action,
                 goto_url.as_deref(),
                 &previous_url,
-            )
-            .await;
+            ) => outcome,
+        };
 
         let outcome = match result {
             Ok(ready_meta) => {
@@ -2923,22 +3115,40 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         mut req: SnapshotRequest,
     ) -> SahasraResult<SnapshotResponse> {
+        let req_auth = self.resolve_request_auth().await?;
         req.selector = normalize_optional_selector(req.selector.as_deref(), "snapshot")?;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
-        {
+        let enclave_name = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
-        }
+            meta.summary.enclave.clone()
+        };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let _op_guard = entry.op_lock.lock().await;
+        if entry.cancel.is_cancelled() {
+            return Err(SahasraError::HandNotFound(format!(
+                "hand `{canonical_id}` closed during snapshot"
+            )));
+        }
         {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
         }
 
         let driver = entry.current_driver().await?;
-        let response = driver.snapshot(&canonical_id, &req).await?;
+        let response = tokio::select! {
+            biased;
+            () = entry.cancel.cancelled() => {
+                return Err(SahasraError::HandNotFound(format!(
+                    "hand `{canonical_id}` closed during snapshot"
+                )));
+            }
+            res = driver.snapshot(&canonical_id, &req) => res?,
+        };
         {
             let mut meta = entry.meta.write().await;
             meta.summary.snapshot_rev = response.rev;
@@ -2956,7 +3166,8 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         query: ConsoleQuery,
     ) -> SahasraResult<ConsoleLogResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
         let enclave_name = {
@@ -2964,6 +3175,9 @@ impl LiveChromiumBackend {
             require_inspectable_state(meta.summary.state)?;
             meta.summary.enclave.clone()
         };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let driver = entry.current_driver().await?;
         let response = driver.console_logs(&canonical_id, &query).await?;
@@ -2984,7 +3198,8 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         query: NetworkQuery,
     ) -> SahasraResult<NetworkLogResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
         let enclave_name = {
@@ -2992,6 +3207,9 @@ impl LiveChromiumBackend {
             require_inspectable_state(meta.summary.state)?;
             meta.summary.enclave.clone()
         };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let driver = entry.current_driver().await?;
         let response = driver.network_logs(&canonical_id, &query).await?;
@@ -3012,7 +3230,8 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: ScreenshotRequest,
     ) -> SahasraResult<ScreenshotResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let normalized = normalize_live_screenshot_request(req)?;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
@@ -3021,9 +3240,17 @@ impl LiveChromiumBackend {
             require_inspectable_state(meta.summary.state)?;
             meta.summary.enclave.clone()
         };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let response = {
             let _op_guard = entry.op_lock.lock().await;
+            if entry.cancel.is_cancelled() {
+                return Err(SahasraError::HandNotFound(format!(
+                    "hand `{canonical_id}` closed during screenshot"
+                )));
+            }
             {
                 let meta = entry.meta.read().await;
                 require_inspectable_state(meta.summary.state)?;
@@ -3068,7 +3295,8 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: PdfExportRequest,
     ) -> SahasraResult<PdfExportResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let normalized = validate_pdf_export_request(req)?;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
@@ -3077,9 +3305,17 @@ impl LiveChromiumBackend {
             require_inspectable_state(meta.summary.state)?;
             meta.summary.enclave.clone()
         };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let response = {
             let _op_guard = entry.op_lock.lock().await;
+            if entry.cancel.is_cancelled() {
+                return Err(SahasraError::HandNotFound(format!(
+                    "hand `{canonical_id}` closed during pdf export"
+                )));
+            }
             {
                 let meta = entry.meta.read().await;
                 require_inspectable_state(meta.summary.state)?;
@@ -3118,7 +3354,8 @@ impl LiveChromiumBackend {
     }
 
     async fn act_inner(&self, hand_id: HandId, req: ActRequest) -> SahasraResult<ActResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
 
@@ -3127,6 +3364,7 @@ impl LiveChromiumBackend {
             require_running_state(meta.summary.state)?;
             (meta.summary.enclave.clone(), meta.summary.url.clone())
         };
+        req_auth.require_enclave(&enclave_name)?;
 
         if req.actions.is_empty() {
             return Err(SahasraError::InvalidConfig(
@@ -3136,23 +3374,18 @@ impl LiveChromiumBackend {
         validate_act_actions(&req.actions)?;
 
         let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
-        self.enforce_action_policies(&auth, &enclave_cfg, current_url, &req.actions)
+        self.enforce_action_policies(&req_auth, &enclave_cfg, current_url, &req.actions)
             .await?;
-
-        for action in &req.actions {
-            if let ActKind::Navigate { url } = action {
-                self.enforce_network_url(
-                    &enclave_name,
-                    url.trim(),
-                    Some(canonical_id.clone()),
-                    &auth.principal,
-                )
-                .await?;
-            }
-        }
+        self.enforce_act_network_urls(&enclave_name, &canonical_id, &auth.principal, &req.actions)
+            .await?;
 
         let (applied, last_snapshot_rev, eval_results, final_url, summary) = {
             let _op_guard = entry.op_lock.lock().await;
+            if entry.cancel.is_cancelled() {
+                return Err(SahasraError::HandNotFound(format!(
+                    "hand `{canonical_id}` closed during act"
+                )));
+            }
             let initial_rev = {
                 let meta = entry.meta.read().await;
                 require_running_state(meta.summary.state)?;
@@ -3167,6 +3400,7 @@ impl LiveChromiumBackend {
                     &auth.principal,
                     &req.actions,
                     initial_rev,
+                    &entry.cancel,
                 )
                 .await?;
 
@@ -3231,58 +3465,87 @@ impl LiveChromiumBackend {
         principal: &str,
         actions: &[ActKind],
         initial_rev: u64,
+        cancel: &CancellationToken,
     ) -> SahasraResult<(usize, u64, Vec<Value>)> {
         let mut applied = 0usize;
         let mut last_snapshot_rev = initial_rev;
         let mut eval_results = Vec::new();
 
         for (idx, action) in actions.iter().enumerate() {
+            if cancel.is_cancelled() {
+                return Err(SahasraError::HandNotFound(format!(
+                    "hand `{hand_id}` closed during act"
+                )));
+            }
             match action {
                 ActKind::Navigate { url } => {
                     let trimmed = url.trim();
-                    match driver {
-                        LiveHandDriver::Chromium(cdp) => {
-                            let prev_url = cdp.current_url().await.ok();
-                            let mut events = cdp.client().subscribe_events();
-                            cdp.navigate(trimmed).await?;
-                            wait_for_page_ready(
-                                cdp,
-                                &mut events,
-                                prev_url.as_deref(),
-                                Some(trimmed),
-                            )
-                            .await?;
+                    let nav_fut = async {
+                        match driver {
+                            LiveHandDriver::Chromium(cdp) => {
+                                let prev_url = cdp.current_url().await.ok();
+                                let mut events = cdp.client().subscribe_events();
+                                cdp.navigate(trimmed).await?;
+                                wait_for_page_ready(
+                                    cdp,
+                                    &mut events,
+                                    prev_url.as_deref(),
+                                    Some(trimmed),
+                                )
+                                .await?;
+                            }
+                            LiveHandDriver::NativeEco(eco) => {
+                                eco.navigate(trimmed).await?;
+                            }
+                            LiveHandDriver::ExternalEco(eco) => {
+                                eco.navigate(trimmed).await?;
+                            }
+                            #[cfg(test)]
+                            LiveHandDriver::Stub(stub) => {
+                                stub.navigate(trimmed).await?;
+                            }
                         }
-                        LiveHandDriver::NativeEco(eco) => {
-                            eco.navigate(trimmed).await?;
+                        Ok::<(), SahasraError>(())
+                    };
+                    tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Err(SahasraError::HandNotFound(format!(
+                                "hand `{hand_id}` closed during navigate action"
+                            )));
                         }
-                        LiveHandDriver::ExternalEco(eco) => {
-                            eco.navigate(trimmed).await?;
-                        }
-                        #[cfg(test)]
-                        LiveHandDriver::Stub(stub) => {
-                            stub.navigate(trimmed).await?;
-                        }
+                        res = nav_fut => res?,
                     }
                     applied += 1;
                 }
                 ActKind::WaitMs { ms } => {
                     if *ms > 0 {
-                        tokio::time::sleep(Duration::from_millis((*ms).min(MAX_WAIT_ACTION_MS)))
-                            .await;
+                        tokio::select! {
+                            biased;
+                            () = cancel.cancelled() => {
+                                return Err(SahasraError::HandNotFound(format!(
+                                    "hand `{hand_id}` closed during wait"
+                                )));
+                            }
+                            () = tokio::time::sleep(Duration::from_millis(*ms)) => {}
+                        }
                     }
                     applied += 1;
                 }
                 other => {
                     let sanitized = sanitize_act_action(other);
-                    let step_res = driver
-                        .act(
-                            hand_id,
-                            &ActRequest {
-                                actions: vec![sanitized],
-                            },
-                        )
-                        .await?;
+                    let single_req = ActRequest {
+                        actions: vec![sanitized],
+                    };
+                    let step_res = tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => {
+                            return Err(SahasraError::HandNotFound(format!(
+                                "hand `{hand_id}` closed during action"
+                            )));
+                        }
+                        res = driver.act(hand_id, &single_req) => res?,
+                    };
                     applied += step_res.applied;
                     last_snapshot_rev = step_res.snapshot_rev;
                     eval_results.extend(step_res.eval_results);
@@ -3337,8 +3600,10 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: TakeoverRequest,
     ) -> SahasraResult<TakeoverResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
 
         let (enclave_name, engine_mode) = {
             let meta = entry.meta.read().await;
@@ -3351,15 +3616,8 @@ impl LiveChromiumBackend {
             ));
         }
 
-        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         let _ = self
-            .policy_hook
-            .enforce(
-                &auth,
-                CallerSource::HumanLocal,
-                &enclave_cfg,
-                &PolicyAction::Takeover,
-            )
+            .check_enclave_access(&req_auth, &enclave_name, Some(&PolicyAction::Takeover))
             .await?;
 
         let reason = req
@@ -3888,8 +4146,14 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: ResumeRequest,
     ) -> SahasraResult<ResumeResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
+        let enclave_name = entry.meta.read().await.summary.enclave.clone();
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let (previous_state, summary, restored_storage, restored_from_checkpoint, restored_counts) = {
             let _op_guard = entry.op_lock.lock().await;
@@ -4073,8 +4337,14 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         req: HibernateRequest,
     ) -> SahasraResult<HibernateResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
+        let enclave_name = entry.meta.read().await.summary.enclave.clone();
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
         let reason = req
             .reason
             .as_deref()
@@ -4303,8 +4573,14 @@ impl LiveChromiumBackend {
         req: MigrateRequest,
     ) -> SahasraResult<MigrationReport> {
         let started = Instant::now();
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
+        let enclave_name = entry.meta.read().await.summary.enclave.clone();
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
         let reason = req
             .reason
             .as_deref()
@@ -4322,41 +4598,8 @@ impl LiveChromiumBackend {
         let to_engine = outcome.summary.engine;
 
         if !outcome.noop {
-            if let Some(vault) = &self.vault {
-                vault.persist_hand(&outcome.summary).await?;
-                save_storage_checkpoint_to_vault(
-                    vault,
-                    &hand_id,
-                    &outcome.summary.enclave,
-                    &outcome.storage,
-                    json!({
-                        "event": "migrate",
-                        "from_mode": outcome.from_mode,
-                        "to_mode": outcome.to_mode,
-                        "from_engine": outcome.from_engine,
-                        "to_engine": to_engine,
-                        "pid": outcome.summary.pid,
-                        "reason": reason,
-                    }),
-                )
+            self.persist_and_emit_migration(&hand_id, &outcome, reason.as_deref())
                 .await?;
-            }
-
-            self.emit_event(DaemonEvent::HandStateChanged {
-                hand_id: hand_id.clone(),
-                from: outcome.previous_state,
-                to: outcome.summary.state,
-                interaction_mode: outcome.summary.interaction_mode,
-                url: outcome.summary.url.clone(),
-                rss_mb: outcome.summary.rss_mb,
-                reason: reason.clone().or_else(|| {
-                    Some(format!(
-                        "migrate:{:?}->{:?}",
-                        outcome.from_mode, outcome.to_mode
-                    ))
-                }),
-                timestamp: outcome.summary.updated_at,
-            });
         }
 
         self.record_audit(AuditRecord::new(
@@ -4409,22 +4652,33 @@ impl LiveChromiumBackend {
     }
 
     async fn delete_hand_inner(&self, hand_id: HandId) -> SahasraResult<HandSummary> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let resolved = self.get_hand_entry(&hand_id).await?;
+        let canonical_id = resolved.hand_id.clone();
+        let enclave_name = resolved.meta.read().await.summary.enclave.clone();
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let (entry, previous_state) = {
             let mut store = self.store.write().await;
             let entry = store
                 .hands
-                .get(&hand_id)
+                .get(&canonical_id)
                 .cloned()
                 .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?;
             let from = entry.meta.read().await.summary.state;
             let _ = from.transition_to(HandState::Closed)?;
-            store.hands.remove(&hand_id);
+            store.hands.remove(&canonical_id);
             (entry, from)
         };
 
-        if let Some(session) = self.recordings.lock().await.remove(&hand_id) {
+        // Cancel any in-flight wait/navigation immediately so `delete_hand` does not block
+        // behind long operations holding `entry.op_lock`.
+        entry.cancel.cancel();
+
+        if let Some(session) = self.recordings.lock().await.remove(&canonical_id) {
             session.abort();
         }
 
@@ -4475,13 +4729,49 @@ impl LiveChromiumBackend {
         Ok(closed_summary)
     }
 
-    async fn start_swarm_run_inner(&self, req: SwarmRunRequest) -> SahasraResult<SwarmRunStatus> {
+    async fn start_swarm_run_inner(
+        &self,
+        req: SwarmRunRequest,
+    ) -> SahasraResult<SwarmRunStatusResponse> {
         validate_swarm_request(&req)?;
         self.phase7
             .license()
             .current_gate()
             .require(CommercialFeature::LocalEnclaveAndSwarm)?;
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let participating_enclaves = collect_swarm_enclaves(&req);
+        for enclave_name in &participating_enclaves {
+            let _ = self
+                .check_enclave_access(&req_auth, enclave_name, Some(&PolicyAction::CreateHand))
+                .await?;
+        }
+        for task in &req.tasks {
+            let task_enclave = task
+                .enclave
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&req.enclave);
+            let enclave_cfg = self.net_guard.resolve_enclave(task_enclave).await;
+            enforce_policy_or_deny(
+                &*self.policy_hook,
+                auth,
+                req_auth.caller_source,
+                &enclave_cfg,
+                &PolicyAction::Navigate {
+                    url: task.url.clone(),
+                },
+            )
+            .await?;
+            self.enforce_action_policies(
+                &req_auth,
+                &enclave_cfg,
+                Some(task.url.clone()),
+                &task.actions,
+            )
+            .await?;
+        }
 
         let enclave = req.enclave.clone();
         let concurrency = req.concurrency;
@@ -4490,11 +4780,16 @@ impl LiveChromiumBackend {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        let status = bridge.run(req).await?;
+        let status = bridge
+            .run_with_caller(req, auth.clone(), req_auth.caller_source)
+            .await?;
 
         {
             let mut store = self.store.write().await;
             store.swarms.insert(status.swarm_id.clone(), status.clone());
+            store
+                .swarm_enclaves
+                .insert(status.swarm_id.clone(), participating_enclaves.clone());
         }
 
         if let Some(vault) = &self.vault {
@@ -4513,21 +4808,29 @@ impl LiveChromiumBackend {
                 "completed": status.completed,
                 "failed": status.failed,
                 "concurrency": concurrency,
+                "enclaves": participating_enclaves,
             }),
         ))
         .await?;
 
-        Ok(status)
+        Ok(SwarmRunStatusResponse {
+            status,
+            enclaves: participating_enclaves,
+        })
     }
 
     async fn start_dag_run_inner(&self, req: DagRunRequest) -> SahasraResult<DagRunSummary> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = req_auth.auth.clone();
         let default_enclave = self.current_config_snapshot().default_enclave;
         let audit_enclave = req
             .enclave
             .clone()
             .unwrap_or_else(|| default_enclave.clone());
-        let summary = self.phase456.start_dag_run(req, &default_enclave).await?;
+        let summary = self
+            .phase456
+            .start_dag_run_with_caller(req, &default_enclave, Some(req_auth))
+            .await?;
 
         self.record_audit(AuditRecord::new(
             &audit_enclave,
@@ -4552,17 +4855,22 @@ impl LiveChromiumBackend {
         run_id: String,
         req: DagApproveRequest,
     ) -> SahasraResult<DagRunSummary> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = req_auth.auth.clone();
         let node_id = req.node_id.clone();
         let approved = req.approved;
         let summary = self
             .phase456
-            .approve_dag_node(&run_id, req, &auth.principal)
+            .approve_dag_node_with_caller(&run_id, req, &auth.principal, Some(req_auth))
             .await?;
 
-        let default_enclave = self.current_config_snapshot().default_enclave;
+        let audit_enclave = summary
+            .enclaves
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.current_config_snapshot().default_enclave);
         self.record_audit(AuditRecord::new(
-            &default_enclave,
+            &audit_enclave,
             None,
             &auth.principal,
             "dag.approve",
@@ -4583,12 +4891,20 @@ impl LiveChromiumBackend {
         run_id: String,
         req: DagResumeRequest,
     ) -> SahasraResult<DagRunSummary> {
-        let auth = self.auth_provider.authenticate(None).await?;
-        let summary = self.phase456.resume_dag_run(&run_id, req).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = req_auth.auth.clone();
+        let summary = self
+            .phase456
+            .resume_dag_run_with_caller(&run_id, req, Some(req_auth))
+            .await?;
 
-        let default_enclave = self.current_config_snapshot().default_enclave;
+        let audit_enclave = summary
+            .enclaves
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.current_config_snapshot().default_enclave);
         self.record_audit(AuditRecord::new(
-            &default_enclave,
+            &audit_enclave,
             None,
             &auth.principal,
             "dag.resume",
@@ -4619,9 +4935,9 @@ impl LiveChromiumBackend {
         &self,
         enclave: String,
     ) -> SahasraResult<EnclaveIsolationReport> {
-        let _auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
         EnclaveConfig::default_for(&enclave).validate()?;
-        let enclave_cfg = self.net_guard.resolve_enclave(&enclave).await;
+        let enclave_cfg = self.check_enclave_access(&req_auth, &enclave, None).await?;
         let proxy_status = self.phase456.enclave_proxy_status(&enclave).await?;
         let live_proxy_addr = proxy_status
             .listen_addr
@@ -4634,30 +4950,48 @@ impl LiveChromiumBackend {
         &self,
         query: AuditExportQuery,
     ) -> SahasraResult<AuditExportResponse> {
-        let _auth = self.auth_provider.authenticate(None).await?;
-        let enclave = query
-            .enclave
-            .as_deref()
-            .map(str::trim)
-            .filter(|name| !name.is_empty())
-            .map(ToOwned::to_owned);
-        let records = self
-            .list_audit_records(AuditQuery {
-                limit: query.limit,
-                enclave,
-                hand_id: None,
-            })
-            .await?;
-        self.phase7.export_audit(&records, &query)
+        let req_auth = self.resolve_request_auth().await?;
+        if let Some(vault) = &self.vault
+            && self.vault_owns_audit_sink
+        {
+            let entries = vault.list_signed_audit_entries().await?;
+            return self.phase7.export_audit_signed(
+                &entries,
+                &query,
+                req_auth.allowed_enclaves.as_deref(),
+                true,
+            );
+        }
+
+        let entries: Vec<SignedAuditEntry> = {
+            let store = self.store.read().await;
+            store.audit_chain.iter().cloned().collect()
+        };
+        let require_genesis = entries.first().is_none_or(|entry| entry.sequence == 0);
+        self.phase7.export_audit_signed(
+            &entries,
+            &query,
+            req_auth.allowed_enclaves.as_deref(),
+            require_genesis,
+        )
     }
 
     async fn invoke_api_hand_inner(
         &self,
         req: ApiHandInvokeRequest,
     ) -> SahasraResult<ApiResponseResult> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
-        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
+        let enclave_cfg = self
+            .check_enclave_access(
+                &req_auth,
+                &enclave_name,
+                Some(&PolicyAction::Navigate {
+                    url: req.request.url.clone(),
+                }),
+            )
+            .await?;
         let response = self.phase7.invoke_api_hand(enclave_cfg, req).await?;
 
         let target_host = NetPolicyGuard::parse_url_host_port(&response.url)
@@ -4684,9 +5018,19 @@ impl LiveChromiumBackend {
         &self,
         req: McpHandCallRequest,
     ) -> SahasraResult<McpToolCallResult> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
-        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
+        let enclave_cfg = self
+            .check_enclave_access(
+                &req_auth,
+                &enclave_name,
+                Some(&PolicyAction::ExecuteAction {
+                    action_name: format!("mcp:{}", req.tool_name),
+                    url: None,
+                }),
+            )
+            .await?;
         let mock = req.mock;
         let result = self.phase7.call_mcp_hand(enclave_cfg, req).await?;
 
@@ -4711,12 +5055,17 @@ impl LiveChromiumBackend {
         &self,
         req: DesktopHandActionRequest,
     ) -> SahasraResult<DesktopActionResult> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let enclave_name = self.resolve_enclave_name(req.enclave.as_deref())?;
+        req_auth.require_enclave(&enclave_name)?;
         let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         let approved = req.approved;
         let use_mock = req.use_mock;
-        let result = self.phase7.execute_desktop_action(enclave_cfg, req).await?;
+        let result = self
+            .phase7
+            .execute_desktop_action_with_source(enclave_cfg, req, req_auth.caller_source)
+            .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -4740,7 +5089,8 @@ impl LiveChromiumBackend {
         &self,
         req: LicenseKeyRequest,
     ) -> SahasraResult<LicenseStatusResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let status = self.phase7.license().activate_license(&req.license_key)?;
         self.refresh_swarm_bridge_gate();
 
@@ -4765,7 +5115,7 @@ impl LiveChromiumBackend {
         &self,
         req: LicenseKeyRequest,
     ) -> SahasraResult<LicenseVerifyResponse> {
-        let _auth = self.auth_provider.authenticate(None).await?;
+        let _auth = self.resolve_request_auth().await?;
         Ok(self.phase7.license().verify_license(&req.license_key))
     }
 
@@ -4779,7 +5129,7 @@ impl LiveChromiumBackend {
             .filter(|value| !value.is_empty())
         {
             Some(cred) => self.phase7.rbac().authenticate(Some(cred))?,
-            None => self.auth_provider.authenticate(None).await?,
+            None => self.resolve_request_auth().await?.auth,
         };
         Ok(self.phase7.rbac().status(&auth))
     }
@@ -4788,15 +5138,25 @@ impl LiveChromiumBackend {
         &self,
         req: MintTokenRequest,
     ) -> SahasraResult<MintTokenResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
-        let (minted, record) = self.phase7.rbac().mint_token_with_record(req)?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let caller_scope = req_auth.token_caller_scope();
+        let (minted, record) = self
+            .phase7
+            .rbac()
+            .mint_token_with_record_for_caller(req, Some(&caller_scope))?;
         if let Some(vault) = &self.vault {
             vault.upsert_rbac_token(&record).await?;
         }
 
-        let default_enclave = self.current_config_snapshot().default_enclave;
+        let audit_enclave = record
+            .allowed_enclaves
+            .first()
+            .filter(|name| name.as_str() != "*")
+            .cloned()
+            .unwrap_or_else(|| self.current_config_snapshot().default_enclave);
         self.record_audit(AuditRecord::new(
-            &default_enclave,
+            &audit_enclave,
             None,
             &auth.principal,
             "rbac.token.mint",
@@ -4815,10 +5175,17 @@ impl LiveChromiumBackend {
         &self,
         token_id: String,
     ) -> SahasraResult<RevokeTokenResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let caller_scope = req_auth.token_caller_scope();
         let trimmed = token_id.trim();
-        let mut revoked = self.phase7.rbac().revoke_token(trimmed);
-        if let Some(vault) = &self.vault {
+        let mut revoked = self
+            .phase7
+            .rbac()
+            .revoke_token_for_caller(trimmed, Some(&caller_scope))?;
+        if let Some(vault) = &self.vault
+            && (revoked || !caller_scope.is_enclave_scoped())
+        {
             revoked = vault.revoke_rbac_token(trimmed).await? || revoked;
         }
 
@@ -4843,7 +5210,7 @@ impl LiveChromiumBackend {
     }
 
     async fn list_fleet_nodes_inner(&self) -> SahasraResult<FleetSnapshot> {
-        let _auth = self.auth_provider.authenticate(None).await?;
+        let _auth = self.resolve_request_auth().await?;
         let overflow_mode = self.current_config_snapshot().overflow_mode;
         Ok(self.phase7.fleet().snapshot(overflow_mode))
     }
@@ -4852,7 +5219,8 @@ impl LiveChromiumBackend {
         &self,
         req: RegisterFleetNodeRequest,
     ) -> SahasraResult<CloudNodeSpec> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let spec = self.phase7.fleet().register_node(req)?;
         if let Some(vault) = &self.vault {
             vault.upsert_fleet_node(&spec).await?;
@@ -4880,7 +5248,8 @@ impl LiveChromiumBackend {
         &self,
         node_id: String,
     ) -> SahasraResult<DeleteFleetNodeResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let mut response = self.phase7.fleet().remove_node(&node_id);
         if let Some(vault) = &self.vault {
             response.removed =
@@ -4907,10 +5276,17 @@ impl LiveChromiumBackend {
         &self,
         req: FleetPlanRequest,
     ) -> SahasraResult<FleetPlacementDecision> {
-        let _auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let cfg = self.current_config_snapshot();
+        let target_enclave = req
+            .enclave
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(&cfg.default_enclave);
+        req_auth.require_enclave(target_enclave)?;
         let entries = self.snapshot_live_entries().await;
         let (_active_hands, current_ram_mb) = self.refresh_entries_rss(&entries).await;
-        let cfg = self.current_config_snapshot();
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
@@ -4924,14 +5300,59 @@ impl LiveChromiumBackend {
 
     async fn create_multicursor_group_inner(
         &self,
-        req: CreateMultiCursorGroupRequest,
+        mut req: CreateMultiCursorGroupRequest,
     ) -> SahasraResult<MultiCursorGroupInfo> {
-        let auth = self.auth_provider.authenticate(None).await?;
-        let info = self.phase456.create_multicursor_group(req).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let default_enclave = self.current_config_snapshot().default_enclave;
 
+        let mut participating = BTreeSet::new();
+        if let Ok(leader_entry) = self.get_hand_entry(&req.leader).await {
+            req.leader = leader_entry.hand_id.clone();
+            let leader_enclave = leader_entry.meta.read().await.summary.enclave.clone();
+            participating.insert(leader_enclave);
+        }
+        for follower in &mut req.followers {
+            if let Ok(follower_entry) = self.get_hand_entry(&follower.hand_id).await {
+                let canonical_follower = follower_entry.hand_id.clone();
+                let actual_enclave = follower_entry.meta.read().await.summary.enclave.clone();
+                if let Some(ref declared) = follower.enclave {
+                    let trimmed = declared.trim();
+                    if !trimmed.is_empty() && trimmed != actual_enclave {
+                        return Err(SahasraError::PolicyDenied(format!(
+                            "follower hand `{canonical_follower}` belongs to enclave `{actual_enclave}`, not `{trimmed}`"
+                        )));
+                    }
+                }
+                follower.hand_id = canonical_follower;
+                follower.enclave = Some(actual_enclave.clone());
+                participating.insert(actual_enclave);
+            } else if let Some(ref declared) = follower.enclave {
+                let trimmed = declared.trim();
+                if !trimmed.is_empty() {
+                    validate_enclave_name(trimmed)?;
+                    participating.insert(trimmed.to_owned());
+                }
+            }
+        }
+        if participating.is_empty() {
+            participating.insert(default_enclave.clone());
+        }
+        let extra_enclaves: Vec<String> = participating.into_iter().collect();
+        for enclave in &extra_enclaves {
+            let _ = self
+                .check_enclave_access(&req_auth, enclave, Some(&PolicyAction::CreateHand))
+                .await?;
+        }
+
+        let audit_enclave = extra_enclaves.first().cloned().unwrap_or(default_enclave);
+        let info = self
+            .phase456
+            .create_multicursor_group_with_enclaves(req, extra_enclaves)
+            .await?;
+
         self.record_audit(AuditRecord::new(
-            &default_enclave,
+            &audit_enclave,
             Some(info.leader.clone()),
             &auth.principal,
             "multicursor.group.create",
@@ -4951,15 +5372,31 @@ impl LiveChromiumBackend {
         group_id: String,
         req: MultiCursorBroadcastRequest,
     ) -> SahasraResult<MultiCursorBroadcastSummary> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let group_enclaves = self.phase456.multicursor_group_enclaves(&group_id).await?;
+        if !req_auth.allows_all_enclaves(&group_enclaves) {
+            return Err(SahasraError::PolicyDenied(format!(
+                "principal `{}` is not permitted to broadcast to multi-cursor group `{group_id}`",
+                auth.principal
+            )));
+        }
+        for enclave in &group_enclaves {
+            let _ = self
+                .check_enclave_access(&req_auth, enclave, Some(&PolicyAction::CreateHand))
+                .await?;
+        }
         let summary = self
             .phase456
             .broadcast_multicursor_with_executor(&group_id, req, Some(self))
             .await?;
 
-        let default_enclave = self.current_config_snapshot().default_enclave;
+        let audit_enclave = group_enclaves
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.current_config_snapshot().default_enclave);
         self.record_audit(AuditRecord::new(
-            &default_enclave,
+            &audit_enclave,
             Some(summary.leader.clone()),
             &auth.principal,
             "multicursor.broadcast",
@@ -5168,7 +5605,9 @@ impl LiveChromiumBackend {
         enclave: String,
         req: StartProxyRequest,
     ) -> SahasraResult<EnclaveProxyStatus> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
         let status = self.phase456.start_enclave_proxy(&enclave, req).await?;
 
         self.record_audit(AuditRecord::new(
@@ -5189,7 +5628,9 @@ impl LiveChromiumBackend {
     }
 
     async fn stop_enclave_proxy_inner(&self, enclave: String) -> SahasraResult<EnclaveProxyStatus> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
+        let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
         let status = self.phase456.stop_enclave_proxy(&enclave).await?;
 
         self.record_audit(AuditRecord::new(
@@ -5212,7 +5653,8 @@ impl LiveChromiumBackend {
         &self,
         req: ShutdownRequest,
     ) -> SahasraResult<ShutdownResponse> {
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let closed_hands = self.shutdown_and_count().await;
 
         let default_enclave = self.current_config_snapshot().default_enclave;
@@ -5241,10 +5683,11 @@ impl LiveChromiumBackend {
         hand_id: HandId,
         config: ScreencastConfig,
     ) -> SahasraResult<mpsc::Receiver<ScreencastWireFrame>> {
-        let _auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
 
-        {
+        let enclave_name = {
             let meta = entry.meta.read().await;
             if !matches!(meta.summary.state, HandState::Running | HandState::Paused) {
                 return Err(SahasraError::InvalidStateTransition {
@@ -5252,7 +5695,11 @@ impl LiveChromiumBackend {
                     to: HandState::Running,
                 });
             }
-        }
+            meta.summary.enclave.clone()
+        };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let driver = match entry.current_driver().await? {
             LiveHandDriver::Chromium(cdp) => cdp,
@@ -5293,10 +5740,12 @@ impl LiveChromiumBackend {
         req: HumanInputRequest,
     ) -> SahasraResult<HumanInputResponse> {
         let started = Instant::now();
-        let auth = self.auth_provider.authenticate(None).await?;
+        let req_auth = self.resolve_request_auth().await?;
+        let auth = &req_auth.auth;
         let validated = req.to_proto_event()?;
         let kind = req.kind_str().to_owned();
         let entry = self.get_hand_entry(&hand_id).await?;
+        let hand_id = entry.hand_id.clone();
 
         let enclave_name = {
             let meta = entry.meta.read().await;
@@ -5308,6 +5757,9 @@ impl LiveChromiumBackend {
             }
             meta.summary.enclave.clone()
         };
+        let _ = self
+            .check_enclave_access(&req_auth, &enclave_name, None)
+            .await?;
 
         let driver = entry.current_driver().await?;
 
@@ -5834,6 +6286,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn list_enclaves(&self) -> BoxFuture<'_, SahasraResult<Vec<EnclaveConfig>>> {
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
             let default_enclave = self.current_config_snapshot().default_enclave;
             let mut enclaves = self.net_guard.list_enclaves().await;
             if !enclaves
@@ -5843,27 +6296,47 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 enclaves.push(EnclaveConfig::default_for(&default_enclave));
                 enclaves.sort_by(|left, right| left.enclave.name.cmp(&right.enclave.name));
             }
+            enclaves.retain(|cfg| {
+                req_auth.allows_enclave(&cfg.enclave.name)
+                    && self
+                        .policy_hook
+                        .is_enclave_visible(req_auth.caller_source, cfg)
+            });
             Ok(enclaves)
         })
     }
 
     fn list_hands(&self, filter: HandListFilter) -> BoxFuture<'_, SahasraResult<Vec<HandSummary>>> {
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let include_hibernated = filter.include_hibernated.unwrap_or(true);
             let entries = self.snapshot_live_entries().await;
             let _ = self.refresh_entries_rss(&entries).await;
 
             let mut hands = Vec::with_capacity(entries.len());
             for entry in entries {
                 let summary = entry.meta.read().await.summary.clone();
+                if !req_auth.allows_enclave(&summary.enclave) {
+                    continue;
+                }
                 let state_ok = filter
                     .state
                     .is_none_or(|expected| summary.state == expected);
+                let hibernated_ok = include_hibernated
+                    || filter.state == Some(HandState::Hibernated)
+                    || summary.state != HandState::Hibernated;
                 let enclave_ok = filter
                     .enclave
                     .as_deref()
                     .is_none_or(|expected| summary.enclave == expected);
-                if state_ok && enclave_ok {
-                    hands.push(summary);
+                if state_ok && hibernated_ok && enclave_ok {
+                    let enclave_cfg = self.net_guard.resolve_enclave(&summary.enclave).await;
+                    if self
+                        .policy_hook
+                        .is_enclave_visible(req_auth.caller_source, &enclave_cfg)
+                    {
+                        hands.push(summary);
+                    }
                 }
             }
             Ok(hands)
@@ -5877,9 +6350,13 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     fn get_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
             let entry = self.get_hand_entry(&hand_id).await?;
             let _ = self.refresh_entries_rss(std::slice::from_ref(&entry)).await;
             let summary = entry.meta.read().await.summary.clone();
+            let _ = self
+                .check_enclave_access(&req_auth, &summary.enclave, None)
+                .await?;
             Ok(summary)
         })
     }
@@ -5988,38 +6465,142 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         &self,
         req: SwarmRunRequest,
     ) -> BoxFuture<'_, SahasraResult<SwarmRunStatus>> {
+        Box::pin(async move {
+            self.start_swarm_run_inner(req)
+                .await
+                .map(|resp| resp.status)
+        })
+    }
+
+    fn start_swarm_run_with_enclaves(
+        &self,
+        req: SwarmRunRequest,
+    ) -> BoxFuture<'_, SahasraResult<SwarmRunStatusResponse>> {
         Box::pin(self.start_swarm_run_inner(req))
     }
 
     fn list_swarm_runs(&self) -> BoxFuture<'_, SahasraResult<Vec<SwarmRunStatus>>> {
         Box::pin(async move {
-            let runs: Vec<SwarmRunStatus> = {
+            self.list_swarm_runs_with_enclaves()
+                .await
+                .map(|runs| runs.into_iter().map(|resp| resp.status).collect())
+        })
+    }
+
+    fn list_swarm_runs_with_enclaves(
+        &self,
+    ) -> BoxFuture<'_, SahasraResult<Vec<SwarmRunStatusResponse>>> {
+        Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let runs: Vec<SwarmRunStatusResponse> = {
                 let store = self.store.read().await;
-                store.swarms.values().cloned().collect()
+                store
+                    .swarms
+                    .values()
+                    .map(|status| SwarmRunStatusResponse {
+                        enclaves: store
+                            .swarm_enclaves
+                            .get(&status.swarm_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        status: status.clone(),
+                    })
+                    .collect()
             };
-            if !runs.is_empty() {
-                return Ok(runs);
-            }
-            if let Some(vault) = &self.vault {
-                return vault.list_swarm_statuses(1_000).await;
-            }
-            Ok(runs)
+            let all = if runs.is_empty() {
+                if let Some(vault) = &self.vault {
+                    vault
+                        .list_swarm_statuses(1_000)
+                        .await?
+                        .into_iter()
+                        .map(|status| SwarmRunStatusResponse {
+                            status,
+                            enclaves: Vec::new(),
+                        })
+                        .collect()
+                } else {
+                    runs
+                }
+            } else {
+                runs
+            };
+            Ok(all
+                .into_iter()
+                .filter(|run| req_auth.allows_all_enclaves(&run.enclaves))
+                .collect())
         })
     }
 
     fn get_swarm_run(&self, swarm_id: &str) -> BoxFuture<'_, SahasraResult<SwarmRunStatus>> {
         let swarm_id = swarm_id.to_owned();
         Box::pin(async move {
+            self.get_swarm_run_with_enclaves(&swarm_id)
+                .await
+                .map(|resp| resp.status)
+        })
+    }
+
+    fn get_swarm_run_with_enclaves(
+        &self,
+        swarm_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<SwarmRunStatusResponse>> {
+        let swarm_id = swarm_id.to_owned();
+        Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let found = {
+                let store = self.store.read().await;
+                store
+                    .swarms
+                    .get(&swarm_id)
+                    .map(|status| SwarmRunStatusResponse {
+                        enclaves: store
+                            .swarm_enclaves
+                            .get(&swarm_id)
+                            .cloned()
+                            .unwrap_or_default(),
+                        status: status.clone(),
+                    })
+            };
+            let resp = if let Some(resp) = found {
+                resp
+            } else if let Some(vault) = &self.vault
+                && let Some(status) = vault.get_swarm_status(&swarm_id).await?
+            {
+                SwarmRunStatusResponse {
+                    status,
+                    enclaves: Vec::new(),
+                }
+            } else {
+                return Err(SahasraError::HandNotFound(format!(
+                    "swarm run `{swarm_id}`"
+                )));
+            };
+            if !req_auth.allows_all_enclaves(&resp.enclaves) {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "principal `{}` is not permitted to access swarm run `{swarm_id}`",
+                    req_auth.auth.principal
+                )));
+            }
+            Ok(resp)
+        })
+    }
+
+    fn swarm_run_enclaves(&self, swarm_id: &str) -> BoxFuture<'_, SahasraResult<Vec<String>>> {
+        let swarm_id = swarm_id.to_owned();
+        Box::pin(async move {
             {
                 let store = self.store.read().await;
-                if let Some(status) = store.swarms.get(&swarm_id) {
-                    return Ok(status.clone());
+                if let Some(enclaves) = store.swarm_enclaves.get(&swarm_id) {
+                    return Ok(enclaves.clone());
+                }
+                if store.swarms.contains_key(&swarm_id) {
+                    return Ok(Vec::new());
                 }
             }
             if let Some(vault) = &self.vault
-                && let Some(status) = vault.get_swarm_status(&swarm_id).await?
+                && vault.get_swarm_status(&swarm_id).await?.is_some()
             {
-                return Ok(status);
+                return Ok(Vec::new());
             }
             Err(SahasraError::HandNotFound(format!(
                 "swarm run `{swarm_id}`"
@@ -6033,16 +6614,29 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn list_dag_runs(&self) -> BoxFuture<'_, SahasraResult<Vec<DagRunSummary>>> {
         Box::pin(async move {
-            let _auth = self.auth_provider.authenticate(None).await?;
-            Ok(self.phase456.list_dag_runs().await)
+            let req_auth = self.resolve_request_auth().await?;
+            Ok(self
+                .phase456
+                .list_dag_runs()
+                .await
+                .into_iter()
+                .filter(|run| req_auth.allows_all_enclaves(&run.enclaves))
+                .collect())
         })
     }
 
     fn get_dag_run(&self, run_id: &str) -> BoxFuture<'_, SahasraResult<DagRunSummary>> {
         let run_id = run_id.to_owned();
         Box::pin(async move {
-            let _auth = self.auth_provider.authenticate(None).await?;
-            self.phase456.get_dag_run(&run_id).await
+            let req_auth = self.resolve_request_auth().await?;
+            let summary = self.phase456.get_dag_run(&run_id).await?;
+            if !req_auth.allows_all_enclaves(&summary.enclaves) {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "principal `{}` is not permitted to access DAG run `{run_id}`",
+                    req_auth.auth.principal
+                )));
+            }
+            Ok(summary)
         })
     }
 
@@ -6155,6 +6749,21 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             .authorize_request(credential, permission, target_enclave)
     }
 
+    fn rbac_authorize_request_with_context(
+        &self,
+        credential: Option<&str>,
+        permission: RbacPermission,
+        target_enclaves: &[String],
+        caller_source: CallerSource,
+    ) -> SahasraResult<RequestAuthContext> {
+        self.phase7.rbac().authorize_request_with_context(
+            credential,
+            permission,
+            target_enclaves,
+            caller_source,
+        )
+    }
+
     fn list_fleet_nodes(&self) -> BoxFuture<'_, SahasraResult<FleetSnapshot>> {
         Box::pin(self.list_fleet_nodes_inner())
     }
@@ -6190,9 +6799,39 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn list_multicursor_groups(&self) -> BoxFuture<'_, SahasraResult<Vec<MultiCursorGroupInfo>>> {
         Box::pin(async move {
-            let _auth = self.auth_provider.authenticate(None).await?;
-            Ok(self.phase456.list_multicursor_groups().await)
+            let req_auth = self.resolve_request_auth().await?;
+            Ok(self
+                .phase456
+                .list_multicursor_groups_with_enclaves()
+                .await
+                .into_iter()
+                .filter(|(_, enclaves)| req_auth.allows_all_enclaves(enclaves))
+                .map(|(info, _)| info)
+                .collect())
         })
+    }
+
+    fn list_multicursor_groups_with_enclaves(
+        &self,
+    ) -> BoxFuture<'_, SahasraResult<Vec<MultiCursorGroupWithEnclaves>>> {
+        Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            Ok(self
+                .phase456
+                .list_multicursor_groups_with_enclaves()
+                .await
+                .into_iter()
+                .filter(|(_, enclaves)| req_auth.allows_all_enclaves(enclaves))
+                .collect())
+        })
+    }
+
+    fn multicursor_group_enclaves(
+        &self,
+        group_id: &str,
+    ) -> BoxFuture<'_, SahasraResult<Vec<String>>> {
+        let group_id = group_id.to_owned();
+        Box::pin(async move { self.phase456.multicursor_group_enclaves(&group_id).await })
     }
 
     fn broadcast_multicursor(
@@ -6227,7 +6866,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<EnclaveProxyStatus>> {
         let enclave = enclave.to_owned();
         Box::pin(async move {
-            let _auth = self.auth_provider.authenticate(None).await?;
+            let req_auth = self.resolve_request_auth().await?;
+            let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
             self.phase456.enclave_proxy_status(&enclave).await
         })
     }
@@ -6237,62 +6877,37 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         query: AuditQuery,
     ) -> BoxFuture<'_, SahasraResult<Vec<AuditRecord>>> {
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
             if let Some(vault) = &self.vault
                 && self.vault_owns_audit_sink
             {
-                let fetch_limit = if query.hand_id.is_none() {
-                    query.limit.unwrap_or(usize::MAX)
-                } else {
+                let needs_post_filter = req_auth.is_enclave_scoped()
+                    || query.hand_id.is_some()
+                    || query.actor.is_some()
+                    || query.action.is_some()
+                    || query.outcome.is_some()
+                    || query.since.is_some();
+                let fetch_limit = if needs_post_filter {
                     usize::MAX
+                } else {
+                    query.limit.unwrap_or(usize::MAX)
                 };
                 let mut records = vault
                     .list_audit_records(query.enclave.as_deref(), fetch_limit)
                     .await?;
                 records.reverse();
-                if let Some(expected_hand_id) = query.hand_id.as_deref() {
-                    records.retain(|rec| {
-                        rec.hand_id
-                            .as_ref()
-                            .is_some_and(|id| id.as_str() == expected_hand_id)
-                    });
-                }
-                if let Some(limit) = query.limit
-                    && records.len() > limit
-                {
-                    let drop_count = records.len() - limit;
-                    records.drain(..drop_count);
-                }
-                return Ok(records);
+                return filter_audit_records(records, &query, &req_auth);
             }
 
-            let store = self.store.read().await;
-            let mut records: Vec<AuditRecord> = store
-                .audit_log
-                .iter()
-                .filter(|rec| {
-                    query
-                        .enclave
-                        .as_deref()
-                        .is_none_or(|expected| rec.enclave == expected)
-                })
-                .filter(|rec| {
-                    query.hand_id.as_deref().is_none_or(|expected| {
-                        rec.hand_id
-                            .as_ref()
-                            .is_some_and(|id| id.as_str() == expected)
-                    })
-                })
-                .cloned()
-                .collect();
-
-            if let Some(limit) = query.limit
-                && records.len() > limit
-            {
-                let drop_count = records.len() - limit;
-                records.drain(..drop_count);
-            }
-
-            Ok(records)
+            let records: Vec<AuditRecord> = {
+                let store = self.store.read().await;
+                store
+                    .audit_chain
+                    .iter()
+                    .map(|entry| entry.record.clone())
+                    .collect()
+            };
+            filter_audit_records(records, &query, &req_auth)
         })
     }
 
@@ -6339,9 +6954,31 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         let enclave = enclave.to_owned();
         let url = url.to_owned();
         Box::pin(async move {
-            let auth = self.auth_provider.authenticate(None).await?;
-            self.enforce_network_url(&enclave, &url, hand_id, &auth.principal)
+            let req_auth = self.resolve_request_auth().await?;
+            let _ = self
+                .check_enclave_access(
+                    &req_auth,
+                    &enclave,
+                    Some(&PolicyAction::Navigate { url: url.clone() }),
+                )
+                .await?;
+            self.enforce_network_url(&enclave, &url, hand_id, &req_auth.auth.principal)
                 .await
+        })
+    }
+
+    fn check_enclave_policy(
+        &self,
+        enclave: &str,
+        action: PolicyAction,
+    ) -> BoxFuture<'_, SahasraResult<()>> {
+        let enclave = enclave.to_owned();
+        Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let _ = self
+                .check_enclave_access(&req_auth, &enclave, Some(&action))
+                .await?;
+            Ok(())
         })
     }
 
@@ -6352,17 +6989,15 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<usize>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let entry = self.get_hand_entry(&hand_id).await?;
+            let enclave_name = entry.meta.read().await.summary.enclave.clone();
+            let _ = self
+                .check_enclave_access(&req_auth, &enclave_name, None)
+                .await?;
             if cookies.is_empty() {
                 return Ok(0);
             }
-            let entry = {
-                let store = self.store.read().await;
-                store
-                    .hands
-                    .get(&hand_id)
-                    .cloned()
-                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
-            };
             let runtime = entry.runtime.read().await;
             let injected = match runtime.as_ref().map(LiveBrowserRuntime::driver) {
                 Some(LiveHandDriver::Chromium(driver)) => {
@@ -6415,26 +7050,27 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
-            let entry = {
-                let store = self.store.read().await;
-                store
-                    .hands
-                    .get(&hand_id)
-                    .cloned()
-                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
-            };
-            let fallback_url = {
+            let req_auth = self.resolve_request_auth().await?;
+            let entry = self.get_hand_entry(&hand_id).await?;
+            let canonical_id = entry.hand_id.clone();
+            let (enclave_name, fallback_url) = {
                 let meta = entry.meta.read().await;
-                meta.summary
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| "about:blank".to_owned())
+                (
+                    meta.summary.enclave.clone(),
+                    meta.summary
+                        .url
+                        .clone()
+                        .unwrap_or_else(|| "about:blank".to_owned()),
+                )
             };
+            let _ = self
+                .check_enclave_access(&req_auth, &enclave_name, None)
+                .await?;
             let runtime = entry.runtime.read().await;
             if let Some(rt) = runtime.as_ref() {
                 let driver = rt.driver();
                 let storage =
-                    export_storage_best_effort(&hand_id, Some(&driver), &fallback_url).await;
+                    export_storage_best_effort(&canonical_id, Some(&driver), &fallback_url).await;
                 if !storage.cookies.is_empty() {
                     return Ok(storage.cookies);
                 }
@@ -6454,6 +7090,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<Vec<CookieRecord>>> {
         let enclave = enclave.to_owned();
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
+            let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
             let mut merged: Vec<CookieRecord> = if let Some(vault) = &self.vault {
                 load_vault_enclave_cookies(vault, &enclave).await
             } else {
@@ -6489,11 +7127,15 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<usize>> {
         let enclave = enclave.to_owned();
         Box::pin(async move {
+            let req_auth = self.resolve_request_auth().await?;
             let target_enclave = if enclave.trim().is_empty() {
                 self.current_config_snapshot().default_enclave
             } else {
                 enclave
             };
+            let _ = self
+                .check_enclave_access(&req_auth, &target_enclave, None)
+                .await?;
             let saved_count = cookies.len();
             let merged_snapshot = {
                 let mut store = self.store.write().await;
@@ -6518,33 +7160,29 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
-            let auth = self.auth_provider.authenticate(None).await?;
-            let entry = {
-                let store = self.store.read().await;
-                store
-                    .hands
-                    .get(&hand_id)
-                    .cloned()
-                    .ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))?
-            };
+            let req_auth = self.resolve_request_auth().await?;
+            let auth = &req_auth.auth;
+            let entry = self.get_hand_entry(&hand_id).await?;
+            let canonical_id = entry.hand_id.clone();
             let enclave = entry.meta.read().await.summary.enclave.clone();
+            let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
             let driver = match entry.current_driver().await? {
                 LiveHandDriver::Chromium(driver) => driver,
                 LiveHandDriver::NativeEco(_) | LiveHandDriver::ExternalEco(_) => {
                     return Err(SahasraError::ProtocolError(format!(
-                        "hand `{hand_id}` is running in Eco mode; script recording requires a live Full Chromium Hand with CDP Network support"
+                        "hand `{canonical_id}` is running in Eco mode; script recording requires a live Full Chromium Hand with CDP Network support"
                     )));
                 }
                 #[cfg(test)]
                 LiveHandDriver::Stub(_) => {
                     return Err(SahasraError::ProtocolError(format!(
-                        "hand `{hand_id}` uses a test stub driver without CDP Network support"
+                        "hand `{canonical_id}` uses a test stub driver without CDP Network support"
                     )));
                 }
             };
 
             let session =
-                LiveCdpRecorderSession::start(hand_id.clone(), enclave.clone(), driver, req)
+                LiveCdpRecorderSession::start(canonical_id.clone(), enclave.clone(), driver, req)
                     .await?;
             let status = session.status().await;
 
@@ -6552,14 +7190,14 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 .recordings
                 .lock()
                 .await
-                .insert(hand_id.clone(), session)
+                .insert(canonical_id.clone(), session)
             {
                 prev.abort();
             }
 
             self.record_audit(AuditRecord::new(
                 &enclave,
-                Some(hand_id),
+                Some(canonical_id),
                 &auth.principal,
                 "hand.record.start",
                 "ok",
@@ -6581,17 +7219,16 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<ScriptRecordingStatus>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
-            {
-                let store = self.store.read().await;
-                if !store.hands.contains_key(&hand_id) {
-                    return Err(SahasraError::HandNotFound(hand_id.to_string()));
-                }
-            }
+            let req_auth = self.resolve_request_auth().await?;
+            let entry = self.get_hand_entry(&hand_id).await?;
+            let canonical_id = entry.hand_id.clone();
+            let enclave = entry.meta.read().await.summary.enclave.clone();
+            let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
             let recordings = self.recordings.lock().await;
-            if let Some(session) = recordings.get(&hand_id) {
+            if let Some(session) = recordings.get(&canonical_id) {
                 Ok(session.status().await)
             } else {
-                Ok(ScriptRecordingStatus::idle(hand_id))
+                Ok(ScriptRecordingStatus::idle(canonical_id))
             }
         })
     }
@@ -6602,15 +7239,14 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<StoppedRecordingCapture>> {
         let hand_id = hand_id.clone();
         Box::pin(async move {
-            {
-                let store = self.store.read().await;
-                if !store.hands.contains_key(&hand_id) {
-                    return Err(SahasraError::HandNotFound(hand_id.to_string()));
-                }
-            }
-            let Some(session) = self.recordings.lock().await.remove(&hand_id) else {
+            let req_auth = self.resolve_request_auth().await?;
+            let entry = self.get_hand_entry(&hand_id).await?;
+            let canonical_id = entry.hand_id.clone();
+            let enclave = entry.meta.read().await.summary.enclave.clone();
+            let _ = self.check_enclave_access(&req_auth, &enclave, None).await?;
+            let Some(session) = self.recordings.lock().await.remove(&canonical_id) else {
                 return Err(SahasraError::InvalidConfig(format!(
-                    "hand `{hand_id}` is not currently recording"
+                    "hand `{canonical_id}` is not currently recording"
                 )));
             };
             Ok(session.stop().await)
@@ -6623,7 +7259,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         enclaves: Vec<EnclaveConfig>,
     ) -> BoxFuture<'_, SahasraResult<usize>> {
         Box::pin(async move {
-            let auth = self.auth_provider.authenticate(None).await?;
+            let req_auth = self.resolve_request_auth().await?;
+            let auth = &req_auth.auth;
             config.validate()?;
             for enclave in &enclaves {
                 enclave.validate()?;
@@ -6668,7 +7305,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         metadata: serde_json::Value,
     ) -> BoxFuture<'_, SahasraResult<()>> {
         Box::pin(async move {
-            let auth = self.auth_provider.authenticate(None).await?;
+            let req_auth = self.resolve_request_auth().await?;
+            let auth = &req_auth.auth;
             let target_enclave = if enclave.trim().is_empty() {
                 self.current_config_snapshot().default_enclave
             } else {
@@ -8559,11 +9197,7 @@ fn parse_ps_process_tree_rss_mib(ps_output: &str, root_pids: &[u32]) -> HashMap<
 
 fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<ValidatedCreateHand> {
     let name = req.name.trim();
-    if name.is_empty() {
-        return Err(SahasraError::InvalidConfig(
-            "hand name must not be empty".to_owned(),
-        ));
-    }
+    validate_hand_name(name)?;
     EnclaveConfig::default_for(&req.enclave).validate()?;
 
     let url = if let Some(raw) = req.url {
@@ -8608,6 +9242,11 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                 return Err(SahasraError::InvalidConfig(
                     "navigate action requires a non-empty url".to_owned(),
                 ));
+            }
+            ActKind::WaitMs { ms } if *ms > MAX_WAIT_ACTION_MS => {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "wait_ms duration ({ms} ms) exceeds maximum allowed ({MAX_WAIT_ACTION_MS} ms)"
+                )));
             }
             ActKind::Key { key } if key.trim().is_empty() => {
                 return Err(SahasraError::InvalidConfig(
@@ -11120,8 +11759,16 @@ while True:
 
         // 1. Direct verification of execute_act_batch propagation.
         let batch_driver = LiveHandDriver::Stub(Arc::clone(&stub));
+        let batch_cancel = CancellationToken::new();
         let (batch_applied, _batch_rev, batch_evals) = backend
-            .execute_act_batch(&batch_driver, &hand_id, "local-user", &actions, 1)
+            .execute_act_batch(
+                &batch_driver,
+                &hand_id,
+                "local-user",
+                &actions,
+                1,
+                &batch_cancel,
+            )
             .await?;
         assert_eq!(batch_applied, 5);
         assert_eq!(
@@ -11139,6 +11786,7 @@ while True:
             hand_id: hand_id.clone(),
             runtime: RwLock::new(Some(LiveBrowserRuntime::Stub { driver: stub })),
             op_lock: TokioMutex::new(()),
+            cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
@@ -11620,6 +12268,7 @@ while True:
                 driver: Arc::clone(stub) as Arc<dyn BrowserDriver>,
             })),
             op_lock: TokioMutex::new(()),
+            cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
@@ -12057,6 +12706,432 @@ while True:
                 files: vec!["/tmp/invoice.pdf".to_owned()],
             })
         );
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[derive(Debug)]
+    struct SlowBlockingBrowserDriver {
+        entered: Arc<tokio::sync::Notify>,
+        delay: Duration,
+    }
+
+    impl BrowserDriver for SlowBlockingBrowserDriver {
+        fn capabilities(&self) -> DriverCapabilities {
+            DriverCapabilities::chromium()
+        }
+
+        fn navigate<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            url: &'life1 str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<NavigationResult>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            let target = url.to_owned();
+            let entered = Arc::clone(&self.entered);
+            let delay = self.delay;
+            Box::pin(async move {
+                entered.notify_waiters();
+                tokio::time::sleep(delay).await;
+                Ok(NavigationResult {
+                    url: target,
+                    title: "Slow".to_owned(),
+                    ..NavigationResult::default()
+                })
+            })
+        }
+
+        fn current_url<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok("https://example.com/slow".to_owned()) })
+        }
+
+        fn title<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<String>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok("Slow".to_owned()) })
+        }
+
+        fn snapshot<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            _req: &'life2 SnapshotRequest,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<SnapshotResponse>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let hand_id = hand_id.clone();
+            Box::pin(async move {
+                Ok(SnapshotResponse {
+                    hand_id,
+                    mode: sahasra_core::SnapshotMode::Full,
+                    rev: 1,
+                    changed: false,
+                    url: "https://example.com/slow".to_owned(),
+                    title: "Slow".to_owned(),
+                    nodes: Vec::new(),
+                    removed_handles: Vec::new(),
+                    text: String::new(),
+                })
+            })
+        }
+
+        fn act<'life0, 'life1, 'life2, 'async_trait>(
+            &'life0 self,
+            hand_id: &'life1 HandId,
+            req: &'life2 ActRequest,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<ActResponse>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            'life2: 'async_trait,
+            Self: 'async_trait,
+        {
+            let hand_id = hand_id.clone();
+            let applied = req.actions.len();
+            let entered = Arc::clone(&self.entered);
+            let delay = self.delay;
+            Box::pin(async move {
+                entered.notify_waiters();
+                tokio::time::sleep(delay).await;
+                Ok(ActResponse {
+                    hand_id,
+                    applied,
+                    url: "https://example.com/slow".to_owned(),
+                    snapshot_rev: 2,
+                    eval_results: Vec::new(),
+                })
+            })
+        }
+
+        fn export_storage<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = SahasraResult<StorageSnapshot>>
+                    + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(StorageSnapshot::default()) })
+        }
+
+        fn import_storage<'life0, 'life1, 'async_trait>(
+            &'life0 self,
+            _snapshot: &'life1 StorageSnapshot,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            'life1: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn start_screencast<'life0, 'async_trait>(
+            &'life0 self,
+            _cfg: ScreencastConfig,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = SahasraResult<broadcast::Receiver<ScreencastFrameData>>,
+                    > + Send
+                    + 'async_trait,
+            >,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async {
+                Err(SahasraError::PolicyDenied(
+                    "slow stub does not support screencast".to_owned(),
+                ))
+            })
+        }
+
+        fn stop_screencast<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_pointer_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: PointerInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn dispatch_key_input<'life0, 'async_trait>(
+            &'life0 self,
+            _event: KeyInputEvent,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'life0, 'async_trait>(
+            &'life0 self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = SahasraResult<()>> + Send + 'async_trait>,
+        >
+        where
+            'life0: 'async_trait,
+            Self: 'async_trait,
+        {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn live_backend_name_based_lifecycle_canonicalizes_hand_id_and_deletes() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-name-life.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"));
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let hand_id = HandId::new("h1");
+        let _entry = insert_stub_devtools_hand(&backend, &hand_id, "alpha-live", &stub).await;
+
+        let by_name = HandId::new("alpha-live");
+
+        // Takeover by name must return canonical hand_id (`h1`), not raw name (`alpha-live`).
+        let takeover = backend
+            .takeover(&by_name, TakeoverRequest::default())
+            .await?;
+        assert_eq!(takeover.hand_id, hand_id);
+        assert_eq!(takeover.state, HandState::Paused);
+
+        // Resume from Paused by name must return canonical hand_id.
+        let resumed = backend.resume(&by_name, ResumeRequest::default()).await?;
+        assert_eq!(resumed.hand_id, hand_id);
+        assert_eq!(resumed.state, HandState::Running);
+
+        // Hibernate by name must return canonical hand_id.
+        let hib = backend
+            .hibernate_hand(&by_name, HibernateRequest::default())
+            .await?;
+        assert_eq!(hib.hand_id, hand_id);
+        assert_eq!(hib.state, HandState::Hibernated);
+
+        // Delete (close) by name must resolve cleanly and return canonical hand_id.
+        let deleted = backend.delete_hand(&by_name).await?;
+        assert_eq!(deleted.hand_id, hand_id);
+        assert_eq!(deleted.state, HandState::Closed);
+        let Err(err) = backend.get_hand(&hand_id).await else {
+            return Err("expected HandNotFound after deleting hand by name".into());
+        };
+        assert_eq!(err.code(), ErrorCode::HandNotFound);
+
+        // Also verify delete-by-name directly from Running state.
+        let hand_id_2 = HandId::new("h2");
+        let _entry2 = insert_stub_devtools_hand(&backend, &hand_id_2, "beta-live", &stub).await;
+        let deleted2 = backend.delete_hand(&HandId::new("beta-live")).await?;
+        assert_eq!(deleted2.hand_id, hand_id_2);
+        assert_eq!(deleted2.state, HandState::Closed);
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_backend_delete_hand_cancels_in_flight_wait_and_slow_operations_promptly()
+    -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = Arc::new(
+            LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-cancel-delete.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves")),
+        );
+
+        // Case 1: Long ActKind::WaitMs (20s) cancelled promptly by delete_hand-by-name.
+        let stub = Arc::new(StubDevToolsBrowserDriver::new());
+        let h1 = HandId::new("h1");
+        let _e1 = insert_stub_devtools_hand(&backend, &h1, "slow-wait-hand", &stub).await;
+
+        // Verify WaitMs > 30_000ms is rejected with InvalidConfig instead of silently truncated.
+        let Err(wait_err) = backend
+            .act(
+                &h1,
+                ActRequest {
+                    actions: vec![ActKind::WaitMs { ms: 30_001 }],
+                },
+            )
+            .await
+        else {
+            return Err("expected InvalidConfig for WaitMs > 30_000".into());
+        };
+        assert_eq!(wait_err.code(), ErrorCode::InvalidConfig);
+
+        let backend_wait = Arc::clone(&backend);
+        let h1_clone = h1.clone();
+        let wait_task = tokio::spawn(async move {
+            backend_wait
+                .act(
+                    &h1_clone,
+                    ActRequest {
+                        actions: vec![ActKind::WaitMs { ms: 20_000 }],
+                    },
+                )
+                .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let started = Instant::now();
+        let closed = backend.delete_hand(&HandId::new("slow-wait-hand")).await?;
+        let elapsed = started.elapsed();
+        assert_eq!(closed.hand_id, h1);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "delete_hand should cancel in-flight WaitMs promptly, took {elapsed:?}"
+        );
+        let wait_outcome = wait_task.await?;
+        let Err(cancel_err) = wait_outcome else {
+            return Err("expected cancelled WaitMs act to fail with HandNotFound".into());
+        };
+        assert_eq!(cancel_err.code(), ErrorCode::HandNotFound);
+
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_backend_delete_hand_cancels_in_flight_wait_for_text_promptly() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let backend = Arc::new(
+            LiveChromiumBackend::new(GlobalConfig::default(), "/tmp/live-cancel-text.sock")
+                .with_enclaves_dir(tmp.path().join("enclaves")),
+        );
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let slow_driver: Arc<dyn BrowserDriver> = Arc::new(SlowBlockingBrowserDriver {
+            entered: Arc::clone(&entered),
+            delay: Duration::from_secs(20),
+        });
+        let h2 = HandId::new("h2");
+        let now = Utc::now();
+        let entry2 = Arc::new(LiveHandEntry {
+            hand_id: h2.clone(),
+            runtime: RwLock::new(Some(LiveBrowserRuntime::Stub {
+                driver: slow_driver,
+            })),
+            op_lock: TokioMutex::new(()),
+            cancel: CancellationToken::new(),
+            meta: RwLock::new(LiveHandMeta {
+                summary: HandSummary {
+                    hand_id: h2.clone(),
+                    name: "slow-text-hand".to_owned(),
+                    enclave: "default".to_owned(),
+                    kind: HandKind::Browser,
+                    engine_mode: EngineMode::Full,
+                    engine: BrowserEngine::Chromium,
+                    interaction_mode: InteractionMode::Headless,
+                    state: HandState::Running,
+                    url: Some("https://example.com/slow".to_owned()),
+                    title: Some("Slow".to_owned()),
+                    rss_mb: 32,
+                    pid: None,
+                    snapshot_rev: 1,
+                    created_at: now,
+                    updated_at: now,
+                },
+                agent_queue_frozen: false,
+                previous_interaction_mode: InteractionMode::Headless,
+                takeover_token: None,
+                human_note: None,
+                hibernated_checkpoint: None,
+            }),
+        });
+        backend.store.write().await.hands.insert(h2.clone(), entry2);
+
+        let notified = entered.notified();
+        let backend_act = Arc::clone(&backend);
+        let h2_clone = h2.clone();
+        let slow_task = tokio::spawn(async move {
+            backend_act
+                .act(
+                    &h2_clone,
+                    ActRequest {
+                        actions: vec![ActKind::WaitForText {
+                            text: "never-appears".to_owned(),
+                            absent: false,
+                            timeout_ms: 20_000,
+                        }],
+                    },
+                )
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), notified).await?;
+        let started2 = Instant::now();
+        let closed2 = backend.delete_hand(&HandId::new("slow-text-hand")).await?;
+        let elapsed2 = started2.elapsed();
+        assert_eq!(closed2.hand_id, h2);
+        assert!(
+            elapsed2 < Duration::from_secs(2),
+            "delete_hand should cancel in-flight WaitForText promptly, took {elapsed2:?}"
+        );
+        let slow_outcome = slow_task.await?;
+        let Err(cancel_err2) = slow_outcome else {
+            return Err("expected cancelled WaitForText act to fail with HandNotFound".into());
+        };
+        assert_eq!(cancel_err2.code(), ErrorCode::HandNotFound);
 
         backend.shutdown().await;
         Ok(())

@@ -562,6 +562,29 @@ impl BearerTokenAuthProvider {
         found
     }
 
+    /// Atomically checks authorization with `authorize` against the matching token (if any) and
+    /// marks it revoked under the write lock. Returns `Ok(false)` when no matching token exists.
+    pub fn revoke_token_if<F>(&self, token_id: &str, authorize: F) -> Result<bool, SahasraError>
+    where
+        F: Fn(&ApiTokenRecord) -> Result<(), SahasraError>,
+    {
+        let mut tokens = self.write_tokens();
+        let mut matched_indices = Vec::new();
+        for (idx, record) in tokens.iter().enumerate() {
+            if record.token_id == token_id {
+                authorize(record)?;
+                matched_indices.push(idx);
+            }
+        }
+        if matched_indices.is_empty() {
+            return Ok(false);
+        }
+        for idx in matched_indices {
+            tokens[idx].revoked = true;
+        }
+        Ok(true)
+    }
+
     /// Returns a cloned snapshot of all registered [`ApiTokenRecord`] entries.
     pub fn list_tokens(&self) -> Vec<ApiTokenRecord> {
         self.read_tokens().clone()

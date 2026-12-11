@@ -3,18 +3,18 @@
 //! - [`NetPolicyGuard`] (`sahasra-net` L1/L2 enclave network policy evaluation & metadata audit)
 //! - [`DaemonHandTaskExecutor`] & [`SwarmRunnerBridge`] (`sahasra-swarm` bounded-concurrency scheduler)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError, RwLock as StdRwLock};
 use std::time::Duration;
 
 use sahasra_core::{
     ActKind, ApiTokenRecord, AuditRecord, AuditSink, AuthContext, AuthProvider, CallerSource,
     CloudNodeSpec, DaemonEvent, Edition, EnclaveConfig, EntitlementGate, HandId, HandSummary,
-    PolicyAction, PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult, SwarmRunRequest,
-    SwarmRunStatus,
+    PolicyAction, PolicyDecision, PolicyEnforcementHook, RoutingMode, SahasraError, SahasraResult,
+    SwarmRunRequest, SwarmRunStatus,
 };
 use sahasra_net::{
     EnvProxyConfig, NetworkAuditEvent, NetworkAuditLog, NetworkDecision, NetworkPolicyEvaluator,
@@ -23,7 +23,7 @@ use sahasra_swarm::{
     BoxFuture, HandTaskExecutor, HandTaskInput, HandTaskOutput, SwarmError, SwarmResult,
     SwarmScheduler, SwarmSchedulerConfig,
 };
-use sahasra_vault::{SessionCheckpoint, SqliteAuditSink, VaultStore};
+use sahasra_vault::{SessionCheckpoint, SignedAuditEntry, SqliteAuditSink, VaultStore};
 use tokio::sync::{RwLock, broadcast};
 
 const NETWORK_AUDIT_METHOD: &str = "NAVIGATE";
@@ -149,6 +149,11 @@ impl VaultPersistence {
         limit: usize,
     ) -> SahasraResult<Vec<AuditRecord>> {
         self.store.list_audit_records(enclave, limit).await
+    }
+
+    /// Loads all persisted [`SignedAuditEntry`] records ordered by persisted hash-chain sequence.
+    pub async fn list_signed_audit_entries(&self) -> SahasraResult<Vec<SignedAuditEntry>> {
+        self.store.list_signed_audit_entries().await
     }
 
     /// Inserts or updates a hashed RBAC [`ApiTokenRecord`] (never stores plaintext secrets).
@@ -561,6 +566,9 @@ fn parse_nonzero_port(raw: &str) -> Option<u16> {
 // 3. Swarm Scheduler Bridge & Daemon Hand Task Executor
 // -----------------------------------------------------------------------------
 
+type CallerScopeKey = (String, String);
+type CallerScopeEntry = (u64, AuthContext, CallerSource);
+
 /// [`HandTaskExecutor`] implementation wiring `sahasra-swarm` task execution through
 /// `sahasrad`'s authentication, [`PolicyEnforcementHook`], [`NetPolicyGuard`], and [`AuditSink`].
 pub struct DaemonHandTaskExecutor {
@@ -569,6 +577,8 @@ pub struct DaemonHandTaskExecutor {
     auth_provider: Arc<dyn AuthProvider>,
     audit_sink: Arc<dyn AuditSink>,
     next_hand_seq: AtomicU64,
+    next_scope_seq: AtomicU64,
+    caller_scopes: StdRwLock<HashMap<CallerScopeKey, Vec<CallerScopeEntry>>>,
 }
 
 impl fmt::Debug for DaemonHandTaskExecutor {
@@ -577,6 +587,30 @@ impl fmt::Debug for DaemonHandTaskExecutor {
             .field("net_guard", &self.net_guard)
             .field("next_hand_seq", &self.next_hand_seq.load(Ordering::Relaxed))
             .finish_non_exhaustive()
+    }
+}
+
+struct SwarmCallerScopeGuard {
+    executor: Arc<DaemonHandTaskExecutor>,
+    scope_id: u64,
+    keys: Vec<CallerScopeKey>,
+}
+
+impl Drop for SwarmCallerScopeGuard {
+    fn drop(&mut self) {
+        let mut scopes = self
+            .executor
+            .caller_scopes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for key in &self.keys {
+            if let Some(entries) = scopes.get_mut(key) {
+                entries.retain(|(id, _, _)| *id != self.scope_id);
+                if entries.is_empty() {
+                    scopes.remove(key);
+                }
+            }
+        }
     }
 }
 
@@ -594,27 +628,109 @@ impl DaemonHandTaskExecutor {
             auth_provider,
             audit_sink,
             next_hand_seq: AtomicU64::new(0),
+            next_scope_seq: AtomicU64::new(0),
+            caller_scopes: StdRwLock::new(HashMap::new()),
+        }
+    }
+
+    fn register_caller_scope(
+        self: &Arc<Self>,
+        req: &SwarmRunRequest,
+        auth: &AuthContext,
+        caller_source: CallerSource,
+    ) -> SwarmCallerScopeGuard {
+        let scope_id = self
+            .next_scope_seq
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        let default_enclave = req.enclave.trim();
+        let default_enclave = if default_enclave.is_empty() {
+            "default"
+        } else {
+            default_enclave
+        };
+        let mut keys = Vec::with_capacity(req.tasks.len());
+        let mut scopes = self
+            .caller_scopes
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        for task in &req.tasks {
+            let enclave = task
+                .enclave
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(default_enclave)
+                .to_owned();
+            let key = (task.id.clone(), enclave);
+            scopes
+                .entry(key.clone())
+                .or_default()
+                .push((scope_id, auth.clone(), caller_source));
+            keys.push(key);
+        }
+        SwarmCallerScopeGuard {
+            executor: Arc::clone(self),
+            scope_id,
+            keys,
+        }
+    }
+
+    fn lookup_caller_scope(
+        &self,
+        task_id: &str,
+        enclave: &str,
+    ) -> Option<(AuthContext, CallerSource)> {
+        let scopes = self
+            .caller_scopes
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        scopes
+            .get(&(task_id.to_owned(), enclave.to_owned()))
+            .and_then(|entries| entries.last())
+            .map(|(_, auth, source)| (auth.clone(), *source))
+    }
+
+    async fn enforce_policy(
+        &self,
+        auth: &AuthContext,
+        caller_source: CallerSource,
+        enclave_cfg: &EnclaveConfig,
+        action: &PolicyAction,
+    ) -> SwarmResult<()> {
+        match self
+            .policy_hook
+            .enforce(auth, caller_source, enclave_cfg, action)
+            .await
+            .map_err(SwarmError::Core)?
+        {
+            PolicyDecision::Allow => Ok(()),
+            PolicyDecision::Deny { reason } | PolicyDecision::RequireApproval { reason } => {
+                Err(SwarmError::Core(SahasraError::PolicyDenied(reason)))
+            }
         }
     }
 
     async fn execute_inner(&self, input: HandTaskInput) -> SwarmResult<HandTaskOutput> {
-        let auth = self
-            .auth_provider
-            .authenticate(None)
-            .await
-            .map_err(SwarmError::Core)?;
+        let (auth, caller_source) = match self.lookup_caller_scope(&input.task_id, &input.enclave) {
+            Some(scoped) => scoped,
+            None => (
+                self.auth_provider
+                    .authenticate(None)
+                    .await
+                    .map_err(SwarmError::Core)?,
+                CallerSource::HumanLocal,
+            ),
+        };
         let enclave_cfg = self.net_guard.resolve_enclave(&input.enclave).await;
 
-        let _ = self
-            .policy_hook
-            .enforce(
-                &auth,
-                CallerSource::HumanLocal,
-                &enclave_cfg,
-                &PolicyAction::CreateHand,
-            )
-            .await
-            .map_err(SwarmError::Core)?;
+        self.enforce_policy(
+            &auth,
+            caller_source,
+            &enclave_cfg,
+            &PolicyAction::CreateHand,
+        )
+        .await?;
 
         let seq = self
             .next_hand_seq
@@ -623,6 +739,7 @@ impl DaemonHandTaskExecutor {
         let hand_id = HandId::new(format!("sw-h{seq}"));
         let ctx = TaskExecContext {
             auth: &auth,
+            caller_source,
             enclave_cfg: &enclave_cfg,
             enclave: &input.enclave,
             hand_id: &hand_id,
@@ -654,18 +771,15 @@ impl DaemonHandTaskExecutor {
     }
 
     async fn enforce_navigation(&self, ctx: &TaskExecContext<'_>, url: &str) -> SwarmResult<()> {
-        let _ = self
-            .policy_hook
-            .enforce(
-                ctx.auth,
-                CallerSource::HumanLocal,
-                ctx.enclave_cfg,
-                &PolicyAction::Navigate {
-                    url: url.to_owned(),
-                },
-            )
-            .await
-            .map_err(SwarmError::Core)?;
+        self.enforce_policy(
+            ctx.auth,
+            ctx.caller_source,
+            ctx.enclave_cfg,
+            &PolicyAction::Navigate {
+                url: url.to_owned(),
+            },
+        )
+        .await?;
 
         match self
             .net_guard
@@ -704,20 +818,16 @@ impl DaemonHandTaskExecutor {
         action_name: &str,
         current_url: &str,
     ) -> SwarmResult<()> {
-        let _ = self
-            .policy_hook
-            .enforce(
-                ctx.auth,
-                CallerSource::HumanLocal,
-                ctx.enclave_cfg,
-                &PolicyAction::ExecuteAction {
-                    action_name: action_name.to_owned(),
-                    url: Some(current_url.to_owned()),
-                },
-            )
-            .await
-            .map_err(SwarmError::Core)?;
-        Ok(())
+        self.enforce_policy(
+            ctx.auth,
+            ctx.caller_source,
+            ctx.enclave_cfg,
+            &PolicyAction::ExecuteAction {
+                action_name: action_name.to_owned(),
+                url: Some(current_url.to_owned()),
+            },
+        )
+        .await
     }
 
     async fn apply_action(
@@ -833,6 +943,7 @@ impl HandTaskExecutor for DaemonHandTaskExecutor {
 
 struct TaskExecContext<'a> {
     auth: &'a AuthContext,
+    caller_source: CallerSource,
     enclave_cfg: &'a EnclaveConfig,
     enclave: &'a str,
     hand_id: &'a HandId,
@@ -842,6 +953,7 @@ struct TaskExecContext<'a> {
 #[derive(Debug, Clone)]
 pub struct SwarmRunnerBridge {
     scheduler: SwarmScheduler,
+    executor: Arc<DaemonHandTaskExecutor>,
 }
 
 impl SwarmRunnerBridge {
@@ -856,19 +968,38 @@ impl SwarmRunnerBridge {
         auth_provider: Arc<dyn AuthProvider>,
         audit_sink: Arc<dyn AuditSink>,
     ) -> Self {
-        let executor: Arc<dyn HandTaskExecutor> = Arc::new(DaemonHandTaskExecutor::new(
+        let executor = Arc::new(DaemonHandTaskExecutor::new(
             policy_hook,
             net_guard,
             auth_provider,
             audit_sink,
         ));
+        let dyn_executor: Arc<dyn HandTaskExecutor> =
+            Arc::clone(&executor) as Arc<dyn HandTaskExecutor>;
         let scheduler =
-            SwarmScheduler::with_event_sender(executor, entitlement_gate, config, event_tx);
-        Self { scheduler }
+            SwarmScheduler::with_event_sender(dyn_executor, entitlement_gate, config, event_tx);
+        Self {
+            scheduler,
+            executor,
+        }
     }
 
     /// Executes a [`SwarmRunRequest`] to completion via [`SwarmScheduler`].
     pub async fn run(&self, req: SwarmRunRequest) -> SahasraResult<SwarmRunStatus> {
+        self.scheduler.run(req).await.map_err(map_swarm_error)
+    }
+
+    /// Executes a [`SwarmRunRequest`] under the authenticated caller's [`AuthContext`] and
+    /// [`CallerSource`], propagating both into spawned swarm task policy checks and audit logs.
+    pub async fn run_with_caller(
+        &self,
+        req: SwarmRunRequest,
+        auth: AuthContext,
+        caller_source: CallerSource,
+    ) -> SahasraResult<SwarmRunStatus> {
+        let _guard = self
+            .executor
+            .register_caller_scope(&req, &auth, caller_source);
         self.scheduler.run(req).await.map_err(map_swarm_error)
     }
 

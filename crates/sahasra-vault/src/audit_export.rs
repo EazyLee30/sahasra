@@ -285,6 +285,20 @@ pub fn redact_audit_metadata(value: &Value) -> Value {
     }
 }
 
+/// Redacts `record.metadata` and constructs a single chained [`SignedAuditEntry`] at `sequence`
+/// linked to `prev_hash`.
+pub fn sign_audit_entry(sequence: u64, prev_hash: &str, record: &AuditRecord) -> SignedAuditEntry {
+    let mut sanitized = record.clone();
+    sanitized.metadata = redact_audit_metadata(&record.metadata);
+    let entry_hash = compute_entry_hash(sequence, prev_hash, &sanitized);
+    SignedAuditEntry {
+        sequence,
+        prev_hash: prev_hash.to_owned(),
+        entry_hash,
+        record: sanitized,
+    }
+}
+
 /// Builds a tamper-evident SHA-256 hash chain from chronologically ordered `records`.
 ///
 /// Each record's `metadata` is passed through [`redact_audit_metadata`] before hashing so that
@@ -296,17 +310,9 @@ pub fn build_hash_chain(records: &[AuditRecord]) -> Vec<SignedAuditEntry> {
 
     for (idx, record) in records.iter().enumerate() {
         let sequence = u64::try_from(idx).unwrap_or(u64::MAX);
-        let mut sanitized = record.clone();
-        sanitized.metadata = redact_audit_metadata(&record.metadata);
-
-        let entry_hash = compute_entry_hash(sequence, &prev_hash, &sanitized);
-        entries.push(SignedAuditEntry {
-            sequence,
-            prev_hash,
-            entry_hash: entry_hash.clone(),
-            record: sanitized,
-        });
-        prev_hash = entry_hash;
+        let signed = sign_audit_entry(sequence, &prev_hash, record);
+        prev_hash.clone_from(&signed.entry_hash);
+        entries.push(signed);
     }
 
     entries
@@ -322,6 +328,21 @@ pub fn summarize_hash_chain(entries: &[SignedAuditEntry]) -> AuditChainSummary {
 ///
 /// An empty slice is treated as valid (`valid: true`, `checked_entries: 0`, `head_hash: None`).
 pub fn verify_hash_chain(entries: &[SignedAuditEntry]) -> ChainVerificationReport {
+    verify_hash_chain_segment(entries, true)
+}
+
+/// Verifies a contiguous [`SignedAuditEntry`] chain slice.
+///
+/// When `require_genesis` is `true` (the default for [`verify_hash_chain`]), entry `0` must have
+/// `sequence == 0` and `prev_hash == GENESIS_PREV_HASH`. When `require_genesis` is `false`
+/// (e.g. a bounded in-memory ring buffer whose earliest entries were evicted), entry `0` may begin
+/// at any `sequence >= 0` (still enforcing [`GENESIS_PREV_HASH`] if `sequence == 0`), and every
+/// subsequent entry must have consecutive sequence numbers, matching `prev_hash`, and valid
+/// recomputed `entry_hash`.
+pub fn verify_hash_chain_segment(
+    entries: &[SignedAuditEntry],
+    require_genesis: bool,
+) -> ChainVerificationReport {
     if entries.is_empty() {
         return ChainVerificationReport {
             valid: true,
@@ -332,9 +353,15 @@ pub fn verify_hash_chain(entries: &[SignedAuditEntry]) -> ChainVerificationRepor
     }
 
     let mut failures = Vec::new();
+    let base_sequence = if require_genesis {
+        0
+    } else {
+        entries[0].sequence
+    };
 
     for (index, entry) in entries.iter().enumerate() {
-        let expected_sequence = u64::try_from(index).unwrap_or(u64::MAX);
+        let offset = u64::try_from(index).unwrap_or(u64::MAX);
+        let expected_sequence = base_sequence.saturating_add(offset);
         if entry.sequence != expected_sequence {
             failures.push(ChainTamperFailure {
                 index,
@@ -348,7 +375,7 @@ pub fn verify_hash_chain(entries: &[SignedAuditEntry]) -> ChainVerificationRepor
         }
 
         if index == 0 {
-            if entry.prev_hash != GENESIS_PREV_HASH {
+            if (require_genesis || entry.sequence == 0) && entry.prev_hash != GENESIS_PREV_HASH {
                 failures.push(ChainTamperFailure {
                     index: 0,
                     sequence: entry.sequence,

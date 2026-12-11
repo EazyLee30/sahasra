@@ -1,12 +1,14 @@
 //! Embedded, idempotent SQLite WAL PRAGMA configuration and DDL migrations.
 
-use chrono::{SecondsFormat, Utc};
-use sahasra_core::{SahasraError, SahasraResult};
-use sqlx::{Row, SqlitePool};
+use chrono::{DateTime, SecondsFormat, Utc};
+use sahasra_core::{AuditRecord, HandId, SahasraError, SahasraResult};
+use sqlx::{Row, Sqlite, SqlitePool, Transaction};
 use tracing::debug;
 
+use crate::audit_export::{GENESIS_PREV_HASH, sign_audit_entry};
+
 /// Current embedded schema version for `sahasra-vault`.
-pub const VAULT_SCHEMA_VERSION: u32 = 2;
+pub const VAULT_SCHEMA_VERSION: u32 = 3;
 
 /// SQLite connection and database PRAGMAs applied on every vault connection.
 pub const PRAGMA_STATEMENTS: &[&str] = &[
@@ -119,6 +121,13 @@ CREATE TABLE IF NOT EXISTS fleet_nodes (
 );",
 ];
 
+const V3_STATEMENTS: &[&str] = &[
+    "ALTER TABLE audit_events ADD COLUMN sequence INTEGER;",
+    "ALTER TABLE audit_events ADD COLUMN prev_hash TEXT;",
+    "ALTER TABLE audit_events ADD COLUMN entry_hash TEXT;",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_events_sequence ON audit_events (sequence) WHERE sequence IS NOT NULL;",
+];
+
 /// Ordered list of embedded SQLite schema migrations applied by [`run_migrations`].
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -130,6 +139,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "rbac_tokens_and_fleet_nodes",
         statements: V2_STATEMENTS,
+    },
+    Migration {
+        version: 3,
+        name: "audit_events_hash_chain",
+        statements: V3_STATEMENTS,
     },
 ];
 
@@ -189,6 +203,10 @@ pub async fn run_migrations(pool: &SqlitePool) -> SahasraResult<()> {
             })?;
         }
 
+        if migration.version == 3 {
+            backfill_legacy_audit_hash_chain(&mut tx).await?;
+        }
+
         let applied_at = Utc::now().to_rfc3339_opts(SecondsFormat::Nanos, true);
         sqlx::query(
             "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -217,6 +235,132 @@ pub async fn run_migrations(pool: &SqlitePool) -> SahasraResult<()> {
             name = migration.name,
             "applied vault SQLite schema migration"
         );
+    }
+
+    Ok(())
+}
+
+fn decode_legacy_audit_row(row: &sqlx::sqlite::SqliteRow) -> SahasraResult<(i64, AuditRecord)> {
+    let rowid: i64 = row
+        .try_get("rowid")
+        .map_err(|err| SahasraError::VaultError(format!("failed to decode audit rowid: {err}")))?;
+    let id_raw: String = row
+        .try_get("id")
+        .map_err(|err| SahasraError::VaultError(format!("failed to decode audit id: {err}")))?;
+    let ts_raw: String = row.try_get("timestamp").map_err(|err| {
+        SahasraError::VaultError(format!("failed to decode audit timestamp: {err}"))
+    })?;
+    let enclave: String = row.try_get("enclave").map_err(|err| {
+        SahasraError::VaultError(format!("failed to decode audit enclave: {err}"))
+    })?;
+    let hand_id_raw: Option<String> = row.try_get("hand_id").map_err(|err| {
+        SahasraError::VaultError(format!("failed to decode audit hand_id: {err}"))
+    })?;
+    let actor: String = row
+        .try_get("actor")
+        .map_err(|err| SahasraError::VaultError(format!("failed to decode audit actor: {err}")))?;
+    let action: String = row
+        .try_get("action")
+        .map_err(|err| SahasraError::VaultError(format!("failed to decode audit action: {err}")))?;
+    let outcome: String = row.try_get("outcome").map_err(|err| {
+        SahasraError::VaultError(format!("failed to decode audit outcome: {err}"))
+    })?;
+    let metadata_json: String = row.try_get("metadata_json").map_err(|err| {
+        SahasraError::VaultError(format!("failed to decode audit metadata_json: {err}"))
+    })?;
+
+    let id = serde_json::from_value(serde_json::Value::String(id_raw.clone())).map_err(|err| {
+        SahasraError::VaultError(format!(
+            "invalid legacy audit UUID `{id_raw}` during v3 migration: {err}"
+        ))
+    })?;
+    let timestamp = DateTime::parse_from_rfc3339(&ts_raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .map_err(|err| {
+            SahasraError::VaultError(format!(
+                "invalid legacy audit timestamp `{ts_raw}` during v3 migration: {err}"
+            ))
+        })?;
+    let metadata = serde_json::from_str(&metadata_json).map_err(|err| {
+        SahasraError::VaultError(format!(
+            "invalid legacy audit metadata_json for `{id_raw}` during v3 migration: {err}"
+        ))
+    })?;
+
+    Ok((
+        rowid,
+        AuditRecord {
+            id,
+            timestamp,
+            enclave,
+            hand_id: hand_id_raw.map(HandId::new),
+            actor,
+            action,
+            outcome,
+            metadata,
+        },
+    ))
+}
+
+async fn backfill_legacy_audit_hash_chain(tx: &mut Transaction<'_, Sqlite>) -> SahasraResult<()> {
+    let rows = sqlx::query(
+        "\
+SELECT rowid, id, timestamp, enclave, hand_id, actor, action, outcome, metadata_json
+FROM audit_events
+WHERE sequence IS NULL
+ORDER BY timestamp ASC, rowid ASC",
+    )
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|err| {
+        SahasraError::VaultError(format!(
+            "failed to query legacy audit rows during v3 migration: {err}"
+        ))
+    })?;
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut next_seq: u64 = 0;
+    let mut prev_hash = GENESIS_PREV_HASH.to_owned();
+
+    for row in rows {
+        let (rowid, record) = decode_legacy_audit_row(&row)?;
+        let id_str = record.id.to_string();
+        let signed = sign_audit_entry(next_seq, &prev_hash, &record);
+        let redacted_json = serde_json::to_string(&signed.record.metadata).map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to serialize redacted metadata during v3 migration: {err}"
+            ))
+        })?;
+        let seq_i64 = i64::try_from(signed.sequence).map_err(|err| {
+            SahasraError::VaultError(format!(
+                "audit sequence overflow during v3 migration: {err}"
+            ))
+        })?;
+
+        sqlx::query(
+            "\
+UPDATE audit_events
+SET metadata_json = ?1, sequence = ?2, prev_hash = ?3, entry_hash = ?4
+WHERE rowid = ?5",
+        )
+        .bind(&redacted_json)
+        .bind(seq_i64)
+        .bind(&signed.prev_hash)
+        .bind(&signed.entry_hash)
+        .bind(rowid)
+        .execute(&mut **tx)
+        .await
+        .map_err(|err| {
+            SahasraError::VaultError(format!(
+                "failed to backfill hash chain for legacy audit row `{id_str}`: {err}"
+            ))
+        })?;
+
+        prev_hash = signed.entry_hash;
+        next_seq = next_seq.saturating_add(1);
     }
 
     Ok(())
@@ -345,7 +489,10 @@ mod tests {
         pool.close().await;
 
         let upgraded = VaultStore::open(&db_path).await.unwrap();
-        assert_eq!(current_schema_version(upgraded.pool()).await.unwrap(), 2);
+        assert_eq!(
+            current_schema_version(upgraded.pool()).await.unwrap(),
+            VAULT_SCHEMA_VERSION
+        );
         let tables: Vec<String> =
             sqlx::query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name ASC")
                 .fetch_all(upgraded.pool())

@@ -412,7 +412,7 @@ pub struct TakeoverRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwarmRunRequest {
     pub concurrency: usize,
-    #[serde(default = "default_enclave_name")]
+    #[serde(default = "default_enclave_name", alias = "default_enclave")]
     pub enclave: String,
     pub tasks: Vec<SwarmTaskSpec>,
 }

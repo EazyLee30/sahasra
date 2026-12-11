@@ -39,8 +39,8 @@ use hyper::header::{HeaderName, HeaderValue};
 use hyper::{Method, Request, Uri};
 use sahasra_core::{
     ActKind, ActRequest, CreateHandRequest, EngineMode, HandId, HandState, InteractionMode,
-    SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
-    TakeoverRequest,
+    PolicyAction, SahasraError, SahasraResult, SnapshotMode, SnapshotNode, SnapshotRequest,
+    SnapshotResponse, TakeoverRequest, validate_enclave_name,
 };
 use sahasra_net::{
     EnvProxyHttpsClient, apply_http_proxy_auth_if_needed, build_env_proxy_https_client,
@@ -48,7 +48,7 @@ use sahasra_net::{
 };
 use sahasra_proto::CookieRecord;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Notify, RwLock, watch};
+use tokio::sync::{Mutex, Notify, RwLock, watch};
 
 use crate::backend::{ControlPlaneBackend, NavigateAction, NavigateRequest, ResumeRequest};
 use crate::integrations::NetPolicyGuard;
@@ -465,12 +465,18 @@ struct ScheduleRuntimeCtx {
     tasks: Arc<RwLock<BTreeMap<String, Arc<ManagedScheduleEntry>>>>,
     next_seq: Arc<AtomicU64>,
     state_path: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl ScheduleRuntimeCtx {
     async fn persist_best_effort(&self) {
-        if let Err(err) =
-            persist_schedules_to_disk(self.state_path.as_deref(), &self.tasks, &self.next_seq).await
+        if let Err(err) = persist_schedules_to_disk(
+            self.state_path.as_deref(),
+            &self.tasks,
+            &self.next_seq,
+            &self.persist_lock,
+        )
+        .await
         {
             tracing::warn!(error = %err, "failed to persist schedules state to disk");
         }
@@ -485,6 +491,7 @@ pub struct ScheduleManager {
     next_seq: Arc<AtomicU64>,
     tasks: Arc<RwLock<BTreeMap<String, Arc<ManagedScheduleEntry>>>>,
     state_path: Option<PathBuf>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl std::fmt::Debug for ScheduleManager {
@@ -522,6 +529,7 @@ impl ScheduleManager {
             next_seq: Arc::new(AtomicU64::new(0)),
             tasks: Arc::new(RwLock::new(BTreeMap::new())),
             state_path,
+            persist_lock: Arc::new(Mutex::new(())),
         }
     }
 
@@ -544,12 +552,19 @@ impl ScheduleManager {
             tasks: Arc::clone(&self.tasks),
             next_seq: Arc::clone(&self.next_seq),
             state_path: self.state_path.clone(),
+            persist_lock: Arc::clone(&self.persist_lock),
         })
     }
 
     /// Atomically persists all non-terminal schedule tasks to the configured `state_path`.
     pub async fn persist_state(&self) -> SahasraResult<()> {
-        persist_schedules_to_disk(self.state_path.as_deref(), &self.tasks, &self.next_seq).await
+        persist_schedules_to_disk(
+            self.state_path.as_deref(),
+            &self.tasks,
+            &self.next_seq,
+            &self.persist_lock,
+        )
+        .await
     }
 
     /// Rehydrates persisted non-terminal schedule tasks from disk on daemon startup.
@@ -640,7 +655,20 @@ impl ScheduleManager {
         &self,
         req: CreateScheduleRequest,
     ) -> SahasraResult<ScheduleTaskSummary> {
-        let spec = validate_schedule_request(req)?;
+        let mut spec = validate_schedule_request(req)?;
+        self.backend
+            .check_enclave_policy(&spec.enclave, PolicyAction::CreateHand)
+            .await?;
+        if let Some(ref existing_id) = spec.existing_hand_id {
+            let hand = self.backend.get_hand(existing_id).await?;
+            if hand.enclave != spec.enclave {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "existing hand `{}` belongs to enclave `{}` and cannot be bound to schedule enclave `{}`",
+                    hand.hand_id, hand.enclave, spec.enclave
+                )));
+            }
+            spec.existing_hand_id = Some(hand.hand_id);
+        }
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let schedule_id = format!("sch-{seq}");
         let now = Utc::now();
@@ -884,10 +912,13 @@ async fn persist_schedules_to_disk(
     state_path: Option<&Path>,
     tasks_lock: &RwLock<BTreeMap<String, Arc<ManagedScheduleEntry>>>,
     next_seq: &AtomicU64,
+    persist_lock: &Mutex<()>,
 ) -> SahasraResult<()> {
     let Some(path) = state_path else {
         return Ok(());
     };
+
+    let _persist_guard = persist_lock.lock().await;
 
     let entries: Vec<(String, Arc<ManagedScheduleEntry>)> = {
         let guard = tasks_lock.read().await;
@@ -930,6 +961,8 @@ async fn persist_schedules_to_disk(
     Ok(())
 }
 
+static NEXT_ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> SahasraResult<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -942,11 +975,13 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> SahasraResult<()> {
         })?;
     }
 
+    let tmp_seq = NEXT_ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp_name = format!(
-        "{}.tmp",
+        "{}.tmp.{}.{tmp_seq}",
         path.file_name()
             .and_then(|name| name.to_str())
-            .unwrap_or("schedules_state.json")
+            .unwrap_or("schedules_state.json"),
+        std::process::id(),
     );
     let tmp_path = path.with_file_name(tmp_name);
     let mut file = fs::File::create(&tmp_path).map_err(|err| {
@@ -955,18 +990,22 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> SahasraResult<()> {
             tmp_path.display()
         ))
     })?;
-    file.write_all(bytes).map_err(|err| {
-        SahasraError::Internal(format!(
+    if let Err(err) = file.write_all(bytes) {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SahasraError::Internal(format!(
             "failed to write temporary schedule state `{}`: {err}",
             tmp_path.display()
-        ))
-    })?;
-    file.sync_all().map_err(|err| {
-        SahasraError::Internal(format!(
+        )));
+    }
+    if let Err(err) = file.sync_all() {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(SahasraError::Internal(format!(
             "failed to sync temporary schedule state `{}`: {err}",
             tmp_path.display()
-        ))
-    })?;
+        )));
+    }
     drop(file);
 
     fs::rename(&tmp_path, path).map_err(|err| {
@@ -997,6 +1036,7 @@ fn validate_schedule_request(req: CreateScheduleRequest) -> SahasraResult<Valida
         .filter(|s| !s.is_empty())
         .unwrap_or("default")
         .to_owned();
+    validate_enclave_name(&enclave)?;
 
     if let WatchTrigger::Poll {
         interval_ms,
@@ -2869,10 +2909,17 @@ async fn ensure_watch_hand(
 ) -> SahasraResult<HandId> {
     if let Some(existing_id) = entry.spec.existing_hand_id.clone() {
         let hand = backend.get_hand(&existing_id).await?;
+        if hand.enclave != entry.spec.enclave {
+            return Err(SahasraError::PolicyDenied(format!(
+                "existing hand `{}` belongs to enclave `{}` and cannot be reused by schedule enclave `{}`",
+                hand.hand_id, hand.enclave, entry.spec.enclave
+            )));
+        }
+        let canonical_id = hand.hand_id;
         if hand.state == HandState::Hibernated {
             let _ = backend
                 .resume(
-                    &existing_id,
+                    &canonical_id,
                     ResumeRequest {
                         human_note: Some(format!("woken by schedule `{}`", entry.spec.name)),
                         snapshot: false,
@@ -2882,15 +2929,15 @@ async fn ensure_watch_hand(
         }
         let _ = backend
             .navigate(
-                &existing_id,
+                &canonical_id,
                 NavigateRequest {
                     url: Some(entry.spec.url.clone()),
                     action: NavigateAction::Goto,
                 },
             )
             .await?;
-        entry.summary.write().await.hand_id = Some(existing_id.clone());
-        return Ok(existing_id);
+        entry.summary.write().await.hand_id = Some(canonical_id.clone());
+        return Ok(canonical_id);
     }
 
     let created = backend

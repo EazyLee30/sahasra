@@ -19,7 +19,7 @@ pub use commercial::{
 pub use config::{
     AuditLogLevel, CURRENT_SCHEMA_VERSION, EnclaveConfig, EnclaveSection, EngineSection,
     GlobalConfig, MigrationPolicy, NetworkSection, PolicySection, RoutingMode, SahasraPaths,
-    SwarmMeta, SwarmTaskFile, SwarmTaskSpec,
+    SwarmMeta, SwarmTaskFile, SwarmTaskSpec, validate_enclave_name,
 };
 pub use domain::{
     BrowserEngine, EnclavePolicyMode, EngineMode, HandId, HandKind, HandState, HandSummary,

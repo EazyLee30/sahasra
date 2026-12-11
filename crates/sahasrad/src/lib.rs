@@ -23,8 +23,9 @@ pub mod v02_controls;
 pub mod ws;
 
 pub use backend::{
-    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, LocalDaemonBackend, NavigateAction,
-    NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse, TakeoverResponse,
+    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, LocalDaemonBackend,
+    MultiCursorGroupWithEnclaves, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
+    ResumeResponse, SwarmRunStatusResponse, TakeoverResponse,
 };
 pub use cli::{CliArgs, DaemonDriverKind, LogFormat};
 pub use error::{ApiError, ApiResult};
@@ -44,8 +45,8 @@ pub use phase7_control::{
     DesktopHandActionRequest, EnclaveIsolationReport, FleetManager, FleetPlanRequest,
     L3HostCapabilities, LicenseKeyRequest, LicenseManager, LicenseVerifyResponse,
     McpHandCallRequest, MintTokenRequest, MintTokenResponse, Phase7EcosystemManager, RbacManager,
-    RbacStatusResponse, RegisterFleetNodeRequest, RemoveFleetNodeResponse, RevokeTokenResponse,
-    TRUSTED_LICENSE_KEYS_ENV,
+    RbacStatusResponse, RegisterFleetNodeRequest, RemoveFleetNodeResponse, RequestAuthContext,
+    RevokeTokenResponse, TRUSTED_LICENSE_KEYS_ENV, TokenCallerScope,
 };
 pub use phase456::{
     CreateMultiCursorGroupRequest, DagApproveRequest, DagNodeSpecDto, DagNodeStatusDto,

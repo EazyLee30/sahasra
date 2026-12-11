@@ -15,6 +15,11 @@ use axum::Router;
 use sahasra_core::{SahasraError, SahasraResult};
 use tokio_util::sync::CancellationToken;
 
+/// Request extension marker attached to every HTTP/WebSocket request served over TCP loopback,
+/// allowing control-plane middleware to classify TCP callers as [`sahasra_core::CallerSource::ExternalApi`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TcpTransportMarker;
+
 /// Transport endpoint bound by `sahasrad` to serve its control-plane HTTP/WebSocket API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListenTarget {
@@ -262,7 +267,8 @@ pub async fn serve_tcp_listener(
     router: Router,
     shutdown: CancellationToken,
 ) -> SahasraResult<()> {
-    axum::serve(listener, router)
+    let tcp_router = router.layer(axum::Extension(TcpTransportMarker));
+    axum::serve(listener, tcp_router)
         .with_graceful_shutdown(shutdown.cancelled_owned())
         .await
         .map_err(|err| SahasraError::Internal(format!("TCP loopback server failed: {err}")))

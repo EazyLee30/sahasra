@@ -31,7 +31,7 @@ use sahasra_core::{
     EnclaveConfig, EnclavePolicyMode, EntitlementGate, FleetPlacementDecision, FleetSnapshot,
     HandId, IsolationLevel, LicenseKeyRing, LicenseStatusResponse, OverflowMode, PlacementRequest,
     RbacPermission, RbacRole, SahasraError, SahasraResult, SignedLicense, save_license_file,
-    sha256_hex,
+    sha256_hex, validate_enclave_name,
 };
 use sahasra_net::{L3IsolationPlan, PreflightCheckReport};
 use sahasra_runtime::{
@@ -423,6 +423,145 @@ pub struct RevokeTokenResponse {
     pub revoked: bool,
 }
 
+/// Caller role and enclave scope used to enforce least-privilege RBAC token minting
+/// and revocation boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenCallerScope {
+    pub role: RbacRole,
+    /// `None` means global / unscoped access across all enclaves; `Some(enclaves)` means
+    /// strictly limited to the listed enclaves.
+    pub allowed_enclaves: Option<Vec<String>>,
+}
+
+impl TokenCallerScope {
+    /// Creates an unrestricted (global) caller scope for the given role.
+    #[must_use]
+    pub const fn unrestricted(role: RbacRole) -> Self {
+        Self {
+            role,
+            allowed_enclaves: None,
+        }
+    }
+
+    /// Returns whether this caller is restricted to a finite set of enclaves.
+    #[must_use]
+    pub fn is_enclave_scoped(&self) -> bool {
+        self.allowed_enclaves
+            .as_ref()
+            .is_some_and(|enclaves| !enclaves.iter().any(|entry| entry == "*"))
+    }
+
+    /// Returns whether this caller is allowed to target `enclave`.
+    #[must_use]
+    pub fn allows_enclave(&self, enclave: &str) -> bool {
+        match &self.allowed_enclaves {
+            None => true,
+            Some(allowed) => allowed.iter().any(|entry| entry == "*" || entry == enclave),
+        }
+    }
+
+    /// Returns whether this caller is permitted to manage (e.g. revoke) `target`.
+    ///
+    /// Enforces `target.role <= self.role` and, for enclave-scoped callers,
+    /// requires `target` to be explicitly enclave-scoped with
+    /// `target.allowed_enclaves ⊆ self.allowed_enclaves` (forbidding empty/`*`).
+    #[must_use]
+    pub fn can_manage_target_token(&self, target: &ApiTokenRecord) -> bool {
+        if target.role > self.role {
+            return false;
+        }
+        if !self.is_enclave_scoped() {
+            return true;
+        }
+        if target.allowed_enclaves.is_empty()
+            || target.allowed_enclaves.iter().any(|entry| entry == "*")
+        {
+            return false;
+        }
+        target
+            .allowed_enclaves
+            .iter()
+            .all(|enclave| self.allows_enclave(enclave))
+    }
+}
+
+/// Authenticated request security context attached by RBAC middleware and propagated
+/// into backend operations, policy enforcement, and audit logging.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestAuthContext {
+    pub auth: AuthContext,
+    /// `None` means unrestricted across all enclaves (unscoped token or local fallback).
+    /// `Some(list)` means the caller is scoped exclusively to those enclaves.
+    pub allowed_enclaves: Option<Vec<String>>,
+    pub caller_source: CallerSource,
+}
+
+impl RequestAuthContext {
+    /// Constructs an unscoped local request context.
+    #[must_use]
+    pub const fn local_unscoped(auth: AuthContext, caller_source: CallerSource) -> Self {
+        Self {
+            auth,
+            allowed_enclaves: None,
+            caller_source,
+        }
+    }
+
+    /// Returns whether this caller is restricted to specific enclaves.
+    #[must_use]
+    pub fn is_enclave_scoped(&self) -> bool {
+        self.allowed_enclaves
+            .as_ref()
+            .is_some_and(|enclaves| !enclaves.iter().any(|entry| entry == "*"))
+    }
+
+    /// Returns whether this caller is permitted to access `enclave`.
+    #[must_use]
+    pub fn allows_enclave(&self, enclave: &str) -> bool {
+        match &self.allowed_enclaves {
+            None => true,
+            Some(allowed) => allowed.iter().any(|entry| entry == "*" || entry == enclave),
+        }
+    }
+
+    /// Returns whether this caller is permitted to access every enclave in `enclaves`.
+    ///
+    /// For enclave-scoped callers, an empty enclave list fails closed (`false`).
+    #[must_use]
+    pub fn allows_all_enclaves(&self, enclaves: &[String]) -> bool {
+        if !self.is_enclave_scoped() {
+            return true;
+        }
+        if enclaves.is_empty() {
+            return false;
+        }
+        enclaves
+            .iter()
+            .all(|enclave| self.allows_enclave(enclave.as_str()))
+    }
+
+    /// Enforces that this caller may access `enclave`, returning `PolicyDenied` otherwise.
+    pub fn require_enclave(&self, enclave: &str) -> SahasraResult<()> {
+        if self.allows_enclave(enclave) {
+            Ok(())
+        } else {
+            Err(SahasraError::PolicyDenied(format!(
+                "principal `{}` is not permitted to access enclave `{enclave}`",
+                self.auth.principal
+            )))
+        }
+    }
+
+    /// Derives the [`TokenCallerScope`] enforced when minting or revoking RBAC tokens.
+    #[must_use]
+    pub fn token_caller_scope(&self) -> TokenCallerScope {
+        TokenCallerScope {
+            role: self.auth.highest_role(),
+            allowed_enclaves: self.allowed_enclaves.clone(),
+        }
+    }
+}
+
 /// Thread-safe bearer-token RBAC manager storing only SHA-256 digests of minted tokens.
 #[derive(Debug)]
 pub struct RbacManager {
@@ -463,10 +602,23 @@ impl RbacManager {
     }
 
     /// Returns the current RBAC operational mode, token count, and caller identity summary.
+    ///
+    /// `enabled` is `true` strictly when `require_rbac` (`strict_mode`) is active and anonymous
+    /// requests are rejected. When `strict_mode` is `false` and tokens are registered, bearer
+    /// credentials are still verified when supplied while anonymous fallback remains allowed, so
+    /// status honestly reports `enabled: false` and `mode: "optional_bearer"`.
     pub fn status(&self, auth: &AuthContext) -> RbacStatusResponse {
         let token_count = self.read_provider().list_tokens().len();
-        let enabled = self.is_strict_mode() || token_count > 0;
-        let mode = if enabled { "bearer_rbac" } else { "local_uid" }.to_owned();
+        let strict = self.is_strict_mode();
+        let enabled = strict;
+        let mode = if strict {
+            "bearer_rbac"
+        } else if token_count > 0 {
+            "optional_bearer"
+        } else {
+            "local_uid"
+        }
+        .to_owned();
 
         RbacStatusResponse {
             enabled,
@@ -490,6 +642,17 @@ impl RbacManager {
         &self,
         req: MintTokenRequest,
     ) -> SahasraResult<(MintTokenResponse, ApiTokenRecord)> {
+        self.mint_token_with_record_for_caller(req, None)
+    }
+
+    /// Mints a new `shs_<hex>` bearer API token while enforcing `caller`'s role and enclave
+    /// ceilings (`req.role <= caller.role` and `req.allowed_enclaves ⊆ caller.allowed_enclaves`,
+    /// forbidding empty or `*` scopes from enclave-scoped callers).
+    pub fn mint_token_with_record_for_caller(
+        &self,
+        req: MintTokenRequest,
+        caller: Option<&TokenCallerScope>,
+    ) -> SahasraResult<(MintTokenResponse, ApiTokenRecord)> {
         let principal = req.principal.trim();
         if principal.is_empty() {
             return Err(SahasraError::InvalidConfig(
@@ -502,6 +665,23 @@ impl RbacManager {
                 "RBAC token `ttl_secs` must be greater than zero".to_owned(),
             ));
         }
+
+        let mut deduped_enclaves = Vec::new();
+        let mut seen_enclaves = BTreeSet::new();
+        for raw_entry in req.allowed_enclaves {
+            let trimmed = raw_entry.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed != "*" {
+                validate_enclave_name(trimmed)?;
+            }
+            if seen_enclaves.insert(trimmed.to_owned()) {
+                deduped_enclaves.push(trimmed.to_owned());
+            }
+        }
+
+        validate_mint_caller_scope(req.role, &deduped_enclaves, caller)?;
 
         let created_at = Utc::now();
         let expires_at = match req.ttl_secs {
@@ -526,12 +706,7 @@ impl RbacManager {
             None => None,
         };
 
-        let allowed_enclaves: Vec<String> = req
-            .allowed_enclaves
-            .into_iter()
-            .map(|entry| entry.trim().to_owned())
-            .filter(|entry| !entry.is_empty())
-            .collect();
+        let allowed_enclaves = deduped_enclaves;
 
         let principal_owned = principal.to_owned();
         let provider = self.write_provider();
@@ -619,13 +794,35 @@ impl RbacManager {
         permission: RbacPermission,
         target_enclave: Option<&str>,
     ) -> SahasraResult<AuthContext> {
+        let targets: Vec<String> = target_enclave.map(ToOwned::to_owned).into_iter().collect();
+        self.authorize_request_with_context(
+            credential,
+            permission,
+            &targets,
+            CallerSource::HumanLocal,
+        )
+        .map(|ctx| ctx.auth)
+    }
+
+    /// Authorizes an HTTP/WebSocket request against [`RbacPermission`] and ALL `target_enclaves`,
+    /// returning the full [`RequestAuthContext`] (principal, allowed enclave scope, caller source).
+    pub fn authorize_request_with_context(
+        &self,
+        credential: Option<&str>,
+        permission: RbacPermission,
+        target_enclaves: &[String],
+        caller_source: CallerSource,
+    ) -> SahasraResult<RequestAuthContext> {
         let Some(raw_cred) = credential else {
             if self.is_strict_mode() {
                 return Err(SahasraError::PolicyDenied(
                     "bearer token required when require_rbac is enabled".to_owned(),
                 ));
             }
-            return Ok(AuthContext::local_community("local-user"));
+            return Ok(RequestAuthContext::local_unscoped(
+                AuthContext::local_community("local-user"),
+                caller_source,
+            ));
         };
 
         let (auth, record) = self.authenticate_with_record(Some(raw_cred))?;
@@ -638,16 +835,32 @@ impl RbacManager {
             )));
         }
 
-        if let (Some(enclave), Some(rec)) = (target_enclave, record)
-            && !rec.allows_enclave(enclave)
-        {
-            return Err(SahasraError::PolicyDenied(format!(
-                "API token `{}` (principal `{}`) is not permitted to access enclave `{enclave}`",
-                rec.token_id, rec.principal
-            )));
+        let allowed_enclaves = record.as_ref().and_then(|rec| {
+            if rec.allowed_enclaves.is_empty()
+                || rec.allowed_enclaves.iter().any(|entry| entry == "*")
+            {
+                None
+            } else {
+                Some(rec.allowed_enclaves.clone())
+            }
+        });
+
+        if let Some(rec) = record {
+            for enclave in target_enclaves {
+                if !rec.allows_enclave(enclave) {
+                    return Err(SahasraError::PolicyDenied(format!(
+                        "API token `{}` (principal `{}`) is not permitted to access enclave `{enclave}`",
+                        rec.token_id, rec.principal
+                    )));
+                }
+            }
         }
 
-        Ok(auth)
+        Ok(RequestAuthContext {
+            auth,
+            allowed_enclaves,
+            caller_source,
+        })
     }
 
     /// Lists all stored [`ApiTokenRecord`] entries (hashes and metadata only; never plaintext).
@@ -658,6 +871,29 @@ impl RbacManager {
     /// Marks the token matching `token_id` as revoked, returning `true` if a token was found.
     pub fn revoke_token(&self, token_id: &str) -> bool {
         self.write_provider().revoke_token(token_id.trim())
+    }
+
+    /// Marks the token matching `token_id` as revoked after verifying it falls within `caller`'s
+    /// role and enclave scope.
+    pub fn revoke_token_for_caller(
+        &self,
+        token_id: &str,
+        caller: Option<&TokenCallerScope>,
+    ) -> SahasraResult<bool> {
+        self.write_provider()
+            .revoke_token_if(token_id.trim(), |target| {
+                let Some(scope) = caller else {
+                    return Ok(());
+                };
+                if scope.can_manage_target_token(target) {
+                    Ok(())
+                } else {
+                    Err(SahasraError::PolicyDenied(format!(
+                        "caller with role `{}` is not permitted to revoke token `{}` (role `{}`)",
+                        scope.role, target.token_id, target.role
+                    )))
+                }
+            })
     }
 
     fn read_provider(&self) -> RwLockReadGuard<'_, BearerTokenAuthProvider> {
@@ -681,6 +917,43 @@ fn generate_bearer_token(seq: u64, principal: &str) -> String {
 }
 
 #[cfg(unix)]
+fn validate_mint_caller_scope(
+    requested_role: RbacRole,
+    deduped_enclaves: &[String],
+    caller: Option<&TokenCallerScope>,
+) -> SahasraResult<()> {
+    let Some(scope) = caller else {
+        return Ok(());
+    };
+    if requested_role > scope.role {
+        return Err(SahasraError::PolicyDenied(format!(
+            "caller with role `{}` cannot mint a token with higher role `{requested_role}`",
+            scope.role
+        )));
+    }
+    if scope.is_enclave_scoped() {
+        if deduped_enclaves.is_empty() {
+            return Err(SahasraError::PolicyDenied(
+                "enclave-scoped caller must specify explicit `allowed_enclaves` within its own scope"
+                    .to_owned(),
+            ));
+        }
+        for enclave in deduped_enclaves {
+            if enclave == "*" {
+                return Err(SahasraError::PolicyDenied(
+                    "enclave-scoped caller cannot mint a wildcard `*` enclave token".to_owned(),
+                ));
+            }
+            if !scope.allows_enclave(enclave) {
+                return Err(SahasraError::PolicyDenied(format!(
+                    "caller is not permitted to mint a token for enclave `{enclave}`"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn read_os_urandom_32() -> std::io::Result<[u8; 32]> {
     use std::io::Read as _;
 
@@ -1058,6 +1331,83 @@ impl Phase7EcosystemManager {
         })
     }
 
+    /// Exports persisted [`sahasra_vault::SignedAuditEntry`] records in JSONL or RFC 4180 CSV
+    /// format after verifying the full persisted hash chain against recomputed digests.
+    ///
+    /// Any out-of-band modification, deletion, or broken link in `entries` sets
+    /// `chain_valid: false` even when the caller filters the exported view by enclave or limit.
+    pub fn export_audit_signed(
+        &self,
+        entries: &[sahasra_vault::SignedAuditEntry],
+        query: &AuditExportQuery,
+        allowed_enclaves: Option<&[String]>,
+        require_genesis: bool,
+    ) -> SahasraResult<AuditExportResponse> {
+        let format = match query
+            .format
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(raw) => raw.to_ascii_lowercase(),
+            None => "jsonl".to_owned(),
+        };
+        if format != "jsonl" && format != "csv" {
+            return Err(SahasraError::InvalidConfig(format!(
+                "unsupported audit export format `{format}`; expected `jsonl` or `csv`"
+            )));
+        }
+
+        let full_report = sahasra_vault::verify_hash_chain_segment(entries, require_genesis);
+
+        let enclave_filter = query
+            .enclave
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+
+        let is_scoped =
+            allowed_enclaves.is_some_and(|allowed| !allowed.iter().any(|entry| entry == "*"));
+
+        let mut filtered: Vec<sahasra_vault::SignedAuditEntry> = entries
+            .iter()
+            .filter(|entry| {
+                if let Some(allowed) = allowed_enclaves
+                    && is_scoped
+                    && !allowed
+                        .iter()
+                        .any(|name| name == "*" || name == &entry.record.enclave)
+                {
+                    return false;
+                }
+                enclave_filter.is_none_or(|name| entry.record.enclave == name)
+            })
+            .cloned()
+            .collect();
+
+        if let Some(limit) = query.limit
+            && filtered.len() > limit
+        {
+            let drop_count = filtered.len() - limit;
+            filtered.drain(..drop_count);
+        }
+
+        let content = if format == "csv" {
+            sahasra_vault::export_audit_csv(&filtered)
+        } else {
+            sahasra_vault::export_audit_jsonl(&filtered)
+        };
+        let head_hash = filtered.last().map(|entry| entry.entry_hash.clone());
+
+        Ok(AuditExportResponse {
+            format,
+            count: filtered.len(),
+            chain_valid: full_report.is_valid(),
+            head_hash,
+            content,
+        })
+    }
+
     /// Executes an Enclave-governed structured HTTP / REST / GraphQL request via [`ApiHand`].
     pub async fn invoke_api_hand(
         &self,
@@ -1154,6 +1504,18 @@ impl Phase7EcosystemManager {
         enclave_cfg: EnclaveConfig,
         req: DesktopHandActionRequest,
     ) -> SahasraResult<DesktopActionResult> {
+        self.execute_desktop_action_with_source(enclave_cfg, req, CallerSource::HumanLocal)
+            .await
+    }
+
+    /// Executes a policy-guarded OS desktop inspection or GUI action via [`DesktopHand`] under
+    /// the resolved [`CallerSource`].
+    pub async fn execute_desktop_action_with_source(
+        &self,
+        enclave_cfg: EnclaveConfig,
+        req: DesktopHandActionRequest,
+        caller_source: CallerSource,
+    ) -> SahasraResult<DesktopActionResult> {
         let hand_id = self.resolve_hand_id("desktop", req.hand_id);
         let backend: Arc<dyn DesktopBackend> = if req.use_mock {
             Arc::clone(&self.mock_desktop) as Arc<dyn DesktopBackend>
@@ -1163,8 +1525,7 @@ impl Phase7EcosystemManager {
             )) as Arc<dyn DesktopBackend>
         };
         let hand = DesktopHand::new(hand_id, enclave_cfg, backend);
-        hand.execute(CallerSource::HumanLocal, &req.action, req.approved)
-            .await
+        hand.execute(caller_source, &req.action, req.approved).await
     }
 
     fn resolve_hand_id(&self, prefix: &str, requested: Option<String>) -> HandId {
@@ -1743,11 +2104,20 @@ mod tests {
         );
         assert_ne!(stored[0].token_sha256_hex, minted.token);
 
-        // Status transitions to bearer_rbac once a token exists.
+        // When strict_mode is false, status honestly reports optional_bearer (enabled = false)
+        // because anonymous local fallback is still permitted until strict_mode is enabled.
+        let optional_status = rbac.status(&local_auth);
+        assert!(!optional_status.enabled);
+        assert_eq!(optional_status.mode, "optional_bearer");
+        assert_eq!(optional_status.token_count, 1);
+
+        // Once strict_mode is enabled, status transitions to enabled = true / bearer_rbac.
+        rbac.set_strict_mode(true);
         let active_status = rbac.status(&local_auth);
         assert!(active_status.enabled);
         assert_eq!(active_status.mode, "bearer_rbac");
         assert_eq!(active_status.token_count, 1);
+        rbac.set_strict_mode(false);
 
         // Plaintext bearer credential authenticates cleanly.
         let authed = rbac
