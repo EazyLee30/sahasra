@@ -1,5 +1,5 @@
 // @ts-expect-error -- `bun:test` is a built-in Bun runtime module without @types/bun in package.json
-import { describe, expect, test } from 'bun:test';
+import { afterEach, describe, expect, test } from 'bun:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { INITIAL_DEMO_HANDS } from '../data/demo-fixtures';
@@ -20,6 +20,19 @@ import {
   formatConsoleEntryLocation,
 } from './DevToolsInspectorPanel';
 import { TakeoverModal } from './TakeoverModal';
+
+const originalFetch = globalThis.fetch;
+
+type GlobalWithTauri = typeof globalThis & {
+  __TAURI_INTERNALS__?: {
+    invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+  };
+};
+
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+  delete (globalThis as GlobalWithTauri).__TAURI_INTERNALS__;
+});
 
 const SAMPLE_CONSOLE_ENTRIES: ConsoleEntry[] = [
   {
@@ -165,6 +178,101 @@ describe('DevToolsInspectorPanel — pure filtering & download helpers', () => {
     });
     expect(failedPdf.status.kind).toBe('error');
     expect(failedPdf.status.message).toContain('Print engine unavailable');
+  });
+
+  test('live-connected DaemonControlClient propagates HTTP 404/403 and Tauri errors into DevTools export error banners instead of fake Saved toasts', async () => {
+    // 1. Live HTTP 404 from sahasrad
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url =
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.endsWith('/v1/health')) {
+        return new Response(
+          JSON.stringify({ ok: true, data: { status: 'ok', version: '1.3.4' }, error: null }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      }
+      if (url.endsWith('/v1/hands')) {
+        return new Response(JSON.stringify({ ok: true, data: [], error: null }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: false,
+          data: null,
+          error: { code: 'HAND_NOT_FOUND', message: 'hand h-ghost does not exist' },
+        }),
+        { status: 404, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const httpClient = createDaemonClient({ baseUrl: 'http://127.0.0.1:47821', bearerToken: '' });
+    const httpSnap = await httpClient.fetchSnapshot(true);
+    expect(httpSnap.daemonConnected).toBe(true);
+
+    const shotHttpErr = await executeScreenshotExport('h-ghost', (id, req) =>
+      httpClient.captureScreenshot(id, req)
+    );
+    expect(shotHttpErr.status.kind).toBe('error');
+    expect(shotHttpErr.status.message).toContain('hand h-ghost does not exist');
+    expect(shotHttpErr.status.message).not.toContain('Saved');
+
+    const pdfHttpErr = await executePdfExport('h-ghost', (id, req) =>
+      httpClient.capturePdf(id, req)
+    );
+    expect(pdfHttpErr.status.kind).toBe('error');
+    expect(pdfHttpErr.status.message).toContain('hand h-ghost does not exist');
+    expect(pdfHttpErr.status.message).not.toContain('Saved');
+
+    // 2. Live Tauri IPC HTTP 403 RBAC rejection
+    (globalThis as GlobalWithTauri).__TAURI_INTERNALS__ = {
+      invoke: (async (cmd: string) => {
+        if (cmd === 'daemon_health') {
+          return {
+            daemon_connected: true,
+            status: 'ok',
+            daemon_version: '1.3.4',
+            pid: 1,
+            uptime_sec: 1,
+            socket_path: '/tmp/sahasrad.sock',
+            available_engines: ['full'],
+            active_hands: 0,
+            max_hands: 12,
+            ram_budget: { used_mb: 0, limit_mb: 4096, ratio: 0, watermark: 'normal' },
+            edition: 'community',
+          };
+        }
+        if (cmd === 'list_hands') {
+          return { daemon_connected: true, hands: [] };
+        }
+        if (cmd === 'license_status') {
+          return { daemon_connected: true, edition: 'community' };
+        }
+        if (cmd === 'list_audit_events') {
+          return { daemon_connected: true, events: [] };
+        }
+        throw new Error('sahasrad API error (HTTP 403, POLICY_DENIED): RBAC denied export');
+      }) as <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>,
+    };
+
+    const tauriClient = createDaemonClient();
+    const tauriSnap = await tauriClient.fetchSnapshot(true);
+    expect(tauriSnap.daemonConnected).toBe(true);
+
+    const shotTauriErr = await executeScreenshotExport('h3', (id, req) =>
+      tauriClient.captureScreenshot(id, req)
+    );
+    expect(shotTauriErr.status.kind).toBe('error');
+    expect(shotTauriErr.status.message).toContain('RBAC denied export');
+    expect(shotTauriErr.status.message).not.toContain('Saved');
+
+    const pdfTauriErr = await executePdfExport('h3', (id, req) =>
+      tauriClient.capturePdf(id, req)
+    );
+    expect(pdfTauriErr.status.kind).toBe('error');
+    expect(pdfTauriErr.status.message).toContain('RBAC denied export');
+    expect(pdfTauriErr.status.message).not.toContain('Saved');
   });
 });
 

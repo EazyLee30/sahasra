@@ -27,6 +27,7 @@ import {
   scriptRecordToSummary,
 } from './data/demo-fixtures';
 import {
+  buildDefaultDeskDagNodes,
   createDaemonClient,
   daemonEventToDto,
   defaultDaemonConfig,
@@ -240,7 +241,7 @@ export function App() {
         editionRef.current
       );
 
-      if (snapshot.daemonConnected) {
+      if (snapshot.daemonConnected && !snapshot.authError) {
         const previousVersion = lastKnownDaemonVersionRef.current;
         const nextVersion = snapshot.health.daemon_version;
         const recoveredFromHotSwap =
@@ -256,9 +257,7 @@ export function App() {
 
         setConnectionMode(snapshot.mode);
         setLiveHealth(snapshot.health);
-        if (snapshot.hands.length > 0) {
-          setHands(snapshot.hands);
-        }
+        setHands(snapshot.hands);
         setLicenseStatus(snapshot.license);
         setAuditRecords(snapshot.auditRecords);
         setConnectionState('online');
@@ -284,7 +283,11 @@ export function App() {
             },
           });
         }
-      } else if (preferLive && (wasConnectedRef.current || otaSwapExpectedRef.current)) {
+      } else if (
+        preferLive &&
+        !snapshot.authError &&
+        (wasConnectedRef.current || otaSwapExpectedRef.current)
+      ) {
         hotSwapGraceFailuresRef.current += 1;
         if (hotSwapGraceFailuresRef.current <= 8) {
           // Preserve active drawer state, modal focus, and last-known live snapshot
@@ -301,20 +304,19 @@ export function App() {
         setConnectionState('offline');
         setLiveError(snapshot.fallbackReason);
       } else {
+        otaSwapExpectedRef.current = false;
         setHotSwapReconnecting(false);
         setConnectionMode(snapshot.mode);
         setLiveHealth(null);
         setConnectionState(preferLive ? 'offline' : 'demo');
-        setLiveError(snapshot.fallbackReason);
+        setLiveError(snapshot.authError ?? snapshot.fallbackReason);
         if (snapshot.auditRecords.length > 0 && auditRecordsRef.current.length === 0) {
           setAuditRecords(snapshot.auditRecords);
         }
       }
 
       const effectiveHands =
-        snapshot.daemonConnected && snapshot.hands.length > 0
-          ? snapshot.hands
-          : handsRef.current;
+        snapshot.daemonConnected && !snapshot.authError ? snapshot.hands : handsRef.current;
       const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
       const [runsResult, proxiesResult, governorResult, schedulesResult, otaResult, scriptsResult] =
         await Promise.allSettled([
@@ -635,22 +637,28 @@ export function App() {
 
       setFocusedTakeoverHandId((current) => (current === handId ? null : current));
 
-      const res = await daemonClient.resumeHand(handId, trimmedNote, refreshSnapshot);
+      try {
+        const res = await daemonClient.resumeHand(handId, trimmedNote, refreshSnapshot);
 
-      if (res.snapshot_rev > localNextRev) {
         setHands((prev) =>
           prev.map((h) =>
             h.hand_id === handId
               ? {
                   ...h,
-                  snapshot_rev: res.snapshot_rev,
+                  state: res.state,
+                  url: res.url && res.url !== 'about:blank' ? res.url : h.url,
+                  snapshot_rev: Math.max(localNextRev, res.snapshot_rev),
                   last_action: trimmedNote
-                    ? `resumed · rev #${res.snapshot_rev}`
-                    : `snapshot rev #${res.snapshot_rev}`,
+                    ? `resumed · rev #${Math.max(localNextRev, res.snapshot_rev)}`
+                    : `snapshot rev #${Math.max(localNextRev, res.snapshot_rev)}`,
                 }
               : h
           )
         );
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : `Failed to resume hand ${handId}`;
+        setHands((prev) => prev.map((h) => (h.hand_id === handId ? target : h)));
+        setLiveError(detail);
       }
     },
     [daemonClient]
@@ -693,11 +701,78 @@ export function App() {
   );
 
   const handleWakeHand = useCallback(
-    (handId: string) => {
+    async (handId: string) => {
       const target = handsRef.current.find((h) => h.hand_id === handId);
       if (!target) {
         return;
       }
+
+      if (daemonClient.daemonConnected) {
+        setBusyHandId(handId);
+        try {
+          const res = await daemonClient.resumeHand(
+            handId,
+            'Control Deck wake from hibernation',
+            true
+          );
+          const nextRev =
+            res.snapshot_rev > 0
+              ? res.snapshot_rev
+              : (target.checkpoint_rev ?? target.snapshot_rev) + 1;
+          setHands((prev) =>
+            prev.map((h) =>
+              h.hand_id === handId
+                ? {
+                    ...h,
+                    state: res.state,
+                    pause_reason: null,
+                    interaction_mode: 'observe',
+                    url: res.url && res.url !== 'about:blank' ? res.url : h.url,
+                    rss_mb: h.rss_mb > 0 ? h.rss_mb : 146,
+                    snapshot_rev: nextRev,
+                    last_action: `resumed ckpt #${nextRev}`,
+                    updated_at: new Date().toISOString(),
+                  }
+                : h
+            )
+          );
+          setLiveError(null);
+          daemonClient.emitEvent({
+            type: 'hand.state_changed',
+            category: 'hand',
+            level: 'info',
+            hand_id: handId,
+            summary: `${handId} · ${res.previous_state} → ${res.state} (Session Resume checkpoint restored)`,
+            payload: {
+              from_state: res.previous_state,
+              to_state: res.state,
+              engine_mode: target.engine_mode,
+              interaction_mode: 'observe',
+              url: res.url && res.url !== 'about:blank' ? res.url : target.url,
+              snapshot_rev: nextRev,
+            },
+          });
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : `Failed to wake hand ${handId}`;
+          setLiveError(detail);
+          daemonClient.emitEvent({
+            type: 'hand.state_changed',
+            category: 'hand',
+            level: 'error',
+            hand_id: handId,
+            summary: `${handId} · Wake failed (${detail})`,
+            payload: {
+              from_state: target.state,
+              to_state: target.state,
+              error: detail,
+            },
+          });
+        } finally {
+          setBusyHandId((current) => (current === handId ? null : current));
+        }
+        return;
+      }
+
       const restoredRev = (target.checkpoint_rev ?? target.snapshot_rev) + 1;
       setHands((prev) =>
         prev.map((h) =>
@@ -705,6 +780,7 @@ export function App() {
             ? {
                 ...h,
                 state: 'Running',
+                pause_reason: null,
                 interaction_mode: 'observe',
                 rss_mb: 146,
                 snapshot_rev: restoredRev,
@@ -951,9 +1027,12 @@ export function App() {
     async (workflowName?: string) => {
       setDagBusy(true);
       try {
+        const name = workflowName?.trim() || 'release-check-dag';
+        const enclave = 'staging';
         const started = await daemonClient.startDagRun({
-          workflow_name: workflowName?.trim() || 'release-check-dag',
-          enclave: 'staging',
+          workflow_name: name,
+          enclave,
+          nodes: buildDefaultDeskDagNodes(name, enclave),
         });
         setDagRuns((prev) => [started, ...prev.filter((r) => r.run_id !== started.run_id)]);
       } finally {

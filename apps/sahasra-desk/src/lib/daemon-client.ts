@@ -182,6 +182,7 @@ export interface DaemonSnapshotResult {
   mode: ConnectionMode;
   daemonConnected: boolean;
   fallbackReason: string | null;
+  authError?: string | null;
   health: HealthResponse;
   hands: HandSummary[];
   license: LicenseStatusResponse;
@@ -280,6 +281,101 @@ class DaemonHttpError extends Error {
     this.hint = options.hint ?? null;
     this.payload = options.payload ?? null;
   }
+}
+
+function isAuthOrRbacError(err: unknown): boolean {
+  if (err instanceof DaemonHttpError && (err.status === 401 || err.status === 403)) {
+    return true;
+  }
+  const msg = extractErrorMessage(err, '');
+  if (!msg) {
+    return false;
+  }
+  if (/\bHTTP\s+(401|403)\b/i.test(msg)) {
+    return true;
+  }
+  if (/\b(UNAUTHORIZED|FORBIDDEN|POLICY_DENIED|RBAC_DENIED)\b/i.test(msg)) {
+    return true;
+  }
+  return false;
+}
+
+function formatAuthRbacReason(endpointLabel: string, err: unknown): string {
+  const statusPart =
+    err instanceof DaemonHttpError ? `HTTP ${err.status}: ` : '';
+  const detail = extractErrorMessage(err, 'Unauthorized or RBAC permission denied');
+  return `Authentication / RBAC denied by ${endpointLabel} (${statusPart}${detail}). Configure a valid Bearer token.`;
+}
+
+function normalizeTakeoverResponse(
+  raw: unknown,
+  handId: string,
+  fallbackTokenPrefix: string
+): TakeoverResult {
+  const ack = isRecord(raw) ? raw : {};
+  return {
+    hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
+    state: normalizeHandState(ack.state ?? 'Paused'),
+    pause_reason: normalizePauseReason(ack.pause_reason) ?? 'Takeover',
+    takeover_token:
+      typeof ack.takeover_token === 'string' && ack.takeover_token
+        ? ack.takeover_token
+        : `${fallbackTokenPrefix}_${handId}`,
+    agent_queue_frozen:
+      typeof ack.agent_queue_frozen === 'boolean' ? ack.agent_queue_frozen : true,
+    zero_restart: typeof ack.zero_restart === 'boolean' ? ack.zero_restart : true,
+  };
+}
+
+function normalizeResumeResponse(
+  raw: unknown,
+  handId: string,
+  humanNote: string
+): ResumeResult {
+  const ack = isRecord(raw) ? raw : {};
+  return {
+    hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
+    previous_state: normalizeHandState(ack.previous_state ?? 'Paused'),
+    state: normalizeHandState(ack.state ?? 'Running'),
+    url: typeof ack.url === 'string' && ack.url ? ack.url : 'about:blank',
+    snapshot_rev: Number.isFinite(Number(ack.snapshot_rev)) ? Number(ack.snapshot_rev) : 1,
+    human_note:
+      typeof ack.human_note === 'string' ? ack.human_note : humanNote.trim() || null,
+  };
+}
+
+export function buildDefaultDeskDagNodes(
+  workflowName: string,
+  enclave = 'staging'
+): NonNullable<StartDagRunRequestDto['nodes']> {
+  const cleanName = workflowName.trim() || 'release-check-dag';
+  const cleanEnclave = enclave.trim() || 'staging';
+  return [
+    {
+      id: 'browser-preflight',
+      name: 'Browser Preflight Audit',
+      kind: 'browser',
+      enclave: cleanEnclave,
+      url: 'https://github.com/EazyLee30/sahasra/pulls',
+      depends_on: [],
+    },
+    {
+      id: 'operator-approval-gate',
+      name: 'Human Approval Gate',
+      kind: 'approval',
+      enclave: cleanEnclave,
+      prompt: `Approve release promotion for "${cleanName}" after reviewing browser preflight outputs.`,
+      depends_on: ['browser-preflight'],
+    },
+    {
+      id: 'post-approval-verify',
+      name: 'Post-Approval Staging Verify',
+      kind: 'browser',
+      enclave: cleanEnclave,
+      url: 'https://example.com/deploy/checks',
+      depends_on: ['operator-approval-gate'],
+    },
+  ];
 }
 
 function extractErrorMessage(err: unknown, fallback: string): string {
@@ -755,7 +851,10 @@ export async function fetchLiveDaemonSnapshot(config: DaemonClientConfig): Promi
     try {
       const handsRaw = await tauri.invoke<unknown>('list_hands');
       hands = extractHandsArray(handsRaw);
-    } catch {
+    } catch (err) {
+      if (isAuthOrRbacError(err)) {
+        throw new Error(formatAuthRbacReason('sahasrad /v1/hands', err));
+      }
       hands = null;
     }
 
@@ -786,7 +885,10 @@ export async function fetchLiveDaemonSnapshot(config: DaemonClientConfig): Promi
   try {
     const handsData = await fetchJson<unknown>(`${base}/v1/hands`, config);
     hands = extractHandsArray(handsData);
-  } catch {
+  } catch (err) {
+    if (isAuthOrRbacError(err)) {
+      throw new Error(formatAuthRbacReason(`${base}/v1/hands`, err));
+    }
     hands = null;
   }
 
@@ -816,24 +918,18 @@ export async function requestLiveTakeover(
         offlineReasonFromPayload(ack, `Daemon offline while requesting takeover for ${handId}`)
       );
     }
-    return {
-      hand_id: typeof ack.hand_id === 'string' ? ack.hand_id : handId,
-      state: normalizeHandState(ack.state ?? 'Paused'),
-      pause_reason: normalizePauseReason(ack.pause_reason) ?? 'Takeover',
-      takeover_token:
-        typeof ack.takeover_token === 'string' && ack.takeover_token
-          ? ack.takeover_token
-          : `tk_tauri_${handId}`,
-      agent_queue_frozen:
-        typeof ack.agent_queue_frozen === 'boolean' ? ack.agent_queue_frozen : true,
-      zero_restart: typeof ack.zero_restart === 'boolean' ? ack.zero_restart : true,
-    };
+    return normalizeTakeoverResponse(ack, handId, 'tk_tauri');
   }
   const base = config.baseUrl.replace(/\/+$/, '');
-  return fetchJson<TakeoverResult>(`${base}/v1/hands/${encodeURIComponent(handId)}/takeover`, config, {
-    method: 'POST',
-    body: JSON.stringify({ reason }),
-  });
+  const raw = await fetchJson<unknown>(
+    `${base}/v1/hands/${encodeURIComponent(handId)}/takeover`,
+    config,
+    {
+      method: 'POST',
+      body: JSON.stringify({ reason }),
+    }
+  );
+  return normalizeTakeoverResponse(raw, handId, 'tk_http');
 }
 
 export async function requestLiveResume(
@@ -854,26 +950,21 @@ export async function requestLiveResume(
         offlineReasonFromPayload(ack, `Daemon offline while resuming ${handId}`)
       );
     }
-    return {
-      hand_id: typeof ack.hand_id === 'string' ? ack.hand_id : handId,
-      previous_state: normalizeHandState(ack.previous_state ?? 'Paused'),
-      state: normalizeHandState(ack.state ?? 'Running'),
-      url: typeof ack.url === 'string' && ack.url ? ack.url : 'about:blank',
-      snapshot_rev: Number.isFinite(Number(ack.snapshot_rev)) ? Number(ack.snapshot_rev) : 1,
-      human_note:
-        typeof ack.human_note === 'string'
-          ? ack.human_note
-          : humanNote.trim() || null,
-    };
+    return normalizeResumeResponse(ack, handId, humanNote);
   }
   const base = config.baseUrl.replace(/\/+$/, '');
-  return fetchJson<ResumeResult>(`${base}/v1/hands/${encodeURIComponent(handId)}/resume`, config, {
-    method: 'POST',
-    body: JSON.stringify({
-      snapshot: refreshSnapshot,
-      note: humanNote.trim() || undefined,
-    }),
-  });
+  const raw = await fetchJson<unknown>(
+    `${base}/v1/hands/${encodeURIComponent(handId)}/resume`,
+    config,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        snapshot: refreshSnapshot,
+        note: humanNote.trim() || undefined,
+      }),
+    }
+  );
+  return normalizeResumeResponse(raw, handId, humanNote);
 }
 
 export function daemonEventToDto(event: DaemonEvent): DaemonEventDto {
@@ -1495,7 +1586,7 @@ function normalizeHibernateResult(
   };
 }
 
-function normalizeMigrationReport(
+export function normalizeMigrationReport(
   raw: unknown,
   handId: string,
   targetMode: 'eco' | 'full',
@@ -1518,8 +1609,9 @@ function normalizeMigrationReport(
   const snapshotRevFallback =
     (currentHand?.snapshot_rev ?? demoHand?.snapshot_rev ?? 1) + 1;
 
-  const degradations = Array.isArray(raw.degradations)
-    ? raw.degradations
+  const rawDegradations = raw.degradations ?? raw.non_migratable_items;
+  const degradations = Array.isArray(rawDegradations)
+    ? rawDegradations
         .map((item) => String(item).trim())
         .filter((item) => item.length > 0)
     : [];
@@ -1544,7 +1636,9 @@ function normalizeMigrationReport(
     cookies_migrated: Math.max(0, Math.round(finiteNumberOr(raw.cookies_migrated, 0))),
     local_storage_keys_migrated: Math.max(
       0,
-      Math.round(finiteNumberOr(raw.local_storage_keys_migrated, 0))
+      Math.round(
+        finiteNumberOr(raw.local_storage_keys_migrated ?? raw.local_storage_migrated, 0)
+      )
     ),
     form_fields_migrated: Math.max(0, Math.round(finiteNumberOr(raw.form_fields_migrated, 0))),
     runtime_rehydrated:
@@ -1806,7 +1900,7 @@ function extractDagRunsArray(raw: unknown): DagRunSummaryDto[] | null {
   return normalized;
 }
 
-function normalizeEnclaveProxyStatus(
+export function normalizeEnclaveProxyStatus(
   raw: unknown,
   fallbackEnclave: string
 ): EnclaveProxyStatusDto | null {
@@ -1816,7 +1910,8 @@ function normalizeEnclaveProxyStatus(
   const enclave = nonEmptyStringOrNull(raw.enclave) ?? fallbackEnclave;
   const running = typeof raw.running === 'boolean' ? raw.running : false;
   const listenAddr = nonEmptyStringOrNull(raw.listen_addr);
-  const upstreamUrl = nonEmptyStringOrNull(raw.upstream_url);
+  const upstreamUrl =
+    nonEmptyStringOrNull(raw.upstream_url) ?? nonEmptyStringOrNull(raw.upstream_endpoint);
   const routingMode: 'direct' | 'proxy' =
     raw.routing_mode === 'proxy'
       ? 'proxy'
@@ -1834,8 +1929,14 @@ function normalizeEnclaveProxyStatus(
     routing_mode: routingMode,
     upstream_url: upstreamUrl,
     fail_closed: failClosed,
-    allowed_requests: Math.max(0, Math.round(finiteNumberOr(raw.allowed_requests, 0))),
-    blocked_requests: Math.max(0, Math.round(finiteNumberOr(raw.blocked_requests, 0))),
+    allowed_requests: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.requests_allowed ?? raw.allowed_requests, 0))
+    ),
+    blocked_requests: Math.max(
+      0,
+      Math.round(finiteNumberOr(raw.requests_blocked ?? raw.blocked_requests, 0))
+    ),
     fail_closed_blocks: Math.max(0, Math.round(finiteNumberOr(raw.fail_closed_blocks, 0))),
     active_tunnels: Math.max(0, Math.round(finiteNumberOr(raw.active_tunnels, 0))),
     last_checked_at:
@@ -5377,7 +5478,8 @@ export class DaemonControlClient {
   private buildDemoSnapshot(
     currentHands: HandSummary[] | undefined,
     currentEdition: Edition,
-    fallbackReason: string | null
+    fallbackReason: string | null,
+    authError: string | null = null
   ): DaemonSnapshotResult {
     this._connectionMode = 'demo-simulation';
     this._daemonConnected = false;
@@ -5387,6 +5489,7 @@ export class DaemonControlClient {
       mode: 'demo-simulation',
       daemonConnected: false,
       fallbackReason,
+      authError,
       health: computeDemoHealth(hands, currentEdition),
       hands,
       license: buildLicenseStatus(currentEdition),
@@ -5420,19 +5523,28 @@ export class DaemonControlClient {
 
         const latency = nowMs() - started;
         const health = normalizeHealthPayload(healthRaw, latency);
-        this._connectionMode = 'live-tauri';
-        this._daemonConnected = true;
 
         let hands: HandSummary[] = currentHands ? [...currentHands] : [];
         try {
           const handsRaw = await tauri.invoke<unknown>('list_hands');
+          if (isRecord(handsRaw) && handsRaw.daemon_connected === false && isAuthOrRbacError(handsRaw)) {
+            const authReason = formatAuthRbacReason('sahasrad /v1/hands', handsRaw);
+            return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
+          }
           const extracted = extractHandsArray(handsRaw);
           if (extracted !== null) {
             hands = extracted;
           }
-        } catch {
+        } catch (err) {
+          if (isAuthOrRbacError(err)) {
+            const authReason = formatAuthRbacReason('sahasrad /v1/hands', err);
+            return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
+          }
           // Retain previous hands if list_hands fails transiently.
         }
+
+        this._connectionMode = 'live-tauri';
+        this._daemonConnected = true;
 
         let license = buildLicenseStatus(health.edition);
         try {
@@ -5454,6 +5566,7 @@ export class DaemonControlClient {
           mode: 'live-tauri',
           daemonConnected: true,
           fallbackReason: null,
+          authError: null,
           health,
           hands,
           license,
@@ -5482,8 +5595,6 @@ export class DaemonControlClient {
 
       const latency = nowMs() - started;
       const health = normalizeHealthPayload(healthRaw, latency);
-      this._connectionMode = 'live-http';
-      this._daemonConnected = true;
 
       let hands: HandSummary[] = currentHands ? [...currentHands] : [];
       try {
@@ -5492,9 +5603,16 @@ export class DaemonControlClient {
         if (extracted !== null) {
           hands = extracted;
         }
-      } catch {
+      } catch (err) {
+        if (isAuthOrRbacError(err)) {
+          const authReason = formatAuthRbacReason(`${base}/v1/hands`, err);
+          return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
+        }
         // Retain current list if hands endpoint fails transiently.
       }
+
+      this._connectionMode = 'live-http';
+      this._daemonConnected = true;
 
       let license = buildLicenseStatus(health.edition);
       try {
@@ -5516,6 +5634,7 @@ export class DaemonControlClient {
         mode: 'live-http',
         daemonConnected: true,
         fallbackReason: null,
+        authError: null,
         health,
         hands,
         license,
@@ -5718,11 +5837,7 @@ export class DaemonControlClient {
     let result: ResumeResult | null = null;
 
     if (this._daemonConnected) {
-      try {
-        result = await requestLiveResume(this.config, handId, trimmedNote, refreshSnapshot);
-      } catch {
-        result = null;
-      }
+      result = await requestLiveResume(this.config, handId, trimmedNote, refreshSnapshot);
     }
 
     if (!result) {
@@ -6470,28 +6585,36 @@ export class DaemonControlClient {
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('start_dag_run', {
-            payload: wirePayload,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
-            run = normalizeDagRun(unwrapped.data);
-          }
-        } catch {
-          run = null;
+        const resp = await tauri.invoke<unknown>('start_dag_run', {
+          payload: wirePayload,
+        });
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected || !unwrapped.ok) {
+          throw new Error(
+            extractErrorMessage(
+              resp,
+              !unwrapped.connected
+                ? `Daemon offline while starting DAG "${workflowName}"`
+                : `Failed to start DAG "${workflowName}"`
+            )
+          );
         }
+        const normalized = isRecord(unwrapped.data) ? normalizeDagRun(unwrapped.data) : null;
+        if (!normalized) {
+          throw new Error(`Malformed DAG run response from daemon for "${workflowName}"`);
+        }
+        run = normalized;
       } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(`${base}/v1/dags/runs`, this.config, {
-            method: 'POST',
-            body: JSON.stringify(wirePayload),
-          });
-          run = normalizeDagRun(resp);
-        } catch {
-          run = null;
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const resp = await fetchJson<unknown>(`${base}/v1/dags/runs`, this.config, {
+          method: 'POST',
+          body: JSON.stringify(wirePayload),
+        });
+        const normalized = normalizeDagRun(resp);
+        if (!normalized) {
+          throw new Error(`Malformed DAG run response from daemon for "${workflowName}"`);
         }
+        run = normalized;
       }
     }
 
@@ -6819,12 +6942,16 @@ export class DaemonControlClient {
         try {
           const base = this.config.baseUrl.replace(/\/+$/, '');
           const action = start ? 'start' : 'stop';
-          const body = start
-            ? {
-                upstream_url: trimmedUpstream,
-                fail_closed: failClosed,
-              }
-            : {};
+          const startPayload: Record<string, unknown> = {
+            routing_mode: trimmedUpstream ? 'proxy' : 'direct',
+          };
+          if (trimmedUpstream) {
+            startPayload.upstream_endpoint = trimmedUpstream;
+          }
+          if (failClosed) {
+            startPayload.strict_isolation = true;
+          }
+          const body = start ? startPayload : {};
           const resp = await fetchJson<unknown>(
             `${base}/v1/enclaves/${encodeURIComponent(cleanEnclave)}/proxy/${action}`,
             this.config,
@@ -10858,39 +10985,47 @@ export class DaemonControlClient {
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('get_hand_console_logs', {
-            endpoint: null,
-            handId: cleanHandId,
-            query: wireQuery,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok) {
-            const normalized = normalizeConsoleLogResponse(unwrapped.data, cleanHandId);
-            if (normalized) {
-              return normalized;
-            }
-          }
-        } catch {
-          // Fall back cleanly to simulated DevTools logs below.
+        const invokeArgs: Record<string, unknown> = {
+          endpoint: null,
+          handId: cleanHandId,
+          query: wireQuery,
+        };
+        const trimmedToken = this.config.bearerToken.trim();
+        if (trimmedToken) {
+          invokeArgs.bearerToken = trimmedToken;
         }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const params = new URLSearchParams();
-          if (level) params.set('level', level);
-          if (limit !== undefined) params.set('limit', String(limit));
-          if (clear) params.set('clear', 'true');
-          const qs = params.toString();
-          const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/console${qs ? `?${qs}` : ''}`;
-          const resp = await fetchJson<unknown>(url, this.config);
-          const normalized = normalizeConsoleLogResponse(resp, cleanHandId);
-          if (normalized) {
-            return normalized;
-          }
-        } catch {
-          // Fall back cleanly to simulated DevTools logs below.
+        const resp = await tauri.invoke<unknown>('get_hand_console_logs', invokeArgs);
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected || !unwrapped.ok) {
+          throw new Error(
+            extractErrorMessage(
+              resp,
+              !unwrapped.connected
+                ? `Daemon offline while loading console logs for ${cleanHandId}`
+                : `Failed to load console logs for ${cleanHandId}`
+            )
+          );
         }
+        const normalized = normalizeConsoleLogResponse(unwrapped.data, cleanHandId);
+        if (!normalized) {
+          throw new Error(`Malformed console logs payload from daemon for ${cleanHandId}`);
+        }
+        return normalized;
+      }
+      if (this._connectionMode === 'live-http') {
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const params = new URLSearchParams();
+        if (level) params.set('level', level);
+        if (limit !== undefined) params.set('limit', String(limit));
+        if (clear) params.set('clear', 'true');
+        const qs = params.toString();
+        const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/console${qs ? `?${qs}` : ''}`;
+        const resp = await fetchJson<unknown>(url, this.config);
+        const normalized = normalizeConsoleLogResponse(resp, cleanHandId);
+        if (!normalized) {
+          throw new Error(`Malformed console logs payload from daemon for ${cleanHandId}`);
+        }
+        return normalized;
       }
     }
 
@@ -10945,41 +11080,49 @@ export class DaemonControlClient {
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('get_hand_network_logs', {
-            endpoint: null,
-            handId: cleanHandId,
-            query: wireQuery,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok) {
-            const normalized = normalizeNetworkLogResponse(unwrapped.data, cleanHandId);
-            if (normalized) {
-              return normalized;
-            }
-          }
-        } catch {
-          // Fall back cleanly to simulated network logs below.
+        const invokeArgs: Record<string, unknown> = {
+          endpoint: null,
+          handId: cleanHandId,
+          query: wireQuery,
+        };
+        const trimmedToken = this.config.bearerToken.trim();
+        if (trimmedToken) {
+          invokeArgs.bearerToken = trimmedToken;
         }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const params = new URLSearchParams();
-          if (statusMin !== undefined) params.set('status_min', String(statusMin));
-          if (urlContains) params.set('url_contains', urlContains);
-          if (failedOnly) params.set('failed_only', 'true');
-          if (limit !== undefined) params.set('limit', String(limit));
-          if (clear) params.set('clear', 'true');
-          const qs = params.toString();
-          const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/network${qs ? `?${qs}` : ''}`;
-          const resp = await fetchJson<unknown>(url, this.config);
-          const normalized = normalizeNetworkLogResponse(resp, cleanHandId);
-          if (normalized) {
-            return normalized;
-          }
-        } catch {
-          // Fall back cleanly to simulated network logs below.
+        const resp = await tauri.invoke<unknown>('get_hand_network_logs', invokeArgs);
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected || !unwrapped.ok) {
+          throw new Error(
+            extractErrorMessage(
+              resp,
+              !unwrapped.connected
+                ? `Daemon offline while loading network logs for ${cleanHandId}`
+                : `Failed to load network logs for ${cleanHandId}`
+            )
+          );
         }
+        const normalized = normalizeNetworkLogResponse(unwrapped.data, cleanHandId);
+        if (!normalized) {
+          throw new Error(`Malformed network logs payload from daemon for ${cleanHandId}`);
+        }
+        return normalized;
+      }
+      if (this._connectionMode === 'live-http') {
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const params = new URLSearchParams();
+        if (statusMin !== undefined) params.set('status_min', String(statusMin));
+        if (urlContains) params.set('url_contains', urlContains);
+        if (failedOnly) params.set('failed_only', 'true');
+        if (limit !== undefined) params.set('limit', String(limit));
+        if (clear) params.set('clear', 'true');
+        const qs = params.toString();
+        const url = `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/network${qs ? `?${qs}` : ''}`;
+        const resp = await fetchJson<unknown>(url, this.config);
+        const normalized = normalizeNetworkLogResponse(resp, cleanHandId);
+        if (!normalized) {
+          throw new Error(`Malformed network logs payload from daemon for ${cleanHandId}`);
+        }
+        return normalized;
       }
     }
 
@@ -11042,34 +11185,45 @@ export class DaemonControlClient {
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('capture_hand_screenshot', {
-            endpoint: null,
-            handId: cleanHandId,
-            payload: wirePayload,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok) {
-            result = normalizeScreenshotResponse(unwrapped.data, cleanHandId, normalizedFormat);
-          }
-        } catch {
-          result = null;
+        const invokeArgs: Record<string, unknown> = {
+          endpoint: null,
+          handId: cleanHandId,
+          payload: wirePayload,
+        };
+        const trimmedToken = this.config.bearerToken.trim();
+        if (trimmedToken) {
+          invokeArgs.bearerToken = trimmedToken;
+        }
+        const resp = await tauri.invoke<unknown>('capture_hand_screenshot', invokeArgs);
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected || !unwrapped.ok) {
+          throw new Error(
+            extractErrorMessage(
+              resp,
+              !unwrapped.connected
+                ? `Daemon offline while capturing screenshot for ${cleanHandId}`
+                : `Failed to capture screenshot for ${cleanHandId}`
+            )
+          );
+        }
+        result = normalizeScreenshotResponse(unwrapped.data, cleanHandId, normalizedFormat);
+        if (!result) {
+          throw new Error(`Malformed screenshot payload from daemon for ${cleanHandId}`);
         }
       } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/screenshot`,
-            this.config,
-            {
-              method: 'POST',
-              body: JSON.stringify(wirePayload),
-            },
-            EXPORT_REQUEST_TIMEOUT_MS
-          );
-          result = normalizeScreenshotResponse(resp, cleanHandId, normalizedFormat);
-        } catch {
-          result = null;
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const resp = await fetchJson<unknown>(
+          `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/screenshot`,
+          this.config,
+          {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          },
+          EXPORT_REQUEST_TIMEOUT_MS
+        );
+        result = normalizeScreenshotResponse(resp, cleanHandId, normalizedFormat);
+        if (!result) {
+          throw new Error(`Malformed screenshot payload from daemon for ${cleanHandId}`);
         }
       }
     }
@@ -11150,34 +11304,45 @@ export class DaemonControlClient {
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('capture_hand_pdf', {
-            endpoint: null,
-            handId: cleanHandId,
-            payload: wirePayload,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok) {
-            result = normalizePdfExportResponse(unwrapped.data, cleanHandId);
-          }
-        } catch {
-          result = null;
+        const invokeArgs: Record<string, unknown> = {
+          endpoint: null,
+          handId: cleanHandId,
+          payload: wirePayload,
+        };
+        const trimmedToken = this.config.bearerToken.trim();
+        if (trimmedToken) {
+          invokeArgs.bearerToken = trimmedToken;
+        }
+        const resp = await tauri.invoke<unknown>('capture_hand_pdf', invokeArgs);
+        const unwrapped = unwrapBridgeResponse(resp);
+        if (!unwrapped.connected || !unwrapped.ok) {
+          throw new Error(
+            extractErrorMessage(
+              resp,
+              !unwrapped.connected
+                ? `Daemon offline while exporting PDF for ${cleanHandId}`
+                : `Failed to export PDF for ${cleanHandId}`
+            )
+          );
+        }
+        result = normalizePdfExportResponse(unwrapped.data, cleanHandId);
+        if (!result) {
+          throw new Error(`Malformed PDF export payload from daemon for ${cleanHandId}`);
         }
       } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/pdf`,
-            this.config,
-            {
-              method: 'POST',
-              body: JSON.stringify(wirePayload),
-            },
-            EXPORT_REQUEST_TIMEOUT_MS
-          );
-          result = normalizePdfExportResponse(resp, cleanHandId);
-        } catch {
-          result = null;
+        const base = this.config.baseUrl.replace(/\/+$/, '');
+        const resp = await fetchJson<unknown>(
+          `${base}/v1/hands/${encodeURIComponent(cleanHandId)}/pdf`,
+          this.config,
+          {
+            method: 'POST',
+            body: JSON.stringify(wirePayload),
+          },
+          EXPORT_REQUEST_TIMEOUT_MS
+        );
+        result = normalizePdfExportResponse(resp, cleanHandId);
+        if (!result) {
+          throw new Error(`Malformed PDF export payload from daemon for ${cleanHandId}`);
         }
       }
     }
