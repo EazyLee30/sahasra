@@ -2,7 +2,7 @@
 # Winget version manifest for Sahasra (https://github.com/EazyLee30/sahasra)
 
 PackageIdentifier: EazyLee30.Sahasra
-PackageVersion: 1.3.3
+PackageVersion: 1.3.4
 DefaultLocale: en-US
 ManifestType: version
 ManifestVersion: 1.6.0

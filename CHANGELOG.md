@@ -8,6 +8,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.3.4] - 2026-12-11
+
+### Security
+- **Daemon RBAC, Enclave Isolation & Persisted Audit Chain (#41 / #52)**:
+  - Closed `?enclave=` query-parameter spoofing across `/v1/hands/{id}*`, `/v1/enclaves/{name}*`, and POST payload routes; matched exact static `/v1/hands/{api|mcp|desktop|script}` sub-routes and rejected reserved or path-unsafe hand/enclave names.
+  - Prevented enclave-scoped `Admin` privilege escalation when minting or revoking RBAC tokens, enforced cross-enclave authorization on `source_hand_id` (blocking `HttpOnly` cookie theft in `/v1/hands/script/run`), `/v1/schedules`, `/v1/multicursor/groups`, `/v1/dags/runs`, and `/v1/swarms`, and filtered unscoped list/audit endpoints strictly to the caller's allowed enclaves.
+  - Propagated per-request `CallerSource` (`HumanLocal` / `ExternalApi` / `McpAgent`) so `human_only` and `supervised` (`pause_on_urls` / `pause_on_actions`) enclave policies trigger properly, required `ManageHands` for `?clear=true` on console/network buffers, aligned `/v1/rbac/status` with enforcement mode, attributed audit records to authenticated RBAC principals, and persisted audit hash-chain columns (`sequence`, `prev_hash`, `entry_hash`) in SQLite so tampering sets `chain_valid: false`.
+- **Eco Engine SSRF Protection (#42 / #51)**: Enforced `NetPolicyGuard` (`allow_domains` / `deny_domains`) inside `NativeHttpEcoDriver::fetch_http` across initial URLs, 301/302 redirect hops, link clicks, and form submissions.
+- **MCP `--enclave-allow` & `--read-only` Hardening (#43 / #48)**: Enforced `--enclave-allow` on `sahasra_schedule_watch`, `sahasra_api_invoke`, `dag_approve`, and `swarm_status` (failing closed when run enclaves are missing/disallowed), filtered mutating tools out of `tools/list` under `--read-only`, and trimmed whitespace around comma-separated `--enclave-allow` entries.
+
+### Added
+- **Official MCP Registry & Zero-Dependency `sahasra-mcp` Launcher (`server.json`, `packages/sahasra-mcp/`)**: Published official `io.github.EazyLee30/sahasra` MCP Registry manifest and `npx -y sahasra-mcp` stdio launcher with fail-closed SHA-256 release binary verification and `.sha256` sidecar self-healing on corrupt caches (#44 / #47).
+- **WebP Screenshots & Python SDK `hand_inspect` Parity (#41 / #42 / #45)**: Added end-to-end `"webp"` (`image/webp`) screenshot support in `sahasra-proto` and `sahasrad`, and added Wave L/M `hand_inspect` (console/network/screenshot/pdf) plus `swarm_status(include_results=False)` support to `sdk/python/sahasra_sdk/tools.py`.
+- **Sahasra Desk Tauri Wave M IPC Commands (#46 / #50)**: Implemented and registered `get_hand_console_logs`, `get_hand_network_logs`, `capture_hand_screenshot`, and `capture_hand_pdf` in `apps/sahasra-desk/src-tauri`, and preserved `health.driver` in `DaemonHealthDto`.
+
+### Fixed
+- **Chrome CDP Typing, Cross-Origin Iframes, Scoped Snapshots & DevTools (#42 / #51)**: Fixed ASCII punctuation corruption (e.g. `.` triggering `VK_DELETE`) and dropped `\n` in `act type`, resolved cross-origin and sandboxed iframe pointer coordinates via CDP `Page.getFrameTree` + `DOM.getFrameOwner` + `DOM.getBoxModel`, included HTTP 4xx/5xx in `hand network --failed-only`, preserved active page handles and `--diff` baselines on `--selector`/`--max-nodes` snapshots, restored real JS exception messages in `evaluate_js` (fixing `wait-selector` invalid-CSS fast-fail), and fixed negative-offset offscreen `--selector` screenshot clipping.
+- **Eco Engine `gzip`, Non-UTF-8 Charsets, `upload`, & Wave L/M Parity (#42 / #51)**: Added bounded `gzip`/`deflate` decompression and `Content-Type`/`<meta charset>` decoding, validated `<input type="file">` and regular file paths on `upload`, recorded HTTP requests in `/network`, added `>` CSS child selector support, and wired `srcdoc` text/form handling.
+- **Daemon Lifecycle, Scheduler Race & Query/WS Filters (#41 / #52)**: Fixed `hand close <NAME>` and canonical `hand_id` handling in `hibernate`/`resume`/`takeover`, raised `act wait` cap to 30s with explicit validation, added in-flight cancellation on `hand close`, eliminated scheduler `schedules_state.json.tmp` save races, honored `HandListFilter.include_hibernated`, `AuditQuery` filters, and `/v1/events` WebSocket `subscribe` filters, and recorded `ActKind::Navigate` in simulated script recordings.
+- **CLI & MCP Protocol Compliance (#43 / #48 & #44 / #47)**: Fixed JSON-RPC 2.0 handling of `"id": null`, `-32600`/`-32602`, and strict tool parameter typing, resolved relative `act upload` paths against the CLI's CWD, unified `hand_id` validation across `DaemonClient`, formatted `--json` clap errors as JSON envelopes, completed missing MCP `inputSchema` parameters within compact byte budgets, and fixed `sahasra-mcp` argument splitting and `-h`/`-V` flag interception.
+- **TypeScript/Python SDKs & Sahasra Desk Live Parity (#45 / #49 & #46 / #50)**: Fixed TS SDK wire DTOs (`startDagRun` flat `DagNodeSpec`, `DagRunSummary`, `navigate`/`takeover`/`resume`, Multi-Cursor `vars`/`deliveries`, flat `EnclaveProxyStatus`, `ProtocolPipelineStep` `name`/`extract_header`, `HibernateHandResponse`/`ShutdownDaemonResponse`), stopped Sahasra Desk from silently swallowing live HTTP/Tauri errors into fake demo payloads, fixed RBAC 403/0-hands/Wake handling, and aligned `live-http` state, proxy, DAG, and migration normalizers.
+
+---
+
 ## [1.3.3] - 2026-12-08
 
 ### Added

@@ -5,12 +5,12 @@
 # Every InstallerSha256 entry below uses a valid 64-hex uppercase placeholder
 # (64 zeros). Release automation replaces each placeholder with the exact
 # uppercase SHA-256 digest from checksums-sha256.txt:
-#   https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/checksums-sha256.txt
+#   https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/checksums-sha256.txt
 # prior to submitting this manifest set to microsoft/winget-pkgs.
 # Validate locally on Windows with: winget validate --manifest packaging/winget
 
 PackageIdentifier: EazyLee30.Sahasra
-PackageVersion: 1.3.3
+PackageVersion: 1.3.4
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.17763.0
@@ -29,7 +29,7 @@ Installers:
         PortableCommandAlias: sahasra
       - RelativeFilePath: sahasrad.exe
         PortableCommandAlias: sahasrad
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-v1.3.3-windows-x86_64.zip
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-v1.3.4-windows-x86_64.zip
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 
@@ -41,54 +41,54 @@ Installers:
         PortableCommandAlias: sahasra
       - RelativeFilePath: sahasrad.exe
         PortableCommandAlias: sahasrad
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-v1.3.3-windows-aarch64.zip
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-v1.3.4-windows-aarch64.zip
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
 
   # Sahasra Desk (dev.sahasra.desk) Tauri v2 MSI installers
   - Architecture: x64
     InstallerType: msi
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-desk-v1.3.3-windows-x86_64.msi
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-desk-v1.3.4-windows-x86_64.msi
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     AppsAndFeaturesEntries:
       - DisplayName: Sahasra Desk
         Publisher: Eazy Lee
-        DisplayVersion: 1.3.3
+        DisplayVersion: 1.3.4
         InstallerType: msi
 
   - Architecture: arm64
     InstallerType: msi
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-desk-v1.3.3-windows-aarch64.msi
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-desk-v1.3.4-windows-aarch64.msi
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     AppsAndFeaturesEntries:
       - DisplayName: Sahasra Desk
         Publisher: Eazy Lee
-        DisplayVersion: 1.3.3
+        DisplayVersion: 1.3.4
         InstallerType: msi
 
   # Sahasra Desk (dev.sahasra.desk) Tauri v2 NSIS installers
   - Architecture: x64
     InstallerType: nullsoft
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-desk-v1.3.3-windows-x86_64-setup.exe
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-desk-v1.3.4-windows-x86_64-setup.exe
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     AppsAndFeaturesEntries:
       - DisplayName: Sahasra Desk
         Publisher: Eazy Lee
-        DisplayVersion: 1.3.3
+        DisplayVersion: 1.3.4
         InstallerType: nullsoft
 
   - Architecture: arm64
     InstallerType: nullsoft
-    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.3/sahasra-desk-v1.3.3-windows-aarch64-setup.exe
+    InstallerUrl: https://github.com/EazyLee30/sahasra/releases/download/v1.3.4/sahasra-desk-v1.3.4-windows-aarch64-setup.exe
     # PLACEHOLDER: replaced from checksums-sha256.txt by release automation prior to winget-pkgs submission.
     InstallerSha256: "0000000000000000000000000000000000000000000000000000000000000000"
     AppsAndFeaturesEntries:
       - DisplayName: Sahasra Desk
         Publisher: Eazy Lee
-        DisplayVersion: 1.3.3
+        DisplayVersion: 1.3.4
         InstallerType: nullsoft
 
 ManifestType: installer

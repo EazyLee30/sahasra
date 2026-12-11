@@ -1,6 +1,6 @@
 {
   "name": "sahasra-desk",
-  "version": "1.3.3",
+  "version": "1.3.4",
   "private": true,
   "type": "module",
   "description": "Sahasra Control Deck — Local-first Swarm Grid, multi-cursor telemetry, and zero-restart human takeover UI (Tauri v2 + React 19)",

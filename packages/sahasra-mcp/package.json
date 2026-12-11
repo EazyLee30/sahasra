@@ -1,7 +1,7 @@
 {
   "name": "sahasra-mcp",
-  "version": "1.3.4",
-  "sahasraVersion": "1.3.3",
+  "version": "1.3.5",
+  "sahasraVersion": "1.3.4",
   "mcpName": "io.github.EazyLee30/sahasra",
   "description": "Zero-dependency stdio MCP launcher for Sahasra (千手) — downloads SHA-256 verified release binaries and runs `sahasra mcp`.",
   "type": "module",
