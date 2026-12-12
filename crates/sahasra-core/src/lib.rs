@@ -4,6 +4,7 @@
 pub mod commercial;
 pub mod config;
 pub mod domain;
+pub mod downloads;
 pub mod error;
 pub mod ext;
 pub mod fleet;

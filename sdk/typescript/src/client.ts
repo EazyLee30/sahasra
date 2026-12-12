@@ -16,6 +16,10 @@ import type {
   AuditRecord,
   BroadcastMultiCursorRequest,
   BroadcastReceipt,
+  BrowserDownload,
+  BrowserDownloadCommand,
+  BrowserDownloadContent,
+  BrowserDownloadList,
   CallMcpHandRequest,
   CloudNodeSpec,
   ConsoleLogResponse,
@@ -1474,6 +1478,47 @@ export class SahasraClient {
       { body: req ?? {} },
       options,
     );
+  }
+
+  /** List the Hand's download metadata. */
+  async browserDownloads(
+    handId: HandId,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadList> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('GET', `/v1/hands/${id}/downloads`, undefined, options);
+  }
+
+  /** Read status for a single download. */
+  async browserDownloadStatus(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}`, undefined, options);
+  }
+
+  /** Enable or cancel a controlled download. */
+  async controlBrowserDownload(
+    handId: HandId,
+    body: BrowserDownloadCommand,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('POST', `/v1/hands/${id}/downloads`, { body }, options);
+  }
+
+  /** Read completed bytes in a base64 envelope. */
+  async browserDownloadContent(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadContent> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}/content`, undefined, options);
   }
 
   /** Alias for {@link captureScreenshot} (`POST /v1/hands/{id}/screenshot`). */

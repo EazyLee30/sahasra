@@ -10,6 +10,9 @@ use hyper::body::Bytes;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
@@ -2345,6 +2348,39 @@ impl DaemonClient {
         self.post(&path, req).await
     }
 
+    /// Read the metadata for the Hand's retained downloads.
+    pub async fn browser_downloads(&self, hand: &str) -> Result<BrowserDownloadList, CliError> {
+        self.get(&downloads_path(hand)?).await
+    }
+
+    /// Read one download's status.
+    pub async fn browser_download_status(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownload, CliError> {
+        self.get(&download_path(hand, id)?).await
+    }
+
+    /// Retrieve the exact bytes of a completed download in a base64 envelope.
+    pub async fn browser_download_content(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownloadContent, CliError> {
+        self.get(&format!("{}/content", download_path(hand, id)?))
+            .await
+    }
+
+    /// Enable or cancel a controlled download.
+    pub async fn control_browser_download(
+        &self,
+        hand: &str,
+        command: &BrowserDownloadCommand,
+    ) -> Result<BrowserDownload, CliError> {
+        self.post(&downloads_path(hand)?, command).await
+    }
+
     /// `POST /v1/hands/{id}/pdf`
     pub async fn capture_pdf(
         &self,
@@ -2772,6 +2808,27 @@ pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError
         None,
         "Provide a valid Hand ID (e.g. `h1`) or unique Hand name.",
     )
+}
+
+fn downloads_path(hand: &str) -> Result<String, CliError> {
+    Ok(format!(
+        "/v1/hands/{}/downloads",
+        encode_uri_component(validate_hand_path_segment(hand)?)
+    ))
+}
+
+fn download_path(hand: &str, id: &str) -> Result<String, CliError> {
+    let id = validate_path_segment(
+        id,
+        "download identifier",
+        None,
+        "Use the ID returned when enabling the download.",
+    )?;
+    Ok(format!(
+        "{}/{}",
+        downloads_path(hand)?,
+        encode_uri_component(id)
+    ))
 }
 
 /// Validates an RBAC token identifier used inside `/v1/rbac/tokens/{id}` URL path segments.

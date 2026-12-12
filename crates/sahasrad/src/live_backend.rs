@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleLogResponse,
@@ -90,6 +93,9 @@ use crate::v02_controls::{
     compute_utilization_pct, every_nth_frame_to_fps, sanitize_screencast_config,
     target_mb_below_warn, watermark_for_usage,
 };
+
+#[path = "live_downloads.rs"]
+mod live_downloads;
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
@@ -327,8 +333,10 @@ impl SharedChromiumHost {
 enum LiveBrowserRuntime {
     Chromium {
         profile_dir: PathBuf,
+        debug_port: u16,
         driver: Arc<ChromiumCdpDriver>,
         process: Arc<dyn ManagedBrowserProcess>,
+        downloads: Option<crate::downloads::HandDownloads>,
     },
     PooledChromium {
         pool: ChromiumHostPool,
@@ -336,6 +344,7 @@ enum LiveBrowserRuntime {
         browser_context_id: String,
         target_id: String,
         driver: Arc<ChromiumCdpDriver>,
+        downloads: Option<crate::downloads::HandDownloads>,
     },
     NativeEco {
         driver: Arc<NativeHttpEcoDriver>,
@@ -354,6 +363,21 @@ enum LiveBrowserRuntime {
 }
 
 impl LiveBrowserRuntime {
+    fn chromium(
+        profile_dir: PathBuf,
+        debug_port: u16,
+        driver: Arc<ChromiumCdpDriver>,
+        process: Arc<dyn ManagedBrowserProcess>,
+    ) -> Self {
+        Self::Chromium {
+            profile_dir,
+            debug_port,
+            driver,
+            process,
+            downloads: None,
+        }
+    }
+
     fn driver(&self) -> LiveHandDriver {
         match self {
             Self::Chromium { driver, .. } | Self::PooledChromium { driver, .. } => {
@@ -428,7 +452,12 @@ impl LiveBrowserRuntime {
                 profile_dir,
                 driver,
                 process,
+                downloads,
+                ..
             } => {
+                if let Some(downloads) = downloads {
+                    downloads.shutdown().await;
+                }
                 cleanup_unregistered_hand(&driver, &process, &profile_dir, probe_os_processes)
                     .await;
             }
@@ -438,7 +467,11 @@ impl LiveBrowserRuntime {
                 browser_context_id,
                 target_id,
                 driver,
+                downloads,
             } => {
+                if let Some(downloads) = downloads {
+                    downloads.shutdown().await;
+                }
                 if let Err(err) = driver.close().await {
                     tracing::debug!(error = %err, "ignoring CDP page close error during pooled hand teardown");
                 }
@@ -2127,6 +2160,7 @@ impl LiveChromiumBackend {
                 browser_context_id,
                 target_id,
                 driver,
+                downloads: None,
             });
         }
 
@@ -2284,11 +2318,7 @@ impl LiveChromiumBackend {
         let rss_mb = estimated_ram_mb_for(validated.engine_mode).max(1);
 
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                driver,
-                process,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             summary_url,
             summary_title,
             rss_mb,
@@ -3587,12 +3617,14 @@ impl LiveChromiumBackend {
             .url
             .clone()
             .unwrap_or_else(|| "about:blank".to_owned());
-        Ok((
-            previous_state,
-            takeover_token,
-            meta.summary.clone(),
-            eff_url,
-        ))
+        let summary = meta.summary.clone();
+        drop(meta);
+        if let Some(runtime) = entry.runtime.read().await.as_ref()
+            && let Ok(Some(downloads)) = runtime.downloads()
+        {
+            downloads.cancel_active("hand_paused").await;
+        }
+        Ok((previous_state, takeover_token, summary, eff_url))
     }
 
     async fn takeover_inner(
@@ -3957,11 +3989,7 @@ impl LiveChromiumBackend {
         let sampled = self.sample_rss_for_pids(&[pid]).await;
         let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                driver,
-                process,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             restored,
             rss_mb,
         ))
@@ -6409,6 +6437,37 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.capture_screenshot_inner(hand_id, req))
+    }
+
+    fn browser_downloads(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadList>> {
+        Box::pin(self.downloads_list_inner(hand_id.clone()))
+    }
+
+    fn browser_download_status(
+        &self,
+        hand_id: &HandId,
+        id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(self.download_status_inner(hand_id.clone(), id))
+    }
+
+    fn browser_download_content(
+        &self,
+        hand_id: &HandId,
+        id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadContent>> {
+        Box::pin(self.download_content_inner(hand_id.clone(), id))
+    }
+
+    fn control_browser_download(
+        &self,
+        hand_id: &HandId,
+        command: BrowserDownloadCommand,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(self.download_control_inner(hand_id.clone(), command))
     }
 
     fn capture_pdf(
