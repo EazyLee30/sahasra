@@ -144,32 +144,83 @@ const IFRAME_ELEMENT_CENTER_JS: &str = r"function(scrollIntoView) {
   }
   return { x, y };
 }";
-pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
+pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
+  const blocked = reason => ({ ok: false, blocked: reason });
   if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
-    return { ok: false, error: 'target element is not a <select> control' };
+    return blocked('target element is not a <select> control');
   }
-  const t = String(target);
-  const tTrim = t.trim();
-  const tLower = tTrim.toLowerCase();
-  const opts = Array.from(this.options || []);
-  let matched = opts.find((opt) => opt.value === t || (opt.textContent || '').trim() === tTrim);
+  // closest() stops at a shadow root and skips assigned slots. Recheck the
+  // composed ancestors at dispatch time, even for a previously enabled menu.
+  const disabled = el => {
+    if (el.disabled || el.matches?.(':disabled')) return true;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode?.().host) {
+      if (node === this && el !== this) break; // Already checked the menu.
+      if (node.matches?.('[inert], [aria-disabled="true" i], optgroup[disabled]')) return true;
+    }
+    return false;
+  };
+  if (this.isConnected === false) return blocked('STALE_ELEMENT_REF: detached select');
+  if (disabled(this)) return blocked('select is disabled or inert');
+  if (this.matches?.('[aria-readonly="true" i]')) return blocked('select is read-only');
+  if (requireLayout && (!this.getClientRects().length ||
+      this.ownerDocument.defaultView.getComputedStyle(this).visibility !== 'visible'))
+    return blocked('select is not visible');
+
+  const text = String(target);
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
+  const label = opt => (opt.label || opt.textContent || '').trim();
+  const options = Array.from(this.options || []);
+  const match = opts => opts.find(opt => opt.value === text)
+    || opts.find(opt => label(opt) === trimmed)
+    || opts.find(opt => String(opt.value || '').trim().toLowerCase() === lower
+      || label(opt).toLowerCase() === lower);
+  const matched = match(options.filter(opt => !disabled(opt)));
   if (!matched) {
-    matched = opts.find((opt) =>
-      String(opt.value || '').trim().toLowerCase() === tLower
-        || (opt.textContent || '').trim().toLowerCase() === tLower
-    );
+    if (match(options)) return blocked('matching option is disabled or inert');
+    return blocked('no <option> matched "' + text + '" among ' + options.length + ' options');
   }
-  if (!matched) {
-    return {
-      ok: false,
-      error: 'no <option> matched "' + t + '" among ' + opts.length + ' options'
-    };
-  }
-  this.value = matched.value;
-  matched.selected = true;
+
+  // Selecting by value can activate an earlier, disabled duplicate.
+  this.selectedIndex = options.indexOf(matched);
+  if (!matched.selected)
+    return { ok: false, error: 'failed to select the matched option' };
   this.dispatchEvent(new Event('input', { bubbles: true }));
   this.dispatchEvent(new Event('change', { bubbles: true }));
   return { ok: true, value: this.value };
+}"#;
+
+// The same probe runs before DOM.focus and again before dispatch because
+// focusing a field can redirect focus or change the field's editability.
+const TYPE_TARGET_JS: &str = r#"async function(typeCheck) {
+    if (typeCheck !== "editable") await Promise.resolve();
+    if (!this.isConnected) return {detached: true};
+    if (typeCheck !== "frame" && typeCheck !== "focus") {
+        const editor = this.localName === "input"
+            ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
+            : this.localName === "textarea" ||
+              (this.isContentEditable && this.localName !== "button" && this.localName !== "select");
+        if (!editor) return {blocked: "expected an editable text input, textarea or contenteditable element"};
+        if (this.matches(":disabled")) return {blocked: "target is disabled"};
+        for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            if (el.matches('[inert], [aria-disabled="true" i]'))
+                return {blocked: "target is disabled or inert"};
+        }
+        if (this.readOnly || this.matches('[aria-readonly="true" i]'))
+            return {blocked: "target is read-only"};
+        const doc = this.ownerDocument;
+        if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
+            return {blocked: "target is not visible"};
+    }
+    if (typeCheck !== "editable") {
+        for (let el = this; el;) {
+            const root = el.getRootNode();
+            if (root.activeElement !== el)
+                return {blocked: "target did not retain keyboard focus"};
+            el = root.host;
+        }
+    }
+    return {ready: true};
 }"#;
 
 // Prepare or inspect the resolved DOM object. CDP input performs the edits so
@@ -178,7 +229,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     const fail = error => ({error});
     const blocked = reason => ({blocked: reason});
     if (!this.isConnected || this.nodeType !== 1)
-        return fail("STALE_ELEMENT_REF: target is not a connected element");
+        return blocked("STALE_ELEMENT_REF: target is not a connected element");
     const doc = this.ownerDocument;
     const root = this.getRootNode();
     const editable = this.isContentEditable && !this.parentElement?.isContentEditable;
@@ -188,8 +239,58 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     if (action === "value") return {value: value()};
     if (action === "checked") return {value: this.checked};
 
-    if (this.matches(":disabled") || this.closest('button:disabled, [inert], [aria-disabled="true" i]'))
-        return blocked("target is disabled or inert");
+    // Map the viewport through the frame's content box. A bounding rectangle
+    // only encodes the transform reliably when both axes retain their direction.
+    const mapFramePoint = ({ x, y }, toParent) => {
+        const unresolved = () => blocked("cannot resolve the target frame's pointer geometry");
+        if (!["frame", "iframe"].includes(this.localName)) return unresolved();
+        const win = doc.defaultView;
+        for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            const style = win.getComputedStyle(el);
+            if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+                (style.zoom && !["1", "normal"].includes(style.zoom)) ||
+                (style.perspective && style.perspective !== "none") ||
+                (style.rotate && style.rotate !== "none") ||
+                (style.scale && style.scale !== "none") ||
+                (style.translate && style.translate !== "none") ||
+                (style.offsetPath && style.offsetPath !== "none")) return unresolved();
+            if (style.transform !== "none") {
+                const matrix = new win.DOMMatrixReadOnly(style.transform);
+                if (!matrix.is2D || matrix.b !== 0 || matrix.c !== 0 ||
+                    !(matrix.a > 0 && matrix.d > 0)) return unresolved();
+            }
+        }
+        const css = win.getComputedStyle(this);
+        const rect = this.getBoundingClientRect();
+        const left = parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft);
+        const right = parseFloat(css.borderRightWidth) + parseFloat(css.paddingRight);
+        const top = parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop);
+        const bottom = parseFloat(css.borderBottomWidth) + parseFloat(css.paddingBottom);
+        if (!css.width.endsWith("px") || !css.height.endsWith("px")) return unresolved();
+        const borderBox = css.boxSizing === "border-box";
+        const width = parseFloat(css.width) - (borderBox ? left + right : 0);
+        const height = parseFloat(css.height) - (borderBox ? top + bottom : 0);
+        const sx = rect.width / (width + left + right);
+        const sy = rect.height / (height + top + bottom);
+        if (![sx, sy, width, height].every(v => Number.isFinite(v) && v > 0))
+            return unresolved();
+
+        const cx = toParent ? x : (x - rect.left) / sx - left;
+        const cy = toParent ? y : (y - rect.top) / sy - top;
+        if (!(cx >= 0 && cx < width && cy >= 0 && cy < height))
+            return blocked("pointer falls outside the target frame's content box");
+        return {value: toParent ? [
+            rect.left + sx * (cx + left), rect.top + sy * (cy + top)
+        ] : [cx, cy]};
+    };
+    if (action === "frame_map") return mapFramePoint(arg, true);
+    const pointerCheck = action === "pointer" || action === "frame_point";
+    const allowDisabled = pointerCheck && arg.allowDisabled;
+    if (!allowDisabled && this.matches(":disabled")) return blocked("target is disabled");
+    for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+        if (el.matches("[inert]") || (!allowDisabled && el.matches('button:disabled, [aria-disabled="true" i]')))
+            return blocked("target is disabled or inert");
+    }
     if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
         return blocked("target is not visible");
 
@@ -199,8 +300,8 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             return fail(action === "check" ? "expected a native checkbox or radio button" : "expected a native checkbox");
         return {value: this.checked};
     }
-    if (action === "pointer" || action === "frame_point") {
-        const [x, y] = arg;
+    if (pointerCheck) {
+        const { x, y } = arg;
         let hit = doc.elementFromPoint(x, y);
         while (hit) {
             const shadow = hit.shadowRoot || (root.host === hit ? root : null);
@@ -211,12 +312,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         if (action === "frame_point") {
             if (hit !== this || !["frame", "iframe"].includes(this.localName))
                 return blocked("target frame does not receive pointer events at the element's center");
-            const rect = this.getBoundingClientRect();
-            const css = doc.defaultView.getComputedStyle(this);
-            return {value: [
-                x - rect.left - parseFloat(css.borderLeftWidth) - parseFloat(css.paddingLeft),
-                y - rect.top - parseFloat(css.borderTopWidth) - parseFloat(css.paddingTop)
-            ]};
+            return mapFramePoint(arg, false);
         }
         for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
             if (el === this) return {value: true};
@@ -224,15 +320,17 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         return blocked("target does not receive pointer events at its center");
     }
 
-    if (action === "edit") {
+    if (action === "edit" || action === "activated_edit") {
         const singleLine = this.localName === "input" &&
             ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
         if (!editable && !singleLine && this.localName !== "textarea")
             return fail("expected a text input, textarea or contenteditable host");
-        if (this.readOnly || this.getAttribute("aria-readonly") === "true")
+        if (this.readOnly || this.matches('[aria-readonly="true" i]'))
             return blocked("target is read-only");
         if (singleLine && arg.includes("\n"))
             return fail("single-line text inputs cannot contain line breaks");
+        // Avoid blurring another page for a disabled or read-only target.
+        if (action === "edit" && !doc.hasFocus()) return {value: "activate"};
     }
     this.focus();
     if (!this.isConnected || root.activeElement !== this)
@@ -1424,6 +1522,7 @@ pub struct ChromiumCdpDriver {
     capabilities: DriverCapabilities,
     snapshots: Mutex<SnapshotEngine>,
     iframe_backend_frames: Mutex<HashMap<i64, IframeNodeTarget>>,
+    handle_documents: Mutex<HashMap<i64, i64>>,
     oopif_sessions: Mutex<HashMap<String, String>>,
     oopif_frame_indices: Mutex<HashMap<String, i64>>,
     devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
@@ -1491,6 +1590,7 @@ impl ChromiumCdpDriver {
             capabilities,
             snapshots: Mutex::new(SnapshotEngine::new()),
             iframe_backend_frames: Mutex::new(HashMap::new()),
+            handle_documents: Mutex::new(HashMap::new()),
             oopif_sessions: Mutex::new(HashMap::new()),
             oopif_frame_indices: Mutex::new(HashMap::new()),
             devtools_logs,
@@ -1529,6 +1629,7 @@ impl ChromiumCdpDriver {
     pub async fn invalidate_snapshots(&self) {
         self.snapshots.lock().await.invalidate_all();
         self.iframe_backend_frames.lock().await.clear();
+        self.handle_documents.lock().await.clear();
         self.oopif_sessions.lock().await.clear();
         self.oopif_frame_indices.lock().await.clear();
     }
@@ -1638,10 +1739,7 @@ impl ChromiumCdpDriver {
             )));
         }
 
-        self.snapshots.lock().await.invalidate_all();
-        self.iframe_backend_frames.lock().await.clear();
-        self.oopif_sessions.lock().await.clear();
-        self.oopif_frame_indices.lock().await.clear();
+        self.invalidate_snapshots().await;
         {
             *self.last_url.lock().await = url.to_owned();
             self.last_title.lock().await.clear();
@@ -1826,87 +1924,98 @@ impl ChromiumCdpDriver {
         Ok((nodes, frame_ids))
     }
 
+    // A stale reference may be repaired only inside the document where its
+    // handle was issued. All actions use the same frame and ownership checks.
     async fn try_self_heal_backend_node_id(
         &self,
         hand_id: &HandId,
         resolved: &ResolvedElement,
     ) -> SahasraResult<i64> {
+        let stale = |reason| {
+            SahasraError::TargetNotActionable(format!(
+                "{STALE_ELEMENT_REF_CODE}: cannot heal handle `{}`: {reason}. Take a new snapshot",
+                resolved.handle
+            ))
+        };
+        let backend_id = resolved
+            .backend_dom_node_id
+            .ok_or_else(|| stale("original DOM node is unknown"))?;
         let target_name = canonical_ax_text(&resolved.node.name);
         if target_name.is_empty() {
-            return Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`) is detached and has an empty accessible name; re-snapshot required",
-                resolved.handle, resolved.node.role
-            )));
+            return Err(stale("target has no accessible name"));
         }
-        let target_role = canonical_ax_role(&resolved.node.role);
-
+        let document_id = self
+            .handle_documents
+            .lock()
+            .await
+            .get(&backend_id)
+            .copied()
+            .ok_or_else(|| stale("original document is unknown"))?;
+        let mut frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&backend_id)
+            .cloned();
+        if backend_id < 0 && frame.is_none() {
+            return Err(stale("original iframe is unknown"));
+        }
+        let (session, params) = match &frame {
+            Some(frame) if frame.cdp_session.is_none() => {
+                (None, json!({ "frameId": frame.frame_id }))
+            }
+            Some(frame) => (frame.cdp_session.as_deref(), json!({})),
+            None => (None, json!({})),
+        };
         let ax_payload = self
             .client
-            .call("Accessibility.getFullAXTree", json!({}))
-            .await?;
-        let live_nodes = parse_cdp_ax_tree(&ax_payload);
-
-        let mut matches = collect_matching_backend_ids(&live_nodes, &target_role, &target_name);
-        let mut healed_iframe_frame_id: Option<String> = None;
-
-        if matches.is_empty() && !self.iframe_backend_frames.lock().await.is_empty() {
-            let main_url = self.last_url.lock().await.clone();
-            if let Ok(frame_tree) = self.client.call("Page.getFrameTree", json!({})).await {
-                let child_frames =
-                    collect_child_frames_from_frame_tree(&frame_tree, &main_url, None);
-                let child_trees =
-                    fetch_child_frame_ax_trees_with_ids(&self.client, &child_frames).await;
-                for (frame_id, _, nodes) in &child_trees {
-                    for id in collect_matching_backend_ids(nodes, &target_role, &target_name) {
-                        if !matches.contains(&id) {
-                            matches.push(id);
-                            if healed_iframe_frame_id.is_none() {
-                                healed_iframe_frame_id = Some(frame_id.clone());
-                            }
-                        }
-                    }
-                }
-            }
+            .call_in_session(session, "Accessibility.getFullAXTree", params)
+            .await
+            .map_err(|_| stale("original frame is unavailable"))?;
+        if ax_document_id(&ax_payload) != Some(document_id) {
+            return Err(stale("original document has changed"));
         }
-
-        match matches.as_slice() {
-            [healed_id] => {
-                debug!(
-                    handle = %resolved.handle,
-                    role = %resolved.node.role,
-                    name = %resolved.node.name,
-                    old_backend_id = ?resolved.backend_dom_node_id,
-                    healed_backend_id = *healed_id,
-                    "self-healed detached handle via unambiguous live AXTree match"
-                );
-                if let Some(frame_id) = healed_iframe_frame_id {
-                    self.iframe_backend_frames.lock().await.insert(
-                        *healed_id,
-                        IframeNodeTarget {
-                            real_backend_node_id: *healed_id,
-                            frame_id,
-                            cdp_session: None,
-                        },
-                    );
-                }
-                self.snapshots
-                    .lock()
-                    .await
-                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
-                Ok(*healed_id)
+        let matches = collect_matching_backend_ids(
+            &parse_cdp_ax_tree(&ax_payload),
+            &canonical_ax_role(&resolved.node.role),
+            &target_name,
+        );
+        let [candidate] = matches.as_slice() else {
+            return Err(stale(if matches.is_empty() {
+                "no matching node in the original document"
+            } else {
+                "ambiguous matches in the original document"
+            }));
+        };
+        let healed_id = if let Some(frame) = frame.as_mut() {
+            frame.real_backend_node_id = *candidate;
+            if frame.cdp_session.is_some() {
+                let index = self.allocate_oopif_frame_index(&frame.frame_id).await;
+                encode_oopif_backend_node_id(index, *candidate)
+            } else {
+                *candidate
             }
-            [] => Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
-                resolved.handle, resolved.node.role, resolved.node.name
-            ))),
-            many => Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and {} ambiguous live matches exist; re-snapshot required",
-                resolved.handle,
-                resolved.node.role,
-                resolved.node.name,
-                many.len()
-            ))),
+        } else {
+            *candidate
+        };
+        let mut snapshots = self.snapshots.lock().await;
+        let current = snapshots.resolve_handle_for_hand(hand_id, &resolved.handle, None)?;
+        if current.backend_dom_node_id != Some(backend_id)
+            || !snapshots.update_handle_backend_dom_node_id(hand_id, &resolved.handle, healed_id)
+        {
+            return Err(stale(
+                "handle expired or replacement belongs to another active handle",
+            ));
         }
+        if let Some(frame) = frame {
+            self.iframe_backend_frames
+                .lock()
+                .await
+                .insert(healed_id, frame);
+        }
+        self.update_handle_documents(&snapshots, [(healed_id, document_id)])
+            .await;
+        Ok(healed_id)
     }
 
     async fn resolve_backend_target(&self, stored_dom_id: i64) -> (Option<String>, i64) {
@@ -2160,6 +2269,35 @@ impl ChromiumCdpDriver {
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
+    async fn scroll_frame_target_into_view(
+        &self,
+        target: &IframeNodeTarget,
+        owners: &[(Option<String>, i64)],
+    ) -> SahasraResult<()> {
+        for (parent_session, owner_id) in owners {
+            let _ = self
+                .scroll_node_into_view_in_session(parent_session.as_deref(), *owner_id)
+                .await;
+        }
+        match self
+            .scroll_node_into_view_in_session(
+                target.cdp_session.as_deref(),
+                target.real_backend_node_id,
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(err) if is_stale_dom_node_error(&err) => return Err(err),
+            Err(err) => {
+                debug!(
+                    "DOM.scrollIntoViewIfNeeded failed for iframe node {}: {err}",
+                    target.real_backend_node_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn try_cdp_iframe_element_center(
         &self,
         target: &IframeNodeTarget,
@@ -2173,27 +2311,8 @@ impl ChromiumCdpDriver {
         }
 
         if scroll_into_view {
-            for (parent_session, owner_id) in &owner_chain {
-                let _ = self
-                    .scroll_node_into_view_in_session(parent_session.as_deref(), *owner_id)
-                    .await;
-            }
-            match self
-                .scroll_node_into_view_in_session(
-                    target.cdp_session.as_deref(),
-                    target.real_backend_node_id,
-                )
-                .await
-            {
-                Ok(()) => {}
-                Err(err) if is_stale_dom_node_error(&err) => return Err(err),
-                Err(err) => {
-                    debug!(
-                        "DOM.scrollIntoViewIfNeeded failed for iframe node {}: {err}",
-                        target.real_backend_node_id
-                    );
-                }
-            }
+            self.scroll_frame_target_into_view(target, &owner_chain)
+                .await?;
         }
 
         let local_center = if let Some(center) = self
@@ -2384,62 +2503,186 @@ impl ChromiumCdpDriver {
         text: &str,
         submit: bool,
     ) -> SahasraResult<()> {
-        let mut focused = false;
-        let mut active_backend_id = resolved.backend_dom_node_id;
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
+        let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::TargetNotActionable(format!(
+                "type on handle `{}` requires a DOM element",
+                resolved.handle
+            ))
+        })?;
+        let target = match self.focus_type_target(backend_id).await {
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let healed_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
+                self.focus_type_target(healed_id).await?
+            }
+            other => other?,
+        };
+        // A focus handler may redirect focus or remove the element. Do not
+        // heal or retry the dispatch after a focus attempt has succeeded.
+        let result = self.type_into_target(&target, text, submit).await;
+        self.release_action_target(&target).await;
+        result
+    }
 
-        if let Some(backend_id) = active_backend_id {
-            let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
-            match self
-                .client
+    async fn type_into_target(
+        &self,
+        target: &FormActionTarget,
+        text: &str,
+        submit: bool,
+    ) -> SahasraResult<()> {
+        let calls = build_insert_text_cdp_calls(text, submit);
+        if calls.is_empty() {
+            return self.check_focus_path(target, "focused").await;
+        }
+        let mut pending = calls.as_slice();
+        while let Some(((method, params), remaining)) = pending.split_first() {
+            if *method == "Input.insertText" {
+                self.insert_type_run(target, params).await?;
+                pending = remaining;
+            } else {
+                // The builder emits an Enter down/up pair for each newline and
+                // for submit. Recheck before the pair, including after input handlers.
+                self.check_focus_path(target, "focused").await?;
+                self.client.call_pipelined(&pending[..2]).await?;
+                pending = &pending[2..];
+            }
+        }
+        Ok(())
+    }
+
+    async fn insert_type_run(
+        &self,
+        target: &FormActionTarget,
+        params: &Value,
+    ) -> SahasraResult<()> {
+        if self.insert_text_supported.load(Ordering::Relaxed) {
+            self.check_focus_path(target, "focused").await?;
+            match self.client.call("Input.insertText", params.clone()).await {
+                Ok(_) => return Ok(()),
+                Err(err) if is_cdp_method_unsupported_err(&err) => {
+                    self.insert_text_supported.store(false, Ordering::Relaxed);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let text = params["text"].as_str().ok_or_else(|| {
+            SahasraError::Internal("type input call is missing its text".to_owned())
+        })?;
+        for ch in text.chars() {
+            self.check_focus_path(target, "focused").await?;
+            let key = ch.to_string();
+            let mut down = KeyInputEvent::key_down(&key);
+            down.text = Some(key.clone());
+            self.client
+                .call_pipelined(&[
+                    key_event_call(&down),
+                    key_event_call(&KeyInputEvent::key_up(key)),
+                ])
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn focus_type_target(&self, backend_id: i64) -> SahasraResult<FormActionTarget> {
+        let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
+        let target = self
+            .resolve_action_target(backend_id, session_id, real_id)
+            .await?;
+        let result = async {
+            self.check_type_target(&target, "editable").await?;
+            // Chromium can set activeElement in a background page without
+            // delivering its focus events until input activates the page.
+            self.client.call("Page.bringToFront", json!({})).await?;
+            self.client
                 .call_in_session(
-                    session_id.as_deref(),
+                    target.session_id.as_deref(),
                     "DOM.focus",
                     json!({ "backendNodeId": real_id }),
                 )
                 .await
-            {
-                Ok(_) => {
-                    focused = true;
-                }
-                Err(err) if is_stale_dom_node_error(&err) => {
-                    let healed_id = self
-                        .try_self_heal_backend_node_id(hand_id, resolved)
-                        .await?;
-                    active_backend_id = Some(healed_id);
-                    let (healed_session, healed_real) =
-                        self.resolve_backend_target(healed_id).await;
-                    if self
-                        .client
-                        .call_in_session(
-                            healed_session.as_deref(),
-                            "DOM.focus",
-                            json!({ "backendNodeId": healed_real }),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        focused = true;
-                    } else {
-                        let (x, y) = self
-                            .get_box_model_center_for_backend_id(&resolved.handle, healed_id, false)
-                            .await?;
-                        self.click_at(x, y).await?;
-                        focused = true;
-                    }
-                }
-                Err(_) => {}
+        }
+        .await;
+        if let Err(err) = result {
+            self.release_action_target(&target).await;
+            return Err(err);
+        }
+        Ok(target)
+    }
+
+    async fn check_focus_path(&self, target: &FormActionTarget, check: &str) -> SahasraResult<()> {
+        let frame_id = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&target.backend_id)
+            .map(|frame| frame.frame_id.clone());
+        if let Some(frame_id) = frame_id {
+            // CDP input targets the page even when its native window is in the
+            // background. Verify its DOM focus chain without relying on OS focus.
+            let owners = self
+                .resolve_iframe_owner_chain(&frame_id)
+                .await
+                .filter(|owners| !owners.is_empty())
+                .ok_or_else(|| {
+                    SahasraError::TargetNotActionable(
+                        "could not verify the type target's frame focus".to_owned(),
+                    )
+                })?;
+            for (session, backend_id) in owners {
+                let owner = self
+                    .resolve_action_target(backend_id, session, backend_id)
+                    .await?;
+                let result = self.check_type_target(&owner, "frame").await;
+                self.release_action_target(&owner).await;
+                result?;
             }
         }
+        self.check_type_target(target, check).await
+    }
 
-        if !focused {
-            let mut updated = resolved.clone();
-            updated.backend_dom_node_id = active_backend_id;
-            if let Ok((x, y)) = self.resolve_element_center(hand_id, &updated, false).await {
-                self.click_at(x, y).await?;
-            }
+    async fn check_type_target(
+        &self,
+        target: &FormActionTarget,
+        operation: &str,
+    ) -> SahasraResult<()> {
+        let result = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": target.remote_object,
+                    "functionDeclaration": TYPE_TARGET_JS,
+                    "arguments": [{ "value": operation }],
+                    "awaitPromise": true,
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails").filter(|v| !v.is_null()) {
+            return Err(SahasraError::TargetNotActionable(format!(
+                "could not verify the type target: {}",
+                extract_eval_exception_message(exception)
+            )));
         }
-
-        self.type_text(text, submit).await
+        let outcome = &result["result"]["value"];
+        if outcome["detached"].as_bool() == Some(true) {
+            return Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: type target node is detached"
+            )));
+        }
+        if outcome["ready"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        Err(SahasraError::TargetNotActionable(
+            outcome["blocked"]
+                .as_str()
+                .unwrap_or("could not verify the type target")
+                .to_owned(),
+        ))
     }
 
     async fn execute_select_handle(
@@ -2503,11 +2746,20 @@ impl ChromiumCdpDriver {
                 json!({
                     "objectId": object_id,
                     "functionDeclaration": SELECT_OPTION_JS,
-                    "arguments": [{ "value": value }],
+                    "arguments": [{ "value": value }, { "value": true }],
                     "returnByValue": true,
                 }),
             )
-            .await?;
+            .await;
+        let _ = self
+            .client
+            .call_in_session(
+                session_id.as_deref(),
+                "Runtime.releaseObject",
+                json!({ "objectId": object_id }),
+            )
+            .await;
+        let call_res = call_res?;
 
         if let Some(exc) = call_res.get("exceptionDetails").filter(|v| !v.is_null()) {
             let msg = extract_eval_exception_message(exc);
@@ -2521,6 +2773,9 @@ impl ChromiumCdpDriver {
             .get("result")
             .and_then(|r| r.get("value"))
             .unwrap_or(&Value::Null);
+        if let Some(reason) = outcome["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
             let reason = outcome
                 .get("error")
@@ -2655,8 +2910,10 @@ impl ChromiumCdpDriver {
             FormAction::Fill(text) => self.replace_form_text(target, text).await,
             FormAction::Clear => self.replace_form_text(target, "").await,
             FormAction::Focus => {
+                let _guard = self.keyboard_input.lock().await;
                 self.call_form_target(target, "focus", Value::Null).await?;
-                Ok(())
+                self.client.call("Page.bringToFront", json!({})).await?;
+                self.check_focus_path(target, "focus").await
             }
             FormAction::SetChecked(checked) => {
                 let desired = Value::Bool(*checked);
@@ -2722,12 +2979,108 @@ impl ChromiumCdpDriver {
             .await;
     }
 
+    async fn pointer_frame_owner_chain(
+        &self,
+        frame_id: &str,
+    ) -> SahasraResult<Vec<(Option<String>, i64)>> {
+        self.resolve_iframe_owner_chain(frame_id)
+            .await
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "cannot verify the target frame's pointer path".to_owned(),
+                )
+            })
+    }
+
+    async fn map_pointer_frame(
+        &self,
+        session: Option<String>,
+        owner: i64,
+        operation: &str,
+        (x, y): (f64, f64),
+        allow_disabled: bool,
+    ) -> SahasraResult<(f64, f64)> {
+        let parent = self.resolve_action_target(owner, session, owner).await?;
+        let result = self
+            .call_form_target(
+                &parent,
+                operation,
+                json!({ "x": x, "y": y, "allowDisabled": allow_disabled }),
+            )
+            .await;
+        self.release_action_target(&parent).await;
+        let point = result?;
+        point[0]
+            .as_f64()
+            .zip(point[1].as_f64())
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "could not resolve a pointer inside the target frame".to_owned(),
+                )
+            })
+    }
+
+    async fn guarded_pointer_center(
+        &self,
+        handle: &str,
+        backend_id: i64,
+        scroll_into_view: bool,
+    ) -> SahasraResult<(f64, f64)> {
+        let frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&backend_id)
+            .cloned();
+        let Some(frame) = frame else {
+            return self
+                .get_box_model_center_for_backend_id(handle, backend_id, scroll_into_view)
+                .await;
+        };
+        let owners = self.pointer_frame_owner_chain(&frame.frame_id).await?;
+        if scroll_into_view {
+            self.scroll_frame_target_into_view(&frame, &owners).await?;
+        }
+        // CDP's box-model fallback can refer to a different coordinate space.
+        // Start with a center measured in the element's own viewport.
+        let mut point = self
+            .try_local_element_center(
+                frame.cdp_session.as_deref(),
+                frame.real_backend_node_id,
+                scroll_into_view,
+            )
+            .await?
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "cannot resolve the element's center in its frame".to_owned(),
+                )
+            })?;
+        for (session, owner) in owners.into_iter().rev() {
+            point = self
+                .map_pointer_frame(session, owner, "frame_map", point, false)
+                .await?;
+        }
+        Ok(point)
+    }
+
     /// Validate the dispatch point in every document, including cross-origin
     /// and sandboxed frames where window.frameElement is inaccessible to JS.
     async fn check_pointer_path(
         &self,
         target: &FormActionTarget,
         point: (f64, f64),
+    ) -> SahasraResult<()> {
+        self.check_pointer_path_with_disabled(target, point, false)
+            .await
+    }
+
+    async fn check_pointer_path_with_disabled(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+        allow_disabled: bool,
     ) -> SahasraResult<()> {
         let mut local = point;
         let frame = self
@@ -2737,31 +3090,19 @@ impl ChromiumCdpDriver {
             .get(&target.backend_id)
             .cloned();
         if let Some(frame) = frame {
-            let chain = self
-                .resolve_iframe_owner_chain(&frame.frame_id)
-                .await
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| {
-                    SahasraError::ProtocolError(
-                        "cannot verify the target frame's pointer path".to_owned(),
-                    )
-                })?;
-            for (session, owner) in chain {
-                let parent = self.resolve_action_target(owner, session, owner).await?;
-                let result = self
-                    .call_form_target(&parent, "frame_point", json!(local))
-                    .await;
-                self.release_action_target(&parent).await;
-                let offset = result?;
-                local = offset[0].as_f64().zip(offset[1].as_f64()).ok_or_else(|| {
-                    SahasraError::ProtocolError(
-                        "could not resolve a pointer inside the target frame".to_owned(),
-                    )
-                })?;
+            for (session, owner) in self.pointer_frame_owner_chain(&frame.frame_id).await? {
+                local = self
+                    .map_pointer_frame(session, owner, "frame_point", local, allow_disabled)
+                    .await?;
             }
         }
+        let (x, y) = local;
         if self
-            .call_form_target(target, "pointer", json!(local))
+            .call_form_target(
+                target,
+                "pointer",
+                json!({ "x": x, "y": y, "allowDisabled": allow_disabled }),
+            )
             .await?
             != Value::Bool(true)
         {
@@ -2773,31 +3114,36 @@ impl ChromiumCdpDriver {
     }
 
     /// A stale handle can be re-resolved once before touching the pointer.
-    /// Never retry a button press, including after a navigation or a timeout.
-    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+    async fn resolve_pointer_action_target(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+    ) -> SahasraResult<(FormActionTarget, (f64, f64))> {
         let resolved = self.resolve_hand_handle(hand_id, handle).await?;
         let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
-            SahasraError::ProtocolError(format!("click on handle `{handle}` has no DOM element"))
+            SahasraError::ProtocolError(format!("{action} on handle `{handle}` has no DOM element"))
         })?;
-        let (id, center) = match self
-            .get_box_model_center_for_backend_id(handle, backend_id, true)
-            .await
-        {
+        let (id, center) = match self.guarded_pointer_center(handle, backend_id, true).await {
             Ok(point) => (backend_id, point),
             Err(err) if is_stale_dom_node_error(&err) => {
                 let id = self
                     .try_self_heal_backend_node_id(hand_id, &resolved)
                     .await?;
-                (
-                    id,
-                    self.get_box_model_center_for_backend_id(handle, id, true)
-                        .await?,
-                )
+                (id, self.guarded_pointer_center(handle, id, true).await?)
             }
             Err(err) => return Err(err),
         };
         let (session_id, real_id) = self.resolve_backend_target(id).await;
         let target = self.resolve_action_target(id, session_id, real_id).await?;
+        Ok((target, center))
+    }
+
+    /// Never retry a button press, including after a navigation or a timeout.
+    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let (target, center) = self
+            .resolve_pointer_action_target(hand_id, handle, "click")
+            .await?;
         let result = async {
             self.move_to_action_target(&target, center).await?;
             let (x, y) = center;
@@ -2806,6 +3152,22 @@ impl ChromiumCdpDriver {
                 PointerInputEvent::up(x, y, MouseButton::Left),
             ])
             .await
+        }
+        .await;
+        self.release_action_target(&target).await;
+        result
+    }
+
+    async fn execute_hover_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let (target, point) = self
+            .resolve_pointer_action_target(hand_id, handle, "hover")
+            .await?;
+        let result = async {
+            // Disabled controls can still receive hover and show tooltips.
+            self.check_pointer_path_with_disabled(&target, point, true)
+                .await?;
+            self.dispatch_pointer_input(PointerInputEvent::move_to(point.0, point.1))
+                .await
         }
         .await;
         self.release_action_target(&target).await;
@@ -2830,7 +3192,7 @@ impl ChromiumCdpDriver {
         target: &FormActionTarget,
     ) -> SahasraResult<(f64, f64)> {
         let (x, y) = self
-            .get_box_model_center_for_backend_id(handle, target.backend_id, true)
+            .guarded_pointer_center(handle, target.backend_id, true)
             .await?;
         self.move_to_action_target(target, (x, y)).await?;
         Ok((x, y))
@@ -2838,13 +3200,28 @@ impl ChromiumCdpDriver {
 
     async fn replace_form_text(&self, target: &FormActionTarget, text: &str) -> SahasraResult<()> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
-        if self.call_form_target(target, "edit", json!(text)).await? == Value::Bool(false) {
-            return Ok(());
+        // A focus or selection listener may redirect keyboard input in a
+        // microtask. Keep the keyboard lock through preparation and recheck
+        // the whole focus path before Backspace or each insertion and Enter.
+        let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
+        self.ensure_keyboard_input()?;
+        let mut prepared = self.call_form_target(target, "edit", json!(text)).await?;
+        if prepared == "activate" {
+            self.client.call("Page.bringToFront", json!({})).await?;
+            // A visibility handler can change the control. Revalidate it.
+            prepared = self
+                .call_form_target(target, "activated_edit", json!(text))
+                .await?;
+        }
+        if prepared == Value::Bool(false) {
+            return self.check_focus_path(target, "focused").await;
         }
         if text.is_empty() {
-            self.dispatch_key_action("Backspace").await?;
+            self.check_focus_path(target, "focused").await?;
+            self.dispatch_key_events_locked(parse_key_action("Backspace")?, guard)
+                .await?;
         } else {
-            self.type_text(&text, false).await?;
+            self.type_into_target(target, &text, false).await?;
         }
         if self
             .call_form_target(target, "value", Value::Null)
@@ -3149,6 +3526,81 @@ impl ChromiumCdpDriver {
         next
     }
 
+    fn remember_handle_document(
+        observed: &mut HashMap<i64, i64>,
+        ax_payload: &Value,
+        nodes: &[RawAxNode],
+    ) {
+        if let Some(document_id) = ax_document_id(ax_payload) {
+            observed.extend(
+                nodes
+                    .iter()
+                    .filter(|node| !node.hidden && !node.ignored)
+                    .filter_map(|node| node.backend_dom_node_id.map(|id| (id, document_id))),
+            );
+        }
+    }
+
+    async fn update_handle_documents(
+        &self,
+        snapshots: &SnapshotEngine,
+        observed: impl IntoIterator<Item = (i64, i64)>,
+    ) {
+        let active = snapshots.active_backend_node_ids();
+        self.iframe_backend_frames
+            .lock()
+            .await
+            .retain(|id, _| active.contains(id));
+        let mut documents = self.handle_documents.lock().await;
+        documents.retain(|id, _| active.contains(id));
+        documents.extend(observed.into_iter().filter(|(id, _)| active.contains(id)));
+    }
+
+    async fn register_iframe_nodes(
+        &self,
+        frame_id: &str,
+        session: Option<&str>,
+        nodes: &mut [RawAxNode],
+        observed: &mut HashMap<i64, i64>,
+    ) {
+        let document_id = nodes
+            .first()
+            .filter(|root| root.role == "RootWebArea")
+            .and_then(|root| root.backend_dom_node_id);
+        let index = if session.is_some() {
+            Some(self.allocate_oopif_frame_index(frame_id).await)
+        } else {
+            None
+        };
+        let mut iframe_frames = self.iframe_backend_frames.lock().await;
+        for node in nodes {
+            if !node.hidden
+                && !node.ignored
+                && let Some(real_id) = node.backend_dom_node_id
+            {
+                let stored_id =
+                    index.map_or(real_id, |idx| encode_oopif_backend_node_id(idx, real_id));
+                node.backend_dom_node_id = Some(stored_id);
+                // The merged AX tree keeps the first occurrence of a node.
+                // Keep its original routing metadata as well.
+                if observed.contains_key(&stored_id) {
+                    continue;
+                }
+                iframe_frames.insert(
+                    stored_id,
+                    IframeNodeTarget {
+                        real_backend_node_id: real_id,
+                        frame_id: frame_id.to_owned(),
+                        cdp_session: session.map(ToOwned::to_owned),
+                    },
+                );
+                if let Some(document_id) = document_id {
+                    observed.insert(stored_id, document_id);
+                }
+            }
+        }
+    }
+
     async fn merge_child_frame_trees(
         &self,
         main_nodes: Vec<RawAxNode>,
@@ -3156,6 +3608,7 @@ impl ChromiumCdpDriver {
         frame_tree_res: SahasraResult<Value>,
         allowed_frame_ids: Option<&HashSet<String>>,
         include_text: bool,
+        observed: &mut HashMap<i64, i64>,
     ) -> Vec<RawAxNode> {
         let frame_tree = match frame_tree_res {
             Ok(ft) => ft,
@@ -3194,26 +3647,10 @@ impl ChromiumCdpDriver {
         let mut merged_trees: Vec<(String, Vec<RawAxNode>)> =
             Vec::with_capacity(child_trees.len() + oopif_frames.len());
 
-        {
-            let mut iframe_frames = self.iframe_backend_frames.lock().await;
-            for (frame_id, label, nodes) in child_trees {
-                for node in &nodes {
-                    if !node.hidden
-                        && !node.ignored
-                        && let Some(id) = node.backend_dom_node_id
-                    {
-                        iframe_frames.insert(
-                            id,
-                            IframeNodeTarget {
-                                real_backend_node_id: id,
-                                frame_id: frame_id.clone(),
-                                cdp_session: None,
-                            },
-                        );
-                    }
-                }
-                merged_trees.push((label, nodes));
-            }
+        for (frame_id, label, mut nodes) in child_trees {
+            self.register_iframe_nodes(&frame_id, None, &mut nodes, observed)
+                .await;
+            merged_trees.push((label, nodes));
         }
 
         for (target_id, label) in oopif_frames {
@@ -3231,28 +3668,9 @@ impl ChromiumCdpDriver {
                 );
                 continue;
             };
-            let oopif_idx = self.allocate_oopif_frame_index(&target_id).await;
             let mut nodes = parse_cdp_ax_tree(&payload);
-            {
-                let mut iframe_frames = self.iframe_backend_frames.lock().await;
-                for node in &mut nodes {
-                    if !node.hidden
-                        && !node.ignored
-                        && let Some(real_id) = node.backend_dom_node_id
-                    {
-                        let scoped_id = encode_oopif_backend_node_id(oopif_idx, real_id);
-                        node.backend_dom_node_id = Some(scoped_id);
-                        iframe_frames.insert(
-                            scoped_id,
-                            IframeNodeTarget {
-                                real_backend_node_id: real_id,
-                                frame_id: target_id.clone(),
-                                cdp_session: Some(session_id.clone()),
-                            },
-                        );
-                    }
-                }
-            }
+            self.register_iframe_nodes(&target_id, Some(&session_id), &mut nodes, observed)
+                .await;
             merged_trees.push((label, nodes));
         }
 
@@ -3337,14 +3755,7 @@ impl ChromiumCdpDriver {
                 let val = self.evaluate_js(expression).await?;
                 eval_results.push(val);
             }
-            ActKind::Hover { handle } => {
-                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
-                let (x, y) = self
-                    .resolve_element_center(hand_id, &resolved, true)
-                    .await?;
-                self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
-                    .await?;
-            }
+            ActKind::Hover { handle } => self.execute_hover_handle(hand_id, handle).await?,
             ActKind::Select { handle, value } => {
                 let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 self.execute_select_handle(hand_id, &resolved, value)
@@ -3423,6 +3834,14 @@ impl ChromiumCdpDriver {
         let events = parse_key_action(key)?;
         let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
         self.ensure_keyboard_input()?;
+        self.dispatch_key_events_locked(events, guard).await
+    }
+
+    async fn dispatch_key_events_locked(
+        &self,
+        events: Vec<KeyInputEvent>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> SahasraResult<()> {
         let mut calls = key_event_calls(&events);
         if let Some(index) = events.iter().position(|event| {
             event.kind == KeyEventKind::RawKeyDown
@@ -3472,19 +3891,13 @@ impl ChromiumCdpDriver {
             .unwrap_or(false)
     }
 
-    async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
-        let events = [
-            PointerInputEvent::move_to(x, y),
-            PointerInputEvent::down(x, y, MouseButton::Left),
-            PointerInputEvent::up(x, y, MouseButton::Left),
-        ];
-        self.dispatch_pointer_batch(&events).await
-    }
-
     pub(crate) async fn type_text(&self, text: &str, submit: bool) -> SahasraResult<()> {
         let _guard = self.keyboard_input.lock().await;
         self.ensure_keyboard_input()?;
+        self.type_text_locked(text, submit).await
+    }
 
+    async fn type_text_locked(&self, text: &str, submit: bool) -> SahasraResult<()> {
         if self.insert_text_supported.load(Ordering::Relaxed) {
             let calls = build_insert_text_cdp_calls(text, submit);
             if calls.is_empty() {
@@ -3586,6 +3999,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let mut observed_documents = HashMap::new();
 
         let (url, title, raw_nodes) = match (scoped_selector, req.include_iframes) {
             (Some(selector), false) => {
@@ -3599,6 +4013,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let nodes = self
                     .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
                     .await?;
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
             (None, false) => {
@@ -3607,7 +4022,9 @@ impl BrowserDriver for ChromiumCdpDriver {
                     self.client.call("Accessibility.getFullAXTree", json!({})),
                 );
                 let ax_payload = ax_res?;
-                (url, title, parse_cdp_ax_tree(&ax_payload))
+                let nodes = parse_cdp_ax_tree(&ax_payload);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &nodes);
+                (url, title, nodes)
             }
             (Some(selector), true) => {
                 let ((url, title), ax_res, obj_res, frame_tree_res) = tokio::join!(
@@ -3621,6 +4038,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let (main_nodes, scoped_frame_ids) = self
                     .capture_scoped_ax_nodes_and_frame_ids(selector, &object_id, &ax_payload)
                     .await?;
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -3628,6 +4046,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                         frame_tree_res,
                         Some(&scoped_frame_ids),
                         req.include_text,
+                        &mut observed_documents,
                     )
                     .await;
                 (url, title, merged)
@@ -3640,6 +4059,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let ax_payload = ax_res?;
                 let main_nodes = parse_cdp_ax_tree(&ax_payload);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -3647,17 +4067,17 @@ impl BrowserDriver for ChromiumCdpDriver {
                         frame_tree_res,
                         None,
                         req.include_text,
+                        &mut observed_documents,
                     )
                     .await;
                 (url, title, merged)
             }
         };
 
-        let response = self
-            .snapshots
-            .lock()
-            .await
-            .capture(hand_id, &url, &title, &raw_nodes, req);
+        let mut snapshots = self.snapshots.lock().await;
+        let response = snapshots.capture(hand_id, &url, &title, &raw_nodes, req);
+        self.update_handle_documents(&snapshots, observed_documents)
+            .await;
         Ok(response)
     }
 
@@ -4590,6 +5010,15 @@ pub(crate) fn collect_dom_subtree_frame_ids(node: &Value, out: &mut HashSet<Stri
     }
 }
 
+fn ax_document_id(payload: &Value) -> Option<i64> {
+    let root = payload["nodes"].as_array()?.first()?;
+    if root["role"]["value"] == "RootWebArea" {
+        root["backendDOMNodeId"].as_i64()
+    } else {
+        None
+    }
+}
+
 pub(crate) fn collect_matching_backend_ids(
     nodes: &[RawAxNode],
     target_role: &str,
@@ -5497,6 +5926,7 @@ mod tests {
             | "Runtime.enable"
             | "Network.enable"
             | "Runtime.releaseObject"
+            | "Page.bringToFront"
             | "DOM.focus"
             | "Page.stopScreencast" => json!({ "id": id, "result": {} }),
             "Page.navigate" => {
@@ -5520,6 +5950,9 @@ mod tests {
             "Browser.getVersion" => json!({ "id": id, "result": { "userAgent": st.user_agent } }),
             "Accessibility.getFullAXTree" => mock_ax_tree_response(st, id),
             "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["functionDeclaration"] == TYPE_TARGET_JS => json!({
+                "id": id, "result": { "result": { "value": {"ready": true} } }
+            }),
             "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
                 "id": id, "result": { "result": { "value": {"value": true} } }
             }),
@@ -6724,6 +7157,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn handle_document_cache_tracks_active_handles_across_partial_and_full_captures() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(state).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h1");
+        let field = |id, label: &str| RawAxNode {
+            role: "textbox".to_owned(),
+            name: label.to_owned(),
+            value: None,
+            focusable: true,
+            hidden: false,
+            ignored: false,
+            backend_dom_node_id: Some(id),
+            bounds: None,
+        };
+        let mut snapshots = driver.snapshots.lock().await;
+        snapshots.capture(
+            &hand,
+            "about:blank",
+            "",
+            &[field(1, "First")],
+            &SnapshotRequest::default(),
+        );
+        driver
+            .update_handle_documents(&snapshots, [(1, 100), (99, 100)])
+            .await;
+        assert_eq!(
+            *driver.handle_documents.lock().await,
+            HashMap::from([(1, 100)])
+        );
+
+        snapshots.capture(
+            &hand,
+            "about:blank",
+            "",
+            &[field(2, "Second"), field(3, "Truncated")],
+            &SnapshotRequest {
+                max_nodes: Some(1),
+                ..SnapshotRequest::default()
+            },
+        );
+        driver
+            .update_handle_documents(&snapshots, [(2, 100), (3, 100)])
+            .await;
+        assert_eq!(
+            *driver.handle_documents.lock().await,
+            HashMap::from([(1, 100), (2, 100)])
+        );
+
+        for id in 3..20 {
+            snapshots.capture(
+                &hand,
+                "about:blank",
+                "",
+                &[field(id, "Replacement")],
+                &SnapshotRequest::default(),
+            );
+            driver
+                .update_handle_documents(&snapshots, [(id, 100)])
+                .await;
+            assert_eq!(
+                *driver.handle_documents.lock().await,
+                HashMap::from([(id, 100)])
+            );
+        }
+        drop(snapshots);
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn act_pipelines_type_click_and_key_in_fifo_bursts() {
         let state = Arc::new(Mutex::new(MockCdpServerState::default()));
         let (ws_url, server) = spawn_burst_barrier_server(Arc::clone(&state)).await;
@@ -6739,8 +7243,8 @@ mod tests {
             .await
             .unwrap();
 
-        // 1. Type("SAVE10", submit=true) pipelines Input.insertText + Enter keyDown/keyUp in 1 FIFO burst.
-        arm_burst_barrier(&driver, "Input.*", 3).await;
+        // 1. Type verifies focus between Input.insertText and the Enter down/up burst.
+        arm_burst_barrier(&driver, "Input.dispatchKeyEvent", 2).await;
         let type_req = ActRequest {
             actions: vec![ActKind::Type {
                 handle: "@h10:e2".to_owned(),
@@ -6750,7 +7254,7 @@ mod tests {
         };
         let type_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &type_req))
             .await
-            .expect("type_text must pipeline all input calls concurrently")
+            .expect("type must pipeline the Enter down/up pair after rechecking focus")
             .unwrap();
         assert_eq!(type_out.applied, 1);
         {
@@ -6762,6 +7266,21 @@ mod tests {
             assert_eq!(st.key_events[1]["key"], "Enter");
             assert_eq!(st.key_events[2]["type"], "keyUp");
             assert_eq!(st.key_events[2]["key"], "Enter");
+            let insertion = st
+                .recorded_methods
+                .iter()
+                .position(|m| m == "Input.insertText")
+                .unwrap();
+            let enter = st
+                .recorded_methods
+                .iter()
+                .position(|m| m == "Input.dispatchKeyEvent")
+                .unwrap();
+            assert!(
+                st.recorded_methods[insertion + 1..enter]
+                    .iter()
+                    .any(|m| m == "Runtime.callFunctionOn")
+            );
         }
 
         // 2. Recheck after the move, then pipeline mouse-down and mouse-up together.

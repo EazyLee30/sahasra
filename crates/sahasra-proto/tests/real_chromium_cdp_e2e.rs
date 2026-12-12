@@ -36,6 +36,18 @@ use tokio::task::JoinHandle;
 #[path = "real_chromium_cdp_e2e/drag.rs"]
 mod drag;
 
+#[path = "real_chromium_cdp_e2e/frame_pointer_geometry.rs"]
+mod frame_pointer_geometry;
+#[path = "real_chromium_cdp_e2e/select.rs"]
+mod select;
+
+#[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
+mod hover_actionability;
+#[path = "real_chromium_cdp_e2e/type_identity.rs"]
+mod type_identity;
+#[path = "real_chromium_cdp_e2e/type_targets.rs"]
+mod type_targets;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
@@ -375,6 +387,11 @@ impl FixtureServerGuard {
                         "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
                         "/form-actions" => http_response("200 OK", "text/html; charset=utf-8", FORM_ACTIONS_HTML),
                         "/drag" => http_response("200 OK", "text/html; charset=utf-8", drag::HTML),
+                        "/frame-pointer-geometry" => http_response("200 OK", "text/html; charset=utf-8", frame_pointer_geometry::HTML),
+                        "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
+                        "/type-targets" => http_response("200 OK", "text/html; charset=utf-8", type_targets::HTML),
+                        "/type-target-frame" => http_response("200 OK", "text/html; charset=utf-8", type_targets::FRAME_HTML),
+                        "/type-identity" => http_response("200 OK", "text/html; charset=utf-8", type_identity::HTML),
                         "/favicon.ico" => {
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_owned()
@@ -1620,6 +1637,7 @@ async fn real_chromium_native_form_actions() -> TestResult {
     verify_blocked_form_pointer_targets(&driver, &hand, &snapshot).await?;
     verify_invalid_form_targets(&driver, &hand, &snapshot).await?;
     verify_form_input_types_and_frame(&driver, &hand).await?;
+    select::verify_option_targeting(&driver, &hand).await?;
     driver.close().await?;
     Ok(())
 }
