@@ -70,6 +70,7 @@ from .types import (
     FleetPlacementDecision,
     FleetSnapshot,
     HandSummary,
+    HandTabs,
     HealthResponse,
     HibernateRequest,
     HibernateResponse,
@@ -120,6 +121,7 @@ from .types import (
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskSpec,
+    TabRequest,
     TakeoverRequest,
     TakeoverResponse,
     VerifyLicenseRequest,
@@ -298,6 +300,18 @@ class AsyncSahasraClient:
         path = f"/v1/hands/{encoded}"
         data = await self._transport.request("DELETE", path)
         return HandSummary.from_dict(_expect_mapping(data, f"DELETE {path}"))
+
+    async def list_tabs(self, hand_id: str) -> HandTabs:
+        """Lists page tabs and popups in the Hand's Chromium context."""
+        path = f"/v1/hands/{encode_path_segment(hand_id, 'hand_id')}/tabs"
+        data = await self._transport.request("GET", path)
+        return HandTabs.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def change_tab(self, hand_id: str, request: TabRequest) -> HandTabs:
+        """Selects, opens, or closes a page tab owned by the Hand."""
+        path = f"/v1/hands/{encode_path_segment(hand_id, 'hand_id')}/tabs"
+        data = await self._transport.request("POST", path, body=request)
+        return HandTabs.from_dict(_expect_mapping(data, f"POST {path}"))
 
     async def navigate(
         self,

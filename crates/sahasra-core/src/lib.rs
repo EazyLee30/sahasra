@@ -11,6 +11,7 @@ pub mod fleet;
 pub mod network_detail;
 pub mod protocol;
 pub mod rbac;
+pub mod tabs;
 
 pub use commercial::{
     CommercialFeature, DEFAULT_LICENSE_KEY_ID, DEFAULT_LICENSE_VERIFYING_KEY_BYTES, Edition,

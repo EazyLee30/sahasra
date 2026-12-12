@@ -38,6 +38,7 @@ import type {
   FleetSnapshot,
   HandId,
   HandSummary,
+  HandTabs,
   HealthResponse,
   HibernateHandRequest,
   HibernateHandResponse,
@@ -102,6 +103,7 @@ import type {
   ShutdownDaemonResponse,
   SnapshotRequest,
   SnapshotResponse,
+  TabRequest,
   StartDagRunRequest,
   StartEnclaveProxyRequest,
   StartScriptRecordingRequest,
@@ -556,6 +558,22 @@ export class SahasraClient {
   async getHand(handId: HandId, options?: CallSignalOrOptions): Promise<HandSummary> {
     const id = encodePathSegment(handId, 'handId');
     return this.request<HandSummary>('GET', `/v1/hands/${id}`, undefined, options);
+  }
+
+  /** Lists page tabs and popups in the Hand's Chromium context. */
+  async listTabs(handId: HandId, options?: CallSignalOrOptions): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('GET', `/v1/hands/${id}/tabs`, undefined, options);
+  }
+
+  /** Selects, opens, or closes a page tab owned by the Hand. */
+  async changeTab(
+    handId: HandId,
+    req: TabRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('POST', `/v1/hands/${id}/tabs`, { body: req }, options);
   }
 
   /** `DELETE /v1/hands/{id}` — Closes a Hand and terminates its backing process. */

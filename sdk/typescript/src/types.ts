@@ -61,6 +61,22 @@ export interface HandSummary {
   updated_at: string;
 }
 
+export interface BrowserTab {
+  tab_id: string;
+  url: string;
+  title: string;
+}
+
+export interface HandTabs {
+  hand_id: HandId;
+  active_tab_id: string | null;
+  tabs: BrowserTab[];
+}
+
+export type TabRequest =
+  | { action: 'select' | 'close'; tab_id: string }
+  | { action: 'open'; url?: string };
+
 // ---------------------------------------------------------------------------
 // Error taxonomy (`crates/sahasra-core/src/error.rs`)
 // ---------------------------------------------------------------------------

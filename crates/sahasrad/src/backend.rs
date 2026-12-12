@@ -404,6 +404,18 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         req: SnapshotRequest,
     ) -> BoxFuture<'_, SahasraResult<SnapshotResponse>>;
 
+    fn hand_tabs(
+        &self,
+        _hand_id: &HandId,
+        _request: Option<sahasra_core::tabs::TabRequest>,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::tabs::HandTabs>> {
+        Box::pin(async {
+            Err(SahasraError::InvalidConfig(
+                "tab management requires a live Full Chromium Hand".to_owned(),
+            ))
+        })
+    }
+
     fn console_logs(
         &self,
         hand_id: &HandId,

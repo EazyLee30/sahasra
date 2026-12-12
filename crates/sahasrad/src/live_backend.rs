@@ -15,6 +15,10 @@
 //! PID, sampling falls back to [`SysinfoMemorySampler`] (root process RSS in MiB). On
 //! non-Unix platforms, RSS is sampled directly via [`SysinfoMemorySampler`].
 
+mod tabs;
+#[cfg(all(test, unix))]
+mod tabs_tests;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fs;
@@ -337,6 +341,7 @@ enum LiveBrowserRuntime {
         profile_dir: PathBuf,
         driver: Arc<ChromiumCdpDriver>,
         process: Arc<dyn ManagedBrowserProcess>,
+        tabs: tabs::ChromiumTabs,
     },
     PooledChromium {
         pool: ChromiumHostPool,
@@ -344,6 +349,7 @@ enum LiveBrowserRuntime {
         browser_context_id: String,
         target_id: String,
         driver: Arc<ChromiumCdpDriver>,
+        tabs: tabs::ChromiumTabs,
     },
     NativeEco {
         driver: Arc<NativeHttpEcoDriver>,
@@ -436,6 +442,7 @@ impl LiveBrowserRuntime {
                 profile_dir,
                 driver,
                 process,
+                ..
             } => {
                 cleanup_unregistered_hand(&driver, &process, &profile_dir, probe_os_processes)
                     .await;
@@ -446,6 +453,7 @@ impl LiveBrowserRuntime {
                 browser_context_id,
                 target_id,
                 driver,
+                ..
             } => {
                 if let Err(err) = driver.close().await {
                     tracing::debug!(error = %err, "ignoring CDP page close error during pooled hand teardown");
@@ -550,6 +558,16 @@ impl LiveHandEntry {
 
     async fn current_driver(&self) -> SahasraResult<LiveHandDriver> {
         let guard = self.runtime.read().await;
+        if let Some(
+            LiveBrowserRuntime::Chromium { driver, .. }
+            | LiveBrowserRuntime::PooledChromium { driver, .. },
+        ) = guard.as_ref()
+            && driver.client().is_closed()
+        {
+            return Err(SahasraError::ProtocolError(
+                "active Chromium page disconnected; list and select an available tab, or open a new one".to_owned(),
+            ));
+        }
         guard
             .as_ref()
             .map(LiveBrowserRuntime::driver)
@@ -2216,6 +2234,7 @@ impl LiveChromiumBackend {
 
             return Ok(LiveBrowserRuntime::PooledChromium {
                 pool: Arc::clone(&self.chromium_pool),
+                tabs: tabs::ChromiumTabs::pooled(&host, &browser_context_id, &target_id),
                 host,
                 browser_context_id,
                 target_id,
@@ -2382,6 +2401,7 @@ impl LiveChromiumBackend {
         Ok((
             LiveBrowserRuntime::Chromium {
                 profile_dir,
+                tabs: tabs::ChromiumTabs::dedicated(debug_port, &driver),
                 driver,
                 process,
             },
@@ -2690,10 +2710,10 @@ impl LiveChromiumBackend {
         let entry = self.get_hand_entry(&hand_id).await?;
         let hand_id = entry.hand_id.clone();
 
-        let (enclave_name, current_url) = {
+        let enclave_name = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
-            (meta.summary.enclave.clone(), meta.summary.url.clone())
+            meta.summary.enclave.clone()
         };
 
         if let Some(ref url) = goto_url {
@@ -2706,21 +2726,10 @@ impl LiveChromiumBackend {
                 .await?;
             self.enforce_network_url(&enclave_name, url, Some(hand_id.clone()), &auth.principal)
                 .await?;
-        } else {
-            let _ = self
-                .check_enclave_access(
-                    &req_auth,
-                    &enclave_name,
-                    Some(&PolicyAction::ExecuteAction {
-                        action_name: format!("navigate:{}", navigate_action_label(req.action)),
-                        url: current_url,
-                    }),
-                )
-                .await?;
         }
 
         let (nav_outcome, deferred_net_audit) = self
-            .perform_locked_navigation(&entry, &enclave_name, &auth.principal, req.action, goto_url)
+            .perform_locked_navigation(&entry, &enclave_name, &req_auth, req.action, goto_url)
             .await;
 
         if let Some(net_audit) = deferred_net_audit {
@@ -2779,7 +2788,7 @@ impl LiveChromiumBackend {
         &self,
         entry: &LiveHandEntry,
         enclave_name: &str,
-        principal: &str,
+        auth: &RequestAuthContext,
         action: NavigateAction,
         goto_url: Option<String>,
     ) -> (
@@ -2796,21 +2805,34 @@ impl LiveChromiumBackend {
                 None,
             );
         }
-        let previous_url = {
+        let current_url = {
             let meta = entry.meta.read().await;
             if let Err(err) = require_running_state(meta.summary.state) {
                 return (Err(err), None);
             }
-            meta.summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned())
+            meta.summary.url.clone()
         };
+
+        if goto_url.is_none()
+            && let Err(err) = self
+                .check_enclave_access(
+                    auth,
+                    enclave_name,
+                    Some(&PolicyAction::ExecuteAction {
+                        action_name: format!("navigate:{}", navigate_action_label(action)),
+                        url: current_url.clone(),
+                    }),
+                )
+                .await
+        {
+            return (Err(err), None);
+        }
 
         let driver = match entry.current_driver().await {
             Ok(driver) => driver,
             Err(err) => return (Err(err), None),
         };
+        let previous_url = current_url.unwrap_or_else(|| "about:blank".to_owned());
 
         let BrowserNavOutcome { result, net_audit } = tokio::select! {
             biased;
@@ -2827,7 +2849,7 @@ impl LiveChromiumBackend {
                 &entry.hand_id,
                 &driver,
                 enclave_name,
-                principal,
+                &auth.auth.principal,
                 action,
                 goto_url.as_deref(),
                 &previous_url,
@@ -3460,10 +3482,10 @@ impl LiveChromiumBackend {
         let entry = self.get_hand_entry(&hand_id).await?;
         let canonical_id = entry.hand_id.clone();
 
-        let (enclave_name, current_url) = {
+        let enclave_name = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
-            (meta.summary.enclave.clone(), meta.summary.url.clone())
+            meta.summary.enclave.clone()
         };
         req_auth.require_enclave(&enclave_name)?;
 
@@ -3475,11 +3497,6 @@ impl LiveChromiumBackend {
         validate_act_actions(&req.actions)?;
 
         let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
-        self.enforce_action_policies(&req_auth, &enclave_cfg, current_url, &req.actions)
-            .await?;
-        self.enforce_act_network_urls(&enclave_name, &canonical_id, &auth.principal, &req.actions)
-            .await?;
-
         let (applied, last_snapshot_rev, eval_results, final_url, summary) = {
             let _op_guard = entry.op_lock.lock().await;
             if entry.cancel.is_cancelled() {
@@ -3487,11 +3504,20 @@ impl LiveChromiumBackend {
                     "hand `{canonical_id}` closed during act"
                 )));
             }
-            let initial_rev = {
+            let (initial_rev, current_url) = {
                 let meta = entry.meta.read().await;
                 require_running_state(meta.summary.state)?;
-                meta.summary.snapshot_rev
+                (meta.summary.snapshot_rev, meta.summary.url.clone())
             };
+            self.enforce_action_policies(&req_auth, &enclave_cfg, current_url, &req.actions)
+                .await?;
+            self.enforce_act_network_urls(
+                &enclave_name,
+                &canonical_id,
+                &auth.principal,
+                &req.actions,
+            )
+            .await?;
             let driver = entry.current_driver().await?;
 
             let batch = Box::pin(self.execute_act_batch(
@@ -4056,6 +4082,7 @@ impl LiveChromiumBackend {
         Ok((
             LiveBrowserRuntime::Chromium {
                 profile_dir,
+                tabs: tabs::ChromiumTabs::dedicated(debug_port, &driver),
                 driver,
                 process,
             },
@@ -6437,6 +6464,14 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<NavigateResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.navigate_inner(hand_id, req))
+    }
+
+    fn hand_tabs(
+        &self,
+        hand_id: &HandId,
+        request: Option<sahasra_core::tabs::TabRequest>,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::tabs::HandTabs>> {
+        Box::pin(self.hand_tabs_inner(hand_id.clone(), request))
     }
 
     fn snapshot(
