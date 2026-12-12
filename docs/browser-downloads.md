@@ -13,6 +13,10 @@ sahasra hand downloads h1 save DOWNLOAD_ID --out ./export.bin
 
 Use the element handle from your snapshot and the download ID returned by `enable`. You can stop an armed or in-progress download with `sahasra hand downloads h1 cancel DOWNLOAD_ID`. The save command requires a new file in an existing local directory. It publishes the completed file atomically, refuses existing files and symlinks, and writes the bytes without opening or executing the attachment.
 
+## Tabs and retained files
+
+Enable a download on the tab that will trigger it. An active transfer stays attached to that tab when another tab is selected. Wait for completion or cancel it before enabling a transfer in a different tab. Completed downloads remain available to the same Hand after the originating tab closes, subject to the retention limits below.
+
 ## Access and limits
 
 - The page and attachment must share a scheme, host, and effective port. HTTPS uses Chromium's normal certificate validation. Plain HTTP is available only on literal loopback IPs such as `127.0.0.1` or `[::1]`. Both URLs must be free of embedded credentials, and the attachment URL must omit fragments.

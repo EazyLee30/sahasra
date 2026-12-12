@@ -19,6 +19,7 @@ use sahasra_core::downloads::{
     BrowserDownload, BrowserDownloadContent, BrowserDownloadList, BrowserDownloadState,
     MAX_BROWSER_DOWNLOAD_BYTES,
 };
+use sahasra_core::tabs::HandTabs;
 use sahasra_core::{ApiEnvelope, DaemonEvent, GlobalConfig, HandSummary, SnapshotResponse};
 use sahasra_runtime::discover_chromium;
 use sahasrad::{AppState, ControlPlaneBackend as _, LiveChromiumBackend, build_router};
@@ -148,6 +149,65 @@ async fn next_state(
         }
     })
     .await?
+}
+
+async fn verify_tab_download(
+    app: &Router,
+    hand: &HandSummary,
+    origin: &str,
+    events: &mut broadcast::Receiver<DaemonEvent>,
+    previous: &str,
+) -> TestResult {
+    let root = format!("/v1/hands/{}", hand.hand_id);
+    let tabs = format!("{root}/tabs");
+    let downloads = format!("{root}/downloads");
+    let initial: HandTabs = ok(app, Method::GET, &tabs, Value::Null).await?;
+    let opened: HandTabs = ok(
+        app,
+        Method::POST,
+        &tabs,
+        json!({ "action": "open", "url": origin }),
+    )
+    .await?;
+    assert_ne!(initial.active_tab_id, opened.active_tab_id);
+    let tab = opened.active_tab_id.ok_or("missing new tab")?;
+    let armed: BrowserDownload = ok(
+        app,
+        Method::POST,
+        &downloads,
+        json!({ "action": "enable", "url": format!("{origin}/file/exact") }),
+    )
+    .await?;
+    click(app, hand, "Exact bytes").await?;
+    next_state(
+        events,
+        hand,
+        &armed.download_id,
+        BrowserDownloadState::Completed,
+    )
+    .await?;
+    let closed: HandTabs = ok(
+        app,
+        Method::POST,
+        &tabs,
+        json!({ "action": "close", "tab_id": tab }),
+    )
+    .await?;
+    assert_eq!(closed.active_tab_id, initial.active_tab_id);
+    for id in [previous, armed.download_id.as_str()] {
+        let data: BrowserDownloadContent = ok(
+            app,
+            Method::GET,
+            &format!("{downloads}/{id}/content"),
+            Value::Null,
+        )
+        .await?;
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD.decode(data.data_b64)?,
+            PAYLOAD
+        );
+    }
+    Ok(())
 }
 
 fn staging_roots(path: &Path) -> usize {
@@ -355,6 +415,8 @@ async fn browser_downloads_chromium() -> TestResult {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let second_list: BrowserDownloadList = ok(&app, Method::GET, &second_path, Value::Null).await?;
     assert_eq!(second_list.entries, vec![other_armed]);
+
+    verify_tab_download(&app, &first, &origin, &mut events, &artifact.download_id).await?;
 
     let slow: BrowserDownload = ok(
         &app,

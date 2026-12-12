@@ -41,7 +41,9 @@ impl LiveBrowserRuntime {
                 driver,
                 ..
             } => {
-                if downloads.is_none() {
+                if let Some(session) = downloads {
+                    session.bind_page(driver.client().ws_url()).await?;
+                } else {
                     let ws =
                         poll_browser_ws_url(*debug_port, process.as_ref(), Duration::from_secs(3))
                             .await
@@ -71,7 +73,9 @@ impl LiveBrowserRuntime {
                 driver,
                 ..
             } => {
-                if downloads.is_none() {
+                if let Some(session) = downloads {
+                    session.bind_page(driver.client().ws_url()).await?;
+                } else {
                     *downloads = Some(
                         HandDownloads::open(
                             hand_id,

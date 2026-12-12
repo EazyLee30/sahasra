@@ -420,11 +420,37 @@ pub(crate) struct HandDownloads {
     task: JoinHandle<()>,
 }
 
+fn download_busy() -> SahasraError {
+    SahasraError::InvalidConfig(
+        "cancel the current download or wait for it to finish before enabling another".to_owned(),
+    )
+}
+
 impl HandDownloads {
     pub(crate) async fn open(
         hand_id: HandId,
         events: broadcast::Sender<DaemonEvent>,
         profile: &Path,
+        browser_ws: &str,
+        page_ws: &str,
+        context_id: Option<String>,
+    ) -> SahasraResult<Self> {
+        let directory = tempfile::Builder::new()
+            .prefix("controlled-downloads-")
+            .tempdir_in(profile)
+            .map_err(storage_error)?;
+        let state = Arc::new(Mutex::new(CaptureState {
+            hand_id,
+            events,
+            directory,
+            entries: VecDeque::new(),
+            active: None,
+        }));
+        Self::connect(state, browser_ws, page_ws, context_id).await
+    }
+
+    async fn connect(
+        state: Arc<Mutex<CaptureState>>,
         browser_ws: &str,
         page_ws: &str,
         context_id: Option<String>,
@@ -447,17 +473,6 @@ impl HandDownloads {
             .await
             .map_err(|_| capture_error())?;
         cdp.behavior(None).await?;
-        let directory = tempfile::Builder::new()
-            .prefix("controlled-downloads-")
-            .tempdir_in(profile)
-            .map_err(storage_error)?;
-        let state = Arc::new(Mutex::new(CaptureState {
-            hand_id,
-            events,
-            directory,
-            entries: VecDeque::new(),
-            active: None,
-        }));
         let stop = CancellationToken::new();
         let task = tokio::spawn(run_capture(
             Arc::clone(&state),
@@ -474,13 +489,35 @@ impl HandDownloads {
         })
     }
 
+    /// Fetch interception belongs to one page. Completed artifacts belong to the Hand.
+    /// The Hand operation lock serializes rebinding and arming a new transfer.
+    pub(crate) async fn bind_page(&mut self, page_ws: &str) -> SahasraResult<()> {
+        if self.cdp.page.ws_url() == page_ws
+            && !self.cdp.page.is_closed()
+            && !self.cdp.browser.is_closed()
+            && !self.task.is_finished()
+        {
+            return Ok(());
+        }
+        if self.state.lock().await.active.is_some() {
+            return Err(download_busy());
+        }
+        let next = Self::connect(
+            Arc::clone(&self.state),
+            self.cdp.browser.ws_url(),
+            page_ws,
+            self.cdp.context_id.clone(),
+        )
+        .await?;
+        let previous = std::mem::replace(self, next);
+        previous.shutdown().await;
+        Ok(())
+    }
+
     pub(crate) async fn enable(&self, url: Url) -> SahasraResult<BrowserDownload> {
         let mut state = self.state.lock().await;
         if state.active.is_some() {
-            return Err(SahasraError::InvalidConfig(
-                "cancel the current download or wait for it to finish before enabling another"
-                    .to_owned(),
-            ));
+            return Err(download_busy());
         }
         if self.cdp.browser.is_closed() || self.cdp.page.is_closed() {
             return Err(capture_error());
