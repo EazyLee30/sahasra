@@ -1023,7 +1023,7 @@ async fn cli_execute_accepts_eco_engine_and_rejects_empty_name() {
     assert_eq!(reqs[0].target, "/v1/hands");
     let sent_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
-    assert_eq!(sent_body["engine"], "native_http_eco");
+    assert!(sent_body.get("engine").is_none());
 }
 
 #[tokio::test]
@@ -1490,6 +1490,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
     assert_eq!(recorded.requests[0].target, "/v1/hands");
     let sent_body: Value = serde_json::from_str(&recorded.requests[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
+    assert_eq!(sent_body["engine"], "native_http_eco");
 }
 
 #[tokio::test]
