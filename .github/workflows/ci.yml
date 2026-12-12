@@ -68,7 +68,9 @@ jobs:
         env:
           SAHASRA_BIN: ${{ github.workspace }}/target/debug/sahasra
           SAHASRAD_BIN: ${{ github.workspace }}/target/debug/sahasrad
-        run: bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+        run: |
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --targeting --require-pass
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)

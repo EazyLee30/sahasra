@@ -2,7 +2,10 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { cases, startProbe, verdict, type Case, type State, type Verdict } from './outcome-fixture.ts';
+import {
+  checkInitialTargets, isTargetingCase, startProbe, targetingActions, verdict,
+  type Case, type State, type Trial, type Verdict,
+} from './outcome-fixture.ts';
 import { discoverBinaries, extractToolText, McpStdioClient, probeVersion, type DiscoveredBinaries } from './mcp_client.ts';
 import {
   extractSahasraSnapshotText, parseChromeDevtoolsPageId, parseSahasraHandle,
@@ -16,7 +19,7 @@ interface Driver {
 
 interface Row {
   tool: string;
-  task: Case;
+  task: Trial;
   verdict: Verdict;
   observed: Omit<State, 'seq'>;
   response: 'blocked' | 'error' | 'ok' | 'no reference';
@@ -122,15 +125,19 @@ function agentBrowser(run: (args: string[]) => Promise<string>): Driver {
 
 export function classifyRejection(message: string): 'blocked' | 'error' {
   // An unrelated RPC error, missing element or transport timeout is never a pass.
-  return /intercepts? pointer|not (?:enabled|clickable)|(?:is|was) disabled|obscured|covered by|occluded|element is blocked|blocked by|hit test failed|not actionable|does not receive pointer events|did not become interactive/i.test(message)
+  if (/\bis read[- ]?only and cannot be filled\b/i.test(message)) return 'blocked';
+  return /intercepts? pointer|not (?:enabled|clickable)|(?:is|was) disabled|obscured|covered by|occluded|element is blocked|blocked by|hit test failed|not actionable|does not receive pointer events|did not become interactive|(?:target|element|input|field) (?:is|was) (?:read[- ]?only|not editable)/i.test(message)
     ? 'blocked' : 'error';
 }
 
 async function evaluate(tool: string, driver: Driver, probe: ReturnType<typeof startProbe>): Promise<Row[]> {
   const rows: Row[] = [];
-  for (const task of cases) {
-    const ref = await driver.open(probe.next(), labels[task]);
+  for (const task of probe.trials) {
+    const action = isTargetingCase(task) ? targetingActions[task] : task;
+    const label = task === 'covered-hover' ? labels.covered : labels[action];
+    const ref = await driver.open(probe.next(task), label);
     const initial = await probe.observe();
+    checkInitialTargets(task, initial);
     if (initial.value !== 'old' || initial.choice !== 'red' || initial.focus !== 'field' ||
         (task === 'hover' && initial.hovers) || initial.clicks || initial.doubles || initial.overlayClicks || initial.blockedClicks || initial.reverseTab) {
       throw new Error(tool + ' did not start with a fresh fixture for ' + task);
@@ -139,7 +146,7 @@ async function evaluate(tool: string, driver: Driver, probe: ReturnType<typeof s
     if (!ref && task !== 'shift-tab') response = 'no reference';
     else {
       try {
-        await driver.act(task, ref);
+        await driver.act(action, ref);
       } catch (err) {
         const message = String(err);
         response = classifyRejection(message);
@@ -204,7 +211,7 @@ async function main() {
     sahasrad: probeVersion([bins.sahasraDaemon]),
   };
   const timestamp = new Date().toISOString();
-  const probe = startProbe();
+  const probe = startProbe(argv.includes('--targeting'));
   const tmp = mkdtempSync(join(tmpdir(), 'sahasra-outcomes-'));
   try {
     const rows = await checkSahasra(bins, probe);

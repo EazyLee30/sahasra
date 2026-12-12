@@ -37,3 +37,23 @@ Each tool gets an isolated browser and the same Chrome executable. Every action 
 For text replacement we use Sahasra `fill`, Playwright MCP `browser_type`, Chrome DevTools MCP `fill` and agent-browser `fill`. Clear uses an explicit clear action when available or an empty replacement string. A normal tool response with no requested effect fails. A blocked case requires both zero clicks and an actionability error. Transport errors, missing references and unrelated rejections never count as a pass. The runner aborts for bad initialization, missing fixture reports or mismatched viewports. It records failed actions as data so every tool can complete the suite.
 
 The JSON contains only versions, the measured viewport and per-case observations. A failure can depend on the command mapping, renderer version or page structure. Re-run against the same browser and inspect the recorded state before attributing the result to a general engine limitation.
+
+## Five target checks
+
+Use `--targeting` for a separate set of difficult controls. The original nine cases remain the default. Both modes accept `--sahasra-only` and `--require-pass`.
+
+```sh
+bun run benchmarks/head-to-head/outcomes.ts --targeting --output /tmp/targets.json
+```
+
+Each tool receives the same snapshot labels, uses its usual hover, fill or select operation and gets a fresh local page per case. The fixture records field values, the selected index, input and change events, and pointer entry on both the overlay and the underlying button.
+
+| Target | Required observation |
+| --- | --- |
+| Covered hover | A target-specific rejection, with zero mouse entries on the button or its overlay |
+| Read-only field | Filling with `NEW` is blocked. The field keeps `old` and receives no edit events |
+| Disabled menu | Selecting `green` is blocked. The menu keeps its original selection at index 0 |
+| Disabled option group | The menu is enabled but the only `green` option is in a disabled group. It must remain unselected |
+| Duplicate values | The first `green` value is disabled and labeled `retired`. The enabled `green` at index 2 must be selected |
+
+In the first four cases a normal success response fails, even if nothing changed. A generic lookup error or timeout also falls short of the contract. A wait that identifies an intercepted or non-interactive target counts as a specific rejection. The last case requires success and tests the selected index because both options have the same value. These criteria measure the behavior of these exact operations. Other automation tools can intentionally offer different selection semantics.
