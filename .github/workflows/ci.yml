@@ -63,6 +63,12 @@ jobs:
           cargo build -p sahasra-cli -p sahasrad
           cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
           python3 crates/sahasrad/tests/browser_downloads_https.py target/debug/sahasra target/debug/sahasrad
+      - uses: oven-sh/setup-bun@v2
+      - name: Verify browser action outcomes with the local build
+        env:
+          SAHASRA_BIN: ${{ github.workspace }}/target/debug/sahasra
+          SAHASRAD_BIN: ${{ github.workspace }}/target/debug/sahasrad
+        run: bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
@@ -133,7 +139,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - name: TypeScript SDK & Benchmark Gate unit tests
-        run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests/benchmarks.test.ts
+        run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests
       - name: Python SDK unit tests
         run: |
           python3 -m compileall sdk/python/sahasra_sdk sdk/python/tests

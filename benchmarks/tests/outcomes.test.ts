@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { startProbe, verdict, type State } from '../head-to-head/outcome-fixture.ts';
-import { classifyRejection, findReference } from '../head-to-head/outcomes.ts';
+import { classifyRejection, failedOutcomes, findReference } from '../head-to-head/outcomes.ts';
 
 const initial: State = {
   seq: 1, value: 'old', choice: 'red', clicks: 0, doubles: 0, hovers: 0,
@@ -8,6 +8,21 @@ const initial: State = {
 };
 
 describe('Browser outcomes', () => {
+  test('the optional gate reports every failing tool and case, including missing controls', () => {
+    const success = { tool: 'Sahasra', task: 'disabled', verdict: 'pass' } as const;
+    expect(failedOutcomes([success])).toEqual([]);
+    expect(failedOutcomes([
+      success,
+      { tool: 'Sahasra', task: 'fill', verdict: 'wrong effect' },
+      { tool: 'Sahasra', task: 'covered', verdict: 'false success' },
+      { tool: 'Other', task: 'clear', verdict: 'unavailable' },
+      { tool: 'Other', task: 'click', verdict: 'rejected' },
+    ])).toEqual([
+      'Sahasra fill (wrong effect)', 'Sahasra covered (false success)',
+      'Other clear (unavailable)', 'Other click (rejected)',
+    ]);
+  });
+
   test('pick a control by its role, even when a static text label precedes it', () => {
     const devtools = 'uid=1_2 StaticText "Existing text"\nuid=1_3 textbox "Existing text" value="old"';
     expect(findReference(devtools, 'Existing text', true)).toBe('1_3');

@@ -12,6 +12,12 @@ Use `--sahasra-only` to check a locally built CLI and daemon. Point `SAHASRA_BIN
 
 [Results on the installed release and a source build](../results/v1.3.4/action-outcomes.md) include the observations recorded for every action.
 
+For a regression check, add `--require-pass`. The runner writes all observations first, lists failed actions on stderr and exits with status 1 if any action failed. Without this flag, a completed comparison exits successfully even when some actions failed.
+
+```sh
+bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+```
+
 ## Method
 
 Each tool gets an isolated browser and the same Chrome executable. Every action starts with a fresh local page. A per-navigation URL keeps late events from a prior page out of the result. The page reports its own DOM state to the fixture server, which checks the starting state and waits for two fresh reports after the tool call completes. The suite does not send JavaScript evaluation commands to any tool. Tools resolve references from their own accessibility snapshots. Shift+Tab starts in an already focused input.

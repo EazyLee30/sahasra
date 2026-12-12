@@ -124,6 +124,7 @@ interface ProcessWritableStream {
 }
 
 interface Process {
+  exitCode?: number;
   readonly argv: string[];
   readonly env: Record<string, string | undefined>;
   readonly platform: string;

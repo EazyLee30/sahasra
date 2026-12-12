@@ -185,6 +185,10 @@ async function checkSahasra(bins: DiscoveredBinaries, probe: ReturnType<typeof s
   }
 }
 
+export function failedOutcomes(rows: ReadonlyArray<Pick<Row, 'tool' | 'task' | 'verdict'>>): string[] {
+  return rows.filter(row => row.verdict !== 'pass').map(row => `${row.tool} ${row.task} (${row.verdict})`);
+}
+
 async function main() {
   const argv = process.argv.slice(2);
   const only = argv.includes('--sahasra-only');
@@ -235,6 +239,13 @@ async function main() {
       mkdirSync(dirname(resolve(file)), { recursive: true });
       writeFileSync(file, json);
     } else process.stdout.write(json);
+    if (argv.includes('--require-pass')) {
+      const failures = failedOutcomes(rows);
+      if (failures.length) {
+        process.stderr.write(`Failed browser actions: ${failures.join(', ')}\n`);
+        process.exitCode = 1;
+      }
+    }
   } finally {
     probe.close();
     rmSync(tmp, { recursive: true, force: true });
