@@ -2778,35 +2778,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
     {
-        match &kind {
-            ActKind::Click { handle }
-            | ActKind::Type { handle, .. }
-            | ActKind::Hover { handle }
-            | ActKind::Select { handle, .. }
-                if handle.trim().is_empty() =>
-            {
-                return Err(invalid_arg_error(
-                    "action requires a non-empty `handle`",
-                    hand_id,
-                ));
-            }
-            ActKind::Upload { handle, files } => {
-                if handle.trim().is_empty() {
-                    return Err(invalid_arg_error(
-                        "`upload` requires non-empty `handle`",
-                        hand_id,
-                    ));
-                }
-                if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
-                    return Err(invalid_arg_error(
-                        "`upload` requires a non-empty `files` array of file paths",
-                        hand_id,
-                    ));
-                }
-            }
-            _ => {}
-        }
-        return Ok(kind);
+        return validate_wire_mcp_action(kind, val, hand_id);
     }
 
     let action = val.get("action").and_then(Value::as_str).ok_or_else(|| {
@@ -2822,20 +2794,44 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
             handle: required_action_handle(val, "`click`", hand_id)?,
         }),
         "type" | "fill" => {
-            let handle = required_action_handle(val, "`type`/`fill`", hand_id)?;
+            let handle = required_action_handle(val, &format!("`{action}`"), hand_id)?;
             let text = get_non_null_alias(val, "text", "value")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    invalid_arg_error("`type`/`fill` requires `text` or `value`", hand_id)
+                    invalid_arg_error(&format!("`{action}` requires `text` or `value`"), hand_id)
                 })?
                 .to_owned();
             let submit = parse_optional_bool_for(val, "submit", hand_id)?.unwrap_or(false);
+            if action == "fill" {
+                if submit {
+                    return Err(invalid_arg_error(
+                        "`submit` is available on `type` only",
+                        hand_id,
+                    ));
+                }
+                return Ok(ActKind::Fill { handle, text });
+            }
             Ok(ActKind::Type {
                 handle,
                 text,
                 submit,
             })
         }
+        "clear" => Ok(ActKind::Clear {
+            handle: required_action_handle(val, "`clear`", hand_id)?,
+        }),
+        "check" => Ok(ActKind::Check {
+            handle: required_action_handle(val, "`check`", hand_id)?,
+        }),
+        "uncheck" => Ok(ActKind::Uncheck {
+            handle: required_action_handle(val, "`uncheck`", hand_id)?,
+        }),
+        "focus" => Ok(ActKind::Focus {
+            handle: required_action_handle(val, "`focus`", hand_id)?,
+        }),
+        "double_click" => Ok(ActKind::DoubleClick {
+            handle: required_action_handle(val, "`double_click`", hand_id)?,
+        }),
         "key" | "press" => {
             let key = required_str(val, "key", hand_id)?.to_owned();
             Ok(ActKind::Key { key })
@@ -2870,11 +2866,61 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         | "wait_selector" => parse_mcp_wait_action(action, val, hand_id),
         other => Err(invalid_arg_error(
             &format!(
-                "unsupported action `{other}`; expected click|type|fill|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
+                "unsupported action `{other}`; expected click|double_click|type|fill|clear|check|uncheck|focus|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
             ),
             hand_id,
         )),
     }
+}
+
+fn validate_wire_mcp_action(
+    kind: ActKind,
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    match &kind {
+        ActKind::Click { handle }
+        | ActKind::Type { handle, .. }
+        | ActKind::Fill { handle, .. }
+        | ActKind::Clear { handle }
+        | ActKind::Check { handle }
+        | ActKind::Uncheck { handle }
+        | ActKind::Focus { handle }
+        | ActKind::DoubleClick { handle }
+        | ActKind::Hover { handle }
+        | ActKind::Select { handle, .. }
+            if handle.trim().is_empty() =>
+        {
+            return Err(invalid_arg_error(
+                "action requires a non-empty `handle`",
+                hand_id,
+            ));
+        }
+        ActKind::Upload { handle, files } => {
+            if handle.trim().is_empty() {
+                return Err(invalid_arg_error(
+                    "`upload` requires non-empty `handle`",
+                    hand_id,
+                ));
+            }
+            if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
+                return Err(invalid_arg_error(
+                    "`upload` requires a non-empty `files` array of file paths",
+                    hand_id,
+                ));
+            }
+        }
+        _ => {}
+    }
+    if matches!(kind, ActKind::Fill { .. })
+        && parse_optional_bool_for(val, "submit", hand_id)?.unwrap_or(false)
+    {
+        return Err(invalid_arg_error(
+            "`submit` is available on `type` only",
+            hand_id,
+        ));
+    }
+    Ok(kind)
 }
 
 fn parse_mcp_upload_action(
@@ -3843,7 +3889,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand",
+        "description": "Run action",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3859,6 +3905,11 @@ fn hand_act_tool_definition() -> Value {
                         "click",
                         "type",
                         "fill",
+                        "clear",
+                        "check",
+                        "uncheck",
+                        "focus",
+                        "double_click",
                         "key",
                         "press",
                         "hover",
@@ -3905,7 +3956,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Run Hand action batch",
+            "description": "Batch actions",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,

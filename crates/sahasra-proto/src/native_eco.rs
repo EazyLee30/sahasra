@@ -753,6 +753,17 @@ impl NativeHttpEcoDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "native form actions are not supported by the native HTTP Eco engine"
+                        .to_owned(),
+                ));
+            }
             ActKind::WaitMs { ms } => {
                 self.state.lock().await.ensure_open()?;
                 if *ms > 0 {

@@ -1043,6 +1043,10 @@ impl HandRecord {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     fn apply_single_action(
         &mut self,
         action: &ActKind,
@@ -1050,6 +1054,14 @@ impl HandRecord {
     ) -> SahasraResult<Option<DaemonEvent>> {
         let now = Utc::now();
         match action {
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => Err(SahasraError::ProtocolError(
+                "native form actions are not supported by the simulated browser engine".to_owned(),
+            )),
             ActKind::Navigate { url } => {
                 let trimmed = url.trim();
                 if trimmed.is_empty() {
@@ -1844,6 +1856,30 @@ impl LocalDaemonBackend {
                 },
                 ActKind::Type { .. } => PolicyAction::ExecuteAction {
                     action_name: "type".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Fill { .. } => PolicyAction::ExecuteAction {
+                    action_name: "fill".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Clear { .. } => PolicyAction::ExecuteAction {
+                    action_name: "clear".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Check { .. } => PolicyAction::ExecuteAction {
+                    action_name: "check".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Uncheck { .. } => PolicyAction::ExecuteAction {
+                    action_name: "uncheck".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Focus { .. } => PolicyAction::ExecuteAction {
+                    action_name: "focus".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::DoubleClick { .. } => PolicyAction::ExecuteAction {
+                    action_name: "double_click".to_owned(),
                     url: active_url.clone(),
                 },
                 ActKind::Key { .. } => PolicyAction::ExecuteAction {
@@ -5929,6 +5965,18 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
             ActKind::Hover { handle } if handle.trim().is_empty() => {
                 return Err(SahasraError::InvalidConfig(
                     "hover action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Fill { handle, .. }
+            | ActKind::Clear { handle }
+            | ActKind::Check { handle }
+            | ActKind::Uncheck { handle }
+            | ActKind::Focus { handle }
+            | ActKind::DoubleClick { handle }
+                if handle.trim().is_empty() =>
+            {
+                return Err(SahasraError::InvalidConfig(
+                    "native form action requires a non-empty handle".to_owned(),
                 ));
             }
             ActKind::Select { handle, .. } if handle.trim().is_empty() => {

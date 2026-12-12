@@ -254,7 +254,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_act",
         "description": (
             "Execute a single atomic interaction on a compact element handle "
-            "(click, type, fill, key, press, wait, eval, navigate, hover, select, "
+            "(click, double_click, type, fill, clear, check, uncheck, focus, "
+            "key, press, wait, eval, navigate, hover, select, "
             "scroll, upload, wait_for_text, wait_for_url, wait_for_selector)."
         ),
         "inputSchema": {
@@ -270,6 +271,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "click",
                         "type",
                         "fill",
+                        "clear",
+                        "check",
+                        "uncheck",
+                        "focus",
+                        "double_click",
                         "key",
                         "press",
                         "wait",
@@ -1547,15 +1553,19 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "kind": "navigate",
             "url": _require_str(step, "url"),
         }
-    if verb == "click":
+    if verb in ("click", "clear", "check", "uncheck", "focus", "double_click"):
         return {
-            "kind": "click",
+            "kind": verb,
             "handle": _require_one_of_str(step, ("ref", "handle")),
         }
     if verb in ("type", "fill"):
         handle = _require_one_of_str(step, ("ref", "handle"))
         text = _require_one_of_str(step, ("text", "value"), allow_empty=True)
         submit = _opt_bool(step, "submit", default=False)
+        if verb == "fill":
+            if submit:
+                raise _invalid_config("`submit` is available on `type` only")
+            return {"kind": "fill", "handle": handle, "text": text}
         return {
             "kind": "type",
             "handle": handle,
@@ -1666,7 +1676,8 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             out["timeout_ms"] = timeout_ms
         return out
     raise _invalid_config(
-        f"Unsupported action `{raw_verb}`; expected click, type, fill, key, "
+        f"Unsupported action `{raw_verb}`; expected click, double_click, type, fill, "
+        "clear, check, uncheck, focus, key, "
         "press, wait, wait_ms, eval, navigate, hover, select, scroll, upload, "
         "wait_for_text, wait_for_url, or wait_for_selector"
     )

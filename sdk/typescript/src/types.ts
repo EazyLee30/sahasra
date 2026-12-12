@@ -323,6 +323,31 @@ export type ActKind =
       submit?: boolean;
     }
   | {
+      kind: 'fill';
+      handle: string;
+      text: string;
+    }
+  | {
+      kind: 'clear';
+      handle: string;
+    }
+  | {
+      kind: 'check';
+      handle: string;
+    }
+  | {
+      kind: 'uncheck';
+      handle: string;
+    }
+  | {
+      kind: 'focus';
+      handle: string;
+    }
+  | {
+      kind: 'double_click';
+      handle: string;
+    }
+  | {
       kind: 'key';
       key: string;
     }

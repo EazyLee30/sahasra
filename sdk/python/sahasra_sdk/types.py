@@ -1030,6 +1030,36 @@ def act_type(handle: str, text: str, submit: bool = False) -> dict[str, Any]:
     return {"kind": "type", "handle": handle, "text": text, "submit": bool(submit)}
 
 
+def act_fill(handle: str, text: str) -> dict[str, Any]:
+    """Replace all text in the editable element at a snapshot handle."""
+    return {"kind": "fill", "handle": handle, "text": text}
+
+
+def act_clear(handle: str) -> dict[str, Any]:
+    """Clear the editable element at a snapshot handle."""
+    return {"kind": "clear", "handle": handle}
+
+
+def act_check(handle: str) -> dict[str, Any]:
+    """Check the native checkbox or radio button at a snapshot handle."""
+    return {"kind": "check", "handle": handle}
+
+
+def act_uncheck(handle: str) -> dict[str, Any]:
+    """Uncheck the native checkbox at a snapshot handle."""
+    return {"kind": "uncheck", "handle": handle}
+
+
+def act_focus(handle: str) -> dict[str, Any]:
+    """Give the element at a snapshot handle keyboard focus."""
+    return {"kind": "focus", "handle": handle}
+
+
+def act_double_click(handle: str) -> dict[str, Any]:
+    """Double-click the element at a snapshot handle."""
+    return {"kind": "double_click", "handle": handle}
+
+
 def act_key(key: str) -> dict[str, Any]:
     """Build a ``key`` press action dictionary."""
     return {"kind": "key", "key": key}

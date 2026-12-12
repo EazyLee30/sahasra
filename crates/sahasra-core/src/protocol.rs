@@ -221,6 +221,31 @@ pub enum ActKind {
         #[serde(default)]
         submit: bool,
     },
+    /// Replaces the contents of an editable text control.
+    Fill {
+        handle: String,
+        text: String,
+    },
+    /// Removes all contents of an editable text control.
+    Clear {
+        handle: String,
+    },
+    /// Checks a native checkbox or radio button if it is unchecked.
+    Check {
+        handle: String,
+    },
+    /// Unchecks a native checkbox if it is checked.
+    Uncheck {
+        handle: String,
+    },
+    /// Moves keyboard focus to a focusable element.
+    Focus {
+        handle: String,
+    },
+    /// Dispatches a left-button double click on an element.
+    DoubleClick {
+        handle: String,
+    },
     Key {
         key: String,
     },
