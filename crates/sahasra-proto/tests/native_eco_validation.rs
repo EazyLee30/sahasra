@@ -357,7 +357,7 @@ async fn rejects_invalid_defaults_and_unsupported_constraints_before_http() -> T
         ),
         (
             r#"<input type="file" required>"#,
-            "file input validation is unsupported",
+            "required file selection is missing",
         ),
         (
             r#"<select required multiple><option value="">Empty</option></select>"#,

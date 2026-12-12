@@ -292,10 +292,16 @@ Implemented in [`crates/sahasra-runtime/src/engine_matrix.rs`](../crates/sahasra
 
 **Native HTTP Eco form validation.** For static HTML forms, button activation and implicit Enter submission check constraints before creating a GET or POST request. A failed check returns a protocol error naming the control and leaves the current page open so the value can be corrected. Field values are omitted from errors.
 
-- Required checks cover text inputs, textareas, selects, checkbox checkedness, and radio groups. The checks use current values and selections, including HTML defaults and resets. Disabled controls and controls in disabled fieldsets are skipped, with the usual first-legend exception. Readonly inputs and textareas are skipped. An unnamed control can block validation, and a selected disabled option can satisfy a required select while being omitted from the submitted fields.
+- Required checks cover text inputs, textareas, selects, checkbox checkedness, radio groups, and file selections. The checks use current values and selections, including HTML defaults and resets. Disabled controls and controls in disabled fieldsets are skipped, with the usual first-legend exception. Readonly inputs and textareas are skipped. An unnamed control can block validation, and a selected disabled option can satisfy a required select while being omitted from the submitted fields.
 - Text length checks apply to edits and count UTF-16 code units. Email checks support single and comma-separated addresses. URL field checks support ordinary ASCII HTTP and HTTPS addresses. Number checks cover `min`, `max`, and `step` (including `any`) for plain decimals of magnitude at most 10⁹ with up to six fractional digits.
-- Active HTML `pattern` checks, unsupported URL and numeric formats, nonempty date/time values, required or populated file controls, and named range or color values produce a protocol error when native validation is enabled. Use a full browser for forms that depend on JavaScript validation, browser-specific controls, or upload behavior.
+- Active HTML `pattern` checks, unsupported URL and numeric formats, nonempty date/time values, and named range or color values produce a protocol error when native validation is enabled. Use a full browser for forms that depend on JavaScript or browser-specific controls.
 - A form's `novalidate` or the activated submitter's `formnovalidate` skips these checks. GET and POST encoding and the existing outbound URL policy still apply.
+
+**Native HTTP Eco multipart forms.** A static POST form or submitter can select `multipart/form-data`. Upload selects readable regular local files explicitly supplied by the caller. A `multiple` input sends each selected file as a separate part with the same field name. An optional unselected file input sends an empty file part. GET and the other POST encodings retain their filename-only behavior.
+
+- Selection is kept in memory and uses the bytes read at the time of Upload. Snapshots show basenames. Reset, document replacement, and Hand closure discard the affected selections.
+- Limits are 4 MiB per file, 8 MiB and 32 selected files per Hand, and 12 MiB per encoded multipart body. One multipart submission per Hand may be in flight. Directory uploads, symlink file entries, and file-bearing multipart from inline frames are unsupported. File parts use `application/octet-stream`.
+- A body carrying selected files can go to the active document's HTTPS origin, or its literal-loopback HTTP origin over a direct connection. A redirect that retains the body must meet the same restriction. Each outbound hop still runs through the existing URL policy.
 
 ### 3.2 Phase 7 Multi-Kind Hands (`ApiHand`, `McpHand`, `DesktopHand`) & Phase 4 Hybrid DAGs
 
