@@ -1815,7 +1815,7 @@ impl NativeDriverState {
             }
         }
 
-        for meta in controls().filter(|meta| meta.is_validation_candidate()) {
+        for meta in controls().filter(|meta| !meta.is_barred_from_validation()) {
             if meta.is_radio() {
                 let missing = match meta.name_attr.as_deref().filter(|name| !name.is_empty()) {
                     Some(name) => {
@@ -3575,12 +3575,12 @@ impl InteractiveElementMeta {
             )
     }
 
-    fn is_validation_candidate(&self) -> bool {
-        !self.disabled
-            && !self.in_datalist
-            && !self.is_button_like()
-            && self.input_type.as_deref() != Some("hidden")
-            && !(self.readonly && matches!(self.tag.as_str(), "input" | "textarea"))
+    fn is_barred_from_validation(&self) -> bool {
+        self.disabled
+            || self.in_datalist
+            || self.is_button_like()
+            || self.input_type.as_deref() == Some("hidden")
+            || (self.readonly && matches!(self.tag.as_str(), "input" | "textarea"))
     }
 
     fn validation_error(&self, reason: &str) -> SahasraError {
