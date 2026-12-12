@@ -38,6 +38,9 @@ mod drag;
 #[path = "real_chromium_cdp_e2e/select.rs"]
 mod select;
 
+#[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
+mod hover_actionability;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
@@ -377,6 +380,7 @@ impl FixtureServerGuard {
                         "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
                         "/form-actions" => http_response("200 OK", "text/html; charset=utf-8", FORM_ACTIONS_HTML),
                         "/drag" => http_response("200 OK", "text/html; charset=utf-8", drag::HTML),
+                        "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
                         "/favicon.ico" => {
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_owned()

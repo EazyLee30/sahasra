@@ -197,7 +197,9 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     if (action === "value") return {value: value()};
     if (action === "checked") return {value: this.checked};
 
-    if (this.matches(":disabled") || this.closest('button:disabled, [inert], [aria-disabled="true" i]'))
+    const pointerCheck = action === "pointer" || action === "frame_point";
+    if (this.closest("[inert]") || (!(pointerCheck && arg.allowDisabled) &&
+        (this.matches(":disabled") || this.closest('button:disabled, [aria-disabled="true" i]'))))
         return blocked("target is disabled or inert");
     if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
         return blocked("target is not visible");
@@ -208,8 +210,8 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             return fail(action === "check" ? "expected a native checkbox or radio button" : "expected a native checkbox");
         return {value: this.checked};
     }
-    if (action === "pointer" || action === "frame_point") {
-        const [x, y] = arg;
+    if (pointerCheck) {
+        const { x, y } = arg;
         let hit = doc.elementFromPoint(x, y);
         while (hit) {
             const shadow = hit.shadowRoot || (root.host === hit ? root : null);
@@ -2750,6 +2752,17 @@ impl ChromiumCdpDriver {
         target: &FormActionTarget,
         point: (f64, f64),
     ) -> SahasraResult<()> {
+        self.check_pointer_path_with_disabled(target, point, false)
+            .await
+    }
+
+    async fn check_pointer_path_with_disabled(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+        allow_disabled: bool,
+    ) -> SahasraResult<()> {
+        let coordinates = |(x, y)| json!({ "x": x, "y": y, "allowDisabled": allow_disabled });
         let mut local = point;
         let frame = self
             .iframe_backend_frames
@@ -2770,7 +2783,7 @@ impl ChromiumCdpDriver {
             for (session, owner) in chain {
                 let parent = self.resolve_action_target(owner, session, owner).await?;
                 let result = self
-                    .call_form_target(&parent, "frame_point", json!(local))
+                    .call_form_target(&parent, "frame_point", coordinates(local))
                     .await;
                 self.release_action_target(&parent).await;
                 let offset = result?;
@@ -2782,7 +2795,7 @@ impl ChromiumCdpDriver {
             }
         }
         if self
-            .call_form_target(target, "pointer", json!(local))
+            .call_form_target(target, "pointer", coordinates(local))
             .await?
             != Value::Bool(true)
         {
@@ -2794,11 +2807,15 @@ impl ChromiumCdpDriver {
     }
 
     /// A stale handle can be re-resolved once before touching the pointer.
-    /// Never retry a button press, including after a navigation or a timeout.
-    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+    async fn resolve_pointer_action_target(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+    ) -> SahasraResult<(FormActionTarget, (f64, f64))> {
         let resolved = self.resolve_hand_handle(hand_id, handle).await?;
         let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
-            SahasraError::ProtocolError(format!("click on handle `{handle}` has no DOM element"))
+            SahasraError::ProtocolError(format!("{action} on handle `{handle}` has no DOM element"))
         })?;
         let (id, center) = match self
             .get_box_model_center_for_backend_id(handle, backend_id, true)
@@ -2819,6 +2836,14 @@ impl ChromiumCdpDriver {
         };
         let (session_id, real_id) = self.resolve_backend_target(id).await;
         let target = self.resolve_action_target(id, session_id, real_id).await?;
+        Ok((target, center))
+    }
+
+    /// Never retry a button press, including after a navigation or a timeout.
+    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let (target, center) = self
+            .resolve_pointer_action_target(hand_id, handle, "click")
+            .await?;
         let result = async {
             self.move_to_action_target(&target, center).await?;
             let (x, y) = center;
@@ -2827,6 +2852,22 @@ impl ChromiumCdpDriver {
                 PointerInputEvent::up(x, y, MouseButton::Left),
             ])
             .await
+        }
+        .await;
+        self.release_action_target(&target).await;
+        result
+    }
+
+    async fn execute_hover_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let (target, point) = self
+            .resolve_pointer_action_target(hand_id, handle, "hover")
+            .await?;
+        let result = async {
+            // Disabled controls can still receive hover and show tooltips.
+            self.check_pointer_path_with_disabled(&target, point, true)
+                .await?;
+            self.dispatch_pointer_input(PointerInputEvent::move_to(point.0, point.1))
+                .await
         }
         .await;
         self.release_action_target(&target).await;
@@ -3358,14 +3399,7 @@ impl ChromiumCdpDriver {
                 let val = self.evaluate_js(expression).await?;
                 eval_results.push(val);
             }
-            ActKind::Hover { handle } => {
-                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
-                let (x, y) = self
-                    .resolve_element_center(hand_id, &resolved, true)
-                    .await?;
-                self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
-                    .await?;
-            }
+            ActKind::Hover { handle } => self.execute_hover_handle(hand_id, handle).await?,
             ActKind::Select { handle, value } => {
                 let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 self.execute_select_handle(hand_id, &resolved, value)
