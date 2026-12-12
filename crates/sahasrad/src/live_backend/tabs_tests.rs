@@ -165,7 +165,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
         let parent = a_initial.tabs[0].tab_id.clone();
         let other = b_initial.tabs[0].tab_id.clone();
         let entry = backend.get_hand_entry(&a.hand_id).await?;
-        let (browser, context, profile_dir) = {
+        let (host, context) = {
             let runtime = entry.runtime.read().await;
             let Some(LiveBrowserRuntime::PooledChromium {
                 host,
@@ -177,12 +177,15 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
                     std::io::Error::other("tab test requires a pooled Chromium context").into(),
                 );
             };
-            (
-                Arc::clone(&host.browser_cdp),
-                browser_context_id.clone(),
-                host.profile_dir.clone(),
-            )
+            (Arc::clone(host), browser_context_id.clone())
         };
+        let other_entry = backend.get_hand_entry(&b.hand_id).await?;
+        assert!(matches!(
+            other_entry.runtime.read().await.as_ref(),
+            Some(LiveBrowserRuntime::PooledChromium { host: other_host, browser_context_id, .. })
+                if Arc::ptr_eq(&host, other_host) && browser_context_id != &context
+        ), "the two Hands must share the host but own different browser contexts");
+        let browser = &host.browser_cdp;
 
         // A page with an unsupported URL in this context must stay outside the tab surface.
         let unsupported_url = "data:text/html,unsupported";
@@ -377,10 +380,16 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
         backend
             .takeover(&a.hand_id, TakeoverRequest::default())
             .await?;
-        assert_eq!(list(&router, &a_path).await?, left_open);
+        let paused = list(&router, &a_path).await?;
+        assert_eq!(paused.active_tab_id, left_open.active_tab_id);
+        assert_eq!(paused.tabs.len(), 2);
+        assert!(paused.tabs.iter().any(|tab| {
+            Some(tab.tab_id.as_str()) == paused.active_tab_id.as_deref() && tab.url == "about:blank"
+        }));
         let (frozen, _) =
             request::<HandTabs>(&router, Method::POST, &a_path, json!({"action":"open"})).await?;
         assert_eq!(frozen, StatusCode::CONFLICT);
+        assert_eq!(list(&router, &a_path).await?, paused);
 
         backend.delete_hand(&a.hand_id).await?;
         let targets = browser.call("Target.getTargets", json!({})).await?;
@@ -399,7 +408,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             request::<HandSummary>(&router, Method::GET, &a_path, json!(null)).await?;
         assert_eq!(deleted, StatusCode::NOT_FOUND);
         backend.delete_hand(&b.hand_id).await?;
-        assert!(!profile_dir.exists());
+        assert!(!host.profile_dir.exists());
         Ok(())
     }
     .await;
