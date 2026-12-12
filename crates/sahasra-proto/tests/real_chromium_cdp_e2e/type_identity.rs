@@ -229,3 +229,90 @@ async fn type_stops_before_enter_and_remaining_text_when_input_redirects_focus()
     fixture.driver.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn stale_actions_never_rebind_across_frames_or_steal_another_live_handle() -> TestResult {
+    let Some(fixture) = IdentityFixture::start().await? else {
+        return Ok(());
+    };
+    fixture.eval(r"
+        window.wrongEvents = [];
+        window.child = document.querySelector('#source-frame').contentDocument;
+        const addControls = doc => {
+            doc.body.insertAdjacentHTML('afterbegin',
+                '<button id=pointer>Frame action</button>' +
+                '<select id=colour aria-label=Colour><option>red</option><option>blue</option></select>');
+        };
+        addControls(child);
+        document.body.insertAdjacentHTML('beforeend',
+            '<input id=gone aria-label=Peer value=removed><input id=kept aria-label=Peer value=preserved>');
+        window.addDecoys = () => {
+            child.querySelector('#pointer').remove();
+            child.querySelector('#colour').remove();
+            document.querySelector('#gone').remove();
+            addControls(document);
+            const btn = document.querySelector('#pointer');
+            btn.onclick = btn.onmouseenter = event => wrongEvents.push(event.type);
+            document.querySelector('#colour').onchange = () => wrongEvents.push('change');
+        };
+        true
+    ").await?;
+    let snapshot = fixture
+        .driver
+        .snapshot(
+            &fixture.hand,
+            &SnapshotRequest {
+                include_iframes: true,
+                ..SnapshotRequest::default()
+            },
+        )
+        .await?;
+    let button = find_handle_by_role_and_name(&snapshot, "button", "Frame action")?;
+    let menu = find_handle_by_role_and_name(&snapshot, "combobox", "Colour")?;
+    let peer = |value| {
+        snapshot
+            .nodes
+            .iter()
+            .find(|n| n.name == "Peer" && n.value.as_deref() == Some(value))
+            .map(|n| n.handle.clone())
+            .ok_or("missing peer")
+    };
+    let gone = peer("removed")?;
+    let kept = peer("preserved")?;
+    fixture.eval("addDecoys()").await?;
+    for action in [
+        ActKind::Click {
+            handle: button.clone(),
+        },
+        ActKind::Hover { handle: button },
+        ActKind::Select {
+            handle: menu,
+            value: "blue".to_owned(),
+        },
+        ActKind::Type {
+            handle: gone,
+            text: "leaked".to_owned(),
+            submit: false,
+        },
+    ] {
+        let result = super::form_act(&fixture.driver, &fixture.hand, vec![action]).await;
+        assert!(
+            result.is_err_and(|err| err.to_string().contains(STALE_ELEMENT_REF_CODE)),
+            "a detached handle must stay in its original document and must not alias a live handle"
+        );
+        assert_eq!(
+            fixture.eval("[wrongEvents, document.querySelector('#colour').value, document.querySelector('#kept').value]").await?,
+            json!([[], "red", "preserved"])
+        );
+    }
+    // The existing field still owns its handle.
+    assert_eq!(fixture.type_on(&kept, "ok", false).await?.applied, 1);
+    assert_eq!(
+        fixture
+            .eval("document.querySelector('#kept').value.includes('ok')")
+            .await?,
+        json!(true)
+    );
+    fixture.driver.close().await?;
+    Ok(())
+}

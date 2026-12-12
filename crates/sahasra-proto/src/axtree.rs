@@ -544,6 +544,7 @@ impl SnapshotEngine {
 
     /// Updates the cached `backend_dom_node_id` for an active handle after unambiguous
     /// DOM self-healing so subsequent actions reuse the newly mounted node directly.
+    /// Reject a replacement that already belongs to another live handle.
     pub fn update_handle_backend_dom_node_id(
         &mut self,
         hand_id: &HandId,
@@ -553,6 +554,15 @@ impl SnapshotEngine {
         let Some(state) = self.hands.get_mut(hand_id) else {
             return false;
         };
+        if let Some(owner) = state.dom_id_to_handle.get(&new_backend_dom_node_id)
+            && owner != handle
+            && state
+                .active_handles
+                .get(owner)
+                .is_some_and(|entry| entry.backend_dom_node_id == Some(new_backend_dom_node_id))
+        {
+            return false;
+        }
         let Some(entry) = state.active_handles.get_mut(handle) else {
             return false;
         };

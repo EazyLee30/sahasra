@@ -1517,7 +1517,7 @@ pub struct ChromiumCdpDriver {
     capabilities: DriverCapabilities,
     snapshots: Mutex<SnapshotEngine>,
     iframe_backend_frames: Mutex<HashMap<i64, IframeNodeTarget>>,
-    type_documents: Mutex<HashMap<i64, i64>>,
+    handle_documents: Mutex<HashMap<i64, i64>>,
     oopif_sessions: Mutex<HashMap<String, String>>,
     oopif_frame_indices: Mutex<HashMap<String, i64>>,
     devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
@@ -1585,7 +1585,7 @@ impl ChromiumCdpDriver {
             capabilities,
             snapshots: Mutex::new(SnapshotEngine::new()),
             iframe_backend_frames: Mutex::new(HashMap::new()),
-            type_documents: Mutex::new(HashMap::new()),
+            handle_documents: Mutex::new(HashMap::new()),
             oopif_sessions: Mutex::new(HashMap::new()),
             oopif_frame_indices: Mutex::new(HashMap::new()),
             devtools_logs,
@@ -1624,7 +1624,7 @@ impl ChromiumCdpDriver {
     pub async fn invalidate_snapshots(&self) {
         self.snapshots.lock().await.invalidate_all();
         self.iframe_backend_frames.lock().await.clear();
-        self.type_documents.lock().await.clear();
+        self.handle_documents.lock().await.clear();
         self.oopif_sessions.lock().await.clear();
         self.oopif_frame_indices.lock().await.clear();
     }
@@ -1919,87 +1919,98 @@ impl ChromiumCdpDriver {
         Ok((nodes, frame_ids))
     }
 
+    // A stale reference may be repaired only inside the document where its
+    // handle was issued. All actions use the same frame and ownership checks.
     async fn try_self_heal_backend_node_id(
         &self,
         hand_id: &HandId,
         resolved: &ResolvedElement,
     ) -> SahasraResult<i64> {
+        let stale = |reason| {
+            SahasraError::TargetNotActionable(format!(
+                "{STALE_ELEMENT_REF_CODE}: cannot heal handle `{}`: {reason}. Take a new snapshot",
+                resolved.handle
+            ))
+        };
+        let backend_id = resolved
+            .backend_dom_node_id
+            .ok_or_else(|| stale("original DOM node is unknown"))?;
         let target_name = canonical_ax_text(&resolved.node.name);
         if target_name.is_empty() {
-            return Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`) is detached and has an empty accessible name; re-snapshot required",
-                resolved.handle, resolved.node.role
-            )));
+            return Err(stale("target has no accessible name"));
         }
-        let target_role = canonical_ax_role(&resolved.node.role);
-
+        let document_id = self
+            .handle_documents
+            .lock()
+            .await
+            .get(&backend_id)
+            .copied()
+            .ok_or_else(|| stale("original document is unknown"))?;
+        let mut frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&backend_id)
+            .cloned();
+        if backend_id < 0 && frame.is_none() {
+            return Err(stale("original iframe is unknown"));
+        }
+        let (session, params) = match &frame {
+            Some(frame) if frame.cdp_session.is_none() => {
+                (None, json!({ "frameId": frame.frame_id }))
+            }
+            Some(frame) => (frame.cdp_session.as_deref(), json!({})),
+            None => (None, json!({})),
+        };
         let ax_payload = self
             .client
-            .call("Accessibility.getFullAXTree", json!({}))
-            .await?;
-        let live_nodes = parse_cdp_ax_tree(&ax_payload);
-
-        let mut matches = collect_matching_backend_ids(&live_nodes, &target_role, &target_name);
-        let mut healed_iframe_frame_id: Option<String> = None;
-
-        if matches.is_empty() && !self.iframe_backend_frames.lock().await.is_empty() {
-            let main_url = self.last_url.lock().await.clone();
-            if let Ok(frame_tree) = self.client.call("Page.getFrameTree", json!({})).await {
-                let child_frames =
-                    collect_child_frames_from_frame_tree(&frame_tree, &main_url, None);
-                let child_trees =
-                    fetch_child_frame_ax_trees_with_ids(&self.client, &child_frames).await;
-                for (frame_id, _, nodes) in &child_trees {
-                    for id in collect_matching_backend_ids(nodes, &target_role, &target_name) {
-                        if !matches.contains(&id) {
-                            matches.push(id);
-                            if healed_iframe_frame_id.is_none() {
-                                healed_iframe_frame_id = Some(frame_id.clone());
-                            }
-                        }
-                    }
-                }
-            }
+            .call_in_session(session, "Accessibility.getFullAXTree", params)
+            .await
+            .map_err(|_| stale("original frame is unavailable"))?;
+        if ax_document_id(&ax_payload) != Some(document_id) {
+            return Err(stale("original document has changed"));
         }
-
-        match matches.as_slice() {
-            [healed_id] => {
-                debug!(
-                    handle = %resolved.handle,
-                    role = %resolved.node.role,
-                    name = %resolved.node.name,
-                    old_backend_id = ?resolved.backend_dom_node_id,
-                    healed_backend_id = *healed_id,
-                    "self-healed detached handle via unambiguous live AXTree match"
-                );
-                if let Some(frame_id) = healed_iframe_frame_id {
-                    self.iframe_backend_frames.lock().await.insert(
-                        *healed_id,
-                        IframeNodeTarget {
-                            real_backend_node_id: *healed_id,
-                            frame_id,
-                            cdp_session: None,
-                        },
-                    );
-                }
-                self.snapshots
-                    .lock()
-                    .await
-                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
-                Ok(*healed_id)
+        let matches = collect_matching_backend_ids(
+            &parse_cdp_ax_tree(&ax_payload),
+            &canonical_ax_role(&resolved.node.role),
+            &target_name,
+        );
+        let [candidate] = matches.as_slice() else {
+            return Err(stale(if matches.is_empty() {
+                "no matching node in the original document"
+            } else {
+                "ambiguous matches in the original document"
+            }));
+        };
+        let healed_id = if let Some(frame) = frame.as_mut() {
+            frame.real_backend_node_id = *candidate;
+            if frame.cdp_session.is_some() {
+                let index = self.allocate_oopif_frame_index(&frame.frame_id).await;
+                encode_oopif_backend_node_id(index, *candidate)
+            } else {
+                *candidate
             }
-            [] => Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
-                resolved.handle, resolved.node.role, resolved.node.name
-            ))),
-            many => Err(SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and {} ambiguous live matches exist; re-snapshot required",
-                resolved.handle,
-                resolved.node.role,
-                resolved.node.name,
-                many.len()
-            ))),
+        } else {
+            *candidate
+        };
+        let mut snapshots = self.snapshots.lock().await;
+        let current = snapshots.resolve_handle_for_hand(hand_id, &resolved.handle, None)?;
+        if current.backend_dom_node_id != Some(backend_id)
+            || !snapshots.update_handle_backend_dom_node_id(hand_id, &resolved.handle, healed_id)
+        {
+            return Err(stale(
+                "handle expired or replacement belongs to another active handle",
+            ));
         }
+        if let Some(frame) = frame {
+            self.iframe_backend_frames
+                .lock()
+                .await
+                .insert(healed_id, frame);
+        }
+        self.update_handle_documents(&snapshots, [(healed_id, document_id)])
+            .await;
+        Ok(healed_id)
     }
 
     async fn resolve_backend_target(&self, stored_dom_id: i64) -> (Option<String>, i64) {
@@ -2497,7 +2508,9 @@ impl ChromiumCdpDriver {
         })?;
         let target = match self.focus_type_target(backend_id).await {
             Err(err) if is_stale_dom_node_error(&err) => {
-                let healed_id = self.heal_type_target(hand_id, resolved, backend_id).await?;
+                let healed_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
                 self.focus_type_target(healed_id).await?
             }
             other => other?,
@@ -2507,90 +2520,6 @@ impl ChromiumCdpDriver {
         let result = self.type_into_target(&target, text, submit).await;
         self.release_action_target(&target).await;
         result
-    }
-
-    async fn heal_type_target(
-        &self,
-        hand_id: &HandId,
-        resolved: &ResolvedElement,
-        backend_id: i64,
-    ) -> SahasraResult<i64> {
-        let stale = |reason| {
-            SahasraError::ProtocolError(format!(
-                "{STALE_ELEMENT_REF_CODE}: cannot heal type handle `{}`: {reason}; re-snapshot required",
-                resolved.handle
-            ))
-        };
-        let target_name = canonical_ax_text(&resolved.node.name);
-        if target_name.is_empty() {
-            return Err(stale("target has no accessible name"));
-        }
-        let document_id = self
-            .type_documents
-            .lock()
-            .await
-            .get(&backend_id)
-            .copied()
-            .ok_or_else(|| stale("original document is unknown"))?;
-        let mut frame = self
-            .iframe_backend_frames
-            .lock()
-            .await
-            .get(&backend_id)
-            .cloned();
-        if backend_id < 0 && frame.is_none() {
-            return Err(stale("original iframe is unknown"));
-        }
-        let (session, params) = match &frame {
-            Some(frame) if frame.cdp_session.is_none() => {
-                (None, json!({ "frameId": frame.frame_id }))
-            }
-            Some(frame) => (frame.cdp_session.as_deref(), json!({})),
-            None => (None, json!({})),
-        };
-        let ax_payload = self
-            .client
-            .call_in_session(session, "Accessibility.getFullAXTree", params)
-            .await
-            .map_err(|_| stale("original frame is unavailable"))?;
-        if ax_document_id(&ax_payload) != Some(document_id) {
-            return Err(stale("original document has changed"));
-        }
-        let matches = collect_matching_backend_ids(
-            &parse_cdp_ax_tree(&ax_payload),
-            &canonical_ax_role(&resolved.node.role),
-            &target_name,
-        );
-        let [candidate] = matches.as_slice() else {
-            return Err(stale("no unique live match in the original document"));
-        };
-        let healed_id = if let Some(frame) = frame.as_mut() {
-            frame.real_backend_node_id = *candidate;
-            if frame.cdp_session.is_some() {
-                let index = self.allocate_oopif_frame_index(&frame.frame_id).await;
-                encode_oopif_backend_node_id(index, *candidate)
-            } else {
-                *candidate
-            }
-        } else {
-            *candidate
-        };
-        if let Some(frame) = frame {
-            self.iframe_backend_frames
-                .lock()
-                .await
-                .insert(healed_id, frame);
-        }
-        let mut snapshots = self.snapshots.lock().await;
-        let current = snapshots.resolve_handle_for_hand(hand_id, &resolved.handle, None)?;
-        if current.backend_dom_node_id != Some(backend_id)
-            || !snapshots.update_handle_backend_dom_node_id(hand_id, &resolved.handle, healed_id)
-        {
-            return Err(stale("handle expired while resolving its replacement"));
-        }
-        self.update_type_documents(&snapshots, [(healed_id, document_id)])
-            .await;
-        Ok(healed_id)
     }
 
     async fn type_into_target(
@@ -3575,7 +3504,7 @@ impl ChromiumCdpDriver {
         next
     }
 
-    fn remember_type_document(
+    fn remember_handle_document(
         observed: &mut HashMap<i64, i64>,
         ax_payload: &Value,
         nodes: &[RawAxNode],
@@ -3590,13 +3519,17 @@ impl ChromiumCdpDriver {
         }
     }
 
-    async fn update_type_documents(
+    async fn update_handle_documents(
         &self,
         snapshots: &SnapshotEngine,
         observed: impl IntoIterator<Item = (i64, i64)>,
     ) {
         let active = snapshots.active_backend_node_ids();
-        let mut documents = self.type_documents.lock().await;
+        self.iframe_backend_frames
+            .lock()
+            .await
+            .retain(|id, _| active.contains(id));
+        let mut documents = self.handle_documents.lock().await;
         documents.retain(|id, _| active.contains(id));
         documents.extend(observed.into_iter().filter(|(id, _)| active.contains(id)));
     }
@@ -3626,6 +3559,11 @@ impl ChromiumCdpDriver {
                 let stored_id =
                     index.map_or(real_id, |idx| encode_oopif_backend_node_id(idx, real_id));
                 node.backend_dom_node_id = Some(stored_id);
+                // The merged AX tree keeps the first occurrence of a node.
+                // Keep its original routing metadata as well.
+                if observed.contains_key(&stored_id) {
+                    continue;
+                }
                 iframe_frames.insert(
                     stored_id,
                     IframeNodeTarget {
@@ -4045,7 +3983,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let nodes = self
                     .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
                     .await?;
-                Self::remember_type_document(&mut observed_documents, &ax_payload, &nodes);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
             (None, false) => {
@@ -4055,7 +3993,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let ax_payload = ax_res?;
                 let nodes = parse_cdp_ax_tree(&ax_payload);
-                Self::remember_type_document(&mut observed_documents, &ax_payload, &nodes);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
             (Some(selector), true) => {
@@ -4070,7 +4008,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let (main_nodes, scoped_frame_ids) = self
                     .capture_scoped_ax_nodes_and_frame_ids(selector, &object_id, &ax_payload)
                     .await?;
-                Self::remember_type_document(&mut observed_documents, &ax_payload, &main_nodes);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -4091,7 +4029,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let ax_payload = ax_res?;
                 let main_nodes = parse_cdp_ax_tree(&ax_payload);
-                Self::remember_type_document(&mut observed_documents, &ax_payload, &main_nodes);
+                Self::remember_handle_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -4108,7 +4046,7 @@ impl BrowserDriver for ChromiumCdpDriver {
 
         let mut snapshots = self.snapshots.lock().await;
         let response = snapshots.capture(hand_id, &url, &title, &raw_nodes, req);
-        self.update_type_documents(&snapshots, observed_documents)
+        self.update_handle_documents(&snapshots, observed_documents)
             .await;
         Ok(response)
     }
@@ -7189,7 +7127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn type_document_cache_tracks_active_handles_across_partial_and_full_captures() {
+    async fn handle_document_cache_tracks_active_handles_across_partial_and_full_captures() {
         let state = Arc::new(Mutex::new(MockCdpServerState::default()));
         let (ws_url, server) = spawn_mock_cdp_server(state).await;
         let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
@@ -7213,10 +7151,10 @@ mod tests {
             &SnapshotRequest::default(),
         );
         driver
-            .update_type_documents(&snapshots, [(1, 100), (99, 100)])
+            .update_handle_documents(&snapshots, [(1, 100), (99, 100)])
             .await;
         assert_eq!(
-            *driver.type_documents.lock().await,
+            *driver.handle_documents.lock().await,
             HashMap::from([(1, 100)])
         );
 
@@ -7231,10 +7169,10 @@ mod tests {
             },
         );
         driver
-            .update_type_documents(&snapshots, [(2, 100), (3, 100)])
+            .update_handle_documents(&snapshots, [(2, 100), (3, 100)])
             .await;
         assert_eq!(
-            *driver.type_documents.lock().await,
+            *driver.handle_documents.lock().await,
             HashMap::from([(1, 100), (2, 100)])
         );
 
@@ -7246,9 +7184,11 @@ mod tests {
                 &[field(id, "Replacement")],
                 &SnapshotRequest::default(),
             );
-            driver.update_type_documents(&snapshots, [(id, 100)]).await;
+            driver
+                .update_handle_documents(&snapshots, [(id, 100)])
+                .await;
             assert_eq!(
-                *driver.type_documents.lock().await,
+                *driver.handle_documents.lock().await,
                 HashMap::from([(id, 100)])
             );
         }
