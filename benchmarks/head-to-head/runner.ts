@@ -24,6 +24,7 @@ import {
 import {
   type DiscoveredBinaries,
   McpStdioClient,
+  ToolActionError,
   collectDescendantPids,
   discoverBinaries,
   extractToolText,
@@ -400,7 +401,9 @@ export async function runAgentBrowser(
     stdout: 'pipe',
     stderr: 'pipe',
   });
+  let timedOut = false;
   const timer = setTimeout(() => {
+    timedOut = true;
     try { proc.kill('SIGKILL'); } catch { /* The child already exited. */ }
   }, timeoutMs);
   try {
@@ -410,7 +413,9 @@ export async function runAgentBrowser(
       proc.exited,
     ]);
     if (exitCode !== 0 && args[0] !== 'close') {
-      throw new Error('agent-browser ' + args[0] + ' failed (' + exitCode + '): ' + stderr.slice(0, 400));
+      if (timedOut) throw new Error('agent-browser ' + args[0] + ' timed out');
+      const Failure = exitCode === 1 ? ToolActionError : Error;
+      throw new Failure('agent-browser ' + args[0] + ' failed (' + exitCode + '): ' + stderr.slice(0, 400));
     }
     return { stdout, stderr, exitCode };
   } finally {

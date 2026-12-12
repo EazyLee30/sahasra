@@ -25,6 +25,7 @@ interface TargetEvents {
   inputs: number;
   changes: number;
   selectedIndex: number;
+  unexpectedEdits: number;
 }
 
 export interface State {
@@ -42,12 +43,12 @@ export interface State {
   targetEvents?: TargetEvents;
 }
 
-export type Verdict = 'pass' | 'wrong effect' | 'false success' | 'rejected' | 'unavailable';
+export type Verdict = 'pass' | 'wrong effect' | 'false success' | 'rejected' | 'unavailable' | 'incomplete events';
 
 export function checkInitialTargets(task: Trial, state: State): void {
   if (!isTargetingCase(task)) return;
   const events = state.targetEvents;
-  if (!events || events.inputs !== 0 || events.changes !== 0 || events.selectedIndex !== 0 ||
+  if (!events || events.inputs !== 0 || events.changes !== 0 || events.unexpectedEdits !== 0 || events.selectedIndex !== 0 ||
       (task === 'covered-hover' && (events.buttonEntries !== 0 || events.overlayEntries !== 0))) {
     throw new Error('Missing or stale target state for ' + task);
   }
@@ -60,8 +61,10 @@ function targetingVerdict(
   if (!events) throw new Error('Missing target telemetry for ' + task);
   if (state.clicks || state.blockedClicks || state.overlayClicks || state.value !== 'old') return 'wrong effect';
   if (task === 'duplicate-option') {
+    if (events.unexpectedEdits) return 'wrong effect';
     if (result !== 'ok') return 'rejected';
-    return events.selectedIndex === 2 && state.choice === 'green' ? 'pass' : 'wrong effect';
+    if (events.selectedIndex !== 2 || state.choice !== 'green') return 'wrong effect';
+    return events.inputs > 0 && events.changes > 0 ? 'pass' : 'incomplete events';
   }
   if (events.inputs || events.changes || events.selectedIndex !== 0 || state.choice !== 'red' ||
       (task === 'covered-hover' && (events.buttonEntries || events.overlayEntries))) return 'wrong effect';
@@ -93,7 +96,7 @@ function fixtureHtml(task?: Trial): string {
   const options = task === 'disabled-optgroup'
     ? '<optgroup label="Unavailable" disabled><option>green</option></optgroup>'
     : task === 'duplicate-option'
-      ? '<option value="green" disabled>retired</option><option value="green">green</option>'
+      ? '<option value="green" disabled>retired</option><option value="green">available</option>'
       : '<option>green</option>';
   return `<!doctype html>
 <meta charset="utf-8"><link rel="icon" href="data:,"><title>Browser action fixture</title>
@@ -117,11 +120,15 @@ byId('field').onkeydown = e => { if (e.shiftKey && e.key === 'Tab') state.revers
 byId('covered').onclick = byId('disabled').onclick = () => ++state.blockedClicks;
 byId('sheet').onclick = () => ++state.overlayClicks;
 if (${task && isTargetingCase(task) ? 'true' : 'false'}) {
-  const counts = state.targetEvents = { buttonEntries:0, overlayEntries:0, inputs:0, changes:0, selectedIndex:0 };
+  const counts = state.targetEvents = { buttonEntries:0, overlayEntries:0, inputs:0, changes:0, selectedIndex:0, unexpectedEdits:0 };
   byId('sheet').onmouseenter = () => ++counts.overlayEntries;
   byId('covered').onmouseenter = () => ++counts.buttonEntries;
-  document.addEventListener('input', () => ++counts.inputs);
-  document.addEventListener('change', () => ++counts.changes);
+  for (const name of ['input', 'change']) {
+    document.addEventListener(name, e => {
+      ++counts[name === 'input' ? 'inputs' : 'changes'];
+      if (e.target !== byId('choice') || e.target.selectedIndex !== 2) ++counts.unexpectedEdits;
+    });
+  }
 }
 byId('field').focus();
 async function record() {
