@@ -7,14 +7,13 @@
 //!
 //! # Process RSS Measurement
 //!
-//! On Unix platforms, `HandSummary.rss_mb` and `HealthResponse.total_rss_mb` measure the
-//! **full Chromium process-tree resident set size (RSS)** in MiB — summing the root browser
-//! process plus all descendant renderer, GPU, network, and utility subprocesses discovered
-//! via `ps -axo pid=,ppid=,rss=` and converting KiB to MiB with ceiling division
-//! (`total_kib.div_ceil(1024)`). If `ps` is unavailable or returns no entry for a tracked
-//! PID, sampling falls back to [`SysinfoMemorySampler`] (root process RSS in MiB). On
-//! non-Unix platforms, RSS is sampled directly via [`SysinfoMemorySampler`].
+//! Each live Hand gets its share of the host process tree. The list, health and RAM
+//! governor refresh whole hosts. Inspecting one Hand refreshes all of its siblings
+//! on that PID. Internal metadata lookups use the last recorded share.
+//! macOS uses physical footprint and Linux uses proportional set size where
+//! available, with process RSS and then the root process sampler as fallbacks.
 
+mod memory;
 mod tabs;
 #[cfg(all(test, unix))]
 mod tabs_tests;
@@ -175,6 +174,7 @@ struct CleanupEntry {
 
 #[derive(Debug, Clone)]
 struct LiveHandMeta {
+    runtime_id: u64,
     summary: HandSummary,
     agent_queue_frozen: bool,
     previous_interaction_mode: InteractionMode,
@@ -608,11 +608,6 @@ impl LiveHandEntry {
                 to: HandState::Running,
             })
     }
-
-    async fn current_pid(&self) -> Option<u32> {
-        let guard = self.runtime.read().await;
-        guard.as_ref().and_then(LiveBrowserRuntime::pid)
-    }
 }
 
 impl fmt::Debug for LiveHandEntry {
@@ -863,6 +858,7 @@ pub struct LiveChromiumBackend {
     audit_capacity: usize,
     launcher: Arc<dyn ProcessLauncher>,
     memory_sampler: Arc<SysinfoMemorySampler>,
+    rss_refresh: TokioMutex<()>,
     probe_os_processes: bool,
     in_flight_creates: Arc<AtomicUsize>,
     next_takeover_seq: AtomicU64,
@@ -971,6 +967,7 @@ impl LiveChromiumBackend {
             audit_capacity: DEFAULT_AUDIT_CAPACITY,
             launcher: Arc::new(TokioProcessLauncher::new()),
             memory_sampler: Arc::new(SysinfoMemorySampler::new()),
+            rss_refresh: TokioMutex::new(()),
             probe_os_processes: true,
             in_flight_creates: Arc::new(AtomicUsize::new(0)),
             next_takeover_seq: AtomicU64::new(0),
@@ -1045,6 +1042,7 @@ impl LiveChromiumBackend {
                     op_lock: TokioMutex::new(()),
                     cancel: CancellationToken::new(),
                     meta: RwLock::new(LiveHandMeta {
+                        runtime_id: memory::next_runtime_id(),
                         previous_interaction_mode: summary.interaction_mode,
                         summary,
                         agent_queue_frozen: false,
@@ -1751,53 +1749,6 @@ impl LiveChromiumBackend {
         matched.ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))
     }
 
-    async fn refresh_entries_rss(&self, entries: &[Arc<LiveHandEntry>]) -> (usize, u64) {
-        if entries.is_empty() {
-            return (0, 0);
-        }
-
-        let mut pid_counts: HashMap<u32, usize> = HashMap::new();
-        let mut unique_pids = Vec::with_capacity(entries.len());
-        let mut entry_pids: Vec<Option<u32>> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let live_pid = entry.current_pid().await;
-            entry_pids.push(live_pid);
-            if let Some(pid) = live_pid {
-                let count = pid_counts.entry(pid).or_insert(0);
-                if *count == 0 {
-                    unique_pids.push(pid);
-                }
-                *count += 1;
-            }
-        }
-        let sampled = self.sample_rss_for_pids(&unique_pids).await;
-
-        let mut seen_per_pid: HashMap<u32, usize> = HashMap::new();
-        let mut active_hands = 0usize;
-        let mut total_rss_mb = 0_u64;
-        for (entry, live_pid) in entries.iter().zip(entry_pids) {
-            let mut meta = entry.meta.write().await;
-            if meta.summary.state.is_live() {
-                if let Some(pid) = live_pid
-                    && let Some(&host_rss_mb) = sampled.get(&pid)
-                    && host_rss_mb > 0
-                {
-                    let total_sharing = pid_counts.get(&pid).copied().unwrap_or(1).max(1);
-                    let slot = seen_per_pid.entry(pid).or_insert(0);
-                    let share = distribute_shared_rss_mb(host_rss_mb, total_sharing, *slot);
-                    *slot += 1;
-                    meta.summary.rss_mb = share;
-                }
-                active_hands += 1;
-                total_rss_mb = total_rss_mb.saturating_add(meta.summary.rss_mb);
-            } else {
-                meta.summary.rss_mb = 0;
-                meta.summary.pid = None;
-            }
-        }
-        (active_hands, total_rss_mb)
-    }
-
     fn allocate_profile_dir(&self, enclave: &str, hand_id: &HandId) -> PathBuf {
         let nonce = PROFILE_NONCE.fetch_add(1, Ordering::Relaxed);
         self.enclaves_dir
@@ -1952,7 +1903,7 @@ impl LiveChromiumBackend {
             &req_auth,
         )
         .await?;
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
+        let (active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -2590,6 +2541,7 @@ impl LiveChromiumBackend {
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: summary.clone(),
                 agent_queue_frozen,
                 previous_interaction_mode,
@@ -3924,8 +3876,7 @@ impl LiveChromiumBackend {
         }
 
         let estimated_ram_mb = estimated_ram_mb_for(engine_mode);
-        let existing_entries = self.snapshot_live_entries().await;
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
+        let (active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -4195,6 +4146,7 @@ impl LiveChromiumBackend {
                 .insert(hand_id.clone(), cleanup);
         }
         let mut meta = entry.meta.write().await;
+        meta.runtime_id = memory::next_runtime_id();
         meta.summary = summary.clone();
         meta.agent_queue_frozen = false;
         meta.takeover_token = None;
@@ -4561,6 +4513,7 @@ impl LiveChromiumBackend {
             let mut meta = entry.meta.write().await;
             meta.summary.engine_mode = to_mode;
             meta.summary.engine = new_engine;
+            meta.runtime_id = memory::next_runtime_id();
             meta.summary.pid = new_pid;
             meta.summary.rss_mb = new_rss_mb;
             if let Some(url) = new_url
@@ -5399,8 +5352,7 @@ impl LiveChromiumBackend {
             .filter(|name| !name.is_empty())
             .unwrap_or(&cfg.default_enclave);
         req_auth.require_enclave(target_enclave)?;
-        let entries = self.snapshot_live_entries().await;
-        let (_active_hands, current_ram_mb) = self.refresh_entries_rss(&entries).await;
+        let (_active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
@@ -5947,8 +5899,8 @@ impl LiveChromiumBackend {
     }
 
     async fn collect_governor_snapshot(&self) -> (u64, usize, usize, Vec<EvictionCandidate>) {
+        let (active_hands, used_mb) = self.refresh_entries_rss(None).await;
         let entries = self.snapshot_live_entries().await;
-        let (active_hands, used_mb) = self.refresh_entries_rss(&entries).await;
 
         let mut hibernated_hands = 0usize;
         let mut candidates = Vec::with_capacity(entries.len());
@@ -6071,8 +6023,7 @@ impl LiveChromiumBackend {
             }
         }
 
-        let entries_after = self.snapshot_live_entries().await;
-        let (active_hands_after, used_mb_after) = self.refresh_entries_rss(&entries_after).await;
+        let (active_hands_after, used_mb_after) = self.refresh_entries_rss(None).await;
         let watermark_after = watermark_for_usage(used_mb_after, limit_mb);
         let overshoot_pct = compute_overshoot_pct(used_mb_after, limit_mb);
 
@@ -6383,8 +6334,7 @@ impl LiveChromiumBackend {
 impl ControlPlaneBackend for LiveChromiumBackend {
     fn health(&self) -> BoxFuture<'_, SahasraResult<HealthResponse>> {
         Box::pin(async move {
-            let entries = self.snapshot_live_entries().await;
-            let (active_hands, total_rss_mb) = self.refresh_entries_rss(&entries).await;
+            let (active_hands, total_rss_mb) = self.refresh_entries_rss(None).await;
 
             let max_ram_mb = self.current_config_snapshot().max_ram_mb;
             Ok(HealthResponse {
@@ -6432,8 +6382,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(async move {
             let req_auth = self.resolve_request_auth().await?;
             let include_hibernated = filter.include_hibernated.unwrap_or(true);
+            let _ = self.refresh_entries_rss(None).await;
             let entries = self.snapshot_live_entries().await;
-            let _ = self.refresh_entries_rss(&entries).await;
 
             let mut hands = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -6471,16 +6421,12 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn get_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
         let hand_id = hand_id.clone();
-        Box::pin(async move {
-            let req_auth = self.resolve_request_auth().await?;
-            let entry = self.get_hand_entry(&hand_id).await?;
-            let _ = self.refresh_entries_rss(std::slice::from_ref(&entry)).await;
-            let summary = entry.meta.read().await.summary.clone();
-            let _ = self
-                .check_enclave_access(&req_auth, &summary.enclave, None)
-                .await?;
-            Ok(summary)
-        })
+        Box::pin(async move { self.hand_summary(&hand_id, false).await })
+    }
+
+    fn get_hand_with_usage(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move { self.hand_summary(&hand_id, true).await })
     }
 
     fn delete_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
@@ -9399,7 +9345,7 @@ fn distribute_shared_rss_mb(host_rss_mb: u64, sharing_hands: usize, slot: usize)
     let base = host_rss_mb / divisor;
     let remainder = host_rss_mb % divisor;
     let extra = u64::from(slot_u64 < remainder);
-    base.saturating_add(extra).max(1)
+    base.saturating_add(extra)
 }
 
 /// Samples resident memory (MiB) for each requested root PID.
@@ -12436,6 +12382,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
                     name: "eval-hand".to_owned(),
@@ -12923,6 +12870,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
                     name: name.to_owned(),
@@ -13731,6 +13679,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: h2.clone(),
                     name: "slow-text-hand".to_owned(),

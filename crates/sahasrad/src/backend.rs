@@ -396,7 +396,14 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
 
     fn create_hand(&self, req: CreateHandRequest) -> BoxFuture<'_, SahasraResult<HandSummary>>;
 
+    /// Read the authorized summary for routing and internal operations.
+    /// Do not force an OS resource probe on the authorization path.
     fn get_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>>;
+
+    /// Explicit single-Hand inspection may refresh resource usage.
+    fn get_hand_with_usage(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
+        self.get_hand(hand_id)
+    }
 
     fn delete_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>>;
 
