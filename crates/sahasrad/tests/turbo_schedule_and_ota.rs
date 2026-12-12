@@ -238,11 +238,11 @@ async fn hybrid_protocol_clock_calibrated_countdown_and_instant_checkout_handoff
     let dispatch_ms = waiting
         .trigger_dispatch_latency_ms
         .expect("trigger_dispatch_latency_ms populated");
-    let dispatch_us = waiting
+    let elapsed_micros = waiting
         .trigger_dispatch_latency_us
         .expect("real protocol dispatch measured in microseconds");
-    assert!(dispatch_us > 0);
-    assert_eq!(dispatch_us / 1000, dispatch_ms);
+    assert!(elapsed_micros > 0);
+    assert_eq!(elapsed_micros / 1000, dispatch_ms);
     eprintln!(
         "measured hybrid_protocol dispatch_latency_ms={dispatch_ms}ms, probe_rtt_ms={:?}, clock_offset_ms={:?}",
         waiting.probe_rtt_ms, waiting.clock_offset_ms
