@@ -1380,14 +1380,9 @@ impl NativeDriverState {
                 }
                 Ok(())
             }
-            ActKind::WaitForSelector { selector, .. } => {
-                if find_dom_node_by_selector(&self.dom_nodes, selector).is_none() {
-                    return Err(SahasraError::ProtocolError(format!(
-                        "WaitForSelector condition unmet in NativeHttpEcoDriver: selector `{selector}` matched no element"
-                    )));
-                }
-                Ok(())
-            }
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => check_static_selector(&self.dom_nodes, selector, *state),
             ActKind::Upload { handle, files } => self.apply_upload_action(hand_id, handle, files),
             _ => Ok(()),
         }
@@ -3726,6 +3721,61 @@ fn parse_selector_chain(branch: &str) -> Option<Vec<SelectorSegment<'_>>> {
         return None;
     }
     Some(segments)
+}
+
+fn check_static_selector(
+    dom_nodes: &[DomNode],
+    selector: &str,
+    state: sahasra_core::SelectorState,
+) -> SahasraResult<()> {
+    use sahasra_core::SelectorState;
+    match state {
+        SelectorState::Attached => {
+            if find_dom_node_by_selector(dom_nodes, selector).is_some() {
+                return Ok(());
+            }
+        }
+        SelectorState::Detached => {
+            // Never turn unsupported CSS into a successful negative match.
+            let supported = split_selector_list(selector).iter().all(|branch| {
+                parse_selector_chain(branch).is_some_and(|chain| {
+                    chain
+                        .iter()
+                        .all(|part| simple_static_compound(part.compound))
+                })
+            });
+            if !supported {
+                return Err(SahasraError::ProtocolError(
+                    "Native HTTP detached waits only support tag, ID and class selectors with descendant and child combinators".to_owned(),
+                ));
+            }
+            if find_dom_node_by_selector(dom_nodes, selector).is_none() {
+                return Ok(());
+            }
+        }
+        SelectorState::Visible | SelectorState::Hidden => {
+            return Err(SahasraError::ProtocolError(
+                "Visible and hidden selector waits require a rendering engine. Use Full Chromium"
+                    .to_owned(),
+            ));
+        }
+    }
+    Err(SahasraError::ProtocolError(format!(
+        "WaitForSelector condition unmet in NativeHttpEcoDriver: selector `{selector}` must be {state:?}"
+    )))
+}
+
+fn simple_static_compound(compound: &str) -> bool {
+    let mut parts = compound.split(['#', '.']);
+    let tag = parts.next().unwrap_or_default();
+    (tag.is_empty() || tag == "*" || simple_css_name(tag)) && parts.all(simple_css_name)
+}
+
+fn simple_css_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn find_dom_node_by_selector(dom_nodes: &[DomNode], selector: &str) -> Option<usize> {

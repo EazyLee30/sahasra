@@ -1096,15 +1096,23 @@ def act_wait_for_url(
     )
 
 
+_SELECTOR_STATES = ("attached", "detached", "visible", "hidden")
+
+
 def act_wait_for_selector(
     selector: str,
     timeout_ms: Optional[int] = None,
+    *,
+    state: Optional[Literal["attached", "detached", "visible", "hidden"]] = None,
 ) -> dict[str, Any]:
-    """Build a ``wait_for_selector`` action dictionary waiting for a CSS selector."""
+    """Wait for CSS matches, defaulting to attached. Hidden includes no matches."""
+    if state is not None and state not in _SELECTOR_STATES:
+        raise ValueError("selector state must be attached, detached, visible or hidden")
     return _omit_none(
         {
             "kind": "wait_for_selector",
             "selector": selector,
+            "state": state,
             "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
         }
     )

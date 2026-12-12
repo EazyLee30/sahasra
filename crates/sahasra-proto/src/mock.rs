@@ -142,6 +142,24 @@ impl MockDriverState {
         }
     }
 
+    fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+    ) -> SahasraResult<()> {
+        if state != sahasra_core::SelectorState::Attached {
+            return Err(SahasraError::ProtocolError(
+                "the mock driver only supports attached selector waits".to_owned(),
+            ));
+        }
+        if !mock_selector_matches_nodes(&self.current_nodes, selector) {
+            return Err(SahasraError::ProtocolError(format!(
+                "mock WaitForSelector condition unmet for `{selector}`"
+            )));
+        }
+        Ok(())
+    }
+
     fn apply_action(
         &mut self,
         hand_id: &HandId,
@@ -228,13 +246,9 @@ impl MockDriverState {
                     )));
                 }
             }
-            ActKind::WaitForSelector { selector, .. } => {
-                if !mock_selector_matches_nodes(&self.current_nodes, selector) {
-                    return Err(SahasraError::ProtocolError(format!(
-                        "mock WaitForSelector condition unmet for `{selector}`"
-                    )));
-                }
-            }
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => self.wait_for_selector(selector, *state)?,
             ActKind::Upload { handle, files } => {
                 let basenames = validate_and_format_upload_basenames(files)?;
                 let resolved = self

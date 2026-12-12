@@ -1073,9 +1073,14 @@ impl EcoCdpDriver {
         }
     }
 
-    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+    async fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+        timeout_ms: u64,
+    ) -> SahasraResult<()> {
         let encoded_sel = serialize_js_literal(&selector, "wait selector")?;
-        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let expr = crate::cdp::selector_wait_expression(&encoded_sel, state);
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1093,7 +1098,7 @@ impl EcoCdpDriver {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(SahasraError::ProtocolError(format!(
-                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}` to be {state:?}",
                     timeout.as_millis()
                 )));
             }
@@ -1176,9 +1181,11 @@ impl EcoCdpDriver {
             }
             ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             } => {
-                self.wait_for_selector(selector, *timeout_ms).await?;
+                self.wait_for_selector(selector, *state, *timeout_ms)
+                    .await?;
             }
             ActKind::Upload { handle, files } => {
                 let canonical_paths = validate_and_canonicalize_upload_files(files)?;

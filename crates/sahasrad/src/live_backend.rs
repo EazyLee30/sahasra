@@ -9337,8 +9337,10 @@ fn sanitize_act_action(action: &ActKind) -> ActKind {
         },
         ActKind::WaitForSelector {
             selector,
+            state,
             timeout_ms,
         } => ActKind::WaitForSelector {
+            state: *state,
             selector: selector.clone(),
             timeout_ms: (*timeout_ms).min(MAX_WAIT_CONDITION_MS),
         },
@@ -12448,6 +12450,7 @@ while True:
                             timeout_ms: 120_000,
                         },
                         ActKind::WaitForSelector {
+                            state: sahasra_core::SelectorState::Visible,
                             selector: "#done".to_owned(),
                             timeout_ms: 60_000,
                         },
@@ -12482,6 +12485,7 @@ while True:
         assert_eq!(
             recorded[5],
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Visible,
                 selector: "#done".to_owned(),
                 timeout_ms: MAX_WAIT_CONDITION_MS,
             }
@@ -12524,6 +12528,7 @@ while True:
                 timeout_ms: 500,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: "\t".to_owned(),
                 timeout_ms: 500,
             },
