@@ -274,6 +274,7 @@ fn handle_mock_method(st: &mut MockEcoServerState, id: u64, method: &str, params
         | "Runtime.enable"
         | "Network.enable"
         | "DOM.focus"
+        | "Page.bringToFront"
         | "Runtime.releaseObject" => {
             json!({ "id": id, "result": {} })
         }
@@ -315,7 +316,7 @@ fn handle_mock_method(st: &mut MockEcoServerState, id: u64, method: &str, params
                 MockServerProfile::LiteChromium | MockServerProfile::LiteChromiumNoBlocking
             ) && params["functionDeclaration"]
                 .as_str()
-                .is_some_and(|script| script.starts_with("function(typeCheck)")) =>
+                .is_some_and(|script| script.starts_with("async function(typeCheck)")) =>
         {
             json!({"id": id, "result": {"result": {"value": {"ready": true}}}})
         }

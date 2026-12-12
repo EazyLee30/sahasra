@@ -154,17 +154,39 @@ async fn type_rejects_invalid_targets_without_dispatching_clicks_text_or_enter()
         .await?;
     let button = find_handle_by_role_and_name(&fixture.snapshot, "button", "Ordinary button")?;
     let checkbox = find_handle_by_role_and_name(&fixture.snapshot, "checkbox", "Checkbox")?;
-    for (handle, reason) in [
-        (fixture.textbox("Read only")?, "read-only"),
-        (fixture.textbox("Disabled field")?, "disabled"),
-        (button, "editable text input"),
-        (checkbox, "editable text input"),
-        (fixture.textbox("Hidden later")?, "not visible"),
-        (fixture.textbox("Redirect field")?, "keyboard focus"),
-        (fixture.textbox("Deferred redirect")?, "keyboard focus"),
+    for (handle, name, reason) in [
+        (fixture.textbox("Read only")?, "Read only", "read-only"),
+        (
+            fixture.textbox("Disabled field")?,
+            "Disabled field",
+            "disabled",
+        ),
+        (button, "Ordinary button", "editable text input"),
+        (checkbox, "Checkbox", "editable text input"),
+        (
+            fixture.textbox("Hidden later")?,
+            "Hidden later",
+            "not visible",
+        ),
+        (
+            fixture.textbox("Redirect field")?,
+            "Redirect field",
+            "keyboard focus",
+        ),
+        (
+            fixture.textbox("Deferred redirect")?,
+            "Deferred redirect",
+            "keyboard focus",
+        ),
     ] {
         let Err(err) = fixture.type_on(handle, "xyz", true).await else {
-            return Err(format!("Type succeeded for target expected to fail with {reason}").into());
+            let state = fixture
+                .eval("[document.activeElement.id, document.querySelector('#first').value, typeEvents, submitted]")
+                .await?;
+            return Err(format!(
+                "Type succeeded on {name} instead of failing with {reason}: {state}"
+            )
+            .into());
         };
         assert_eq!(err.code(), ErrorCode::TargetNotActionable, "{err}");
         assert!(err.to_string().contains(reason), "{err}");
