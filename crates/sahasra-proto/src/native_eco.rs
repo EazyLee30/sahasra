@@ -1064,7 +1064,6 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.local_storage.clear();
         st.session_storage.clear();
         st.focused_dom_id = None;
-        st.clicked_handles.clear();
         st.recorded_keys.clear();
         st.network_entries.clear();
         st.total_network_captured = 0;
@@ -1224,7 +1223,6 @@ struct NativeDriverState {
     cookies: CookieJar,
     local_storage: BTreeMap<String, BTreeMap<String, String>>,
     session_storage: BTreeMap<String, BTreeMap<String, String>>,
-    clicked_handles: Vec<String>,
     recorded_keys: Vec<String>,
     network_entries: VecDeque<NetworkEntry>,
     total_network_captured: usize,
@@ -1255,7 +1253,6 @@ impl NativeDriverState {
             cookies: CookieJar::default(),
             local_storage: BTreeMap::new(),
             session_storage: BTreeMap::new(),
-            clicked_handles: Vec::new(),
             recorded_keys: Vec::new(),
             network_entries: VecDeque::new(),
             total_network_captured: 0,
@@ -1432,12 +1429,13 @@ impl NativeDriverState {
         if let Some(id) = dom_id
             && let Some(meta) = self.elements.get(&id)
         {
-            if meta.disabled {
-                return Ok(None);
+            meta.ensure_actionable()?;
+            if meta.readonly || meta.aria_readonly {
+                return Err(form_action_error("type", handle, "target is read-only"));
             }
             if meta.select.is_some() {
                 self.apply_select_action(hand_id, handle, text)?;
-            } else if !meta.readonly {
+            } else {
                 let new_value = match meta.tag.as_str() {
                     "textarea" => Some(normalize_line_breaks(text)),
                     "input"
@@ -1525,13 +1523,7 @@ impl NativeDriverState {
             .backend_dom_node_id
             .and_then(|id| self.elements.get(&id))
             .ok_or_else(|| form_action_error(action, handle, "expected a native form control"))?;
-        if meta.disabled || meta.inert_or_aria_disabled || meta.in_datalist {
-            return Err(form_action_error(
-                action,
-                handle,
-                "target is disabled or inert",
-            ));
-        }
+        meta.ensure_actionable()?;
         Ok(meta)
     }
 
@@ -1631,9 +1623,7 @@ impl NativeDriverState {
                 "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
             )));
         };
-        if meta.disabled || meta.in_datalist {
-            return Ok(());
-        }
+        meta.ensure_actionable()?;
         if input.directory {
             return Err(SahasraError::ProtocolError(
                 "directory upload is unsupported in Native HTTP Eco".to_owned(),
@@ -1691,9 +1681,7 @@ impl NativeDriverState {
                 "select on handle `{handle}` failed: target element is not a <select> control"
             )));
         };
-        if meta.disabled {
-            return Ok(());
-        }
+        meta.ensure_actionable()?;
         let id = meta.dom_id;
         let Some(option) = find_select_option(&select.options, value) else {
             return Err(SahasraError::ProtocolError(format!(
@@ -1855,12 +1843,9 @@ impl NativeDriverState {
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
         let dom_id = resolved.backend_dom_node_id;
-        self.clicked_handles.push(handle.to_owned());
 
         if let Some(m) = dom_id.and_then(|id| self.elements.get(&id)) {
-            if m.disabled {
-                return Ok(ClickOutcome::Done);
-            }
+            m.ensure_actionable()?;
             self.focused_dom_id = dom_id;
             if let Some(ref href) = m.href {
                 let href = href.clone();
@@ -3788,6 +3773,15 @@ struct FileInputState {
 }
 
 impl InteractiveElementMeta {
+    fn ensure_actionable(&self) -> SahasraResult<()> {
+        if self.disabled || self.inert_or_aria_disabled || self.in_datalist {
+            return Err(SahasraError::TargetNotActionable(
+                "native control is disabled or inert".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn is_file_input(&self) -> bool {
         self.file_input.is_some()
     }

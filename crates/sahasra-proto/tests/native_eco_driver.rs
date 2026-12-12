@@ -1089,6 +1089,7 @@ const FORM_CONTROLS_HTML: &str = r"<!doctype html>
   <div inert><input aria-label='Inert' value='keep'></div>
   <div aria-disabled='true'><input aria-label='Aria disabled' value='keep'></div>
   <input aria-label='Aria read only' aria-readonly='true' value='keep'>
+  <select aria-label='Locked choice' disabled><option>A</option><option>B</option></select>
   <input type='email' aria-label='Email'>
 </form>";
 
@@ -1219,6 +1220,59 @@ async fn native_eco_static_form_actions_edit_payload_without_focus_or_submission
 }
 
 #[tokio::test]
+async fn native_eco_disabled_and_inert_targets_never_report_success() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-disabled");
+    driver.navigate(&server.url("/parity/controls")).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    for action in [
+        ActKind::Fill {
+            handle: handle("textbox", "Aria disabled")?,
+            text: "wrong".to_owned(),
+        },
+        ActKind::Clear {
+            handle: handle("textbox", "Inert")?,
+        },
+        ActKind::Check {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Uncheck {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Click {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Select {
+            handle: handle("combobox", "Locked choice")?,
+            value: "B".to_owned(),
+        },
+    ] {
+        let result = act_form_control(&driver, &hand, action).await;
+        assert!(
+            matches!(result, Err(SahasraError::TargetNotActionable(_))),
+            "{result:?}"
+        );
+    }
+    let read_only = ActKind::Type {
+        handle: handle("textbox", "Read only")?,
+        text: "wrong".to_owned(),
+        submit: true,
+    };
+    let result = act_form_control(&driver, &hand, read_only).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+    );
+    let after = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert_eq!(after.rev, before.rev);
+    assert_eq!(after.nodes, before.nodes);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
 async fn native_eco_static_form_actions_reject_invalid_targets_and_handles() -> TestResult {
     let server = FixtureServer::start().await?;
     let driver = NativeHttpEcoDriver::new();
@@ -1253,11 +1307,8 @@ async fn native_eco_static_form_actions_reject_invalid_targets_and_handles() -> 
         ),
         (clear("Read only")?, "read-only"),
         (fill("textbox", "Aria read only", "wrong")?, "read-only"),
-        (fill("textbox", "Aria disabled", "wrong")?, "disabled"),
-        (clear("Inert")?, "inert"),
         (fill("textbox", "Editable", "wrong")?, "native form control"),
         (fill("radio", "Original", "wrong")?, "text input"),
-        (check("Disabled")?, "disabled"),
         (check("Custom")?, "native form control"),
         (
             ActKind::Uncheck {
@@ -1528,18 +1579,21 @@ async fn native_eco_implicit_submission_uses_the_default_button() -> TestResult 
     driver.navigate(&server.url("/parity/forms")).await?;
     let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
     for (role, name) in [("textarea", "Notes"), ("textbox", "Disabled field")] {
-        driver
-            .act(
-                &hand,
-                &ActRequest {
-                    actions: vec![ActKind::Type {
-                        handle: find_handle(&page.nodes, role, name)?.to_owned(),
-                        text: "no navigation".to_owned(),
-                        submit: true,
-                    }],
-                },
-            )
-            .await?;
+        let result = act_form_control(
+            &driver,
+            &hand,
+            ActKind::Type {
+                handle: find_handle(&page.nodes, role, name)?.to_owned(),
+                text: "no navigation".to_owned(),
+                submit: true,
+            },
+        )
+        .await;
+        if name == "Disabled field" {
+            assert!(matches!(result, Err(SahasraError::TargetNotActionable(_))));
+        } else {
+            assert_eq!(result?.applied, 1);
+        }
         assert_eq!(server.recorded_requests().await.len(), 1);
     }
     driver

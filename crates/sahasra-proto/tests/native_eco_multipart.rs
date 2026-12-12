@@ -410,9 +410,13 @@ async fn file_selection_limits_are_aggregate_and_updates_are_atomic() -> TestRes
     let first = dir.sized("first.bin", max)?;
     let second = dir.sized("second.bin", max)?;
     let extra = dir.write("extra.bin", b"x")?;
-    browser
+    let disabled = browser
         .act(vec![browser.upload("Disabled", vec![String::new()])])
-        .await?;
+        .await;
+    assert!(matches!(
+        disabled,
+        Err(SahasraError::TargetNotActionable(_))
+    ));
     browser
         .act(vec![
             browser.upload("First", vec![first.clone()]),

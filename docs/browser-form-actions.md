@@ -21,6 +21,8 @@ The built-in Native HTTP Eco driver applies `fill`, `clear`, `check`, and `unche
 
 These operations update the snapshot and the values used by subsequent form submission. They leave keyboard focus alone and produce no DOM events or network requests. Use an explicit submit-button click, or use the existing Eco `type --submit` behavior where implicit submission applies. Contenteditable, `focus`, and `double_click` require Full Chromium. Other Eco engines and the simulated browser report unsupported-action errors for these six actions.
 
+For native controls under `disabled`, `inert` or `aria-disabled`, editing, clicking, selecting and uploading report `TARGET_NOT_ACTIONABLE`. The driver checks the target before reading a file or submitting the form. Text edits on read-only controls return an error.
+
 ## MCP and SDKs
 
 `hand_act` takes a snapshot handle in `ref` or `handle`. For `fill`, pass the replacement as `text` or `value`.
