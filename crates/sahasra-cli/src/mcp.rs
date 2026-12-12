@@ -999,23 +999,11 @@ async fn call_hand_inspect(
         "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
         "downloads" => {
             ensure_hand_enclave_allowed(hand_id, config, client).await?;
-            let result =
-                if let Some(id) = parse_optional_trimmed_str(args, "download_id", Some(hand_id))? {
-                    serde_json::to_value(
-                        client
-                            .browser_download_status(hand_id, &id)
-                            .await
-                            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
-                    )
-                } else {
-                    serde_json::to_value(
-                        client
-                            .browser_downloads(hand_id)
-                            .await
-                            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
-                    )
-                };
-            result
+            let result = client
+                .browser_downloads(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(result)
                 .map(McpToolOutput::Json)
                 .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
         }
@@ -1227,7 +1215,7 @@ async fn call_hand_act(
             url: required_str(args, "url", Some(hand_id))?.to_owned(),
         }),
         Some("download_cancel") => Some(BrowserDownloadCommand::Cancel {
-            download_id: required_str(args, "download_id", Some(hand_id))?.to_owned(),
+            download_id: required_str(args, "ref", Some(hand_id))?.to_owned(),
         }),
         _ => None,
     };
@@ -3261,7 +3249,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf/downloads",
+        "description": "Inspect Hand",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3273,7 +3261,6 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "properties": {
                 "hand_id": { "type": "string" },
                 "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf", "downloads"] },
-                "download_id": { "type": "string" },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -3819,7 +3806,6 @@ fn hand_act_tool_definition() -> Value {
                 },
                 "ref": { "type": "string" },
                 "url": { "type": "string" },
-                "download_id": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
                 "text": { "type": "string" },
                 "value": { "type": "string" },

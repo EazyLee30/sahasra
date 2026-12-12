@@ -3006,6 +3006,84 @@ class AuditLoggedEvent:
         }
 
 
+BrowserDownloadState = Literal["armed", "in_progress", "completed", "canceled"]
+
+
+@dataclass
+class BrowserDownload:
+    """Metadata for a Hand's controlled download."""
+
+    download_id: str
+    state: BrowserDownloadState
+    suggested_name: Optional[str]
+    received_bytes: int
+    total_bytes: Optional[int]
+    reason: Optional[str]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownload:
+        value = _require_mapping(data, cls.__name__)
+        total = value.get("total_bytes")
+        if not (
+            isinstance(value.get("download_id"), str)
+            and value.get("state") in ("armed", "in_progress", "completed", "canceled")
+            and _is_int(value.get("received_bytes"))
+            and (total is None or _is_int(total))
+            and _is_optional_str(value.get("suggested_name"))
+            and _is_optional_str(value.get("reason"))
+        ):
+            raise _protocol_schema_error(cls.__name__, value, "invalid download metadata")
+        return cls(
+            download_id=value["download_id"],
+            state=value["state"],
+            suggested_name=value.get("suggested_name"),
+            received_bytes=value["received_bytes"],
+            total_bytes=total,
+            reason=value.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "download_id": self.download_id,
+            "state": self.state,
+            "suggested_name": self.suggested_name,
+            "received_bytes": self.received_bytes,
+            "total_bytes": self.total_bytes,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class BrowserDownloadList:
+    hand_id: HandId
+    entries: list[BrowserDownload]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownloadList:
+        if not isinstance(data.get("hand_id"), str) or not isinstance(data.get("entries"), list):
+            raise _protocol_schema_error(cls.__name__, data, "invalid download list")
+        return cls(data["hand_id"], [BrowserDownload.from_dict(entry) for entry in data["entries"]])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"hand_id": self.hand_id, "entries": [entry.to_dict() for entry in self.entries]}
+
+
+@dataclass
+class HandDownloadChangedEvent:
+    hand_id: HandId
+    download: BrowserDownload
+    timestamp: str
+    type: Literal["hand_download_changed"] = "hand_download_changed"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "hand_id": self.hand_id,
+            "download": self.download.to_dict(),
+            "timestamp": self.timestamp,
+        }
+
+
 DaemonEvent = Union[
     HandStateChangedEvent,
     CursorMovedEvent,
@@ -3013,6 +3091,7 @@ DaemonEvent = Union[
     TakeoverRequestedEvent,
     RamPressureWarningEvent,
     AuditLoggedEvent,
+    HandDownloadChangedEvent,
 ]
 
 
@@ -3033,6 +3112,14 @@ def parse_daemon_event(raw: Union[str, bytes, Mapping[str, Any]]) -> DaemonEvent
     event_type = parsed.get("type")
     if not isinstance(event_type, str):
         raise _protocol_schema_error("DaemonEvent", parsed, "missing string `type` discriminator")
+
+    if event_type == "hand_download_changed":
+        hand_id = parsed.get("hand_id")
+        timestamp = parsed.get("timestamp")
+        download = parsed.get("download")
+        if not (isinstance(hand_id, str) and isinstance(timestamp, str) and isinstance(download, Mapping)):
+            raise _protocol_schema_error("DaemonEvent", parsed, "invalid hand_download_changed fields")
+        return HandDownloadChangedEvent(hand_id, BrowserDownload.from_dict(download), timestamp)
 
     if event_type == "hand_state_changed":
         from_val = parsed.get("from")
@@ -5611,6 +5698,10 @@ __all__ = [
     "CursorMovedEvent",
     "DAEMON_EVENT_TYPES",
     "DaemonEvent",
+    "BrowserDownload",
+    "BrowserDownloadList",
+    "BrowserDownloadState",
+    "HandDownloadChangedEvent",
     "DaemonEventType",
     "DagApproveRequest",
     "DagNodeSpec",

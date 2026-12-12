@@ -7,6 +7,7 @@ from typing import Any, Optional, Union
 
 from .client import (
     _UNSET,
+    _browser_download_path,
     _build_act_payload,
     _build_broadcast_multicursor_payload,
     _build_call_mcp_hand_payload,
@@ -25,6 +26,7 @@ from .client import (
     _build_start_script_recording_payload,
     _build_stop_script_recording_payload,
     _build_update_policy_payload,
+    _decode_browser_download,
     _expect_mapping,
     _merge_ws_headers,
     _resolve_ws_connection_overrides,
@@ -47,6 +49,8 @@ from .types import (
     AuditExportFormat,
     AuditExportResponse,
     AuditRecord,
+    BrowserDownload,
+    BrowserDownloadList,
     CallMcpHandRequest,
     CloudNodeHealth,
     CloudNodeSpec,
@@ -1429,6 +1433,32 @@ class AsyncSahasraClient:
             query["clear"] = clear
         data = await self._transport.request("GET", path, query=query or None)
         return NetworkLogResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def browser_downloads(self, hand_id: str) -> BrowserDownloadList:
+        """List the Hand's retained download metadata."""
+        path = _browser_download_path(hand_id)
+        data = await self._transport.request("GET", path)
+        return BrowserDownloadList.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def browser_download_status(self, hand_id: str, download_id: str) -> BrowserDownload:
+        """Read the status of a download scoped to the Hand."""
+        path = _browser_download_path(hand_id, download_id)
+        data = await self._transport.request("GET", path)
+        return BrowserDownload.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def control_browser_download(
+        self, hand_id: str, command: Mapping[str, str],
+    ) -> BrowserDownload:
+        """Enable or cancel a controlled download."""
+        path = _browser_download_path(hand_id)
+        data = await self._transport.request("POST", path, body=dict(command))
+        return BrowserDownload.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    async def browser_download_content(self, hand_id: str, download_id: str) -> bytes:
+        """Read the exact bytes of a completed download."""
+        path = _browser_download_path(hand_id, download_id) + "/content"
+        data = await self._transport.request("GET", path)
+        return _decode_browser_download(_expect_mapping(data, f"GET {path}"))
 
     async def capture_screenshot(
         self,

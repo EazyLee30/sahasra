@@ -1065,6 +1065,38 @@ export interface AuditLoggedEvent {
   record: AuditRecord;
 }
 
+export type BrowserDownloadState = 'armed' | 'in_progress' | 'completed' | 'canceled';
+
+export interface BrowserDownload {
+  download_id: string;
+  state: BrowserDownloadState;
+  suggested_name: string | null;
+  received_bytes: number;
+  total_bytes: number | null;
+  reason: string | null;
+}
+
+export type BrowserDownloadCommand =
+  | { action: 'enable'; url: string }
+  | { action: 'cancel'; download_id: string };
+
+export interface BrowserDownloadList {
+  hand_id: HandId;
+  entries: BrowserDownload[];
+}
+
+export interface BrowserDownloadContent {
+  byte_len: number;
+  data_b64: string;
+}
+
+export interface HandDownloadChangedEvent {
+  type: 'hand_download_changed';
+  hand_id: HandId;
+  download: BrowserDownload;
+  timestamp: string;
+}
+
 /** Tagged WebSocket event stream message broadcast by `sahasrad` over `/v1/events`. */
 export type DaemonEvent =
   | HandStateChangedEvent
@@ -1072,7 +1104,8 @@ export type DaemonEvent =
   | ScreencastFrameEvent
   | TakeoverRequestedEvent
   | RamPressureWarningEvent
-  | AuditLoggedEvent;
+  | AuditLoggedEvent
+  | HandDownloadChangedEvent;
 
 /** Discriminant values for `DaemonEvent['type']`. */
 export const DAEMON_EVENT_TYPES = [
@@ -1082,6 +1115,7 @@ export const DAEMON_EVENT_TYPES = [
   'takeover_requested',
   'ram_pressure_warning',
   'audit_logged',
+  'hand_download_changed',
 ] as const;
 
 export type DaemonEventType = (typeof DAEMON_EVENT_TYPES)[number];

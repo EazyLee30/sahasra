@@ -592,7 +592,7 @@ async fn run_capture(
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     loop {
         tokio::select! {
-            _ = stop.cancelled() => break,
+            () = stop.cancelled() => break,
             event = page_events.recv() => {
                 match event {
                     Ok(event) if event.method == "Fetch.requestPaused" => {
@@ -653,7 +653,7 @@ async fn run_capture(
     // Continue removing expired artifacts if the browser disconnects while the Hand is still listed.
     loop {
         tokio::select! {
-            _ = stop.cancelled() => break,
+            () = stop.cancelled() => break,
             _ = tick.tick() => state.lock().await.purge().await,
         }
     }

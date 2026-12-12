@@ -363,6 +363,21 @@ enum LiveBrowserRuntime {
 }
 
 impl LiveBrowserRuntime {
+    fn chromium(
+        profile_dir: PathBuf,
+        debug_port: u16,
+        driver: Arc<ChromiumCdpDriver>,
+        process: Arc<dyn ManagedBrowserProcess>,
+    ) -> Self {
+        Self::Chromium {
+            profile_dir,
+            debug_port,
+            driver,
+            process,
+            downloads: None,
+        }
+    }
+
     fn driver(&self) -> LiveHandDriver {
         match self {
             Self::Chromium { driver, .. } | Self::PooledChromium { driver, .. } => {
@@ -2303,13 +2318,7 @@ impl LiveChromiumBackend {
         let rss_mb = estimated_ram_mb_for(validated.engine_mode).max(1);
 
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                debug_port,
-                driver,
-                process,
-                downloads: None,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             summary_url,
             summary_title,
             rss_mb,
@@ -3980,13 +3989,7 @@ impl LiveChromiumBackend {
         let sampled = self.sample_rss_for_pids(&[pid]).await;
         let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                debug_port,
-                driver,
-                process,
-                downloads: None,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             restored,
             rss_mb,
         ))

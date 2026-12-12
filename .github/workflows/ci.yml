@@ -49,10 +49,10 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & integration tests
-        run: cargo test --workspace
       - name: Controlled browser downloads with real Chrome
         run: cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
+      - name: Unit & integration tests
+        run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
         run: cargo test -p sahasra-proto --test w2_token_compression_gate -- --nocapture
       - name: Check rustdoc

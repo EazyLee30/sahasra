@@ -2348,7 +2348,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     expect(COMMERCIAL_FEATURES).toHaveLength(15);
     expect(COMMERCIAL_FEATURES).toContain('core_runtime');
     expect(COMMERCIAL_FEATURES).toContain('remote_live_takeover');
-    expect(DAEMON_EVENT_TYPES).toHaveLength(6);
+    expect(DAEMON_EVENT_TYPES).toHaveLength(7);
     expect(DAEMON_EVENT_TYPES).toEqual([
       'hand_state_changed',
       'cursor_moved',
@@ -2356,7 +2356,48 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       'takeover_requested',
       'ram_pressure_warning',
       'audit_logged',
+      'hand_download_changed',
     ]);
+  });
+
+  test('controlled downloads use scoped routes and validate metadata events', async () => {
+    const download = {
+      download_id: 'opaque-id',
+      state: 'completed',
+      suggested_name: 'display.bin',
+      received_bytes: 4,
+      total_bytes: 4,
+      reason: null,
+    } as const;
+    const requests: Array<[string, string, unknown]> = [];
+    const client = createSahasraClient({
+      baseUrl: 'http://127.0.0.1:8080',
+      fetch: (async (input, init) => {
+        const pathname = new URL(String(input)).pathname;
+        requests.push([init?.method ?? 'GET', pathname, init?.body ?? null]);
+        const data = pathname.endsWith('/content')
+          ? { byte_len: 4, data_b64: 'AP8NCg==' }
+          : pathname.endsWith('/downloads') && init?.method === 'GET'
+            ? { hand_id: 'h1', entries: [download] }
+            : download;
+        return Response.json({ ok: true, data, error: null });
+      }) as typeof fetch,
+    });
+    await client.controlBrowserDownload('h1', { action: 'enable', url: 'http://127.0.0.1:8080/file' });
+    expect((await client.browserDownloads('h1')).entries).toEqual([download]);
+    expect(await client.browserDownloadStatus('h1', download.download_id)).toEqual(download);
+    expect(await client.browserDownloadContent('h1', download.download_id)).toEqual({
+      byte_len: 4, data_b64: 'AP8NCg==',
+    });
+    expect(requests).toEqual([
+      ['POST', '/v1/hands/h1/downloads', '{"action":"enable","url":"http://127.0.0.1:8080/file"}'],
+      ['GET', '/v1/hands/h1/downloads', null],
+      ['GET', '/v1/hands/h1/downloads/opaque-id', null],
+      ['GET', '/v1/hands/h1/downloads/opaque-id/content', null],
+    ]);
+    const event = { type: 'hand_download_changed', hand_id: 'h1', timestamp: '2026-01-01T00:00:00Z', download };
+    expect(parseDaemonEvent(JSON.stringify(event))).toEqual(event);
+    expect(isDaemonEvent({ ...event, download: { ...download, state: 'unknown' } })).toBe(false);
   });
 
   test('health() and license() send Bearer auth and decode exact DTOs', async () => {

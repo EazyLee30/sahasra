@@ -32,4 +32,4 @@ Use the element handle from your snapshot and the download ID returned by `enabl
 
 `/v1/events` emits `hand_download_changed` with the Hand ID and metadata when a transfer is armed, begins, completes, or is canceled. Send `{"type":"subscribe","topics":["download"]}` to filter the stream and use status or list to recover after a missed event.
 
-MCP `hand_inspect` supports `kind: "downloads"` with an optional `download_id` for read-only metadata. Writable MCP sessions can use `hand_act` with `action: "download_enable"` and `url`, or `action: "download_cancel"` and `download_id`. Explicit byte retrieval is available through the CLI and REST.
+MCP `hand_inspect` supports `kind: "downloads"` for read-only metadata. Writable MCP sessions can use `hand_act` with `action: "download_enable"` and `url`, or `action: "download_cancel"` with the download ID in `ref`. Explicit byte retrieval is available through the CLI and REST.
