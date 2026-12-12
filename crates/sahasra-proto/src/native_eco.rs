@@ -3,6 +3,7 @@
 //! `localStorage` / `sessionStorage`, and a deterministic single-pass HTML-to-AXTree
 //! parser feeding [`SnapshotEngine`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
@@ -27,24 +28,25 @@ use sahasra_net::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::debug;
 
 use crate::axtree::{RawAxNode, SnapshotEngine, has_compactable_nodes};
-use crate::cdp::{
-    MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries,
-    validate_and_canonicalize_upload_files, validate_and_format_upload_basenames,
-};
+use crate::cdp::{MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
+
+mod multipart;
+use multipart::{MultipartForm, UploadFile, UploadOrigin, read_selection};
 
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = concat!("Sahasra-NativeHttpEco/", env!("CARGO_PKG_VERSION"));
 const NATIVE_ECO_ESTIMATED_RSS_MB: u64 = 2;
+const TOP_DOCUMENT_ID: i64 = 1;
 
 /// Configuration for [`NativeHttpEcoDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,7 +336,7 @@ impl NativeHttpEcoDriver {
         &self,
         url: &str,
         method: Method,
-        body: Option<(Bytes, &'static str)>,
+        body: Option<RequestBody>,
     ) -> SahasraResult<FetchedPage> {
         let trimmed = url.trim();
         if trimmed.eq_ignore_ascii_case("about:blank") {
@@ -573,20 +575,26 @@ impl NativeHttpEcoDriver {
         current_url: &str,
         parsed: &ParsedUrl,
         method: &Method,
-        body: Option<&(Bytes, &'static str)>,
+        body: Option<&RequestBody>,
     ) -> SahasraResult<hyper::Response<hyper::body::Incoming>> {
         let wire_url = strip_fragment(current_url);
         let uri: Uri = wire_url.parse().map_err(|err| {
             SahasraError::ProtocolError(format!("invalid HTTP URI `{current_url}`: {err}"))
         })?;
+        // A retained file body (including a 307/308 replay) must pass this
+        // check against the actual request URI, after the ordinary URL policy.
+        let direct_client = self.direct_file_client(&uri, body)?;
         let cookie_header = {
             let mut st = self.state.lock().await;
             st.ensure_open()?;
             st.cookies.cookie_header_for(parsed)
         };
         let mut req = self.build_http_request(method, uri, cookie_header, body)?;
-        apply_http_proxy_auth_if_needed(&mut req, self.proxy_config.as_ref());
-        tokio::time::timeout(self.config.request_timeout, self.http_client.request(req))
+        if direct_client.is_none() {
+            apply_http_proxy_auth_if_needed(&mut req, self.proxy_config.as_ref());
+        }
+        let client = direct_client.as_ref().unwrap_or(&self.http_client);
+        tokio::time::timeout(self.config.request_timeout, client.request(req))
             .await
             .map_err(|_| {
                 SahasraError::ProtocolError(format!(
@@ -600,6 +608,32 @@ impl NativeHttpEcoDriver {
                     format_error_chain(&err)
                 ))
             })
+    }
+
+    fn direct_file_client(
+        &self,
+        uri: &Uri,
+        body: Option<&RequestBody>,
+    ) -> SahasraResult<Option<EnvProxyHttpsClient<Full<Bytes>>>> {
+        let Some(origin) = body.and_then(|body| body.file_origin.as_ref()) else {
+            return Ok(None);
+        };
+        origin.check_destination(uri)?;
+        if !origin.is_cleartext() {
+            return Ok(None);
+        }
+        // Pin the exact proxy configuration used for the decision. In
+        // particular, never reuse a connection pooled by the dynamic client.
+        let config = self
+            .proxy_config
+            .clone()
+            .unwrap_or_else(EnvProxyConfig::from_env);
+        if !matches!(config.resolve_proxy_for(uri), Ok(None)) {
+            return Err(SahasraError::NetworkBlocked(
+                "literal-loopback HTTP file uploads require a direct connection".to_owned(),
+            ));
+        }
+        Ok(Some(build_env_proxy_https_client_with_config(config)))
     }
 
     async fn capture_response_cookies(
@@ -625,7 +659,7 @@ impl NativeHttpEcoDriver {
         method: &Method,
         uri: Uri,
         cookie_header: Option<String>,
-        body: Option<&(Bytes, &'static str)>,
+        body: Option<&RequestBody>,
     ) -> SahasraResult<Request<Full<Bytes>>> {
         let mut builder = Request::builder()
             .method(method.clone())
@@ -641,9 +675,9 @@ impl NativeHttpEcoDriver {
             builder = builder.header(header::COOKIE, cookie_val);
         }
 
-        let payload = if let Some((bytes, content_type)) = body {
-            builder = builder.header(header::CONTENT_TYPE, *content_type);
-            bytes.clone()
+        let payload = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, body.content_type.as_ref());
+            body.bytes.clone()
         } else {
             Bytes::new()
         };
@@ -713,31 +747,18 @@ impl NativeHttpEcoDriver {
     }
 
     async fn execute_form_submission(&self, plan: FormSubmissionPlan) -> SahasraResult<()> {
-        let fetched = if plan.method_is_post {
-            let (encoded, content_type) = if plan.plain_text {
-                let mut output = String::new();
-                for (name, value) in &plan.fields {
-                    let _ = write!(output, "{}={}\r\n", crlf(name), crlf(value));
-                }
-                (output, "text/plain")
-            } else {
-                (
-                    form_urlencoded_encode(&plan.fields),
-                    "application/x-www-form-urlencoded",
-                )
-            };
-            self.fetch_url(
-                &plan.action_url,
-                Method::POST,
-                Some((Bytes::from(encoded), content_type)),
-            )
-            .await?
-        } else {
-            let encoded = form_urlencoded_encode(&plan.fields);
-            let (url, fragment) = split_fragment(&plan.action_url);
-            let path = url.split_once('?').map_or(url, |(before, _)| before);
-            let target = format!("{path}?{encoded}{fragment}");
-            self.fetch_url(&target, Method::GET, None).await?
+        let fetched = match plan.payload {
+            FormPayload::Post(body, _multipart_slot) => {
+                self.fetch_url(&plan.action_url, Method::POST, Some(body))
+                    .await?
+            }
+            FormPayload::Get(fields) => {
+                let encoded = form_urlencoded_encode(&fields);
+                let (url, fragment) = split_fragment(&plan.action_url);
+                let path = url.split_once('?').map_or(url, |(before, _)| before);
+                let target = format!("{path}?{encoded}{fragment}");
+                self.fetch_url(&target, Method::GET, None).await?
+            }
         };
 
         let mut st = self.state.lock().await;
@@ -1079,7 +1100,33 @@ enum HistoryCommitMode {
     ReplaceCurrent,
 }
 
-type RequestBody = (Bytes, &'static str);
+struct RequestBody {
+    bytes: Bytes,
+    content_type: Cow<'static, str>,
+    file_origin: Option<UploadOrigin>,
+}
+
+impl RequestBody {
+    fn urlencoded_or_plain(fields: &[(String, String)], plain: bool) -> Self {
+        let (encoded, content_type) = if plain {
+            let mut output = String::new();
+            for (name, value) in fields {
+                let _ = write!(output, "{}={}\r\n", crlf(name), crlf(value));
+            }
+            (output, "text/plain")
+        } else {
+            (
+                form_urlencoded_encode(fields),
+                "application/x-www-form-urlencoded",
+            )
+        };
+        Self {
+            bytes: Bytes::from(encoded),
+            content_type: Cow::Borrowed(content_type),
+            file_origin: None,
+        }
+    }
+}
 
 struct HttpNetworkOutcome {
     status: Option<u16>,
@@ -1115,15 +1162,33 @@ struct FetchedPage {
     html: String,
 }
 
-#[derive(Debug)]
 struct FormSubmissionPlan {
     action_url: String,
-    method_is_post: bool,
-    plain_text: bool,
-    fields: Vec<(String, String)>,
+    payload: FormPayload,
 }
 
-#[derive(Debug)]
+enum FormPayload {
+    Get(Vec<(String, String)>),
+    Post(RequestBody, Option<OwnedSemaphorePermit>),
+}
+
+enum FormFields {
+    Text(Vec<(String, String)>),
+    Multipart(MultipartForm, OwnedSemaphorePermit),
+}
+
+impl FormFields {
+    fn write_field(&mut self, name: &str, value: &str) -> SahasraResult<()> {
+        match self {
+            Self::Text(fields) => {
+                fields.push((name.to_owned(), value.to_owned()));
+                Ok(())
+            }
+            Self::Multipart(form, _) => form.write_field(name, value),
+        }
+    }
+}
+
 enum ClickOutcome {
     Done,
     Navigate(String),
@@ -1151,6 +1216,7 @@ struct NativeDriverState {
     dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
     forms: HashMap<usize, FormMeta>,
+    multipart_slot: Arc<Semaphore>,
     focused_dom_id: Option<i64>,
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
@@ -1181,6 +1247,7 @@ impl NativeDriverState {
             dom_to_ax_idx: HashMap::new(),
             elements: HashMap::new(),
             forms: HashMap::new(),
+            multipart_slot: Arc::new(Semaphore::new(1)),
             focused_dom_id: None,
             history: Vec::new(),
             history_index: None,
@@ -1552,26 +1619,53 @@ impl NativeDriverState {
         handle: &str,
         files: &[String],
     ) -> SahasraResult<()> {
-        let _canonical = validate_and_canonicalize_upload_files(files)?;
-        let basenames = validate_and_format_upload_basenames(files)?;
         let resolved = self
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
-        let dom_id = resolved.backend_dom_node_id;
-        let is_file = dom_id
+        let target = resolved
+            .backend_dom_node_id
             .and_then(|id| self.elements.get(&id))
-            .is_some_and(InteractiveElementMeta::is_file_input);
-        if !is_file {
+            .and_then(|meta| Some((meta, meta.file_input.as_ref()?)));
+        let Some((meta, input)) = target else {
             return Err(SahasraError::ProtocolError(format!(
                 "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
             )));
+        };
+        if meta.disabled || meta.in_datalist {
+            return Ok(());
         }
-        if let Some(id) = dom_id
-            && !self.elements.get(&id).is_some_and(|meta| meta.disabled)
+        if input.directory {
+            return Err(SahasraError::ProtocolError(
+                "directory upload is unsupported in Native HTTP Eco".to_owned(),
+            ));
+        }
+        if !input.multiple && files.len() > 1 {
+            return Err(SahasraError::InvalidConfig(
+                "upload requires a multiple file input for more than one file".to_owned(),
+            ));
+        }
+        let id = meta.dom_id;
+        let other_files = self
+            .elements
+            .values()
+            .filter(|el| el.dom_id != id)
+            .filter_map(|el| el.file_input.as_ref())
+            .flat_map(|input| &input.selected);
+        let selected = read_selection(files, other_files)?;
+        let basenames = selected
+            .iter()
+            .map(UploadFile::name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(input) = self
+            .elements
+            .get_mut(&id)
+            .and_then(|meta| meta.file_input.as_mut())
         {
-            self.set_control_value(id, basenames);
-            self.focused_dom_id = dom_id;
+            input.selected = selected;
         }
+        self.set_control_value(id, basenames);
+        self.focused_dom_id = Some(id);
         Ok(())
     }
 
@@ -1896,6 +1990,9 @@ impl NativeDriverState {
                 if let Some(select) = &mut meta.select {
                     select.selected.clone_from(&select.defaults);
                 }
+                if let Some(input) = &mut meta.file_input {
+                    input.selected.clear();
+                }
             }
         }
 
@@ -1982,12 +2079,56 @@ impl NativeDriverState {
         let enctype = submitter
             .and_then(|m| m.submit_enctype.as_deref())
             .unwrap_or(&form.enctype);
-        if method_is_post && enctype.eq_ignore_ascii_case("multipart/form-data") {
-            return Err(SahasraError::ProtocolError(
-                "multipart form submission is unsupported in NativeHttpEcoDriver".to_owned(),
-            ));
-        }
-        let mut fields = Vec::new();
+        let mut fields = if method_is_post && enctype.eq_ignore_ascii_case("multipart/form-data") {
+            let permit = Arc::clone(&self.multipart_slot)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    SahasraError::ProtocolError(
+                        "another multipart submission is in progress".to_owned(),
+                    )
+                })?;
+            FormFields::Multipart(MultipartForm::new(), permit)
+        } else {
+            FormFields::Text(Vec::new())
+        };
+        self.write_successful_controls(form, submitter, &mut fields)?;
+        let payload = match fields {
+            FormFields::Text(fields) if method_is_post => FormPayload::Post(
+                RequestBody::urlencoded_or_plain(
+                    &fields,
+                    enctype.eq_ignore_ascii_case("text/plain"),
+                ),
+                None,
+            ),
+            FormFields::Text(fields) => FormPayload::Get(fields),
+            FormFields::Multipart(form, permit) => {
+                let file_origin = form
+                    .has_files()
+                    .then(|| UploadOrigin::for_document(&self.current_url))
+                    .transpose()?;
+                let (bytes, content_type) = form.finish()?;
+                FormPayload::Post(
+                    RequestBody {
+                        bytes,
+                        content_type: Cow::Owned(content_type),
+                        file_origin,
+                    },
+                    Some(permit),
+                )
+            }
+        };
+        Ok(Some(FormSubmissionPlan {
+            action_url,
+            payload,
+        }))
+    }
+
+    fn write_successful_controls(
+        &self,
+        form: &FormMeta,
+        submitter: Option<&InteractiveElementMeta>,
+        fields: &mut FormFields,
+    ) -> SahasraResult<()> {
         for id in &form.entries {
             let Some(meta) = self
                 .elements
@@ -2001,33 +2142,36 @@ impl NativeDriverState {
             };
 
             if let Some(select) = &meta.select {
-                fields.extend(
-                    select
-                        .selected
-                        .iter()
-                        .map(|&idx| &select.options[idx])
-                        .filter(|option| !option.disabled)
-                        .map(|option| (name.clone(), option.value.clone())),
-                );
+                for option in select
+                    .selected
+                    .iter()
+                    .map(|&idx| &select.options[idx])
+                    .filter(|option| !option.disabled)
+                {
+                    fields.write_field(name, &option.value)?;
+                }
             } else if meta.is_checkbox() || meta.is_radio() {
                 if meta.value.as_deref() == Some("true") {
-                    fields.push((name.clone(), meta.checked_value.clone()));
+                    fields.write_field(name, &meta.checked_value)?;
                 }
             } else if meta.is_button_like() {
                 if submitter.is_some_and(|submitter| submitter.dom_id == *id) {
-                    let value = meta.submit_value.clone().unwrap_or_else(|| {
-                        if meta.tag == "input" {
-                            "Submit".to_owned()
-                        } else {
-                            String::new()
-                        }
-                    });
-                    fields.push((name.clone(), value));
+                    let default = if meta.tag == "input" { "Submit" } else { "" };
+                    fields.write_field(name, meta.submit_value.as_deref().unwrap_or(default))?;
                 }
             } else if meta.input_type.as_deref() == Some("hidden")
                 && name.eq_ignore_ascii_case("_charset_")
             {
-                fields.push((name.clone(), "UTF-8".to_owned()));
+                fields.write_field(name, "UTF-8")?;
+            } else if let (Some(input), FormFields::Multipart(form, _)) =
+                (&meta.file_input, &mut *fields)
+            {
+                if meta.document_id != TOP_DOCUMENT_ID && !input.selected.is_empty() {
+                    return Err(SahasraError::ProtocolError(
+                        "multipart file submission from an iframe is unsupported".to_owned(),
+                    ));
+                }
+                form.write_files(name, &input.selected)?;
             } else {
                 let value = meta.value.as_deref().unwrap_or_default();
                 // Invalid numeric edits represent a bad-input state with an empty
@@ -2039,16 +2183,10 @@ impl NativeDriverState {
                 } else {
                     value
                 };
-                fields.push((name.clone(), value.to_owned()));
+                fields.write_field(name, value)?;
             }
         }
-
-        Ok(Some(FormSubmissionPlan {
-            action_url,
-            method_is_post,
-            plain_text: enctype.eq_ignore_ascii_case("text/plain"),
-            fields,
-        }))
+        Ok(())
     }
 
     fn apply_key_action(&mut self, key: &str) -> SahasraResult<Option<FormSubmissionPlan>> {
@@ -3634,6 +3772,7 @@ struct InteractiveElementMeta {
     checked_value: String,
     submit_value: Option<String>,
     select: Option<SelectState>,
+    file_input: Option<FileInputState>,
     parent_select_dom_id: Option<i64>,
     submit_action: Option<String>,
     submit_method: Option<String>,
@@ -3641,9 +3780,16 @@ struct InteractiveElementMeta {
     submit_no_validate: bool,
 }
 
+#[derive(Debug)]
+struct FileInputState {
+    multiple: bool,
+    directory: bool,
+    selected: Vec<UploadFile>,
+}
+
 impl InteractiveElementMeta {
     fn is_file_input(&self) -> bool {
-        self.tag == "input" && self.input_type.as_deref() == Some("file")
+        self.file_input.is_some()
     }
 
     fn is_checkbox(&self) -> bool {
@@ -3742,8 +3888,12 @@ impl InteractiveElementMeta {
                 Ok(())
             };
         }
-        if self.is_file_input() && (constraints.required || !value.is_empty()) {
-            return fail("file input validation is unsupported");
+        if let Some(input) = &self.file_input {
+            return if constraints.required && input.selected.is_empty() {
+                fail("required file selection is missing")
+            } else {
+                Ok(())
+            };
         }
         if matches!(kind, "range" | "color") {
             return if self.name_attr.as_ref().is_some_and(|name| !name.is_empty()) {
@@ -3924,7 +4074,7 @@ impl DomNode {
 }
 
 fn parse_html_document(html: &str) -> ParsedDocument {
-    let mut next_dom_id = 1i64;
+    let mut next_dom_id = TOP_DOCUMENT_ID;
     let mut parsed = parse_html_document_core(html, &mut next_dom_id);
     let mut next_form_id = parsed
         .forms
@@ -5719,6 +5869,12 @@ fn build_interactive_meta(
     };
 
     let constraints = FormConstraints::from_node(node, input_type.as_deref());
+    let file_input =
+        (input_type.as_deref() == Some("file") && node.tag == "input").then(|| FileInputState {
+            multiple: node.has_attr("multiple"),
+            directory: node.has_attr("webkitdirectory"),
+            selected: Vec::new(),
+        });
     let disables_actions = |ancestor: &DomNode| {
         ancestor.has_attr("inert")
             || ancestor
@@ -5762,6 +5918,7 @@ fn build_interactive_meta(
         checked_value: node.attr("value").unwrap_or("on").to_owned(),
         submit_value: node.attr("value").map(ToOwned::to_owned),
         select,
+        file_input,
         parent_select_dom_id,
         submit_action: node.attr("formaction").map(ToOwned::to_owned),
         submit_method: node.attr("formmethod").map(ToOwned::to_owned),
