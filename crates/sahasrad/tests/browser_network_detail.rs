@@ -225,6 +225,7 @@ async fn create_hand(
             enclave: "default".to_owned(),
             url,
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await?;

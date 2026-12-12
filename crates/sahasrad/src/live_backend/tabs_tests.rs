@@ -146,6 +146,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             name: name.to_owned(),
             enclave: "tabs-e2e".to_owned(),
             engine_mode: EngineMode::Full,
+            engine: None,
             url: Some(format!("http://{address}{path}")),
             interaction_mode: InteractionMode::Headless,
         };
