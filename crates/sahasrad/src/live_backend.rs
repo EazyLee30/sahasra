@@ -2167,6 +2167,8 @@ impl LiveChromiumBackend {
                 ));
             };
 
+            // Window bounds apply to a new Chromium window. This window still
+            // belongs to the shared host and the newly allocated Hand context.
             let create_target = host
                 .browser_cdp
                 .call(
