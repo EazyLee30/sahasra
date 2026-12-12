@@ -71,3 +71,21 @@ export function verifyMutation(text: string): void {
     throw new Error('SPA response did not confirm both the filter and the counter');
   }
 }
+
+/** Count the hosts actually used. Pool creation can fail and fall back to dedicated Chrome. */
+export function countHandHosts(
+  ids: readonly string[],
+  hosts: readonly unknown[],
+  owned: readonly number[],
+): number {
+  if (ids.length !== 5 || ids.some(id => !id) || new Set(ids).size !== 5 || hosts.length !== 5) {
+    throw new Error('Expected five distinct Full Hands');
+  }
+  const live = new Set(owned);
+  for (const pid of hosts) {
+    if (typeof pid !== 'number' || !Number.isSafeInteger(pid) || pid <= 0 || !live.has(pid)) {
+      throw new Error('Unverified Full Hand browser host PID');
+    }
+  }
+  return new Set(hosts).size;
+}

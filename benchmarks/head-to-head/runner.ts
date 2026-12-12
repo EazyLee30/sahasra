@@ -32,7 +32,7 @@ import {
 } from './mcp_client.ts';
 
 import {
-  countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage,
+  countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage,
 } from './validation.ts';
 
 let viewport = '1280x720';
@@ -119,6 +119,7 @@ interface B4Row {
 }
 
 interface MemoryPoint {
+  browserHostCount?: number;
   rssMb: number;
   processCount: number;
 }
@@ -1730,6 +1731,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     try {
       await mcp.initialize();
       const handIds: string[] = [];
+      const browserHosts: unknown[] = [];
       const first = parseJsonObject(
         extractToolText(
           await mcp.callTool('hand_create', {
@@ -1739,6 +1741,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
           }),
         ),
       );
+      browserHosts.push(first.pid);
       handIds.push(String(first.hand_id ?? ''));
       verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handIds[0] })), fiveUrls[0]!);
       await Bun.sleep(600);
@@ -1754,11 +1757,13 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
             }),
           ),
         );
+        browserHosts.push(created.pid);
         const hid = String(created.hand_id ?? '');
         handIds.push(hid);
         verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: hid })), fiveUrls[i]!);
       }
       await Bun.sleep(800);
+      const hostCount = countHandHosts(handIds, browserHosts, collectDescendantPids(daemon.pid));
       const mem5 = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
 
       for (const hid of handIds) {
@@ -1776,13 +1781,13 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
       }
 
       rows.push({
-        contender: 'Sahasra `full` (Enclave-pooled Chrome + isolated contexts)',
+        contender: 'Sahasra `full` (Chromium Hands)',
         status: 'OK',
-        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
-        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
+        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount, browserHostCount: 1 },
+        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount, browserHostCount: hostCount },
         postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
         hibernationReclaimedPct: reclaimedPct,
-        note: 'Pools one Chromium host per Enclave with isolated `Target.createBrowserContext` per Hand; `hand_hibernate` tears down Chromium when idle, preserving session state on disk',
+        note: `The daemon reported ${hostCount} distinct browser ${hostCount === 1 ? 'PID' : 'PIDs'} for five Hands. All were in its process tree. RSS was sampled again after hibernating all five.`,
       });
     } finally {
       await mcp.close();

@@ -1,4 +1,4 @@
-import { countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
+import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
 import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -3180,6 +3180,19 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
 });
 
 describe('Head-to-head live measurement guards', () => {
+  test('reports measured host sharing only for live, distinct Hands owned by the test', () => {
+    const ids = ['a', 'b', 'c', 'd', 'e'];
+    const live = [22, 23, 24, 25, 26, 27];
+    expect(countHandHosts(ids, [22, 22, 22, 22, 22], live)).toBe(1);
+    expect(countHandHosts(ids, [22, 23, 24, 25, 26], live)).toBe(5);
+    expect(countHandHosts(ids, [22, 22, 22, 23, 23], live)).toBe(2);
+    for (const invalid of [27.1, undefined, '22', 42, 0]) {
+      expect(() => countHandHosts(ids, [22, 22, 22, 22, invalid], live)).toThrow('PID');
+    }
+    expect(() => countHandHosts([...ids.slice(1), 'e'], live.slice(0, 5), live)).toThrow('distinct');
+    expect(() => countHandHosts(ids, live, live)).toThrow('distinct');
+  });
+
   test('requires the right page and both state changes in timed responses', () => {
     verifyPage('Search documentation', 'http://127.0.0.1/docs');
     expect(() => verifyPage('Sahasra', 'http://127.0.0.1/docs')).toThrow();
