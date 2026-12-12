@@ -22,12 +22,12 @@ use tower::ServiceExt as _;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const PAGE: &str = r#"<script>
+const PAGE: &str = r"<script>
 fetch('/payload?token=query-secret', {
     headers: { 'Accept': 'application/json', 'Authorization': 'Bearer request-secret' }
 }).then(r => r.text());
 fetch('/empty');
-</script>"#;
+</script>";
 
 #[tokio::test]
 async fn current_hand_detail_is_sanitized_bounded_and_policy_checked() -> TestResult {
@@ -108,50 +108,7 @@ async fn exercise(
     let detail = format!("/v1/hands/{hand}/network/detail?request_id={payload_id}");
     let with_body = format!("{detail}&include_body=true");
 
-    let (status, metadata): (_, ApiEnvelope<NetworkDetailResponse>) =
-        get_json(&router, &detail).await?;
-    assert_eq!(status, StatusCode::OK);
-    let metadata = metadata.data.ok_or("missing metadata")?;
-    assert_eq!(metadata.hand_id, hand);
-    assert_eq!(metadata.entry.url, format!("{url}/payload"));
-    assert_eq!(metadata.entry.status, Some(200));
-    assert_eq!(
-        metadata.request_headers.get("accept").map(String::as_str),
-        Some("application/json")
-    );
-    assert_eq!(
-        metadata
-            .response_headers
-            .get("content-type")
-            .map(String::as_str),
-        Some("application/json; charset=utf-8")
-    );
-    assert_eq!(metadata.body, NetworkBody::NotRequested);
-    assert!(!serde_json::to_string(&metadata)?.contains("secret"));
-
-    let response = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            let (status, envelope): (_, ApiEnvelope<NetworkDetailResponse>) =
-                get_json(&router, &with_body).await?;
-            assert_eq!(status, StatusCode::OK, "{:?}", envelope.error);
-            let body = envelope.data.ok_or("missing detail")?.body;
-            if body
-                != (NetworkBody::Unavailable {
-                    reason: NetworkBodyUnavailable::CaptureIncomplete,
-                })
-            {
-                break Ok::<_, Box<dyn std::error::Error>>(body);
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await??;
-    let NetworkBody::Text { text, truncated } = response else {
-        return Err(format!("expected a JSON body, got {response:?}").into());
-    };
-    assert!(truncated);
-    assert!(text.starts_with(r#"{"fixture":"ok","padding":"#));
-    assert!((8189..=8192).contains(&text.len()));
+    assert_payload(&router, &hand, url, &detail, &with_body).await?;
 
     let empty = format!("/v1/hands/{hand}/network/detail?request_id={empty_id}&include_body=true");
     let (status, empty): (_, ApiEnvelope<NetworkDetailResponse>) =
@@ -200,6 +157,61 @@ async fn exercise(
         ErrorCode::NetworkRequestNotFound,
     )
     .await
+}
+
+async fn assert_payload(
+    router: &Router,
+    hand: &HandId,
+    url: &str,
+    detail: &str,
+    with_body: &str,
+) -> TestResult {
+    let (status, metadata): (_, ApiEnvelope<NetworkDetailResponse>) =
+        get_json(router, detail).await?;
+    assert_eq!(status, StatusCode::OK);
+    let metadata = metadata.data.ok_or("missing metadata")?;
+    assert_eq!(&metadata.hand_id, hand);
+    assert_eq!(metadata.entry.url, format!("{url}/payload"));
+    assert_eq!(metadata.entry.status, Some(200));
+    assert_eq!(
+        metadata.request_headers.get("accept").map(String::as_str),
+        Some("application/json")
+    );
+    assert_eq!(
+        metadata
+            .response_headers
+            .get("content-type")
+            .map(String::as_str),
+        Some("application/json; charset=utf-8")
+    );
+    assert_eq!(metadata.body, NetworkBody::NotRequested);
+    assert!(!serde_json::to_string(&metadata)?.contains("secret"));
+
+    let response = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (status, envelope): (_, ApiEnvelope<NetworkDetailResponse>) =
+                get_json(router, with_body).await?;
+            assert_eq!(status, StatusCode::OK, "{:?}", envelope.error);
+            let body = envelope.data.ok_or("missing detail")?.body;
+            if body
+                != (NetworkBody::Unavailable {
+                    reason: NetworkBodyUnavailable::CaptureIncomplete,
+                })
+            {
+                break Ok::<_, Box<dyn std::error::Error>>(body);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    let NetworkBody::Text { text, truncated } = response else {
+        return Err(format!("expected a JSON body, got {response:?}").into());
+    };
+    assert!(truncated);
+    assert!(text.starts_with(r#"{"fixture":"ok","padding":"#));
+    assert!((8189..=8192).contains(&text.len()));
+
+    Ok(())
 }
 
 async fn create_hand(

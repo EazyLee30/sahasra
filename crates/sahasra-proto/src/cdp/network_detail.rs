@@ -336,3 +336,7 @@ fn policy_url(url: &str) -> Option<String> {
     }
     Some(format!("{scheme}://{host}{suffix}"))
 }
+
+#[cfg(test)]
+#[path = "network_detail_tests.rs"]
+mod tests;

@@ -6,7 +6,6 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use crate::driver::NetworkBodyAccess;
 use async_trait::async_trait;
 use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
@@ -34,7 +33,7 @@ use crate::cdp::{
 };
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    NetworkBodyAccess, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 
 /// Canonical headless launch flags for Lite Profile Chromium (`R-11` resilient Eco fallback).

@@ -6781,6 +6781,21 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
           return wrap(payload);
         }
 
+        if (req.method === 'GET' && url.pathname.endsWith('/network/detail')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/network/detail'.length),
+          );
+          return wrap({
+            hand_id: handId,
+            entry: { request_id: url.searchParams.get('request_id') },
+            request_headers: { accept: 'application/json' },
+            response_headers: { 'content-type': 'application/json' },
+            body: url.searchParams.get('include_body') === 'true'
+              ? { status: 'text', text: '{"fixture":true}', truncated: false }
+              : { status: 'not_requested' },
+          });
+        }
+
         if (req.method === 'GET' && url.pathname.endsWith('/network')) {
           const handId = decodeURIComponent(
             url.pathname.slice('/v1/hands/'.length, -'/network'.length),
@@ -6958,6 +6973,18 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
     const batchRes = await client.batch('h1', { actions });
     expect(batchRes.applied).toBe(7);
     expect(observed[2]?.body).toEqual({ actions });
+  });
+
+  test('networkDetail encodes the Hand and opts in to body text', async () => {
+    const client = createSahasraClient({ baseUrl: waveLBaseUrl });
+    const metadata = await client.networkDetail('hand/dev 1', '42:1');
+    expect(metadata.body).toEqual({ status: 'not_requested' });
+    const detail = await client.networkDetail('hand/dev 1', '42:1', true);
+    expect(detail.entry.request_id).toBe('42:1');
+    expect(detail.body).toEqual({ status: 'text', text: '{"fixture":true}', truncated: false });
+    expect(observed[1]?.rawPath).toBe(
+      '/v1/hands/hand%2Fdev%201/network/detail?request_id=42%3A1&include_body=true',
+    );
   });
 
   test('consoleLogs, networkLogs, captureScreenshot, and screenshot alias handle query params, payloads, encoding, and errors', async () => {
