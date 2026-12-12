@@ -3670,10 +3670,10 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "enclave": { "type": "string", "default": "default" },
-                    "engine": { "type": "string", "enum": ["full", "eco"], "default": "full" },
-                    "driver": { "type": "string", "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"] },
-                    "interaction": { "type": "string", "enum": ["headless", "observe"], "default": "headless" },
+                    "enclave": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["full", "eco"] },
+                    "driver": { "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"] },
+                    "interaction": { "type": "string", "enum": ["headless", "observe"] },
                     "url": { "type": "string" }
                 },
                 "required": ["name"]
