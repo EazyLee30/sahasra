@@ -1020,6 +1020,11 @@ def act_click(handle: str) -> dict[str, Any]:
     return {"kind": "click", "handle": handle}
 
 
+def act_drag(handle: str, target_handle: str) -> dict[str, Any]:
+    """Drag the element at a source snapshot handle to a destination handle."""
+    return {"kind": "drag", "handle": handle, "target_handle": target_handle}
+
+
 def act_type(handle: str, text: str, submit: bool = False) -> dict[str, Any]:
     """Build a ``type`` action dictionary targeting a compact snapshot handle."""
     return {"kind": "type", "handle": handle, "text": text, "submit": bool(submit)}

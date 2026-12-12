@@ -335,6 +335,15 @@ impl BrowserDriver for LiteChromiumDriver {
     }
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        if req
+            .actions
+            .iter()
+            .any(|action| matches!(action, ActKind::Drag { .. }))
+        {
+            return Err(SahasraError::ProtocolError(
+                "drag is not supported by the Lite Chromium Eco engine".to_owned(),
+            ));
+        }
         self.inner.act(hand_id, req).await
     }
 
@@ -1118,6 +1127,11 @@ impl EcoCdpDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Drag { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "drag is not supported by the external Eco engine".to_owned(),
+                ));
+            }
             ActKind::Fill { .. }
             | ActKind::Clear { .. }
             | ActKind::Check { .. }

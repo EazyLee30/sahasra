@@ -741,6 +741,11 @@ impl NativeHttpEcoDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Drag { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "drag is not supported by the native HTTP Eco engine".to_owned(),
+                ));
+            }
             ActKind::Fill { .. }
             | ActKind::Clear { .. }
             | ActKind::Check { .. }

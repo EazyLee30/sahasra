@@ -1504,6 +1504,10 @@ impl LiveChromiumBackend {
                     action_name: "click".to_owned(),
                     url: active_url.clone(),
                 },
+                ActKind::Drag { .. } => PolicyAction::ExecuteAction {
+                    action_name: "drag".to_owned(),
+                    url: active_url.clone(),
+                },
                 ActKind::Type { .. } => PolicyAction::ExecuteAction {
                     action_name: "type".to_owned(),
                     url: active_url.clone(),
@@ -9287,6 +9291,14 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                     "hover action requires a non-empty handle".to_owned(),
                 ));
             }
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "drag action requires non-empty source and destination handles".to_owned(),
+                ));
+            }
             ActKind::Fill { handle, .. }
             | ActKind::Clear { handle }
             | ActKind::Check { handle }
@@ -9486,6 +9498,13 @@ fn cursor_event_for_action(
 ) -> Option<DaemonEvent> {
     let (target_handle, label) = match action {
         ActKind::Click { handle } => (Some(handle.clone()), Some(format!("click:{handle}"))),
+        ActKind::Drag {
+            handle,
+            target_handle,
+        } => (
+            Some(target_handle.clone()),
+            Some(format!("drag:{handle}->{target_handle}")),
+        ),
         ActKind::Hover { handle } => (Some(handle.clone()), Some(format!("hover:{handle}"))),
         ActKind::Type { handle, .. } => (Some(handle.clone()), Some(format!("type:{handle}"))),
         ActKind::Fill { handle, .. } => (Some(handle.clone()), Some(format!("fill:{handle}"))),

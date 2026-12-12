@@ -249,7 +249,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_act",
         "description": (
             "Execute a single atomic interaction on a compact element handle "
-            "(click, double_click, type, fill, clear, check, uncheck, focus, "
+            "(click, drag, double_click, type, fill, clear, check, uncheck, focus, "
             "key, press, wait, eval, navigate, hover, select, "
             "scroll, upload, wait_for_text, wait_for_url, wait_for_selector)."
         ),
@@ -261,9 +261,9 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "description": "Target Hand ID or name",
                 },
                 "action": {
-                    "type": "string",
                     "enum": [
                         "click",
+                        "drag",
                         "type",
                         "fill",
                         "clear",
@@ -307,7 +307,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "value": {
                     "type": "string",
-                    "description": "Option value for `select` or alias for `text`",
+                    "description": "Destination handle for `drag`, option for `select`, or alias for `text`",
                 },
                 "submit": {
                     "type": "boolean",
@@ -1552,6 +1552,13 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "kind": verb,
             "handle": _require_one_of_str(step, ("ref", "handle")),
+        }
+    if verb == "drag":
+        destination_keys = ("target_handle",) if step.get("kind") is not None else ("value", "target_ref")
+        return {
+            "kind": "drag",
+            "handle": _require_one_of_str(step, ("ref", "handle")),
+            "target_handle": _require_one_of_str(step, destination_keys),
         }
     if verb in ("type", "fill"):
         handle = _require_one_of_str(step, ("ref", "handle"))

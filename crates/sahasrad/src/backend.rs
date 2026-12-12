@@ -1090,6 +1090,9 @@ impl HandRecord {
     ) -> SahasraResult<Option<DaemonEvent>> {
         let now = Utc::now();
         match action {
+            ActKind::Drag { .. } => Err(SahasraError::ProtocolError(
+                "drag is not supported by the simulated browser engine".to_owned(),
+            )),
             ActKind::Fill { .. }
             | ActKind::Clear { .. }
             | ActKind::Check { .. }
@@ -1887,6 +1890,10 @@ impl LocalDaemonBackend {
                 }
                 ActKind::Click { .. } => PolicyAction::ExecuteAction {
                     action_name: "click".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Drag { .. } => PolicyAction::ExecuteAction {
+                    action_name: "drag".to_owned(),
                     url: active_url.clone(),
                 },
                 ActKind::Type { .. } => PolicyAction::ExecuteAction {
@@ -5987,6 +5994,14 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
             ActKind::Hover { handle } if handle.trim().is_empty() => {
                 return Err(SahasraError::InvalidConfig(
                     "hover action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "drag action requires non-empty source and destination handles".to_owned(),
                 ));
             }
             ActKind::Fill { handle, .. }

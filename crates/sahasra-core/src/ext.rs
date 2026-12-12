@@ -277,7 +277,7 @@ impl PolicyEnforcementHook for DefaultPolicyHook {
                     // Keep existing pauses in force for the richer text and pointer actions.
                     let related_action = match action_name.as_str() {
                         "fill" | "clear" => Some("type"),
-                        "check" | "uncheck" | "double_click" => Some("click"),
+                        "check" | "uncheck" | "double_click" | "drag" => Some("click"),
                         _ => None,
                     };
                     if enclave.policy.pause_on_actions.iter().any(|blocked| {
@@ -580,6 +580,30 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(safe_nav, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn supervised_policy_pauses_drag_by_name_and_click() {
+        let auth = AuthContext::local_community("local-user");
+        let mut enclave = EnclaveConfig::default_for("qa");
+        enclave.policy.mode = EnclavePolicyMode::Supervised;
+        let action = PolicyAction::ExecuteAction {
+            action_name: "drag".to_owned(),
+            url: None,
+        };
+        for blocked in ["drag", "click"] {
+            enclave.policy.pause_on_actions = vec![blocked.to_owned()];
+            assert!(matches!(
+                poll_ready(DefaultPolicyHook.evaluate(
+                    &auth,
+                    CallerSource::McpAgent,
+                    &enclave,
+                    &action,
+                ))
+                .unwrap(),
+                PolicyDecision::RequireApproval { .. },
+            ));
+        }
     }
 
     #[test]
