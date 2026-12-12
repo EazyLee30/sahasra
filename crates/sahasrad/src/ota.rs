@@ -787,6 +787,15 @@ impl OtaManager {
             if hand_meta.state.is_terminal() {
                 continue;
             }
+            if hand_meta.state == HandState::Hibernated
+                && let Ok(hand) = self.backend.get_hand(&hand_meta.hand_id).await
+                && hand.hand_id == hand_meta.hand_id
+                && hand.enclave == hand_meta.enclave
+                && hand.state == HandState::Hibernated
+            {
+                hands_restored += 1;
+                continue;
+            }
             let name = hand_meta
                 .name
                 .as_deref()
