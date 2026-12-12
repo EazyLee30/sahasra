@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { delimiter, dirname, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const DEFAULT_REPO = 'EazyLee30/sahasra';
 
@@ -118,6 +118,18 @@ export function verifyBufferSha256(bytes, expectedHex, label = 'archive') {
 function isRegularFile(filePath) {
   try {
     return existsSync(filePath) && statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function hasExecutePermission(filePath, platform) {
+  if (platform === 'win32' || process.platform === 'win32') {
+    return true;
+  }
+  try {
+    accessSync(filePath, constants.X_OK);
+    return true;
   } catch {
     return false;
   }
@@ -272,45 +284,33 @@ export function defaultCacheRoot(env = process.env, platform = process.platform)
 }
 
 /**
- * Finds an already-installed `sahasra` binary via `SAHASRA_BIN`, local Cargo build
- * outputs (when invoked inside a Sahasra checkout), or `PATH`.
+ * Finds a `sahasra` executable via `SAHASRA_BIN` or an absolute `PATH` directory.
  */
 export function resolveLocalBinary({
   env = process.env,
   cwd = process.cwd(),
   platform = process.platform,
-  packageRoot = null,
 } = {}) {
   const binaryName = platform === 'win32' ? 'sahasra.exe' : 'sahasra';
 
   if (env.SAHASRA_BIN && env.SAHASRA_BIN.trim()) {
-    const explicit = resolve(env.SAHASRA_BIN.trim());
-    if (isRegularFile(explicit)) {
-      return explicit;
+    const explicit = resolve(cwd, env.SAHASRA_BIN.trim());
+    if (!isRegularFile(explicit)) {
+      throw new Error(`SAHASRA_BIN points to a missing file or a non-regular file: ${explicit}`);
     }
-    throw new Error(`SAHASRA_BIN points to a missing file: ${explicit}`);
-  }
-
-  const repoRoots = [cwd];
-  if (packageRoot) {
-    repoRoots.push(resolve(packageRoot, '..', '..'));
-  }
-  for (const root of repoRoots) {
-    for (const profile of ['release', 'debug']) {
-      const candidate = join(root, 'target', profile, binaryName);
-      if (isRegularFile(candidate)) {
-        return candidate;
-      }
+    if (!hasExecutePermission(explicit, platform)) {
+      throw new Error(`SAHASRA_BIN is not executable: ${explicit}`);
     }
+    return explicit;
   }
 
   const pathVar = env.PATH || '';
   for (const dir of pathVar.split(delimiter)) {
-    if (!dir) {
+    if (!isAbsolute(dir)) {
       continue;
     }
     const candidate = join(dir, binaryName);
-    if (isRegularFile(candidate)) {
+    if (isRegularFile(candidate) && hasExecutePermission(candidate, platform)) {
       return candidate;
     }
   }
@@ -399,12 +399,8 @@ function validateCachedFile(filePath, platform) {
   if (stat.size <= 0) {
     return { ok: false, reason: 'empty (0 bytes)' };
   }
-  if (platform !== 'win32' && process.platform !== 'win32') {
-    try {
-      accessSync(filePath, constants.X_OK);
-    } catch {
-      return { ok: false, reason: 'missing executable permission (X_OK)' };
-    }
+  if (!hasExecutePermission(filePath, platform)) {
+    return { ok: false, reason: 'missing executable permission (X_OK)' };
   }
   const sidecarPath = `${filePath}.sha256`;
   if (!existsSync(sidecarPath)) {
@@ -482,7 +478,6 @@ export async function ensureSahasraBinary({
   arch = process.arch,
   env = process.env,
   cwd = process.cwd(),
-  packageRoot = null,
   cacheRoot = defaultCacheRoot(env, platform),
   releaseBaseUrl = null,
   fetchImpl = globalThis.fetch,
@@ -490,7 +485,7 @@ export async function ensureSahasraBinary({
   log = (msg) => process.stderr.write(`[sahasra-mcp] ${msg}\n`),
 }) {
   if (!skipLocal) {
-    const local = resolveLocalBinary({ env, cwd, platform, packageRoot });
+    const local = resolveLocalBinary({ env, cwd, platform });
     if (local) {
       return local;
     }
