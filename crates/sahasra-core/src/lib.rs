@@ -1,6 +1,7 @@
 //! Zero-IO domain models, TOML schemas, control plane DTOs, Open-Core extension traits,
 //! and offline Ed25519 entitlement contracts for Sahasra.
 
+pub mod browser_dialogs;
 pub mod commercial;
 pub mod config;
 pub mod domain;

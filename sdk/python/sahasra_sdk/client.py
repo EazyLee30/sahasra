@@ -25,6 +25,9 @@ from .types import (
     CloudNodeHealth,
     CloudNodeSpec,
     ConsoleLogResponse,
+    BrowserDialogAction,
+    BrowserDialogResolution,
+    BrowserDialogStatus,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DaemonEvent,
@@ -2098,6 +2101,30 @@ class SahasraClient:
     # ------------------------------------------------------------------
     # Wave L: DevTools Observability (`/v1/hands/{id}/{console,network,screenshot}`)
     # ------------------------------------------------------------------
+
+    def browser_dialog(self, hand_id: str) -> BrowserDialogStatus:
+        """Read the pending JavaScript dialog for a live Chromium Hand."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/dialog"
+        data = self._transport.request("GET", path)
+        return BrowserDialogStatus.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def resolve_browser_dialog(
+        self,
+        hand_id: str,
+        dialog_id: str,
+        action: BrowserDialogAction,
+        *,
+        text: Optional[str] = None,
+    ) -> BrowserDialogResolution:
+        """Explicitly resolve a dialog ID obtained from ``browser_dialog``."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/dialog"
+        body = {"dialog_id": dialog_id, "action": action}
+        if text is not None:
+            body["text"] = text
+        data = self._transport.request("POST", path, body=body)
+        return BrowserDialogResolution.from_dict(_expect_mapping(data, f"POST {path}"))
 
     def console_logs(
         self,

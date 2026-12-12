@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
     InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
@@ -996,9 +997,19 @@ async fn call_hand_inspect(
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
         "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
         "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
+        "dialog" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let status = client
+                .browser_dialog(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(status)
+                .map(McpToolOutput::Json)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, or `pdf`"
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, or `dialog`"
             ),
             Some(hand_id),
         )),
@@ -1199,6 +1210,33 @@ async fn call_hand_act(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    if required_str(args, "action", Some(hand_id))?
+        .trim()
+        .eq_ignore_ascii_case("dialog")
+    {
+        let action = match required_str(args, "value", Some(hand_id))?.trim() {
+            "accept" => BrowserDialogAction::Accept,
+            "dismiss" => BrowserDialogAction::Dismiss,
+            _ => {
+                return Err(invalid_arg_error(
+                    "dialog `value` must be `accept` or `dismiss`",
+                    Some(hand_id),
+                ));
+            }
+        };
+        let req = ResolveBrowserDialog {
+            dialog_id: required_str(args, "ref", Some(hand_id))?.to_owned(),
+            action,
+            text: parse_optional_raw_str(args, "text", Some(hand_id))?,
+        };
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let response = client
+            .resolve_browser_dialog(hand_id, &req)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(response)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
     let act_kind = parse_mcp_action(args, Some(hand_id))?;
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
     let include_text =
@@ -3220,7 +3258,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf",
+        "description": "Inspect console/net/img/pdf/dialog",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3231,7 +3269,7 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
+                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf", "dialog"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -3742,7 +3780,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand",
+        "description": "Act on Hand; dialog: ref=ID, value=accept/dismiss, text=prompt",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3757,6 +3795,7 @@ fn hand_act_tool_definition() -> Value {
                     "type": "string",
                     "enum": [
                         "click",
+                        "dialog",
                         "type",
                         "fill",
                         "key",

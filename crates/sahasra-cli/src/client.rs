@@ -10,6 +10,9 @@ use hyper::body::Bytes;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
@@ -1864,6 +1867,27 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}/act", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// `GET /v1/hands/{id}/dialog`
+    pub async fn browser_dialog(&self, hand: &str) -> Result<BrowserDialogStatus, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.get(&format!("/v1/hands/{}/dialog", encode_uri_component(hand)))
+            .await
+    }
+
+    /// `POST /v1/hands/{id}/dialog`
+    pub async fn resolve_browser_dialog(
+        &self,
+        hand: &str,
+        req: &ResolveBrowserDialog,
+    ) -> Result<BrowserDialogResolution, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.post(
+            &format!("/v1/hands/{}/dialog", encode_uri_component(hand)),
+            req,
+        )
+        .await
     }
 
     /// `POST /v1/hands/{id}/batch`

@@ -27,6 +27,9 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleLogResponse,
@@ -90,6 +93,9 @@ use crate::v02_controls::{
     compute_utilization_pct, every_nth_frame_to_fps, sanitize_screencast_config,
     target_mb_below_warn, watermark_for_usage,
 };
+
+#[path = "browser_dialogs.rs"]
+mod browser_dialogs;
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
@@ -3393,16 +3399,18 @@ impl LiveChromiumBackend {
             };
             let driver = entry.current_driver().await?;
 
-            let (applied, last_snapshot_rev, eval_results) = self
-                .execute_act_batch(
-                    &driver,
-                    &canonical_id,
-                    &auth.principal,
-                    &req.actions,
-                    initial_rev,
-                    &entry.cancel,
-                )
-                .await?;
+            let batch = self.execute_act_batch(
+                &driver,
+                &canonical_id,
+                &auth.principal,
+                &req.actions,
+                initial_rev,
+                &entry.cancel,
+            );
+            let (applied, last_snapshot_rev, eval_results) = match &driver {
+                LiveHandDriver::Chromium(cdp) => cdp.client().while_no_dialog(batch).await?,
+                _ => batch.await?,
+            };
 
             let final_url = driver
                 .current_url()
@@ -6402,6 +6410,21 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(self.network_logs_inner(hand_id, query))
     }
 
+    fn browser_dialog(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDialogStatus>> {
+        Box::pin(self.browser_dialog_inner(hand_id.clone()))
+    }
+
+    fn resolve_browser_dialog(
+        &self,
+        hand_id: &HandId,
+        req: ResolveBrowserDialog,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDialogResolution>> {
+        Box::pin(self.resolve_browser_dialog_inner(hand_id.clone(), req))
+    }
+
     fn capture_screenshot(
         &self,
         hand_id: &HandId,
@@ -8777,6 +8800,23 @@ fn extract_live_page_ws_url(targets: &[Value]) -> Option<String> {
 /// Waits until the active page completes navigation (`Page.loadEventFired` / URL change)
 /// and reports `document.readyState === "complete"`.
 async fn wait_for_page_ready(
+    driver: &ChromiumCdpDriver,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    previous_url: Option<&str>,
+    expected_url: Option<&str>,
+) -> SahasraResult<PageReadyMetadata> {
+    driver
+        .client()
+        .while_no_dialog(wait_for_page_ready_inner(
+            driver,
+            events,
+            previous_url,
+            expected_url,
+        ))
+        .await
+}
+
+async fn wait_for_page_ready_inner(
     driver: &ChromiumCdpDriver,
     events: &mut broadcast::Receiver<CdpEvent>,
     previous_url: Option<&str>,

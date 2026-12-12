@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -33,6 +33,7 @@ use crate::axtree::{
     canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids,
     parse_cdp_ax_tree_scoped,
 };
+use crate::browser_dialogs::BrowserDialogs;
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
     PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
@@ -175,6 +176,21 @@ pub struct CdpEvent {
 
 type PendingMap = HashMap<u64, oneshot::Sender<SahasraResult<Value>>>;
 type DevToolsSinkSlot = Arc<StdMutex<Option<Arc<StdMutex<DevToolsLogStore>>>>>;
+
+/// Unregister responses even when a caller stops waiting because a dialog opened.
+struct PendingCalls<'a> {
+    pending: &'a StdMutex<PendingMap>,
+    ids: &'a [u64],
+}
+
+impl Drop for PendingCalls<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in self.ids {
+            pending.remove(id);
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct DevToolsLogStore {
@@ -569,9 +585,10 @@ pub struct CdpClient {
     default_timeout: Duration,
     next_id: AtomicU64,
     outbound_tx: mpsc::Sender<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    pending: Arc<StdMutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
     devtools_sink: DevToolsSinkSlot,
+    pub(crate) dialogs: Arc<BrowserDialogs>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     io_handle: Mutex<Option<JoinHandle<()>>>,
@@ -614,9 +631,10 @@ impl CdpClient {
             })?;
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_BROADCAST_CAPACITY);
         let devtools_sink: DevToolsSinkSlot = Arc::new(StdMutex::new(None));
+        let dialogs = Arc::new(BrowserDialogs::default());
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -626,6 +644,7 @@ impl CdpClient {
             Arc::clone(&pending),
             events_tx.clone(),
             Arc::clone(&devtools_sink),
+            Arc::clone(&dialogs),
             Arc::clone(&closed),
             shutdown_rx,
         ));
@@ -638,6 +657,7 @@ impl CdpClient {
             pending,
             events_tx,
             devtools_sink,
+            dialogs,
             closed,
             shutdown_tx,
             io_handle: Mutex::new(Some(io_handle)),
@@ -707,6 +727,25 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> SahasraResult<Value> {
+        self.while_no_dialog(self.call_uninterrupted(session_id, method, params, timeout))
+            .await
+    }
+
+    /// Stops waiting for a page operation if a JavaScript dialog needs a response.
+    pub async fn while_no_dialog<T>(
+        &self,
+        operation: impl std::future::Future<Output = SahasraResult<T>>,
+    ) -> SahasraResult<T> {
+        self.dialogs.interrupt(operation).await
+    }
+
+    pub(crate) async fn call_uninterrupted(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> SahasraResult<Value> {
         if self.is_closed() {
             return Err(SahasraError::ProtocolError(format!(
                 "CDP client is closed (cannot call `{method}`)"
@@ -716,7 +755,7 @@ impl CdpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP client closed before dispatching `{method}`"
@@ -724,6 +763,10 @@ impl CdpClient {
             }
             guard.insert(id, tx);
         }
+        let _cleanup = PendingCalls {
+            pending: &self.pending,
+            ids: &[id],
+        };
 
         let mut req_obj = Map::new();
         req_obj.insert("id".to_owned(), json!(id));
@@ -738,7 +781,6 @@ impl CdpClient {
         })?;
 
         if let Err(err) = self.outbound_tx.send(payload).await {
-            self.pending.lock().await.remove(&id);
             return Err(SahasraError::ProtocolError(format!(
                 "CDP transport closed while sending `{method}`: {err}"
             )));
@@ -749,13 +791,10 @@ impl CdpClient {
             Ok(Err(_)) => Err(SahasraError::ProtocolError(format!(
                 "CDP response channel dropped for `{method}`"
             ))),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(SahasraError::ProtocolError(format!(
-                    "CDP method `{method}` timed out after {}ms",
-                    timeout.as_millis()
-                )))
-            }
+            Err(_) => Err(SahasraError::ProtocolError(format!(
+                "CDP method `{method}` timed out after {}ms",
+                timeout.as_millis()
+            ))),
         }
     }
 
@@ -786,7 +825,7 @@ impl CdpClient {
 
         let mut results = Vec::with_capacity(calls.len());
         for chunk in calls.chunks(PIPELINE_CHUNK_SIZE) {
-            self.send_pipelined_chunk(chunk, timeout, &mut results)
+            self.while_no_dialog(self.send_pipelined_chunk(chunk, timeout, &mut results))
                 .await?;
         }
         Ok(results)
@@ -799,7 +838,7 @@ impl CdpClient {
         results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         let mut prepared: Vec<(u64, &str, String)> = Vec::with_capacity(chunk.len());
-        let mut receivers: Vec<(u64, &str, oneshot::Receiver<SahasraResult<Value>>)> =
+        let mut receivers: Vec<(&str, oneshot::Receiver<SahasraResult<Value>>)> =
             Vec::with_capacity(chunk.len());
 
         for (method, params) in chunk {
@@ -817,8 +856,9 @@ impl CdpClient {
             prepared.push((id, *method, payload));
         }
 
+        let ids: Vec<_> = prepared.iter().map(|(id, _, _)| *id).collect();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP client closed before dispatching `{}`",
@@ -828,16 +868,16 @@ impl CdpClient {
             for (id, method, _) in &prepared {
                 let (tx, rx) = oneshot::channel();
                 guard.insert(*id, tx);
-                receivers.push((*id, *method, rx));
+                receivers.push((*method, rx));
             }
         }
+        let _cleanup = PendingCalls {
+            pending: &self.pending,
+            ids: &ids,
+        };
 
         for (_, method, payload) in prepared {
             if let Err(err) = self.outbound_tx.send(payload).await {
-                let mut guard = self.pending.lock().await;
-                for (pending_id, _, _) in &receivers {
-                    guard.remove(pending_id);
-                }
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP transport closed while sending `{method}`: {err}"
                 )));
@@ -846,19 +886,13 @@ impl CdpClient {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut first_err: Option<SahasraError> = None;
-        let mut receivers_iter = receivers.into_iter();
-        while let Some((id, method, rx)) = receivers_iter.next() {
+        for (method, rx) in receivers {
             let outcome = match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(_)) => Err(SahasraError::ProtocolError(format!(
                     "CDP response channel dropped for `{method}`"
                 ))),
                 Err(_) => {
-                    let mut guard = self.pending.lock().await;
-                    guard.remove(&id);
-                    for (rem_id, _, _) in receivers_iter {
-                        guard.remove(&rem_id);
-                    }
                     return Err(SahasraError::ProtocolError(format!(
                         "CDP method `{method}` timed out after {}ms",
                         timeout.as_millis()
@@ -900,19 +934,22 @@ impl CdpClient {
                 handle.abort();
             }
         }
-        fail_all_pending(&self.pending, "CDP client closed").await;
+        self.dialogs.clear();
+        fail_all_pending(&self.pending, "CDP client closed");
         Ok(())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cdp_io_loop(
     ws_stream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     mut outbound_rx: mpsc::Receiver<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    pending: Arc<StdMutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
     devtools_sink: DevToolsSinkSlot,
+    dialogs: Arc<BrowserDialogs>,
     closed: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
@@ -943,7 +980,7 @@ async fn run_cdp_io_loop(
             incoming = ws_reader.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink).await;
+                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink, &dialogs);
                     }
                     Some(Ok(Message::Ping(data))) => {
                         let _ = ws_sink.send(Message::Pong(data)).await;
@@ -963,7 +1000,8 @@ async fn run_cdp_io_loop(
     }
 
     closed.store(true, Ordering::SeqCst);
-    fail_all_pending(&pending, &exit_reason).await;
+    dialogs.clear();
+    fail_all_pending(&pending, &exit_reason);
 }
 
 async fn flush_outbound_batch<S>(
@@ -998,11 +1036,12 @@ fn is_devtools_log_method(method: &str) -> bool {
     )
 }
 
-async fn handle_cdp_text_frame(
+fn handle_cdp_text_frame(
     text: &str,
-    pending: &Arc<Mutex<PendingMap>>,
+    pending: &StdMutex<PendingMap>,
     events_tx: &broadcast::Sender<CdpEvent>,
     devtools_sink: &DevToolsSinkSlot,
+    dialogs: &BrowserDialogs,
 ) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
@@ -1013,7 +1052,10 @@ async fn handle_cdp_text_frame(
     };
 
     if let Some(id) = parsed.get("id").and_then(Value::as_u64) {
-        let sender = pending.lock().await.remove(&id);
+        let sender = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         if let Some(tx) = sender {
             let outcome = if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
                 let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -1047,6 +1089,9 @@ async fn handle_cdp_text_frame(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         };
+        if dialogs.consume(&event) {
+            return;
+        }
         if is_devtools_log_method(method) {
             let store = devtools_sink.lock().ok().and_then(|g| g.clone());
             if let Some(store) = store
@@ -1059,8 +1104,8 @@ async fn handle_cdp_text_frame(
     }
 }
 
-async fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: &str) {
-    let mut guard = pending.lock().await;
+fn fail_all_pending(pending: &StdMutex<PendingMap>, reason: &str) {
+    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
     for (_, tx) in guard.drain() {
         let _ = tx.send(Err(SahasraError::ProtocolError(reason.to_owned())));
     }
@@ -1253,6 +1298,9 @@ impl ChromiumCdpDriver {
     /// Wraps an already-connected [`CdpClient`] with custom [`DriverCapabilities`]
     /// (useful for Phase 5 CDP-compatible Eco engines).
     pub fn with_capabilities(client: CdpClient, capabilities: DriverCapabilities) -> Self {
+        if capabilities.engine == sahasra_core::BrowserEngine::Chromium {
+            client.dialogs.enable();
+        }
         let devtools_logs = Arc::new(StdMutex::new(DevToolsLogStore::default()));
         client.attach_devtools_store(Arc::clone(&devtools_logs));
         Self {
@@ -1394,7 +1442,7 @@ impl ChromiumCdpDriver {
         Ok((frame_id, loader_id))
     }
 
-    fn ensure_open(&self) -> SahasraResult<()> {
+    pub(crate) fn ensure_open(&self) -> SahasraResult<()> {
         if self.closed.load(Ordering::SeqCst) || self.client.is_closed() {
             return Err(SahasraError::ProtocolError(
                 "ChromiumCdpDriver is closed".to_owned(),

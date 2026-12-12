@@ -18,6 +18,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine as _;
+use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery,
     PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest,
@@ -28,11 +29,11 @@ use tokio::process::Command as TokioCommand;
 use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliShellKind, Command, DagCommand, DagRunArgs, DesktopArgs,
     DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand, FleetPlanArgs,
-    HandCommand, HandConsoleArgs, HandCreateArgs, HandNetworkArgs, HandPdfArgs, HandScreenshotArgs,
-    LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand,
-    ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs,
-    ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs,
-    WatchArgs,
+    HandCommand, HandConsoleArgs, HandCreateArgs, HandDialogCommand, HandNetworkArgs, HandPdfArgs,
+    HandScreenshotArgs, LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs,
+    ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs,
+    ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs,
+    SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -799,10 +800,74 @@ async fn execute_hand_command(
             )))
         }
         HandCommand::Console(args) => execute_hand_console(args, client, out_cfg).await,
+        HandCommand::Dialog { command } => execute_hand_dialog(command, client, out_cfg).await,
         HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
         HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
         HandCommand::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,
     }
+}
+
+async fn execute_hand_dialog(
+    command: HandDialogCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let (hand, dialog_id, action, text) = match command {
+        HandDialogCommand::Status { hand } => {
+            let status = client.browser_dialog(&hand).await?;
+            return Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &status,
+                |status| match &status.pending {
+                    Some(dialog) => {
+                        let default = dialog
+                            .default_prompt
+                            .as_ref()
+                            .map_or_else(String::new, |text| {
+                                format!("\nDefault prompt text {text:?}")
+                            });
+                        format!(
+                            "{:?} {} at {:?}\n{:?}{default}",
+                            dialog.kind, dialog.id, dialog.url, dialog.message
+                        )
+                    }
+                    None => format!("No pending dialog for {}", status.hand_id),
+                },
+            )));
+        }
+        HandDialogCommand::Accept {
+            hand,
+            dialog_id,
+            text,
+        } => (hand, dialog_id, BrowserDialogAction::Accept, text),
+        HandDialogCommand::Dismiss { hand, dialog_id } => {
+            (hand, dialog_id, BrowserDialogAction::Dismiss, None)
+        }
+    };
+    let resolved = client
+        .resolve_browser_dialog(
+            &hand,
+            &ResolveBrowserDialog {
+                dialog_id,
+                action,
+                text,
+            },
+        )
+        .await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resolved,
+        |resolved| {
+            let verb = match resolved.action {
+                BrowserDialogAction::Accept => "Accepted",
+                BrowserDialogAction::Dismiss => "Dismissed",
+            };
+            format!(
+                "{verb} dialog {} for {}",
+                resolved.dialog_id, resolved.hand_id
+            )
+        },
+    )))
 }
 
 async fn execute_hand_console(

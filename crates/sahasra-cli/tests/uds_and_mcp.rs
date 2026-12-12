@@ -1906,7 +1906,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let inspect_props = &inspect_tool["inputSchema"]["properties"];
     assert_eq!(
         inspect_props["kind"]["enum"],
-        json!(["console", "network", "screenshot", "pdf"])
+        json!(["console", "network", "screenshot", "pdf", "dialog"])
     );
     assert_eq!(inspect_props["landscape"]["type"], "boolean");
     assert_eq!(inspect_props["print_background"]["type"], "boolean");
@@ -1921,6 +1921,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
+        "dialog",
         "hover",
         "select",
         "scroll",
