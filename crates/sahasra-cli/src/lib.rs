@@ -9,6 +9,7 @@ pub mod error;
 pub mod license;
 pub mod mcp;
 pub mod output;
+mod tabs;
 pub mod top;
 
 use std::collections::BTreeMap;
@@ -799,6 +800,7 @@ async fn execute_hand_command(
             )))
         }
         HandCommand::Console(args) => execute_hand_console(args, client, out_cfg).await,
+        HandCommand::Tabs { command } => tabs::execute(command, client, out_cfg).await,
         HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
         HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
         HandCommand::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,

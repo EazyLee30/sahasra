@@ -1840,6 +1840,24 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// `GET /v1/hands/{id}/tabs`
+    pub async fn list_tabs(&self, hand: &str) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/{id}/tabs`
+    pub async fn change_tab(
+        &self,
+        hand: &str,
+        request: &sahasra_core::tabs::TabRequest,
+    ) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.post(&path, request).await
+    }
+
     /// `DELETE /v1/hands/{id}`
     pub async fn delete_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
         let valid_hand = validate_hand_path_segment(hand)?;

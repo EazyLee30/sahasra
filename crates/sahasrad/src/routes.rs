@@ -64,6 +64,8 @@ use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus,
 };
+
+mod tabs;
 use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 
 /// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
@@ -100,6 +102,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/scripts/{name}", get(get_script).delete(delete_script))
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
+        .route("/v1/hands/{id}/tabs", get(tabs::list).post(tabs::change))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
         .route("/v1/hands/{id}/console", get(hand_console_logs))
         .route("/v1/hands/{id}/network", get(hand_network_logs))
