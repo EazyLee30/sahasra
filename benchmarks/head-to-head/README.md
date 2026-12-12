@@ -25,13 +25,15 @@ Use `--suites B1,B3` to select suites. Without an output prefix the runner print
 | B2 | Fresh process or Hand to first readable docs snapshot. The separate PNG row times capture. Playwright may return the first snapshot with navigation. OS file caches may be warm. |
 | B3 | One payload per fixture and representation. Compact trees omit some text. Post-action cells report whether the counter was present in the returned text. PNG sizes use decoded bytes and checked dimensions. |
 | B4 | Warm-page filter, click and observation with each tool's default waits. Every round must start at 0 events and 8 visible rows and end at 1 event and 4 rows. Timing includes replies and any CLI process launches. |
-| B5 | One recursive RSS reading after one session, five concurrent sessions and supported hibernation. Includes owned MCP, daemon and browser processes. Shared pages can be counted repeatedly. Independent daemons, browser contexts and static Eco sessions provide different isolation and functionality. |
+| B5 | One recursive RSS reading after one session, five concurrent sessions and supported hibernation. Includes owned MCP, daemon and browser processes. For Full Hands, the runner counts distinct browser PIDs reported by the daemon and checks that each belongs to its live process tree. This captures fallback to dedicated browsers. Shared pages can be counted repeatedly. Independent daemons, browser contexts and static Eco sessions provide different isolation and functionality. |
 
-Only B2 and B4 use warmup and repeated samples. Tools run sequentially. Allow the host to settle before comparative runs. Small-sample percentiles are descriptive, and performance depends on launch flags, caching and the test machine.
+Only B2 and B4 use warmup and repeated samples. Tools run sequentially. Set `--blocks 4 --warmup 1 --rounds 3` to repeat each timed suite four times. Each block starts fresh sessions and runs all contenders in a fixed order, with one warmup and three timed operations per variant. Summaries pool all 12 observations per variant. The raw arrays retain block order. The default is one block. Allow the host to settle before comparative runs. Small-sample percentiles are descriptive, and performance depends on launch flags, caching and the test machine.
 
 A preflight reads the CSS viewport from each renderer. The headless outer window may have different dimensions. If agent-browser differs, check `AGENT_BROWSER_ARGS` (default `--window-size=1280,800`). The runner aborts on a mismatch, a failed command or missing required content. Uninstalled tools appear in the version stamp and may be omitted from individual suites.
 
-## Historical runs
+## Published runs
+
+- [Sahasra 1.3.4 on Apple M5](../results/v1.3.4/README.md) includes measured viewports, checked page changes, exact text counts and repeat timing under varying host load.
 
 - [`wave-k` Post-Optimization Apple Silicon Reference Report](../results/wave-k/head-to-head.md) ([raw JSON](../results/wave-k/head-to-head.json)) — lean MCP schemas (`--profile core`), compact MCP wire payloads, parallel CDP + pipelined input, and omnibox/BFCache-trimmed Chromium pooling.
 - [`v1.3.2` Baseline Apple Silicon Reference Report](../results/v1.3.2/head-to-head.md) ([raw JSON](../results/v1.3.2/head-to-head.json)) — pre-Wave-K baseline on the exact same machine and Chrome version.
