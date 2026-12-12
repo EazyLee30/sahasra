@@ -231,6 +231,51 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     if (action === "value") return {value: value()};
     if (action === "checked") return {value: this.checked};
 
+    // Map the viewport through the frame's content box. A bounding rectangle
+    // only encodes the transform reliably when both axes retain their direction.
+    const mapFramePoint = ({ x, y }, toParent) => {
+        const unresolved = () => blocked("cannot resolve the target frame's pointer geometry");
+        if (!["frame", "iframe"].includes(this.localName)) return unresolved();
+        const win = doc.defaultView;
+        for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            const style = win.getComputedStyle(el);
+            if (el.namespaceURI !== "http://www.w3.org/1999/xhtml" ||
+                (style.zoom && !["1", "normal"].includes(style.zoom)) ||
+                (style.perspective && style.perspective !== "none") ||
+                (style.rotate && style.rotate !== "none") ||
+                (style.scale && style.scale !== "none") ||
+                (style.translate && style.translate !== "none") ||
+                (style.offsetPath && style.offsetPath !== "none")) return unresolved();
+            if (style.transform !== "none") {
+                const matrix = new win.DOMMatrixReadOnly(style.transform);
+                if (!matrix.is2D || matrix.b !== 0 || matrix.c !== 0 ||
+                    !(matrix.a > 0 && matrix.d > 0)) return unresolved();
+            }
+        }
+        const css = win.getComputedStyle(this);
+        const rect = this.getBoundingClientRect();
+        const left = parseFloat(css.borderLeftWidth) + parseFloat(css.paddingLeft);
+        const right = parseFloat(css.borderRightWidth) + parseFloat(css.paddingRight);
+        const top = parseFloat(css.borderTopWidth) + parseFloat(css.paddingTop);
+        const bottom = parseFloat(css.borderBottomWidth) + parseFloat(css.paddingBottom);
+        if (!css.width.endsWith("px") || !css.height.endsWith("px")) return unresolved();
+        const borderBox = css.boxSizing === "border-box";
+        const width = parseFloat(css.width) - (borderBox ? left + right : 0);
+        const height = parseFloat(css.height) - (borderBox ? top + bottom : 0);
+        const sx = rect.width / (width + left + right);
+        const sy = rect.height / (height + top + bottom);
+        if (![sx, sy, width, height].every(v => Number.isFinite(v) && v > 0))
+            return unresolved();
+
+        const cx = toParent ? x : (x - rect.left) / sx - left;
+        const cy = toParent ? y : (y - rect.top) / sy - top;
+        if (!(cx >= 0 && cx < width && cy >= 0 && cy < height))
+            return blocked("pointer falls outside the target frame's content box");
+        return {value: toParent ? [
+            rect.left + sx * (cx + left), rect.top + sy * (cy + top)
+        ] : [cx, cy]};
+    };
+    if (action === "frame_map") return mapFramePoint(arg, true);
     const pointerCheck = action === "pointer" || action === "frame_point";
     if (this.closest("[inert]") || (!(pointerCheck && arg.allowDisabled) &&
         (this.matches(":disabled") || this.closest('button:disabled, [aria-disabled="true" i]'))))
@@ -256,12 +301,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         if (action === "frame_point") {
             if (hit !== this || !["frame", "iframe"].includes(this.localName))
                 return blocked("target frame does not receive pointer events at the element's center");
-            const rect = this.getBoundingClientRect();
-            const css = doc.defaultView.getComputedStyle(this);
-            return {value: [
-                x - rect.left - parseFloat(css.borderLeftWidth) - parseFloat(css.paddingLeft),
-                y - rect.top - parseFloat(css.borderTopWidth) - parseFloat(css.paddingTop)
-            ]};
+            return mapFramePoint(arg, false);
         }
         for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
             if (el === this) return {value: true};
@@ -2205,6 +2245,35 @@ impl ChromiumCdpDriver {
         (x.is_finite() && y.is_finite()).then_some((x, y))
     }
 
+    async fn scroll_frame_target_into_view(
+        &self,
+        target: &IframeNodeTarget,
+        owners: &[(Option<String>, i64)],
+    ) -> SahasraResult<()> {
+        for (parent_session, owner_id) in owners {
+            let _ = self
+                .scroll_node_into_view_in_session(parent_session.as_deref(), *owner_id)
+                .await;
+        }
+        match self
+            .scroll_node_into_view_in_session(
+                target.cdp_session.as_deref(),
+                target.real_backend_node_id,
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(err) if is_stale_dom_node_error(&err) => return Err(err),
+            Err(err) => {
+                debug!(
+                    "DOM.scrollIntoViewIfNeeded failed for iframe node {}: {err}",
+                    target.real_backend_node_id
+                );
+            }
+        }
+        Ok(())
+    }
+
     async fn try_cdp_iframe_element_center(
         &self,
         target: &IframeNodeTarget,
@@ -2218,27 +2287,8 @@ impl ChromiumCdpDriver {
         }
 
         if scroll_into_view {
-            for (parent_session, owner_id) in &owner_chain {
-                let _ = self
-                    .scroll_node_into_view_in_session(parent_session.as_deref(), *owner_id)
-                    .await;
-            }
-            match self
-                .scroll_node_into_view_in_session(
-                    target.cdp_session.as_deref(),
-                    target.real_backend_node_id,
-                )
-                .await
-            {
-                Ok(()) => {}
-                Err(err) if is_stale_dom_node_error(&err) => return Err(err),
-                Err(err) => {
-                    debug!(
-                        "DOM.scrollIntoViewIfNeeded failed for iframe node {}: {err}",
-                        target.real_backend_node_id
-                    );
-                }
-            }
+            self.scroll_frame_target_into_view(target, &owner_chain)
+                .await?;
         }
 
         let local_center = if let Some(center) = self
@@ -2847,6 +2897,92 @@ impl ChromiumCdpDriver {
             .await;
     }
 
+    async fn pointer_frame_owner_chain(
+        &self,
+        frame_id: &str,
+    ) -> SahasraResult<Vec<(Option<String>, i64)>> {
+        self.resolve_iframe_owner_chain(frame_id)
+            .await
+            .filter(|path| !path.is_empty())
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "cannot verify the target frame's pointer path".to_owned(),
+                )
+            })
+    }
+
+    async fn map_pointer_frame(
+        &self,
+        session: Option<String>,
+        owner: i64,
+        operation: &str,
+        (x, y): (f64, f64),
+        allow_disabled: bool,
+    ) -> SahasraResult<(f64, f64)> {
+        let parent = self.resolve_action_target(owner, session, owner).await?;
+        let result = self
+            .call_form_target(
+                &parent,
+                operation,
+                json!({ "x": x, "y": y, "allowDisabled": allow_disabled }),
+            )
+            .await;
+        self.release_action_target(&parent).await;
+        let point = result?;
+        point[0]
+            .as_f64()
+            .zip(point[1].as_f64())
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "could not resolve a pointer inside the target frame".to_owned(),
+                )
+            })
+    }
+
+    async fn guarded_pointer_center(
+        &self,
+        handle: &str,
+        backend_id: i64,
+        scroll_into_view: bool,
+    ) -> SahasraResult<(f64, f64)> {
+        let frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&backend_id)
+            .cloned();
+        let Some(frame) = frame else {
+            return self
+                .get_box_model_center_for_backend_id(handle, backend_id, scroll_into_view)
+                .await;
+        };
+        let owners = self.pointer_frame_owner_chain(&frame.frame_id).await?;
+        if scroll_into_view {
+            self.scroll_frame_target_into_view(&frame, &owners).await?;
+        }
+        // CDP's box-model fallback can refer to a different coordinate space.
+        // Start with a center measured in the element's own viewport.
+        let mut point = self
+            .try_local_element_center(
+                frame.cdp_session.as_deref(),
+                frame.real_backend_node_id,
+                scroll_into_view,
+            )
+            .await?
+            .ok_or_else(|| {
+                SahasraError::TargetNotActionable(
+                    "cannot resolve the element's center in its frame".to_owned(),
+                )
+            })?;
+        for (session, owner) in owners.into_iter().rev() {
+            point = self
+                .map_pointer_frame(session, owner, "frame_map", point, false)
+                .await?;
+        }
+        Ok(point)
+    }
+
     /// Validate the dispatch point in every document, including cross-origin
     /// and sandboxed frames where window.frameElement is inaccessible to JS.
     async fn check_pointer_path(
@@ -2864,7 +3000,6 @@ impl ChromiumCdpDriver {
         point: (f64, f64),
         allow_disabled: bool,
     ) -> SahasraResult<()> {
-        let coordinates = |(x, y)| json!({ "x": x, "y": y, "allowDisabled": allow_disabled });
         let mut local = point;
         let frame = self
             .iframe_backend_frames
@@ -2873,31 +3008,19 @@ impl ChromiumCdpDriver {
             .get(&target.backend_id)
             .cloned();
         if let Some(frame) = frame {
-            let chain = self
-                .resolve_iframe_owner_chain(&frame.frame_id)
-                .await
-                .filter(|path| !path.is_empty())
-                .ok_or_else(|| {
-                    SahasraError::ProtocolError(
-                        "cannot verify the target frame's pointer path".to_owned(),
-                    )
-                })?;
-            for (session, owner) in chain {
-                let parent = self.resolve_action_target(owner, session, owner).await?;
-                let result = self
-                    .call_form_target(&parent, "frame_point", coordinates(local))
-                    .await;
-                self.release_action_target(&parent).await;
-                let offset = result?;
-                local = offset[0].as_f64().zip(offset[1].as_f64()).ok_or_else(|| {
-                    SahasraError::ProtocolError(
-                        "could not resolve a pointer inside the target frame".to_owned(),
-                    )
-                })?;
+            for (session, owner) in self.pointer_frame_owner_chain(&frame.frame_id).await? {
+                local = self
+                    .map_pointer_frame(session, owner, "frame_point", local, allow_disabled)
+                    .await?;
             }
         }
+        let (x, y) = local;
         if self
-            .call_form_target(target, "pointer", coordinates(local))
+            .call_form_target(
+                target,
+                "pointer",
+                json!({ "x": x, "y": y, "allowDisabled": allow_disabled }),
+            )
             .await?
             != Value::Bool(true)
         {
@@ -2919,20 +3042,13 @@ impl ChromiumCdpDriver {
         let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
             SahasraError::ProtocolError(format!("{action} on handle `{handle}` has no DOM element"))
         })?;
-        let (id, center) = match self
-            .get_box_model_center_for_backend_id(handle, backend_id, true)
-            .await
-        {
+        let (id, center) = match self.guarded_pointer_center(handle, backend_id, true).await {
             Ok(point) => (backend_id, point),
             Err(err) if is_stale_dom_node_error(&err) => {
                 let id = self
                     .try_self_heal_backend_node_id(hand_id, &resolved)
                     .await?;
-                (
-                    id,
-                    self.get_box_model_center_for_backend_id(handle, id, true)
-                        .await?,
-                )
+                (id, self.guarded_pointer_center(handle, id, true).await?)
             }
             Err(err) => return Err(err),
         };
@@ -2994,7 +3110,7 @@ impl ChromiumCdpDriver {
         target: &FormActionTarget,
     ) -> SahasraResult<(f64, f64)> {
         let (x, y) = self
-            .get_box_model_center_for_backend_id(handle, target.backend_id, true)
+            .guarded_pointer_center(handle, target.backend_id, true)
             .await?;
         self.move_to_action_target(target, (x, y)).await?;
         Ok((x, y))
