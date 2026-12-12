@@ -1607,7 +1607,7 @@ async fn native_eco_implicit_submission_uses_the_default_button() -> TestResult 
                         submit: false,
                     },
                     ActKind::Key {
-                        key: "Enter".to_owned(),
+                        key: "Return".to_owned(),
                     },
                 ],
             },

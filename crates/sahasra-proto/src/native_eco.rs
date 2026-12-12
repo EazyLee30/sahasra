@@ -1064,7 +1064,6 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.local_storage.clear();
         st.session_storage.clear();
         st.focused_dom_id = None;
-        st.recorded_keys.clear();
         st.network_entries.clear();
         st.total_network_captured = 0;
         Ok(())
@@ -1223,7 +1222,6 @@ struct NativeDriverState {
     cookies: CookieJar,
     local_storage: BTreeMap<String, BTreeMap<String, String>>,
     session_storage: BTreeMap<String, BTreeMap<String, String>>,
-    recorded_keys: Vec<String>,
     network_entries: VecDeque<NetworkEntry>,
     total_network_captured: usize,
     next_network_req_seq: u64,
@@ -1253,7 +1251,6 @@ impl NativeDriverState {
             cookies: CookieJar::default(),
             local_storage: BTreeMap::new(),
             session_storage: BTreeMap::new(),
-            recorded_keys: Vec::new(),
             network_entries: VecDeque::new(),
             total_network_captured: 0,
             next_network_req_seq: 0,
@@ -1460,14 +1457,20 @@ impl NativeDriverState {
             ActKind::Hover { handle } => {
                 self.snapshots
                     .resolve_handle_for_hand(hand_id, handle, None)?;
-                Ok(())
+                Err(SahasraError::ProtocolError(
+                    "hover requires a rendered page. Use Full Chromium instead of Native HTTP Eco"
+                        .to_owned(),
+                ))
             }
             ActKind::Select { handle, value } => self.apply_select_action(hand_id, handle, value),
             ActKind::Scroll { handle, .. } => {
                 if let Some(h) = handle {
                     self.snapshots.resolve_handle_for_hand(hand_id, h, None)?;
                 }
-                Ok(())
+                Err(SahasraError::ProtocolError(
+                    "scroll requires a rendered page. Use Full Chromium instead of Native HTTP Eco"
+                        .to_owned(),
+                ))
             }
             ActKind::WaitForText { text, absent, .. } => self.check_wait_for_text(text, *absent),
             ActKind::WaitForUrl { pattern, .. } => {
@@ -2152,11 +2155,12 @@ impl NativeDriverState {
     }
 
     fn apply_key_action(&mut self, key: &str) -> SahasraResult<Option<FormSubmissionPlan>> {
-        self.recorded_keys.push(key.to_owned());
-        if key == "Enter" {
+        if key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("Return") {
             self.press_enter()
         } else {
-            Ok(None)
+            Err(SahasraError::ProtocolError(
+                "Native HTTP Eco only supports Enter for form actions. Use Full Chromium for other keys".to_owned(),
+            ))
         }
     }
 

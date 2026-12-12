@@ -15,6 +15,10 @@ Take a snapshot of your Hand and use its compact handles for form actions. The C
 
 In Chromium, `check` and `uncheck` inspect the native checked state before clicking. Repeating either action at the requested state produces no click, input, or change events. A state change follows Chromium's normal click, input, and change event sequence. `focus` produces normal focus and blur events when focus changes. `double_click` produces two click events with counts 1 and 2, followed by a `dblclick` with count 2.
 
+For `type`, Chromium checks that the target is editable and still has focus after the page handles focus events. If the page redirects focus, the command stops before sending text. Select uses an enabled option, giving an exact value priority over the displayed label. The selected index distinguishes options that share a value.
+
+Hover checks the pointer destination before dispatch, including enclosing frames. An uncovered disabled control can still show a tooltip. An overlay intercepting the pointer blocks hover.
+
 ## Native HTTP Eco
 
 The built-in Native HTTP Eco driver applies `fill`, `clear`, `check`, and `uncheck` to static native controls. Checking a radio clears the checked peer in the same form and radio group. Repeating an edit or checked-state action at the requested value leaves the snapshot revision unchanged. Disabled and inert targets reject these actions. Read-only fields reject edits, and a single-line field rejects input it cannot retain, such as a line break or text beyond `maxlength`.
@@ -22,6 +26,8 @@ The built-in Native HTTP Eco driver applies `fill`, `clear`, `check`, and `unche
 These operations update the snapshot and the values used by subsequent form submission. They leave keyboard focus alone and produce no DOM events or network requests. Use an explicit submit-button click, or use the existing Eco `type --submit` behavior where implicit submission applies. Contenteditable, `focus`, and `double_click` require Full Chromium. Other Eco engines and the simulated browser report unsupported-action errors for these six actions.
 
 For native controls under `disabled`, `inert` or `aria-disabled`, editing, clicking, selecting and uploading report `TARGET_NOT_ACTIONABLE`. The driver checks the target before reading a file or submitting the form. Text edits on read-only controls return an error.
+
+Static HTML has no rendered viewport. Native HTTP Eco rejects `hover`, `scroll` and keys other than `Enter` or its alias `Return`. Earlier versions accepted some of these actions without an effect. Use Full Chromium when your workflow depends on layout, pointer events or keyboard focus.
 
 ## MCP and SDKs
 
