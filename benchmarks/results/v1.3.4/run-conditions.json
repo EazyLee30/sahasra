@@ -1,0 +1,1251 @@
+{
+  "sampling": "Host one-minute load average from os.getloadavg()[0], sampled at start, every ten seconds and at exit. Elapsed seconds use a monotonic clock. Additional runs include only the timing rows and their run metadata.",
+  "runs": [
+    {
+      "name": "single-block A",
+      "harnessCommit": "2330349c0d00ca5ff5132ae32dfee19bfc3f23e1",
+      "loadConditions": {
+        "summary": {
+          "seconds": 247,
+          "samples": 26,
+          "median_load_1m": 16.18,
+          "range_load_1m": [
+            11.68,
+            21.32
+          ]
+        },
+        "samples": [
+          {
+            "elapsed_s": 0,
+            "load_1m": 16.16
+          },
+          {
+            "elapsed_s": 10,
+            "load_1m": 15.97
+          },
+          {
+            "elapsed_s": 20,
+            "load_1m": 16.07
+          },
+          {
+            "elapsed_s": 30,
+            "load_1m": 16.19
+          },
+          {
+            "elapsed_s": 40,
+            "load_1m": 17.55
+          },
+          {
+            "elapsed_s": 50,
+            "load_1m": 15.83
+          },
+          {
+            "elapsed_s": 60,
+            "load_1m": 16.11
+          },
+          {
+            "elapsed_s": 70,
+            "load_1m": 15.68
+          },
+          {
+            "elapsed_s": 80,
+            "load_1m": 14.67
+          },
+          {
+            "elapsed_s": 90,
+            "load_1m": 13.87
+          },
+          {
+            "elapsed_s": 100,
+            "load_1m": 12.97
+          },
+          {
+            "elapsed_s": 110,
+            "load_1m": 11.68
+          },
+          {
+            "elapsed_s": 120,
+            "load_1m": 14.77
+          },
+          {
+            "elapsed_s": 130.1,
+            "load_1m": 15.51
+          },
+          {
+            "elapsed_s": 140.1,
+            "load_1m": 18.36
+          },
+          {
+            "elapsed_s": 150.1,
+            "load_1m": 19.07
+          },
+          {
+            "elapsed_s": 160.1,
+            "load_1m": 21.09
+          },
+          {
+            "elapsed_s": 170.1,
+            "load_1m": 21.28
+          },
+          {
+            "elapsed_s": 180.1,
+            "load_1m": 21.32
+          },
+          {
+            "elapsed_s": 190.1,
+            "load_1m": 20.82
+          },
+          {
+            "elapsed_s": 200.1,
+            "load_1m": 20.18
+          },
+          {
+            "elapsed_s": 210.2,
+            "load_1m": 18.63
+          },
+          {
+            "elapsed_s": 220.2,
+            "load_1m": 17.76
+          },
+          {
+            "elapsed_s": 230.2,
+            "load_1m": 15.81
+          },
+          {
+            "elapsed_s": 240.2,
+            "load_1m": 18.87
+          },
+          {
+            "elapsed_s": 247,
+            "load_1m": 20.87
+          }
+        ]
+      },
+      "metadata": {
+        "timestamp": "2026-12-12T11:50:32.380Z",
+        "gitSha": "b5ce5b45ace6",
+        "gitDirty": false,
+        "os": "darwin arm64 (27.0.0)",
+        "cpuModel": "Apple M5",
+        "cpuCores": 10,
+        "totalMemoryGb": 24,
+        "bunVersion": "1.3.11",
+        "viewport": "1280x713",
+        "suites": [
+          "B1",
+          "B2",
+          "B3",
+          "B4",
+          "B5"
+        ],
+        "tokenizer": "o200k_base",
+        "tokenizerLabel": "tiktoken / o200k_base (encode_ordinary)",
+        "warmup": 1,
+        "rounds": 7,
+        "versions": {
+          "chrome": "Google Chrome 159.0.8154.58",
+          "sahasra": "sahasra 1.3.4",
+          "sahasrad": "sahasrad 1.3.4",
+          "playwrightMcp": "Version 0.0.87",
+          "chromeDevtoolsMcp": "1.16.0",
+          "agentBrowser": "agent-browser 0.45.0",
+          "cuaDriver": "cua-driver 0.70.0"
+        }
+      },
+      "b2ColdStart": [
+        {
+          "contender": "Sahasra `eco` (pure-Rust HTTP/AXTree)",
+          "scope": "Warm daemon -> cold Eco Hand + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 5.6,
+            "max": 20.1,
+            "mean": 10.342857142857143,
+            "p50": 9.6,
+            "p95": 17.069999999999993,
+            "p99": 19.493999999999996,
+            "stddev": 4.222679292601235
+          },
+          "samplesMs": [
+            20.1,
+            9.9,
+            8.9,
+            9.6,
+            8.3,
+            5.6,
+            10
+          ],
+          "note": "Zero Chromium subprocess; deterministic HTML->AXTree extraction (static/SSR pages)"
+        },
+        {
+          "contender": "Sahasra `full` (warm daemon -> cold Chromium)",
+          "scope": "Warm daemon -> cold Chromium Hand + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1071.4,
+            "max": 1400.2,
+            "mean": 1202.2428571428572,
+            "p50": 1187.5,
+            "p95": 1361.05,
+            "p99": 1392.37,
+            "stddev": 103.25166006472946
+          },
+          "samplesMs": [
+            1173,
+            1222.5,
+            1091.4,
+            1071.4,
+            1269.7,
+            1187.5,
+            1400.2
+          ],
+          "note": "Standard daemonized Sahasra workflow; spawns fresh headless Chrome per cold pool"
+        },
+        {
+          "contender": "Sahasra `full` (cold daemon + MCP + Chrome)",
+          "scope": "Cold sahasrad + MCP init + cold Chrome + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 933.5,
+            "max": 1579.2,
+            "mean": 1206.6000000000001,
+            "p50": 1169.2,
+            "p95": 1536.03,
+            "p99": 1570.566,
+            "stddev": 210.32703786518474
+          },
+          "samplesMs": [
+            1435.3,
+            1036.3,
+            1090.3,
+            933.5,
+            1202.4,
+            1579.2,
+            1169.2
+          ],
+          "note": "Worst-case cold boot from zero running processes (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Playwright MCP (`@playwright/mcp`)",
+          "scope": "Cold MCP + Chrome -> navigate (snapshot requested only if missing)",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1029.4,
+            "max": 2538,
+            "mean": 1649.185714285714,
+            "p50": 1650,
+            "p95": 2453.16,
+            "p99": 2521.0319999999997,
+            "stddev": 552.323798479974
+          },
+          "samplesMs": [
+            2255.2,
+            1040.2,
+            1822,
+            2538,
+            1209.5,
+            1029.4,
+            1650
+          ],
+          "note": "Uses cached local binary directly (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+          "scope": "Cold MCP + Chrome -> new_page + take_snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1051,
+            "max": 2338.2,
+            "mean": 1478.7428571428572,
+            "p50": 1291,
+            "p95": 2142.5099999999993,
+            "p99": 2299.0619999999994,
+            "stddev": 423.1554083216197
+          },
+          "samplesMs": [
+            2338.2,
+            1093.9,
+            1051,
+            1218.3,
+            1685.9,
+            1672.9,
+            1291
+          ],
+          "note": "Uses cached local binary directly (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Vercel `agent-browser`",
+          "scope": "Cold session + Chrome -> open + snapshot -c",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 2478.5,
+            "max": 4345,
+            "mean": 3487.057142857143,
+            "p50": 3546.2,
+            "p95": 4331.65,
+            "p99": 4342.33,
+            "stddev": 642.4690517441129
+          },
+          "samplesMs": [
+            2956.7,
+            4345,
+            2478.5,
+            4300.5,
+            3683.9,
+            3098.6,
+            3546.2
+          ],
+          "note": "Native Rust CLI + headless Chrome daemon spawned on first open (timer stops before close)"
+        },
+        {
+          "contender": "Chrome DevTools MCP (PNG capture)",
+          "scope": "Cold Chrome -> new_page + take_screenshot (PNG)",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1746.1,
+            "max": 9281.2,
+            "mean": 3429,
+            "p50": 2418.3,
+            "p95": 7530.789999999996,
+            "p99": 8931.117999999999,
+            "stddev": 2465.9958834399663
+          },
+          "samplesMs": [
+            1746.1,
+            1952.4,
+            3227.8,
+            9281.2,
+            3446.5,
+            2418.3,
+            1930.7
+          ],
+          "note": "Measures real browser PNG capture only; excludes vision-model inference latency and teardown"
+        }
+      ],
+      "b4InteractionLatency": [
+        {
+          "contender": "Sahasra `full` (`hand_batch` 1-RTT + text diff)",
+          "flow": "hand_batch([fill, click], return_diff=true, include_text=true)",
+          "roundTrips": 1,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 17.3,
+            "max": 126.2,
+            "mean": 36.771428571428565,
+            "p50": 21.9,
+            "p95": 96.61999999999992,
+            "p99": 120.28399999999993,
+            "stddev": 36.650617390462074
+          },
+          "samplesMs": [
+            20.3,
+            24.9,
+            17.3,
+            19.2,
+            21.9,
+            27.6,
+            126.2
+          ],
+          "note": "Single MCP round-trip verifying `Live events: 1` directly inside the compact diff response"
+        },
+        {
+          "contender": "Sahasra `full` (2-RTT batch + text diff)",
+          "flow": "hand_batch([fill, click]) + hand_snapshot(diff, include_text)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 16.5,
+            "max": 27.4,
+            "mean": 20.428571428571427,
+            "p50": 18.5,
+            "p95": 26.619999999999997,
+            "p99": 27.243999999999996,
+            "stddev": 4.077013713041266
+          },
+          "samplesMs": [
+            22.2,
+            18.5,
+            16.9,
+            16.7,
+            16.5,
+            24.8,
+            27.4
+          ],
+          "note": "Verifies `Live events: 1` directly inside the timed snapshot diff response"
+        },
+        {
+          "contender": "Sahasra `full` (3-RTT step-by-step)",
+          "flow": "hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)",
+          "roundTrips": 3,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 17.6,
+            "max": 30.2,
+            "mean": 23.01428571428571,
+            "p50": 23,
+            "p95": 28.789999999999996,
+            "p99": 29.917999999999996,
+            "stddev": 3.882351486048692
+          },
+          "samplesMs": [
+            30.2,
+            21.1,
+            17.6,
+            23,
+            19.4,
+            24.3,
+            25.5
+          ],
+          "note": "Unbatched sequential MCP calls for apples-to-apples multi-RTT comparison"
+        },
+        {
+          "contender": "Playwright MCP (`@playwright/mcp`)",
+          "flow": "browser_type + browser_click (auto snapshot)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 569.8,
+            "max": 586.6,
+            "mean": 576.7,
+            "p50": 576.1,
+            "p95": 584.53,
+            "p99": 586.186,
+            "stddev": 5.244861430826524
+          },
+          "samplesMs": [
+            576.1,
+            586.6,
+            572.5,
+            569.8,
+            573,
+            579.2,
+            579.7
+          ],
+          "note": "Default Playwright action waits and automatic snapshots"
+        },
+        {
+          "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+          "flow": "fill + click(includeSnapshot=true)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 473.6,
+            "max": 518.5,
+            "mean": 494.7714285714286,
+            "p50": 496.8,
+            "p95": 512.98,
+            "p99": 517.396,
+            "stddev": 12.958142976050041
+          },
+          "samplesMs": [
+            496.8,
+            483.5,
+            496.8,
+            500.1,
+            518.5,
+            494.1,
+            473.6
+          ],
+          "note": "Returns inline full a11y snapshot directly from click tool"
+        },
+        {
+          "contender": "Vercel `agent-browser`",
+          "flow": "CLI fill + CLI click + CLI snapshot -c --delta",
+          "roundTrips": 3,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 29.8,
+            "max": 44.2,
+            "mean": 38.714285714285715,
+            "p50": 39.1,
+            "p95": 43.54,
+            "p99": 44.068,
+            "stddev": 4.344924320047332
+          },
+          "samplesMs": [
+            29.8,
+            36.1,
+            44.2,
+            40.9,
+            42,
+            39.1,
+            38.9
+          ],
+          "note": "Includes 3 native CLI process spawns communicating with the warm session daemon"
+        }
+      ]
+    },
+    {
+      "name": "single-block B",
+      "harnessCommit": "eb44c78fa03ec8c86ec35e28c29c40fcaacc6e86",
+      "loadConditions": {
+        "summary": {
+          "seconds": 259.7,
+          "samples": 27,
+          "median_load_1m": 19.6,
+          "range_load_1m": [
+            12.84,
+            23.46
+          ]
+        },
+        "samples": [
+          {
+            "elapsed_s": 0,
+            "load_1m": 14.7
+          },
+          {
+            "elapsed_s": 10,
+            "load_1m": 14.08
+          },
+          {
+            "elapsed_s": 20,
+            "load_1m": 12.84
+          },
+          {
+            "elapsed_s": 30,
+            "load_1m": 14.32
+          },
+          {
+            "elapsed_s": 40,
+            "load_1m": 20.21
+          },
+          {
+            "elapsed_s": 50,
+            "load_1m": 21.56
+          },
+          {
+            "elapsed_s": 60,
+            "load_1m": 21.39
+          },
+          {
+            "elapsed_s": 70,
+            "load_1m": 19.89
+          },
+          {
+            "elapsed_s": 80,
+            "load_1m": 18.62
+          },
+          {
+            "elapsed_s": 90,
+            "load_1m": 19.17
+          },
+          {
+            "elapsed_s": 100,
+            "load_1m": 19.35
+          },
+          {
+            "elapsed_s": 110,
+            "load_1m": 18.38
+          },
+          {
+            "elapsed_s": 120.1,
+            "load_1m": 22.94
+          },
+          {
+            "elapsed_s": 130.1,
+            "load_1m": 22.69
+          },
+          {
+            "elapsed_s": 140.1,
+            "load_1m": 21.91
+          },
+          {
+            "elapsed_s": 150.1,
+            "load_1m": 20.62
+          },
+          {
+            "elapsed_s": 160.1,
+            "load_1m": 20
+          },
+          {
+            "elapsed_s": 170.1,
+            "load_1m": 18.11
+          },
+          {
+            "elapsed_s": 180.1,
+            "load_1m": 23.46
+          },
+          {
+            "elapsed_s": 190.1,
+            "load_1m": 20.17
+          },
+          {
+            "elapsed_s": 200.1,
+            "load_1m": 19.6
+          },
+          {
+            "elapsed_s": 210.1,
+            "load_1m": 20.65
+          },
+          {
+            "elapsed_s": 220.1,
+            "load_1m": 20.03
+          },
+          {
+            "elapsed_s": 230.2,
+            "load_1m": 19.21
+          },
+          {
+            "elapsed_s": 240.2,
+            "load_1m": 16.48
+          },
+          {
+            "elapsed_s": 250.2,
+            "load_1m": 14.42
+          },
+          {
+            "elapsed_s": 259.7,
+            "load_1m": 18.53
+          }
+        ]
+      },
+      "metadata": {
+        "timestamp": "2026-12-12T12:04:51.207Z",
+        "gitSha": "b5ce5b45ace6",
+        "gitDirty": false,
+        "os": "darwin arm64 (27.0.0)",
+        "cpuModel": "Apple M5",
+        "cpuCores": 10,
+        "totalMemoryGb": 24,
+        "bunVersion": "1.3.11",
+        "viewport": "1280x713",
+        "suites": [
+          "B1",
+          "B2",
+          "B3",
+          "B4",
+          "B5"
+        ],
+        "tokenizer": "o200k_base",
+        "tokenizerLabel": "tiktoken / o200k_base (encode_ordinary)",
+        "warmup": 1,
+        "rounds": 7,
+        "versions": {
+          "chrome": "Google Chrome 159.0.8154.58",
+          "sahasra": "sahasra 1.3.4",
+          "sahasrad": "sahasrad 1.3.4",
+          "playwrightMcp": "Version 0.0.87",
+          "chromeDevtoolsMcp": "1.16.0",
+          "agentBrowser": "agent-browser 0.45.0",
+          "cuaDriver": "cua-driver 0.70.0"
+        }
+      },
+      "b2ColdStart": [
+        {
+          "contender": "Sahasra `eco` (pure-Rust HTTP/AXTree)",
+          "scope": "Warm daemon -> cold Eco Hand + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 3.2,
+            "max": 5,
+            "mean": 4.071428571428571,
+            "p50": 3.8,
+            "p95": 4.91,
+            "p99": 4.982,
+            "stddev": 0.634066886319204
+          },
+          "samplesMs": [
+            3.8,
+            3.2,
+            3.6,
+            5,
+            4.6,
+            3.6,
+            4.7
+          ],
+          "note": "Zero Chromium subprocess; deterministic HTML->AXTree extraction (static/SSR pages)"
+        },
+        {
+          "contender": "Sahasra `full` (warm daemon -> cold Chromium)",
+          "scope": "Warm daemon -> cold Chromium Hand + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 681.3,
+            "max": 1866.7,
+            "mean": 1081.0857142857142,
+            "p50": 1005.6,
+            "p95": 1685.6499999999996,
+            "p99": 1830.4899999999998,
+            "stddev": 369.6876033648311
+          },
+          "samplesMs": [
+            681.3,
+            743.5,
+            917.5,
+            1263.2,
+            1089.8,
+            1005.6,
+            1866.7
+          ],
+          "note": "Standard daemonized Sahasra workflow; spawns fresh headless Chrome per cold pool"
+        },
+        {
+          "contender": "Sahasra `full` (cold daemon + MCP + Chrome)",
+          "scope": "Cold sahasrad + MCP init + cold Chrome + /docs snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1551.1,
+            "max": 2997.5,
+            "mean": 2036.4285714285713,
+            "p50": 2008.1,
+            "p95": 2740.609999999999,
+            "p99": 2946.1219999999994,
+            "stddev": 447.12616217121445
+          },
+          "samplesMs": [
+            2008.1,
+            1551.1,
+            2054.9,
+            2141.2,
+            1570.4,
+            1931.8,
+            2997.5
+          ],
+          "note": "Worst-case cold boot from zero running processes (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Playwright MCP (`@playwright/mcp`)",
+          "scope": "Cold MCP + Chrome -> navigate (snapshot requested only if missing)",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1129.5,
+            "max": 2432.1,
+            "mean": 1462.2714285714287,
+            "p50": 1257.7,
+            "p95": 2194.0499999999993,
+            "p99": 2384.49,
+            "stddev": 424.0172695751426
+          },
+          "samplesMs": [
+            1257.7,
+            1188,
+            1255.6,
+            1129.5,
+            1334.4,
+            1638.6,
+            2432.1
+          ],
+          "note": "Uses cached local binary directly (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+          "scope": "Cold MCP + Chrome -> new_page + take_snapshot",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1926.4,
+            "max": 3524.8,
+            "mean": 2717.457142857143,
+            "p50": 2522.1,
+            "p95": 3463.18,
+            "p99": 3512.476,
+            "stddev": 543.5435292258251
+          },
+          "samplesMs": [
+            1926.4,
+            2377.5,
+            3524.8,
+            3319.4,
+            2522.1,
+            2307.9,
+            3044.1
+          ],
+          "note": "Uses cached local binary directly (timer stops at first snapshot, before teardown)"
+        },
+        {
+          "contender": "Vercel `agent-browser`",
+          "scope": "Cold session + Chrome -> open + snapshot -c",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 2467,
+            "max": 5354.2,
+            "mean": 3436.871428571428,
+            "p50": 3156.3,
+            "p95": 4935.579999999999,
+            "p99": 5270.475999999999,
+            "stddev": 913.3005696988504
+          },
+          "samplesMs": [
+            3156.3,
+            2789.9,
+            3556.8,
+            5354.2,
+            3958.8,
+            2775.1,
+            2467
+          ],
+          "note": "Native Rust CLI + headless Chrome daemon spawned on first open (timer stops before close)"
+        },
+        {
+          "contender": "Chrome DevTools MCP (PNG capture)",
+          "scope": "Cold Chrome -> new_page + take_screenshot (PNG)",
+          "status": "OK",
+          "summaryMs": {
+            "count": 7,
+            "min": 1166.1,
+            "max": 4047,
+            "mean": 1999.4428571428573,
+            "p50": 1821.6,
+            "p95": 3448.2299999999987,
+            "p99": 3927.245999999999,
+            "stddev": 879.6428574908648
+          },
+          "samplesMs": [
+            1821.6,
+            1433.7,
+            1599.2,
+            2051.1,
+            1877.4,
+            1166.1,
+            4047
+          ],
+          "note": "Measures real browser PNG capture only; excludes vision-model inference latency and teardown"
+        }
+      ],
+      "b4InteractionLatency": [
+        {
+          "contender": "Sahasra `full` (`hand_batch` 1-RTT + text diff)",
+          "flow": "hand_batch([fill, click], return_diff=true, include_text=true)",
+          "roundTrips": 1,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 16,
+            "max": 25.5,
+            "mean": 18.32857142857143,
+            "p50": 17.2,
+            "p95": 23.459999999999994,
+            "p99": 25.092,
+            "stddev": 3.0339574748476075
+          },
+          "samplesMs": [
+            17.6,
+            25.5,
+            16.7,
+            18.7,
+            17.2,
+            16,
+            16.6
+          ],
+          "note": "Single MCP round-trip verifying `Live events: 1` directly inside the compact diff response"
+        },
+        {
+          "contender": "Sahasra `full` (2-RTT batch + text diff)",
+          "flow": "hand_batch([fill, click]) + hand_snapshot(diff, include_text)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 17.3,
+            "max": 26,
+            "mean": 20.314285714285713,
+            "p50": 18.9,
+            "p95": 25.459999999999997,
+            "p99": 25.892,
+            "stddev": 3.108710606128055
+          },
+          "samplesMs": [
+            18.6,
+            24.2,
+            19,
+            26,
+            18.2,
+            18.9,
+            17.3
+          ],
+          "note": "Verifies `Live events: 1` directly inside the timed snapshot diff response"
+        },
+        {
+          "contender": "Sahasra `full` (3-RTT step-by-step)",
+          "flow": "hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)",
+          "roundTrips": 3,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 17.2,
+            "max": 27.2,
+            "mean": 21.91428571428571,
+            "p50": 21.4,
+            "p95": 26.209999999999997,
+            "p99": 27.002,
+            "stddev": 3.000204074691573
+          },
+          "samplesMs": [
+            23.9,
+            21.1,
+            27.2,
+            23.2,
+            17.2,
+            19.4,
+            21.4
+          ],
+          "note": "Unbatched sequential MCP calls for apples-to-apples multi-RTT comparison"
+        },
+        {
+          "contender": "Playwright MCP (`@playwright/mcp`)",
+          "flow": "browser_type + browser_click (auto snapshot)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 559.8,
+            "max": 598.5,
+            "mean": 574.9285714285714,
+            "p50": 571.3,
+            "p95": 594.5699999999999,
+            "p99": 597.7139999999999,
+            "stddev": 12.145041820279033
+          },
+          "samplesMs": [
+            566.4,
+            567.7,
+            575.4,
+            585.4,
+            571.3,
+            559.8,
+            598.5
+          ],
+          "note": "Default Playwright action waits and automatic snapshots"
+        },
+        {
+          "contender": "Chrome DevTools MCP (`chrome-devtools-mcp`)",
+          "flow": "fill + click(includeSnapshot=true)",
+          "roundTrips": 2,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 483.9,
+            "max": 530.5,
+            "mean": 502.4571428571429,
+            "p50": 500.8,
+            "p95": 524.89,
+            "p99": 529.378,
+            "stddev": 13.897261512651351
+          },
+          "samplesMs": [
+            500.8,
+            511.8,
+            494.1,
+            501.4,
+            483.9,
+            494.7,
+            530.5
+          ],
+          "note": "Returns inline full a11y snapshot directly from click tool"
+        },
+        {
+          "contender": "Vercel `agent-browser`",
+          "flow": "CLI fill + CLI click + CLI snapshot -c --delta",
+          "roundTrips": 3,
+          "status": "OK",
+          "verifiedMutation": true,
+          "summaryMs": {
+            "count": 7,
+            "min": 83.7,
+            "max": 129.9,
+            "mean": 104.04285714285716,
+            "p50": 103.6,
+            "p95": 129.87,
+            "p99": 129.894,
+            "stddev": 18.684207016534977
+          },
+          "samplesMs": [
+            84.3,
+            87.4,
+            103.6,
+            109.6,
+            129.9,
+            83.7,
+            129.8
+          ],
+          "note": "Includes 3 native CLI process spawns communicating with the warm session daemon"
+        }
+      ]
+    },
+    {
+      "name": "four blocks",
+      "harnessCommit": "0946767fcf531661178cc504bb7b1e0cc76b6c06",
+      "loadConditions": {
+        "summary": {
+          "seconds": 438.6,
+          "samples": 45,
+          "median_load_1m": 20.3,
+          "range_load_1m": [
+            15.86,
+            36.92
+          ]
+        },
+        "samples": [
+          {
+            "elapsed_s": 0,
+            "load_1m": 15.98
+          },
+          {
+            "elapsed_s": 10,
+            "load_1m": 15.86
+          },
+          {
+            "elapsed_s": 20,
+            "load_1m": 17.9
+          },
+          {
+            "elapsed_s": 30,
+            "load_1m": 16.63
+          },
+          {
+            "elapsed_s": 40,
+            "load_1m": 19.66
+          },
+          {
+            "elapsed_s": 50,
+            "load_1m": 18.75
+          },
+          {
+            "elapsed_s": 60,
+            "load_1m": 19.41
+          },
+          {
+            "elapsed_s": 70,
+            "load_1m": 19.13
+          },
+          {
+            "elapsed_s": 80.1,
+            "load_1m": 18.74
+          },
+          {
+            "elapsed_s": 90.1,
+            "load_1m": 22.09
+          },
+          {
+            "elapsed_s": 100.1,
+            "load_1m": 20.97
+          },
+          {
+            "elapsed_s": 110.1,
+            "load_1m": 20.37
+          },
+          {
+            "elapsed_s": 120.1,
+            "load_1m": 20.46
+          },
+          {
+            "elapsed_s": 130.1,
+            "load_1m": 19.74
+          },
+          {
+            "elapsed_s": 140.1,
+            "load_1m": 19.72
+          },
+          {
+            "elapsed_s": 150.1,
+            "load_1m": 19.05
+          },
+          {
+            "elapsed_s": 160.1,
+            "load_1m": 18.82
+          },
+          {
+            "elapsed_s": 170.1,
+            "load_1m": 19.57
+          },
+          {
+            "elapsed_s": 180.1,
+            "load_1m": 18.37
+          },
+          {
+            "elapsed_s": 190.1,
+            "load_1m": 20.72
+          },
+          {
+            "elapsed_s": 200.1,
+            "load_1m": 19.35
+          },
+          {
+            "elapsed_s": 210.1,
+            "load_1m": 19.9
+          },
+          {
+            "elapsed_s": 220.1,
+            "load_1m": 18.88
+          },
+          {
+            "elapsed_s": 230.1,
+            "load_1m": 17.37
+          },
+          {
+            "elapsed_s": 240.1,
+            "load_1m": 17.11
+          },
+          {
+            "elapsed_s": 250.1,
+            "load_1m": 17.95
+          },
+          {
+            "elapsed_s": 260.1,
+            "load_1m": 18.35
+          },
+          {
+            "elapsed_s": 270.1,
+            "load_1m": 20.3
+          },
+          {
+            "elapsed_s": 280.2,
+            "load_1m": 23.43
+          },
+          {
+            "elapsed_s": 290.2,
+            "load_1m": 24.65
+          },
+          {
+            "elapsed_s": 300.2,
+            "load_1m": 27.98
+          },
+          {
+            "elapsed_s": 310.2,
+            "load_1m": 26.19
+          },
+          {
+            "elapsed_s": 320.2,
+            "load_1m": 26.14
+          },
+          {
+            "elapsed_s": 330.2,
+            "load_1m": 29.6
+          },
+          {
+            "elapsed_s": 340.2,
+            "load_1m": 30.88
+          },
+          {
+            "elapsed_s": 350.2,
+            "load_1m": 31.05
+          },
+          {
+            "elapsed_s": 360.2,
+            "load_1m": 30.54
+          },
+          {
+            "elapsed_s": 370.2,
+            "load_1m": 31.65
+          },
+          {
+            "elapsed_s": 380.2,
+            "load_1m": 34.29
+          },
+          {
+            "elapsed_s": 390.2,
+            "load_1m": 36.92
+          },
+          {
+            "elapsed_s": 400.2,
+            "load_1m": 35.23
+          },
+          {
+            "elapsed_s": 410.3,
+            "load_1m": 32.53
+          },
+          {
+            "elapsed_s": 420.3,
+            "load_1m": 32.78
+          },
+          {
+            "elapsed_s": 430.3,
+            "load_1m": 31.19
+          },
+          {
+            "elapsed_s": 438.6,
+            "load_1m": 29.49
+          }
+        ]
+      },
+      "report": "head-to-head.json"
+    },
+    {
+      "name": "live daemon gates",
+      "harnessCommit": "eb44c78fa03ec8c86ec35e28c29c40fcaacc6e86",
+      "loadConditions": {
+        "summary": {
+          "seconds": 85.5,
+          "samples": 10,
+          "median_load_1m": 18.39,
+          "range_load_1m": [
+            14.94,
+            21.51
+          ]
+        },
+        "samples": [
+          {
+            "elapsed_s": 0,
+            "load_1m": 21.51
+          },
+          {
+            "elapsed_s": 10,
+            "load_1m": 19.26
+          },
+          {
+            "elapsed_s": 20,
+            "load_1m": 19.96
+          },
+          {
+            "elapsed_s": 30.1,
+            "load_1m": 19.88
+          },
+          {
+            "elapsed_s": 40.1,
+            "load_1m": 18.03
+          },
+          {
+            "elapsed_s": 50.1,
+            "load_1m": 18.75
+          },
+          {
+            "elapsed_s": 60.1,
+            "load_1m": 17.58
+          },
+          {
+            "elapsed_s": 70.1,
+            "load_1m": 16.71
+          },
+          {
+            "elapsed_s": 80.1,
+            "load_1m": 15.72
+          },
+          {
+            "elapsed_s": 85.5,
+            "load_1m": 14.94
+          }
+        ]
+      },
+      "report": "live-gates.json"
+    }
+  ]
+}
