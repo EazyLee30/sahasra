@@ -448,7 +448,7 @@ pub struct HandMigrateArgs {
     #[arg(long, value_enum, value_name = "MODE")]
     pub to: CliEngineMode,
 
-    /// Optional target browser engine driver (`chromium`, `obscura`, `moli`, `lightpanda`, `camoufox`).
+    /// Optional target browser engine driver (`chromium`, `native_http_eco`, `obscura`, `moli`, `lightpanda`, `camoufox`).
     #[arg(long, value_name = "ENGINE")]
     pub engine: Option<String>,
 
@@ -509,6 +509,10 @@ pub struct HandCreateArgs {
     /// Browser engine mode (`full` Chromium CDP or `eco` built-in Rust HTTP / external Eco CDP engine).
     #[arg(long, value_enum, default_value_t = CliEngineMode::Full)]
     pub engine: CliEngineMode,
+
+    /// Explicit browser driver. The daemon selects a driver when omitted.
+    #[arg(long, value_enum)]
+    pub driver: Option<CliBrowserEngine>,
 
     /// Initial observation / interaction mode.
     #[arg(long, value_enum, default_value_t = CliInteractionMode::Headless)]
@@ -1390,12 +1394,15 @@ pub enum DesktopCommand {
     },
 }
 
-/// Browser engine driver identifier accepted by `sahasra fleet add`.
+/// Browser engine driver identifier accepted by `sahasra hand create` and `sahasra fleet add`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CliBrowserEngine {
     /// Full Chromium engine controlled via CDP.
     #[default]
     Chromium,
+    /// Built-in native HTTP/HTML Eco engine without JavaScript.
+    #[value(name = "native_http_eco")]
+    NativeHttpEco,
     /// Lightweight Rust-based Obscura headless engine.
     Obscura,
     /// Lightweight Rust structure-first Moli headless engine.
@@ -1410,6 +1417,7 @@ impl From<CliBrowserEngine> for BrowserEngine {
     fn from(value: CliBrowserEngine) -> Self {
         match value {
             CliBrowserEngine::Chromium => Self::Chromium,
+            CliBrowserEngine::NativeHttpEco => Self::NativeHttpEco,
             CliBrowserEngine::Obscura => Self::Obscura,
             CliBrowserEngine::Moli => Self::Moli,
             CliBrowserEngine::Lightpanda => Self::Lightpanda,

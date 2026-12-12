@@ -121,6 +121,7 @@ fn eco_create_request(
         enclave: enclave.to_owned(),
         url: Some("https://docs.example.com".to_owned()),
         engine_mode: EngineMode::Eco,
+        engine: None,
         interaction_mode,
     }
 }

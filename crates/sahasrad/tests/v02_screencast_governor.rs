@@ -370,6 +370,7 @@ async fn create_hand_http(
         enclave: "default".to_owned(),
         url: url.map(ToOwned::to_owned),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, env): (StatusCode, ApiEnvelope<HandSummary>) =

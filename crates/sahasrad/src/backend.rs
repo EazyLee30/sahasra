@@ -348,6 +348,8 @@ impl Default for ResumeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeResponse {
     pub hand_id: HandId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
     pub previous_state: HandState,
     pub state: HandState,
     pub interaction_mode: InteractionMode,
@@ -757,6 +759,7 @@ struct NewHandParams {
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: BrowserEngine,
     interaction_mode: InteractionMode,
     takeover_token: Option<String>,
     pid: u32,
@@ -786,7 +789,7 @@ struct HandRecord {
 impl HandRecord {
     fn new(params: NewHandParams) -> Self {
         let now = Utc::now();
-        let engine = default_browser_engine(params.engine_mode);
+        let engine = params.engine;
         let rss_mb = estimated_ram_mb_for(params.engine_mode);
         let effective_url = params
             .url
@@ -1248,6 +1251,7 @@ struct ValidatedCreateHand {
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: BrowserEngine,
     interaction_mode: InteractionMode,
 }
 
@@ -2083,6 +2087,7 @@ impl LocalDaemonBackend {
             enclave: validated.enclave,
             url: validated.url,
             engine_mode: validated.engine_mode,
+            engine: validated.engine,
             interaction_mode: validated.interaction_mode,
             takeover_token,
             pid,
@@ -3021,6 +3026,7 @@ impl LocalDaemonBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state: HandState::Hibernated,
             state: HandState::Running,
             interaction_mode,
@@ -3151,6 +3157,7 @@ impl LocalDaemonBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state,
             state: HandState::Running,
             interaction_mode,
@@ -5869,11 +5876,21 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
         None
     };
 
+    let engine = req
+        .engine
+        .unwrap_or_else(|| default_browser_engine(req.engine_mode));
+    if !engine.supports_mode(req.engine_mode) {
+        return Err(SahasraError::InvalidConfig(format!(
+            "engine `{engine}` does not support mode `{}`",
+            req.engine_mode
+        )));
+    }
     Ok(ValidatedCreateHand {
         name: name.to_owned(),
         enclave: req.enclave,
         url,
         engine_mode: req.engine_mode,
+        engine,
         interaction_mode: req.interaction_mode,
     })
 }
@@ -6570,6 +6587,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6645,6 +6663,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6718,6 +6737,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6814,6 +6834,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6824,6 +6845,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await
@@ -6890,6 +6912,7 @@ mod tests {
                 enclave: "strict".to_owned(),
                 url: Some("https://allowed.example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6987,6 +7010,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com/app".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -7095,6 +7119,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commercial::Edition;
 use crate::config::SwarmTaskSpec;
-use crate::domain::{EngineMode, HandId, HandState, InteractionMode};
+use crate::domain::{BrowserEngine, EngineMode, HandId, HandState, InteractionMode};
 use crate::error::{ErrorCode, SahasraError};
 use crate::ext::AuditRecord;
 
@@ -89,6 +89,9 @@ pub struct CreateHandRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub engine_mode: EngineMode,
+    /// Explicit driver selection. When absent, the daemon selects a driver for the mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
     #[serde(default)]
     pub interaction_mode: InteractionMode,
 }

@@ -111,6 +111,8 @@ pub struct TakeoverAckDto {
 pub struct ResumeAckDto {
     pub daemon_connected: bool,
     pub hand_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub previous_state: String,
     pub state: String,
     pub url: String,
@@ -423,6 +425,7 @@ fn create_hand_with_client(
     enclave: Option<String>,
     url: Option<String>,
     engine_mode: Option<String>,
+    engine: Option<String>,
     interaction_mode: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
     let trimmed_name = name.trim();
@@ -452,6 +455,9 @@ fn create_hand_with_client(
             "engine_mode".to_owned(),
             Value::String(clean_engine.to_owned()),
         );
+    }
+    if let Some(driver) = engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("engine".to_owned(), Value::String(driver.to_owned()));
     }
     if let Some(clean_interaction) = interaction_mode
         .as_deref()
@@ -576,6 +582,7 @@ fn resume_hand_with_client(
         Ok(raw) => Ok(ResumeAckDto {
             daemon_connected: true,
             hand_id: value_as_nonempty_str(raw.get("hand_id")).unwrap_or(valid_id),
+            engine: value_as_nonempty_str(raw.get("engine")),
             previous_state: value_as_nonempty_str(raw.get("previous_state"))
                 .unwrap_or_else(|| "Paused".to_owned()),
             state: value_as_nonempty_str(raw.get("state")).unwrap_or_else(|| "Running".to_owned()),
@@ -591,6 +598,7 @@ fn resume_hand_with_client(
         Err(err) if is_unreachable(&err) => Ok(ResumeAckDto {
             daemon_connected: false,
             hand_id: valid_id,
+            engine: None,
             previous_state: "Paused".to_owned(),
             state: "Running".to_owned(),
             url: "about:blank".to_owned(),
@@ -1672,6 +1680,7 @@ fn create_hand(
     enclave: Option<String>,
     url: Option<String>,
     engine_mode: Option<String>,
+    engine: Option<String>,
     interaction_mode: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
     create_hand_with_client(
@@ -1680,6 +1689,7 @@ fn create_hand(
         enclave,
         url,
         engine_mode,
+        engine,
         interaction_mode,
     )
 }
@@ -2295,7 +2305,8 @@ mod tests {
             "worker-1".to_owned(),
             Some("research".to_owned()),
             Some("https://example.com".to_owned()),
-            Some("full".to_owned()),
+            Some("eco".to_owned()),
+            Some("native_http_eco".to_owned()),
             Some("observe".to_owned()),
         )
         .unwrap();
@@ -2305,7 +2316,8 @@ mod tests {
         assert_eq!(parsed_body["name"], "worker-1");
         assert_eq!(parsed_body["enclave"], "research");
         assert_eq!(parsed_body["url"], "https://example.com");
-        assert_eq!(parsed_body["engine_mode"], "full");
+        assert_eq!(parsed_body["engine_mode"], "eco");
+        assert_eq!(parsed_body["engine"], "native_http_eco");
         assert_eq!(parsed_body["interaction_mode"], "observe");
         assert!(res.daemon_connected);
         assert!(res.ok);

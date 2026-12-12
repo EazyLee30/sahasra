@@ -36,8 +36,9 @@ use sahasra_core::{
     LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkLogResponse, NetworkQuery,
     NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PdfExportRequest,
     PdfExportResponse, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
-    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
+    RoutingMode, SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    validate_enclave_name,
 };
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
@@ -46,7 +47,7 @@ use sahasra_proto::{
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
-    ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, EngineMatrixReport,
+    ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, DiscoverySource, EngineMatrixReport,
     EvictionCandidate, ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher,
     RamGovernor, SysinfoMemorySampler, TokioProcessLauncher, discover_chromium,
     discover_eco_binary, discover_eco_binary_with,
@@ -389,7 +390,7 @@ impl LiveBrowserRuntime {
     const fn engine(&self) -> BrowserEngine {
         match self {
             Self::Chromium { .. } | Self::PooledChromium { .. } => BrowserEngine::Chromium,
-            Self::NativeEco { .. } => BrowserEngine::Obscura,
+            Self::NativeEco { .. } => BrowserEngine::NativeHttpEco,
             Self::ExternalEco { engine, .. } => *engine,
             #[cfg(test)]
             Self::Stub { .. } => BrowserEngine::Chromium,
@@ -503,7 +504,7 @@ impl fmt::Debug for LiveBrowserRuntime {
                 .finish_non_exhaustive(),
             Self::NativeEco { .. } => f
                 .debug_struct("LiveBrowserRuntime::NativeEco")
-                .field("engine", &BrowserEngine::Obscura)
+                .field("engine", &BrowserEngine::NativeHttpEco)
                 .finish_non_exhaustive(),
             Self::ExternalEco {
                 engine,
@@ -576,11 +577,24 @@ struct LiveStore {
     enclave_cookies: BTreeMap<String, Vec<CookieRecord>>,
 }
 
+enum LiveBrowserTarget {
+    Chromium,
+    NativeEco,
+    ExternalEco(BrowserEngine, PathBuf),
+}
+
+const EXTERNAL_ECO_ENGINES: [BrowserEngine; 3] = [
+    BrowserEngine::Obscura,
+    BrowserEngine::Moli,
+    BrowserEngine::Lightpanda,
+];
+
 struct ValidatedCreateHand {
     name: String,
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: Option<BrowserEngine>,
     interaction_mode: InteractionMode,
 }
 
@@ -2188,20 +2202,23 @@ impl LiveChromiumBackend {
         validated: &ValidatedCreateHand,
         spawn_guard: &mut InFlightSpawnGuard,
     ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
-        if validated.engine_mode == EngineMode::Eco {
-            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
-            let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
-                .then_some(enclave_cfg.engine.driver);
-            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, false) {
+        let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
+        let url = validated.url.as_deref();
+        match self.resolve_live_browser_target(
+            validated.engine_mode,
+            validated.engine,
+            &enclave_cfg,
+            url,
+        )? {
+            LiveBrowserTarget::Chromium => {}
+            LiveBrowserTarget::NativeEco => {
+                return launch_initial_native_eco(url, &enclave_cfg).await;
+            }
+            LiveBrowserTarget::ExternalEco(engine, binary) => {
                 return self
                     .launch_initial_external_eco(hand_id, validated, engine, binary, spawn_guard)
                     .await;
             }
-        }
-
-        if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
-            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
-            return launch_initial_native_eco(validated.url.as_deref(), &enclave_cfg).await;
         }
 
         if self.probe_os_processes {
@@ -2521,6 +2538,7 @@ impl LiveChromiumBackend {
             json!({
                 "name": summary.name,
                 "engine_mode": summary.engine_mode,
+                "engine": summary.engine,
                 "interaction_mode": summary.interaction_mode,
                 "pid": pid,
                 "rss_mb": summary.rss_mb,
@@ -2534,7 +2552,8 @@ impl LiveChromiumBackend {
             enclave = %summary.enclave,
             pid,
             rss_mb = summary.rss_mb,
-            "created live Chromium hand"
+            engine = %summary.engine,
+            "created live browser hand"
         );
         Ok(())
     }
@@ -3860,35 +3879,30 @@ impl LiveChromiumBackend {
         storage: &StorageSnapshot,
         guard: &mut G,
     ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
-        if engine_mode == EngineMode::Eco && target_engine != Some(BrowserEngine::Chromium) {
-            let (preferred, strict) = if let Some(explicit) =
-                target_engine.filter(|e| e.engine_mode() == EngineMode::Eco)
-            {
-                (Some(explicit), true)
-            } else {
-                let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
-                let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
-                    .then_some(enclave_cfg.engine.driver);
-                (preferred, false)
-            };
-            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, strict) {
+        let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+        match self.resolve_live_browser_target(
+            engine_mode,
+            target_engine,
+            &enclave_cfg,
+            Some(&storage.url),
+        )? {
+            LiveBrowserTarget::Chromium => {}
+            LiveBrowserTarget::NativeEco => {
+                let driver = Arc::new(build_native_eco_driver_for_enclave(&enclave_cfg));
+                let restored = restore_storage_to_native_eco(&driver, storage).await?;
+                let rss_mb = driver
+                    .memory_rss_mb()
+                    .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+                    .max(1);
+                return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
+            }
+            LiveBrowserTarget::ExternalEco(engine, binary) => {
                 return self
                     .spawn_external_eco_with_storage(
                         hand_id, enclave, engine, binary, storage, guard,
                     )
                     .await;
             }
-        }
-
-        if should_use_native_eco(engine_mode, Some(&storage.url), target_engine) {
-            let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
-            let driver = Arc::new(build_native_eco_driver_for_enclave(&enclave_cfg));
-            let restored = restore_storage_to_native_eco(&driver, storage).await?;
-            let rss_mb = driver
-                .memory_rss_mb()
-                .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
-                .max(1);
-            return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
         }
 
         if self.probe_os_processes {
@@ -4068,16 +4082,12 @@ impl LiveChromiumBackend {
             .load_hibernated_storage(hand_id, &fallback_url, mem_checkpoint)
             .await?;
 
-        let resume_target_engine = (engine_mode == EngineMode::Eco
-            && previous_engine.engine_mode() == EngineMode::Eco)
-            .then_some(previous_engine);
-
         let (runtime, restored, rss_mb) = match self
             .spawn_runtime_with_storage(
                 hand_id,
                 &enclave_name,
                 engine_mode,
-                resume_target_engine,
+                Some(previous_engine),
                 &storage,
                 &mut spawn_guard,
             )
@@ -4206,6 +4216,7 @@ impl LiveChromiumBackend {
             &effective_url,
             json!({
                 "event": "resume",
+                "driver": summary.engine,
                 "previous_state": previous_state,
                 "state": summary.state,
                 "restored_from_checkpoint": restored_from_checkpoint,
@@ -4225,6 +4236,7 @@ impl LiveChromiumBackend {
             "ok",
             json!({
                 "previous_state": previous_state,
+                "engine": summary.engine,
                 "interaction_mode": interaction_mode,
                 "snapshot_rev": snapshot_rev,
                 "restored_from_checkpoint": restored_from_checkpoint,
@@ -4237,6 +4249,7 @@ impl LiveChromiumBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state,
             state: HandState::Running,
             interaction_mode,
@@ -4256,7 +4269,7 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         reason: Option<&str>,
     ) -> SahasraResult<(HandState, HandSummary, StorageSnapshot)> {
-        let (previous_state, enclave_name, fallback_url, snapshot_rev) = {
+        let (previous_state, enclave_name, fallback_url, snapshot_rev, engine) = {
             let meta = entry.meta.read().await;
             let from = meta.summary.state;
             let _ = from.transition_to(HandState::Hibernated)?;
@@ -4270,6 +4283,7 @@ impl LiveChromiumBackend {
                 meta.summary.enclave.clone(),
                 url,
                 meta.summary.snapshot_rev,
+                meta.summary.engine,
             )
         };
 
@@ -4287,6 +4301,7 @@ impl LiveChromiumBackend {
                 &storage,
                 json!({
                     "event": "hibernate",
+                    "driver": engine,
                     "previous_state": previous_state,
                     "state": HandState::Hibernated,
                     "reason": reason,
@@ -6025,55 +6040,63 @@ impl LiveChromiumBackend {
 
     fn resolve_external_eco_binary(
         &self,
-        preferred: Option<BrowserEngine>,
-        strict_preferred: bool,
+        engine: BrowserEngine,
     ) -> Option<(BrowserEngine, PathBuf)> {
-        const CANDIDATES: [BrowserEngine; 3] = [
-            BrowserEngine::Moli,
-            BrowserEngine::Obscura,
-            BrowserEngine::Lightpanda,
-        ];
-
         if self.is_external_eco_disabled() {
             return None;
         }
-        if let Some(eng) = preferred
-            && eng.engine_mode() != EngineMode::Eco
-        {
-            return None;
-        }
+        self.probe_external_eco_override(engine)
+            .or_else(|| self.probe_external_eco_env_or_path(engine))
+    }
 
-        if let Some(eng) = preferred {
-            if let Some(found) = self
-                .probe_external_eco_override(eng)
-                .or_else(|| self.probe_external_eco_env_or_path(eng))
+    fn resolve_live_browser_target(
+        &self,
+        mode: EngineMode,
+        explicit: Option<BrowserEngine>,
+        enclave: &EnclaveConfig,
+        url: Option<&str>,
+    ) -> SahasraResult<LiveBrowserTarget> {
+        let requested = explicit.or_else(|| {
+            (mode == EngineMode::Eco && enclave.engine.driver.engine_mode() == EngineMode::Eco)
+                .then_some(enclave.engine.driver)
+        });
+        if let Some(engine) = requested {
+            if !engine.supports_mode(mode) {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "engine `{engine}` does not support mode `{mode}`"
+                )));
+            }
+            match engine {
+                BrowserEngine::Chromium => return Ok(LiveBrowserTarget::Chromium),
+                BrowserEngine::NativeHttpEco => return native_eco_target(enclave, url),
+                BrowserEngine::Camoufox => {
+                    return Err(SahasraError::BrowserNotFound(
+                        "camoufox is unsupported by the live daemon".to_owned(),
+                    ));
+                }
+                engine => {
+                    let (_, binary) =
+                        self.resolve_external_eco_binary(engine).ok_or_else(|| {
+                            SahasraError::BrowserNotFound(format!(
+                                "requested Eco engine `{engine}` is unavailable"
+                            ))
+                        })?;
+                    return Ok(LiveBrowserTarget::ExternalEco(engine, binary));
+                }
+            }
+        }
+        if mode == EngineMode::Eco {
+            if let Some((engine, binary)) = EXTERNAL_ECO_ENGINES
+                .into_iter()
+                .find_map(|engine| self.resolve_external_eco_binary(engine))
             {
-                return Some(found);
+                return Ok(LiveBrowserTarget::ExternalEco(engine, binary));
             }
-            if strict_preferred {
-                return None;
-            }
-        }
-
-        for engine in CANDIDATES {
-            if preferred == Some(engine) {
-                continue;
-            }
-            if let Some(found) = self.probe_external_eco_override(engine) {
-                return Some(found);
+            if is_native_eco_compatible_url(url) {
+                return native_eco_target(enclave, url);
             }
         }
-
-        for engine in CANDIDATES {
-            if preferred == Some(engine) {
-                continue;
-            }
-            if let Some(found) = self.probe_external_eco_env_or_path(engine) {
-                return Some(found);
-            }
-        }
-
-        None
+        Ok(LiveBrowserTarget::Chromium)
     }
 
     async fn sample_external_eco_rss_mb(&self, pid: u32) -> u64 {
@@ -6662,7 +6685,35 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(async move {
             let _auth = self.auth_provider.authenticate(None).await?;
             let chromium_bin = self.current_config_snapshot().chromium_bin;
-            Ok(self.phase7.engine_matrix(chromium_bin.as_deref()))
+            let mut report = self.phase7.engine_matrix(chromium_bin.as_deref());
+            for entry in &mut report.entries {
+                let Some(engine) = entry.engine.filter(|e| EXTERNAL_ECO_ENGINES.contains(e)) else {
+                    continue;
+                };
+                if self.is_external_eco_disabled() || !self.probe_os_processes {
+                    entry.available = false;
+                    entry.binary_path = None;
+                    entry.discovery_source = None;
+                }
+                if !self.is_external_eco_disabled()
+                    && let Some((_, path)) = self.probe_external_eco_override(engine)
+                {
+                    entry.available = true;
+                    entry.binary_path = Some(path);
+                    entry.discovery_source = Some(DiscoverySource::ConfigOverride);
+                }
+            }
+            report.default_eco_engine = EXTERNAL_ECO_ENGINES
+                .into_iter()
+                .find(|engine| {
+                    report
+                        .entry(engine.as_str())
+                        .is_some_and(|entry| entry.available)
+                })
+                .unwrap_or(BrowserEngine::NativeHttpEco)
+                .as_str()
+                .to_owned();
+            Ok(report)
         })
     }
 
@@ -7583,19 +7634,28 @@ fn is_native_eco_compatible_url(url: Option<&str>) -> bool {
         return true;
     };
     raw.eq_ignore_ascii_case("about:blank")
-        || (raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:"))
-        || (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://"))
-        || (raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://"))
+        || ["data:", "http://", "https://"].iter().any(|prefix| {
+            raw.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
 }
 
-fn should_use_native_eco(
-    engine_mode: EngineMode,
+fn native_eco_target(
+    enclave: &EnclaveConfig,
     url: Option<&str>,
-    target_engine: Option<BrowserEngine>,
-) -> bool {
-    engine_mode == EngineMode::Eco
-        && target_engine != Some(BrowserEngine::Chromium)
-        && is_native_eco_compatible_url(url)
+) -> SahasraResult<LiveBrowserTarget> {
+    if enclave.network.routing_mode == RoutingMode::Proxy {
+        return Err(SahasraError::InvalidConfig(format!(
+            "native_http_eco does not support the managed upstream proxy for enclave `{}`",
+            enclave.enclave.name
+        )));
+    }
+    if !is_native_eco_compatible_url(url) {
+        return Err(SahasraError::InvalidConfig(
+            "native_http_eco requires an HTTP(S), data, or about:blank URL".to_owned(),
+        ));
+    }
+    Ok(LiveBrowserTarget::NativeEco)
 }
 
 async fn restore_storage_to_native_eco(
@@ -9217,6 +9277,7 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
         enclave: req.enclave,
         url,
         engine_mode: req.engine_mode,
+        engine: req.engine,
         interaction_mode: req.interaction_mode,
     })
 }
@@ -9827,6 +9888,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Takeover,
             })
             .await
@@ -10459,6 +10521,7 @@ mod tests {
             enclave: "default".to_owned(),
             url: url.map(ToOwned::to_owned),
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         }
     }
@@ -10942,6 +11005,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("data:text/html,<title>Session</title><h1>Session</h1>".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -11347,6 +11411,7 @@ while True:
                 enclave: "eco-moli".to_owned(),
                 url: Some("https://example.com/start".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;

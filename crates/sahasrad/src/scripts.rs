@@ -1280,6 +1280,7 @@ impl ScriptManager {
                     enclave: params.enclave.to_owned(),
                     url: params.target_url.clone(),
                     engine_mode: EngineMode::Full,
+                    engine: None,
                     interaction_mode: InteractionMode::Headless,
                 })
                 .await?;

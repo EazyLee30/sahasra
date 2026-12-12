@@ -640,6 +640,7 @@ while True:
                 enclave: "eco-moli".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -761,6 +762,7 @@ while True:
                 enclave: "eco-lp".to_owned(),
                 url: Some("https://lp.example.test/form".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -891,16 +893,30 @@ while True:
         .with_disable_external_eco(false)
         .with_eco_binary_override(BrowserEngine::Obscura, obscura_bin.clone());
 
-        obscura_backend
-            .register_enclave(eco_enclave("eco-obscura", BrowserEngine::Obscura))
+        let matrix = obscura_backend.engine_matrix().await?;
+        assert_eq!(matrix.default_eco_engine, "obscura");
+        assert!(matrix.entry("obscura").is_some_and(|entry| entry.available));
+
+        let explicit_native = obscura_backend
+            .create_hand(CreateHandRequest {
+                name: "native-with-obscura-installed".to_owned(),
+                enclave: "default".to_owned(),
+                url: None,
+                engine_mode: EngineMode::Eco,
+                engine: Some(BrowserEngine::NativeHttpEco),
+                interaction_mode: InteractionMode::Headless,
+            })
             .await?;
+        assert_eq!(explicit_native.engine, BrowserEngine::NativeHttpEco);
+        assert_eq!(explicit_native.pid, None);
 
         let hand = obscura_backend
             .create_hand(CreateHandRequest {
                 name: "obscura-live".to_owned(),
-                enclave: "eco-obscura".to_owned(),
-                url: Some("https://obscura.example.test/".to_owned()),
+                enclave: "default".to_owned(),
+                url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -928,12 +944,37 @@ while True:
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
         assert_eq!(fallback.engine_mode, EngineMode::Eco);
-        assert_eq!(fallback.engine, BrowserEngine::Obscura);
+        assert_eq!(fallback.engine, BrowserEngine::NativeHttpEco);
         assert_eq!(fallback.pid, None);
+        let matrix = opt_out_backend.engine_matrix().await?;
+        assert_eq!(matrix.default_eco_engine, "native_http_eco");
+        assert!(
+            matrix
+                .entry("obscura")
+                .is_some_and(|entry| !entry.available)
+        );
+
+        let unavailable = opt_out_backend
+            .migrate_hand(
+                fallback.hand_id.clone(),
+                MigrateRequest {
+                    target_mode: EngineMode::Eco,
+                    target_engine: Some(BrowserEngine::Obscura),
+                    reason: None,
+                },
+            )
+            .await
+            .expect_err("an explicit external driver must fail when unavailable");
+        assert_eq!(unavailable.code(), ErrorCode::BrowserNotFound);
+        assert_eq!(
+            opt_out_backend.get_hand(&fallback.hand_id).await?.engine,
+            BrowserEngine::NativeHttpEco
+        );
         opt_out_backend.shutdown().await;
 
         // 3. Immediately crashing binary fails fast without hanging or leaking hands.
@@ -957,6 +998,7 @@ while True:
                 enclave: "eco-crash".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await

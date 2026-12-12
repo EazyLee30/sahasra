@@ -18,8 +18,9 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use http_body_util::BodyExt as _;
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, ApiEnvelope, CreateHandRequest, EnclaveConfig, EngineMode,
-    ErrorCode, GlobalConfig, HandSummary, InteractionMode, SnapshotRequest, SnapshotResponse,
+    ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CreateHandRequest, EnclaveConfig,
+    EngineMode, ErrorCode, GlobalConfig, HandSummary, InteractionMode, RoutingMode,
+    SnapshotRequest, SnapshotResponse,
 };
 use sahasrad::{
     AppState, HibernateRequest, HibernateResponse, LiveChromiumBackend, NavigateAction,
@@ -357,7 +358,37 @@ async fn eco_enclave_policy_blocks_redirects_links_and_forms_before_and_after_re
     enclave.network.deny_domains = vec!["localhost".to_owned()];
     backend.register_enclave(enclave).await?;
 
+    let mut proxy_enclave = EnclaveConfig::default_for("managed-proxy");
+    proxy_enclave.network.routing_mode = RoutingMode::Proxy;
+    proxy_enclave.network.upstream_proxy_ref = Some("vault://proxies/test".to_owned());
+    backend.register_enclave(proxy_enclave).await?;
+
     let router = build_router(AppState::new(Arc::new(backend)));
+
+    let (status, env): (StatusCode, ApiEnvelope<HandSummary>) = send_json(
+        &router,
+        Method::POST,
+        "/v1/hands",
+        Some(&CreateHandRequest {
+            name: "unsupported-managed-proxy".to_owned(),
+            enclave: "managed-proxy".to_owned(),
+            url: None,
+            engine_mode: EngineMode::Eco,
+            engine: Some(BrowserEngine::NativeHttpEco),
+            interaction_mode: InteractionMode::Headless,
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error = env
+        .error
+        .ok_or_else(|| fail("expected managed proxy to be rejected"))?;
+    assert_eq!(error.code, ErrorCode::InvalidConfig);
+    assert!(
+        error
+            .message
+            .contains("does not support the managed upstream proxy")
+    );
 
     // Create an Eco hand pointing at the allowed host (`127.0.0.1`).
     let (status, env): (StatusCode, ApiEnvelope<HandSummary>) = send_json(
@@ -369,12 +400,15 @@ async fn eco_enclave_policy_blocks_redirects_links_and_forms_before_and_after_re
             enclave: "net-locked".to_owned(),
             engine_mode: EngineMode::Eco,
             url: Some(format!("http://127.0.0.1:{port}/page")),
+            engine: None,
             interaction_mode: InteractionMode::default(),
         }),
     )
     .await?;
     assert_eq!(status, StatusCode::CREATED);
     let summary = unwrap_ok(env, "create eco hand")?;
+    assert_eq!(summary.engine, BrowserEngine::NativeHttpEco);
+    assert_eq!(summary.pid, None);
     let hand_id = summary.hand_id.as_str().to_owned();
 
     // Creating a hand with an initial URL that redirects to a denied host must also fail closed.
@@ -387,6 +421,7 @@ async fn eco_enclave_policy_blocks_redirects_links_and_forms_before_and_after_re
             enclave: "net-locked".to_owned(),
             engine_mode: EngineMode::Eco,
             url: Some(format!("http://127.0.0.1:{port}/redirect-localhost")),
+            engine: None,
             interaction_mode: InteractionMode::default(),
         }),
     )
@@ -415,7 +450,8 @@ async fn eco_enclave_policy_blocks_redirects_links_and_forms_before_and_after_re
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
-    let _ = unwrap_ok(env, "resume eco hand")?;
+    let resumed = unwrap_ok(env, "resume eco hand")?;
+    assert_eq!(resumed.engine, Some(BrowserEngine::NativeHttpEco));
 
     // Phase 2: Verify all SSRF vectors remain blocked after resume.
     assert_all_ssrf_vectors_blocked(&router, &hand_id, port, "post-resume").await?;

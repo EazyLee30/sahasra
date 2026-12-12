@@ -1180,6 +1180,7 @@ fn parse_engine_mode(raw: &str) -> SahasraResult<EngineMode> {
 fn parse_browser_engine(raw: &str) -> SahasraResult<BrowserEngine> {
     match raw {
         "chromium" => Ok(BrowserEngine::Chromium),
+        "native_http_eco" => Ok(BrowserEngine::NativeHttpEco),
         "obscura" => Ok(BrowserEngine::Obscura),
         "moli" => Ok(BrowserEngine::Moli),
         "lightpanda" => Ok(BrowserEngine::Lightpanda),
@@ -1705,6 +1706,7 @@ mod tests {
         let engines = [
             (EngineMode::Full, BrowserEngine::Chromium),
             (EngineMode::Full, BrowserEngine::Camoufox),
+            (EngineMode::Eco, BrowserEngine::NativeHttpEco),
             (EngineMode::Eco, BrowserEngine::Obscura),
             (EngineMode::Eco, BrowserEngine::Moli),
             (EngineMode::Eco, BrowserEngine::Lightpanda),
