@@ -946,7 +946,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             inspect_mcp["inputSchema"]["properties"]["kind"]["enum"],
-            ["console", "network", "screenshot", "pdf", "downloads"],
+            ["console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads"],
         )
         self.assertEqual(inspect_mcp["inputSchema"]["required"], ["hand_id", "kind"])
         self.assertNotIn("clear", inspect_mcp["inputSchema"]["properties"])
