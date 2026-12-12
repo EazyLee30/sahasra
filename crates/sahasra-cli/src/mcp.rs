@@ -3258,7 +3258,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf/dialog",
+        "description": "Inspect Hand",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3780,7 +3780,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand; dialog: ref=ID, value=accept/dismiss, text=prompt",
+        "description": "Act; dialog ref=ID",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
