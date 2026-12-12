@@ -1,6 +1,7 @@
 //! Request detail for the current browser target of a Hand.
 
 use std::collections::BTreeMap;
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,12 +44,29 @@ pub struct NetworkDetailResponse {
     pub body: NetworkBody,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum NetworkBody {
     NotRequested,
     Text { text: String, truncated: bool },
     Unavailable { reason: NetworkBodyUnavailable },
+}
+
+impl fmt::Debug for NetworkBody {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotRequested => f.write_str("NotRequested"),
+            Self::Text { text, truncated } => f
+                .debug_struct("Text")
+                .field("byte_len", &text.len())
+                .field("truncated", truncated)
+                .finish(),
+            Self::Unavailable { reason } => f
+                .debug_struct("Unavailable")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

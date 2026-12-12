@@ -86,3 +86,11 @@ fn missing_and_binary_body_states_are_explicit() {
         unavailable(NetworkBodyUnavailable::TooLarge)
     );
 }
+
+#[test]
+fn debug_output_omits_response_text() {
+    let body = text_body(&json!({"base64Encoded": false, "body": "fixture text"}));
+    let debug = format!("{body:?}");
+    assert!(debug.contains("byte_len"));
+    assert!(!debug.contains("fixture text"));
+}

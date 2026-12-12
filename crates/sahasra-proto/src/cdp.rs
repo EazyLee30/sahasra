@@ -27,6 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, warn};
 
 use crate::axtree::{
@@ -932,6 +933,8 @@ async fn run_cdp_io_loop(
 ) {
     let (mut ws_sink, mut ws_reader) = ws_stream.split();
     let mut exit_reason = "CDP WebSocket connection closed".to_owned();
+    // Tungstenite's trace output includes raw incoming messages and response bodies.
+    let wire_dispatch = tracing::Dispatch::none();
 
     loop {
         tokio::select! {
@@ -954,7 +957,7 @@ async fn run_cdp_io_loop(
                     break;
                 }
             }
-            incoming = ws_reader.next() => {
+            incoming = ws_reader.next().with_subscriber(wire_dispatch.clone()) => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink).await;
