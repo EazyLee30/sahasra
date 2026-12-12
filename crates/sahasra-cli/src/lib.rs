@@ -19,9 +19,10 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use sahasra_core::{
-    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery,
-    PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NavigateAction,
+    NavigateRequest, NetworkQuery, PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest,
+    SnapshotMode, SnapshotRequest, SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState,
+    TakeoverRequest,
 };
 use tokio::process::Command as TokioCommand;
 
@@ -727,12 +728,42 @@ async fn execute_hand_operation(
     }
 }
 
+async fn execute_hand_history(
+    hand: &str,
+    action: NavigateAction,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let resp = client
+        .navigate_hand(hand, &NavigateRequest { action, url: None })
+        .await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |nav| {
+            format!(
+                "Hand {} at {}\n  title        : {}\n  snapshot_rev : {}",
+                nav.hand_id, nav.url, nav.title, nav.snapshot_rev
+            )
+        },
+    )))
+}
+
 async fn execute_hand_command(
     cmd: HandCommand,
     client: &DaemonClient,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     match cmd {
+        HandCommand::Back(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Back, client, out_cfg).await
+        }
+        HandCommand::Forward(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Forward, client, out_cfg).await
+        }
+        HandCommand::Reload(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Reload, client, out_cfg).await
+        }
         HandCommand::Create(args) => {
             let req = build_create_hand_request(&args)?;
             let hand = client.create_hand(&req).await?;

@@ -15,9 +15,10 @@ use sahasra_core::{
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
     EnclaveConfig, EnclavePolicyMode, EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot,
     HandId, HandState, HandSummary, HealthResponse, InteractionMode, IsolationLevel,
-    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, PdfExportRequest,
-    PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest, ScreenshotResponse,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    LicenseStatusResponse, NavigateRequest, NavigateResponse, NetworkLogResponse, NetworkQuery,
+    OverflowMode, PdfExportRequest, PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -1846,6 +1847,17 @@ impl DaemonClient {
         let path = format!("/v1/hands/{}", encode_uri_component(valid_hand));
         self.request::<(), HandSummary>(Method::DELETE, &path, None)
             .await
+    }
+
+    /// `POST /v1/hands/{id}/navigate`
+    pub async fn navigate_hand(
+        &self,
+        hand: &str,
+        req: &NavigateRequest,
+    ) -> Result<NavigateResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/navigate", encode_uri_component(valid_hand));
+        self.post(&path, req).await
     }
 
     /// `POST /v1/hands/{id}/snapshot`

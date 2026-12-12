@@ -24,6 +24,7 @@ use sahasra_core::{
     ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest,
     SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
 };
+pub use sahasra_core::{NavigateAction, NavigateRequest, NavigateResponse};
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, EvictionCandidate,
@@ -271,46 +272,6 @@ const SIMULATED_PDF_BYTES: &[u8] = b"%PDF-1.4\n%%EOF\n";
 
 const fn default_resume_snapshot() -> bool {
     true
-}
-
-/// Navigation action executed by `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavigateAction {
-    #[default]
-    Goto,
-    Back,
-    Forward,
-    Reload,
-}
-
-impl NavigateAction {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Goto => "goto",
-            Self::Back => "back",
-            Self::Forward => "forward",
-            Self::Reload => "reload",
-        }
-    }
-}
-
-/// Request DTO for `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NavigateRequest {
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub action: NavigateAction,
-}
-
-/// Response DTO for `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NavigateResponse {
-    pub hand_id: HandId,
-    pub url: String,
-    pub title: String,
-    pub snapshot_rev: u64,
 }
 
 /// Response DTO for `POST /v1/hands/{id}/takeover`.

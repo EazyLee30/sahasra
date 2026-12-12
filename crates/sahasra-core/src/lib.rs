@@ -37,10 +37,11 @@ pub use fleet::{
 };
 pub use protocol::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, ConsoleEntry, ConsoleLogResponse,
-    ConsoleQuery, CreateHandRequest, DaemonEvent, HealthResponse, NetworkEntry, NetworkLogResponse,
-    NetworkQuery, PdfExportRequest, PdfExportResponse, ScreenshotRequest, ScreenshotResponse,
-    SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
-    SwarmTaskResult, SwarmTaskState, TakeoverRequest,
+    ConsoleQuery, CreateHandRequest, DaemonEvent, HealthResponse, NavigateAction, NavigateRequest,
+    NavigateResponse, NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest,
+    PdfExportResponse, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
+    SwarmTaskState, TakeoverRequest,
 };
 pub use rbac::{
     ApiTokenRecord, BearerTokenAuthProvider, RbacPermission, RbacPolicyHook, RbacRole, ct_eq,

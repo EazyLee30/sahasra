@@ -29,11 +29,11 @@ use sahasra_cli::top::TopSnapshot;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature, ConsoleEntry,
     ConsoleLogResponse, CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId,
-    HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NetworkEntry,
-    NetworkLogResponse, PdfExportRequest, PdfExportResponse, SahasraError, ScreenshotRequest,
-    ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskResult, SwarmTaskSpec, SwarmTaskState,
-    TakeoverRequest,
+    HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NavigateRequest,
+    NavigateResponse, NetworkEntry, NetworkLogResponse, PdfExportRequest, PdfExportResponse,
+    SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
+    SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -474,6 +474,20 @@ fn handle_hand_subroute(
             let closed = hand.clone();
             state.hands.remove(hand_id);
             ok_json(200, &closed)
+        }
+        ("POST", "navigate") => {
+            let req: NavigateRequest = serde_json::from_str(body).unwrap();
+            let url = req.url.unwrap_or_else(|| hand.url.clone().unwrap());
+            hand.url = Some(url.clone());
+            ok_json(
+                200,
+                &NavigateResponse {
+                    hand_id: hand.hand_id.clone(),
+                    url,
+                    title: hand.title.clone().unwrap(),
+                    snapshot_rev: hand.snapshot_rev,
+                },
+            )
         }
         ("POST", "snapshot") => {
             let req: SnapshotRequest = serde_json::from_str(body).unwrap();
@@ -1928,6 +1942,9 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         "wait_for_text",
         "wait_for_url",
         "wait_for_selector",
+        "back",
+        "forward",
+        "reload",
     ] {
         assert!(
             act_enum.iter().any(|v| v.as_str() == Some(verb)),
@@ -1963,6 +1980,133 @@ async fn run_cli_with_sock(
     full_cmd.extend_from_slice(sub_args);
     let cli = Cli::try_parse_from(full_cmd).unwrap();
     sahasra_cli::execute(cli, out_cfg).await.unwrap()
+}
+
+#[tokio::test]
+async fn browser_history_cli_uses_native_navigation() {
+    let server = MockUdsServer::start("clihistory");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "history", "default");
+
+    for verb in ["back", "forward", "reload"] {
+        let outcome = run_cli_with_sock(
+            server.socket_path().to_str().unwrap(),
+            &["hand", verb, "h1"],
+            OutputConfig::new(true, false, false),
+        )
+        .await;
+        assert_eq!(outcome.exit_code, EXIT_OK);
+        let output: Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(output["data"]["hand_id"], "h1");
+        assert_eq!(output["data"]["title"], "Example Domain");
+    }
+
+    let state = server.state.lock().await;
+    assert_eq!(state.requests.len(), 3);
+    for (request, verb) in state.requests.iter().zip(["back", "forward", "reload"]) {
+        assert_eq!(request.target, "/v1/hands/h1/navigate");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body, json!({ "action": verb, "url": null }));
+    }
+}
+
+#[tokio::test]
+async fn browser_history_mcp_routes_and_validates_before_mutation() {
+    let server = MockUdsServer::start("mcphistory");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "history", "default");
+    let client = server
+        .client()
+        .with_bearer_token(Some("fixture-token".to_owned()));
+    let frames = [
+        mcp_call(
+            1,
+            "hand_navigate",
+            &json!({"hand_id":"h1","action":"back","return_snapshot":true}),
+        ),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"forward","return_diff":true,"expected_rev":1}),
+        ),
+        mcp_call(
+            3,
+            "hand_batch",
+            &json!({"hand_id":"h1","steps":[{"kind":"reload"}]}),
+        ),
+        mcp_call(
+            4,
+            "hand_batch",
+            &json!({"hand_id":"h1","steps":[{"action":"navigate","url":"http://127.0.0.1/a"},{"action":"back"}]}),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"back","kind":"click"}),
+        ),
+        mcp_call(
+            6,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"reload","expression":"location.reload()"}),
+        ),
+        mcp_call(
+            7,
+            "hand_navigate",
+            &json!({"hand_id":"h1","action":"forward","url":"http://127.0.0.1/"}),
+        ),
+    ];
+    let replies = run_mcp_session(&frames, McpConfig::default(), &client).await;
+    for (reply, is_error) in replies
+        .iter()
+        .zip([false, false, false, true, true, true, true])
+    {
+        assert_eq!(reply["result"]["isError"], is_error, "{reply}");
+    }
+    let read_only = McpConfig {
+        read_only: true,
+        ..McpConfig::default()
+    };
+    let blocked = run_mcp_session(&frames[..3], read_only, &client).await;
+    assert!(
+        blocked
+            .iter()
+            .all(|reply| reply["result"]["isError"] == true)
+    );
+
+    let denied_enclave = McpConfig {
+        enclave_allow: vec!["other".to_owned()],
+        ..McpConfig::default()
+    };
+    let blocked = run_mcp_session(&frames[..3], denied_enclave, &client).await;
+    assert!(
+        blocked
+            .iter()
+            .all(|reply| reply["result"]["isError"] == true)
+    );
+
+    let state = server.state.lock().await;
+    let posts: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 5);
+    for (request, action) in [posts[0], posts[2], posts[4]]
+        .into_iter()
+        .zip(["back", "forward", "reload"])
+    {
+        assert_eq!(request.target, "/v1/hands/h1/navigate");
+        assert_eq!(request.headers["authorization"], "Bearer fixture-token");
+        assert_eq!(request.headers["x-sahasra-caller"], "mcp_agent");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body, json!({ "action": action, "url": null }));
+    }
 }
 
 #[tokio::test]

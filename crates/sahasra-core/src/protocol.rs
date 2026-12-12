@@ -13,6 +13,46 @@ fn default_enclave_name() -> String {
     "default".to_owned()
 }
 
+/// Navigation action executed by `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigateAction {
+    #[default]
+    Goto,
+    Back,
+    Forward,
+    Reload,
+}
+
+impl NavigateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Goto => "goto",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+/// Request DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NavigateRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub action: NavigateAction,
+}
+
+/// Response DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigateResponse {
+    pub hand_id: HandId,
+    pub url: String,
+    pub title: String,
+    pub snapshot_rev: u64,
+}
+
 /// Structured error payload nested inside [`ApiEnvelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorBody {
