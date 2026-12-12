@@ -2045,12 +2045,14 @@ impl LiveChromiumBackend {
                     json!({
                         "url": "about:blank",
                         "browserContextId": browser_context_id,
+                        "newWindow": true,
                         "width": DEFAULT_VIEWPORT_WIDTH,
                         "height": DEFAULT_VIEWPORT_HEIGHT,
                     }),
                 )
                 .await;
             let Some(target_id) = create_target
+                .as_ref()
                 .ok()
                 .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
                 .filter(|id| !id.is_empty())
@@ -2075,9 +2077,11 @@ impl LiveChromiumBackend {
                     );
                     continue;
                 }
-                return Err(SahasraError::ProtocolError(
-                    "Chromium host did not return targetId from Target.createTarget".to_owned(),
-                ));
+                return Err(create_target.err().unwrap_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "Chromium host did not return targetId from Target.createTarget".to_owned(),
+                    )
+                }));
             };
 
             host.active_hands.fetch_add(1, Ordering::SeqCst);

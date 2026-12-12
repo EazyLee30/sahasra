@@ -77,6 +77,7 @@ fn handle(snapshot: &SnapshotResponse, name: &str) -> TestResult<String> {
 async fn wait_for_tabs(
     router: &Router,
     path: &str,
+    description: &str,
     condition: impl Fn(&HandTabs) -> bool,
 ) -> TestResult<HandTabs> {
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -88,12 +89,19 @@ async fn wait_for_tabs(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await?
+    .await
+    .map_err(|_| std::io::Error::other(format!("timed out waiting for {description}")))?
 }
 
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResult {
+    let _tracing = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_env_filter("sahasrad::live_backend=debug")
+            .with_test_writer()
+            .finish(),
+    );
     let browser = match discover_chromium(None) {
         Ok(browser) => browser,
         Err(err) if std::env::var("SAHASRA_E2E_CHROME_REQUIRED").as_deref() == Ok("1") => {
@@ -109,16 +117,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
     let fixture = Router::new()
         .route("/parent", get(|| async { Html(PARENT) }))
         .route("/popup", get(|| async { Html(POPUP) }))
-        .route("/other", get(|| async { Html(OTHER) }))
-        .route(
-            "/worker.js",
-            get(|| async {
-                (
-                    [("content-type", "text/javascript")],
-                    "self.onmessage = () => {};",
-                )
-            }),
-        );
+        .route("/other", get(|| async { Html(OTHER) }));
     let server = tokio::spawn(async move { axum::serve(listener, fixture).await });
 
     let home = tempfile::tempdir()?;
@@ -185,57 +184,52 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             )
         };
 
-        // A privileged page in the same context must stay outside the tab surface.
+        // A page with an unsupported URL in this context must stay outside the tab surface.
+        let unsupported_url = "data:text/html,unsupported";
         let internal = browser
             .call(
                 "Target.createTarget",
                 json!({
-                    "url": "chrome://version", "browserContextId": context,
+                    "url": unsupported_url, "browserContextId": context,
                 }),
             )
             .await?;
         let internal_id = internal["targetId"]
             .as_str()
             .ok_or_else(|| std::io::Error::other("missing internal target"))?;
-        let worker_url = format!("http://{address}/worker.js");
-        backend
-            .act(
-                &a.hand_id,
-                ActRequest {
-                    actions: vec![ActKind::Eval {
-                        expression: "window.tabFixtureWorker = new Worker('/worker.js'); true"
-                            .to_owned(),
-                    }],
-                },
-            )
-            .await?;
-        let worker_id = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                let info = browser.call("Target.getTargets", json!({})).await?;
-                let targets = info["targetInfos"]
-                    .as_array()
-                    .ok_or_else(|| std::io::Error::other("missing target inventory"))?;
-                let internal_ready = targets.iter().any(|target| {
-                    target["targetId"].as_str() == Some(internal_id)
-                        && target["url"]
-                            .as_str()
-                            .is_some_and(|url| url.starts_with("chrome://version"))
-                });
-                if internal_ready
-                    && let Some(id) = targets
-                        .iter()
-                        .find(|target| {
-                            target["type"] == "worker"
-                                && target["url"].as_str() == Some(worker_url.as_str())
-                        })
-                        .and_then(|target| target["targetId"].as_str())
-                {
-                    return Ok::<_, Box<dyn std::error::Error>>(id.to_owned());
+                let info = browser
+                    .call("Target.getTargetInfo", json!({ "targetId": internal_id }))
+                    .await?;
+                if info["targetInfo"]["url"].as_str() == Some(unsupported_url) {
+                    return Ok::<_, sahasra_core::SahasraError>(());
                 }
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
-        .await??;
+        .await
+        .map_err(|_| std::io::Error::other("unsupported-URL target did not settle"))??;
+        let wrappers = browser
+            .call(
+                "Target.getTargets",
+                json!({ "filter": [{ "type": "tab" }] }),
+            )
+            .await?;
+        let non_page_id = wrappers["targetInfos"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|target| {
+                target["type"] == "tab"
+                    && target["browserContextId"].as_str() == Some(context.as_str())
+            })
+            .find_map(|target| target["targetId"].as_str())
+            .ok_or_else(|| {
+                std::io::Error::other(
+                    "Chromium did not expose a non-page tab wrapper in the Hand context",
+                )
+            })?;
         assert_eq!(list(&router, &a_path).await?, a_initial);
 
         let snapshot = SnapshotRequest::default();
@@ -246,7 +240,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
         };
         let clicked: ActResponse = backend.act(&a.hand_id, click(parent_ref.clone())).await?;
         assert_eq!(clicked.applied, 1);
-        let discovered = wait_for_tabs(&router, &a_path, |tabs| {
+        let discovered = wait_for_tabs(&router, &a_path, "the child popup", |tabs| {
             tabs.tabs.iter().any(|tab| tab.title == "Child tab")
         })
         .await?;
@@ -264,7 +258,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             (a_path.as_str(), other.as_str()),
             (b_path.as_str(), popup_id.as_str()),
             (a_path.as_str(), internal_id),
-            (a_path.as_str(), worker_id.as_str()),
+            (a_path.as_str(), non_page_id),
         ] {
             let (status, denied) = request::<HandTabs>(
                 &router,
@@ -301,7 +295,10 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
         assert!(stale.is_err_and(|err| err.to_string().contains("STALE_ELEMENT_REF")));
 
         backend.act(&a.hand_id, click(close_ref)).await?;
-        let remaining = wait_for_tabs(&router, &a_path, |tabs| tabs.tabs.len() == 1).await?;
+        let remaining = wait_for_tabs(&router, &a_path, "the popup to close itself", |tabs| {
+            tabs.tabs.len() == 1
+        })
+        .await?;
         assert_eq!(remaining.active_tab_id, None);
         change(
             &router,
