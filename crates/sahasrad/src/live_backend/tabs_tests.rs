@@ -3,6 +3,7 @@ use axum::body::{Body, to_bytes};
 use axum::http::{Method, Request, StatusCode};
 use axum::response::Html;
 use axum::routing::get;
+use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
 use sahasra_core::tabs::{HandTabs, TabRequest};
 use sahasra_core::{ApiEnvelope, ErrorCode};
 use serde::de::DeserializeOwned;
@@ -20,7 +21,8 @@ use crate::{AppState, build_router};
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const PARENT: &str = r#"<!doctype html><title>Parent tab</title>
-<button onclick="window.open('/popup')">Open popup</button>"#;
+<button onclick="window.open('/popup')">Open popup</button>
+<button onclick="setTimeout(() => prompt('Code?'), 100)">Show prompt</button>"#;
 const POPUP: &str = r#"<!doctype html><title>Child tab</title>
 <button onclick="setTimeout(() => window.close(), 150)">Close this popup</button>"#;
 const OTHER: &str = "<!doctype html><title>Other tab</title><button>Other page</button>";
@@ -91,6 +93,86 @@ async fn wait_for_tabs(
     })
     .await
     .map_err(|_| std::io::Error::other(format!("timed out waiting for {description}")))?
+}
+
+async fn verify_modal_tab_guard(
+    backend: &LiveChromiumBackend,
+    hand: &HandSummary,
+    popup: &str,
+    parent: &str,
+) -> TestResult {
+    let id = &hand.hand_id;
+    backend
+        .hand_tabs(
+            id,
+            Some(TabRequest::Select {
+                tab_id: parent.to_owned(),
+            }),
+        )
+        .await?;
+    let snapshot = backend.snapshot(id, SnapshotRequest::default()).await?;
+    let show = ActRequest {
+        actions: vec![ActKind::Click {
+            handle: handle(&snapshot, "Show prompt")?,
+        }],
+    };
+    // A prompt may interrupt the click reply. Observe the actual dialog through the daemon.
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), backend.act(id, show))
+        .await
+        .map_err(|_| std::io::Error::other("prompt click stalled"))?
+    {
+        assert!(error.to_string().contains("dialog"), "{error}");
+    }
+    let pending = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(prompt) = backend.browser_dialog(id).await?.pending {
+                return TestResult::Ok(prompt);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .map_err(|_| std::io::Error::other("prompt did not appear"))??;
+    assert_eq!(pending.message, "Code?");
+    for operation in [
+        TabRequest::Select {
+            tab_id: popup.to_owned(),
+        },
+        TabRequest::Open { url: None },
+        TabRequest::Close {
+            tab_id: parent.to_owned(),
+        },
+    ] {
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            backend.hand_tabs(id, Some(operation)),
+        )
+        .await
+        .map_err(|_| std::io::Error::other("tab change stalled behind the dialog"))?;
+        assert!(
+            matches!(&result, Err(error) if error.to_string().contains("dialog")),
+            "a tab change must preserve the pending prompt, got {result:?}"
+        );
+        let listed = backend.hand_tabs(id, None).await?;
+        assert_eq!(listed.active_tab_id.as_deref(), Some(parent));
+        assert_eq!(listed.tabs.len(), 2);
+        assert_eq!(
+            backend.browser_dialog(id).await?.pending.as_ref(),
+            Some(&pending)
+        );
+    }
+    backend
+        .resolve_browser_dialog(
+            id,
+            ResolveBrowserDialog {
+                dialog_id: pending.id,
+                action: BrowserDialogAction::Dismiss,
+                text: None,
+            },
+        )
+        .await?;
+    assert!(backend.browser_dialog(id).await?.pending.is_none());
+    Ok(())
 }
 
 #[tokio::test]
@@ -278,6 +360,8 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             );
         }
         assert_eq!(list(&router, &b_path).await?, b_initial);
+
+        verify_modal_tab_guard(&backend, &a, &popup_id, &parent).await?;
 
         let selected = change(
             &router,

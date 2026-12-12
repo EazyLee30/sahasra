@@ -336,6 +336,13 @@ impl LiveChromiumBackend {
         else {
             return Err(unsupported());
         };
+        // Replacing the page driver would detach its dialog listener before a decision.
+        // A tab that has already closed must still allow switching to a surviving page.
+        if request.is_some() && !driver.client().is_closed() && driver.pending_dialog()?.is_some() {
+            return Err(SahasraError::ProtocolError(
+                "resolve the pending JavaScript dialog before changing tabs".to_owned(),
+            ));
+        }
         let mut inventory = tabs.inventory().await?;
         let mut selection = None;
         let mut audit = None;

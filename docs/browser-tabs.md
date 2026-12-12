@@ -2,6 +2,8 @@
 
 Tab management works on live Full Chromium Hands. Chromium pages opened by `window.open()` or a link with `target="_blank"` become visible in the Hand's tab list. A successful click still reports the click as applied. The selected tab stays the same until you select another tab, open a tab through the daemon, or close the active tab through the daemon.
 
+You can still list tabs while a JavaScript dialog is open. [Inspect and resolve it](browser-dialogs.md) before opening, selecting or closing tabs. This keeps the dialog attached to the page that created it.
+
 ## CLI
 
 ```sh
