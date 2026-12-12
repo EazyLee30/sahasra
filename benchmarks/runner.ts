@@ -1,3 +1,4 @@
+import { createConnection } from 'node:net';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { FIXTURE_PAGES, type FixturePage } from './fixtures/pages.ts';
@@ -1372,38 +1373,72 @@ function hasIndexedDbOrSwWarning(report: MigrationReport): boolean {
 }
 
 function resolveProxyProbeOrigin(status: EnclaveProxyStatus): string | null {
-  const candidates: string[] = [];
-  if (status.proxy_url && status.proxy_url.trim().length > 0) {
-    candidates.push(status.proxy_url.trim());
-  }
-  if (status.listen_addr && status.listen_addr.trim().length > 0) {
-    candidates.push(status.listen_addr.trim());
-  }
+  const addr = status.listen_addr?.trim();
+  if (!addr || !/^(127\.0\.0\.1|\[::1\]):\d+$/.test(addr)) return null;
+  return 'http://' + addr;
+}
 
-  for (const raw of candidates) {
-    const cleaned = raw.replace(/\/+$/, '');
-    if (/^https?:\/\//i.test(cleaned)) {
-      return cleaned;
-    }
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleaned)) {
-      try {
-        const parsed = new URL(cleaned);
-        if (parsed.host) {
-          return `http://${parsed.host}`;
-        }
-      } catch {
-        // Ignore unparseable proxy URI and try remaining candidates.
+// Connect directly to the owned listener so NO_PROXY cannot bypass the proxy under test.
+function postThroughProxy(proxy: string, sinkPort: number, body: string): Promise<number> {
+  const addr = new URL(proxy);
+  const target = '127.0.0.1:' + sinkPort;
+  return new Promise((resolve, reject) => {
+    let head = '';
+    const socket = createConnection(Number(addr.port), addr.hostname.replace(/[\[\]]/g, ''), () => {
+      socket.write([
+        'POST http://' + target + '/probe HTTP/1.1',
+        'Host: ' + target,
+        'Content-Length: ' + new TextEncoder().encode(body).length,
+        'Connection: close', '', body,
+      ].join('\r\n'));
+    });
+    socket.setTimeout(1500, () => {
+      reject(new Error('No response from local proxy'));
+      socket.destroy();
+    });
+    socket.on('error', reject);
+    socket.on('close', () => reject(new Error('No HTTP status from local proxy')));
+    socket.on('data', chunk => {
+      head += new TextDecoder().decode(chunk);
+      if (head.includes('\r\n') || head.length > 2048) {
+        const status = /^HTTP\/1\.[01] (\d{3})\b/.exec(head);
+        if (status) resolve(Number(status[1]));
+        else reject(new Error('Invalid proxy response'));
+        socket.destroy();
       }
-      continue;
+    });
+  });
+}
+
+/** Use a fresh, non-sensitive marker on our loopback origin. Neither an unchanged
+ * URL nor a checkpoint count proves page state survived. Never return cookie values. */
+async function stateProbe(
+  client: SahasraClient, handId: string, origin: string, key: string, write: boolean,
+): Promise<{ cookie: boolean; storage: boolean } | null> {
+  const expression = `(() => {
+    if (location.origin !== ${JSON.stringify(origin)}) return null;
+    const marker = ${JSON.stringify(key)};
+    if (${write}) {
+      document.cookie = 'sahasra_probe=' + marker + '; Path=/; SameSite=Strict';
+      localStorage.setItem('sahasra_probe', marker);
     }
-    return `http://${cleaned}`;
+    return {
+      cookie: document.cookie.split(/;\\s*/).includes('sahasra_probe=' + marker),
+      storage: localStorage.getItem('sahasra_probe') === marker
+    };
+  })()`;
+  try {
+    const reply = await client.act(handId, { actions: [{ kind: 'eval', expression }] });
+    const value = reply.eval_results?.[0] as { cookie?: unknown; storage?: unknown } | null;
+    if (typeof value?.cookie !== 'boolean' || typeof value.storage !== 'boolean') return null;
+    if (write && (!value.cookie || !value.storage)) return null;
+    return { cookie: value.cookie, storage: value.storage };
+  } catch (err) {
+    if (isUnsupportedEndpointError(err) || (err instanceof SahasraApiError && err.httpStatus === 403)) {
+      return null;
+    }
+    throw err;
   }
-
-  if (typeof status.port === 'number' && Number.isInteger(status.port) && status.port > 0) {
-    return `http://127.0.0.1:${status.port}`;
-  }
-
-  return null;
 }
 
 async function runDaemonGates(
@@ -1421,6 +1456,12 @@ async function runDaemonGates(
 
   // Verify live control-plane reachability first.
   const initialHealth = await client.health();
+  if (initialHealth.driver && initialHealth.driver !== 'chromium') {
+    throw new Error('Live benchmarks require a Chromium daemon, got ' + initialHealth.driver);
+  }
+  if (initialHealth.active_hands > 0) {
+    throw new Error('Use a dedicated idle daemon. Live gates can change governor and proxy state.');
+  }
   const results: GateEvaluationResult[] = [];
   const trackedHands = new Set<string>();
 
@@ -1589,12 +1630,7 @@ async function runDaemonGates(
               samples: 1,
               note: `Hand rss_mb=${handRssMb} (pid=${liveHand.pid ?? 'none'}); daemon total_rss_mb ${beforeHealth.total_rss_mb} -> ${afterHealth.total_rss_mb} (max_ram_mb=${afterHealth.max_ram_mb})`,
             };
-            metrics['oom_kills'] = {
-              metric: 'oom_kills',
-              value: 0,
-              unit: 'count',
-              samples: 1,
-            };
+            notes.push('oom_kills left SKIP: the daemon does not expose an OS OOM event counter.');
           } finally {
             await deleteTrackedHand(hand.hand_id);
           }
@@ -1824,6 +1860,8 @@ async function runDaemonGates(
 
             for (let r = 0; r < totalRuns; r += 1) {
               const isMeasured = r >= warmupRounds;
+              const marker = 'wake-' + crypto.randomUUID();
+              const seeded = await stateProbe(client, fullHand.hand_id, server.url, marker, true);
               const hib = await client.hibernateHand(fullHand.hand_id, {
                 reason: 'bench-bg03',
                 save_checkpoint: true,
@@ -1847,38 +1885,10 @@ async function runDaemonGates(
                 const recoveredUrl = snap.url || resumed.url || '';
                 const urlOk = recoveredUrl === targetUrl;
 
-                const roundCookieUrlPct =
-                  typeof resumed.cookie_url_recovery_pct === 'number'
-                    ? resumed.cookie_url_recovery_pct
-                    : typeof resumed.cookies_expected === 'number' &&
-                        resumed.cookies_expected > 0 &&
-                        typeof resumed.cookies_restored === 'number'
-                      ? urlOk
-                        ? Math.min(100, (resumed.cookies_restored / resumed.cookies_expected) * 100)
-                        : 0
-                      : urlOk
-                        ? 100
-                        : 0;
-                cookieUrlRecoverySamples.push(roundCookieUrlPct);
-
-                if (typeof resumed.local_storage_recovery_pct === 'number') {
-                  localStorageRecoverySamples.push(resumed.local_storage_recovery_pct);
-                } else if (
-                  typeof resumed.local_storage_expected === 'number' &&
-                  resumed.local_storage_expected > 0 &&
-                  typeof resumed.local_storage_restored === 'number'
-                ) {
-                  localStorageRecoverySamples.push(
-                    Math.min(
-                      100,
-                      (resumed.local_storage_restored / resumed.local_storage_expected) * 100,
-                    ),
-                  );
-                } else if (
-                  resumed.restored_from_checkpoint === true ||
-                  (Boolean(hib.checkpoint) && urlOk)
-                ) {
-                  localStorageRecoverySamples.push(urlOk ? 100 : 0);
+                if (seeded) {
+                  const observed = await stateProbe(client, fullHand.hand_id, server.url, marker, false);
+                  cookieUrlRecoverySamples.push(urlOk && observed?.cookie ? 100 : 0);
+                  localStorageRecoverySamples.push(observed?.storage ? 100 : 0);
                 }
               }
             }
@@ -1894,26 +1904,25 @@ async function runDaemonGates(
               summarizeSamples(fullResumeLatencies),
               'Live POST /v1/hands/{id}/resume (from_hibernate) + full snapshot latency',
             );
-            metrics['cookie_url_recovery_pct'] = {
-              metric: 'cookie_url_recovery_pct',
-              value: round2(summarizeSamples(cookieUrlRecoverySamples).mean),
-              unit: '%',
-              samples: cookieUrlRecoverySamples.length,
-              note: `Measured across ${cookieUrlRecoverySamples.length} hibernate/wake rounds on /checkout?step=mfa`,
-            };
-            if (localStorageRecoverySamples.length > 0) {
+            if (cookieUrlRecoverySamples.length === sampleRounds) {
+              metrics['cookie_url_recovery_pct'] = {
+                metric: 'cookie_url_recovery_pct',
+                value: round2(summarizeSamples(cookieUrlRecoverySamples).mean),
+                unit: '%',
+                samples: sampleRounds,
+                note: 'Exact URL and per-round cookie marker verified in Chromium after resume',
+              };
               metrics['local_storage_recovery_pct'] = {
                 metric: 'local_storage_recovery_pct',
                 value: round2(summarizeSamples(localStorageRecoverySamples).mean),
                 unit: '%',
-                samples: localStorageRecoverySamples.length,
-                note: `Measured across ${localStorageRecoverySamples.length} checkpointed hibernate/wake rounds`,
+                samples: sampleRounds,
+                note: 'Per-round localStorage marker read back after resume',
               };
             } else {
-              notes.push(
-                'local_storage_recovery_pct left SKIP: target sahasrad did not return checkpoint or localStorage recovery telemetry.',
-              );
+              notes.push('Cookie and storage recovery left SKIP: could not plant both markers every round.');
             }
+
 
             // Probe Eco engine hibernate -> wake cycle when genuinely supported.
             let ecoHand: HandSummary | null = null;
@@ -2011,7 +2020,7 @@ async function runDaemonGates(
         const metrics: Record<string, MeasuredMetric> = {};
         const notes: string[] = [
           `Tokenizer: ${OFFLINE_TOKENIZER_LABEL}.`,
-          'AXTree baseline uses each fixture page unpruned Chromium-style CDP AXTree JSON (sahasrad HTTP /snapshot returns pruned compact output only).',
+          'The AXTree reference is synthetic fixture JSON. Only the compact and diff snapshots are live. BG-04 uses the offline token estimator.',
         ];
 
         try {
@@ -2122,7 +2131,7 @@ async function runDaemonGates(
               samples: axReds.length,
               p50: round2(axSummary.p50),
               p95: round2(axSummary.p95),
-              note: `Mean across ${axReds.length} live fixture pages vs unpruned fixture AXTree baseline`,
+              note: `Mean across ${axReds.length} live fixture pages vs synthetic fixture AXTree baseline`,
             };
             metrics['raw_html_token_reduction_pct'] = {
               metric: 'raw_html_token_reduction_pct',
@@ -2194,7 +2203,8 @@ async function runDaemonGates(
             let inputEndpointSupported = true;
             let inputUnsupportedHttpStatus: number | null = null;
             let inputProbeError: string | null = null;
-            let screencastProbed = false;
+            const firstFrames: number[] = [];
+            let streamAvailable = true;
 
             const totalRuns = warmupRounds + sampleRounds;
 
@@ -2203,6 +2213,74 @@ async function runDaemonGates(
               const t0 = performance.now();
               await client.takeover(hand.hand_id, { reason: `bench-bg05-round-${r}` });
               const tTakeover = performance.now() - t0;
+
+              // Probe live v0.2.0-mvp WS /v1/hands/{id}/stream during an active Takeover window.
+              if (streamAvailable) {
+                // Hold one stream open for FPS. Other rounds end at the first real frame.
+                const measureFps = r === warmupRounds;
+                const streamAbort = new AbortController();
+                let streamTimer: ReturnType<typeof setTimeout> | undefined;
+                let frameCount = 0;
+                let lastFrame: ScreencastWireFrame | null = null;
+                const streamStart = performance.now();
+                let streamError: unknown = null;
+
+                try {
+                  streamTimer = setTimeout(() => {
+                    streamAbort.abort();
+                  }, measureFps ? STREAM_WINDOW_MS : 2_000);
+
+                  const stream = client.subscribeScreencast(hand.hand_id, {
+                    fps: SCREENCAST_FPS_TARGET,
+                    quality: SCREENCAST_QUALITY,
+                    signal: streamAbort.signal,
+                  });
+
+                  for await (const frame of stream) {
+                    if (frame.hand_id !== hand.hand_id || !frame.data_base64 ||
+                        !(frame.width > 0 && frame.height > 0)) continue;
+                    if (frameCount === 0 && isMeasured) firstFrames.push(performance.now() - t0);
+                    frameCount += 1;
+                    lastFrame = frame;
+                    if (!measureFps || streamAbort.signal.aborted) {
+                      break;
+                    }
+                  }
+                } catch (err) {
+                  if (!streamAbort.signal.aborted) {
+                    streamError = err;
+                  }
+                } finally {
+                  if (streamTimer !== undefined) {
+                    clearTimeout(streamTimer);
+                  }
+                  if (!streamAbort.signal.aborted) {
+                    streamAbort.abort();
+                  }
+                }
+
+                const elapsedMs = performance.now() - streamStart;
+                const elapsedSec = Math.max(elapsedMs / 1000, 0.001);
+
+                if (streamError !== null || frameCount === 0) streamAvailable = false;
+                if (streamError === null && measureFps && frameCount > 0 && lastFrame !== null) {
+                  metrics['focus_measured_fps'] = {
+                    metric: 'focus_measured_fps',
+                    value: round2(frameCount / elapsedSec),
+                    unit: 'fps',
+                    samples: frameCount,
+                    note: `Live WS /v1/hands/${hand.hand_id}/stream: ${frameCount} frames in ${round2(elapsedMs)} ms (format=${lastFrame.format}, ${lastFrame.width}x${lastFrame.height}, fps_target=${lastFrame.fps_target})`,
+                  };
+                } else if (streamError !== null) {
+                  notes.push(
+                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream probe failed (${errorMessage(streamError)}).`,
+                  );
+                } else if (frameCount === 0) {
+                  notes.push(
+                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream yielded 0 frames within ${round2(elapsedMs)} ms window (target ${STREAM_WINDOW_MS} ms).`,
+                  );
+                }
+              }
 
               // Probe live v0.2.0-mvp POST /v1/hands/{id}/input while Hand is in Takeover mode.
               if (inputEndpointSupported) {
@@ -2241,69 +2319,6 @@ async function runDaemonGates(
                 }
               }
 
-              // Probe live v0.2.0-mvp WS /v1/hands/{id}/stream during an active Takeover window.
-              if (!screencastProbed && isMeasured) {
-                screencastProbed = true;
-                const streamAbort = new AbortController();
-                let streamTimer: ReturnType<typeof setTimeout> | undefined;
-                let frameCount = 0;
-                let lastFrame: ScreencastWireFrame | null = null;
-                const streamStart = performance.now();
-                let streamError: unknown = null;
-
-                try {
-                  streamTimer = setTimeout(() => {
-                    streamAbort.abort();
-                  }, STREAM_WINDOW_MS);
-
-                  const stream = client.subscribeScreencast(hand.hand_id, {
-                    fps: SCREENCAST_FPS_TARGET,
-                    quality: SCREENCAST_QUALITY,
-                    signal: streamAbort.signal,
-                  });
-
-                  for await (const frame of stream) {
-                    frameCount += 1;
-                    lastFrame = frame;
-                    if (streamAbort.signal.aborted) {
-                      break;
-                    }
-                  }
-                } catch (err) {
-                  if (!streamAbort.signal.aborted) {
-                    streamError = err;
-                  }
-                } finally {
-                  if (streamTimer !== undefined) {
-                    clearTimeout(streamTimer);
-                  }
-                  if (!streamAbort.signal.aborted) {
-                    streamAbort.abort();
-                  }
-                }
-
-                const elapsedMs = performance.now() - streamStart;
-                const elapsedSec = Math.max(elapsedMs / 1000, 0.001);
-
-                if (streamError === null && frameCount > 0 && lastFrame !== null) {
-                  metrics['focus_measured_fps'] = {
-                    metric: 'focus_measured_fps',
-                    value: round2(frameCount / elapsedSec),
-                    unit: 'fps',
-                    samples: frameCount,
-                    note: `Live WS /v1/hands/${hand.hand_id}/stream: ${frameCount} frames in ${round2(elapsedMs)} ms (format=${lastFrame.format}, ${lastFrame.width}x${lastFrame.height}, fps_target=${lastFrame.fps_target})`,
-                  };
-                } else if (streamError !== null) {
-                  notes.push(
-                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream probe failed (${errorMessage(streamError)}).`,
-                  );
-                } else {
-                  notes.push(
-                    `focus_measured_fps left SKIP: live WS /v1/hands/{id}/stream yielded 0 frames within ${round2(elapsedMs)} ms window (target ${STREAM_WINDOW_MS} ms).`,
-                  );
-                }
-              }
-
               const t1 = performance.now();
               await client.resume(hand.hand_id);
               const tResume = performance.now() - t1;
@@ -2314,8 +2329,20 @@ async function runDaemonGates(
               }
             }
 
-            metrics['takeover_ttff_p95_ms'] = makeLatencyMetric(
-              'takeover_ttff_p95_ms',
+            if (firstFrames.length === sampleRounds) {
+              metrics['takeover_ttff_p95_ms'] = makeLatencyMetric(
+                'takeover_ttff_p95_ms',
+                summarizeSamples(firstFrames),
+                'POST takeover through first nonempty WebSocket frame, including stream setup (before display)',
+              );
+            } else {
+              notes.push('takeover_ttff_p95_ms left SKIP: no complete first-frame sample set.');
+            }
+            metrics['resume_rtt_p95_ms'] = makeLatencyMetric(
+              'resume_rtt_p95_ms', summarizeSamples(resumeLatencies), 'POST /v1/hands/{id}/resume control RTT',
+            );
+            metrics['takeover_control_p95_ms'] = makeLatencyMetric(
+              'takeover_control_p95_ms',
               summarizeSamples(takeoverLatencies),
               'Live POST /v1/hands/{id}/takeover control transition latency',
             );
@@ -2341,14 +2368,7 @@ async function runDaemonGates(
                   : inputProbeError !== null
                     ? `POST /v1/hands/{id}/input failed (${inputProbeError})`
                     : 'POST /v1/hands/{id}/input unavailable';
-              metrics['input_rtt_p95_ms'] = makeLatencyMetric(
-                'input_rtt_p95_ms',
-                summarizeSamples(resumeLatencies),
-                `Fallback to live POST /v1/hands/{id}/resume RTT (${fallbackReason})`,
-              );
-              notes.push(
-                `input_rtt_p95_ms fell back to POST /v1/hands/{id}/resume RTT because ${fallbackReason}.`,
-              );
+              notes.push(`input_rtt_p95_ms left SKIP: ${fallbackReason}.`);
             }
           } finally {
             await deleteTrackedHand(hand.hand_id);
@@ -2576,6 +2596,7 @@ async function runDaemonGates(
         let migrateSupported = true;
         let staticSuccess = 0;
         let spaFidelity = 0;
+        let seededRounds = 0;
         let authRetentionSum = 0;
         let indexedDbWarned = 0;
         let ecoToFullCount = 0;
@@ -2637,6 +2658,10 @@ async function runDaemonGates(
 
               // 2. SPA route + localStorage migration in the reverse direction.
               await client.navigate(hand.hand_id, { url: spaUrl });
+              const marker = 'migration-' + crypto.randomUUID();
+              const seeded = currentMode === 'full'
+                ? await stateProbe(client, hand.hand_id, server.url, marker, true)
+                : null;
               const spaTarget: EngineMode = currentMode === 'eco' ? 'full' : 'eco';
               const spaReport = await client.migrateHand(hand.hand_id, {
                 target_mode: spaTarget,
@@ -2648,16 +2673,7 @@ async function runDaemonGates(
               if (spaReport.migrated) {
                 currentMode = spaReport.target_mode;
               }
-              const spaRouteOk =
-                typeof spaReport.url === 'string' && spaReport.url.includes('state=filtered');
-              const spaStorageOk =
-                typeof spaReport.local_storage_keys_total === 'number' &&
-                spaReport.local_storage_keys_total > 0
-                  ? spaReport.local_storage_keys_migrated >= spaReport.local_storage_keys_total
-                  : spaReport.local_storage_keys_migrated >= 0;
-              if (spaReport.migrated && spaRouteOk && spaStorageOk) {
-                spaFidelity += 1;
-              }
+              const spaRouteOk = spaReport.migrated && spaReport.url === spaUrl;
 
               // 3. Authenticated checkout session retention.
               await client.navigate(hand.hand_id, { url: checkoutUrl });
@@ -2672,21 +2688,14 @@ async function runDaemonGates(
               if (authReport.migrated) {
                 currentMode = authReport.target_mode;
               }
-              let authRetention = 0;
-              if (authReport.migrated) {
-                if (typeof authReport.cookies_total === 'number' && authReport.cookies_total > 0) {
-                  authRetention = Math.min(
-                    1,
-                    Math.max(0, authReport.cookies_migrated / authReport.cookies_total),
-                  );
-                } else if (
-                  authReport.cookies_migrated > 0 ||
-                  authReport.url_preserved !== false
-                ) {
-                  authRetention = 1;
-                }
+              if (seeded) {
+                seededRounds += 1;
+                const observed = currentMode === 'full' && authReport.migrated
+                  ? await stateProbe(client, hand.hand_id, server.url, marker, false)
+                  : null;
+                if (spaRouteOk && observed?.storage) spaFidelity += 1;
+                if (authReport.url === checkoutUrl && observed?.cookie) authRetentionSum += 1;
               }
-              authRetentionSum += authRetention;
 
               // 4. IndexedDB / ServiceWorker non-migratable warning honesty check.
               await client.navigate(hand.hand_id, { url: stressUrl });
@@ -2713,20 +2722,24 @@ async function runDaemonGates(
               samples: sampleRounds,
               note: `${staticSuccess}/${sampleRounds} /docs migrations preserved URL`,
             };
-            metrics['spa_route_fidelity_pct'] = {
-              metric: 'spa_route_fidelity_pct',
-              value: round2((spaFidelity / sampleRounds) * 100),
-              unit: '%',
-              samples: sampleRounds,
-              note: `${spaFidelity}/${sampleRounds} /spa?state=filtered migrations preserved route query & localStorage`,
-            };
-            metrics['auth_session_retention_pct'] = {
-              metric: 'auth_session_retention_pct',
-              value: round2((authRetentionSum / sampleRounds) * 100),
-              unit: '%',
-              samples: sampleRounds,
-              note: `Mean cookie/session retention across ${sampleRounds} /checkout?step=mfa migrations`,
-            };
+            if (seededRounds === sampleRounds) {
+              metrics['spa_route_fidelity_pct'] = {
+                metric: 'spa_route_fidelity_pct',
+                value: round2((spaFidelity / sampleRounds) * 100),
+                unit: '%',
+                samples: sampleRounds,
+                note: `${spaFidelity}/${sampleRounds} /spa?state=filtered round trips preserved route query and localStorage marker`,
+              };
+              metrics['auth_session_retention_pct'] = {
+                metric: 'auth_session_retention_pct',
+                value: round2((authRetentionSum / sampleRounds) * 100),
+                unit: '%',
+                samples: sampleRounds,
+                note: `Cookie marker and URL read after ${sampleRounds} Full → Eco → Full cycles on the fixture origin`,
+              };
+            } else {
+              notes.push('Cookie and storage migration left SKIP: could not seed both markers every round.');
+            }
             metrics['indexeddb_warning_emitted_pct'] = {
               metric: 'indexeddb_warning_emitted_pct',
               value: round2((indexedDbWarned / sampleRounds) * 100),
@@ -2782,6 +2795,10 @@ async function runDaemonGates(
         const enclaveName = 'default';
         let proxyRunning = false;
         try {
+          const before = await client.getEnclaveProxyStatus(enclaveName);
+          if (before.running || before.upstream_configured) {
+            throw new Error('Leave existing proxy and upstream configuration untouched.');
+          }
           const startedStatus = await client.startEnclaveProxy(enclaveName, {
             fail_closed: true,
             strict_isolation: true,
@@ -2795,61 +2812,50 @@ async function runDaemonGates(
 
           if (!proxyStatus.running || proxyOrigin === null) {
             notes.push(
-              `Live Enclave Proxy fail-closed probe skipped: status reported running=${proxyStatus.running}, listen_addr=${proxyStatus.listen_addr ?? 'null'}, port=${proxyStatus.port ?? 'null'}.`,
+              `Live Enclave Proxy fail-closed probe skipped: status reported running=${proxyStatus.running}, listen_addr=${proxyStatus.listen_addr ?? 'null'}.`,
             );
           } else {
-            // Exercise the live proxy listener before stopping it.
-            let activeProbeSummary = 'contacted';
+            // Keep the listener alive. An unbound TCP port cannot prove fail-closed routing.
+            if (proxyStatus.upstream_configured || proxyStatus.routing_mode !== 'proxy' ||
+                !Number.isFinite(proxyStatus.fail_closed_blocks)) {
+              throw new Error('Need a proxy without upstream and with block telemetry.');
+            }
+            const attempts = Math.max(5, sampleRounds * 2);
+            let blocked = 0;
+            let deliveredBytes = 0;
+            const sink = Bun.serve({
+              hostname: '127.0.0.1',
+              port: 0,
+              async fetch(request) {
+                deliveredBytes += (await request.arrayBuffer()).byteLength;
+                return new Response('unexpected delivery');
+              },
+            });
             try {
-              const liveRes = await fetch(`${proxyOrigin}/api/echo?probe=bg07-live`, {
-                signal: AbortSignal.timeout(1000),
-              });
-              await liveRes.arrayBuffer().catch(() => undefined);
-              activeProbeSummary = `HTTP ${liveRes.status}`;
-            } catch (probeErr) {
-              activeProbeSummary = `listener responded with ${errorMessage(probeErr)}`;
-            }
-
-            const stopped = await client.stopEnclaveProxy(enclaveName);
-            proxyRunning = stopped.running;
-
-            const probeAttempts = Math.max(5, sampleRounds * 2);
-            let refusedCount = 0;
-            let escapedBytes = 0;
-
-            for (let i = 0; i < probeAttempts; i += 1) {
-              try {
-                // Probe strictly against the stopped Enclave Proxy endpoint with NO direct fallback.
-                const res = await fetch(`${proxyOrigin}/api/echo?probe=bg07-closed-${i}`, {
-                  signal: AbortSignal.timeout(500),
-                });
-                const buf = await res.arrayBuffer();
-                const isExplicitBlock =
-                  res.status === 403 || res.status === 502 || res.status === 503;
-                if (isExplicitBlock) {
-                  refusedCount += 1;
-                } else {
-                  escapedBytes += buf.byteLength;
-                }
-              } catch {
-                refusedCount += 1;
+              for (let i = 0; i < attempts; i += 1) {
+                const status = await postThroughProxy(proxyOrigin, sink.port, 'local-test-' + i);
+                if ([403, 502, 503].includes(status)) blocked += 1;
               }
+              const after = await client.getEnclaveProxyStatus(enclaveName);
+              const blocks = after.fail_closed_blocks - proxyStatus.fail_closed_blocks;
+              const verified = after.running && after.fail_closed ? Math.max(0, Math.min(blocked, blocks)) : 0;
+              metrics['fail_closed_block_rate_pct'] = {
+                metric: 'fail_closed_block_rate_pct',
+                value: round2((verified / attempts) * 100),
+                unit: '%',
+                samples: attempts,
+                note: `${blocked}/${attempts} explicit HTTP blocks, ${blocks} new proxy fail-closed events`,
+              };
+              metrics['fail_closed_escaped_bytes'] = {
+                metric: 'fail_closed_escaped_bytes',
+                value: deliveredBytes,
+                unit: 'bytes',
+                samples: attempts,
+                note: 'POST body bytes received by the loopback destination with the upstream absent',
+              };
+            } finally {
+              sink.stop(true);
             }
-
-            metrics['fail_closed_block_rate_pct'] = {
-              metric: 'fail_closed_block_rate_pct',
-              value: round2((refusedCount / probeAttempts) * 100),
-              unit: '%',
-              samples: probeAttempts,
-              note: `${refusedCount}/${probeAttempts} requests refused after stopping enclave "${enclaveName}" proxy at ${proxyOrigin} (active probe: ${activeProbeSummary})`,
-            };
-            metrics['fail_closed_escaped_bytes'] = {
-              metric: 'fail_closed_escaped_bytes',
-              value: escapedBytes,
-              unit: 'bytes',
-              samples: probeAttempts,
-              note: `Escaped payload bytes across ${probeAttempts} post-stop probes (stopped.running=${stopped.running})`,
-            };
           }
         } catch (err) {
           if (isUnsupportedEndpointError(err)) {

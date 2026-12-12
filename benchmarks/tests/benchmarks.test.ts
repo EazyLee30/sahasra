@@ -1,3 +1,6 @@
+import { runTimedBlocks } from '../head-to-head/runner.ts';
+import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
+import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -519,6 +522,22 @@ describe('Benchmark Reporter (benchmarks/reporter.ts)', () => {
   });
 });
 
+// These two HTTP fixtures test daemon compatibility and gate routing. Their invented
+// timings must stay independent of OS scheduling. Scope the clock to each mock call.
+async function runMockDaemon(
+  options: Parameters<typeof runBenchmarks>[0],
+  elapsed: () => number,
+) {
+  const now = Object.getOwnPropertyDescriptor(performance, 'now');
+  Object.defineProperty(performance, 'now', { configurable: true, value: elapsed });
+  try {
+    return await runBenchmarks(options);
+  } finally {
+    if (now) Object.defineProperty(performance, 'now', now);
+    else Reflect.deleteProperty(performance, 'now');
+  }
+}
+
 describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', () => {
   test('parseCliArgs parses all supported flags, defaults, inline = syntax, and rejects invalid args', () => {
     expect(parseCliArgs([])).toEqual({
@@ -615,7 +634,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg08?.metrics['script_pipeline_latency_ms']?.value).toBeLessThanOrEqual(25);
       expect(bg08?.metrics['script_pipeline_browser_launched']?.value).toBe(0);
       expect(bg08?.metrics['script_pipeline_browser_launched']?.note).toContain('false');
-      expect(bg08?.metrics['script_pipeline_browser_launched']?.note).toContain('0 Chromium RAM');
+      expect(bg08?.metrics['script_pipeline_browser_launched']?.note).toContain('no browser launch reported');
       expect(
         bg08?.notes.some(
           (n) =>
@@ -644,6 +663,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
   });
 
   test('end-to-end daemon mode integrates with SahasraClient against a live mock HTTP sahasrad', async () => {
+    let elapsed = 0;
     const daemonToken = 'daemon-bench-token-01';
     const activeHands = new Map<string, { url: string; rev: number; state: string }>();
     let handSeq = 0;
@@ -653,6 +673,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
+        elapsed += 1;
         const url = new URL(req.url);
         if (req.headers.get('authorization') === `Bearer ${daemonToken}`) {
           authSeenCount += 1;
@@ -840,21 +861,21 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     });
 
     try {
-      const report = await runBenchmarks({
+      const report = await runMockDaemon({
         mode: 'daemon',
         gates: 'all',
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         bearerToken: daemonToken,
         warmupRounds: 1,
         sampleRounds: 2,
-      });
+      }, () => elapsed);
 
       expect(report.mode).toBe('live-daemon');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
       expect(report.gates).toHaveLength(8);
       expect(report.summary.failed).toBe(0);
-      expect(report.summary.passed).toBe(5);
-      expect(report.summary.skipped).toBe(3);
+      expect(report.summary.passed).toBe(4);
+      expect(report.summary.skipped).toBe(4);
       expect(report.summary.overallStatus).toBe('PASS');
 
       // BG-03, BG-06, and BG-08 gracefully SKIP in legacy MVP daemon mode
@@ -878,15 +899,15 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       );
       expect(bg02Mvp?.checks.find((c) => c.metric === 'governor_response_ms')?.status).toBe('SKIP');
 
-      // BG-05 gracefully SKIPs focus_measured_fps on /stream 404 and falls back to /resume RTT on /input 404
+      // BG-05 skips unavailable WS and input measurements. Resume is a different operation.
       const bg05Mvp = report.gates.find((g) => g.gateId === 'BG-05');
-      expect(bg05Mvp?.status).toBe('PASS');
+      expect(bg05Mvp?.status).toBe('SKIP');
       expect(bg05Mvp?.metrics['focus_measured_fps']).toBeUndefined();
       expect(bg05Mvp?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
       expect(bg05Mvp?.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
-      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
-      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.note).toContain('/resume');
-      expect(bg05Mvp?.metrics['input_rtt_p95_ms']?.note).toContain('404');
+      expect(bg05Mvp?.metrics['input_rtt_p95_ms']).toBeUndefined();
+      expect(bg05Mvp?.metrics['takeover_ttff_p95_ms']).toBeUndefined();
+      expect(bg05Mvp?.metrics['resume_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
 
       // BG-07 gracefully skips fail-closed when proxy endpoints return 404 while still measuring /v1/audit
       const bg07Mvp = report.gates.find((g) => g.gateId === 'BG-07');
@@ -909,7 +930,8 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     }
   });
 
-  test('end-to-end daemon mode runs all 7 gates BG-01..BG-07 against a full Phase 4–6 mock sahasrad with zero skips', async () => {
+  test('end-to-end daemon mode runs all 7 gates BG-01..BG-07 against a Phase 4–6 mock with partial telemetry', async () => {
+    let elapsed = 0;
     const daemonToken = 'daemon-phase456-token-02';
     interface MockHandState {
       handId: string;
@@ -963,6 +985,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
+        elapsed += 1;
         const url = new URL(req.url);
         if (req.headers.get('authorization') === `Bearer ${daemonToken}`) {
           authSeenCount += 1;
@@ -1008,11 +1031,10 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
           const engineMode: 'full' | 'eco' = body.engine_mode === 'eco' ? 'eco' : 'full';
           if (engineMode === 'full') {
             fullHandsCreated += 1;
-            // Realistic cold Chromium spawn delay so Eco vs Full speedup cleanly exceeds 3.5x.
-            await Bun.sleep(22);
+            elapsed += 22;
           } else {
             ecoHandsCreated += 1;
-            await Bun.sleep(1);
+            elapsed += 1;
           }
 
           handSeq += 1;
@@ -1350,7 +1372,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
               port: 0,
               fetch() {
                 proxyLiveProbeCount += 1;
-                return new Response('enclave-proxy-active', { status: 200 });
+                return new Response('blocked', { status: 502 });
               },
             });
             const port = proxyServer.port;
@@ -1387,6 +1409,8 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
             return wrap({
               enclave,
               running: Boolean(active),
+              fail_closed_blocks: proxyLiveProbeCount,
+              upstream_configured: false,
               listen_addr: active?.listenAddr ?? null,
               port: active?.port ?? null,
               proxy_url: active ? `http://${active.listenAddr}` : null,
@@ -1469,37 +1493,37 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     });
 
     try {
-      const report = await runBenchmarks({
+      const report = await runMockDaemon({
         mode: 'daemon',
         gates: ['BG-01', 'BG-02', 'BG-03', 'BG-04', 'BG-05', 'BG-06', 'BG-07'],
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         bearerToken: daemonToken,
         warmupRounds: 1,
         sampleRounds: 2,
-      });
+      }, () => elapsed);
 
       expect(report.mode).toBe('live-daemon');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
       expect(report.gates).toHaveLength(7);
-      expect(report.summary.skipped).toBe(0);
+      expect(report.summary.skipped).toBe(1);
       expect(report.summary.failed).toBe(0);
       expect(report.summary.warned).toBe(0);
-      expect(report.summary.passed).toBe(7);
+      expect(report.summary.passed).toBe(6);
       expect(report.summary.overallStatus).toBe('PASS');
 
-      // BG-01: Full + Eco real speedup ratio >= 3.5x
+      // BG-01 uses the fixture durations for the two engine modes.
       const bg01 = report.gates.find((g) => g.gateId === 'BG-01');
       expect(bg01?.status).toBe('PASS');
       expect(bg01?.metrics['chromium_cdp_ready_p95_ms']?.value).toBeGreaterThan(0);
       expect(bg01?.metrics['first_snapshot_p95_ms']?.value).toBeGreaterThan(0);
-      expect(bg01?.metrics['eco_speedup_ratio']?.value).toBeGreaterThanOrEqual(3.5);
+      expect(bg01?.metrics['eco_speedup_ratio']?.value).toBe(11.5);
 
       // BG-02: Full (160 MiB) vs Eco (32 MiB) -> 20% <= 35%
       const bg02 = report.gates.find((g) => g.gateId === 'BG-02');
       expect(bg02?.status).toBe('PASS');
       expect(bg02?.metrics['single_hand_delta_rss_mb']?.value).toBe(160);
       expect(bg02?.metrics['eco_to_full_rss_ratio_pct']?.value).toBe(20);
-      expect(bg02?.metrics['oom_kills']?.value).toBe(0);
+      expect(bg02?.metrics['oom_kills']).toBeUndefined();
 
       // BG-03: Zero-residual hibernate + checkpoint wake telemetry (Full + Eco)
       const bg03 = report.gates.find((g) => g.gateId === 'BG-03');
@@ -1508,24 +1532,25 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(bg03?.metrics['hibernated_child_rss_mb']?.value).toBe(0);
       expect(bg03?.metrics['resume_full_p95_ms']?.value).toBeGreaterThan(0);
       expect(bg03?.metrics['resume_eco_p95_ms']?.value).toBeGreaterThan(0);
-      expect(bg03?.metrics['cookie_url_recovery_pct']?.value).toBe(100);
-      expect(bg03?.metrics['local_storage_recovery_pct']?.value).toBe(100);
+      // This mock reports 100% recovery but never returns actual probe results.
+      expect(bg03?.metrics['cookie_url_recovery_pct']).toBeUndefined();
+      expect(bg03?.metrics['local_storage_recovery_pct']).toBeUndefined();
 
       // BG-04 & BG-05: Token compression & takeover responsiveness
       expect(report.gates.find((g) => g.gateId === 'BG-04')?.status).toBe('PASS');
-      expect(report.gates.find((g) => g.gateId === 'BG-05')?.status).toBe('PASS');
+      expect(report.gates.find((g) => g.gateId === 'BG-05')?.status).toBe('SKIP');
 
       // BG-06: Bidirectional Eco <-> Full migration matrix & IndexedDB/SW warning honesty
       const bg06 = report.gates.find((g) => g.gateId === 'BG-06');
       expect(bg06?.status).toBe('PASS');
       expect(bg06?.metrics['static_migration_success_pct']?.value).toBe(100);
-      expect(bg06?.metrics['spa_route_fidelity_pct']?.value).toBe(100);
-      expect(bg06?.metrics['auth_session_retention_pct']?.value).toBe(100);
+      expect(bg06?.metrics['spa_route_fidelity_pct']).toBeUndefined();
+      expect(bg06?.metrics['auth_session_retention_pct']).toBeUndefined();
       expect(bg06?.metrics['indexeddb_warning_emitted_pct']?.value).toBe(100);
       expect(migrateEcoToFullCount).toBeGreaterThanOrEqual(2);
       expect(migrateFullToEcoCount).toBeGreaterThanOrEqual(2);
 
-      // BG-07: Real ephemeral loopback proxy stop -> genuine connection-refused fail-closed + /v1/audit
+      // BG-07: Active loopback proxy returns explicit blocks with matching counters + /v1/audit
       const bg07 = report.gates.find((g) => g.gateId === 'BG-07');
       expect(bg07?.status).toBe('PASS');
       expect(bg07?.metrics['fail_closed_block_rate_pct']?.value).toBe(100);
@@ -2038,12 +2063,12 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         ),
       ).toBe(true);
 
-      // Verify WS query params (1 Focus stream + 6 Grid thumbnail streams), Bearer auth, input payload variety, and cleanup
-      expect(observedStreams).toHaveLength(7);
+      // Verify WS query params (3 Focus streams + 6 Grid thumbnail streams), Bearer auth, input payload variety, and cleanup
+      expect(observedStreams).toHaveLength(9);
       expect(observedStreams[0]?.fps).toBe('24');
       expect(observedStreams[0]?.quality).toBe('70');
       expect(observedStreams[0]?.auth).toBe(`Bearer ${daemonToken}`);
-      for (const gridStream of observedStreams.slice(1)) {
+      for (const gridStream of observedStreams.slice(3)) {
         expect(gridStream.fps).toBe('2');
         expect(gridStream.quality).toBe('50');
         expect(gridStream.auth).toBe(`Bearer ${daemonToken}`);
@@ -2054,7 +2079,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(activeHands.size).toBe(0);
 
       await Bun.sleep(30);
-      expect(streamClosedCount).toBeGreaterThanOrEqual(7);
+      expect(streamClosedCount).toBeGreaterThanOrEqual(9);
     } finally {
       for (const timer of openTimers) {
         clearInterval(timer);
@@ -2064,7 +2089,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     }
   });
 
-  test('end-to-end daemon mode degrades BG-02 governor & BG-05 stream/input to SKIP and /resume fallback on HTTP 404 and 0-frame WS', async () => {
+  test('end-to-end daemon mode degrades BG-02 governor & BG-05 stream/input to SKIP on HTTP 404 and 0-frame WS', async () => {
     let streamMode: '404' | 'zero_frames' = '404';
     let inputAttempts = 0;
     let govStatusAttempts = 0;
@@ -2289,13 +2314,13 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(govStatusAttempts).toBe(1);
 
       const bg05 = report404.gates.find((g) => g.gateId === 'BG-05');
-      expect(bg05?.status).toBe('PASS');
+      expect(bg05?.status).toBe('SKIP');
       expect(bg05?.metrics['focus_measured_fps']).toBeUndefined();
       expect(bg05?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
       expect(bg05?.notes.some((n) => n.includes('focus_measured_fps left SKIP'))).toBe(true);
-      expect(bg05?.metrics['input_rtt_p95_ms']?.value).toBeGreaterThanOrEqual(0);
-      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('POST /v1/hands/{id}/resume');
-      expect(bg05?.metrics['input_rtt_p95_ms']?.note).toContain('HTTP 404');
+      expect(bg05?.metrics['input_rtt_p95_ms']).toBeUndefined();
+      expect(bg05?.metrics['takeover_ttff_p95_ms']).toBeUndefined();
+      expect(bg05?.notes.some(n => n.includes('input returned HTTP 404'))).toBe(true);
       // After the first 404 on /input, probing is disabled for remaining rounds.
       expect(inputAttempts).toBe(1);
       expect(activeHands.size).toBe(0);
@@ -2315,7 +2340,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       });
 
       const bg05Zero = reportZeroFrames.gates.find((g) => g.gateId === 'BG-05');
-      expect(bg05Zero?.status).toBe('PASS');
+      expect(bg05Zero?.status).toBe('SKIP');
       expect(bg05Zero?.metrics['focus_measured_fps']).toBeUndefined();
       expect(bg05Zero?.checks.find((c) => c.metric === 'focus_measured_fps')?.status).toBe('SKIP');
       expect(bg05Zero?.metrics['grid6_desk_cpu_pct']).toBeUndefined();
@@ -2885,6 +2910,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
     let schedSeq = 0;
     let scriptRunCount = 0;
     let supportScriptRunEndpoint = true;
+    let hybridDispatch = 4.2;
 
     const mockDaemon = Bun.serve({
       hostname: '127.0.0.1',
@@ -3064,7 +3090,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
             execution_profile: profile,
             clock_offset_ms: body.calibrate_server_clock ? -2.4 : null,
             probe_rtt_ms: probeRttMs,
-            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? 4.2 : 68.5,
+            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? hybridDispatch : 68.5,
             checkout_url: checkoutUrl,
             order_id: orderId,
             persisted: true,
@@ -3131,7 +3157,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       expect(bg08.metrics['script_pipeline_browser_launched']?.note).toContain(
         'script_pipeline_browser_launched=false',
       );
-      expect(bg08.metrics['script_pipeline_browser_launched']?.note).toContain('0 Chromium RAM');
+      expect(bg08.metrics['script_pipeline_browser_launched']?.note).toContain('no browser launch reported');
       expect(
         bg08.notes.some(
           (n) =>
@@ -3150,6 +3176,7 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
 
       // 2. Graceful degradation when legacy daemon returns HTTP 404 on /v1/hands/script/run
       supportScriptRunEndpoint = false;
+      hybridDispatch = 0;
       const legacyReport = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-08'],
@@ -3159,6 +3186,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       });
       const legacyBg08 = legacyReport.gates[0]!;
       expect(legacyBg08.status).toBe('PASS');
+      expect(legacyBg08.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
+      expect(legacyBg08.metrics['hybrid_handoff_p95_ms']?.value).toBeGreaterThan(0);
       expect(legacyBg08.metrics['script_pipeline_latency_ms']).toBeUndefined();
       expect(legacyBg08.metrics['script_pipeline_browser_launched']).toBeUndefined();
       expect(
@@ -3166,6 +3195,93 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       ).toBe(true);
     } finally {
       mockDaemon.stop(true);
+    }
+  });
+});
+
+describe('Head-to-head live measurement guards', () => {
+  test('timed blocks preserve sample order and recompute statistics across all rounds', async () => {
+    const samples = [[2, 1], [31, 4], [5, 3]];
+    const run = async () => [{
+      contender: 'browser', scope: 'cold', status: 'OK' as const, note: '',
+      samplesMs: samples.shift() ?? [], summaryMs: null,
+    }];
+    const rows = await runTimedBlocks({ blocks: 3, rounds: 2 }, run);
+    expect(rows[0]?.samplesMs).toEqual([2, 1, 31, 4, 5, 3]);
+    expect(rows[0]?.summaryMs).toMatchObject({ count: 6, min: 1, p50: 3.5, max: 31 });
+    expect(samples).toHaveLength(0);
+  });
+
+  test('rejects changes in contenders, partial timings and unverified outcomes', async () => {
+    const cfg = { rounds: 1, blocks: 2 };
+    const row = {
+      contender: 'browser', flow: 'warm', roundTrips: 1, status: 'OK' as const,
+      verifiedMutation: true, samplesMs: [4], note: '', summaryMs: null,
+    };
+    let i = 0;
+    await expect(runTimedBlocks(cfg, async () => [{ ...row, contender: String(i++) }]))
+      .rejects.toThrow('Contenders changed');
+    await expect(runTimedBlocks(cfg, async () => [{ ...row, verifiedMutation: false }]))
+      .rejects.toThrow('Incomplete');
+    for (const samplesMs of [[], [NaN], [-1], [0, 1]]) {
+      await expect(runTimedBlocks(cfg, async () => [{ ...row, samplesMs }]))
+        .rejects.toThrow('Incomplete');
+    }
+  });
+
+  test('reports measured host sharing only for live, distinct Hands owned by the test', () => {
+    const ids = ['a', 'b', 'c', 'd', 'e'];
+    const live = [22, 23, 24, 25, 26, 27];
+    expect(countHandHosts(ids, [22, 22, 22, 22, 22], live)).toBe(1);
+    expect(countHandHosts(ids, [22, 23, 24, 25, 26], live)).toBe(5);
+    expect(countHandHosts(ids, [22, 22, 22, 23, 23], live)).toBe(2);
+    for (const invalid of [27.1, undefined, '22', 42, 0]) {
+      expect(() => countHandHosts(ids, [22, 22, 22, 22, invalid], live)).toThrow('PID');
+    }
+    expect(() => countHandHosts([...ids.slice(1), 'e'], live.slice(0, 5), live)).toThrow('distinct');
+    expect(() => countHandHosts(ids, live, live)).toThrow('distinct');
+  });
+
+  test('requires the right page and both state changes in timed responses', () => {
+    verifyPage('Search documentation', 'http://127.0.0.1/docs');
+    expect(() => verifyPage('Sahasra', 'http://127.0.0.1/docs')).toThrow();
+    verifyInitial('Showing 8 of 8 hands. Live events: 0');
+    verifyMutation('Showing 4 of 8 hands. Live events: 1');
+    expect(() => verifyInitial('Showing 4 of 8 hands. Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 8 of 8 hands. Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands. Live events: 10')).toThrow();
+    expect(countTokens('Example text', false)).toBeGreaterThan(0);
+  });
+
+  test('matches displayed viewport and measures decoded PNG bytes exactly', () => {
+    const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const image = { content: [{ type: 'image', mimeType: 'image/png', data }] };
+    expect(readViewport('heading "Viewport 1280x713"')).toBe('1280x713');
+    expect(() => readViewport('Viewport 0x0')).toThrow();
+    expect(extractImageBytes(image)).toBe(68);
+    expect(pngBytes(image, '1x1')).toBe(68);
+    expect(() => pngBytes(image, '1280x713')).toThrow();
+    expect(() => pngBytes({ content: [] }, '1x1')).toThrow();
+    expect(() => pngBytes({ content: [{ type: 'image', mimeType: 'image/png', data: 'QQ==' }] }, '1x1')).toThrow();
+  });
+
+  test('requires the owned active session PID for RSS', () => {
+    const session = { active: true, pid: 145, runtime: { browserLaunched: true, session: 'ours' } };
+    const json = JSON.stringify({ data: session });
+    expect(sessionPid(json, 'ours')).toBe(145);
+    expect(() => sessionPid(json, 'other')).toThrow();
+    session.active = false;
+    expect(() => sessionPid(JSON.stringify({ data: session }), 'ours')).toThrow();
+  });
+
+  test('MCP tool-level errors cannot count as successful samples', async () => {
+    const mcp = McpStdioClient.spawn(['bun', '-e',
+      'for await(const line of console) {const {id}=JSON.parse(line); console.log(JSON.stringify({jsonrpc:"2.0",id,result:{isError:true,content:[{type:"text",text:"unavailable"}]}}))}',
+    ]);
+    try {
+      await expect(mcp.callTool('example', {}, 1500)).rejects.toThrow(/unavailable/);
+    } finally {
+      await mcp.close();
     }
   });
 });

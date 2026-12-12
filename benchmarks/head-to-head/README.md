@@ -1,52 +1,37 @@
-# Sahasra Head-to-Head Browser Automation Benchmark
+# Local browser comparison
 
-Reproducible, zero-dependency benchmark harness comparing **Sahasra** (`full` Chromium CDP & `eco` pure-Rust HTTP/AXTree) against:
+Use the same Chrome executable and a loopback fixture server for Sahasra, Playwright MCP, Chrome DevTools MCP and agent-browser. The optional cua-driver test lists MCP tools only. The screenshot rows use Chrome DevTools without desktop control or vision inference.
 
-- **Playwright MCP** (`@playwright/mcp`)
-- **Chrome DevTools MCP** (`chrome-devtools-mcp`)
-- **Vercel `agent-browser`**
-- **CUA / Vision Screenshot Baseline** (`cua-driver mcp` schema + real 1280×720 headless Chrome PNG capture)
+## Run
 
-> [!IMPORTANT]
-> **§4.1 Iron Rule**: Zero synthetic estimates. Every timing, byte size, token count, and OS process-tree RSS figure is measured live against local binaries and the deterministic offline fixture server (`../fixtures/server.ts` on `127.0.0.1:0`), stamped with host hardware, OS, binary versions, git SHA, and UTC timestamp. Unavailable contenders are recorded as `SKIP` / `N/A`.
-
-## Suites
-
-| Suite | What It Measures |
-| :--- | :--- |
-| **B1 — MCP Tool-Schema Context Tax** | `tools/list` count, JSON bytes, estimated tokens, and `initialize + tools/list` latency (CLI-first tools report `0` permanent MCP schema tokens). |
-| **B2 — Cold Start + First Readable Snapshot (`/docs`)** | Wall-clock P50 / P95 / Mean latency from cold start to a verified readable snapshot on `/docs` (`1280×720`). Measures both Sahasra warm-daemon (normal workflow) and cold-daemon (worst-case from zero processes). |
-| **B3 — Snapshot Payload & Token Efficiency** | Exact byte & estimated token payloads across `/docs`, `/spa`, `/checkout`, `/stress`, plus the post-interaction state update on `/spa` (`Live events: 1`). Includes Sahasra compact text, `include_text=true`, raw MCP JSON, and real 1280×720 PNG bytes + published vision-tile token costs. |
-| **B4 — Multi-Step Interaction E2E Latency (`/spa`)** | Warm-page latency for `fill("Filter hands", "eco")` → `click("Increment Counter")` → observe updated state, asserting real DOM mutation `Live events: 0 -> 1`. |
-| **B5 — Real OS Process-Tree RSS Memory** | Recursive `ps -axo pid,ppid,rss,command` MiB sums across 1 session, 5 concurrent sessions, and Sahasra post-hibernation reclamation (`hand_hibernate`). |
-
-## Fairness & Methodology Rules
-
-1. **No `npx` in timed loops**: `discoverBinaries()` resolves direct executables (`PATH`, `target/release/`, `~/.npm/_npx/*/node_modules/.bin/`) before any timer starts so Node/npm tools are never penalized by package-manager startup.
-2. **Same local Chrome & viewport (`1280×720`)**: Every Chromium contender launches the exact same local Chrome binary with `--viewport` / `--viewport-size 1280x720` against the same offline `127.0.0.1` fixture server.
-3. **Zero desktop hijacking**: `cua-driver` is never asked to take over the live host display; its MCP schema tax is measured directly while vision payload/capture timings use real headless Chrome 1280×720 PNG screenshots plus deterministic Claude/GPT-4o vision-tile formulas.
-4. **Full process cleanup**: Every spawned daemon, MCP server, browser descendant tree, and `agent-browser` session is terminated in `finally` blocks.
-
-## Running Locally
+From the repository root, with Bun and the tools installed, run
 
 ```bash
-# Build optimized Sahasra release binaries first (recommended)
-cargo build --release -p sahasra-cli -p sahasrad
-
-# Run all 5 suites (1 warmup + 3 measured rounds) and write JSON + Markdown reports
-bun run benchmarks/head-to-head/runner.ts \
-  --warmup 1 \
-  --rounds 3 \
-  --output benchmarks/results/v1.3.2/head-to-head
-
-# Run a single suite and print Markdown to stdout
-bun run benchmarks/head-to-head/runner.ts --suites B1,B3 --warmup 0 --rounds 1
+bun run benchmarks/head-to-head/runner.ts --warmup 1 --rounds 7 \
+  --tokenizer o200k_base --output benchmarks/results/local/head-to-head
 ```
 
-Optional environment overrides for contender binary paths:
-`SAHASRA_BIN`, `SAHASRAD_BIN`, `SAHASRA_CHROMIUM_BIN`, `PLAYWRIGHT_MCP_BIN`, `CHROME_DEVTOOLS_MCP_BIN`, `AGENT_BROWSER_BIN`, `CUA_DRIVER_BIN`.
+Exact counts require `python3` with `tiktoken` and the `o200k_base` encoding available locally. To cache it in advance run `python3 -c 'import tiktoken; tiktoken.get_encoding("o200k_base")'`. The default `--tokenizer estimate` uses the approximate offline estimator. Tokenization happens outside timed operations. Counts refer to the indicated text or serialized tool array. Model-specific tool wrapping, client context selection and image pricing vary.
 
-## Published Reference Runs
+Use `--suites B1,B3` to select suites. Without an output prefix the runner prints Markdown. Executables are resolved before the timers start. Use `SAHASRA_BIN`, `SAHASRAD_BIN`, `SAHASRA_CHROMIUM_BIN`, `PLAYWRIGHT_MCP_BIN`, `CHROME_DEVTOOLS_MCP_BIN`, `AGENT_BROWSER_BIN` and `CUA_DRIVER_BIN` to pin paths. Discovery can find an optimized local build, PATH executables or cached npm tools. Check the versions in each report.
+
+## How to read the results
+
+| Suite | What the runner measures |
+| --- | --- |
+| B1 | One MCP initialization and tools/list per profile. CLI-only transport has no comparable schema sample. |
+| B2 | Fresh process or Hand to first readable docs snapshot. The separate PNG row times capture. Playwright may return the first snapshot with navigation. OS file caches may be warm. |
+| B3 | One payload per fixture and representation. Compact trees omit some text. Post-action cells report whether the counter was present in the returned text. PNG sizes use decoded bytes and checked dimensions. |
+| B4 | Warm-page filter, click and observation with each tool's default waits. Every round must start at 0 events and 8 visible rows and end at 1 event and 4 rows. Timing includes replies and any CLI process launches. |
+| B5 | One recursive RSS reading after one session, five concurrent sessions and supported hibernation. Includes owned MCP, daemon and browser processes. For Full Hands, the runner counts distinct browser PIDs reported by the daemon and checks that each belongs to its live process tree. This captures fallback to dedicated browsers. Shared pages can be counted repeatedly. Independent daemons, browser contexts and static Eco sessions provide different isolation and functionality. |
+
+Only B2 and B4 use warmup and repeated samples. Tools run sequentially. Set `--blocks 4 --warmup 1 --rounds 3` to repeat each timed suite four times. Each block starts fresh sessions and runs all contenders in a fixed order, with one warmup and three timed operations per variant. Summaries pool all 12 observations per variant. The raw arrays retain block order. The default is one block. Allow the host to settle before comparative runs. Small-sample percentiles are descriptive, and performance depends on launch flags, caching and the test machine.
+
+A preflight reads the CSS viewport from each renderer. The headless outer window may have different dimensions. If agent-browser differs, check `AGENT_BROWSER_ARGS` (default `--window-size=1280,800`). The runner aborts on a mismatch, a failed command or missing required content. Uninstalled tools appear in the version stamp and may be omitted from individual suites.
+
+## Published runs
+
+- [Sahasra 1.3.4 on Apple M5](../results/v1.3.4/README.md) includes measured viewports, checked page changes, exact text counts and repeat timing under varying host load.
 
 - [`wave-k` Post-Optimization Apple Silicon Reference Report](../results/wave-k/head-to-head.md) ([raw JSON](../results/wave-k/head-to-head.json)) — lean MCP schemas (`--profile core`), compact MCP wire payloads, parallel CDP + pipelined input, and omnibox/BFCache-trimmed Chromium pooling.
 - [`v1.3.2` Baseline Apple Silicon Reference Report](../results/v1.3.2/head-to-head.md) ([raw JSON](../results/v1.3.2/head-to-head.json)) — pre-Wave-K baseline on the exact same machine and Chrome version.
