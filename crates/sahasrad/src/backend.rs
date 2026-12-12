@@ -1175,19 +1175,25 @@ impl HandRecord {
             }
             ActKind::WaitForSelector {
                 selector, state, ..
-            } => {
-                if *state != sahasra_core::SelectorState::Attached {
-                    return Err(SahasraError::ProtocolError(
-                        "the simulated backend only supports attached selector waits".to_owned(),
-                    ));
-                }
-                self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
-                Ok(None)
-            }
+            } => self.apply_selector_wait(selector, *state),
             ActKind::Upload { handle, files } => {
                 self.apply_upload_action(handle, files, actor, now)
             }
         }
+    }
+
+    fn apply_selector_wait(
+        &mut self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+    ) -> SahasraResult<Option<DaemonEvent>> {
+        if state != sahasra_core::SelectorState::Attached {
+            return Err(SahasraError::ProtocolError(
+                "the simulated backend only supports attached selector waits".to_owned(),
+            ));
+        }
+        self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
+        Ok(None)
     }
 
     fn find_node_index_or_log_error(&mut self, handle: &str) -> SahasraResult<usize> {

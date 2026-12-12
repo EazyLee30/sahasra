@@ -2586,30 +2586,6 @@ mod tests {
                     timeout_ms: 3_000,
                 },
             ),
-            (
-                &["sahasra", "act", "h1", "wait-selector", "form.checkout"],
-                ActKind::WaitForSelector {
-                    state: sahasra_core::SelectorState::Attached,
-                    selector: "form.checkout".to_owned(),
-                    timeout_ms: 5_000,
-                },
-            ),
-            (
-                &[
-                    "sahasra",
-                    "act",
-                    "h1",
-                    "wait-selector",
-                    "#spinner",
-                    "--state",
-                    "hidden",
-                ],
-                ActKind::WaitForSelector {
-                    state: sahasra_core::SelectorState::Hidden,
-                    selector: "#spinner".to_owned(),
-                    timeout_ms: 5_000,
-                },
-            ),
         ];
 
         for (argv, expected) in cases {
@@ -2622,6 +2598,34 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_selector_wait_states() {
+        use sahasra_core::SelectorState;
+
+        let command = ["sahasra", "act", "h1", "wait-selector", "#spinner"];
+        for (extra, state) in [
+            (&[][..], SelectorState::Attached),
+            (&["--state", "hidden"][..], SelectorState::Hidden),
+            (&["--state", "detached"][..], SelectorState::Detached),
+            (&["--state", "visible"][..], SelectorState::Visible),
+        ] {
+            let cli =
+                Cli::try_parse_from(command.into_iter().chain(extra.iter().copied())).unwrap();
+            let Command::Act(args) = cli.command else {
+                panic!("expected act")
+            };
+            assert_eq!(
+                ActKind::from(args.action),
+                ActKind::WaitForSelector {
+                    state,
+                    selector: "#spinner".to_owned(),
+                    timeout_ms: 5_000,
+                }
+            );
+        }
+        assert!(Cli::try_parse_from(command.into_iter().chain(["--state", "gone"])).is_err());
     }
 
     #[test]
