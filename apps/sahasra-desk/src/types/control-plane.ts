@@ -407,6 +407,20 @@ export interface CreateHandRequestDto {
   interaction_mode?: InteractionMode;
 }
 
+export type HandNavigationRequest =
+  | { action: 'goto'; url: string }
+  | { action: 'back' | 'forward' | 'reload' };
+
+export interface HandPageDetails {
+  url: string;
+  title: string;
+  snapshot_rev: number;
+}
+
+export interface HandSnapshot extends HandPageDetails {
+  text: string;
+}
+
 export interface HibernateResultDto {
   hand_id: string;
   previous_state: HandState;
@@ -551,7 +565,7 @@ export interface ScreencastWireFrameDto {
   timestamp_ms: number;
   fps_target: number;
   measured_fps: number;
-  source: 'ws' | 'demo';
+  source: 'ws' | 'screenshot' | 'demo';
   byte_length?: number;
   device_scale?: number;
 }
