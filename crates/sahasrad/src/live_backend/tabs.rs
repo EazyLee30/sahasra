@@ -294,21 +294,26 @@ impl LiveChromiumBackend {
         if entry.cancel.is_cancelled() {
             return Err(SahasraError::HandNotFound(hand.to_string()));
         }
-        let (enclave, engine_mode) = {
+        let (enclave, engine_mode, state, frozen) = {
             let meta = entry.meta.read().await;
-            if request.is_some() {
-                require_running_state(meta.summary.state)?;
-                if meta.agent_queue_frozen {
-                    return Err(SahasraError::PolicyDenied(
-                        "Hand input is frozen".to_owned(),
-                    ));
-                }
-            } else {
-                require_inspectable_state(meta.summary.state)?;
-            }
-            (meta.summary.enclave.clone(), meta.summary.engine_mode)
+            (
+                meta.summary.enclave.clone(),
+                meta.summary.engine_mode,
+                meta.summary.state,
+                meta.agent_queue_frozen,
+            )
         };
         self.check_enclave_access(&auth, &enclave, None).await?;
+        if request.is_some() {
+            require_running_state(state)?;
+            if frozen {
+                return Err(SahasraError::PolicyDenied(
+                    "Hand input is frozen".to_owned(),
+                ));
+            }
+        } else {
+            require_inspectable_state(state)?;
+        }
         let op = TabOperation {
             auth: &auth,
             hand,

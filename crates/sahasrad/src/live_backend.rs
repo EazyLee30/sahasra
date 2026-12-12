@@ -2704,15 +2704,12 @@ impl LiveChromiumBackend {
                 None,
             );
         }
-        let previous_url = {
+        let current_url = {
             let meta = entry.meta.read().await;
             if let Err(err) = require_running_state(meta.summary.state) {
                 return (Err(err), None);
             }
-            meta.summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned())
+            meta.summary.url.clone()
         };
 
         if goto_url.is_none()
@@ -2722,7 +2719,7 @@ impl LiveChromiumBackend {
                     enclave_name,
                     Some(&PolicyAction::ExecuteAction {
                         action_name: format!("navigate:{}", navigate_action_label(action)),
-                        url: Some(previous_url.clone()),
+                        url: current_url.clone(),
                     }),
                 )
                 .await
@@ -2734,6 +2731,7 @@ impl LiveChromiumBackend {
             Ok(driver) => driver,
             Err(err) => return (Err(err), None),
         };
+        let previous_url = current_url.unwrap_or_else(|| "about:blank".to_owned());
 
         let BrowserNavOutcome { result, net_audit } = tokio::select! {
             biased;
