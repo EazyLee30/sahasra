@@ -517,11 +517,10 @@ pub fn format_migrate_response(resp: &MigrateHandResponse) -> String {
         resp.hand_id, resp.to_mode
     );
     if let Some(engine) = &resp.target_engine {
-        if let Some(from_engine) = resp.from_engine {
-            let _ = write!(out, "\n  engine       : {from_engine} -> {engine}");
-        } else {
-            let _ = write!(out, "\n  engine       : {engine}");
-        }
+        let _ = write!(out, "\n  engine       : {engine}");
+    }
+    if let Some(from_engine) = resp.from_engine {
+        let _ = write!(out, "\n  from_engine  : {from_engine}");
     }
     let _ = write!(
         out,
@@ -1803,8 +1802,8 @@ mod tests {
             hand_id: "h1".to_owned(),
             from_mode: Some(EngineMode::Full),
             to_mode: EngineMode::Eco,
-            from_engine: None,
-            to_engine: None,
+            from_engine: Some(BrowserEngine::Chromium),
+            to_engine: Some(BrowserEngine::Obscura),
             target_engine: Some("obscura".to_owned()),
             url_preserved: None,
             migrated_cookies: 7,
@@ -1815,6 +1814,7 @@ mod tests {
         let rendered_mig = format_migrate_response(&migrate);
         assert!(rendered_mig.contains("migrated hand h1 (full -> eco)"));
         assert!(rendered_mig.contains("engine       : obscura"));
+        assert!(rendered_mig.contains("from_engine  : chromium"));
         assert!(rendered_mig.contains("cookies      : 7"));
         assert!(rendered_mig.contains("storage_keys : 3"));
         assert!(rendered_mig.contains("canvas state cleared"));
