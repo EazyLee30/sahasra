@@ -171,6 +171,58 @@ fn staging_roots(path: &Path) -> usize {
         .sum()
 }
 
+#[cfg(unix)]
+async fn assert_cli_save(
+    app: &Router,
+    home: &Path,
+    hand: &HandSummary,
+    artifact: &BrowserDownload,
+) -> TestResult {
+    let Some(cli) = std::env::var_os("SAHASRA_DOWNLOAD_TEST_CLI") else {
+        return Ok(());
+    };
+    let socket = home.join("downloads.sock");
+    let listener = sahasrad::uds::bind_unix_listener(&socket)?;
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(sahasrad::uds::serve_unix_listener(
+        listener,
+        socket.clone(),
+        app.clone(),
+        stop.clone(),
+    ));
+    let path = home.join("operator-output.bin");
+    let invoke = || {
+        let mut command = tokio::process::Command::new(&cli);
+        command
+            .env("SAHASRA_HOME", home)
+            .env_remove("SAHASRA_TOKEN")
+            .arg("--socket")
+            .arg(&socket)
+            .args(["--json", "hand", "downloads", hand.hand_id.as_str(), "save"])
+            .arg(&artifact.download_id)
+            .arg("--out")
+            .arg(&path)
+            .kill_on_drop(true);
+        command
+    };
+    let first = tokio::time::timeout(Duration::from_secs(10), invoke().output()).await??;
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stdout)
+    );
+    assert_eq!(tokio::fs::read(&path).await?, PAYLOAD);
+    let second = tokio::time::timeout(Duration::from_secs(10), invoke().output()).await??;
+    assert!(
+        !second.status.success(),
+        "CLI save must reject an existing file"
+    );
+    assert_eq!(tokio::fs::read(&path).await?, PAYLOAD);
+    stop.cancel();
+    server.await??;
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "requires the dedicated real-Chromium CI step"]
 #[allow(clippy::too_many_lines)]
@@ -283,6 +335,8 @@ async fn browser_downloads_chromium() -> TestResult {
         base64::engine::general_purpose::STANDARD.decode(content.data_b64)?,
         PAYLOAD
     );
+    #[cfg(unix)]
+    assert_cli_save(&app, temp.path(), &first, &artifact).await?;
     let (status, _) = request::<Value>(
         &app,
         Method::GET,

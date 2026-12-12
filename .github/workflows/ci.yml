@@ -57,7 +57,9 @@ jobs:
       - name: Chromium tab and pooled-context regression
         run: SAHASRA_E2E_CHROME_REQUIRED=1 cargo test -p sahasrad --lib real_chromium_tab_management -- --nocapture
       - name: Controlled browser downloads with real Chrome
-        run: cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
+        run: |
+          cargo build -p sahasra-cli
+          SAHASRA_DOWNLOAD_TEST_CLI="$PWD/target/debug/sahasra" +            cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
