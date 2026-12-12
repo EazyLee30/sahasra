@@ -239,7 +239,7 @@ export class McpStdioClient {
       timeoutMs,
     );
     if (result.isError) {
-      throw new Error(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 300)}`);
+      throw new Error(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 1200)}`);
     }
     return result;
   }
@@ -527,7 +527,7 @@ export function probeVersion(cmd: string[], args: string[] = ['--version']): str
   try {
     const out = execFileSync(cmd[0] ?? '', [...cmd.slice(1), ...args], {
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout: 20_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
     return out.split('\n')[0]?.trim() || 'unknown';

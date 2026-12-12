@@ -259,7 +259,7 @@ function collectMetadata(repoRoot: string, bins: DiscoveredBinaries, cfg: CliCon
   };
 }
 
-class SahasraTestDaemon {
+export class SahasraTestDaemon {
   readonly tmpDir: string;
   readonly socketPath: string;
   private readonly proc: BunSubprocess;
@@ -375,18 +375,19 @@ class SahasraTestDaemon {
   }
 }
 
-async function runAgentBrowser(
+export async function runAgentBrowser(
   bin: string,
   session: string,
   args: string[],
   timeoutMs = 30_000,
+  chromePath = chromeExecutable,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   const proc = Bun.spawn({
     cmd: [bin, '--session', session, ...args],
     env: {
       ...process.env,
       AGENT_BROWSER_NAMESPACE: 'h2h_' + process.pid,
-      AGENT_BROWSER_EXECUTABLE_PATH: chromeExecutable,
+      AGENT_BROWSER_EXECUTABLE_PATH: chromePath,
       AGENT_BROWSER_ARGS: process.env.AGENT_BROWSER_ARGS ?? '--window-size=1280,800',
     },
     stdin: 'ignore',
@@ -411,7 +412,7 @@ async function runAgentBrowser(
   }
 }
 
-function resolvePlaywrightSnapshotText(toolText: string, workDir: string): string {
+export function resolvePlaywrightSnapshotText(toolText: string, workDir: string): string {
   const ymlMatch = /\(([^)]+\.yml)\)/.exec(toolText);
   if (ymlMatch?.[1]) {
     const rawPath = ymlMatch[1];
@@ -423,7 +424,7 @@ function resolvePlaywrightSnapshotText(toolText: string, workDir: string): strin
   return toolText;
 }
 
-function parseChromeDevtoolsPageId(output: string): number {
+export function parseChromeDevtoolsPageId(output: string): number {
   const selected = /^(\d+):.*\[selected\]/m.exec(output);
   if (selected?.[1]) {
     return Number.parseInt(selected[1], 10);
@@ -437,7 +438,7 @@ function parseJsonObject(raw: string): Record<string, unknown> {
   return JSON.parse(raw) as Record<string, unknown>;
 }
 
-function extractSahasraSnapshotText(obj: Record<string, unknown>): string {
+export function extractSahasraSnapshotText(obj: Record<string, unknown>): string {
   if (typeof obj.snapshot === 'string') {
     return obj.snapshot;
   }
@@ -447,7 +448,7 @@ function extractSahasraSnapshotText(obj: Record<string, unknown>): string {
   return '';
 }
 
-function parseSahasraHandle(snapshotText: string, label: string): string {
+export function parseSahasraHandle(snapshotText: string, label: string): string {
   const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(`(@h\\d+:e\\d+)\\s+\\S+\\s+"[^"]*${escaped}[^"]*"`);
   return re.exec(snapshotText)?.[1] ?? '';
