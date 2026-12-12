@@ -6,7 +6,7 @@ use super::{
 };
 use sahasra_core::SahasraError;
 
-pub(super) const HTML: &str = r##"<!doctype html>
+pub(super) const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Hover actionability fixture</title>
 <style>
@@ -39,7 +39,7 @@ pub(super) const HTML: &str = r##"<!doctype html>
     document.body.append(overlay);
   };
 </script>
-"##;
+"#;
 
 #[tokio::test]
 async fn real_chromium_hover_checks_leaf_and_frame_before_dispatch() -> TestResult {
