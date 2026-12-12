@@ -2536,7 +2536,7 @@ mod tests {
                 "fill",
                 ActKind::Fill {
                     handle: handle(),
-                    text: "".to_owned(),
+                    text: String::new(),
                 },
             ),
         ];
@@ -2546,10 +2546,10 @@ mod tests {
                 argv.push("");
             }
             let cli = Cli::try_parse_from(argv).unwrap();
-            let Command::Act(args) = cli.command else {
+            let Command::Act(parsed) = cli.command else {
                 panic!("expected act command");
             };
-            assert_eq!(ActKind::from(args.action), expected);
+            assert_eq!(ActKind::from(parsed.action), expected);
         }
     }
 

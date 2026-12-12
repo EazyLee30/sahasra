@@ -1196,21 +1196,17 @@ async fn verify_form_text_actions(
     let editable = find_handle_by_role_and_name(snapshot, "textbox", "Rich text")?;
     let button = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
 
-    form_act(
-        driver,
-        hand,
-        vec![
-            ActKind::Fill {
-                handle: existing.clone(),
-                text: "new café".to_owned(),
-            },
-            ActKind::Focus { handle: button },
-        ],
-    )
-    .await?;
+    let actions = vec![
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: "new café".to_owned(),
+        },
+        ActKind::Focus { handle: button },
+    ];
+    form_act(driver, hand, actions).await?;
     assert_eq!(
-        eval_js_value(driver, "existing.value").await?,
-        json!("new café")
+        eval_js_value(driver, "[existing.value, document.activeElement.id]").await?,
+        json!(["new café", "apply-btn"]),
     );
     assert_eq!(
         eval_js_value(driver, "events.splice(0)").await?,
@@ -1222,30 +1218,21 @@ async fn verify_form_text_actions(
             ["apply-btn", "focus", true],
         ]),
     );
-    assert_eq!(
-        eval_js_value(driver, "document.activeElement.id").await?,
-        json!("apply-btn")
-    );
-
-    form_act(
-        driver,
-        hand,
-        vec![
-            ActKind::Fill {
-                handle: controlled.clone(),
-                text: "model updated".to_owned(),
-            },
-            ActKind::Fill {
-                handle: notes,
-                text: "one\r\ntwo".to_owned(),
-            },
-            ActKind::Fill {
-                handle: editable.clone(),
-                text: "new rich\ntext".to_owned(),
-            },
-        ],
-    )
-    .await?;
+    let actions = vec![
+        ActKind::Fill {
+            handle: controlled.clone(),
+            text: "model updated".to_owned(),
+        },
+        ActKind::Fill {
+            handle: notes,
+            text: "one\r\ntwo".to_owned(),
+        },
+        ActKind::Fill {
+            handle: editable.clone(),
+            text: "new rich\ntext".to_owned(),
+        },
+    ];
+    form_act(driver, hand, actions).await?;
     assert_eq!(
         eval_js_value(
             driver,
@@ -1259,31 +1246,27 @@ async fn verify_form_text_actions(
             "new rich\ntext"
         ]),
     );
-    form_act(
-        driver,
-        hand,
-        vec![
-            ActKind::Clear {
-                handle: controlled.clone(),
-            },
-            ActKind::Clear { handle: controlled },
-            ActKind::Clear { handle: editable },
-            ActKind::Fill {
-                handle: existing.clone(),
-                text: String::new(),
-            },
-            ActKind::Fill {
-                handle: existing.clone(),
-                text: "base".to_owned(),
-            },
-            ActKind::Type {
-                handle: existing,
-                text: "+suffix".to_owned(),
-                submit: false,
-            },
-        ],
-    )
-    .await?;
+    let actions = vec![
+        ActKind::Clear {
+            handle: controlled.clone(),
+        },
+        ActKind::Clear { handle: controlled },
+        ActKind::Clear { handle: editable },
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: String::new(),
+        },
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: "base".to_owned(),
+        },
+        ActKind::Type {
+            handle: existing,
+            text: "+suffix".to_owned(),
+            submit: false,
+        },
+    ];
+    form_act(driver, hand, actions).await?;
     assert_eq!(
         eval_js_value(
             driver,
