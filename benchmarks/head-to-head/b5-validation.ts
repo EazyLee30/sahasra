@@ -22,6 +22,41 @@ export function verifyB5Fixture(text: string, url: string): void {
   }
 }
 
+type Marker = 'fresh' | 'shared' | 'repeated' | 'unavailable';
+export interface B5StorageSample {
+  page: number;
+  cookie: Marker;
+  localStorage: Marker;
+}
+
+/** A context name alone cannot show whether two pages see the same state.
+ * Check a fresh, synthetic key at page load. Keep non-fresh observations.
+ */
+export class B5StorageProbe {
+  private readonly samples = new Map<number, B5StorageSample>();
+
+  observe(text: string, url: string): void {
+    verifyB5Fixture(text, url);
+    const page = Number(new URL(url).searchParams.get('b5probe'));
+    const marker = /\bB5 page ([1-5]) cookie (fresh|shared|repeated|unavailable) storage (fresh|shared|repeated|unavailable)\b/.exec(text);
+    if (!marker || Number(marker[1]) !== page) {
+      throw new Error(`Missing or mismatched storage probe on page ${page}`);
+    }
+    const cookie = marker[2] as Marker;
+    const localStorage = marker[3] as Marker;
+    const previous = this.samples.get(page);
+    if (previous && (previous.cookie !== cookie || previous.localStorage !== localStorage)) {
+      throw new Error(`Storage probe changed on page ${page}`);
+    }
+    this.samples.set(page, { page, cookie, localStorage });
+  }
+
+  results(): B5StorageSample[] {
+    if (this.samples.size !== 5) throw new Error('Missing B5 storage observations');
+    return [...this.samples.values()].sort((a, b) => a.page - b.page);
+  }
+}
+
 interface PageEntry {
   id: number;
   url: string;

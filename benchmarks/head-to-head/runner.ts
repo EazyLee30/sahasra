@@ -38,7 +38,7 @@ import {
 } from './validation.ts';
 import {
   b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
-  playwrightB5Pages, verifyB5Fixture, verifyB5Hands, type B5Hand,
+  playwrightB5Pages, verifyB5Fixture, verifyB5Hands, B5StorageProbe, type B5Hand, type B5StorageSample,
 } from './b5-validation.ts';
 
 let viewport = '1280x720';
@@ -133,6 +133,7 @@ interface MemoryPoint {
 }
 
 interface B5Row {
+  storageAtLoad?: B5StorageSample[];
   contender: string;
   status: 'OK' | 'SKIP';
   oneSession: MemoryPoint | null;
@@ -1815,6 +1816,7 @@ async function measureB5Sahasra(
   try {
     await mcp.initialize();
     const eco = engine === 'eco' ? await ecoSelection(mcp) : null;
+    const storage = eco ? null : new B5StorageProbe();
     const roots = [daemon.pid, mcp.pid];
     const list = async (): Promise<B5Hand[]> => {
       const result = parseJsonObject(extractToolText(await mcp.callTool('hand_list', {})));
@@ -1844,7 +1846,9 @@ async function measureB5Sahasra(
         if (snapshot.hand_id !== handId || snapshot.url !== url) {
           throw new Error(`Unexpected B5 snapshot identity for ${handId} at ${url}`);
         }
-        verifyB5Fixture(extractSahasraSnapshotText(snapshot), url);
+        const text = extractSahasraSnapshotText(snapshot);
+        if (storage) storage.observe(text, url);
+        else verifyB5Fixture(text, url);
       }
       return verifyB5Hands(await list(), ids, expectedUrls);
     };
@@ -1890,6 +1894,7 @@ async function measureB5Sahasra(
       },
       postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
       hibernationReclaimedPct: reclaimedPct,
+      storageAtLoad: storage?.results(),
       note: eco
         ? 'Five distinct live Hands verified. The fifth fixture serves the same filtered fleet HTML at a dedicated path.'
         : `Five distinct live Hands verified on ${hostCount} daemon-owned Chromium host(s). All five reported hibernated before the final RSS sample.`,
@@ -1902,19 +1907,24 @@ async function measureB5Sahasra(
 
 async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): Promise<B5Row[]> {
   const rows: B5Row[] = [];
-  const fiveUrls = [
+  const fixtures = [
     `${baseUrl}/stress`,
     `${baseUrl}/docs`,
     `${baseUrl}/spa`,
     `${baseUrl}/checkout`,
     `${baseUrl}/spa?state=filtered`,
   ];
+  const fiveUrls = fixtures.map((fixture, index) => {
+    const u = new URL(fixture);
+    u.searchParams.set('b5probe', String(index + 1));
+    return u.href;
+  });
 
   if (bins.sahasraCli && bins.sahasraDaemon && bins.chromePath) {
     for (const engine of ['full', 'eco'] as const) {
       const urls = engine === 'full'
         ? fiveUrls
-        : [...fiveUrls.slice(0, -1), baseUrl + B5_STATIC_FILTERED_SPA_PATH];
+        : [...fixtures.slice(0, -1), baseUrl + B5_STATIC_FILTERED_SPA_PATH];
       rows.push(await measureB5Sahasra(bins, engine, urls));
     }
   }
@@ -1938,6 +1948,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     );
     try {
       await mcp.initialize();
+      const storage = new B5StorageProbe();
       const tabsTool = (await mcp.listTools()).find(tool => tool.name === 'browser_tabs');
       const canRequestContext = !!b5ToolProperty(tabsTool, 'isolatedContext');
       const canNavigateNewTab = !!b5ToolProperty(tabsTool, 'url');
@@ -1946,7 +1957,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         for (const page of pages) {
           await mcp.callTool('browser_tabs', { action: 'select', index: page.id });
           const snapshot = await mcp.callTool('browser_snapshot', {});
-          verifyB5Fixture(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
+          storage.observe(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
         }
         return pages;
       };
@@ -1976,6 +1987,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
+        storageAtLoad: storage.results(),
         note: `Five distinct live tabs verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
@@ -1997,6 +2009,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     ]);
     try {
       await mcp.initialize();
+      const storage = new B5StorageProbe();
       const newPageTool = (await mcp.listTools()).find(tool => tool.name === 'new_page');
       const canRequestContext = !!b5ToolProperty(newPageTool, 'isolatedContext');
       const openPage = (url: string, i: number) => mcp.callTool('new_page', {
@@ -2007,7 +2020,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         const pages = matchB5Pages(devtoolsB5Pages(await mcp.callTool('list_pages', {})), urls);
         for (const page of pages) {
           const snapshot = await mcp.callTool('take_snapshot', { pageId: page.id });
-          verifyB5Fixture(extractToolText(snapshot), page.url);
+          storage.observe(extractToolText(snapshot), page.url);
         }
         return pages;
       };
@@ -2031,6 +2044,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
+        storageAtLoad: storage.results(),
         note: `Five distinct live pages verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
@@ -2040,6 +2054,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
 
   // Vercel agent-browser uses five named --session instances.
   if (bins.agentBrowser) {
+    const storage = new B5StorageProbe();
     const prefix = `h2h_b5_${Date.now()}`;
     const sessions = fiveUrls.map((_, idx) => `${prefix}_${idx + 1}`);
     const openSession = (i: number) => runAgentBrowser(bins.agentBrowser!, sessions[i]!, ['open', fiveUrls[i]!]);
@@ -2049,7 +2064,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
       const currentUrl = await runAgentBrowser(bins.agentBrowser!, session, ['get', 'url']);
       if (currentUrl.stdout.trim() !== url) throw new Error(`Unexpected B5 page in session ${session}`);
       const snap = await runAgentBrowser(bins.agentBrowser!, session, ['snapshot', '-c']);
-      verifyB5Fixture(snap.stdout, url);
+      storage.observe(snap.stdout, url);
       const info = await runAgentBrowser(bins.agentBrowser!, session, ['session', 'info', '--json']);
       return sessionPid(info.stdout, session);
     };
@@ -2073,6 +2088,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
+        storageAtLoad: storage.results(),
         note: `Five live session pages verified. RSS includes ${new Set(roots).size} distinct reported session process roots and their descendants. No hibernation sample.`,
       });
     } finally {
@@ -2234,10 +2250,14 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     for (const r of report.b5MemoryFootprint) {
       const fmtMem = (pt: MemoryPoint | null): string =>
         pt ? `${formatNum(pt.rssMb, 1)} MiB (${pt.processCount})` : 'N/A';
+      const storage = r.storageAtLoad;
+      const evidence = storage
+        ? ` Fresh at load on ${storage.filter(v => v.cookie === 'fresh').length}/5 pages for the cookie and ${storage.filter(v => v.localStorage === 'fresh').length}/5 for localStorage.`
+        : '';
       const rec =
         r.hibernationReclaimedPct !== null ? `${formatNum(r.hibernationReclaimedPct, 1)}%` : 'N/A';
       lines.push(
-        `| ${r.contender} | ${fmtMem(r.oneSession)} | ${fmtMem(r.fiveSessions)} | ${fmtMem(r.postHibernateFive)} | ${rec} | ${r.note} |`,
+        `| ${r.contender} | ${fmtMem(r.oneSession)} | ${fmtMem(r.fiveSessions)} | ${fmtMem(r.postHibernateFive)} | ${rec} | ${r.note}${evidence} |`,
       );
     }
     lines.push('');
@@ -2261,7 +2281,7 @@ async function main(): Promise<void> {
   const bins = discoverBinaries(repoRoot);
   chromeExecutable = bins.chromePath ?? undefined;
 
-  const server = startFixtureServer();
+  const server = startFixtureServer({ enableB5StorageProbe: cfg.suites.has('B5') });
   process.stderr.write(`[h2h] Fixture server listening at ${server.url}\n`);
   process.stderr.write(`[h2h] Suites: ${[...cfg.suites].join(', ')} (warmup=${cfg.warmup}, rounds=${cfg.rounds}, blocks=${cfg.blocks})\n`);
 

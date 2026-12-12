@@ -4,7 +4,7 @@ import {
 } from '../fixtures/pages.ts';
 import { startFixtureServer } from '../fixtures/server.ts';
 import {
-  b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
+  B5StorageProbe, b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
   playwrightB5Pages, verifyB5Fixture, verifyB5Hands,
 } from '../head-to-head/b5-validation.ts';
 
@@ -20,6 +20,52 @@ const filteredRows = 'button "Observe hand-03"\nbutton "Observe hand-07"';
 const filteredSnapshot = 'Increment Counter\nShowing 2 of 8 hands (filtered)\n' + filteredRows;
 
 describe('B5 inventory and fixture validation', () => {
+  test('the storage check is limited to explicitly enabled, numbered browser fixtures', async () => {
+    for (const enabled of [false, true]) {
+      const server = startFixtureServer({ enableB5StorageProbe: enabled });
+      try {
+        for (const slot of ['', '0', '1', '5', '6', '1remark']) {
+          const html = await (await fetch(server.url + '/docs?b5probe=' + slot)).text();
+          const instrumented = enabled && ['1', '5'].includes(slot);
+          expect(html.includes('sahasra_b5_')).toBe(instrumented);
+          if (instrumented) expect(html).toContain(`const slot = '${slot}'`);
+        }
+        for (const url of urls) {
+          const path = url.replace(origin, '');
+          const html = await (await fetch(server.url + path)).text();
+          expect(html).not.toContain('sahasra_b5_');
+        }
+      } finally {
+        server.stop();
+      }
+    }
+  });
+
+  test('records real marker outcomes separately from requested context names', () => {
+    const probe = new B5StorageProbe();
+    const page = (n: number) => origin + '/docs?b5probe=' + n;
+    const marker = (slot: number, cookie = 'fresh', storage = 'fresh') =>
+      `Search documentation\nB5 page ${slot} cookie ${cookie} storage ${storage}`;
+    expect(() => probe.observe('Search documentation', page(1))).toThrow('storage probe');
+    expect(() => probe.observe(marker(2), page(1))).toThrow('storage probe');
+    expect(() => probe.observe(marker(1, 'unknown'), page(1))).toThrow('storage probe');
+    probe.observe(marker(1), page(1));
+    probe.observe(marker(1), page(1));
+    expect(() => probe.observe(marker(1, 'repeated'), page(1))).toThrow('changed');
+    expect(() => probe.results()).toThrow('Missing B5');
+    probe.observe(marker(3, 'unavailable', 'shared'), page(3));
+    probe.observe(marker(2, 'shared', 'fresh'), page(2));
+    probe.observe(marker(4, 'repeated', 'unavailable'), page(4));
+    probe.observe(marker(5), page(5));
+    expect(probe.results()).toEqual([
+      { page: 1, cookie: 'fresh', localStorage: 'fresh' },
+      { page: 2, cookie: 'shared', localStorage: 'fresh' },
+      { page: 3, cookie: 'unavailable', localStorage: 'shared' },
+      { page: 4, cookie: 'repeated', localStorage: 'unavailable' },
+      { page: 5, cookie: 'fresh', localStorage: 'fresh' },
+    ]);
+  });
+
   test('requires the SPA state and the exact visible fixture rows', () => {
     expect(() => verifyB5Fixture(initialSnapshot, initial)).not.toThrow();
     expect(() => verifyB5Fixture(filteredSnapshot, filtered)).not.toThrow();
