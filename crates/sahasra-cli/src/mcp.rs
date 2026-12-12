@@ -3868,6 +3868,8 @@ fn schedule_watch_tool_definition() -> Value {
     })
 }
 
+// Advertise the canonical migration fields (to, engine) once. The parser
+// continues to accept target_mode and target_engine from older clients.
 fn phase456_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -3902,9 +3904,7 @@ fn phase456_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "hand_id": { "type": "string" },
                     "to": { "enum": ["eco", "full"] },
-                    "target_mode": { "enum": ["eco", "full"] },
                     "engine": { "type": "string" },
-                    "target_engine": { "type": "string" },
                     "reason": { "type": "string" }
                 },
                 "required": ["hand_id", "to"]
@@ -3970,9 +3970,9 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "name": { "type": "string" },
                     "enclave": { "type": "string" },
-                    "engine": { "type": "string", "enum": ["full", "eco"] },
+                    "engine": { "enum": ["full", "eco"] },
                     "driver": { "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"] },
-                    "interaction": { "type": "string", "enum": ["headless", "observe"] },
+                    "interaction": { "enum": ["headless", "observe"] },
                     "url": { "type": "string" }
                 },
                 "required": ["name"]
@@ -3992,7 +3992,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "state_filter": { "type": "string" },
                     "enclave": { "type": "string" },
-                    "include_hibernated": { "type": "boolean", "default": true }
+                    "include_hibernated": { "type": "boolean" }
                 }
             }
         }),
@@ -4103,7 +4103,7 @@ fn hand_act_tool_definition() -> Value {
                 "delta_y": { "type": "integer" },
                 "pattern": { "type": "string" },
                 "selector": { "type": "string" },
-                "state": { "type": "string", "enum": ["attached", "detached", "visible", "hidden"] },
+                "state": { "enum": ["attached", "detached", "visible", "hidden"] },
                 "absent": { "type": "boolean" },
                 "ms": { "type": "integer" },
                 "timeout_ms": { "type": "integer" },

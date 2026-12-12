@@ -2774,15 +2774,9 @@ impl ChromiumCdpDriver {
             return Ok(());
         }
         if text.is_empty() {
-            let events = [
-                KeyInputEvent::key_down("Backspace"),
-                KeyInputEvent::key_up("Backspace"),
-            ];
-            self.dispatch_key_batch(&events).await?;
+            self.dispatch_key_action("Backspace").await?;
         } else {
-            self.client
-                .call("Input.insertText", json!({ "text": text }))
-                .await?;
+            self.type_text(&text, false).await?;
         }
         if self
             .call_form_target(target, "value", Value::Null)
