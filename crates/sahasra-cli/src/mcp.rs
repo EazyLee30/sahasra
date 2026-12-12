@@ -3751,7 +3751,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand. For tab, value=open/select/close with url or ref.",
+        "description": "Act on Hand",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,

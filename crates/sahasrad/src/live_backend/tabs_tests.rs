@@ -109,7 +109,16 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
     let fixture = Router::new()
         .route("/parent", get(|| async { Html(PARENT) }))
         .route("/popup", get(|| async { Html(POPUP) }))
-        .route("/other", get(|| async { Html(OTHER) }));
+        .route("/other", get(|| async { Html(OTHER) }))
+        .route(
+            "/worker.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript")],
+                    "self.onmessage = () => {};",
+                )
+            }),
+        );
     let server = tokio::spawn(async move { axum::serve(listener, fixture).await });
 
     let home = tempfile::tempdir()?;
@@ -188,6 +197,45 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
         let internal_id = internal["targetId"]
             .as_str()
             .ok_or_else(|| std::io::Error::other("missing internal target"))?;
+        let worker_url = format!("http://{address}/worker.js");
+        backend
+            .act(
+                &a.hand_id,
+                ActRequest {
+                    actions: vec![ActKind::Eval {
+                        expression: "window.tabFixtureWorker = new Worker('/worker.js'); true"
+                            .to_owned(),
+                    }],
+                },
+            )
+            .await?;
+        let worker_id = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let info = browser.call("Target.getTargets", json!({})).await?;
+                let targets = info["targetInfos"]
+                    .as_array()
+                    .ok_or_else(|| std::io::Error::other("missing target inventory"))?;
+                let internal_ready = targets.iter().any(|target| {
+                    target["targetId"].as_str() == Some(internal_id)
+                        && target["url"]
+                            .as_str()
+                            .is_some_and(|url| url.starts_with("chrome://version"))
+                });
+                if internal_ready
+                    && let Some(id) = targets
+                        .iter()
+                        .find(|target| {
+                            target["type"] == "worker"
+                                && target["url"].as_str() == Some(worker_url.as_str())
+                        })
+                        .and_then(|target| target["targetId"].as_str())
+                {
+                    return Ok::<_, Box<dyn std::error::Error>>(id.to_owned());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await??;
         assert_eq!(list(&router, &a_path).await?, a_initial);
 
         let snapshot = SnapshotRequest::default();
@@ -216,6 +264,7 @@ async fn real_chromium_tab_management_keeps_pooled_hands_isolated() -> TestResul
             (a_path.as_str(), other.as_str()),
             (b_path.as_str(), popup_id.as_str()),
             (a_path.as_str(), internal_id),
+            (a_path.as_str(), worker_id.as_str()),
         ] {
             let (status, denied) = request::<HandTabs>(
                 &router,

@@ -173,9 +173,8 @@ impl ChromiumTabs {
     }
 
     async fn close(&mut self, id: &str) -> SahasraResult<()> {
-        let reply = self
-            .browser()
-            .await?
+        let browser = self.browser().await?;
+        let reply = browser
             .call_with_timeout("Target.closeTarget", json!({ "targetId": id }), RPC_TIMEOUT)
             .await?;
         if reply["success"].as_bool() != Some(true) {
@@ -183,7 +182,28 @@ impl ChromiumTabs {
                 "Chromium could not close the page tab".to_owned(),
             ));
         }
-        Ok(())
+
+        // Chromium can acknowledge the close before tearing down the page.
+        // Keep the Hand operation lock until that page can no longer be selected.
+        let deadline = tokio::time::Instant::now() + RPC_TIMEOUT;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(SahasraError::ProtocolError(
+                    "Chromium did not finish closing the page tab".to_owned(),
+                ));
+            }
+            let result = browser
+                .call_with_timeout("Target.getTargets", json!({}), remaining)
+                .await?;
+            let targets = result["targetInfos"].as_array().ok_or_else(|| {
+                SahasraError::ProtocolError("Chromium did not return its page targets".to_owned())
+            })?;
+            if targets.iter().all(|target| target_id(target) != Some(id)) {
+                return Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(25).min(remaining)).await;
+        }
     }
 
     async fn connect(&self, tab: &BrowserTab) -> SahasraResult<Arc<ChromiumCdpDriver>> {
@@ -323,7 +343,7 @@ impl LiveChromiumBackend {
                 audit = Some(("hand.tab.select", tab_id));
             }
             Some(TabRequest::Open { url }) => {
-                let url = url.as_deref().map(str::trim).unwrap_or(BLANK);
+                let url = url.as_deref().map_or(BLANK, str::trim);
                 let prepared = self.open_page_tab(&op, tabs, url).await?;
                 audit = Some(("hand.tab.open", prepared.0.tab_id.clone()));
                 inventory.push(prepared.0.clone());
