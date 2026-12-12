@@ -1422,46 +1422,28 @@ impl NativeDriverState {
         text: &str,
         submit: bool,
     ) -> SahasraResult<Option<FormSubmissionPlan>> {
-        let resolved = self
-            .snapshots
-            .resolve_handle_for_hand(hand_id, handle, None)?;
-        let dom_id = resolved.backend_dom_node_id;
-        if let Some(id) = dom_id
-            && let Some(meta) = self.elements.get(&id)
-        {
-            meta.ensure_actionable()?;
-            if meta.readonly || meta.aria_readonly {
-                return Err(form_action_error("type", handle, "target is read-only"));
-            }
-            if meta.select.is_some() {
-                self.apply_select_action(hand_id, handle, text)?;
-            } else {
-                let new_value = match meta.tag.as_str() {
-                    "textarea" => Some(normalize_line_breaks(text)),
-                    "input"
-                        if !meta.is_button_like()
-                            && !meta.is_checkbox()
-                            && !meta.is_radio()
-                            && !meta.is_file_input() =>
-                    {
-                        Some(sanitize_input_value(
-                            meta.input_type.as_deref().unwrap_or("text"),
-                            meta.constraints.multiple_email,
-                            text,
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(value) = new_value {
-                    self.edit_control_value(id, value);
-                }
-            }
-        } else if let Some(node) =
-            self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
-        {
-            node.value = Some(text.to_owned());
+        let meta = self.form_action_control(hand_id, handle, "type")?;
+        if meta.readonly || meta.aria_readonly {
+            return Err(form_action_error("type", handle, "target is read-only"));
         }
-        self.focused_dom_id = dom_id;
+        if meta.select.is_some() {
+            self.apply_select_action(hand_id, handle, text)?;
+        } else {
+            let value = if meta.tag == "textarea" {
+                normalize_line_breaks(text)
+            } else if let Some(input_type) = meta.single_line_text_input_type() {
+                sanitize_input_value(input_type, meta.constraints.multiple_email, text)
+            } else {
+                return Err(form_action_error(
+                    "type",
+                    handle,
+                    "expected a text input, textarea or select",
+                ));
+            };
+            let id = meta.dom_id;
+            self.edit_control_value(id, value);
+            self.focused_dom_id = Some(id);
+        }
 
         if submit {
             return self.press_enter();
@@ -1535,20 +1517,15 @@ impl NativeDriverState {
         text: &str,
     ) -> SahasraResult<()> {
         let meta = self.form_action_control(hand_id, handle, action)?;
-        let input_type = meta.input_type.as_deref().unwrap_or_default();
+        let input_type = meta.single_line_text_input_type();
         let fail = |reason| form_action_error(action, handle, reason);
-        let single_line = meta.tag == "input"
-            && matches!(
-                input_type,
-                "text" | "search" | "tel" | "url" | "password" | "email" | "number"
-            );
-        if !single_line && meta.tag != "textarea" {
+        if input_type.is_none() && meta.tag != "textarea" {
             return Err(fail("expected a text input or textarea"));
         }
         if meta.readonly || meta.aria_readonly {
             return Err(fail("target is read-only"));
         }
-        let value = if single_line {
+        let value = if let Some(input_type) = input_type {
             if text.contains(['\n', '\r']) {
                 return Err(fail("single-line text inputs cannot contain line breaks"));
             }
@@ -3782,8 +3759,14 @@ impl InteractiveElementMeta {
         Ok(())
     }
 
-    fn is_file_input(&self) -> bool {
-        self.file_input.is_some()
+    fn single_line_text_input_type(&self) -> Option<&str> {
+        self.input_type.as_deref().filter(|kind| {
+            self.tag == "input"
+                && matches!(
+                    *kind,
+                    "text" | "search" | "tel" | "url" | "password" | "email" | "number"
+                )
+        })
     }
 
     fn is_checkbox(&self) -> bool {
