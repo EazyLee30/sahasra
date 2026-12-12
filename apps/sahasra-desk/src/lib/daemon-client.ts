@@ -3844,6 +3844,7 @@ export function normalizeScheduleTaskSummary(
     clock_offset_ms: optionalFiniteNumber(raw.clock_offset_ms),
     probe_rtt_ms: optionalFiniteNumber(raw.probe_rtt_ms),
     trigger_dispatch_latency_ms: optionalFiniteNumber(raw.trigger_dispatch_latency_ms),
+    trigger_dispatch_latency_us: optionalFiniteNumber(raw.trigger_dispatch_latency_us),
     checkout_url: nonEmptyStringOrNull(raw.checkout_url),
     order_id: nonEmptyStringOrNull(raw.order_id),
     persisted: typeof raw.persisted === 'boolean' ? raw.persisted : true,

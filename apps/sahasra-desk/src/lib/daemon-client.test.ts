@@ -4359,6 +4359,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
       clock_offset_ms: 12,
       probe_rtt_ms: 7,
       trigger_dispatch_latency_ms: 9,
+      trigger_dispatch_latency_us: 9_321,
       checkout_url: 'https://example.com/checkout/ORD-1',
       order_id: 'ORD-1',
       persisted: true,
@@ -4374,6 +4375,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
     expect(canonical?.clock_offset_ms).toBe(12);
     expect(canonical?.probe_rtt_ms).toBe(7);
     expect(canonical?.trigger_dispatch_latency_ms).toBe(9);
+    expect(canonical?.trigger_dispatch_latency_us).toBe(9_321);
     expect(canonical?.order_id).toBe('ORD-1');
     expect(canonical?.checkout_url).toBe('https://example.com/checkout/ORD-1');
     expect(canonical?.persisted).toBe(true);
@@ -4393,6 +4395,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
     expect(legacy?.execution_profile).toBe('standard_browser');
     expect(legacy?.last_note).toBe('CAPTCHA halted safely');
     expect(legacy?.last_condition_matched).toBe(true);
+    expect(legacy?.trigger_dispatch_latency_us).toBeNull();
 
     const cancelled = normalizeCancelScheduleResponse(
       { schedule_id: 'sched_v101', cancelled: true },

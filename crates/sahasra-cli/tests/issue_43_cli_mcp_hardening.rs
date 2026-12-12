@@ -336,6 +336,7 @@ fn handle_mock_schedule(body: &str) -> (u16, String) {
         clock_offset_ms: None,
         probe_rtt_ms: None,
         trigger_dispatch_latency_ms: None,
+        trigger_dispatch_latency_us: None,
         checkout_url: None,
         order_id: None,
         persisted: Some(true),

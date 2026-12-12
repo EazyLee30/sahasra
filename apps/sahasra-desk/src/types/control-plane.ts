@@ -1064,6 +1064,7 @@ export interface ScheduleTaskSummaryDto {
   clock_offset_ms: number | null;
   probe_rtt_ms: number | null;
   trigger_dispatch_latency_ms: number | null;
+  trigger_dispatch_latency_us?: number | null;
   checkout_url: string | null;
   order_id: string | null;
   persisted: boolean;

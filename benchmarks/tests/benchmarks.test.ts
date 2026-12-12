@@ -16,6 +16,7 @@ import { startFixtureServer, type FixtureServerHandle } from '../fixtures/server
 import {
   buildBg08TwoStepPipeline,
   calibrateServerClock,
+  runLiveBg08,
   startBg08ShopServer,
 } from '../gates/bg08.ts';
 import {
@@ -54,6 +55,7 @@ import {
   summarizeSamples,
   tokenReductionPct,
 } from '../stats.ts';
+import { SahasraApiError, type CreateScheduleRequest, type ScheduleTaskSummary } from '../../sdk/typescript/src/index.ts';
 
 describe('Benchmark Fixture Server & Pages', () => {
   let server: FixtureServerHandle;
@@ -2842,7 +2844,161 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
   });
 });
 
+function bg08Schedule(
+  req: CreateScheduleRequest,
+  state: ScheduleTaskSummary['state'] = 'waiting_human_payment',
+): ScheduleTaskSummary {
+  return {
+    schedule_id: req.name,
+    name: req.name,
+    enclave: 'default',
+    url: req.url,
+    state,
+    trigger: req.trigger,
+    handoff_mode: 'wait_for_human_payment',
+    hand_id: `hand-${req.name}`,
+    checkout_url: `${req.url}#checkout`,
+    trigger_dispatch_latency_us: req.execution_profile === 'hybrid_protocol' ? 420 : 68_500,
+    attempts: 1,
+    notify_desktop: false,
+    created_at: '2026-12-03T08:00:00Z',
+    updated_at: '2026-12-03T08:00:00Z',
+  };
+}
+
+function mockBg08Client(overrides: Partial<Parameters<typeof runLiveBg08>[0]> = {}) {
+  const cancelled: string[] = [];
+  const deleted: string[] = [];
+  const client: Parameters<typeof runLiveBg08>[0] = {
+    async createSchedule(req) { return bg08Schedule(req); },
+    async getSchedule() { throw new Error('unexpected schedule poll'); },
+    async triggerSchedule() { throw new Error('unexpected schedule trigger'); },
+    async cancelSchedule(id) {
+      cancelled.push(id);
+      return { cancelled: true, schedule_id: id };
+    },
+    async deleteHand(id) {
+      deleted.push(id);
+      return { hand_id: id, closed: true };
+    },
+    async runScript() {
+      throw new SahasraApiError({ code: 'HAND_NOT_FOUND', message: 'missing endpoint', httpStatus: 404 });
+    },
+    ...overrides,
+  };
+  return { client, cancelled, deleted };
+}
+
+const evaluateBg08: Parameters<typeof runLiveBg08>[3] =
+  (metrics, opts) => evaluateGate('BG-08', metrics, opts);
+
 describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/bg08.ts)', () => {
+  test('BG-08 mock skips a daemon without the schedules endpoint', async () => {
+    const { client, cancelled, deleted } = mockBg08Client({
+      async createSchedule() {
+        throw new SahasraApiError({ code: 'HAND_NOT_FOUND', message: 'missing endpoint', httpStatus: 404 });
+      },
+    });
+    const result = await runLiveBg08(client, 1, 1, evaluateBg08);
+    expect(result.status).toBe('SKIP');
+    expect(result.metrics).toEqual({});
+    expect(result.notes.join('\n')).toContain('does not expose /v1/schedules (HTTP 404)');
+    expect(cancelled).toEqual([]);
+    expect(deleted).toEqual([]);
+  });
+
+  test('BG-08 mock fails a failed warmup and cleans up every observed Hand', async () => {
+    let pending: ScheduleTaskSummary | undefined;
+    const { client, cancelled, deleted } = mockBg08Client({
+      async createSchedule(req) {
+        pending = bg08Schedule(req, 'executing');
+        return pending;
+      },
+      async getSchedule() {
+        if (!pending) throw new Error('missing mock schedule');
+        return { ...pending, state: 'failed', hand_id: 'failed-hand', error: 'fixture action failed' };
+      },
+    });
+    const result = await runLiveBg08(client, 1, 1, evaluateBg08);
+    expect(result.status).toBe('FAIL');
+    expect(result.notes.join('\n')).toContain('hybrid_protocol warmup round 1 (state=failed,');
+    expect(result.notes.join('\n')).toContain('fixture action failed');
+    expect(result.metrics).toEqual({});
+    expect(cancelled).toEqual(['bg08-hybrid--1']);
+    expect(deleted.sort()).toEqual(['failed-hand', 'hand-bg08-hybrid--1']);
+  });
+
+  test('BG-08 mock fails a cancelled browser sample and retains earlier measurements in the report', async () => {
+    const { client, cancelled, deleted } = mockBg08Client({
+      async createSchedule(req) {
+        return req.name === 'bg08-turbo-browser-1'
+          ? { ...bg08Schedule(req, 'cancelled'), trigger_dispatch_latency_us: 1 }
+          : bg08Schedule(req);
+      },
+    });
+    const result = await runLiveBg08(client, 0, 2, evaluateBg08);
+    expect(result.status).toBe('FAIL');
+    expect(result.notes.join('\n')).toContain('turbo_browser sample round 2 (state=cancelled,');
+    expect(result.metrics['hybrid_trigger_p95_ms']?.samples).toBe(2);
+    expect(result.metrics['browser_handoff_p95_ms']?.samples).toBe(1);
+    expect(result.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.5);
+    expect(result.metrics['turbo_browser_trigger_p95_ms']?.samples).toBe(1);
+    expect(result.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
+    expect(cancelled).toHaveLength(4);
+    expect(deleted).toContain('hand-bg08-turbo-browser-1');
+
+    const report = createBenchmarkReport({
+      mode: 'live-daemon',
+      gates: [evaluateGate('BG-01', {}), result],
+    });
+    expect(report.summary.failed).toBe(1);
+    expect(report.gates).toHaveLength(2);
+    expect(formatReportMarkdown(report)).toContain('turbo_browser sample round 2 (state=cancelled,');
+  });
+
+  test('BG-08 mock aborts an in-flight poll at the handoff deadline', async () => {
+    let aborted = false;
+    const { client, cancelled, deleted } = mockBg08Client({
+      async createSchedule(req) { return bg08Schedule(req, 'executing'); },
+      async getSchedule(_id, signal) {
+        if (!(signal instanceof AbortSignal)) throw new Error('poll needs a deadline signal');
+        return new Promise<ScheduleTaskSummary>((_resolve, reject) => {
+          const onAbort = () => {
+            aborted = true;
+            reject(signal.reason);
+          };
+          if (signal.aborted) onAbort();
+          else signal.addEventListener('abort', onAbort, { once: true });
+        });
+      },
+    });
+    const result = await runLiveBg08(client, 0, 1, evaluateBg08, 200);
+    expect(aborted).toBe(true);
+    expect(result.status).toBe('FAIL');
+    expect(result.notes.join('\n')).toContain('hybrid_protocol sample round 1 (state=executing,');
+    expect(result.notes.join('\n')).toContain('handoff timed out after 200 ms');
+    expect(result.metrics).toEqual({});
+    expect(cancelled).toEqual(['bg08-hybrid-0']);
+    expect(deleted).toEqual(['hand-bg08-hybrid-0']);
+  });
+
+  test('BG-08 mock treats a later schedules 404 as a failure', async () => {
+    const { client, cancelled } = mockBg08Client({
+      async createSchedule(req) {
+        if (req.execution_profile === 'turbo_browser') {
+          throw new SahasraApiError({ code: 'HAND_NOT_FOUND', message: 'profile unavailable', httpStatus: 404 });
+        }
+        return bg08Schedule(req);
+      },
+    });
+    const result = await runLiveBg08(client, 0, 1, evaluateBg08);
+    expect(result.status).toBe('FAIL');
+    expect(result.notes.join('\n')).toContain('turbo_browser sample round 1 (state=not_created,');
+    expect(result.metrics['hybrid_trigger_p95_ms']?.samples).toBe(1);
+    expect(result.metrics['browser_handoff_p95_ms']).toBeUndefined();
+    expect(cancelled).toEqual(['bg08-hybrid-0']);
+  });
+
   test('mock shop server exposes RFC Date header, ETag 304, /api/stock, /api/order checkout_url, and clock calibration', async () => {
     const shop = startBg08ShopServer({ simulatedSkewMs: 120 });
     try {
@@ -2910,7 +3066,9 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
     let schedSeq = 0;
     let scriptRunCount = 0;
     let supportScriptRunEndpoint = true;
-    let hybridDispatch = 4.2;
+    let hybridDispatchMs: number | undefined = 0;
+    let hybridDispatchUs: number | undefined = 3;
+    let browserDispatchUs: number | undefined = 68_543;
 
     const mockDaemon = Bun.serve({
       hostname: '127.0.0.1',
@@ -3090,7 +3248,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
             execution_profile: profile,
             clock_offset_ms: body.calibrate_server_clock ? -2.4 : null,
             probe_rtt_ms: probeRttMs,
-            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? hybridDispatch : 68.5,
+            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? hybridDispatchMs : 68,
+            trigger_dispatch_latency_us: profile === 'hybrid_protocol' ? hybridDispatchUs : browserDispatchUs,
             checkout_url: checkoutUrl,
             order_id: orderId,
             persisted: true,
@@ -3141,10 +3300,10 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       const bg08 = report.gates[0]!;
       expect(bg08.gateId).toBe('BG-08');
       expect(bg08.status).toBe('PASS');
-      expect(bg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(4.2);
-      expect(bg08.metrics['trigger_dispatch_latency_ms']?.value).toBe(4.2);
-      expect(bg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.5);
-      expect(bg08.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(15);
+      expect(bg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(0.003);
+      expect(bg08.metrics['trigger_dispatch_latency_ms']?.value).toBe(0.003);
+      expect(bg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.543);
+      expect(bg08.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBe(22_847.67);
       expect(bg08.metrics['human_payment_handoff_pct']?.value).toBe(100);
       expect(bg08.metrics['clock_offset_ms']?.value).toBe(-2.4);
       expect(bg08.metrics['probe_rtt_ms']?.value).toBeGreaterThan(0);
@@ -3176,7 +3335,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
 
       // 2. Graceful degradation when legacy daemon returns HTTP 404 on /v1/hands/script/run
       supportScriptRunEndpoint = false;
-      hybridDispatch = 0;
+      hybridDispatchUs = undefined;
+      browserDispatchUs = undefined;
       const legacyReport = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-08'],
@@ -3186,6 +3346,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       });
       const legacyBg08 = legacyReport.gates[0]!;
       expect(legacyBg08.status).toBe('PASS');
+      expect(legacyBg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(0);
+      expect(legacyBg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68);
       expect(legacyBg08.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
       expect(legacyBg08.metrics['hybrid_handoff_p95_ms']?.value).toBeGreaterThan(0);
       expect(legacyBg08.metrics['script_pipeline_latency_ms']).toBeUndefined();
@@ -3193,6 +3355,20 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       expect(
         legacyBg08.notes.some((n) => n.includes('/v1/hands/script/run') && n.includes('HTTP 404')),
       ).toBe(true);
+
+      // A handoff without an observed dispatch must not substitute client time.
+      hybridDispatchMs = undefined;
+      const missingReport = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-08'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+      });
+      const missingBg08 = missingReport.gates[0]!;
+      expect(missingBg08.metrics['hybrid_trigger_p95_ms']).toBeUndefined();
+      expect(missingBg08.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
+      expect(missingBg08.metrics['hybrid_handoff_p95_ms']).toBeDefined();
     } finally {
       mockDaemon.stop(true);
     }

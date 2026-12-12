@@ -42,7 +42,7 @@ The wrapper reserves a loopback port, verifies the new daemon PID and Chromium d
 - **BG-05** times takeover through receipt of the first nonempty WebSocket frame before display. It measures streaming FPS during one window and input RTT independently. HTTP control latencies remain separate. Desktop CPU requires a running Desk client.
 - **BG-06** reads back the same-origin markers after a Full → Eco → Full cycle and checks URL retention and warnings. It does not test a signed-in service or HttpOnly cookies.
 - **BG-07** sends POST requests through a running loopback proxy without an upstream. It compares HTTP blocks with the proxy's fail-closed counter and counts bytes delivered at the loopback destination. DNS, WebRTC and cache isolation need separate instrumentation.
-- **BG-08** uses a loopback shop and measures dispatch and end-to-end handoff separately. A median below clock resolution cannot support a speedup ratio. The script latency is measured at the client.
+- **BG-08** uses a loopback shop. Live mode gives each created schedule 15 seconds to reach handoff. Failed, cancelled, or timed-out handoffs fail the gate even during warmup, and completed measured samples stay in the report. A daemon without the schedules endpoint can skip the gate. Live mode converts daemon dispatch microseconds to milliseconds when available and accepts legacy millisecond telemetry. Missing dispatch samples or a zero median leave speedup skipped. Client end-to-end handoff and script latency are separate.
 
 A gate can pass with skipped checks. Inspect individual results in the Markdown and JSON output. Missing endpoints, an unavailable Eco engine or absent telemetry are reported as skipped. The JSON includes auxiliary measurements outside the gate thresholds.
 
