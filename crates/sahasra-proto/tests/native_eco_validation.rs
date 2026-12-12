@@ -66,12 +66,15 @@ impl Fixture {
     }
 
     fn handle(&self, name: &str) -> String {
-        self.page
+        let Some(node) = self
+            .page
             .nodes
             .iter()
             .find(|node| node.name == name && !node.handle.is_empty())
-            .map(|node| node.handle.clone())
-            .unwrap_or_else(|| panic!("missing fixture control {name:?}"))
+        else {
+            panic!("missing fixture control {name:?}");
+        };
+        node.handle.clone()
     }
 
     fn click(&self, name: &str) -> ActKind {
