@@ -45,6 +45,7 @@ interface CliConfig {
   exact: boolean;
   warmup: number;
   rounds: number;
+  blocks: number;
   outputPrefix: string | null;
   suites: Set<string>;
 }
@@ -64,6 +65,7 @@ interface HostMetadata {
   tokenizerLabel: string;
   warmup: number;
   rounds: number;
+  blocks: number;
   versions: Record<string, string>;
 }
 
@@ -169,18 +171,20 @@ function formatNum(value: number | null | undefined, digits = 1): string {
 function parseCliArgs(argv: readonly string[]): CliConfig {
   let warmup = 1;
   let rounds = 3;
+  let blocks = 1;
   let exact = false;
   let outputPrefix: string | null = null;
   const suites = new Set<string>(['B1', 'B2', 'B3', 'B4', 'B5']);
 
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === '--warmup' || arg === '--rounds') {
+    if (arg === '--warmup' || arg === '--rounds' || arg === '--blocks') {
       const value = Number(argv[++i]);
-      if (!Number.isSafeInteger(value) || value < (arg === '--rounds' ? 1 : 0)) {
+      if (!Number.isSafeInteger(value) || value < (arg === '--warmup' ? 0 : 1)) {
         throw new Error('Invalid sample count for ' + arg);
       }
       if (arg === '--warmup') warmup = value;
+      else if (arg === '--blocks') blocks = value;
       else rounds = value;
     } else if (arg === '--tokenizer') {
       const label = argv[++i];
@@ -201,7 +205,7 @@ function parseCliArgs(argv: readonly string[]): CliConfig {
       throw new Error('Unknown or incomplete argument: ' + arg);
     }
   }
-  return { warmup, rounds, outputPrefix, suites, exact };
+  return { warmup, rounds, blocks, outputPrefix, suites, exact };
 }
 
 function collectGitInfo(repoRoot: string): { sha: string; dirty: boolean } {
@@ -256,6 +260,7 @@ function collectMetadata(repoRoot: string, bins: DiscoveredBinaries, cfg: CliCon
     tokenizerLabel: cfg.exact ? 'tiktoken / o200k_base (encode_ordinary)' : OFFLINE_TOKENIZER_LABEL,
     warmup: cfg.warmup,
     rounds: cfg.rounds,
+    blocks: cfg.blocks,
     versions,
   };
 }
@@ -737,6 +742,38 @@ async function runMeasuredRounds(
     }
   }
   return samples;
+}
+
+/**
+ * Repeat every timed variant before sampling the first one again. Each block starts
+ * fresh sessions and does its own warmup. Keep chronological samples, including tails.
+ */
+export async function runTimedBlocks<T extends B2Row | B4Row>(
+  cfg: Pick<CliConfig, 'blocks' | 'rounds'>,
+  run: () => Promise<T[]>,
+): Promise<T[]> {
+  const rows: T[] = [];
+  for (let block = 0; block < cfg.blocks; block++) {
+    const current = await run();
+    if (block && current.length !== rows.length) throw new Error('Contenders changed between blocks');
+    for (const [i, row] of current.entries()) {
+      const previous = rows[i];
+      if (block && (!previous || row.contender !== previous.contender || row.status !== previous.status)) {
+        throw new Error('Contenders changed between blocks');
+      }
+      if (row.status === 'OK' && (
+        row.samplesMs.length !== cfg.rounds ||
+        row.samplesMs.some(ms => !Number.isFinite(ms) || ms < 0) ||
+        ('verifiedMutation' in row && !row.verifiedMutation)
+      )) throw new Error('Incomplete timed block for ' + row.contender);
+      if (previous) previous.samplesMs.push(...row.samplesMs);
+      else rows.push({ ...row, samplesMs: [...row.samplesMs] });
+    }
+  }
+  for (const row of rows) {
+    if (row.status === 'OK') row.summaryMs = summarizeSamples(row.samplesMs);
+  }
+  return rows;
 }
 
 async function runB2ColdStart(
@@ -2028,7 +2065,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
   lines.push(`| **Host OS & Arch** | \`${m.os}\` |`);
   lines.push(`| **CPU / RAM** | ${m.cpuModel} (${m.cpuCores} logical cores) · ${m.totalMemoryGb} GiB RAM |`);
   lines.push(`| **Runtime / Viewport** | Bun \`${m.bunVersion}\` · \`${m.viewport}\` headless Chrome |`);
-  lines.push(`| **B2/B4 warmup / measured rounds** | ${m.warmup} warmup + ${m.rounds} measured rounds |`);
+  lines.push(`| **B2/B4 warmup / measured rounds** | ${m.blocks} × (${m.warmup} warmup + ${m.rounds} measured), ${m.blocks * m.rounds} samples per row |`);
   lines.push(`| **Text tokenizer** | \`${m.tokenizerLabel}\` |`);
   lines.push(`| **Fixture Origin** | Deterministic offline \`Bun.serve\` on \`127.0.0.1:0\` (zero external network jitter) |`);
   lines.push('');
@@ -2161,7 +2198,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
   lines.push('');
   lines.push('```bash');
   lines.push(
-    `bun run benchmarks/head-to-head/runner.ts --suites ${m.suites.join(',')} --warmup ${m.warmup} --rounds ${m.rounds} --tokenizer ${m.tokenizer} --output benchmarks/results/local/head-to-head`,
+    `bun run benchmarks/head-to-head/runner.ts --suites ${m.suites.join(',')} --warmup ${m.warmup} --rounds ${m.rounds} --blocks ${m.blocks} --tokenizer ${m.tokenizer} --output benchmarks/results/local/head-to-head`,
   );
   lines.push('```');
   lines.push('');
@@ -2177,7 +2214,7 @@ async function main(): Promise<void> {
 
   const server = startFixtureServer();
   process.stderr.write(`[h2h] Fixture server listening at ${server.url}\n`);
-  process.stderr.write(`[h2h] Suites: ${[...cfg.suites].join(', ')} (warmup=${cfg.warmup}, rounds=${cfg.rounds})\n`);
+  process.stderr.write(`[h2h] Suites: ${[...cfg.suites].join(', ')} (warmup=${cfg.warmup}, rounds=${cfg.rounds}, blocks=${cfg.blocks})\n`);
 
   try {
     if ([...cfg.suites].some(suite => suite !== 'B1')) viewport = await verifyViewports(bins, server.url);
@@ -2189,7 +2226,7 @@ async function main(): Promise<void> {
 
     const b2ColdStart = cfg.suites.has('B2')
       ? (process.stderr.write('[h2h] Running B2: Cold Start + First Readable Snapshot...\n'),
-        await runB2ColdStart(bins, server.url, cfg))
+        await runTimedBlocks(cfg, () => runB2ColdStart(bins, server.url, cfg)))
       : [];
 
     const b3SnapshotTokens = cfg.suites.has('B3')
@@ -2199,7 +2236,7 @@ async function main(): Promise<void> {
 
     const b4InteractionLatency = cfg.suites.has('B4')
       ? (process.stderr.write('[h2h] Running B4: Multi-Step Interaction E2E Latency...\n'),
-        await runB4InteractionLatency(bins, server.url, cfg))
+        await runTimedBlocks(cfg, () => runB4InteractionLatency(bins, server.url, cfg)))
       : [];
 
     const b5MemoryFootprint = cfg.suites.has('B5')

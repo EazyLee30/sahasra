@@ -1,3 +1,4 @@
+import { runTimedBlocks } from '../head-to-head/runner.ts';
 import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
 import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -3180,6 +3181,35 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
 });
 
 describe('Head-to-head live measurement guards', () => {
+  test('timed blocks preserve sample order and recompute statistics across all rounds', async () => {
+    const samples = [[2, 1], [31, 4], [5, 3]];
+    const run = async () => [{
+      contender: 'browser', scope: 'cold', status: 'OK' as const, note: '',
+      samplesMs: samples.shift() ?? [], summaryMs: null,
+    }];
+    const rows = await runTimedBlocks({ blocks: 3, rounds: 2 }, run);
+    expect(rows[0]?.samplesMs).toEqual([2, 1, 31, 4, 5, 3]);
+    expect(rows[0]?.summaryMs).toMatchObject({ count: 6, min: 1, p50: 3.5, max: 31 });
+    expect(samples).toHaveLength(0);
+  });
+
+  test('rejects changes in contenders, partial timings and unverified outcomes', async () => {
+    const cfg = { rounds: 1, blocks: 2 };
+    const row = {
+      contender: 'browser', flow: 'warm', roundTrips: 1, status: 'OK' as const,
+      verifiedMutation: true, samplesMs: [4], note: '', summaryMs: null,
+    };
+    let i = 0;
+    await expect(runTimedBlocks(cfg, async () => [{ ...row, contender: String(i++) }]))
+      .rejects.toThrow('Contenders changed');
+    await expect(runTimedBlocks(cfg, async () => [{ ...row, verifiedMutation: false }]))
+      .rejects.toThrow('Incomplete');
+    for (const samplesMs of [[], [NaN], [-1], [0, 1]]) {
+      await expect(runTimedBlocks(cfg, async () => [{ ...row, samplesMs }]))
+        .rejects.toThrow('Incomplete');
+    }
+  });
+
   test('reports measured host sharing only for live, distinct Hands owned by the test', () => {
     const ids = ['a', 'b', 'c', 'd', 'e'];
     const live = [22, 23, 24, 25, 26, 27];
