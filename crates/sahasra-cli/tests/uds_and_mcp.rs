@@ -468,6 +468,20 @@ fn handle_hand_subroute(
 
     match (method, sub) {
         ("GET", "") => ok_json(200, hand),
+        ("GET", "dialog") => ok_json(
+            200,
+            &json!({
+                "hand_id": hand_id,
+                "pending": { "id": "dlg1", "kind": "prompt", "message": "Name?", "url": "http://localhost/", "default_prompt": "Guest", "frame_id": null }
+            }),
+        ),
+        ("POST", "dialog") => {
+            let req: Value = serde_json::from_str(body).unwrap();
+            ok_json(
+                200,
+                &json!({ "hand_id": hand_id, "dialog_id": req["dialog_id"], "action": req["action"] }),
+            )
+        }
         ("DELETE", "") => {
             hand.state = HandState::Closed;
             hand.rss_mb = 0;
@@ -1906,7 +1920,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let inspect_props = &inspect_tool["inputSchema"]["properties"];
     assert_eq!(
         inspect_props["kind"]["enum"],
-        json!(["console", "network", "screenshot", "pdf"])
+        json!(["console", "network", "screenshot", "pdf", "dialog"])
     );
     assert_eq!(inspect_props["landscape"]["type"], "boolean");
     assert_eq!(inspect_props["print_background"]["type"], "boolean");
@@ -1921,6 +1935,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
+        "dialog",
         "hover",
         "select",
         "scroll",
@@ -2181,6 +2196,65 @@ async fn cli_devtools_screenshot_out_file_and_metadata_e2e() {
     assert_eq!(shot_env["ok"], true);
     assert_eq!(shot_env["data"]["format"], "jpeg");
     assert_eq!(shot_env["data"]["mime_type"], "image/jpeg");
+}
+
+#[tokio::test]
+async fn mcp_dialog_inspection_is_read_only_and_resolution_uses_the_dialog_route() {
+    let server = MockUdsServer::start("mcpdialog");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "dialog-hand", "default");
+    let client = server.client();
+    let frames = vec![
+        mcp_call(1, "hand_inspect", &json!({"hand_id":"h1", "kind":"dialog"})),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({"hand_id":"h1", "action":"dialog", "value":"accept", "ref":"dlg1", "text":""}),
+        ),
+    ];
+    let config = |read_only| McpConfig {
+        enclave_allow: vec!["default".to_owned()],
+        read_only,
+        client_name: None,
+        profile: McpProfile::Core,
+    };
+
+    let read_only = run_mcp_session(&frames, config(true), &client).await;
+    assert_eq!(read_only[0]["result"]["isError"], false);
+    assert_eq!(read_only[1]["result"]["isError"], true);
+    let pending: Value = serde_json::from_str(
+        read_only[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["pending"]["id"], "dlg1");
+    assert!(
+        server
+            .state
+            .lock()
+            .await
+            .requests
+            .iter()
+            .all(|req| req.method == "GET")
+    );
+
+    let writable = run_mcp_session(&frames, config(false), &client).await;
+    assert_eq!(writable[1]["result"]["isError"], false);
+    let state = server.state.lock().await;
+    let posted = state
+        .requests
+        .iter()
+        .find(|req| req.method == "POST")
+        .unwrap();
+    assert_eq!(posted.target, "/v1/hands/h1/dialog");
+    assert_eq!(
+        serde_json::from_str::<Value>(&posted.body).unwrap(),
+        json!({"action":"accept", "dialog_id":"dlg1", "text":""})
+    );
 }
 
 #[tokio::test]

@@ -838,6 +838,12 @@ def _make_handler_class(
 
                 if len(parts) == 2 and method == "GET":
                     sub = parts[1]
+                    if sub == "dialog":
+                        self._send_ok({"hand_id": hand_id, "pending": {
+                            "id": "dlg1", "kind": "prompt", "message": "Name?",
+                            "url": "http://localhost/", "default_prompt": "Guest", "frame_id": None,
+                        }})
+                        return
                     if sub in ("console", "network"):
                         if hand_id == "missing-hand":
                             self._send_api_error(
@@ -916,6 +922,9 @@ def _make_handler_class(
                 if len(parts) == 2 and method == "POST":
                     sub = parts[1]
                     req = body or {}
+                    if sub == "dialog":
+                        self._send_ok({"hand_id": hand_id, "dialog_id": req["dialog_id"], "action": req["action"]})
+                        return
                     if sub == "navigate":
                         self._send_ok(
                             {
@@ -4779,6 +4788,25 @@ class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase)
 
     def setUp(self) -> None:
         self.fixture.state.requests.clear()
+
+    async def test_browser_dialog_sync_and_async(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url) as client:
+            pending = client.browser_dialog("h1").pending
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending.default_prompt, "Guest")
+            self.assertNotIn("Guest", repr(pending))
+            resolution = client.resolve_browser_dialog("h1", pending.id, "accept", text="")
+            self.assertEqual(resolution.action, "accept")
+            req = self.fixture.state.last_request()
+            self.assertEqual(req["path"], "/v1/hands/h1/dialog")
+            self.assertEqual(req["body"], {"dialog_id": "dlg1", "action": "accept", "text": ""})
+
+        async with AsyncSahasraClient(base_url=self.fixture.base_url) as client:
+            status = await client.browser_dialog("h1")
+            self.assertEqual(status.pending.kind, "prompt")
+            result = await client.resolve_browser_dialog("h1", status.pending.id, "dismiss")
+            self.assertEqual(result.action, "dismiss")
+            self.assertEqual(self.fixture.state.last_request()["body"], {"dialog_id": "dlg1", "action": "dismiss"})
 
     def test_wave_l_dtos_and_action_builders_roundtrip(self) -> None:
         snap_req = SnapshotRequest(

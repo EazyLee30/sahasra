@@ -16,6 +16,8 @@ import type {
   AuditRecord,
   BroadcastMultiCursorRequest,
   BroadcastReceipt,
+  BrowserDialogResolution,
+  BrowserDialogStatus,
   CallMcpHandRequest,
   CloudNodeSpec,
   ConsoleLogResponse,
@@ -56,6 +58,7 @@ import type {
   NavigateRequest,
   NavigateResponse,
   NetworkLogResponse,
+  ResolveBrowserDialog,
   NetworkQuery,
   CancelScheduleResponse,
   CompleteScheduleRequest,
@@ -1411,6 +1414,22 @@ export class SahasraClient {
       { body: req },
       options,
     );
+  }
+
+  /** Reads a Hand's pending JavaScript dialog even if the page script is blocked. */
+  async browserDialog(handId: HandId, options?: CallSignalOrOptions): Promise<BrowserDialogStatus> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogStatus>('GET', `/v1/hands/${id}/dialog`, undefined, options);
+  }
+
+  /** Explicitly accepts or dismisses the dialog identified by the request. */
+  async resolveBrowserDialog(
+    handId: HandId,
+    request: ResolveBrowserDialog,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDialogResolution> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogResolution>('POST', `/v1/hands/${id}/dialog`, { body: request }, options);
   }
 
   /** `GET /v1/hands/{id}/console` — Retrieves captured browser console log entries for a Hand. */

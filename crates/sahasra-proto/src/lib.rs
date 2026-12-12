@@ -3,6 +3,7 @@
 //! Delta Diff engine, and deterministic mock driver.
 
 pub mod axtree;
+mod browser_dialogs;
 pub mod cdp;
 pub mod driver;
 pub mod eco;
