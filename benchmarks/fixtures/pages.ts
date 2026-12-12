@@ -693,6 +693,8 @@ const STATIC_DOCS_DIFF = [
 // ============================================================================
 
 const SPA_TITLE = 'Sahasra Swarm Fleet Console';
+export const B5_STATIC_FILTERED_SPA_PATH = '/b5/spa-filtered';
+export const B5_STATIC_FILTERED_SPA_TITLE = 'B5 Filtered Fleet';
 
 interface SpaHandRow {
   id: string;
@@ -732,7 +734,7 @@ const SPA_NODES: readonly FixtureInteractiveNode[] = [
   ]),
 ];
 
-export function renderSpaStateHtml(state: string): string {
+export function renderSpaStateHtml(state: string, title = SPA_TITLE): string {
   const normalized = state.trim().toLowerCase();
   const isFiltered = normalized === 'filtered';
   const queryValue = isFiltered ? 'checkout' : '';
@@ -771,7 +773,7 @@ export function renderSpaStateHtml(state: string): string {
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="description" content="Offline interactive SPA fleet console with search filtering, status select, sortable columns, row actions, modal dialog, and live counter." />
-  <title>${SPA_TITLE}${isFiltered ? ' (Filtered)' : ''}</title>
+  <title>${title}${isFiltered ? ' (Filtered)' : ''}</title>
   <style>
     :root { --bg: #0b1120; --panel: #111827; --surface: #1e293b; --border: #334155; --text: #f8fafc; --muted: #94a3b8; --accent: #38bdf8; --warn: #f59e0b; --ok: #22c55e; }
     * { box-sizing: border-box; }
@@ -813,7 +815,7 @@ export function renderSpaStateHtml(state: string): string {
   <div class="shell">
     <header class="header">
       <div>
-        <h1>${SPA_TITLE}</h1>
+        <h1>${title}</h1>
         <p class="subtitle">Deterministic multi-hand control deck fixture for SPA routing, table sorting, live counters, and Delta Diff benchmarks.</p>
       </div>
       <div style="display: flex; align-items: center; gap: 0.65rem;">
