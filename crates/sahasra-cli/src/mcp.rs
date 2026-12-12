@@ -2693,21 +2693,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         "click" => Ok(ActKind::Click {
             handle: required_action_handle(val, "`click`", hand_id)?,
         }),
-        "drag" => {
-            let handle = required_action_handle(val, "`drag`", hand_id)?;
-            let target_handle = get_non_null_alias(val, "value", "target_ref")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|target| !target.is_empty())
-                .ok_or_else(|| {
-                    invalid_arg_error("`drag` requires non-empty `value` or `target_ref`", hand_id)
-                })?
-                .to_owned();
-            Ok(ActKind::Drag {
-                handle,
-                target_handle,
-            })
-        }
+        "drag" => parse_mcp_drag_action(val, hand_id),
         "type" | "fill" => {
             let handle = required_action_handle(val, &format!("`{action}`"), hand_id)?;
             let text = get_non_null_alias(val, "text", "value")
@@ -2845,6 +2831,25 @@ fn validate_wire_mcp_action(
         ));
     }
     Ok(kind)
+}
+
+fn parse_mcp_drag_action(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let handle = required_action_handle(val, "`drag`", hand_id)?;
+    let target_handle = get_non_null_alias(val, "value", "target_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error("`drag` requires non-empty `value` or `target_ref`", hand_id)
+        })?
+        .to_owned();
+    Ok(ActKind::Drag {
+        handle,
+        target_handle,
+    })
 }
 
 fn parse_mcp_upload_action(
