@@ -506,31 +506,7 @@ fn handle_hand_subroute(
                 },
             )
         }
-        ("POST", "snapshot") => {
-            let req: SnapshotRequest = serde_json::from_str(body).unwrap();
-            let snap = SnapshotResponse {
-                hand_id: hand.hand_id.clone(),
-                rev: hand.snapshot_rev,
-                url: hand.url.clone().unwrap_or_default(),
-                title: hand.title.clone().unwrap_or_default(),
-                changed: req.mode == SnapshotMode::Full || req.since_rev != Some(hand.snapshot_rev),
-                mode: req.mode,
-                nodes: vec![SnapshotNode {
-                    handle: format!("@{}:e1", hand.hand_id),
-                    role: "button".to_owned(),
-                    name: "Submit".to_owned(),
-                    value: None,
-                    focusable: true,
-                }],
-                removed_handles: if req.mode == SnapshotMode::Diff {
-                    vec![format!("@{}:e0", hand.hand_id)]
-                } else {
-                    Vec::new()
-                },
-                text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
-            };
-            ok_json(200, &snap)
-        }
+        ("POST", "snapshot") => handle_mock_snapshot(hand, body),
         ("POST", "act" | "batch") => {
             let req: ActRequest = serde_json::from_str(body).unwrap();
             for action in &req.actions {
@@ -577,6 +553,32 @@ fn handle_hand_subroute(
             "unknown hand route {method} {path}"
         ))),
     }
+}
+
+fn handle_mock_snapshot(hand: &HandSummary, body: &str) -> (u16, String) {
+    let req: SnapshotRequest = serde_json::from_str(body).unwrap();
+    let snap = SnapshotResponse {
+        hand_id: hand.hand_id.clone(),
+        rev: hand.snapshot_rev,
+        url: hand.url.clone().unwrap_or_default(),
+        title: hand.title.clone().unwrap_or_default(),
+        changed: req.mode == SnapshotMode::Full || req.since_rev != Some(hand.snapshot_rev),
+        mode: req.mode,
+        nodes: vec![SnapshotNode {
+            handle: format!("@{}:e1", hand.hand_id),
+            role: "button".to_owned(),
+            name: "Submit".to_owned(),
+            value: None,
+            focusable: true,
+        }],
+        removed_handles: if req.mode == SnapshotMode::Diff {
+            vec![format!("@{}:e0", hand.hand_id)]
+        } else {
+            Vec::new()
+        },
+        text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
+    };
+    ok_json(200, &snap)
 }
 
 fn handle_mock_console(hand_id: &HandId, query: &str) -> (u16, String) {

@@ -3537,11 +3537,7 @@ impl LiveChromiumBackend {
         let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
         let (applied, last_snapshot_rev, eval_results, final_url, summary) = {
             let _op_guard = entry.op_lock.lock().await;
-            if entry.cancel.is_cancelled() {
-                return Err(SahasraError::HandNotFound(format!(
-                    "hand `{canonical_id}` closed during act"
-                )));
-            }
+            entry.ensure_open()?;
             let (initial_rev, current_url) = {
                 let meta = entry.meta.read().await;
                 require_running_state(meta.summary.state)?;

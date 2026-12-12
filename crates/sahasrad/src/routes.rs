@@ -75,7 +75,6 @@ use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 /// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
 pub fn build_router(state: AppState) -> Router {
     Router::new()
-        .merge(crate::downloads_routes::router())
         .route("/v1/health", get(health))
         .route("/v1/engines", get(engine_matrix))
         .route("/v1/license", get(license_status))
@@ -105,30 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/script/run", post(run_script_hand))
         .route("/v1/scripts", get(list_scripts).post(upsert_script))
         .route("/v1/scripts/{name}", get(get_script).delete(delete_script))
-        .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
-        .route("/v1/hands/{id}/navigate", post(navigate_hand))
-        .route("/v1/hands/{id}/tabs", get(tabs::list).post(tabs::change))
-        .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
-        .route(
-            "/v1/hands/{id}/dialog",
-            get(hand_browser_dialog).post(resolve_hand_browser_dialog),
-        )
-        .route("/v1/hands/{id}/console", get(hand_console_logs))
-        .route("/v1/hands/{id}/network", get(hand_network_logs))
-        .route("/v1/hands/{id}/network/detail", get(hand_network_detail))
-        .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
-        .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
-        .route("/v1/hands/{id}/act", post(act_hand))
-        .route("/v1/hands/{id}/batch", post(act_hand))
-        .route("/v1/hands/{id}/takeover", post(takeover_hand))
-        .route("/v1/hands/{id}/resume", post(resume_hand))
-        .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
-        .route("/v1/hands/{id}/migrate", post(migrate_hand))
-        .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
-        .route("/v1/hands/{id}/input", post(send_human_input_hand))
-        .route("/v1/hands/{id}/record/start", post(start_hand_recording))
-        .route("/v1/hands/{id}/record/status", get(hand_recording_status))
-        .route("/v1/hands/{id}/record/stop", post(stop_hand_recording))
+        .merge(browser_hand_routes())
         .route("/v1/governor/status", get(governor_status))
         .route("/v1/governor/enforce", post(enforce_governor))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
@@ -175,6 +151,34 @@ pub fn build_router(state: AppState) -> Router {
             rbac_auth_middleware,
         ))
         .with_state(state)
+}
+
+fn browser_hand_routes() -> Router<AppState> {
+    crate::downloads_routes::router()
+        .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
+        .route("/v1/hands/{id}/navigate", post(navigate_hand))
+        .route("/v1/hands/{id}/tabs", get(tabs::list).post(tabs::change))
+        .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
+        .route(
+            "/v1/hands/{id}/dialog",
+            get(hand_browser_dialog).post(resolve_hand_browser_dialog),
+        )
+        .route("/v1/hands/{id}/console", get(hand_console_logs))
+        .route("/v1/hands/{id}/network", get(hand_network_logs))
+        .route("/v1/hands/{id}/network/detail", get(hand_network_detail))
+        .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
+        .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
+        .route("/v1/hands/{id}/act", post(act_hand))
+        .route("/v1/hands/{id}/batch", post(act_hand))
+        .route("/v1/hands/{id}/takeover", post(takeover_hand))
+        .route("/v1/hands/{id}/resume", post(resume_hand))
+        .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
+        .route("/v1/hands/{id}/migrate", post(migrate_hand))
+        .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
+        .route("/v1/hands/{id}/input", post(send_human_input_hand))
+        .route("/v1/hands/{id}/record/start", post(start_hand_recording))
+        .route("/v1/hands/{id}/record/status", get(hand_recording_status))
+        .route("/v1/hands/{id}/record/stop", post(stop_hand_recording))
 }
 
 const MAX_AUTH_BODY_INSPECT_BYTES: usize = 4 * 1024 * 1024;
