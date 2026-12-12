@@ -4190,7 +4190,6 @@ impl LiveChromiumBackend {
             }
         };
 
-        let enclave_name = summary.enclave.clone();
         let interaction_mode = summary.interaction_mode;
         let url = summary.url.clone();
         let snapshot_rev = summary.snapshot_rev;
@@ -4229,7 +4228,7 @@ impl LiveChromiumBackend {
         .await?;
 
         self.record_audit(AuditRecord::new(
-            &enclave_name,
+            &summary.enclave,
             Some(hand_id.clone()),
             &auth.principal,
             "hand.resume",
@@ -6703,7 +6702,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                     entry.discovery_source = Some(DiscoverySource::ConfigOverride);
                 }
             }
-            report.default_eco_engine = EXTERNAL_ECO_ENGINES
+            let default_eco_engine = EXTERNAL_ECO_ENGINES
                 .into_iter()
                 .find(|engine| {
                     report
@@ -6711,8 +6710,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                         .is_some_and(|entry| entry.available)
                 })
                 .unwrap_or(BrowserEngine::NativeHttpEco)
-                .as_str()
-                .to_owned();
+                .as_str();
+            default_eco_engine.clone_into(&mut report.default_eco_engine);
             Ok(report)
         })
     }

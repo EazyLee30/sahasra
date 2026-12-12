@@ -873,15 +873,14 @@ while True:
     }
 
     #[tokio::test]
-    async fn external_eco_obscura_opt_out_and_early_crash_cleanup() -> TestResult {
+    async fn external_eco_obscura_selection_and_opt_out() -> TestResult {
         if !python3_available() {
-            eprintln!("SKIP external_eco_obscura_and_crash: python3 unavailable");
+            eprintln!("SKIP external_eco_obscura_selection_and_opt_out: python3 unavailable");
             return Ok(());
         }
 
         let tmp = tempfile::tempdir()?;
         let obscura_bin = write_mock_eco_cdp_script(tmp.path(), "mock-obscura", false, false)?;
-        let crash_bin = write_crashing_binary(tmp.path(), "crash-obscura")?;
 
         // 1. Obscura override spawns external CDP server cleanly.
         let obscura_backend = LiveChromiumBackend::in_memory_with_vault(
@@ -959,7 +958,7 @@ while True:
                 .is_some_and(|entry| !entry.available)
         );
 
-        let unavailable = opt_out_backend
+        let Err(unavailable) = opt_out_backend
             .migrate_hand(
                 &fallback.hand_id,
                 MigrateRequest {
@@ -969,15 +968,24 @@ while True:
                 },
             )
             .await
-            .expect_err("an explicit external driver must fail when unavailable");
+        else {
+            return Err(fail(
+                "an explicit external driver must fail when unavailable",
+            ));
+        };
         assert_eq!(unavailable.code(), ErrorCode::BrowserNotFound);
         assert_eq!(
             opt_out_backend.get_hand(&fallback.hand_id).await?.engine,
             BrowserEngine::NativeHttpEco
         );
         opt_out_backend.shutdown().await;
+        Ok(())
+    }
 
-        // 3. Immediately crashing binary fails fast without hanging or leaking hands.
+    #[tokio::test]
+    async fn external_eco_early_crash_cleanup() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let crash_bin = write_crashing_binary(tmp.path(), "crash-obscura")?;
         let crash_backend = LiveChromiumBackend::in_memory_with_vault(
             GlobalConfig::default(),
             tmp.path().join("crash.sock").display().to_string(),
