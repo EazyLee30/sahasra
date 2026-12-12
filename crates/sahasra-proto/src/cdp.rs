@@ -23,7 +23,7 @@ use sahasra_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, warn};
@@ -34,8 +34,9 @@ use crate::axtree::{
     parse_cdp_ax_tree_scoped,
 };
 use crate::driver::{
-    BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    BrowserDriver, CookieRecord, DriverCapabilities, KeyEventKind, KeyInputEvent, META_KEY_MASK,
+    MouseButton, NavigationResult, PointerEventKind, PointerInputEvent, ScreencastConfig,
+    ScreencastFrameData, StorageSnapshot, parse_key_action,
 };
 
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1204,6 +1205,8 @@ pub struct ChromiumCdpDriver {
     last_url: Mutex<String>,
     last_title: Mutex<String>,
     screencast: Mutex<Option<ScreencastSession>>,
+    keyboard_input: Arc<Mutex<()>>,
+    browser_is_macos: OnceCell<bool>,
     insert_text_supported: AtomicBool,
     closed: AtomicBool,
 }
@@ -1266,6 +1269,8 @@ impl ChromiumCdpDriver {
             last_url: Mutex::new("about:blank".to_owned()),
             last_title: Mutex::new(String::new()),
             screencast: Mutex::new(None),
+            keyboard_input: Arc::new(Mutex::new(())),
+            browser_is_macos: OnceCell::new(),
             insert_text_supported: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         }
@@ -2704,8 +2709,7 @@ impl ChromiumCdpDriver {
                     .await?;
             }
             ActKind::Key { key } => {
-                let events = [KeyInputEvent::key_down(key), KeyInputEvent::key_up(key)];
-                self.dispatch_key_batch(&events).await?;
+                self.dispatch_key_action(key).await?;
             }
             ActKind::WaitMs { ms } => {
                 if *ms > 0 {
@@ -2785,10 +2789,7 @@ impl ChromiumCdpDriver {
         Ok(())
     }
 
-    async fn dispatch_key_batch(&self, events: &[KeyInputEvent]) -> SahasraResult<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
+    fn ensure_keyboard_input(&self) -> SahasraResult<()> {
         self.ensure_open()?;
         if !self.capabilities.supports_input_dispatch {
             return Err(SahasraError::ProtocolError(format!(
@@ -2796,12 +2797,60 @@ impl ChromiumCdpDriver {
                 self.capabilities.engine
             )));
         }
-        let calls: Vec<(&str, Value)> = events
-            .iter()
-            .map(|ev| ("Input.dispatchKeyEvent", key_event_to_cdp_params(ev)))
-            .collect();
-        self.client.call_pipelined(&calls).await?;
         Ok(())
+    }
+
+    async fn dispatch_key_action(&self, key: &str) -> SahasraResult<()> {
+        let events = parse_key_action(key)?;
+        let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
+        self.ensure_keyboard_input()?;
+        let mut calls = key_event_calls(&events);
+        if let Some(index) = events.iter().position(|event| {
+            event.kind == KeyEventKind::RawKeyDown
+                && event.modifiers == META_KEY_MASK
+                && event.key == "a"
+        }) && self.keyboard_runs_on_macos().await
+        {
+            // macOS normally supplies this editing command through its native key bindings.
+            // CDP dispatches directly to Chromium, so attach it to the actual keydown.
+            calls[index].1["commands"] = json!(["selectAll"]);
+        }
+        let client = Arc::clone(&self.client);
+        // Once dispatch begins, keep the lock until the release events have been sent,
+        // even if the caller drops its action future during a CDP round trip.
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = client.call_pipelined(&calls).await;
+            if result.is_err() && !client.is_closed() {
+                // The failed burst cannot tell us which releases Chrome applied.
+                let releases: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.kind == KeyEventKind::Up)
+                    .map(key_event_call)
+                    .collect();
+                if let Err(err) = client.call_pipelined(&releases).await {
+                    debug!("CDP key release retry failed: {err}");
+                }
+            }
+            result.map(|_| ())
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("key dispatch task failed: {err}")))?
+    }
+
+    async fn keyboard_runs_on_macos(&self) -> bool {
+        self.browser_is_macos
+            .get_or_try_init(|| async {
+                let version = self.client.call("Browser.getVersion", json!({})).await?;
+                Ok::<_, SahasraError>(
+                    version["userAgent"]
+                        .as_str()
+                        .is_some_and(|agent| agent.contains("(Macintosh;")),
+                )
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
     async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
@@ -2814,13 +2863,8 @@ impl ChromiumCdpDriver {
     }
 
     pub(crate) async fn type_text(&self, text: &str, submit: bool) -> SahasraResult<()> {
-        self.ensure_open()?;
-        if !self.capabilities.supports_input_dispatch {
-            return Err(SahasraError::ProtocolError(format!(
-                "keyboard input dispatch is not supported by engine `{}`",
-                self.capabilities.engine
-            )));
-        }
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
 
         if self.insert_text_supported.load(Ordering::Relaxed) {
             let calls = build_insert_text_cdp_calls(text, submit);
@@ -2865,7 +2909,10 @@ impl ChromiumCdpDriver {
             events.push(KeyInputEvent::key_down("Enter"));
             events.push(KeyInputEvent::key_up("Enter"));
         }
-        self.dispatch_key_batch(&events).await
+        self.client
+            .call_pipelined(&key_event_calls(&events))
+            .await?;
+        Ok(())
     }
 }
 
@@ -3211,13 +3258,8 @@ impl BrowserDriver for ChromiumCdpDriver {
     }
 
     async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
-        self.ensure_open()?;
-        if !self.capabilities.supports_input_dispatch {
-            return Err(SahasraError::ProtocolError(format!(
-                "keyboard input dispatch is not supported by engine `{}`",
-                self.capabilities.engine
-            )));
-        }
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
 
         self.client
             .call("Input.dispatchKeyEvent", key_event_to_cdp_params(&event))
@@ -3444,6 +3486,14 @@ fn key_event_to_cdp_params(event: &KeyInputEvent) -> Value {
     params.insert("modifiers".to_owned(), json!(event.modifiers));
     if let Some(code) = &event.code {
         params.insert("code".to_owned(), json!(code));
+        let location = match code.as_str() {
+            "AltLeft" | "ControlLeft" | "MetaLeft" | "ShiftLeft" => Some(1),
+            "AltRight" | "ControlRight" | "MetaRight" | "ShiftRight" => Some(2),
+            _ => None,
+        };
+        if let Some(location) = location {
+            params.insert("location".to_owned(), json!(location));
+        }
     }
     if let Some(text) = &event.text {
         params.insert("text".to_owned(), json!(text));
@@ -3452,6 +3502,14 @@ fn key_event_to_cdp_params(event: &KeyInputEvent) -> Value {
         params.insert("windowsVirtualKeyCode".to_owned(), json!(vk));
     }
     Value::Object(params)
+}
+
+fn key_event_call(event: &KeyInputEvent) -> (&'static str, Value) {
+    ("Input.dispatchKeyEvent", key_event_to_cdp_params(event))
+}
+
+fn key_event_calls(events: &[KeyInputEvent]) -> Vec<(&'static str, Value)> {
+    events.iter().map(key_event_call).collect()
 }
 
 fn build_insert_text_cdp_calls(text: &str, submit: bool) -> Vec<(&'static str, Value)> {
@@ -4671,6 +4729,8 @@ mod tests {
         eval_expressions: Vec<String>,
         mouse_events: Vec<Value>,
         key_events: Vec<Value>,
+        fail_shift_release_once: bool,
+        user_agent: &'static str,
         screencast_acks: Vec<i64>,
     }
 
@@ -4751,6 +4811,24 @@ mod tests {
         })
     }
 
+    fn handle_mock_key_event(st: &mut MockCdpServerState, id: u64, params: Value) -> Value {
+        let fail_release = params["type"] == "keyUp"
+            && params["key"] == "Shift"
+            && std::mem::take(&mut st.fail_shift_release_once);
+        if params.get("type").and_then(Value::as_str) == Some("keyDown")
+            && let Some(t) = params.get("text").and_then(Value::as_str)
+            && t != "\r"
+        {
+            st.promo_value.push_str(t);
+        }
+        st.key_events.push(params);
+        if fail_release {
+            json!({ "id": id, "error": { "code": -32000, "message": "Shift release failed" } })
+        } else {
+            json!({ "id": id, "result": {} })
+        }
+    }
+
     fn handle_mock_cdp_method(
         st: &mut MockCdpServerState,
         id: u64,
@@ -4785,6 +4863,7 @@ mod tests {
                 let expr = params["expression"].as_str().unwrap_or_default();
                 handle_mock_cdp_eval(st, id, expr)
             }
+            "Browser.getVersion" => json!({ "id": id, "result": { "userAgent": st.user_agent } }),
             "Accessibility.getFullAXTree" => mock_ax_tree_response(st, id),
             "DOM.getBoxModel" => json!({
                 "id": id,
@@ -4801,16 +4880,7 @@ mod tests {
                 st.key_events.push(params);
                 json!({ "id": id, "result": {} })
             }
-            "Input.dispatchKeyEvent" => {
-                if params.get("type").and_then(Value::as_str) == Some("keyDown")
-                    && let Some(t) = params.get("text").and_then(Value::as_str)
-                    && t != "\r"
-                {
-                    st.promo_value.push_str(t);
-                }
-                st.key_events.push(params);
-                json!({ "id": id, "result": {} })
-            }
+            "Input.dispatchKeyEvent" => handle_mock_key_event(st, id, params),
             "Network.getCookies" => json!({ "id": id, "result": { "cookies": st.cookies } }),
             "Network.setCookies" => {
                 if let Some(arr) = params["cookies"].as_array() {
@@ -5912,6 +5982,85 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn key_action_supplies_macos_select_all_only_for_meta() {
+        for (user_agent, expected) in [
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+                json!(["selectAll"]),
+            ),
+            ("Mozilla/5.0 (X11; Linux x86_64)", Value::Null),
+        ] {
+            let state = Arc::new(Mutex::new(MockCdpServerState {
+                user_agent,
+                ..Default::default()
+            }));
+            let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+            let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+
+            driver.dispatch_key_action("Cmd+A").await.unwrap();
+            driver.dispatch_key_action("Ctrl+A").await.unwrap();
+            {
+                let state = state.lock().await;
+                let events = &state.key_events;
+                assert_eq!(events[1]["commands"], expected);
+                assert!(events[2].get("commands").is_none());
+                assert!(events[5].get("commands").is_none());
+                assert_eq!(events[5]["modifiers"], 2);
+            }
+
+            driver.close().await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn key_action_retries_releases_after_a_cdp_error() {
+        let state = Arc::new(Mutex::new(MockCdpServerState {
+            fail_shift_release_once: true,
+            ..Default::default()
+        }));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+
+        let error = driver.dispatch_key_action("Shift+Tab").await.unwrap_err();
+        assert!(error.to_string().contains("Shift release failed"));
+        driver.dispatch_key_action("x").await.unwrap();
+
+        let st = state.lock().await;
+        let events: Vec<_> = st
+            .key_events
+            .iter()
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap(),
+                    e["key"].as_str().unwrap(),
+                    e["modifiers"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("rawKeyDown", "Shift", 8),
+                ("rawKeyDown", "Tab", 8),
+                ("keyUp", "Tab", 8),
+                ("keyUp", "Shift", 0),
+                ("keyUp", "Tab", 8),
+                ("keyUp", "Shift", 0),
+                ("keyDown", "x", 0),
+                ("keyUp", "x", 0),
+            ]
+        );
+        assert_eq!(st.key_events[0]["location"], 1);
+        assert_eq!(st.key_events[6]["text"], "x");
+        assert!(st.key_events[7].get("text").is_none());
+        drop(st);
+
+        driver.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
