@@ -533,6 +533,13 @@ struct LiveHandEntry {
 }
 
 impl LiveHandEntry {
+    fn ensure_open(&self) -> SahasraResult<()> {
+        if self.cancel.is_cancelled() {
+            return Err(SahasraError::HandNotFound(self.hand_id.to_string()));
+        }
+        Ok(())
+    }
+
     async fn current_driver(&self) -> SahasraResult<LiveHandDriver> {
         let guard = self.runtime.read().await;
         guard
@@ -932,10 +939,52 @@ impl LiveChromiumBackend {
             vault_parent.map_or_else(default_temp_enclaves_dir, |parent| parent.join("enclaves"));
         let mut backend =
             Self::init_with_vault(config, socket_path.into(), enclaves_dir, vault).await?;
+        backend.rehydrate_hibernated_hands().await?;
         if let Some(parent) = vault_parent {
             backend = backend.with_dag_checkpoint_dir(parent.join("dag_checkpoints"));
         }
         Ok(backend)
+    }
+
+    async fn rehydrate_hibernated_hands(&self) -> SahasraResult<()> {
+        let Some(vault) = &self.vault else {
+            return Ok(());
+        };
+        let hands = vault.store().list_hands(None, None).await?;
+        let mut store = self.store.write().await;
+        for mut summary in hands {
+            let hand_id = summary.hand_id.clone();
+            if let Some(seq) = hand_id
+                .as_str()
+                .strip_prefix('h')
+                .and_then(|s| s.parse().ok())
+            {
+                store.next_hand_seq = store.next_hand_seq.max(seq);
+            }
+            if summary.state != HandState::Hibernated || summary.kind != HandKind::Browser {
+                continue;
+            }
+            summary.pid = None;
+            summary.rss_mb = 0;
+            store.hands.insert(
+                hand_id.clone(),
+                Arc::new(LiveHandEntry {
+                    hand_id,
+                    runtime: RwLock::new(None),
+                    op_lock: TokioMutex::new(()),
+                    cancel: CancellationToken::new(),
+                    meta: RwLock::new(LiveHandMeta {
+                        previous_interaction_mode: summary.interaction_mode,
+                        summary,
+                        agent_queue_frozen: false,
+                        takeover_token: None,
+                        human_note: None,
+                        hibernated_checkpoint: None,
+                    }),
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// Opens an in-memory SQLite vault, ensures `config.default_enclave` is persisted and
@@ -1229,34 +1278,25 @@ impl LiveChromiumBackend {
                 .collect()
         };
 
-        let mut closed_hands = 0usize;
-        let now = Utc::now();
-        let mut closed_events = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let mut meta = entry.meta.write().await;
-            let previous_state = meta.summary.state;
-            if !previous_state.is_terminal() {
-                closed_hands += 1;
-                meta.summary.state = HandState::Closed;
-                meta.summary.rss_mb = 0;
-                meta.summary.pid = None;
-                meta.summary.updated_at = now;
-                meta.agent_queue_frozen = false;
-                meta.takeover_token = None;
-                meta.hibernated_checkpoint = None;
-                closed_events.push((previous_state, meta.summary.clone()));
-            }
-        }
-
-        let cleanup_registry = Arc::clone(&self.cleanup_registry);
-        let probe_os_processes = self.probe_os_processes;
         for entry in &entries {
             entry.cancel.cancel();
         }
-        join_all(entries.into_iter().map(|entry| {
-            terminate_live_hand(entry, Arc::clone(&cleanup_registry), probe_os_processes)
+        let closed_events = join_all(entries.into_iter().map(|entry| async move {
+            let _op_guard = entry.op_lock.lock().await;
+            let previous_state = entry.meta.read().await.summary.state;
+            terminate_live_hand(
+                Arc::clone(&entry),
+                Arc::clone(&self.cleanup_registry),
+                self.probe_os_processes,
+            )
+            .await;
+            if previous_state.is_terminal() || previous_state == HandState::Hibernated {
+                return None;
+            }
+            Some(close_live_hand_meta(&entry).await)
         }))
         .await;
+        let probe_os_processes = self.probe_os_processes;
 
         let remaining_hosts: Vec<Arc<SharedChromiumHost>> = {
             let mut pool = self.chromium_pool.lock().await;
@@ -1286,7 +1326,9 @@ impl LiveChromiumBackend {
             }
         }
 
-        for (previous_state, summary) in closed_events {
+        let mut closed_hands = 0;
+        for (previous_state, summary) in closed_events.into_iter().flatten() {
+            closed_hands += 1;
             self.emit_event(DaemonEvent::HandStateChanged {
                 hand_id: summary.hand_id.clone(),
                 from: previous_state,
@@ -1298,7 +1340,7 @@ impl LiveChromiumBackend {
                 timestamp: summary.updated_at,
             });
             if let Some(vault) = &self.vault
-                && let Err(err) = vault.persist_hand(&summary).await
+                && let Err(err) = vault.store().commit_hand_session(&summary, None).await
             {
                 tracing::warn!(
                     hand_id = %summary.hand_id,
@@ -1405,9 +1447,17 @@ impl LiveChromiumBackend {
         metadata: Value,
     ) -> SahasraResult<()> {
         if let Some(vault) = &self.vault {
-            vault.persist_hand(summary).await?;
+            let checkpoint = SessionCheckpoint::new(
+                summary.hand_id.clone(),
+                &summary.enclave,
+                effective_url,
+                json!([]),
+                json!({}),
+                metadata,
+            );
             vault
-                .save_hand_checkpoint(&summary.hand_id, &summary.enclave, effective_url, metadata)
+                .store()
+                .commit_hand_session(summary, Some(&checkpoint))
                 .await?;
         }
         Ok(())
@@ -1718,11 +1768,9 @@ impl LiveChromiumBackend {
         reason: Option<&str>,
     ) -> SahasraResult<()> {
         if let Some(vault) = &self.vault {
-            vault.persist_hand(&outcome.summary).await?;
-            save_storage_checkpoint_to_vault(
+            persist_hand_storage(
                 vault,
-                hand_id,
-                &outcome.summary.enclave,
+                &outcome.summary,
                 &outcome.storage,
                 json!({
                     "event": "migrate",
@@ -2306,7 +2354,10 @@ impl LiveChromiumBackend {
 
         let hand_id = {
             let mut store = self.store.write().await;
-            store.next_hand_seq = store.next_hand_seq.saturating_add(1);
+            store.next_hand_seq = store
+                .next_hand_seq
+                .checked_add(1)
+                .ok_or_else(|| SahasraError::Internal("hand ID sequence exhausted".to_owned()))?;
             HandId::new(format!("h{}", store.next_hand_seq))
         };
 
@@ -3630,6 +3681,7 @@ impl LiveChromiumBackend {
 
         let (previous_state, takeover_token, summary, effective_url) = {
             let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             self.apply_takeover_state(&entry).await?
         };
 
@@ -3788,26 +3840,24 @@ impl LiveChromiumBackend {
         ))
     }
 
-    async fn load_hibernated_storage(
-        &self,
-        hand_id: &HandId,
-        fallback_url: &str,
-        in_memory_fallback: Option<StorageSnapshot>,
-    ) -> SahasraResult<StorageSnapshot> {
-        if let Some(vault) = &self.vault
-            && let Some(ckpt) = vault.load_hand_checkpoint(hand_id).await?
-        {
-            let mut decoded = decode_checkpoint_storage(&ckpt);
-            if decoded.url.trim().is_empty() {
-                fallback_url.clone_into(&mut decoded.url);
+    async fn load_hibernated_storage(&self, meta: &LiveHandMeta) -> SahasraResult<StorageSnapshot> {
+        let hand_id = &meta.summary.hand_id;
+        if let Some(vault) = &self.vault {
+            let checkpoint = vault.load_hand_checkpoint(hand_id).await?.ok_or_else(|| {
+                SahasraError::VaultError(format!("missing session checkpoint for hand `{hand_id}`"))
+            })?;
+            if checkpoint.enclave != meta.summary.enclave {
+                return Err(SahasraError::VaultError(format!(
+                    "session checkpoint enclave does not match hand `{hand_id}`"
+                )));
             }
-            return Ok(decoded);
+            return decode_checkpoint_storage(&checkpoint);
         }
-        Ok(in_memory_fallback.unwrap_or_else(|| StorageSnapshot {
-            url: fallback_url.to_owned(),
-            cookies: Vec::new(),
-            local_storage: BTreeMap::new(),
-        }))
+        meta.hibernated_checkpoint.clone().ok_or_else(|| {
+            SahasraError::Internal(format!(
+                "missing in-memory session checkpoint for hand `{hand_id}`"
+            ))
+        })
     }
 
     async fn try_spawn_pooled_with_storage(
@@ -3976,6 +4026,17 @@ impl LiveChromiumBackend {
         req: &ResumeRequest,
         refreshed_snapshot: Option<SnapshotResponse>,
     ) -> SahasraResult<HandSummary> {
+        let (mut summary, restored_mode) = {
+            let meta = entry.meta.read().await;
+            let mut summary = meta.summary.clone();
+            let starting = summary.state.transition_to(HandState::Starting)?;
+            summary.state = starting.transition_to(HandState::Running)?;
+            let restored_mode = match meta.previous_interaction_mode {
+                InteractionMode::Takeover => InteractionMode::Headless,
+                other => other,
+            };
+            (summary, restored_mode)
+        };
         let pid = runtime.pid();
         let engine = runtime.engine();
         let cleanup_entry = runtime.cleanup_entry();
@@ -3987,58 +4048,54 @@ impl LiveChromiumBackend {
             .filter(|u| !u.is_empty());
         let resolved_title = live_driver.title().await.ok();
 
-        {
-            let mut rt_guard = entry.runtime.write().await;
-            *rt_guard = Some(runtime);
-        }
-        {
-            let mut reg = self
-                .cleanup_registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(cleanup) = cleanup_entry {
-                reg.insert(hand_id.clone(), cleanup);
-            } else {
-                reg.remove(hand_id);
+        summary.engine = engine;
+        summary.interaction_mode = restored_mode;
+        summary.pid = pid;
+        summary.rss_mb = rss_mb;
+        summary.updated_at = Utc::now();
+
+        if let Some(snap) = refreshed_snapshot {
+            summary.snapshot_rev = snap.rev;
+            if !snap.url.is_empty() {
+                summary.url = Some(snap.url);
+            }
+            summary.title = Some(snap.title);
+        } else {
+            summary.snapshot_rev = 0;
+            if let Some(url) = resolved_url
+                && (url != "about:blank" || summary.url.is_some())
+            {
+                summary.url = Some(url);
+            }
+            if let Some(title) = resolved_title {
+                summary.title = Some(title);
             }
         }
+        if let Err(err) = entry.ensure_open() {
+            runtime.cleanup(self.probe_os_processes).await;
+            return Err(err);
+        }
+        if let Some(vault) = &self.vault
+            && let Err(err) = vault.store().commit_hand_session(&summary, None).await
+        {
+            runtime.cleanup(self.probe_os_processes).await;
+            return Err(err);
+        }
 
+        *entry.runtime.write().await = Some(runtime);
+        if let Some(cleanup) = cleanup_entry {
+            self.cleanup_registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(hand_id.clone(), cleanup);
+        }
         let mut meta = entry.meta.write().await;
-        let starting = meta.summary.state.transition_to(HandState::Starting)?;
-        let running = starting.transition_to(HandState::Running)?;
-        let restored_mode = match meta.previous_interaction_mode {
-            InteractionMode::Takeover => InteractionMode::Headless,
-            other => other,
-        };
-
-        meta.summary.state = running;
-        meta.summary.engine = engine;
-        meta.summary.interaction_mode = restored_mode;
-        meta.summary.pid = pid;
-        meta.summary.rss_mb = rss_mb;
+        meta.summary = summary.clone();
         meta.agent_queue_frozen = false;
         meta.takeover_token = None;
         meta.human_note.clone_from(&req.human_note);
         meta.hibernated_checkpoint = None;
-        meta.summary.updated_at = Utc::now();
-
-        if let Some(snap) = refreshed_snapshot {
-            meta.summary.snapshot_rev = snap.rev;
-            if !snap.url.is_empty() {
-                meta.summary.url = Some(snap.url);
-            }
-            meta.summary.title = Some(snap.title);
-        } else {
-            if let Some(url) = resolved_url
-                && (url != "about:blank" || meta.summary.url.is_some())
-            {
-                meta.summary.url = Some(url);
-            }
-            if let Some(title) = resolved_title {
-                meta.summary.title = Some(title);
-            }
-        }
-        Ok(meta.summary.clone())
+        Ok(summary)
     }
 
     async fn resume_hibernated_locked(
@@ -4046,50 +4103,47 @@ impl LiveChromiumBackend {
         entry: &LiveHandEntry,
         hand_id: &HandId,
         req: &ResumeRequest,
-    ) -> SahasraResult<(HandSummary, StorageSnapshot, RestoredStorageCounts)> {
-        let (enclave_name, engine_mode, previous_engine, fallback_url, mem_checkpoint) = {
-            let meta = entry.meta.read().await;
-            let starting = meta.summary.state.transition_to(HandState::Starting)?;
-            let _ = starting.transition_to(HandState::Running)?;
-            (
-                meta.summary.enclave.clone(),
-                meta.summary.engine_mode,
-                meta.summary.engine,
-                meta.summary
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| "about:blank".to_owned()),
-                meta.hibernated_checkpoint.clone(),
-            )
-        };
+        principal: &str,
+    ) -> SahasraResult<(HandSummary, RestoredStorageCounts)> {
+        let meta = entry.meta.read().await.clone();
+        let enclave_name = &meta.summary.enclave;
+        let engine_mode = meta.summary.engine_mode;
+        let previous_engine = meta.summary.engine;
 
         let mut spawn_guard = self.admit_hibernated_wake(engine_mode).await?;
-        let storage = self
-            .load_hibernated_storage(hand_id, &fallback_url, mem_checkpoint)
-            .await?;
-
-        let resume_target_engine = (engine_mode == EngineMode::Eco
-            && previous_engine.engine_mode() == EngineMode::Eco)
-            .then_some(previous_engine);
+        let mut storage = self.load_hibernated_storage(&meta).await?;
+        if NetPolicyGuard::parse_url_host_port(&storage.url).is_some() {
+            self.enforce_network_url(enclave_name, &storage.url, Some(hand_id.clone()), principal)
+                .await?;
+        }
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs_f64();
+        storage
+            .cookies
+            .retain(|cookie| cookie.expires.is_none_or(|expires| expires > now));
 
         let (runtime, restored, rss_mb) = match self
             .spawn_runtime_with_storage(
                 hand_id,
-                &enclave_name,
+                enclave_name,
                 engine_mode,
-                resume_target_engine,
+                Some(previous_engine),
                 &storage,
                 &mut spawn_guard,
             )
             .await
         {
             Ok(ok) => ok,
-            Err(err) => {
-                spawn_guard.disarm();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
 
+        if let Err(err) = validate_session_restore(previous_engine, &runtime, &storage, &restored) {
+            runtime.cleanup(self.probe_os_processes).await;
+            spawn_guard.disarm();
+            return Err(err);
+        }
         let refreshed_snapshot = if req.snapshot {
             match runtime
                 .driver()
@@ -4107,38 +4161,11 @@ impl LiveChromiumBackend {
             None
         };
 
-        let summary = self
+        let result = self
             .commit_woken_runtime(entry, hand_id, runtime, rss_mb, req, refreshed_snapshot)
-            .await?;
+            .await;
         spawn_guard.disarm();
-
-        Ok((summary, storage, restored))
-    }
-
-    async fn persist_resumed_hand_checkpoint(
-        &self,
-        summary: &HandSummary,
-        restored_storage: Option<&StorageSnapshot>,
-        effective_url: &str,
-        metadata: Value,
-    ) -> SahasraResult<()> {
-        if let Some(storage) = restored_storage {
-            if let Some(vault) = &self.vault {
-                vault.persist_hand(summary).await?;
-                save_storage_checkpoint_to_vault(
-                    vault,
-                    &summary.hand_id,
-                    &summary.enclave,
-                    storage,
-                    metadata,
-                )
-                .await?;
-            }
-        } else {
-            self.persist_hand_and_checkpoint(summary, effective_url, metadata)
-                .await?;
-        }
-        Ok(())
+        Ok((result?, restored))
     }
 
     async fn resume_inner(
@@ -4155,21 +4182,33 @@ impl LiveChromiumBackend {
             .check_enclave_access(&req_auth, &enclave_name, None)
             .await?;
 
-        let (previous_state, summary, restored_storage, restored_from_checkpoint, restored_counts) = {
+        let (previous_state, summary, restored_from_checkpoint, restored_counts) = {
             let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             let current_state = entry.meta.read().await.summary.state;
             if current_state == HandState::Hibernated {
-                let (summary, storage, counts) = self
-                    .resume_hibernated_locked(&entry, &hand_id, &req)
+                let (summary, counts) = self
+                    .resume_hibernated_locked(&entry, &hand_id, &req, &auth.principal)
                     .await?;
-                (HandState::Hibernated, summary, Some(storage), true, counts)
+                (HandState::Hibernated, summary, true, counts)
             } else {
-                let (prev, summary, _eff_url) =
+                let (prev, summary, effective_url) =
                     Self::apply_paused_resume(&entry, &hand_id, &req).await?;
+                self.persist_hand_and_checkpoint(
+                    &summary,
+                    &effective_url,
+                    json!({
+                        "event": "resume",
+                        "previous_state": prev,
+                        "state": summary.state,
+                        "human_note": req.human_note,
+                        "snapshot_rev": summary.snapshot_rev,
+                    }),
+                )
+                .await?;
                 (
                     prev,
                     summary,
-                    None,
                     false,
                     RestoredStorageCounts {
                         url_preserved: true,
@@ -4184,7 +4223,6 @@ impl LiveChromiumBackend {
         let interaction_mode = summary.interaction_mode;
         let url = summary.url.clone();
         let snapshot_rev = summary.snapshot_rev;
-        let effective_url = url.clone().unwrap_or_else(|| "about:blank".to_owned());
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -4199,23 +4237,6 @@ impl LiveChromiumBackend {
                 .or_else(|| restored_from_checkpoint.then(|| "woken from hibernation".to_owned())),
             timestamp: summary.updated_at,
         });
-
-        self.persist_resumed_hand_checkpoint(
-            &summary,
-            restored_storage.as_ref(),
-            &effective_url,
-            json!({
-                "event": "resume",
-                "previous_state": previous_state,
-                "state": summary.state,
-                "restored_from_checkpoint": restored_from_checkpoint,
-                "cookies_restored": restored_counts.cookies_restored,
-                "local_storage_restored": restored_counts.local_storage_restored,
-                "human_note": req.human_note,
-                "snapshot_rev": snapshot_rev,
-            }),
-        )
-        .await?;
 
         self.record_audit(AuditRecord::new(
             &enclave_name,
@@ -4256,34 +4277,36 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         reason: Option<&str>,
     ) -> SahasraResult<(HandState, HandSummary, StorageSnapshot)> {
-        let (previous_state, enclave_name, fallback_url, snapshot_rev) = {
+        let (mut summary, previous_interaction_mode) = {
             let meta = entry.meta.read().await;
-            let from = meta.summary.state;
-            let _ = from.transition_to(HandState::Hibernated)?;
-            let url = meta
-                .summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned());
-            (
-                from,
-                meta.summary.enclave.clone(),
-                url,
-                meta.summary.snapshot_rev,
-            )
+            (meta.summary.clone(), meta.previous_interaction_mode)
         };
+        let previous_state = summary.state;
+        summary.state = previous_state.transition_to(HandState::Hibernated)?;
+        summary.pid = None;
+        summary.rss_mb = 0;
+        if summary.interaction_mode == InteractionMode::Takeover {
+            summary.interaction_mode = previous_interaction_mode;
+        }
 
-        let driver_opt = {
-            let guard = entry.runtime.read().await;
-            guard.as_ref().map(LiveBrowserRuntime::driver)
-        };
-        let storage = export_storage_best_effort(hand_id, driver_opt.as_ref(), &fallback_url).await;
+        entry.ensure_open()?;
+        let driver = entry.current_driver().await?;
+        let storage = capture_session_storage(&driver).await?;
+        if storage.url.is_empty() {
+            return Err(SahasraError::ProtocolError(
+                "browser returned an empty URL while capturing the session checkpoint".to_owned(),
+            ));
+        }
+        if storage.url != "about:blank" || summary.url.is_some() {
+            summary.url = Some(storage.url.clone());
+        }
+        summary.title = driver.title().await.ok().or(summary.title);
+        summary.updated_at = Utc::now();
 
         if let Some(vault) = &self.vault {
-            save_storage_checkpoint_to_vault(
+            persist_hand_storage(
                 vault,
-                hand_id,
-                &enclave_name,
+                &summary,
                 &storage,
                 json!({
                     "event": "hibernate",
@@ -4292,17 +4315,13 @@ impl LiveChromiumBackend {
                     "reason": reason,
                     "cookies_saved": storage.cookies.len(),
                     "local_storage_keys": storage.local_storage.len(),
-                    "snapshot_rev": snapshot_rev,
+                    "snapshot_rev": summary.snapshot_rev,
                 }),
             )
             .await?;
         }
 
-        let runtime = {
-            let mut guard = entry.runtime.write().await;
-            guard.take()
-        };
-        if let Some(rt) = runtime {
+        if let Some(rt) = entry.runtime.write().await.take() {
             rt.cleanup(self.probe_os_processes).await;
         }
         {
@@ -4313,21 +4332,13 @@ impl LiveChromiumBackend {
             reg.remove(hand_id);
         }
 
-        let summary = {
+        {
             let mut meta = entry.meta.write().await;
-            let next_state = meta.summary.state.transition_to(HandState::Hibernated)?;
-            meta.summary.state = next_state;
-            meta.summary.pid = None;
-            meta.summary.rss_mb = 0;
-            if !storage.url.is_empty() && storage.url != "about:blank" {
-                meta.summary.url = Some(storage.url.clone());
-            }
+            meta.summary = summary.clone();
             meta.agent_queue_frozen = false;
             meta.takeover_token = None;
             meta.hibernated_checkpoint = Some(storage.clone());
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
-        };
+        }
 
         Ok((previous_state, summary, storage))
     }
@@ -4360,10 +4371,6 @@ impl LiveChromiumBackend {
 
         let cookies_saved = storage.cookies.len();
         let local_storage_keys = storage.local_storage.len();
-
-        if let Some(vault) = &self.vault {
-            vault.persist_hand(&summary).await?;
-        }
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -4480,6 +4487,7 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         req: &MigrateRequest,
     ) -> SahasraResult<LiveMigrationOutcome> {
+        entry.ensure_open()?;
         let (current_state, enclave_name, from_mode, from_engine, current_url) = {
             let meta = entry.meta.read().await;
             (
@@ -4661,7 +4669,7 @@ impl LiveChromiumBackend {
             .check_enclave_access(&req_auth, &enclave_name, None)
             .await?;
 
-        let (entry, previous_state) = {
+        let entry = {
             let mut store = self.store.write().await;
             let entry = store
                 .hands
@@ -4671,7 +4679,7 @@ impl LiveChromiumBackend {
             let from = entry.meta.read().await.summary.state;
             let _ = from.transition_to(HandState::Closed)?;
             store.hands.remove(&canonical_id);
-            (entry, from)
+            entry
         };
 
         // Cancel any in-flight wait/navigation immediately so `delete_hand` does not block
@@ -4682,7 +4690,7 @@ impl LiveChromiumBackend {
             session.abort();
         }
 
-        let closed_summary = {
+        let (previous_state, closed_summary) = {
             let _op_guard = entry.op_lock.lock().await;
             terminate_live_hand(
                 Arc::clone(&entry),
@@ -4691,12 +4699,7 @@ impl LiveChromiumBackend {
             )
             .await;
 
-            let mut meta = entry.meta.write().await;
-            meta.summary.state = HandState::Closed;
-            meta.summary.rss_mb = 0;
-            meta.summary.pid = None;
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
+            close_live_hand_meta(&entry).await
         };
 
         self.emit_event(DaemonEvent::HandStateChanged {
@@ -4711,7 +4714,10 @@ impl LiveChromiumBackend {
         });
 
         if let Some(vault) = &self.vault {
-            vault.persist_hand(&closed_summary).await?;
+            vault
+                .store()
+                .commit_hand_session(&closed_summary, None)
+                .await?;
         }
 
         self.record_audit(AuditRecord::new(
@@ -6998,8 +7004,15 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             if cookies.is_empty() {
                 return Ok(0);
             }
-            let runtime = entry.runtime.read().await;
-            let injected = match runtime.as_ref().map(LiveBrowserRuntime::driver) {
+            let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
+            let driver = entry
+                .runtime
+                .read()
+                .await
+                .as_ref()
+                .map(LiveBrowserRuntime::driver);
+            let injected = match driver {
                 Some(LiveHandDriver::Chromium(driver)) => {
                     restore_cookies_to_driver(driver.as_ref(), &cookies).await
                 }
@@ -7032,11 +7045,25 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                     }
                 }
                 None => {
-                    let mut meta = entry.meta.write().await;
-                    if let Some(cp) = meta.hibernated_checkpoint.as_mut() {
-                        cp.cookies.extend(cookies.clone());
+                    let meta = entry.meta.read().await.clone();
+                    let mut storage = self.load_hibernated_storage(&meta).await?;
+                    let mut summary = meta.summary;
+                    summary.updated_at = Utc::now();
+                    let count = cookies.len();
+                    merge_cookies(&mut storage.cookies, cookies);
+                    if let Some(vault) = &self.vault {
+                        persist_hand_storage(
+                            vault,
+                            &summary,
+                            &storage,
+                            json!({ "event": "hibernate", "cookies_saved": storage.cookies.len() }),
+                        )
+                        .await?;
                     }
-                    cookies.len()
+                    let mut meta = entry.meta.write().await;
+                    meta.summary.updated_at = summary.updated_at;
+                    meta.hibernated_checkpoint = Some(storage);
+                    return Ok(count);
                 }
             };
             entry.meta.write().await.summary.updated_at = Utc::now();
@@ -7066,6 +7093,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             let _ = self
                 .check_enclave_access(&req_auth, &enclave_name, None)
                 .await?;
+            let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             let runtime = entry.runtime.read().await;
             if let Some(rt) = runtime.as_ref() {
                 let driver = rt.driver();
@@ -7076,9 +7105,9 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 }
             }
             drop(runtime);
-            let meta = entry.meta.read().await;
-            if let Some(cp) = &meta.hibernated_checkpoint {
-                return Ok(cp.cookies.clone());
+            let meta = entry.meta.read().await.clone();
+            if meta.summary.state == HandState::Hibernated {
+                return Ok(self.load_hibernated_storage(&meta).await?.cookies);
             }
             Ok(Vec::new())
         })
@@ -7657,6 +7686,80 @@ async fn export_storage_best_effort(
     storage
 }
 
+async fn capture_session_storage(driver: &LiveHandDriver) -> SahasraResult<StorageSnapshot> {
+    let LiveHandDriver::Chromium(cdp) = driver else {
+        return driver.export_storage().await;
+    };
+    let cdp = cdp.client();
+    // The page target's cookie jar includes cookies scoped to paths other than
+    // the current URL and is isolated to this Hand's browser context.
+    let cookies = cdp.call("Network.getAllCookies", json!({})).await?;
+    let cookies = decode_session_cookies(cookies)?;
+    // Storage's named properties can hide keys such as __proto__. Read the
+    // Storage API directly, with the document URL from the same evaluation.
+    let result = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": r"(() => {
+                    const entries = [];
+                    if (location.origin !== 'null' || location.protocol === 'file:') {
+                        const storage = window.localStorage;
+                        for (let i = 0; i < storage.length; i++) {
+                            const key = storage.key(i);
+                            entries.push([key, storage.getItem(key)]);
+                        }
+                    }
+                    return [location.href, entries];
+                })()",
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    let (url, entries): (String, Vec<(String, String)>) =
+        serde_json::from_value(result["result"]["value"].clone()).map_err(|_| {
+            SahasraError::ProtocolError("failed to capture browser localStorage".to_owned())
+        })?;
+    Ok(StorageSnapshot {
+        url,
+        cookies,
+        local_storage: entries.into_iter().collect(),
+    })
+}
+
+fn decode_session_cookies(mut response: Value) -> SahasraResult<Vec<CookieRecord>> {
+    #[derive(serde::Deserialize)]
+    struct ChromiumCookie {
+        #[serde(flatten)]
+        record: CookieRecord,
+        #[serde(rename = "httpOnly", default)]
+        http_only: bool,
+        #[serde(rename = "sameSite")]
+        same_site: Option<String>,
+        #[serde(rename = "partitionKey")]
+        partition_key: Option<Value>,
+        #[serde(rename = "partitionKeyOpaque", default)]
+        partition_key_opaque: bool,
+    }
+    let cookies: Vec<ChromiumCookie> = serde_json::from_value(response["cookies"].take())
+        .map_err(|_| SahasraError::ProtocolError("failed to capture browser cookies".to_owned()))?;
+    cookies
+        .into_iter()
+        .map(|entry| {
+            if entry.partition_key.is_some() || entry.partition_key_opaque {
+                return Err(SahasraError::ProtocolError(
+                    "session checkpoints do not support partitioned browser cookies".to_owned(),
+                ));
+            }
+            let mut cookie = entry.record;
+            cookie.http_only = entry.http_only;
+            cookie.same_site = entry.same_site;
+            cookie.expires = cookie.expires.filter(|expiry| *expiry > 0.0);
+            Ok(cookie)
+        })
+        .collect()
+}
+
 async fn restore_cookies_to_driver(driver: &dyn BrowserDriver, cookies: &[CookieRecord]) -> usize {
     if cookies.is_empty() {
         return 0;
@@ -7714,32 +7817,148 @@ async fn restore_storage_to_driver(
 
     let target_url = storage.url.trim();
     let has_target_url = !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank");
-    let url_preserved = if has_target_url {
+    let preload = if !storage.local_storage.is_empty()
+        && NetPolicyGuard::parse_url_host_port(target_url).is_some()
+    {
+        Some(register_local_storage_preload(driver.client(), storage).await?)
+    } else {
+        None
+    };
+    let navigation = async {
+        if !has_target_url {
+            return Ok(true);
+        }
         let mut events = driver.client().subscribe_events();
         driver.navigate(target_url).await?;
         let ready =
             wait_for_page_ready(driver, &mut events, Some("about:blank"), Some(target_url)).await?;
-        if ready.url.is_empty() {
-            driver
-                .current_url()
-                .await
-                .ok()
-                .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+        Ok::<_, SahasraError>(urls_roughly_match(&ready.url, target_url))
+    }
+    .await;
+    let removal = if let Some(ref identifier) = preload {
+        driver
+            .client()
+            .call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+            )
+            .await
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
+    let url_preserved = navigation?;
+    removal?;
+    let local_storage_restored = if preload.is_some() {
+        if url_preserved && local_storage_preload_applied(driver.client()).await? {
+            storage.local_storage.len()
         } else {
-            urls_roughly_match(&ready.url, target_url)
+            0
         }
     } else {
-        true
+        restore_local_storage_to_driver(
+            driver,
+            &storage.local_storage,
+            has_target_url && url_preserved,
+        )
+        .await
     };
-
-    let local_storage_restored =
-        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
 
     Ok(RestoredStorageCounts {
         url_preserved,
         cookies_restored,
         local_storage_restored,
     })
+}
+
+const SESSION_RESTORE_WORLD: &str = "sahasra-session-restore";
+
+async fn register_local_storage_preload(
+    client: &CdpClient,
+    storage: &StorageSnapshot,
+) -> SahasraResult<String> {
+    let entries = serde_json::to_string(&storage.local_storage)
+        .map_err(|_| SahasraError::Internal("failed to encode session localStorage".to_owned()))?;
+    let target = json!(storage.url);
+    let encoded = json!(entries);
+    // Run in the top frame's isolated world before page scripts, and only for
+    // the checkpoint origin. A redirect must not receive another site's keys.
+    let source = format!(
+        r"(() => {{
+            if (window !== window.top || location.origin !== new URL({target}).origin) return;
+            for (const [key, value] of Object.entries(JSON.parse({encoded}))) {{
+                localStorage.setItem(key, value);
+            }}
+            globalThis.localStorageRestored = true;
+        }})()"
+    );
+    let result = client
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source, "worldName": SESSION_RESTORE_WORLD }),
+        )
+        .await?;
+    result["identifier"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            SahasraError::ProtocolError("missing localStorage preload identifier".to_owned())
+        })
+}
+
+async fn local_storage_preload_applied(client: &CdpClient) -> SahasraResult<bool> {
+    let frames = client.call("Page.getFrameTree", json!({})).await?;
+    let frame_id = frames["frameTree"]["frame"]["id"].as_str().ok_or_else(|| {
+        SahasraError::ProtocolError("missing session restore frame ID".to_owned())
+    })?;
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": SESSION_RESTORE_WORLD }),
+        )
+        .await?;
+    let context_id = world["executionContextId"].as_u64().ok_or_else(|| {
+        SahasraError::ProtocolError("missing session restore execution context".to_owned())
+    })?;
+    let result = client
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "globalThis.localStorageRestored === true",
+                "contextId": context_id,
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    Ok(result["result"]["value"].as_bool() == Some(true))
+}
+
+fn validate_session_restore(
+    engine: BrowserEngine,
+    runtime: &LiveBrowserRuntime,
+    storage: &StorageSnapshot,
+    restored: &RestoredStorageCounts,
+) -> SahasraResult<()> {
+    if runtime.engine() != engine {
+        return Err(SahasraError::ProtocolError(format!(
+            "session requires `{engine}` but started `{}`",
+            runtime.engine()
+        )));
+    }
+    if !restored.url_preserved
+        || restored.cookies_restored != storage.cookies.len()
+        || restored.local_storage_restored != storage.local_storage.len()
+    {
+        return Err(SahasraError::ProtocolError(format!(
+            "incomplete session restore (URL matched: {}, cookies: {}/{}, localStorage: {}/{})",
+            restored.url_preserved,
+            restored.cookies_restored,
+            storage.cookies.len(),
+            restored.local_storage_restored,
+            storage.local_storage.len(),
+        )));
+    }
+    Ok(())
 }
 
 async fn restore_storage_to_external_eco(
@@ -7761,8 +7980,12 @@ async fn restore_storage_to_external_eco(
         true
     };
 
-    let local_storage_restored =
-        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
+    let local_storage_restored = restore_local_storage_to_driver(
+        driver,
+        &storage.local_storage,
+        has_target_url && url_preserved,
+    )
+    .await;
 
     Ok(RestoredStorageCounts {
         url_preserved,
@@ -7966,10 +8189,9 @@ async fn cleanup_external_eco_runtime(
     }
 }
 
-async fn save_storage_checkpoint_to_vault(
+async fn persist_hand_storage(
     vault: &VaultPersistence,
-    hand_id: &HandId,
-    enclave: &str,
+    summary: &HandSummary,
     storage: &StorageSnapshot,
     metadata: Value,
 ) -> SahasraResult<()> {
@@ -7982,27 +8204,43 @@ async fn save_storage_checkpoint_to_vault(
         ))
     })?;
     let checkpoint = SessionCheckpoint::new(
-        hand_id.clone(),
-        enclave,
+        summary.hand_id.clone(),
+        &summary.enclave,
         &storage.url,
         cookies_json,
         local_storage_json,
         metadata,
     );
-    vault.store().save_checkpoint(&checkpoint).await
+    vault
+        .store()
+        .commit_hand_session(summary, Some(&checkpoint))
+        .await
 }
 
-fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> StorageSnapshot {
-    let cookies =
-        serde_json::from_value::<Vec<CookieRecord>>(checkpoint.cookies.clone()).unwrap_or_default();
-    let local_storage =
-        serde_json::from_value::<BTreeMap<String, String>>(checkpoint.local_storage.clone())
-            .unwrap_or_default();
-    StorageSnapshot {
+fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> SahasraResult<StorageSnapshot> {
+    let cookies = serde_json::from_value(checkpoint.cookies.clone()).map_err(|_| {
+        SahasraError::VaultError(format!(
+            "invalid cookies in checkpoint for hand `{}`",
+            checkpoint.hand_id
+        ))
+    })?;
+    let local_storage = serde_json::from_value(checkpoint.local_storage.clone()).map_err(|_| {
+        SahasraError::VaultError(format!(
+            "invalid localStorage in checkpoint for hand `{}`",
+            checkpoint.hand_id
+        ))
+    })?;
+    if checkpoint.url.trim().is_empty() {
+        return Err(SahasraError::VaultError(format!(
+            "empty URL in checkpoint for hand `{}`",
+            checkpoint.hand_id,
+        )));
+    }
+    Ok(StorageSnapshot {
         url: checkpoint.url.clone(),
         cookies,
         local_storage,
-    }
+    })
 }
 
 async fn active_hands_and_ram(store: &LiveStore) -> (usize, u64) {
@@ -8203,6 +8441,19 @@ async fn terminate_live_hand(
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     reg.remove(&entry.hand_id);
+}
+
+async fn close_live_hand_meta(entry: &LiveHandEntry) -> (HandState, HandSummary) {
+    let mut meta = entry.meta.write().await;
+    let previous_state = meta.summary.state;
+    meta.summary.state = HandState::Closed;
+    meta.summary.pid = None;
+    meta.summary.rss_mb = 0;
+    meta.summary.updated_at = Utc::now();
+    meta.agent_queue_frozen = false;
+    meta.takeover_token = None;
+    meta.hibernated_checkpoint = None;
+    (previous_state, meta.summary.clone())
 }
 
 async fn close_unused_default_targets(browser_cdp: &CdpClient, keep_target_id: &str) {
@@ -9878,6 +10129,37 @@ mod tests {
     static MOCK_PID_COUNTER: AtomicU64 = AtomicU64::new(900_000_000);
 
     #[derive(Debug)]
+    struct MockLocalStoragePreload {
+        origin: (String, String, u16),
+        entries: BTreeMap<String, String>,
+    }
+
+    impl MockLocalStoragePreload {
+        fn from_source(source: &str) -> Option<Self> {
+            let (_, target) = source.split_once("new URL(")?;
+            let target: String = serde_json::Deserializer::from_str(target)
+                .into_iter()
+                .next()?
+                .ok()?;
+            let (_, entries) = source.split_once("JSON.parse(")?;
+            let entries: String = serde_json::Deserializer::from_str(entries)
+                .into_iter()
+                .next()?
+                .ok()?;
+            Some(Self {
+                origin: Self::origin(&target)?,
+                entries: serde_json::from_str(&entries).ok()?,
+            })
+        }
+
+        fn origin(url: &str) -> Option<(String, String, u16)> {
+            let (scheme, _) = url.split_once("://")?;
+            let (host, port) = NetPolicyGuard::parse_url_host_port(url)?;
+            Some((scheme.to_ascii_lowercase(), host, port))
+        }
+    }
+
+    #[derive(Debug)]
     struct MockCdpPageState {
         history: Vec<(i64, String, String)>,
         current_index: usize,
@@ -9886,6 +10168,8 @@ mod tests {
         click_count: usize,
         cookies: Vec<Value>,
         local_storage: BTreeMap<String, String>,
+        local_storage_preload: Option<MockLocalStoragePreload>,
+        local_storage_preloaded: bool,
         blocked_urls: Vec<String>,
     }
 
@@ -9899,6 +10183,8 @@ mod tests {
                 click_count: 0,
                 cookies: Vec::new(),
                 local_storage: BTreeMap::new(),
+                local_storage_preload: None,
+                local_storage_preloaded: false,
                 blocked_urls: Vec::new(),
             }
         }
@@ -9911,6 +10197,16 @@ mod tests {
                 .map_or(("about:blank", "Blank"), |(_, url, title)| {
                     (url.as_str(), title.as_str())
                 })
+        }
+
+        fn apply_local_storage_preload(&mut self, url: &str) {
+            self.local_storage_preloaded = false;
+            if let Some(preload) = &self.local_storage_preload
+                && MockLocalStoragePreload::origin(url).as_ref() == Some(&preload.origin)
+            {
+                self.local_storage.extend(preload.entries.clone());
+                self.local_storage_preloaded = true;
+            }
         }
     }
 
@@ -9926,6 +10222,9 @@ mod tests {
         } else if expr.contains("Object.entries(window.localStorage)") {
             let payload = serde_json::to_string(&state.local_storage).unwrap_or_default();
             json!({ "id": id, "result": { "result": { "value": payload } } })
+        } else if expr.contains("storage.key(i)") {
+            let entries: Vec<_> = state.local_storage.iter().collect();
+            json!({ "id": id, "result": { "result": { "value": [url, entries] } } })
         } else if let Some(rest) = expr.strip_prefix("(() => { const entries = ")
             && let Some((json_part, _)) = rest.split_once("; for (")
         {
@@ -9982,7 +10281,7 @@ mod tests {
                 }
                 Some(json!({ "id": id, "result": {} }))
             }
-            "Network.getCookies" => {
+            "Network.getCookies" | "Network.getAllCookies" => {
                 Some(json!({ "id": id, "result": { "cookies": state.cookies } }))
             }
             "Network.setCookies" => {
@@ -9995,14 +10294,65 @@ mod tests {
         }
     }
 
+    fn handle_mock_cdp_preload(
+        state: &mut MockCdpPageState,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        const PRELOAD_ID: &str = "mock-storage-preload";
+        const CONTEXT_ID: u64 = 42;
+        let result = match method {
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let Some(preload) = params["source"]
+                    .as_str()
+                    .and_then(MockLocalStoragePreload::from_source)
+                    .filter(|_| {
+                        params["worldName"] == SESSION_RESTORE_WORLD
+                            && state.local_storage_preload.is_none()
+                    })
+                else {
+                    return Some(json!({
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid localStorage preload registration" },
+                    }));
+                };
+                state.local_storage_preload = Some(preload);
+                json!({ "identifier": PRELOAD_ID })
+            }
+            "Page.removeScriptToEvaluateOnNewDocument"
+                if params["identifier"] == PRELOAD_ID && state.local_storage_preload.is_some() =>
+            {
+                state.local_storage_preload = None;
+                json!({})
+            }
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F1" } } }),
+            "Page.createIsolatedWorld"
+                if params["frameId"] == "F1" && params["worldName"] == SESSION_RESTORE_WORLD =>
+            {
+                json!({ "executionContextId": CONTEXT_ID })
+            }
+            "Runtime.evaluate"
+                if params["contextId"].as_u64() == Some(CONTEXT_ID)
+                    && params["expression"] == "globalThis.localStorageRestored === true" =>
+            {
+                json!({ "result": { "type": "boolean", "value": state.local_storage_preloaded } })
+            }
+            _ => return None,
+        };
+        Some(json!({ "id": id, "result": result }))
+    }
+
     fn handle_mock_cdp_rpc(
         state: &mut MockCdpPageState,
         id: u64,
         method: &str,
         params: &Value,
     ) -> (Value, Vec<Value>) {
-        if let Some(network_resp) = handle_mock_cdp_network(state, id, method, params) {
-            return (network_resp, Vec::new());
+        if let Some(response) = handle_mock_cdp_network(state, id, method, params)
+            .or_else(|| handle_mock_cdp_preload(state, id, method, params))
+        {
+            return (response, Vec::new());
         }
         let mut events = Vec::new();
         let response = match method {
@@ -10020,6 +10370,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("about:blank")
                     .to_owned();
+                state.apply_local_storage_preload(&url);
                 let title = format!("Title for {url}");
                 state.history.truncate(state.current_index + 1);
                 let entry_id = state.next_entry_id;
@@ -11409,6 +11760,17 @@ while True:
                 .iter()
                 .any(|c| c.name == "auth" && c.value == "v1")
         );
+        let storage = backend
+            .get_hand_entry(&hand_id)
+            .await?
+            .current_driver()
+            .await?
+            .export_storage()
+            .await?;
+        assert_eq!(
+            storage.local_storage.get("k1").map(String::as_str),
+            Some("v1")
+        );
 
         backend.shutdown().await;
         assert!(wait_unix_pid_exit(new_moli_pid, Duration::from_secs(2)).await);
@@ -12017,7 +12379,12 @@ while True:
             'life0: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async { Ok(StorageSnapshot::default()) })
+            Box::pin(async {
+                Ok(StorageSnapshot {
+                    url: self.current_url().await?,
+                    ..StorageSnapshot::default()
+                })
+            })
         }
 
         fn import_storage<'life0, 'life1, 'async_trait>(
@@ -12970,6 +13337,7 @@ while True:
             .await?;
         assert_eq!(hib.hand_id, hand_id);
         assert_eq!(hib.state, HandState::Hibernated);
+        assert_eq!(hib.url.as_deref(), Some("https://example.com/devtools"));
 
         // Delete (close) by name must resolve cleanly and return canonical hand_id.
         let deleted = backend.delete_hand(&by_name).await?;
