@@ -283,6 +283,15 @@ pub enum HandCommand {
         hand: String,
     },
 
+    /// Go back one entry in a Hand's browser history.
+    Back(HandHistoryArgs),
+
+    /// Go forward one entry in a Hand's browser history.
+    Forward(HandHistoryArgs),
+
+    /// Reload the current page of a Hand.
+    Reload(HandHistoryArgs),
+
     /// Save a Session Resume checkpoint and terminate the Hand's browser process.
     Hibernate {
         /// Hand ID (e.g. `h1`) or unique Hand name.
@@ -312,6 +321,13 @@ pub enum HandCommand {
 
     /// Export the current page of a Hand to PDF.
     Pdf(HandPdfArgs),
+}
+
+/// Target of a browser history command.
+#[derive(Args, Debug, Clone)]
+pub struct HandHistoryArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
 }
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
