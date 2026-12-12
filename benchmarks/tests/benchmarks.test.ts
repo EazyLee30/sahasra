@@ -3458,6 +3458,15 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => readViewport('Viewport 0x0')).toThrow();
     expect(extractImageBytes(image)).toBe(68);
     expect(pngBytes(image, '1x1')).toBe(68);
+    const payload = atob(data);
+    const checkPng = (raw: string) => pngBytes({
+      content: [{ type: 'image', mimeType: 'image/png', data: btoa(raw) }],
+    }, '1x1');
+    expect(() => checkPng(payload.slice(0, 33))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, -12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 33) + payload.slice(-12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 41) + '\0' + payload.slice(42))).toThrow('Invalid PNG chunk IDAT');
+    expect(() => checkPng(payload + 'garbage')).toThrow('Incomplete PNG');
     expect(() => pngBytes(image, '1280x713')).toThrow();
     expect(() => pngBytes({ content: [] }, '1x1')).toThrow();
     expect(() => pngBytes({ content: [{ type: 'image', mimeType: 'image/png', data: 'QQ==' }] }, '1x1')).toThrow();

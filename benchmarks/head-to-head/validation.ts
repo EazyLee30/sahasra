@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { crc32, inflateSync } from 'node:zlib';
 import { estimateTokens } from '../stats.ts';
 import type { McpToolCallResult } from './mcp_client.ts';
 
@@ -21,18 +22,54 @@ export function readViewport(text: string): string {
   return value;
 }
 
-/** Reject empty/error images, unexpected formats, and silently resized output. */
+/** Check the 8-bit, non-interlaced images emitted by headless Chrome.
+ * Run after timing the response. This checks data integrity, not visual fidelity.
+ */
 export function pngBytes(shot: McpToolCallResult, expected: string): number {
   const item = shot.content?.find(c => c.type === 'image');
   if (!item?.data || item.mimeType !== 'image/png') throw new Error('Expected a PNG image');
+  if (item.data.length > 24 * 1024 * 1024) throw new Error('Oversized benchmark PNG');
   const binary = atob(item.data);
   if (binary.length < 33 || !binary.startsWith('\x89PNG\r\n\x1a\n') || binary.slice(12, 16) !== 'IHDR') {
     throw new Error('Invalid PNG header');
   }
-  const view = new DataView(Uint8Array.from(binary.slice(16, 24), c => c.charCodeAt(0)).buffer);
-  const measured = `${view.getUint32(0)}x${view.getUint32(4)}`;
-  if (measured !== expected) throw new Error(`Expected PNG ${expected}, got ${measured}`);
-  return binary.length;
+  const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+  const view = new DataView(bytes.buffer);
+  const width = view.getUint32(16);
+  const height = view.getUint32(20);
+  if (`${width}x${height}` !== expected) throw new Error(`Expected PNG ${expected}, got ${width}x${height}`);
+  const channels = [1, 0, 3, 0, 2, 0, 4][bytes[25]!];
+  if (!width || !height || !channels || view.getUint32(8) !== 13 || bytes[24] !== 8 ||
+      bytes[26] !== 0 || bytes[27] !== 0 || bytes[28] !== 0) throw new Error('Unsupported PNG format');
+  const stride = 1 + width * channels;
+  const expectedLength = stride * height;
+  if (expectedLength > 32 * 1024 * 1024) throw new Error('Oversized benchmark image');
+
+  const compressed = new Uint8Array(bytes.length);
+  let length = 0;
+  for (let offset = 8; offset + 12 <= bytes.length;) {
+    const size = view.getUint32(offset);
+    const kind = binary.slice(offset + 4, offset + 8);
+    const end = offset + 8 + size;
+    if (end + 4 > bytes.length || crc32(bytes.subarray(offset + 4, end)) !== view.getUint32(end)) {
+      throw new Error(`Invalid PNG chunk ${kind}`);
+    }
+    if (kind === 'IDAT') {
+      compressed.set(bytes.subarray(offset + 8, end), length);
+      length += size;
+    }
+    if (kind === 'IEND') {
+      if (size || end + 4 !== bytes.length || !length) throw new Error('Incomplete PNG image');
+      const scanlines = inflateSync(compressed.subarray(0, length), { maxOutputLength: expectedLength });
+      if (scanlines.length !== expectedLength) throw new Error('Unexpected PNG scanline length');
+      for (let row = 0; row < expectedLength; row += stride) {
+        if (scanlines[row]! > 4) throw new Error('Invalid PNG row filter');
+      }
+      return bytes.length;
+    }
+    offset = end + 4;
+  }
+  throw new Error('Incomplete PNG image');
 }
 
 export function sessionPid(info: string, expected: string): number {

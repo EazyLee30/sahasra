@@ -1065,6 +1065,8 @@ async function runB2ColdStart(
         const shot = await mcp.callTool('take_screenshot', { pageId, format: 'png' });
         const elapsed = nowMs() - t0;
         pngBytes(shot, viewport);
+        // Confirm the capture target outside the timing window.
+        verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId })), docsUrl);
         return elapsed;
       } finally {
         await mcp.close();
@@ -1076,7 +1078,7 @@ async function runB2ColdStart(
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Includes MCP startup, initialization, navigation and screenshot. Checks PNG header and dimensions. Excludes inference and teardown.',
+      note: 'Includes MCP startup, initialization, navigation and screenshot. Checks image dimensions, chunk checksums, scanline data and the docs page after timing. Excludes inference and teardown.',
     });
   }
 
@@ -1411,7 +1413,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
           containsLiveEvents1: null,
           note: 'Visual page content was not graded.',
         },
-        note: 'CSS dimensions verified in PNG header. No image-token conversion.',
+        note: 'PNG dimensions, checksums and scanline data verified. No image-token conversion.',
       });
     } finally {
       await mcp.close();
