@@ -40,6 +40,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
+#[path = "support/network_detail_cli.rs"]
+mod network_detail_cli;
+
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct TempSocketDir {
@@ -539,6 +542,7 @@ fn handle_hand_subroute(
         }
         ("GET", "console") => handle_mock_console(&hand.hand_id, query),
         ("GET", "network") => handle_mock_network(&hand.hand_id, query),
+        ("GET", "network/detail") => network_detail_cli::mock_response(&hand.hand_id, query),
         ("POST", "screenshot") => handle_mock_screenshot(&hand.hand_id, body),
         ("POST", "pdf") => handle_mock_pdf(&hand.hand_id, body),
         _ => err_json(&SahasraError::Internal(format!(

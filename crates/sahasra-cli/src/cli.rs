@@ -359,6 +359,14 @@ pub struct HandNetworkArgs {
     /// Hand ID (e.g. `h1`) or unique Hand name.
     pub hand: String,
 
+    /// Inspect a retained request ID from this Hand and its current browser target.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["status_min", "url_contains", "failed_only", "limit", "clear"])]
+    pub request_id: Option<String>,
+
+    /// Include a bounded text response body when available.
+    #[arg(long, requires = "request_id")]
+    pub include_body: bool,
+
     /// Include only responses with HTTP status greater than or equal to this code (e.g. `400`).
     #[arg(long, value_name = "CODE")]
     pub status_min: Option<u16>,

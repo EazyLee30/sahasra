@@ -15,6 +15,7 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
     NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
@@ -26,6 +27,7 @@ use serde_json::{Map, Value, json};
 use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, warn};
 
 use crate::axtree::{
@@ -35,8 +37,13 @@ use crate::axtree::{
 };
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    NetworkBodyAccess, PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData,
+    StorageSnapshot,
 };
+
+mod network_detail;
+
+use network_detail::{NetworkDetailStore, network_buffer_options};
 
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -176,25 +183,29 @@ pub struct CdpEvent {
 type PendingMap = HashMap<u64, oneshot::Sender<SahasraResult<Value>>>;
 type DevToolsSinkSlot = Arc<StdMutex<Option<Arc<StdMutex<DevToolsLogStore>>>>>;
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct DevToolsLogStore {
     console: VecDeque<ConsoleEntry>,
     total_console_captured: usize,
     network: VecDeque<NetworkEntry>,
     total_network_captured: usize,
+    network_detail: NetworkDetailStore,
     pending_network_starts: HashMap<String, (Option<f64>, Instant)>,
 }
 
 impl DevToolsLogStore {
-    fn record_event(&mut self, method: &str, params: &Value) {
+    fn record_event(&mut self, method: &str, params: &Value, is_root_target: bool) {
         match method {
             "Runtime.consoleAPICalled" => self.record_console_api(params),
             "Runtime.exceptionThrown" => self.record_exception_thrown(params),
-            "Network.requestWillBeSent" => self.record_request_will_be_sent(params),
+            "Network.requestWillBeSent" => self.record_request_will_be_sent(params, is_root_target),
             "Network.responseReceived" => self.record_response_received(params),
             "Network.loadingFailed" => self.record_loading_failed(params),
             "Network.loadingFinished" => self.record_loading_finished(params),
             _ => {}
+        }
+        if is_root_target && method != "Network.requestWillBeSent" {
+            self.network_detail.update(method, params);
         }
     }
 
@@ -307,7 +318,7 @@ impl DevToolsLogStore {
         });
     }
 
-    fn record_request_will_be_sent(&mut self, params: &Value) {
+    fn record_request_will_be_sent(&mut self, params: &Value, is_root_target: bool) {
         let Some(request_id) = params
             .get("requestId")
             .and_then(Value::as_str)
@@ -384,6 +395,9 @@ impl DevToolsLogStore {
             error_text: None,
             timestamp_ms,
         });
+        if is_root_target && let Some(entry) = self.network.back() {
+            self.network_detail.request(params, entry);
+        }
     }
 
     fn record_response_received(&mut self, params: &Value) {
@@ -553,6 +567,7 @@ impl DevToolsLogStore {
         if query.clear {
             self.network.clear();
             self.pending_network_starts.clear();
+            self.network_detail.clear();
             self.total_network_captured = 0;
         }
         NetworkLogResponse {
@@ -918,6 +933,8 @@ async fn run_cdp_io_loop(
 ) {
     let (mut ws_sink, mut ws_reader) = ws_stream.split();
     let mut exit_reason = "CDP WebSocket connection closed".to_owned();
+    // Tungstenite's trace output includes raw incoming messages and response bodies.
+    let wire_dispatch = tracing::Dispatch::none();
 
     loop {
         tokio::select! {
@@ -940,7 +957,7 @@ async fn run_cdp_io_loop(
                     break;
                 }
             }
-            incoming = ws_reader.next() => {
+            incoming = ws_reader.next().with_subscriber(wire_dispatch.clone()) => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink).await;
@@ -995,6 +1012,7 @@ fn is_devtools_log_method(method: &str) -> bool {
             | "Network.responseReceived"
             | "Network.loadingFailed"
             | "Network.loadingFinished"
+            | "Network.dataReceived"
     )
 }
 
@@ -1052,7 +1070,7 @@ async fn handle_cdp_text_frame(
             if let Some(store) = store
                 && let Ok(mut guard) = store.lock()
             {
-                guard.record_event(method, &event.params);
+                guard.record_event(method, &event.params, event.session_id.is_none());
             }
         }
         let _ = events_tx.send(event);
@@ -1295,7 +1313,7 @@ impl ChromiumCdpDriver {
             self.client.call("DOM.enable", json!({})),
             self.client.call("Accessibility.enable", json!({})),
             self.client.call("Runtime.enable", json!({})),
-            self.client.call("Network.enable", json!({})),
+            self.enable_network_capture(),
         );
         for (method, res) in [
             ("Page.enable", page),
@@ -1307,6 +1325,17 @@ impl ChromiumCdpDriver {
             if let Err(err) = res {
                 debug!("optional CDP domain `{method}` unavailable: {err}");
             }
+        }
+    }
+
+    async fn enable_network_capture(&self) -> SahasraResult<Value> {
+        match self
+            .client
+            .call("Network.enable", network_buffer_options())
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(_) => self.client.call("Network.enable", json!({})).await,
         }
     }
 
@@ -3344,6 +3373,15 @@ impl BrowserDriver for ChromiumCdpDriver {
             SahasraError::ProtocolError("network log buffer lock poisoned".to_owned())
         })?;
         Ok(store.query_network(hand_id, query))
+    }
+
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.inspect_network_request(hand_id, query, access).await
     }
 
     async fn capture_pdf(

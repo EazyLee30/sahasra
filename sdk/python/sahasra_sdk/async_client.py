@@ -85,6 +85,7 @@ from .types import (
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    NetworkDetailResponse,
     NetworkLogResponse,
     OverflowMode,
     PdfExportRequest,
@@ -1429,6 +1430,20 @@ class AsyncSahasraClient:
             query["clear"] = clear
         data = await self._transport.request("GET", path, query=query or None)
         return NetworkLogResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    async def network_detail(
+        self,
+        hand_id: str,
+        request_id: str,
+        *,
+        include_body: bool = False,
+    ) -> NetworkDetailResponse:
+        """Retrieves a retained request and optionally its bounded text response."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/network/detail"
+        query = {"request_id": request_id, "include_body": include_body}
+        data = await self._transport.request("GET", path, query=query)
+        return NetworkDetailResponse.from_dict(_expect_mapping(data, f"GET {path}"))
 
     async def capture_screenshot(
         self,
