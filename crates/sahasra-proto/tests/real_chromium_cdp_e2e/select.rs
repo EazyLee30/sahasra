@@ -51,8 +51,8 @@ pub(super) async fn verify_option_targeting(
             "{result:?}"
         );
     }
-    let state = r#"[...Array.from(document.querySelectorAll('#choice-test select'),
-        el => el.selectedIndex), window.selectionEvents]"#;
+    let state = "[...Array.from(document.querySelectorAll('#choice-test select'),
+        el => el.selectedIndex), window.selectionEvents]";
     assert_eq!(eval_js_value(driver, state).await?, json!([0, 0, []]));
 
     // The enabled duplicate wins. An exact value beats a label, and a
