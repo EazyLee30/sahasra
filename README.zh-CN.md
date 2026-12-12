@@ -140,6 +140,7 @@ flowchart LR
 
 ## 文档与参与
 
+- [从源码验证浏览器操作](docs/browser-verification.md) · [已安装版与开发版的九项页面实测](benchmarks/results/v1.3.4/action-outcomes.md)
 - [快速开始与接管演示](docs/07-quickstart-and-demo-playbook.md) · [Sahasra Desk 源码](apps/sahasra-desk/) · [打包指南](packaging/README.md)
 - [架构设计](docs/02-architecture-and-domain-design.md) · [路线图](docs/04-project-plan-and-roadmap.md) · [更新日志](CHANGELOG.md)
 - [贡献指南](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [Apache-2.0 许可证](LICENSE)

@@ -140,6 +140,7 @@ Text counts use `o200k_base` and include visible text for the docs page. Snapsho
 
 ## Documentation and community
 
+- [Test browser actions from source](docs/browser-verification.md) · [Nine page effects on the installed release and a development build](benchmarks/results/v1.3.4/action-outcomes.md)
 - [Quickstart and takeover demo](docs/07-quickstart-and-demo-playbook.md) · [Sahasra Desk source](apps/sahasra-desk/) · [Packaging](packaging/README.md)
 - [Architecture](docs/02-architecture-and-domain-design.md) · [Roadmap](docs/04-project-plan-and-roadmap.md) · [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Apache-2.0 license](LICENSE)

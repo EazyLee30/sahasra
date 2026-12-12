@@ -140,6 +140,7 @@ flowchart LR
 
 ## 文件與參與
 
+- [從原始碼驗證瀏覽器操作](docs/browser-verification.md) · [已安裝版與開發版的九項頁面實測](benchmarks/results/v1.3.4/action-outcomes.md)
 - [快速開始與接管示範](docs/07-quickstart-and-demo-playbook.md) · [Sahasra Desk 原始碼](apps/sahasra-desk/) · [封裝指南](packaging/README.md)
 - [架構設計](docs/02-architecture-and-domain-design.md) · [路線圖](docs/04-project-plan-and-roadmap.md) · [更新紀錄](CHANGELOG.md)
 - [貢獻指南](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [Apache-2.0 授權](LICENSE)
