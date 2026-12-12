@@ -22,13 +22,13 @@ struct PrivateFiles(PathBuf);
 impl PrivateFiles {
     fn new() -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!("eco-multipart-{}", uuid::Uuid::new_v4()));
-        let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
+            DirBuilder::new().mode(0o700).create(&path)?;
         }
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        DirBuilder::new().create(&path)?;
         Ok(Self(path))
     }
 
@@ -206,6 +206,7 @@ line 2</textarea>
         <input type="file" name="empty" value="/page/cannot-select.bin">
         <input type="file" name="disabled" disabled>
         <input type="checkbox" name="checked" value="yes" checked>
+        <input type="hidden" name="quo&quot;te" value="escaped">
         <button name="submit" value="go" formenctype="multipart/form-data">Send</button>
         <button name="submit" value="skip">Skip</button>
       </form>"#
@@ -256,16 +257,17 @@ line 2</textarea>
             b"".as_slice(),
         ),
         (r#"name="checked""#, "", b"yes".as_slice()),
+        (r#"name="quo%22te""#, "", b"escaped".as_slice()),
         (r#"name="submit""#, "", b"go".as_slice()),
     ] {
-        expected.extend(
+        expected.extend_from_slice(
             format!("--{boundary}\r\nContent-Disposition: form-data; {disposition}\r\n{mime}\r\n")
                 .as_bytes(),
         );
-        expected.extend(data);
-        expected.extend(b"\r\n");
+        expected.extend_from_slice(data);
+        expected.extend_from_slice(b"\r\n");
     }
-    expected.extend(format!("--{boundary}--\r\n").as_bytes());
+    expected.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
     assert_eq!(requests[1].body, expected);
     assert_eq!(requests[2].body, expected);
     assert_eq!(requests[1].content_type, requests[2].content_type);
