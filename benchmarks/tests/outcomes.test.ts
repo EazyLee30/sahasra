@@ -1,0 +1,62 @@
+import { describe, expect, test } from 'bun:test';
+import { startProbe, verdict, type State } from '../head-to-head/outcome-fixture.ts';
+import { classifyRejection, findReference } from '../head-to-head/outcomes.ts';
+
+const initial: State = {
+  seq: 1, value: 'old', choice: 'red', clicks: 0, doubles: 0, hovers: 0,
+  reverseTab: false, focus: 'field', blockedClicks: 0, overlayClicks: 0, viewport: '1280x713',
+};
+
+describe('Browser outcomes', () => {
+  test('pick a control by its role, even when a static text label precedes it', () => {
+    const devtools = 'uid=1_2 StaticText "Existing text"\nuid=1_3 textbox "Existing text" value="old"';
+    expect(findReference(devtools, 'Existing text', true)).toBe('1_3');
+    expect(findReference('- button "Disabled action" [disabled, ref=e4]', 'Disabled action')).toBe('e4');
+    expect(findReference('- combobox "Colour choice" [expanded=false, ref=e5]: red', 'Colour choice')).toBe('e5');
+    expect(findReference('- textbox "Existing text" [ref=f1e8]', 'Existing text')).toBe('f1e8');
+    expect(findReference('- StaticText "Existing text" [ref=f1e7]', 'Existing text')).toBe('');
+  });
+
+  test('require the actual replacement, click count and focus change', () => {
+    expect(verdict('fill', { ...initial, value: 'NEWold' }, 'ok')).toBe('wrong effect');
+    expect(verdict('fill', { ...initial, value: 'NEW' }, 'ok')).toBe('pass');
+    expect(verdict('clear', initial, 'ok')).toBe('wrong effect');
+    expect(verdict('double-click', { ...initial, clicks: 2 }, 'ok')).toBe('wrong effect');
+    expect(verdict('double-click', { ...initial, clicks: 2, doubles: 1 }, 'ok')).toBe('pass');
+    expect(verdict('shift-tab', { ...initial, reverseTab: true }, 'ok')).toBe('wrong effect');
+    expect(verdict('shift-tab', { ...initial, reverseTab: true, focus: 'prev' }, 'ok')).toBe('pass');
+  });
+
+  test('only a target-specific rejection with no stray clicks passes a blocked case', () => {
+    expect(verdict('disabled', initial, 'ok')).toBe('false success');
+    expect(verdict('covered', { ...initial, overlayClicks: 1 }, 'blocked')).toBe('wrong effect');
+    expect(verdict('covered', initial, 'blocked')).toBe('pass');
+    expect(verdict('covered', initial, 'error')).toBe('rejected');
+    for (const error of ['Transport timed out', 'Could not find "Disabled action"', 'Bad RPC method']) {
+      expect(classifyRejection(error)).toBe('error');
+    }
+    for (const message of ['Overlay intercepts pointer events', 'element is not enabled',
+      'The element did not become interactive', 'target does not receive pointer events at its center',
+      'Element is disabled', 'Element is covered by div']) {
+      expect(classifyRejection(message)).toBe('blocked');
+    }
+  });
+
+  test('the fixture rejects stale and cross-origin reports', async () => {
+    const probe = startProbe();
+    try {
+      const oldUrl = probe.next();
+      const url = probe.next();
+      const post = (target: string, origin: string) => fetch(target, {
+        method: 'POST', headers: { origin }, body: JSON.stringify(initial),
+      });
+      const origin = new URL(url).origin;
+      expect((await post(oldUrl, origin)).status).toBe(404);
+      expect((await post(url, 'https://example.invalid')).status).toBe(403);
+      expect((await post(url, origin)).status).toBe(204);
+      expect(await probe.observe()).toEqual(initial);
+    } finally {
+      probe.close();
+    }
+  });
+});

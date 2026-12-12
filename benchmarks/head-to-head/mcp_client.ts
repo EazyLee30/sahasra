@@ -239,7 +239,7 @@ export class McpStdioClient {
       timeoutMs,
     );
     if (result.isError) {
-      throw new Error(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 300)}`);
+      throw new Error(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 1200)}`);
     }
     return result;
   }

@@ -2,6 +2,8 @@
 
 Use the same Chrome executable and a loopback fixture server for Sahasra, Playwright MCP, Chrome DevTools MCP and agent-browser. The optional cua-driver test lists MCP tools only. The screenshot rows use Chrome DevTools without desktop control or vision inference.
 
+Use the separate [action outcome suite](outcomes.md) to check form replacement, focus, clicks and blocked targets against events recorded by the page.
+
 ## Run
 
 From the repository root, with Bun and the tools installed, run
