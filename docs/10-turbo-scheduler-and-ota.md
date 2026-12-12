@@ -73,9 +73,18 @@ Sahasra enforces non-negotiable compliance invariants across all three execution
 - `clock_offset_ms?: number | null`
 - `probe_rtt_ms?: number | null`
 - `trigger_dispatch_latency_ms?: number | null`
+- `trigger_dispatch_latency_us?: number | null`
 - `checkout_url?: string | null`
 - `order_id?: string | null`
 - `persisted?: boolean`
+
+The daemon derives the two dispatch fields from the same monotonic elapsed interval. Each field truncates to its stated unit. Older daemon responses and persisted schedules can omit the microsecond field.
+
+- Hybrid protocol measures from the start of trigger dispatch through receipt and reading of the configured action response. Clock calibration, stock polling, checkout extraction, and browser handoff run outside this interval.
+- Turbo browser measures from the start of pre-resolved dispatch through the acknowledged browser action, including any Full engine preparation in that path. A missing pre-resolved action leaves dispatch telemetry absent even if later handoff steps execute.
+- Script pipeline measures the scheduled script call through its result, including browser materialization when requested. Standard browser schedules have no measured dispatch interval.
+
+When a hybrid schedule has no protocol action, both fields are absent. A recorded zero reflects the resolution of the corresponding integer unit.
 
 #### SDK Quick Example (TypeScript & Python)
 
@@ -152,11 +161,15 @@ with SahasraClient() as client:
 
 | Metric | Target | Warn | Unit | Description |
 | :--- | :---: | :---: | :---: | :--- |
-| `hybrid_trigger_p95_ms` | `<= 25` | `<= 15` | `ms` | P95 `HybridProtocol` stock probe + protocol order action + `checkout_url` extraction latency |
+| `hybrid_trigger_p95_ms` | `<= 25` | `<= 15` | `ms` | P95 hybrid scheduler dispatch in live mode. The offline harness times the local probe, action, and extraction together. |
 | `hybrid_vs_browser_speedup_ratio` | `>= 10` | `>= 15` | `x` | P50 speedup of `HybridProtocol` over standard/turbo browser trigger path |
 | `human_payment_handoff_pct` | `= 100` | — | `%` | Percentage of triggered runs entering `waiting_human_payment` with valid `checkout_url` |
 
 Additional non-gated telemetry recorded in the JSON report: `trigger_dispatch_latency_ms`, `probe_rtt_ms`, `clock_offset_ms`, `standard_browser_trigger_p50_ms` (harness) / `turbo_browser_trigger_p95_ms` (live daemon).
+
+Live BG-08 converts the daemon's microsecond samples to milliseconds when available and falls back to legacy millisecond samples. Both profiles need a dispatch sample for every measured round and a positive median to report speedup. Client create-to-handoff latency includes polling and is recorded separately.
+
+Each live schedule has 15 seconds after creation to reach handoff. A failed, cancelled, or timed-out schedule fails BG-08, including during warmup. The report names the profile, round, and last observed state and retains measurements from completed sample rounds. When the daemon lacks the schedules endpoint, BG-08 reports a skip.
 
 ```bash
 # Offline deterministic harness verification

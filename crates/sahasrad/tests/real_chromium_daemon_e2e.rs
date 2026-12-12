@@ -11,14 +11,16 @@ mod unix_e2e {
     use std::fs;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
     use std::os::unix::fs::PermissionsExt as _;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::{Child, Command, Stdio};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
     use axum::Router;
     use axum::body::Bytes;
     use axum::http::{Method, Request, StatusCode, header};
-    use axum::response::Html;
+    use axum::response::{Html, IntoResponse as _, Redirect};
     use axum::routing::get;
     use http_body_util::{BodyExt as _, Full};
     use hyper_util::rt::TokioIo;
@@ -29,11 +31,12 @@ mod unix_e2e {
     };
     use sahasra_runtime::discover_chromium;
     use sahasrad::{
-        NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse,
-        TakeoverResponse,
+        HibernateRequest, HibernateResponse, NavigateAction, NavigateRequest, NavigateResponse,
+        ResumeRequest, ResumeResponse, TakeoverResponse,
     };
     use serde::Serialize;
     use serde::de::DeserializeOwned;
+    use serde_json::json;
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
     use tokio::time::{sleep, timeout};
@@ -213,15 +216,43 @@ mod unix_e2e {
 
     struct FixtureServer {
         base_url: String,
+        redirect_session: Arc<AtomicBool>,
         shutdown: CancellationToken,
         task: Option<JoinHandle<()>>,
     }
 
     impl FixtureServer {
         async fn start() -> TestResult<Self> {
+            let redirect_session = Arc::new(AtomicBool::new(false));
+            let redirect = Arc::clone(&redirect_session);
             let router = Router::new()
                 .route("/", get(|| async { Html(FIXTURE_HTML) }))
-                .route("/next", get(|| async { Html(NEXT_HTML) }));
+                .route("/next", get(|| async { Html(NEXT_HTML) }))
+                .route(
+                    "/session-seed",
+                    get(|| async {
+                        ([(header::SET_COOKIE, "auth=ok; HttpOnly; Path=/")], Html(NEXT_HTML))
+                    }),
+                )
+                .route(
+                    "/session",
+                    get(move |headers: axum::http::HeaderMap| {
+                        let should_redirect = redirect.load(Ordering::Relaxed);
+                        async move {
+                            if should_redirect {
+                                return Redirect::temporary("/next").into_response();
+                            }
+                            let authenticated = headers
+                                .get(header::COOKIE)
+                                .and_then(|value| value.to_str().ok())
+                                .is_some_and(|value| value.split("; ").any(|cookie| cookie == "auth=ok"));
+                            let login = if authenticated { "authenticated" } else { "anonymous" };
+                            Html(format!(
+                                "<title>{login}</title><script>document.title += '|' + localStorage.getItem('note') + '|' + localStorage.getItem('__proto__')</script>"
+                            )).into_response()
+                        }
+                    }),
+                );
             let listener =
                 TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).await?;
             let local_addr = listener.local_addr()?;
@@ -235,6 +266,7 @@ mod unix_e2e {
 
             Ok(Self {
                 base_url: format!("http://{local_addr}"),
+                redirect_session,
                 shutdown,
                 task: Some(task),
             })
@@ -368,6 +400,64 @@ mod unix_e2e {
             }
             sleep(Duration::from_millis(25)).await;
         }
+    }
+
+    fn spawn_daemon(home: &Path, socket: &Path, chrome: &Path) -> TestResult<DaemonProcessGuard> {
+        let log = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(home.join("sahasrad.stderr.log"))?;
+        let child = Command::new(env!("CARGO_BIN_EXE_sahasrad"))
+            .env("SAHASRA_HOME", home)
+            .env("SAHASRA_CHROMIUM_BIN", chrome)
+            .env("SAHASRA_ECO_DISABLE_EXTERNAL", "1")
+            .env_remove("SAHASRA_CONFIG")
+            .env_remove("SAHASRA_LISTEN_TCP")
+            .args(["--driver", "chromium", "--socket"])
+            .arg(socket)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()?;
+        Ok(DaemonProcessGuard::new(child))
+    }
+
+    async fn post_ok<Req: Serialize, Resp: DeserializeOwned>(
+        socket: &Path,
+        path: &str,
+        req: &Req,
+    ) -> TestResult<Resp> {
+        let (status, env) = send_uds_json(socket, Method::POST, path, req).await?;
+        let data = require_ok(env, path)?;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        Ok(data)
+    }
+
+    async fn read_hand(socket: &Path, path: &str) -> TestResult<HandSummary> {
+        let (_, env) = send_uds_raw(socket, Method::GET, path, None).await?;
+        require_ok(env, path)
+    }
+
+    async fn close_hand(socket: &Path, path: &str) -> TestResult {
+        let (_, env) = send_uds_raw::<HandSummary>(socket, Method::DELETE, path, None).await?;
+        let closed = require_ok(env, path)?;
+        assert_eq!(closed.state, HandState::Closed);
+        assert_eq!(closed.pid, None);
+        Ok(())
+    }
+
+    fn assert_no_profiles(home: &Path) -> TestResult {
+        for enclave in fs::read_dir(home.join("enclaves"))? {
+            let profiles = enclave?.path().join("profiles");
+            if profiles.is_dir() {
+                assert!(
+                    fs::read_dir(&profiles)?.next().is_none(),
+                    "profile directory is not empty: {}",
+                    profiles.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     async fn exercise_navigate_and_full_snapshot(
@@ -687,6 +777,7 @@ mod unix_e2e {
             enclave: "default".to_owned(),
             url: None,
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         };
         let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) = match send_uds_json(
@@ -737,21 +828,7 @@ mod unix_e2e {
         let tmp_home = tempfile::tempdir()?;
         let socket_path = tmp_home.path().join("sahasrad-live-e2e.sock");
         let stderr_log = tmp_home.path().join("sahasrad.stderr.log");
-        let stderr_file = fs::File::create(&stderr_log)?;
-
-        let daemon_bin = PathBuf::from(env!("CARGO_BIN_EXE_sahasrad"));
-        let child = Command::new(&daemon_bin)
-            .env("SAHASRA_HOME", tmp_home.path())
-            .env("SAHASRA_CHROMIUM_BIN", &browser.path)
-            .arg("--driver")
-            .arg("chromium")
-            .arg("--socket")
-            .arg(&socket_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(stderr_file))
-            .spawn()?;
-        let mut daemon_guard = DaemonProcessGuard::new(child);
+        let mut daemon_guard = spawn_daemon(tmp_home.path(), &socket_path, &browser.path)?;
 
         let initial_health =
             wait_for_daemon_health(&socket_path, &mut daemon_guard, &stderr_log).await?;
@@ -813,6 +890,247 @@ mod unix_e2e {
             socket_path.display()
         );
 
+        fixture.stop().await;
+        Ok(())
+    }
+
+    async fn create_session_hand(
+        socket: &Path,
+        name: &str,
+        mode: EngineMode,
+        url: &str,
+    ) -> TestResult<HandSummary> {
+        // POST /hands returns 201.
+        let (status, env) = send_uds_json(
+            socket,
+            Method::POST,
+            "/v1/hands",
+            &CreateHandRequest {
+                name: name.to_owned(),
+                engine_mode: mode,
+                engine: None,
+                interaction_mode: InteractionMode::Headless,
+                enclave: "default".to_owned(),
+                url: Some(url.to_owned()),
+            },
+        )
+        .await?;
+        let hand = require_ok(env, name)?;
+        assert_eq!(status, StatusCode::CREATED);
+        Ok(hand)
+    }
+
+    async fn goto_session(socket: &Path, hand_path: &str, url: &str) -> TestResult {
+        let result: NavigateResponse = post_ok(
+            socket,
+            &format!("{hand_path}/navigate"),
+            &NavigateRequest {
+                url: Some(url.to_owned()),
+                action: NavigateAction::Goto,
+            },
+        )
+        .await?;
+        assert_eq!(result.url, url);
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn real_daemon_wakes_chromium_and_native_eco_sessions_after_restart() -> TestResult {
+        let browser = match discover_chromium(None) {
+            Ok(found) => found,
+            Err(err) if chrome_required() => return Err(err.into()),
+            Err(err) => {
+                eprintln!("SKIP real daemon session restore: {err}");
+                return Ok(());
+            }
+        };
+        let fixture = FixtureServer::start().await?;
+        let home = tempfile::tempdir()?;
+        let socket = home.path().join("session.sock");
+        let log = home.path().join("sahasrad.stderr.log");
+        let mut daemon = spawn_daemon(home.path(), &socket, &browser.path)?;
+        wait_for_daemon_health(&socket, &mut daemon, &log).await?;
+
+        let seed = format!("{}/session-seed", fixture.base_url);
+        let session = format!("{}/session?tab=one#saved", fixture.base_url);
+        let full = create_session_hand(&socket, "durable-full", EngineMode::Full, &seed).await?;
+        let full_path = format!("/v1/hands/{}", full.hand_id);
+        let original_pid = full.pid.ok_or_else(|| fail("missing Chrome PID"))?;
+        daemon.track_chrome_pid(original_pid);
+        let _: ActResponse = post_ok(
+            &socket,
+            &format!("{full_path}/act"),
+            &ActRequest {
+                actions: vec![ActKind::Eval {
+                    expression: "localStorage.setItem('note', 'saved'); localStorage.setItem('__proto__', 'literal-key'); document.cookie = 'visible=ok; Path=/'; document.cookie = 'scoped=ok; Path=/next'".to_owned(),
+                }],
+            },
+        )
+        .await?;
+        goto_session(&socket, &full_path, &session).await?;
+
+        let eco = create_session_hand(&socket, "durable-eco", EngineMode::Eco, &seed).await?;
+        let eco_path = format!("/v1/hands/{}", eco.hand_id);
+        assert_eq!(eco.pid, None);
+        let eco_url = format!("{}/session?tab=eco", fixture.base_url);
+        goto_session(&socket, &eco_path, &eco_url).await?;
+
+        for (path, url, cookie_count, key_count) in
+            [(&full_path, &session, 3, 2), (&eco_path, &eco_url, 1, 0)]
+        {
+            let result: HibernateResponse = post_ok(
+                &socket,
+                &format!("{path}/hibernate"),
+                &HibernateRequest::default(),
+            )
+            .await?;
+            assert!(result.checkpoint_saved);
+            assert_eq!(result.url.as_ref(), Some(url));
+            assert_eq!(result.cookies_saved, cookie_count);
+            assert_eq!(result.local_storage_keys, key_count);
+            assert_eq!(result.rss_mb, 0);
+        }
+        assert!(wait_for_pid_exit(original_pid, PROCESS_EXIT_TIMEOUT).await);
+        daemon.clear_chrome_pid();
+        assert_no_profiles(home.path())?;
+        assert!(daemon.shutdown_gracefully().await?.success());
+
+        let ota_dir = home.path().join("ota");
+        fs::create_dir_all(&ota_dir)?;
+        fs::write(
+            ota_dir.join("hot_upgrade_checkpoint.json"),
+            serde_json::to_vec(&json!({
+                "created_at": full.created_at,
+                "from_version": "1.3.3",
+                "to_version": "1.3.4",
+                "schedules": [],
+                "hands": [{
+                    "hand_id": full.hand_id,
+                    "name": full.name,
+                    "enclave": full.enclave,
+                    "url": session,
+                    "engine_mode": full.engine_mode,
+                    "state": HandState::Hibernated,
+                    "interaction_mode": full.interaction_mode,
+                }],
+            }))?,
+        )?;
+        let mut daemon = spawn_daemon(home.path(), &socket, &browser.path)?;
+        let health = wait_for_daemon_health(&socket, &mut daemon, &log).await?;
+        assert_eq!(health.active_hands, 0);
+        let recovery: serde_json::Value =
+            serde_json::from_slice(&fs::read(ota_dir.join("last_recovery.json"))?)?;
+        assert_eq!(recovery["hands_restored"], 1);
+        assert_eq!(recovery["hands_failed"], 0);
+        fixture.redirect_session.store(true, Ordering::Relaxed);
+        let (_, failed) = send_uds_json::<_, ResumeResponse>(
+            &socket,
+            Method::POST,
+            &format!("{full_path}/resume"),
+            &ResumeRequest::default(),
+        )
+        .await?;
+        let failure = require_err(failed, "resume after a checkpoint redirect")?;
+        assert!(failure.message.contains("URL matched: false"));
+        assert_eq!(
+            read_hand(&socket, &full_path).await?.state,
+            HandState::Hibernated
+        );
+        assert_no_profiles(home.path())?;
+        fixture.redirect_session.store(false, Ordering::Relaxed);
+
+        for (path, url, cookie_count, key_count) in
+            [(&full_path, &session, 3, 2), (&eco_path, &eco_url, 1, 0)]
+        {
+            let saved = read_hand(&socket, path).await?;
+            assert_eq!(saved.state, HandState::Hibernated);
+            assert_eq!(saved.pid, None);
+            let result: ResumeResponse = post_ok(
+                &socket,
+                &format!("{path}/resume"),
+                &ResumeRequest {
+                    human_note: None,
+                    snapshot: false,
+                },
+            )
+            .await?;
+            assert!(result.restored_from_checkpoint);
+            assert_eq!(result.url.as_ref(), Some(url));
+            assert_eq!(result.cookies_restored, cookie_count);
+            assert_eq!(result.local_storage_restored, key_count);
+        }
+
+        let awake = read_hand(&socket, &full_path).await?;
+        let awake_pid = awake
+            .pid
+            .ok_or_else(|| fail("missing resumed Chrome PID"))?;
+        daemon.track_chrome_pid(awake_pid);
+        assert_eq!(
+            awake.title.as_deref(),
+            Some("authenticated|saved|literal-key")
+        );
+        assert_eq!(
+            read_hand(&socket, &eco_path).await?.title.as_deref(),
+            Some("authenticated")
+        );
+
+        let sibling =
+            create_session_hand(&socket, "isolated-sibling", EngineMode::Full, &session).await?;
+        assert_ne!(sibling.hand_id, full.hand_id);
+        assert_ne!(sibling.hand_id, eco.hand_id);
+        assert_eq!(sibling.title.as_deref(), Some("anonymous|null|null"));
+        let sibling_path = format!("/v1/hands/{}", sibling.hand_id);
+        let isolated: HibernateResponse = post_ok(
+            &socket,
+            &format!("{sibling_path}/hibernate"),
+            &HibernateRequest::default(),
+        )
+        .await?;
+        assert_eq!(isolated.cookies_saved, 0);
+        assert_eq!(isolated.local_storage_keys, 0);
+        close_hand(&socket, &sibling_path).await?;
+        assert!(process_is_alive(awake_pid));
+        goto_session(&socket, &full_path, &format!("{}/next", fixture.base_url)).await?;
+        let cookies: ActResponse = post_ok(
+            &socket,
+            &format!("{full_path}/act"),
+            &ActRequest {
+                actions: vec![ActKind::Eval {
+                    expression: "document.cookie".to_owned(),
+                }],
+            },
+        )
+        .await?;
+        assert!(
+            cookies.eval_results[0]
+                .as_str()
+                .is_some_and(|cookies| cookies.contains("scoped=ok"))
+        );
+        close_hand(&socket, &full_path).await?;
+        assert!(wait_for_pid_exit(awake_pid, PROCESS_EXIT_TIMEOUT).await);
+        daemon.clear_chrome_pid();
+        assert_no_profiles(home.path())?;
+
+        let _: HibernateResponse =
+            post_ok(&socket, &format!("{eco_path}/hibernate"), &json!({})).await?;
+        close_hand(&socket, &eco_path).await?;
+        let active =
+            create_session_hand(&socket, "shutdown-cleanup", EngineMode::Full, &session).await?;
+        let active_pid = active
+            .pid
+            .ok_or_else(|| fail("missing pre-shutdown Chrome PID"))?;
+        daemon.track_chrome_pid(active_pid);
+        assert!(daemon.shutdown_gracefully().await?.success());
+        assert!(wait_for_pid_exit(active_pid, PROCESS_EXIT_TIMEOUT).await);
+        daemon.clear_chrome_pid();
+        assert_no_profiles(home.path())?;
+        let vault = sahasra_vault::VaultStore::open(&home.path().join("state.db")).await?;
+        assert!(vault.load_checkpoint(&eco.hand_id).await?.is_none());
+        assert_eq!(
+            vault.get_hand(&eco.hand_id).await?.map(|h| h.state),
+            Some(HandState::Closed)
+        );
         fixture.stop().await;
         Ok(())
     }

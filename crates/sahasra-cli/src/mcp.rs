@@ -7,10 +7,14 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+use sahasra_core::downloads::BrowserDownloadCommand;
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
-    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
-    InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
-    SnapshotRequest, SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
+    ActKind, ActRequest, ActResponse, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode,
+    HandState, InteractionMode, NavigateAction, NavigateRequest, NetworkQuery, PdfExportRequest,
+    ScreenshotRequest, SnapshotMode, SnapshotRequest, SwarmRunRequest, SwarmTaskSpec,
+    TakeoverRequest,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -748,12 +752,19 @@ async fn call_hand_create(
     let name =
         parse_optional_trimmed_str(args, "name", None)?.unwrap_or_else(|| "hand-mcp".to_owned());
     let url = parse_optional_raw_str(args, "url", None)?;
+    let engine = parse_optional_trimmed_str(args, "driver", None)?
+        .map(|driver| {
+            serde_json::from_value(Value::String(driver))
+                .map_err(|err| invalid_arg_error(&format!("invalid `driver`: {err}"), None))
+        })
+        .transpose()?;
 
     let req = CreateHandRequest {
         name,
         enclave,
         url,
         engine_mode,
+        engine,
         interaction_mode,
     };
     let created = client
@@ -838,26 +849,17 @@ async fn call_hand_navigate(
             )
         })?,
     };
-    let act_kind = match action {
-        "goto" => {
-            let url = required_str(args, "url", Some(hand_id))?.to_owned();
-            ActKind::Navigate { url }
-        }
-        "back" => ActKind::Eval {
-            expression: "window.history.back()".to_owned(),
-        },
-        "forward" => ActKind::Eval {
-            expression: "window.history.forward()".to_owned(),
-        },
-        "reload" => ActKind::Eval {
-            expression: "window.location.reload()".to_owned(),
-        },
-        other => {
-            return Err(invalid_arg_error(
-                &format!("invalid `action` `{other}`; expected goto|back|forward|reload"),
+    let step = if action == "goto" {
+        McpHandAction::Act(ActKind::Navigate {
+            url: required_str(args, "url", Some(hand_id))?.to_owned(),
+        })
+    } else {
+        McpHandAction::History(parse_mcp_history(args, hand_id)?.ok_or_else(|| {
+            invalid_arg_error(
+                &format!("invalid `action` `{action}`; expected goto|back|forward|reload"),
                 Some(hand_id),
-            ));
-        }
+            )
+        })?)
     };
     let return_snapshot =
         parse_optional_bool_for(args, "return_snapshot", Some(hand_id))?.unwrap_or(false);
@@ -868,15 +870,7 @@ async fn call_hand_navigate(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let act_resp = client
-        .act_hand(
-            hand_id,
-            &ActRequest {
-                actions: vec![act_kind],
-            },
-        )
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let act_resp = step.execute(client, hand_id).await?;
 
     if return_snapshot {
         let snapshot = client
@@ -972,6 +966,8 @@ async fn call_hand_snapshot(
     Ok(out)
 }
 
+mod tabs;
+
 async fn call_hand_inspect(
     args: &Value,
     config: &McpConfig,
@@ -991,14 +987,43 @@ async fn call_hand_inspect(
         ));
     }
 
+    if kind != "network" && (args.get("request_id").is_some() || args.get("include_body").is_some())
+    {
+        return Err(invalid_arg_error(
+            "`request_id` and `include_body` require `kind=network`",
+            Some(hand_id),
+        ));
+    }
+
     match kind.as_str() {
         "console" => call_hand_inspect_console(hand_id, args, config, client).await,
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
         "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
         "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
+        "tabs" => tabs::list(hand_id, config, client).await,
+        "dialog" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let status = client
+                .browser_dialog(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(status)
+                .map(McpToolOutput::Json)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
+        "downloads" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let result = client
+                .browser_downloads(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(result)
+                .map(McpToolOutput::Json)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, or `pdf`"
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, `dialog`, `tabs`, or `downloads`"
             ),
             Some(hand_id),
         )),
@@ -1034,6 +1059,39 @@ async fn call_hand_inspect_network(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<McpToolOutput, McpToolErrorPayload> {
+    if args.get("request_id").is_some() {
+        let request_id = required_str(args, "request_id", Some(hand_id))?.to_owned();
+        if ["status_min", "url_contains", "failed_only", "limit"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(|value| !value.is_null()))
+        {
+            return Err(invalid_arg_error(
+                "`request_id` cannot be combined with network list filters",
+                Some(hand_id),
+            ));
+        }
+        let query = NetworkDetailQuery {
+            request_id,
+            include_body: parse_optional_bool(args, "include_body")?.unwrap_or(false),
+        };
+        query
+            .validate()
+            .map_err(|err| invalid_arg_error(&err.to_string(), Some(hand_id)))?;
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let resp = client
+            .network_detail(hand_id, &query)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(resp)
+            .map(McpToolOutput::Json)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
+    if args.get("include_body").is_some() {
+        return Err(invalid_arg_error(
+            "`include_body` requires `request_id`",
+            Some(hand_id),
+        ));
+    }
     let status_min = parse_optional_http_status(args, "status_min")?;
     let url_contains = parse_optional_trimmed_str(args, "url_contains", Some(hand_id))?;
     let failed_only = parse_optional_bool(args, "failed_only")?.unwrap_or(false);
@@ -1193,13 +1251,165 @@ fn parse_screenshot_quality(
     }
 }
 
+enum McpHandAction {
+    Act(ActKind),
+    History(NavigateAction),
+}
+
+impl McpHandAction {
+    async fn execute(
+        self,
+        client: &DaemonClient,
+        hand_id: &str,
+    ) -> Result<ActResponse, McpToolErrorPayload> {
+        match self {
+            Self::History(action) => call_native_history(client, hand_id, action).await,
+            Self::Act(action) => client
+                .act_hand(
+                    hand_id,
+                    &ActRequest {
+                        actions: vec![action],
+                    },
+                )
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id))),
+        }
+    }
+}
+
+fn parse_mcp_history(
+    args: &Value,
+    hand_id: &str,
+) -> Result<Option<NavigateAction>, McpToolErrorPayload> {
+    let action = args.get("action").filter(|value| !value.is_null());
+    let kind = args.get("kind").filter(|value| !value.is_null());
+    let history = [action, kind]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value.as_str() {
+            Some("back") => Some(NavigateAction::Back),
+            Some("forward") => Some(NavigateAction::Forward),
+            Some("reload") => Some(NavigateAction::Reload),
+            _ => None,
+        });
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    if let (Some(action), Some(kind)) = (action, kind)
+        && action != kind
+    {
+        return Err(invalid_arg_error(
+            "`action` and `kind` must agree for a history action",
+            Some(hand_id),
+        ));
+    }
+    if let Some(fields) = args.as_object() {
+        for (field, value) in fields {
+            if !value.is_null()
+                && !matches!(
+                    field.as_str(),
+                    "action"
+                        | "kind"
+                        | "hand_id"
+                        | "return_snapshot"
+                        | "return_diff"
+                        | "include_text"
+                        | "include_iframes"
+                        | "expected_rev"
+                )
+            {
+                return Err(invalid_arg_error(
+                    &format!(
+                        "history action `{}` does not accept `{field}`",
+                        history.as_str()
+                    ),
+                    Some(hand_id),
+                ));
+            }
+        }
+    }
+    Ok(Some(history))
+}
+
+async fn call_native_history(
+    client: &DaemonClient,
+    hand_id: &str,
+    action: NavigateAction,
+) -> Result<ActResponse, McpToolErrorPayload> {
+    let nav = client
+        .navigate_hand(hand_id, &NavigateRequest { action, url: None })
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    Ok(ActResponse {
+        hand_id: nav.hand_id,
+        applied: 1,
+        url: nav.url,
+        snapshot_rev: nav.snapshot_rev,
+        eval_results: Vec::new(),
+    })
+}
+
 async fn call_hand_act(
     args: &Value,
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    let act_kind = parse_mcp_action(args, Some(hand_id))?;
+    let download = match args.get("action").and_then(Value::as_str) {
+        Some("download_enable") => Some(BrowserDownloadCommand::Enable {
+            url: required_str(args, "url", Some(hand_id))?.to_owned(),
+        }),
+        Some("download_cancel") => Some(BrowserDownloadCommand::Cancel {
+            download_id: required_str(args, "ref", Some(hand_id))?.to_owned(),
+        }),
+        _ => None,
+    };
+    if let Some(command) = download {
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let result = client
+            .control_browser_download(hand_id, &command)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(result)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
+    if args["action"]
+        .as_str()
+        .is_some_and(|action| action.trim().eq_ignore_ascii_case("tab"))
+    {
+        return tabs::change(hand_id, args, config, client).await;
+    }
+    if required_str(args, "action", Some(hand_id))?
+        .trim()
+        .eq_ignore_ascii_case("dialog")
+    {
+        let action = match required_str(args, "value", Some(hand_id))?.trim() {
+            "accept" => BrowserDialogAction::Accept,
+            "dismiss" => BrowserDialogAction::Dismiss,
+            _ => {
+                return Err(invalid_arg_error(
+                    "dialog `value` must be `accept` or `dismiss`",
+                    Some(hand_id),
+                ));
+            }
+        };
+        let req = ResolveBrowserDialog {
+            dialog_id: required_str(args, "ref", Some(hand_id))?.to_owned(),
+            action,
+            text: parse_optional_raw_str(args, "text", Some(hand_id))?,
+        };
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let response = client
+            .resolve_browser_dialog(hand_id, &req)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(response)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
+    let step = match parse_mcp_history(args, hand_id)? {
+        Some(action) => McpHandAction::History(action),
+        None => McpHandAction::Act(parse_mcp_action(args, Some(hand_id))?),
+    };
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
     let include_text =
         parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
@@ -1209,15 +1419,7 @@ async fn call_hand_act(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let resp = client
-        .act_hand(
-            hand_id,
-            &ActRequest {
-                actions: vec![act_kind],
-            },
-        )
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let resp = step.execute(client, hand_id).await?;
 
     if return_diff {
         let diff = client
@@ -1269,8 +1471,20 @@ async fn call_hand_batch(
     }
 
     let mut actions = Vec::with_capacity(steps_val.len());
+    let mut history = None;
     for step in steps_val {
-        actions.push(parse_mcp_action(step, Some(hand_id))?);
+        if let Some(action) = parse_mcp_history(step, hand_id)? {
+            // Keep multistep batches within one daemon request and its Hand operation lock.
+            if steps_val.len() != 1 {
+                return Err(invalid_arg_error(
+                    "a history action must be the only batch step; use `hand_act` or `hand_navigate` between batches",
+                    Some(hand_id),
+                ));
+            }
+            history = Some(action);
+        } else {
+            actions.push(parse_mcp_action(step, Some(hand_id))?);
+        }
     }
 
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
@@ -1282,10 +1496,14 @@ async fn call_hand_batch(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let resp = client
-        .batch_hand(hand_id, &ActRequest { actions })
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let resp = if let Some(history) = history {
+        call_native_history(client, hand_id, history).await?
+    } else {
+        client
+            .batch_hand(hand_id, &ActRequest { actions })
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?
+    };
 
     if return_diff {
         let diff = client
@@ -2678,35 +2896,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
     if val.get("kind").is_some()
         && let Ok(kind) = serde_json::from_value::<ActKind>(val.clone())
     {
-        match &kind {
-            ActKind::Click { handle }
-            | ActKind::Type { handle, .. }
-            | ActKind::Hover { handle }
-            | ActKind::Select { handle, .. }
-                if handle.trim().is_empty() =>
-            {
-                return Err(invalid_arg_error(
-                    "action requires a non-empty `handle`",
-                    hand_id,
-                ));
-            }
-            ActKind::Upload { handle, files } => {
-                if handle.trim().is_empty() {
-                    return Err(invalid_arg_error(
-                        "`upload` requires non-empty `handle`",
-                        hand_id,
-                    ));
-                }
-                if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
-                    return Err(invalid_arg_error(
-                        "`upload` requires a non-empty `files` array of file paths",
-                        hand_id,
-                    ));
-                }
-            }
-            _ => {}
-        }
-        return Ok(kind);
+        return validate_wire_mcp_action(kind, val, hand_id);
     }
 
     let action = val.get("action").and_then(Value::as_str).ok_or_else(|| {
@@ -2721,21 +2911,46 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         "click" => Ok(ActKind::Click {
             handle: required_action_handle(val, "`click`", hand_id)?,
         }),
+        "drag" => parse_mcp_drag_action(val, hand_id),
         "type" | "fill" => {
-            let handle = required_action_handle(val, "`type`/`fill`", hand_id)?;
+            let handle = required_action_handle(val, &format!("`{action}`"), hand_id)?;
             let text = get_non_null_alias(val, "text", "value")
                 .and_then(Value::as_str)
                 .ok_or_else(|| {
-                    invalid_arg_error("`type`/`fill` requires `text` or `value`", hand_id)
+                    invalid_arg_error(&format!("`{action}` requires `text` or `value`"), hand_id)
                 })?
                 .to_owned();
             let submit = parse_optional_bool_for(val, "submit", hand_id)?.unwrap_or(false);
+            if action == "fill" {
+                if submit {
+                    return Err(invalid_arg_error(
+                        "`submit` is available on `type` only",
+                        hand_id,
+                    ));
+                }
+                return Ok(ActKind::Fill { handle, text });
+            }
             Ok(ActKind::Type {
                 handle,
                 text,
                 submit,
             })
         }
+        "clear" => Ok(ActKind::Clear {
+            handle: required_action_handle(val, "`clear`", hand_id)?,
+        }),
+        "check" => Ok(ActKind::Check {
+            handle: required_action_handle(val, "`check`", hand_id)?,
+        }),
+        "uncheck" => Ok(ActKind::Uncheck {
+            handle: required_action_handle(val, "`uncheck`", hand_id)?,
+        }),
+        "focus" => Ok(ActKind::Focus {
+            handle: required_action_handle(val, "`focus`", hand_id)?,
+        }),
+        "double_click" => Ok(ActKind::DoubleClick {
+            handle: required_action_handle(val, "`double_click`", hand_id)?,
+        }),
         "key" | "press" => {
             let key = required_str(val, "key", hand_id)?.to_owned();
             Ok(ActKind::Key { key })
@@ -2770,11 +2985,89 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         | "wait_selector" => parse_mcp_wait_action(action, val, hand_id),
         other => Err(invalid_arg_error(
             &format!(
-                "unsupported action `{other}`; expected click|type|fill|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
+                "unsupported action `{other}`; expected click|drag|double_click|type|fill|clear|check|uncheck|focus|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
             ),
             hand_id,
         )),
     }
+}
+
+fn validate_wire_mcp_action(
+    kind: ActKind,
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    match &kind {
+        ActKind::Click { handle }
+        | ActKind::Type { handle, .. }
+        | ActKind::Fill { handle, .. }
+        | ActKind::Clear { handle }
+        | ActKind::Check { handle }
+        | ActKind::Uncheck { handle }
+        | ActKind::Focus { handle }
+        | ActKind::DoubleClick { handle }
+        | ActKind::Hover { handle }
+        | ActKind::Select { handle, .. }
+            if handle.trim().is_empty() =>
+        {
+            return Err(invalid_arg_error(
+                "action requires a non-empty `handle`",
+                hand_id,
+            ));
+        }
+        ActKind::Upload { handle, files } => {
+            if handle.trim().is_empty() {
+                return Err(invalid_arg_error(
+                    "`upload` requires non-empty `handle`",
+                    hand_id,
+                ));
+            }
+            if files.is_empty() || files.iter().any(|f| f.trim().is_empty()) {
+                return Err(invalid_arg_error(
+                    "`upload` requires a non-empty `files` array of file paths",
+                    hand_id,
+                ));
+            }
+        }
+        ActKind::Drag {
+            handle,
+            target_handle,
+        } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+            return Err(invalid_arg_error(
+                "`drag` requires non-empty `handle` and `target_handle`",
+                hand_id,
+            ));
+        }
+        _ => {}
+    }
+    if matches!(kind, ActKind::Fill { .. })
+        && parse_optional_bool_for(val, "submit", hand_id)?.unwrap_or(false)
+    {
+        return Err(invalid_arg_error(
+            "`submit` is available on `type` only",
+            hand_id,
+        ));
+    }
+    Ok(kind)
+}
+
+fn parse_mcp_drag_action(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let handle = required_action_handle(val, "`drag`", hand_id)?;
+    let target_handle = get_non_null_alias(val, "value", "target_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error("`drag` requires non-empty `value` or `target_ref`", hand_id)
+        })?
+        .to_owned();
+    Ok(ActKind::Drag {
+        handle,
+        target_handle,
+    })
 }
 
 fn parse_mcp_upload_action(
@@ -2926,8 +3219,15 @@ fn parse_mcp_wait_action(
         }
         _ => {
             let selector = required_str(val, "selector", hand_id)?.to_owned();
+            let state = match val.get("state") {
+                None => sahasra_core::SelectorState::Attached,
+                Some(_) => required_str(val, "state", hand_id)?
+                    .parse()
+                    .map_err(|msg| invalid_arg_error(msg, hand_id))?,
+            };
             Ok(ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             })
         }
@@ -3061,6 +3361,10 @@ fn cli_error_to_mcp(err: &CliError, hand_id: Option<&str>) -> McpToolErrorPayloa
                 ErrorCode::HandNotFound => (
                     "HAND_NOT_FOUND",
                     "Call `hand_list` to verify active Hand IDs.",
+                ),
+                ErrorCode::NetworkRequestNotFound => (
+                    "NETWORK_REQUEST_NOT_FOUND",
+                    "List network requests on the current Hand target to find a retained request ID.",
                 ),
                 ErrorCode::EnclaveNotFound => (
                     "ENCLAVE_NOT_FOUND",
@@ -3220,7 +3524,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf",
+        "description": "Inspect Hand",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3231,14 +3535,16 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
+                "kind": { "enum": ["console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
                 "failed_only": { "type": "boolean" },
                 "limit": { "type": "integer" },
+                "request_id": { "type": "string" },
+                "include_body": { "type": "boolean" },
                 "full_page": { "type": "boolean" },
-                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "format": { "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer" },
                 "selector": { "type": "string" },
                 "landscape": { "type": "boolean" },
@@ -3562,6 +3868,8 @@ fn schedule_watch_tool_definition() -> Value {
     })
 }
 
+// Advertise the canonical migration fields (to, engine) once. The parser
+// continues to accept target_mode and target_engine from older clients.
 fn phase456_tool_definitions() -> Vec<Value> {
     vec![
         json!({
@@ -3595,10 +3903,8 @@ fn phase456_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "to": { "type": "string", "enum": ["eco", "full"] },
-                    "target_mode": { "type": "string", "enum": ["eco", "full"] },
+                    "to": { "enum": ["eco", "full"] },
                     "engine": { "type": "string" },
-                    "target_engine": { "type": "string" },
                     "reason": { "type": "string" }
                 },
                 "required": ["hand_id", "to"]
@@ -3663,9 +3969,10 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "enclave": { "type": "string", "default": "default" },
-                    "engine": { "type": "string", "enum": ["full", "eco"], "default": "full" },
-                    "interaction": { "type": "string", "enum": ["headless", "observe"], "default": "headless" },
+                    "enclave": { "type": "string" },
+                    "engine": { "enum": ["full", "eco"] },
+                    "driver": { "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"] },
+                    "interaction": { "enum": ["headless", "observe"] },
                     "url": { "type": "string" }
                 },
                 "required": ["name"]
@@ -3685,7 +3992,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "state_filter": { "type": "string" },
                     "enclave": { "type": "string" },
-                    "include_hibernated": { "type": "boolean", "default": true }
+                    "include_hibernated": { "type": "boolean" }
                 }
             }
         }),
@@ -3702,7 +4009,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"] },
+                    "action": { "enum": ["goto", "back", "forward", "reload"] },
                     "url": { "type": "string" },
                     "return_snapshot": { "type": "boolean" },
                     "include_text": { "type": "boolean", "default": false },
@@ -3724,7 +4031,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["full", "diff"], "default": "full" },
+                    "mode": { "enum": ["full", "diff"], "default": "full" },
                     "since_rev": { "type": "integer" },
                     "max_nodes": { "type": "integer" },
                     "include_text": { "type": "boolean", "default": false },
@@ -3742,7 +4049,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand",
+        "description": "Act. Drag to value.",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3754,11 +4061,17 @@ fn hand_act_tool_definition() -> Value {
             "properties": {
                 "hand_id": { "type": "string" },
                 "action": {
-                    "type": "string",
                     "enum": [
                         "click",
+                        "dialog",
+                        "drag",
                         "type",
                         "fill",
+                        "clear",
+                        "check",
+                        "uncheck",
+                        "focus",
+                        "double_click",
                         "key",
                         "press",
                         "hover",
@@ -3770,7 +4083,13 @@ fn hand_act_tool_definition() -> Value {
                         "wait_for_url",
                         "wait_for_selector",
                         "eval",
-                        "navigate"
+                        "navigate",
+                        "back",
+                        "forward",
+                        "reload",
+                        "tab",
+                        "download_enable",
+                        "download_cancel"
                     ]
                 },
                 "ref": { "type": "string" },
@@ -3784,6 +4103,7 @@ fn hand_act_tool_definition() -> Value {
                 "delta_y": { "type": "integer" },
                 "pattern": { "type": "string" },
                 "selector": { "type": "string" },
+                "state": { "enum": ["attached", "detached", "visible", "hidden"] },
                 "absent": { "type": "boolean" },
                 "ms": { "type": "integer" },
                 "timeout_ms": { "type": "integer" },
@@ -3802,7 +4122,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "hand_batch",
-            "description": "Run Hand action batch",
+            "description": "Batch actions",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": true,
@@ -3855,7 +4175,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "hand_id": { "type": "string" },
                     "reason": { "type": "string" },
-                    "category": { "type": "string", "enum": ["auth", "captcha", "payment", "approval", "other"] }
+                    "category": { "enum": ["auth", "captcha", "payment", "approval", "other"] }
                 },
                 "required": ["hand_id"]
             }
@@ -3873,7 +4193,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["close", "hibernate"], "default": "close" }
+                    "mode": { "enum": ["close", "hibernate"], "default": "close" }
                 },
                 "required": ["hand_id"]
             }
@@ -3916,4 +4236,36 @@ fn swarm_run_tool_definition() -> Value {
             "required": ["tasks"]
         }
     })
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::{ActKind, json, parse_mcp_action};
+
+    #[test]
+    fn parses_drag_endpoints_in_shorthand_and_wire_actions() {
+        let expected = ActKind::Drag {
+            handle: "@h1:e1".into(),
+            target_handle: "@h1:e2".into(),
+        };
+        for destination_key in ["value", "target_ref"] {
+            let mut action = json!({"action": "drag", "ref": "@h1:e1"});
+            action[destination_key] = json!("@h1:e2");
+            assert_eq!(
+                parse_mcp_action(&action, Some("h1")).ok(),
+                Some(expected.clone())
+            );
+        }
+        let action = json!({"kind": "drag", "handle": "@h1:e1", "target_handle": "@h1:e2"});
+        assert_eq!(parse_mcp_action(&action, Some("h1")).ok(), Some(expected));
+
+        for invalid in [
+            json!({"action": "drag", "ref": "@h1:e1"}),
+            json!({"action": "drag", "value": "@h1:e2"}),
+            json!({"action": "drag", "ref": "@h1:e1", "value": "  "}),
+            json!({"kind": "drag", "handle": "@h1:e1", "target_handle": ""}),
+        ] {
+            assert!(parse_mcp_action(&invalid, Some("h1")).is_err(), "{invalid}");
+        }
+    }
 }

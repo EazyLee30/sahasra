@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any, Optional, Union
 
@@ -21,10 +23,16 @@ from .types import (
     AuditExportFormat,
     AuditExportResponse,
     AuditRecord,
+    BrowserDownload,
+    BrowserDownloadList,
     CallMcpHandRequest,
     CloudNodeHealth,
     CloudNodeSpec,
     ConsoleLogResponse,
+    BrowserEngine,
+    BrowserDialogAction,
+    BrowserDialogResolution,
+    BrowserDialogStatus,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DaemonEvent,
@@ -40,6 +48,7 @@ from .types import (
     FleetPlacementDecision,
     FleetSnapshot,
     HandSummary,
+    HandTabs,
     HealthResponse,
     HibernateRequest,
     HibernateResponse,
@@ -59,6 +68,7 @@ from .types import (
     MultiCursorGroupInfo,
     NavigateRequest,
     NavigateResponse,
+    NetworkDetailResponse,
     NetworkLogResponse,
     OverflowMode,
     PdfExportRequest,
@@ -89,6 +99,7 @@ from .types import (
     SwarmRunRequest,
     SwarmRunStatus,
     SwarmTaskSpec,
+    TabRequest,
     TakeoverRequest,
     TakeoverResponse,
     VerifyLicenseRequest,
@@ -105,6 +116,30 @@ def _serialize_item(value: Any) -> Any:
     if isinstance(value, Mapping):
         return dict(value)
     return value
+
+
+def _browser_download_path(hand_id: str, download_id: Optional[str] = None) -> str:
+    path = f"/v1/hands/{encode_path_segment(hand_id, 'hand_id')}/downloads"
+    if download_id is not None:
+        path += f"/{encode_path_segment(download_id, 'download_id')}"
+    return path
+
+
+def _decode_browser_download(data: Mapping[str, Any]) -> bytes:
+    max_bytes = 8 * 1024 * 1024
+    size, base64_data = data.get("byte_len"), data.get("data_b64")
+    if (
+        type(size) is int and 0 <= size <= max_bytes
+        and isinstance(base64_data, str) and len(base64_data) <= ((max_bytes + 2) // 3) * 4
+    ):
+        try:
+            decoded = base64.b64decode(base64_data, validate=True)
+        except (binascii.Error, ValueError):
+            pass
+        else:
+            if len(decoded) == size:
+                return decoded
+    raise SahasraApiError("PROTOCOL_ERROR", "Invalid browser download payload", http_status=502)
 
 
 def _expect_mapping(data: Any, endpoint: str) -> Mapping[str, Any]:
@@ -987,6 +1022,7 @@ class SahasraClient:
         url: Optional[str] = None,
         engine_mode: str = "full",
         interaction_mode: str = "headless",
+        engine: Optional[BrowserEngine] = None,
     ) -> HandSummary:
         """``POST /v1/hands`` — Creates and launches a new managed Hand."""
         if isinstance(name, CreateHandRequest):
@@ -1000,6 +1036,7 @@ class SahasraClient:
                 url=url,
                 engine_mode=engine_mode,
                 interaction_mode=interaction_mode,
+                engine=engine,
             ).to_dict()
 
         data = self._transport.request("POST", "/v1/hands", body=payload)
@@ -1018,6 +1055,18 @@ class SahasraClient:
         path = f"/v1/hands/{encoded}"
         data = self._transport.request("DELETE", path)
         return HandSummary.from_dict(_expect_mapping(data, f"DELETE {path}"))
+
+    def list_tabs(self, hand_id: str) -> HandTabs:
+        """Lists page tabs and popups in the Hand's Chromium context."""
+        path = f"/v1/hands/{encode_path_segment(hand_id, 'hand_id')}/tabs"
+        data = self._transport.request("GET", path)
+        return HandTabs.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def change_tab(self, hand_id: str, request: TabRequest) -> HandTabs:
+        """Selects, opens, or closes a page tab owned by the Hand."""
+        path = f"/v1/hands/{encode_path_segment(hand_id, 'hand_id')}/tabs"
+        data = self._transport.request("POST", path, body=request)
+        return HandTabs.from_dict(_expect_mapping(data, f"POST {path}"))
 
     def navigate(
         self,
@@ -2099,6 +2148,30 @@ class SahasraClient:
     # Wave L: DevTools Observability (`/v1/hands/{id}/{console,network,screenshot}`)
     # ------------------------------------------------------------------
 
+    def browser_dialog(self, hand_id: str) -> BrowserDialogStatus:
+        """Read the pending JavaScript dialog for a live Chromium Hand."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/dialog"
+        data = self._transport.request("GET", path)
+        return BrowserDialogStatus.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def resolve_browser_dialog(
+        self,
+        hand_id: str,
+        dialog_id: str,
+        action: BrowserDialogAction,
+        *,
+        text: Optional[str] = None,
+    ) -> BrowserDialogResolution:
+        """Explicitly resolve a dialog ID obtained from ``browser_dialog``."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/dialog"
+        body = {"dialog_id": dialog_id, "action": action}
+        if text is not None:
+            body["text"] = text
+        data = self._transport.request("POST", path, body=body)
+        return BrowserDialogResolution.from_dict(_expect_mapping(data, f"POST {path}"))
+
     def console_logs(
         self,
         hand_id: str,
@@ -2146,6 +2219,46 @@ class SahasraClient:
             query["clear"] = clear
         data = self._transport.request("GET", path, query=query or None)
         return NetworkLogResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def network_detail(
+        self,
+        hand_id: str,
+        request_id: str,
+        *,
+        include_body: bool = False,
+    ) -> NetworkDetailResponse:
+        """Retrieves a retained request and optionally its bounded text response."""
+        encoded = encode_path_segment(hand_id, "hand_id")
+        path = f"/v1/hands/{encoded}/network/detail"
+        query = {"request_id": request_id, "include_body": include_body}
+        data = self._transport.request("GET", path, query=query)
+        return NetworkDetailResponse.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def browser_downloads(self, hand_id: str) -> BrowserDownloadList:
+        """List the Hand's retained download metadata."""
+        path = _browser_download_path(hand_id)
+        data = self._transport.request("GET", path)
+        return BrowserDownloadList.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def browser_download_status(self, hand_id: str, download_id: str) -> BrowserDownload:
+        """Read the status of a download scoped to the Hand."""
+        path = _browser_download_path(hand_id, download_id)
+        data = self._transport.request("GET", path)
+        return BrowserDownload.from_dict(_expect_mapping(data, f"GET {path}"))
+
+    def control_browser_download(
+        self, hand_id: str, command: Mapping[str, str],
+    ) -> BrowserDownload:
+        """Enable or cancel a controlled download."""
+        path = _browser_download_path(hand_id)
+        data = self._transport.request("POST", path, body=dict(command))
+        return BrowserDownload.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    def browser_download_content(self, hand_id: str, download_id: str) -> bytes:
+        """Read the exact bytes of a completed download."""
+        path = _browser_download_path(hand_id, download_id) + "/content"
+        data = self._transport.request("GET", path)
+        return _decode_browser_download(_expect_mapping(data, f"GET {path}"))
 
     def capture_screenshot(
         self,

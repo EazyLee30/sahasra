@@ -3,6 +3,7 @@
 //! `localStorage` / `sessionStorage`, and a deterministic single-pass HTML-to-AXTree
 //! parser feeding [`SnapshotEngine`].
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::fmt::Write as _;
@@ -27,24 +28,25 @@ use sahasra_net::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::sync::{Mutex, broadcast};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::debug;
 
 use crate::axtree::{RawAxNode, SnapshotEngine, has_compactable_nodes};
-use crate::cdp::{
-    MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries,
-    validate_and_canonicalize_upload_files, validate_and_format_upload_basenames,
-};
+use crate::cdp::{MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
+
+mod multipart;
+use multipart::{MultipartForm, UploadFile, UploadOrigin, read_selection};
 
 const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 10;
 const DEFAULT_MAX_REDIRECTS: usize = 5;
 const DEFAULT_MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_USER_AGENT: &str = concat!("Sahasra-NativeHttpEco/", env!("CARGO_PKG_VERSION"));
 const NATIVE_ECO_ESTIMATED_RSS_MB: u64 = 2;
+const TOP_DOCUMENT_ID: i64 = 1;
 
 /// Configuration for [`NativeHttpEcoDriver`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -334,7 +336,7 @@ impl NativeHttpEcoDriver {
         &self,
         url: &str,
         method: Method,
-        body: Option<(Bytes, &'static str)>,
+        body: Option<RequestBody>,
     ) -> SahasraResult<FetchedPage> {
         let trimmed = url.trim();
         if trimmed.eq_ignore_ascii_case("about:blank") {
@@ -547,7 +549,10 @@ impl NativeHttpEcoDriver {
                 "invalid Location header from `{current_url}`: {err}"
             ))
         })?;
-        let next_url = resolve_url(current_url, loc_str)?;
+        let mut next_url = resolve_url(current_url, loc_str)?;
+        if !next_url.contains('#') {
+            next_url.push_str(split_fragment(current_url).1);
+        }
         debug!(
             from = %current_url,
             to = %next_url,
@@ -570,20 +575,26 @@ impl NativeHttpEcoDriver {
         current_url: &str,
         parsed: &ParsedUrl,
         method: &Method,
-        body: Option<&(Bytes, &'static str)>,
+        body: Option<&RequestBody>,
     ) -> SahasraResult<hyper::Response<hyper::body::Incoming>> {
         let wire_url = strip_fragment(current_url);
         let uri: Uri = wire_url.parse().map_err(|err| {
             SahasraError::ProtocolError(format!("invalid HTTP URI `{current_url}`: {err}"))
         })?;
+        // A retained file body (including a 307/308 replay) must pass this
+        // check against the actual request URI, after the ordinary URL policy.
+        let direct_client = self.direct_file_client(&uri, body)?;
         let cookie_header = {
             let mut st = self.state.lock().await;
             st.ensure_open()?;
             st.cookies.cookie_header_for(parsed)
         };
         let mut req = self.build_http_request(method, uri, cookie_header, body)?;
-        apply_http_proxy_auth_if_needed(&mut req, self.proxy_config.as_ref());
-        tokio::time::timeout(self.config.request_timeout, self.http_client.request(req))
+        if direct_client.is_none() {
+            apply_http_proxy_auth_if_needed(&mut req, self.proxy_config.as_ref());
+        }
+        let client = direct_client.as_ref().unwrap_or(&self.http_client);
+        tokio::time::timeout(self.config.request_timeout, client.request(req))
             .await
             .map_err(|_| {
                 SahasraError::ProtocolError(format!(
@@ -597,6 +608,32 @@ impl NativeHttpEcoDriver {
                     format_error_chain(&err)
                 ))
             })
+    }
+
+    fn direct_file_client(
+        &self,
+        uri: &Uri,
+        body: Option<&RequestBody>,
+    ) -> SahasraResult<Option<EnvProxyHttpsClient<Full<Bytes>>>> {
+        let Some(origin) = body.and_then(|body| body.file_origin.as_ref()) else {
+            return Ok(None);
+        };
+        origin.check_destination(uri)?;
+        if !origin.is_cleartext() {
+            return Ok(None);
+        }
+        // Pin the exact proxy configuration used for the decision. In
+        // particular, never reuse a connection pooled by the dynamic client.
+        let config = self
+            .proxy_config
+            .clone()
+            .unwrap_or_else(EnvProxyConfig::from_env);
+        if !matches!(config.resolve_proxy_for(uri), Ok(None)) {
+            return Err(SahasraError::NetworkBlocked(
+                "literal-loopback HTTP file uploads require a direct connection".to_owned(),
+            ));
+        }
+        Ok(Some(build_env_proxy_https_client_with_config(config)))
     }
 
     async fn capture_response_cookies(
@@ -622,7 +659,7 @@ impl NativeHttpEcoDriver {
         method: &Method,
         uri: Uri,
         cookie_header: Option<String>,
-        body: Option<&(Bytes, &'static str)>,
+        body: Option<&RequestBody>,
     ) -> SahasraResult<Request<Full<Bytes>>> {
         let mut builder = Request::builder()
             .method(method.clone())
@@ -638,9 +675,9 @@ impl NativeHttpEcoDriver {
             builder = builder.header(header::COOKIE, cookie_val);
         }
 
-        let payload = if let Some((bytes, content_type)) = body {
-            builder = builder.header(header::CONTENT_TYPE, *content_type);
-            bytes.clone()
+        let payload = if let Some(body) = body {
+            builder = builder.header(header::CONTENT_TYPE, body.content_type.as_ref());
+            body.bytes.clone()
         } else {
             Bytes::new()
         };
@@ -710,22 +747,18 @@ impl NativeHttpEcoDriver {
     }
 
     async fn execute_form_submission(&self, plan: FormSubmissionPlan) -> SahasraResult<()> {
-        let encoded = form_urlencoded_encode(&plan.fields);
-        let fetched = if plan.method_is_post {
-            self.fetch_url(
-                &plan.action_url,
-                Method::POST,
-                Some((Bytes::from(encoded), "application/x-www-form-urlencoded")),
-            )
-            .await?
-        } else {
-            let base = strip_query_and_fragment(&plan.action_url);
-            let target = if encoded.is_empty() {
-                base.to_owned()
-            } else {
-                format!("{base}?{encoded}")
-            };
-            self.fetch_url(&target, Method::GET, None).await?
+        let fetched = match plan.payload {
+            FormPayload::Post(body, _multipart_slot) => {
+                self.fetch_url(&plan.action_url, Method::POST, Some(body))
+                    .await?
+            }
+            FormPayload::Get(fields) => {
+                let encoded = form_urlencoded_encode(&fields);
+                let (url, fragment) = split_fragment(&plan.action_url);
+                let path = url.split_once('?').map_or(url, |(before, _)| before);
+                let target = format!("{path}?{encoded}{fragment}");
+                self.fetch_url(&target, Method::GET, None).await?
+            }
         };
 
         let mut st = self.state.lock().await;
@@ -741,6 +774,16 @@ impl NativeHttpEcoDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Drag { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "drag is not supported by the native HTTP Eco engine".to_owned(),
+                ));
+            }
+            ActKind::Focus { .. } | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "focus and double click require a rendered browser and are unsupported by the native HTTP Eco engine".to_owned(),
+                ));
+            }
             ActKind::WaitMs { ms } => {
                 self.state.lock().await.ensure_open()?;
                 if *ms > 0 {
@@ -799,6 +842,10 @@ impl NativeHttpEcoDriver {
                 eval_results.push(val);
             }
             ActKind::Hover { .. }
+            | ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
             | ActKind::Select { .. }
             | ActKind::Scroll { .. }
             | ActKind::WaitForText { .. }
@@ -817,15 +864,7 @@ impl NativeHttpEcoDriver {
 #[async_trait]
 impl BrowserDriver for NativeHttpEcoDriver {
     fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            engine: BrowserEngine::Obscura,
-            supports_js: false,
-            supports_screencast: false,
-            supports_input_dispatch: false,
-            supports_zero_restart_takeover: false,
-            supports_cookies_storage: true,
-            license: "Apache-2.0".to_owned(),
-        }
+        DriverCapabilities::for_engine(BrowserEngine::NativeHttpEco)
     }
 
     async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
@@ -1025,7 +1064,6 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.local_storage.clear();
         st.session_storage.clear();
         st.focused_dom_id = None;
-        st.clicked_handles.clear();
         st.recorded_keys.clear();
         st.network_entries.clear();
         st.total_network_captured = 0;
@@ -1061,7 +1099,33 @@ enum HistoryCommitMode {
     ReplaceCurrent,
 }
 
-type RequestBody = (Bytes, &'static str);
+struct RequestBody {
+    bytes: Bytes,
+    content_type: Cow<'static, str>,
+    file_origin: Option<UploadOrigin>,
+}
+
+impl RequestBody {
+    fn urlencoded_or_plain(fields: &[(String, String)], plain: bool) -> Self {
+        let (encoded, content_type) = if plain {
+            let mut output = String::new();
+            for (name, value) in fields {
+                let _ = write!(output, "{}={}\r\n", crlf(name), crlf(value));
+            }
+            (output, "text/plain")
+        } else {
+            (
+                form_urlencoded_encode(fields),
+                "application/x-www-form-urlencoded",
+            )
+        };
+        Self {
+            bytes: Bytes::from(encoded),
+            content_type: Cow::Borrowed(content_type),
+            file_origin: None,
+        }
+    }
+}
 
 struct HttpNetworkOutcome {
     status: Option<u16>,
@@ -1097,14 +1161,33 @@ struct FetchedPage {
     html: String,
 }
 
-#[derive(Debug)]
 struct FormSubmissionPlan {
     action_url: String,
-    method_is_post: bool,
-    fields: Vec<(String, String)>,
+    payload: FormPayload,
 }
 
-#[derive(Debug)]
+enum FormPayload {
+    Get(Vec<(String, String)>),
+    Post(RequestBody, Option<OwnedSemaphorePermit>),
+}
+
+enum FormFields {
+    Text(Vec<(String, String)>),
+    Multipart(MultipartForm, OwnedSemaphorePermit),
+}
+
+impl FormFields {
+    fn write_field(&mut self, name: &str, value: &str) -> SahasraResult<()> {
+        match self {
+            Self::Text(fields) => {
+                fields.push((name.to_owned(), value.to_owned()));
+                Ok(())
+            }
+            Self::Multipart(form, _) => form.write_field(name, value),
+        }
+    }
+}
+
 enum ClickOutcome {
     Done,
     Navigate(String),
@@ -1125,12 +1208,14 @@ struct NativeDriverState {
     current_title: String,
     current_html: String,
     current_status: Option<u16>,
+    document_base_url: String,
     current_nodes: Vec<RawAxNode>,
     iframe_frames: Vec<ParsedSrcdocFrame>,
     dom_nodes: Vec<DomNode>,
     dom_to_ax_idx: HashMap<usize, usize>,
     elements: HashMap<i64, InteractiveElementMeta>,
     forms: HashMap<usize, FormMeta>,
+    multipart_slot: Arc<Semaphore>,
     focused_dom_id: Option<i64>,
     history: Vec<HistoryEntry>,
     history_index: Option<usize>,
@@ -1138,7 +1223,6 @@ struct NativeDriverState {
     cookies: CookieJar,
     local_storage: BTreeMap<String, BTreeMap<String, String>>,
     session_storage: BTreeMap<String, BTreeMap<String, String>>,
-    clicked_handles: Vec<String>,
     recorded_keys: Vec<String>,
     network_entries: VecDeque<NetworkEntry>,
     total_network_captured: usize,
@@ -1154,12 +1238,14 @@ impl NativeDriverState {
             current_title: String::new(),
             current_html: String::new(),
             current_status: Some(200),
+            document_base_url: "about:blank".to_owned(),
             current_nodes: Vec::new(),
             iframe_frames: Vec::new(),
             dom_nodes: Vec::new(),
             dom_to_ax_idx: HashMap::new(),
             elements: HashMap::new(),
             forms: HashMap::new(),
+            multipart_slot: Arc::new(Semaphore::new(1)),
             focused_dom_id: None,
             history: Vec::new(),
             history_index: None,
@@ -1167,7 +1253,6 @@ impl NativeDriverState {
             cookies: CookieJar::default(),
             local_storage: BTreeMap::new(),
             session_storage: BTreeMap::new(),
-            clicked_handles: Vec::new(),
             recorded_keys: Vec::new(),
             network_entries: VecDeque::new(),
             total_network_captured: 0,
@@ -1223,6 +1308,15 @@ impl NativeDriverState {
         fetched: &FetchedPage,
         mode: HistoryCommitMode,
     ) -> NavigationResult {
+        if matches!(fetched.status, 204 | 205) {
+            // Both statuses finish the HTTP request without replacing the active document.
+            return NavigationResult {
+                url: self.current_url.clone(),
+                title: self.current_title.clone(),
+                http_status: Some(fetched.status),
+                ..NavigationResult::default()
+            };
+        }
         let entry = HistoryEntry {
             url: fetched.final_url.clone(),
             html: fetched.html.clone(),
@@ -1265,6 +1359,14 @@ impl NativeDriverState {
         self.current_title = parsed.title;
         html.clone_into(&mut self.current_html);
         self.current_status = http_status;
+        self.document_base_url = parsed
+            .base_href
+            .as_deref()
+            .and_then(|href| resolve_document_url(url, href).ok())
+            .filter(|base| {
+                validate_http_url(base).is_ok() && strip_fragment(base).parse::<Uri>().is_ok()
+            })
+            .unwrap_or_else(|| url.to_owned());
         self.current_nodes = parsed.nodes;
         self.iframe_frames = parsed.iframe_frames;
         self.dom_nodes = parsed.dom_nodes;
@@ -1281,26 +1383,6 @@ impl NativeDriverState {
             loader_id: Some(format!("native-eco-loader-{nav_seq}")),
             http_status,
         }
-    }
-
-    fn find_node(&self, dom_id: i64) -> Option<&RawAxNode> {
-        if let Some(node) = self
-            .current_nodes
-            .iter()
-            .find(|n| n.backend_dom_node_id == Some(dom_id))
-        {
-            return Some(node);
-        }
-        for frame in &self.iframe_frames {
-            if let Some(node) = frame
-                .nodes
-                .iter()
-                .find(|n| n.backend_dom_node_id == Some(dom_id))
-            {
-                return Some(node);
-            }
-        }
-        None
     }
 
     fn find_node_mut(
@@ -1324,6 +1406,15 @@ impl NativeDriverState {
         None
     }
 
+    fn set_control_value(&mut self, id: i64, value: String) {
+        if let Some(meta) = self.elements.get_mut(&id) {
+            meta.value = Some(value.clone());
+        }
+        if let Some(node) = self.find_node_mut(Some(id), "", "") {
+            node.value = Some(value);
+        }
+    }
+
     fn apply_type_action(
         &mut self,
         hand_id: &HandId,
@@ -1335,29 +1426,55 @@ impl NativeDriverState {
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
         let dom_id = resolved.backend_dom_node_id;
-        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
-
-        let new_value = if let Some(ref m) = meta
-            && m.tag == "select"
+        if let Some(id) = dom_id
+            && let Some(meta) = self.elements.get(&id)
         {
-            match_select_option(&m.options, text)
-        } else {
-            text.to_owned()
-        };
-
-        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
-            node.value = Some(new_value);
+            meta.ensure_actionable()?;
+            if meta.readonly || meta.aria_readonly {
+                return Err(form_action_error("type", handle, "target is read-only"));
+            }
+            if meta.select.is_some() {
+                self.apply_select_action(hand_id, handle, text)?;
+            } else {
+                let new_value = match meta.tag.as_str() {
+                    "textarea" => Some(normalize_line_breaks(text)),
+                    "input"
+                        if !meta.is_button_like()
+                            && !meta.is_checkbox()
+                            && !meta.is_radio()
+                            && !meta.is_file_input() =>
+                    {
+                        Some(sanitize_input_value(
+                            meta.input_type.as_deref().unwrap_or("text"),
+                            meta.constraints.multiple_email,
+                            text,
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some(value) = new_value {
+                    self.edit_control_value(id, value);
+                }
+            }
+        } else if let Some(node) =
+            self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
+        {
+            node.value = Some(text.to_owned());
         }
         self.focused_dom_id = dom_id;
 
-        if submit && let Some(form_id) = meta.and_then(|m| m.form_id) {
-            return self.build_form_submission(form_id, None).map(Some);
+        if submit {
+            return self.press_enter();
         }
         Ok(None)
     }
 
     fn apply_sync_action(&mut self, hand_id: &HandId, action: &ActKind) -> SahasraResult<()> {
         match action {
+            ActKind::Fill { handle, text } => self.replace_form_text(hand_id, handle, "fill", text),
+            ActKind::Clear { handle } => self.replace_form_text(hand_id, handle, "clear", ""),
+            ActKind::Check { handle } => self.set_form_checked(hand_id, handle, true),
+            ActKind::Uncheck { handle } => self.set_form_checked(hand_id, handle, false),
             ActKind::Hover { handle } => {
                 self.snapshots
                     .resolve_handle_for_hand(hand_id, handle, None)?;
@@ -1380,17 +1497,112 @@ impl NativeDriverState {
                 }
                 Ok(())
             }
-            ActKind::WaitForSelector { selector, .. } => {
-                if find_dom_node_by_selector(&self.dom_nodes, selector).is_none() {
-                    return Err(SahasraError::ProtocolError(format!(
-                        "WaitForSelector condition unmet in NativeHttpEcoDriver: selector `{selector}` matched no element"
-                    )));
-                }
-                Ok(())
-            }
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => check_static_selector(&self.dom_nodes, selector, *state),
             ActKind::Upload { handle, files } => self.apply_upload_action(hand_id, handle, files),
             _ => Ok(()),
         }
+    }
+
+    fn form_action_control(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+    ) -> SahasraResult<&InteractiveElementMeta> {
+        if handle.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "native form action requires a non-empty handle".to_owned(),
+            ));
+        }
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let meta = resolved
+            .backend_dom_node_id
+            .and_then(|id| self.elements.get(&id))
+            .ok_or_else(|| form_action_error(action, handle, "expected a native form control"))?;
+        meta.ensure_actionable()?;
+        Ok(meta)
+    }
+
+    fn replace_form_text(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+        text: &str,
+    ) -> SahasraResult<()> {
+        let meta = self.form_action_control(hand_id, handle, action)?;
+        let input_type = meta.input_type.as_deref().unwrap_or_default();
+        let fail = |reason| form_action_error(action, handle, reason);
+        let single_line = meta.tag == "input"
+            && matches!(
+                input_type,
+                "text" | "search" | "tel" | "url" | "password" | "email" | "number"
+            );
+        if !single_line && meta.tag != "textarea" {
+            return Err(fail("expected a text input or textarea"));
+        }
+        if meta.readonly || meta.aria_readonly {
+            return Err(fail("target is read-only"));
+        }
+        let value = if single_line {
+            if text.contains(['\n', '\r']) {
+                return Err(fail("single-line text inputs cannot contain line breaks"));
+            }
+            if input_type == "number" && !text.is_empty() && !has_form_number_syntax(text) {
+                return Err(fail("invalid number"));
+            }
+            let sanitized = sanitize_input_value(input_type, meta.constraints.multiple_email, text);
+            if sanitized != text {
+                return Err(fail("target cannot retain the requested text"));
+            }
+            sanitized
+        } else {
+            normalize_line_breaks(text)
+        };
+        if meta.value.as_deref() == Some(value.as_str()) {
+            return Ok(());
+        }
+        if meta
+            .constraints
+            .max_length
+            .is_some_and(|max| value.encode_utf16().count() > max)
+        {
+            return Err(fail("value is longer than maxlength"));
+        }
+        self.edit_control_value(meta.dom_id, value);
+        Ok(())
+    }
+
+    fn set_form_checked(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        checked: bool,
+    ) -> SahasraResult<()> {
+        let action = if checked { "check" } else { "uncheck" };
+        let meta = self.form_action_control(hand_id, handle, action)?;
+        let id = meta.dom_id;
+        let is_radio = checked && meta.is_radio();
+        if !meta.is_checkbox() && !is_radio {
+            let reason = if checked {
+                "expected a native checkbox or radio button"
+            } else {
+                "expected a native checkbox"
+            };
+            return Err(form_action_error(action, handle, reason));
+        }
+        if (meta.value.as_deref() == Some("true")) != checked {
+            if is_radio {
+                self.select_radio(id);
+            } else {
+                self.set_control_value(id, checked.to_string());
+            }
+        }
+        Ok(())
     }
 
     fn apply_upload_action(
@@ -1399,24 +1611,51 @@ impl NativeDriverState {
         handle: &str,
         files: &[String],
     ) -> SahasraResult<()> {
-        let _canonical = validate_and_canonicalize_upload_files(files)?;
-        let basenames = validate_and_format_upload_basenames(files)?;
         let resolved = self
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
-        let dom_id = resolved.backend_dom_node_id;
-        let is_file = dom_id
+        let target = resolved
+            .backend_dom_node_id
             .and_then(|id| self.elements.get(&id))
-            .is_some_and(InteractiveElementMeta::is_file_input);
-        if !is_file {
+            .and_then(|meta| Some((meta, meta.file_input.as_ref()?)));
+        let Some((meta, input)) = target else {
             return Err(SahasraError::ProtocolError(format!(
                 "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
             )));
+        };
+        meta.ensure_actionable()?;
+        if input.directory {
+            return Err(SahasraError::ProtocolError(
+                "directory upload is unsupported in Native HTTP Eco".to_owned(),
+            ));
         }
-        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
-            node.value = Some(basenames);
+        if !input.multiple && files.len() > 1 {
+            return Err(SahasraError::InvalidConfig(
+                "upload requires a multiple file input for more than one file".to_owned(),
+            ));
         }
-        self.focused_dom_id = dom_id;
+        let id = meta.dom_id;
+        let other_files = self
+            .elements
+            .values()
+            .filter(|el| el.dom_id != id)
+            .filter_map(|el| el.file_input.as_ref())
+            .flat_map(|input| &input.selected);
+        let selected = read_selection(files, other_files)?;
+        let basenames = selected
+            .iter()
+            .map(UploadFile::name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        if let Some(input) = self
+            .elements
+            .get_mut(&id)
+            .and_then(|meta| meta.file_input.as_mut())
+        {
+            input.selected = selected;
+        }
+        self.set_control_value(id, basenames);
+        self.focused_dom_id = Some(id);
         Ok(())
     }
 
@@ -1429,23 +1668,41 @@ impl NativeDriverState {
         let resolved = self
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
-        let dom_id = resolved.backend_dom_node_id;
-        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
-        let Some(m) = meta.filter(|m| m.tag == "select") else {
+        let Some(meta) = resolved
+            .backend_dom_node_id
+            .and_then(|id| self.elements.get(&id))
+        else {
             return Err(SahasraError::ProtocolError(format!(
                 "select on handle `{handle}` failed: target element is not a <select> control"
             )));
         };
-        let Some(matched_value) = find_select_option(&m.options, value) else {
+        let Some(select) = &meta.select else {
             return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: no <option> matched {value:?}"
+                "select on handle `{handle}` failed: target element is not a <select> control"
             )));
         };
-        if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name) {
-            node.value = Some(matched_value);
-        }
-        self.focused_dom_id = dom_id;
+        meta.ensure_actionable()?;
+        let id = meta.dom_id;
+        let Some(option) = find_select_option(&select.options, value) else {
+            return Err(SahasraError::ProtocolError(format!(
+                "select on handle `{handle}` failed: no enabled <option> matched {value:?}"
+            )));
+        };
+        self.choose_option(id, option, false);
+        self.focused_dom_id = Some(id);
         Ok(())
+    }
+
+    fn choose_option(&mut self, select_id: i64, option: usize, toggle: bool) {
+        if let Some(select) = self
+            .elements
+            .get_mut(&select_id)
+            .and_then(|meta| meta.select.as_mut())
+        {
+            select.choose(option, toggle);
+            let value = select.value();
+            self.set_control_value(select_id, value);
+        }
     }
 
     fn append_srcdoc_iframe_nodes(
@@ -1586,37 +1843,34 @@ impl NativeDriverState {
             .snapshots
             .resolve_handle_for_hand(hand_id, handle, None)?;
         let dom_id = resolved.backend_dom_node_id;
-        let meta = dom_id.and_then(|id| self.elements.get(&id).cloned());
 
-        self.clicked_handles.push(handle.to_owned());
-        self.focused_dom_id = dom_id;
-
-        if let Some(ref m) = meta {
+        if let Some(m) = dom_id.and_then(|id| self.elements.get(&id)) {
+            m.ensure_actionable()?;
+            self.focused_dom_id = dom_id;
             if let Some(ref href) = m.href {
-                return self.handle_link_click(href);
+                let href = href.clone();
+                return self.handle_link_click(&href);
             }
             if m.is_checkbox() {
-                if let Some(node) =
-                    self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
-                {
-                    let next = if node.value.as_deref() == Some("true") {
-                        "false"
-                    } else {
-                        "true"
-                    };
-                    node.value = Some(next.to_owned());
-                }
+                let checked = m.value.as_deref() == Some("true");
+                self.set_control_value(m.dom_id, (!checked).to_string());
                 return Ok(ClickOutcome::Done);
             }
             if m.is_radio() {
-                self.select_radio(dom_id, m);
+                self.select_radio(m.dom_id);
                 return Ok(ClickOutcome::Done);
             }
             if let Some(select_dom_id) = m.parent_select_dom_id {
-                if let Some(val) = &m.option_value
-                    && let Some(node) = self.find_node_mut(Some(select_dom_id), "combobox", "")
+                if let Some(select) = self
+                    .elements
+                    .get(&select_dom_id)
+                    .and_then(|meta| meta.select.as_ref())
+                    && let Ok(index) = select
+                        .options
+                        .binary_search_by_key(&m.dom_idx, |option| option.dom_idx)
                 {
-                    node.value = Some(val.clone());
+                    self.choose_option(select_dom_id, index, true);
+                    self.focused_dom_id = Some(select_dom_id);
                 }
                 return Ok(ClickOutcome::Done);
             }
@@ -1628,24 +1882,23 @@ impl NativeDriverState {
             }
             if m.is_submit_control()
                 && let Some(form_id) = m.form_id
+                && let Some(plan) = self.build_form_submission(form_id, Some(m))?
             {
-                let plan = self.build_form_submission(form_id, dom_id)?;
                 return Ok(ClickOutcome::SubmitForm(plan));
             }
-        } else if resolved.node.role == "checkbox" {
+        } else {
+            self.focused_dom_id = dom_id;
             if let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
             {
-                let next = if node.value.as_deref() == Some("true") {
-                    "false"
-                } else {
-                    "true"
-                };
-                node.value = Some(next.to_owned());
+                match resolved.node.role.as_str() {
+                    "checkbox" => {
+                        let checked = node.value.as_deref() == Some("true");
+                        node.value = Some((!checked).to_string());
+                    }
+                    "radio" => node.value = Some("true".to_owned()),
+                    _ => {}
+                }
             }
-        } else if resolved.node.role == "radio"
-            && let Some(node) = self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
-        {
-            node.value = Some("true".to_owned());
         }
 
         Ok(ClickOutcome::Done)
@@ -1656,8 +1909,9 @@ impl NativeDriverState {
         if starts_with_ignore_ascii_case(trimmed, "javascript:") {
             return Ok(ClickOutcome::Done);
         }
-        if trimmed.starts_with('#') {
-            let resolved = resolve_url(&self.current_url, trimmed)?;
+        let resolved = resolve_document_url(&self.document_base_url, trimmed)?;
+        let (resource, fragment) = split_fragment(&resolved);
+        if !fragment.is_empty() && resource == strip_fragment(&self.current_url) {
             self.current_url.clone_from(&resolved);
             let entry = HistoryEntry {
                 url: resolved,
@@ -1671,58 +1925,61 @@ impl NativeDriverState {
             self.history_index = Some(self.history.len() - 1);
             return Ok(ClickOutcome::Done);
         }
-        let target = resolve_url(&self.current_url, trimmed)?;
-        Ok(ClickOutcome::Navigate(target))
+        Ok(ClickOutcome::Navigate(resolved))
     }
 
-    fn select_radio(&mut self, target_dom_id: Option<i64>, target_meta: &InteractiveElementMeta) {
-        let Some(target_id) = target_dom_id else {
-            return;
-        };
-        let sibling_ids: Vec<i64> = if let Some(ref group_name) = target_meta.name_attr
-            && !group_name.is_empty()
-        {
-            self.elements
-                .values()
-                .filter(|other| {
-                    other.dom_id != target_id
-                        && other.is_radio()
-                        && other.form_id == target_meta.form_id
-                        && other.name_attr.as_deref() == Some(group_name.as_str())
-                })
-                .map(|other| other.dom_id)
-                .collect()
-        } else {
-            Vec::new()
-        };
+    fn checked_radio_peer(&self, target: &InteractiveElementMeta) -> Option<i64> {
+        let group_name = target
+            .name_attr
+            .as_deref()
+            .filter(|name| !name.is_empty())?;
+        self.elements
+            .values()
+            .find(|other| {
+                other.value.as_deref() == Some("true")
+                    && other.is_radio()
+                    && other.dom_id != target.dom_id
+                    && other.document_id == target.document_id
+                    && other.form_id == target.form_id
+                    && other.name_attr.as_deref() == Some(group_name)
+            })
+            .map(|meta| meta.dom_id)
+    }
 
-        for node in self.current_nodes.iter_mut().chain(
-            self.iframe_frames
-                .iter_mut()
-                .flat_map(|f| f.nodes.iter_mut()),
-        ) {
-            if node.backend_dom_node_id == Some(target_id) {
-                node.value = Some("true".to_owned());
-            } else if let Some(id) = node.backend_dom_node_id
-                && sibling_ids.contains(&id)
-            {
-                node.value = Some("false".to_owned());
-            }
+    fn select_radio(&mut self, id: i64) {
+        if let Some(sibling) = self
+            .elements
+            .get(&id)
+            .and_then(|meta| self.checked_radio_peer(meta))
+        {
+            self.set_control_value(sibling, "false".to_owned());
         }
+        self.set_control_value(id, "true".to_owned());
+    }
+
+    fn edit_control_value(&mut self, id: i64, value: String) {
+        if let Some(meta) = self.elements.get_mut(&id) {
+            meta.user_edited = true;
+        }
+        self.set_control_value(id, value);
     }
 
     fn reset_form(&mut self, form_id: usize) {
         let Some(form) = self.forms.get(&form_id) else {
             return;
         };
-        let control_ids: Vec<i64> = form
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                FormEntry::Control(id) => Some(*id),
-                FormEntry::Hidden { .. } => None,
-            })
-            .collect();
+        for id in &form.entries {
+            if let Some(meta) = self.elements.get_mut(id) {
+                meta.value.clone_from(&meta.initial_value);
+                meta.user_edited = false;
+                if let Some(select) = &mut meta.select {
+                    select.selected.clone_from(&select.defaults);
+                }
+                if let Some(input) = &mut meta.file_input {
+                    input.selected.clear();
+                }
+            }
+        }
 
         for node in self.current_nodes.iter_mut().chain(
             self.iframe_frames
@@ -1730,93 +1987,241 @@ impl NativeDriverState {
                 .flat_map(|f| f.nodes.iter_mut()),
         ) {
             if let Some(id) = node.backend_dom_node_id
-                && control_ids.contains(&id)
                 && let Some(meta) = self.elements.get(&id)
+                && meta.form_id == Some(form_id)
+                && matches!(
+                    meta.tag.as_str(),
+                    "input" | "button" | "textarea" | "select"
+                )
             {
                 node.value.clone_from(&meta.initial_value);
             }
         }
     }
 
-    fn build_form_submission(
-        &self,
-        form_id: usize,
-        submitter_dom_id: Option<i64>,
-    ) -> SahasraResult<FormSubmissionPlan> {
-        let form = self.forms.get(&form_id).ok_or_else(|| {
-            SahasraError::ProtocolError(format!("form `{form_id}` not found in active document"))
-        })?;
-
-        let action_url = if form.action.trim().is_empty() {
-            let fallback = strip_fragment(&self.current_url);
-            if !starts_with_ignore_ascii_case(fallback, "http://")
-                && !starts_with_ignore_ascii_case(fallback, "https://")
-            {
-                return Err(SahasraError::ProtocolError(format!(
-                    "cannot submit form without an explicit HTTP(S) action from non-HTTP document `{}`",
-                    self.current_url
-                )));
-            }
-            fallback.to_owned()
-        } else {
-            resolve_url(&self.current_url, &form.action)?
-        };
-
-        let mut fields = Vec::new();
-        for entry in &form.entries {
-            match entry {
-                FormEntry::Hidden { name, value } => {
-                    if !name.is_empty() {
-                        fields.push((name.clone(), value.clone()));
-                    }
+    fn validate_form(&self, form: &FormMeta) -> SahasraResult<()> {
+        let controls = || form.entries.iter().filter_map(|id| self.elements.get(id));
+        let mut required_radio_groups = HashSet::new();
+        let mut checked_radio_groups = HashSet::new();
+        for radio in controls().filter(|meta| meta.is_radio()) {
+            if let Some(name) = radio.name_attr.as_deref().filter(|name| !name.is_empty()) {
+                if radio.constraints.required {
+                    required_radio_groups.insert(name);
                 }
-                FormEntry::Control(dom_id) => {
-                    let Some(meta) = self.elements.get(dom_id) else {
-                        continue;
-                    };
-                    if meta.disabled {
-                        continue;
-                    }
-                    let Some(ref field_name) = meta.name_attr else {
-                        continue;
-                    };
-                    if field_name.is_empty() {
-                        continue;
-                    }
-                    let node_val = self.find_node(*dom_id).and_then(|n| n.value.clone());
-
-                    if meta.is_checkbox() || meta.is_radio() {
-                        if node_val.as_deref() == Some("true") {
-                            fields.push((field_name.clone(), meta.checked_value.clone()));
-                        }
-                    } else if meta.is_button_like() {
-                        if Some(*dom_id) == submitter_dom_id {
-                            fields.push((
-                                field_name.clone(),
-                                meta.submit_value.clone().unwrap_or_default(),
-                            ));
-                        }
-                    } else {
-                        fields.push((field_name.clone(), node_val.unwrap_or_default()));
-                    }
+                if radio.value.as_deref() == Some("true") {
+                    checked_radio_groups.insert(name);
                 }
             }
         }
 
-        Ok(FormSubmissionPlan {
+        for meta in controls().filter(|meta| !meta.is_barred_from_validation()) {
+            if meta.is_radio() {
+                let missing = match meta.name_attr.as_deref().filter(|name| !name.is_empty()) {
+                    Some(name) => {
+                        required_radio_groups.contains(name) && !checked_radio_groups.contains(name)
+                    }
+                    None => meta.constraints.required && meta.value.as_deref() != Some("true"),
+                };
+                if missing {
+                    return Err(meta.validation_error("required radio group has no selection"));
+                }
+            } else {
+                meta.validate_value()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn build_form_submission(
+        &self,
+        form_id: usize,
+        submitter: Option<&InteractiveElementMeta>,
+    ) -> SahasraResult<Option<FormSubmissionPlan>> {
+        let form = self.forms.get(&form_id).ok_or_else(|| {
+            SahasraError::ProtocolError(format!("form `{form_id}` not found in active document"))
+        })?;
+
+        let method = submitter
+            .and_then(|m| m.submit_method.as_deref())
+            .unwrap_or(&form.method);
+        if method.eq_ignore_ascii_case("dialog") {
+            return Ok(None);
+        }
+        if !form.no_validate && !submitter.is_some_and(|meta| meta.submit_no_validate) {
+            self.validate_form(form)?;
+        }
+        let action = submitter
+            .and_then(|m| m.submit_action.as_deref())
+            .unwrap_or(&form.action);
+        let action_url = if action.trim().is_empty() {
+            self.current_url.clone()
+        } else {
+            resolve_document_url(&self.document_base_url, action)?
+        };
+        validate_http_url(&action_url)?;
+
+        let method_is_post = method.eq_ignore_ascii_case("post");
+        let enctype = submitter
+            .and_then(|m| m.submit_enctype.as_deref())
+            .unwrap_or(&form.enctype);
+        let mut fields = if method_is_post && enctype.eq_ignore_ascii_case("multipart/form-data") {
+            let permit = Arc::clone(&self.multipart_slot)
+                .try_acquire_owned()
+                .map_err(|_| {
+                    SahasraError::ProtocolError(
+                        "another multipart submission is in progress".to_owned(),
+                    )
+                })?;
+            FormFields::Multipart(MultipartForm::new(), permit)
+        } else {
+            FormFields::Text(Vec::new())
+        };
+        self.write_successful_controls(form, submitter, &mut fields)?;
+        let payload = match fields {
+            FormFields::Text(fields) if method_is_post => FormPayload::Post(
+                RequestBody::urlencoded_or_plain(
+                    &fields,
+                    enctype.eq_ignore_ascii_case("text/plain"),
+                ),
+                None,
+            ),
+            FormFields::Text(fields) => FormPayload::Get(fields),
+            FormFields::Multipart(form, permit) => {
+                let file_origin = form
+                    .has_files()
+                    .then(|| UploadOrigin::for_document(&self.current_url))
+                    .transpose()?;
+                let (bytes, content_type) = form.finish()?;
+                FormPayload::Post(
+                    RequestBody {
+                        bytes,
+                        content_type: Cow::Owned(content_type),
+                        file_origin,
+                    },
+                    Some(permit),
+                )
+            }
+        };
+        Ok(Some(FormSubmissionPlan {
             action_url,
-            method_is_post: form.method.eq_ignore_ascii_case("post"),
-            fields,
-        })
+            payload,
+        }))
+    }
+
+    fn write_successful_controls(
+        &self,
+        form: &FormMeta,
+        submitter: Option<&InteractiveElementMeta>,
+        fields: &mut FormFields,
+    ) -> SahasraResult<()> {
+        for id in &form.entries {
+            let Some(meta) = self
+                .elements
+                .get(id)
+                .filter(|meta| !meta.disabled && !meta.in_datalist)
+            else {
+                continue;
+            };
+            let Some(name) = meta.name_attr.as_ref().filter(|name| !name.is_empty()) else {
+                continue;
+            };
+
+            if let Some(select) = &meta.select {
+                for option in select
+                    .selected
+                    .iter()
+                    .map(|&idx| &select.options[idx])
+                    .filter(|option| !option.disabled)
+                {
+                    fields.write_field(name, &option.value)?;
+                }
+            } else if meta.is_checkbox() || meta.is_radio() {
+                if meta.value.as_deref() == Some("true") {
+                    fields.write_field(name, &meta.checked_value)?;
+                }
+            } else if meta.is_button_like() {
+                if submitter.is_some_and(|submitter| submitter.dom_id == *id) {
+                    let default = if meta.tag == "input" { "Submit" } else { "" };
+                    fields.write_field(name, meta.submit_value.as_deref().unwrap_or(default))?;
+                }
+            } else if meta.input_type.as_deref() == Some("hidden")
+                && name.eq_ignore_ascii_case("_charset_")
+            {
+                fields.write_field(name, "UTF-8")?;
+            } else if let (Some(input), FormFields::Multipart(form, _)) =
+                (&meta.file_input, &mut *fields)
+            {
+                if meta.document_id != TOP_DOCUMENT_ID && !input.selected.is_empty() {
+                    return Err(SahasraError::ProtocolError(
+                        "multipart file submission from an iframe is unsupported".to_owned(),
+                    ));
+                }
+                form.write_files(name, &input.selected)?;
+            } else {
+                let value = meta.value.as_deref().unwrap_or_default();
+                // Invalid numeric edits represent a bad-input state with an empty
+                // submission value, even when validation was explicitly bypassed.
+                let value = if meta.input_type.as_deref() == Some("number")
+                    && !has_form_number_syntax(value)
+                {
+                    ""
+                } else {
+                    value
+                };
+                fields.write_field(name, value)?;
+            }
+        }
+        Ok(())
     }
 
     fn apply_key_action(&mut self, key: &str) -> SahasraResult<Option<FormSubmissionPlan>> {
         self.recorded_keys.push(key.to_owned());
-        if key == "Enter"
-            && let Some(dom_id) = self.focused_dom_id
-            && let Some(form_id) = self.elements.get(&dom_id).and_then(|m| m.form_id)
+        if key == "Enter" {
+            self.press_enter()
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn press_enter(&mut self) -> SahasraResult<Option<FormSubmissionPlan>> {
+        let Some(meta) = self.focused_dom_id.and_then(|id| self.elements.get(&id)) else {
+            return Ok(None);
+        };
+        if meta.disabled {
+            return Ok(None);
+        }
+        if meta.tag == "textarea" && !meta.readonly {
+            let mut value = meta.value.clone().unwrap_or_default();
+            value.push('\n');
+            self.edit_control_value(meta.dom_id, value);
+            return Ok(None);
+        }
+        let Some(form_id) = meta.form_id else {
+            return Ok(None);
+        };
+        if meta.is_submit_control() {
+            return self.build_form_submission(form_id, Some(meta));
+        }
+        if !meta.can_submit_implicitly() {
+            return Ok(None);
+        }
+        let Some(form) = self.forms.get(&form_id) else {
+            return Ok(None);
+        };
+        let controls = || form.entries.iter().filter_map(|id| self.elements.get(id));
+        if let Some(submitter) = controls().find(|control| control.is_submit_control()) {
+            return if submitter.disabled {
+                Ok(None)
+            } else {
+                self.build_form_submission(form_id, Some(submitter))
+            };
+        }
+        if controls()
+            .filter(|control| control.can_submit_implicitly())
+            .nth(1)
+            .is_none()
         {
-            return self.build_form_submission(form_id, None).map(Some);
+            return self.build_form_submission(form_id, None);
         }
         Ok(None)
     }
@@ -1947,24 +2352,28 @@ fn unsupported_js_eval_error(expression: &str) -> SahasraError {
     ))
 }
 
-fn find_select_option(options: &[SelectOption], input: &str) -> Option<String> {
-    let trimmed = input.trim();
-    if let Some(opt) = options
-        .iter()
-        .find(|o| o.value == input || o.label.trim() == trimmed)
-    {
-        return Some(opt.value.clone());
-    }
-    if let Some(opt) = options.iter().find(|o| {
-        o.value.trim().eq_ignore_ascii_case(trimmed) || o.label.trim().eq_ignore_ascii_case(trimmed)
-    }) {
-        return Some(opt.value.clone());
-    }
-    None
+fn form_action_error(action: &str, handle: &str, reason: &str) -> SahasraError {
+    SahasraError::ProtocolError(format!("{action} on handle `{handle}` failed: {reason}"))
 }
 
-fn match_select_option(options: &[SelectOption], input: &str) -> String {
-    find_select_option(options, input).unwrap_or_else(|| input.to_owned())
+fn find_select_option(options: &[SelectOption], input: &str) -> Option<usize> {
+    let trimmed = input.trim();
+    let enabled = || {
+        options
+            .iter()
+            .enumerate()
+            .filter(|(_, option)| !option.disabled)
+    };
+    enabled()
+        .find(|(_, option)| option.value == input)
+        .or_else(|| enabled().find(|(_, option)| option.label.trim() == trimmed))
+        .or_else(|| {
+            enabled().find(|(_, option)| {
+                option.value.trim().eq_ignore_ascii_case(trimmed)
+                    || option.label.trim().eq_ignore_ascii_case(trimmed)
+            })
+        })
+        .map(|(idx, _)| idx)
 }
 
 fn apply_storage_eval(
@@ -2616,14 +3025,27 @@ fn origin_of(url: &str) -> String {
 }
 
 fn strip_fragment(url: &str) -> &str {
-    url.split_once('#').map_or(url, |(before, _)| before)
+    split_fragment(url).0
 }
 
-fn strip_query_and_fragment(url: &str) -> &str {
-    let no_frag = strip_fragment(url);
-    no_frag
-        .split_once('?')
-        .map_or(no_frag, |(before, _)| before)
+fn split_fragment(url: &str) -> (&str, &str) {
+    url.find('#').map_or((url, ""), |pos| url.split_at(pos))
+}
+
+fn resolve_document_url(base: &str, reference: &str) -> SahasraResult<String> {
+    // HTML URL attributes may contain spaces and UTF-8. Keep the existing URL
+    // validation and policy checks on the resolved request URL.
+    let mut encoded = String::with_capacity(reference.len());
+    for byte in reference.trim().bytes() {
+        match byte {
+            b'\t' | b'\n' | b'\r' => {}
+            0..=b' ' | 127..=255 | b'"' | b'<' | b'>' | b'`' => {
+                let _ = write!(encoded, "%{byte:02X}");
+            }
+            _ => encoded.push(char::from(byte)),
+        }
+    }
+    resolve_url(base, &encoded)
 }
 
 fn resolve_url(base: &str, reference: &str) -> SahasraResult<String> {
@@ -2693,11 +3115,10 @@ fn resolve_url(base: &str, reference: &str) -> SahasraResult<String> {
 }
 
 fn remove_dot_segments(path: &str) -> String {
-    let trailing_slash = path.ends_with('/') || path.ends_with("/.") || path.ends_with("/..");
     let mut stack: Vec<&str> = Vec::new();
-    for seg in path.split('/') {
+    for seg in path.strip_prefix('/').unwrap_or(path).split('/') {
         match seg {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 stack.pop();
             }
@@ -2712,7 +3133,7 @@ fn remove_dot_segments(path: &str) -> String {
         out.push('/');
         out.push_str(seg);
     }
-    if trailing_slash {
+    if path.ends_with("/.") || path.ends_with("/..") {
         out.push('/');
     }
     out
@@ -2838,12 +3259,19 @@ fn form_urlencoded_encode(pairs: &[(String, String)]) -> String {
 }
 
 fn encode_form_component(input: &str, out: &mut String) {
-    for b in input.bytes() {
+    let mut bytes = input.bytes().peekable();
+    while let Some(b) = bytes.next() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'*' => {
                 out.push(char::from(b));
             }
             b' ' => out.push('+'),
+            b'\r' | b'\n' => {
+                if b == b'\r' && bytes.peek() == Some(&b'\n') {
+                    bytes.next();
+                }
+                out.push_str("%0D%0A");
+            }
             other => {
                 let _ = write!(out, "%{other:02X}");
             }
@@ -3268,30 +3696,94 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
 
 #[derive(Debug, Clone)]
 struct SelectOption {
+    dom_idx: usize,
     value: String,
     label: String,
+    disabled: bool,
+    initially_selected: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
+struct SelectState {
+    options: Vec<SelectOption>,
+    selected: Vec<usize>,
+    defaults: Vec<usize>,
+    multiple: bool,
+    placeholder: Option<usize>,
+}
+
+impl SelectState {
+    fn value(&self) -> String {
+        self.selected
+            .first()
+            .map_or_else(String::new, |&index| self.options[index].value.clone())
+    }
+
+    fn choose(&mut self, index: usize, toggle: bool) {
+        if self.multiple && toggle {
+            match self.selected.binary_search(&index) {
+                Ok(pos) => {
+                    self.selected.remove(pos);
+                }
+                Err(pos) => self.selected.insert(pos, index),
+            }
+        } else {
+            self.selected.clear();
+            self.selected.push(index);
+        }
+    }
+}
+
+#[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent control attributes and edit state.
 struct InteractiveElementMeta {
     dom_id: i64,
+    document_id: i64,
+    dom_idx: usize,
     tag: String,
     input_type: Option<String>,
     name_attr: Option<String>,
     href: Option<String>,
     form_id: Option<usize>,
     disabled: bool,
+    readonly: bool,
+    inert_or_aria_disabled: bool,
+    aria_readonly: bool,
+    in_datalist: bool,
+    constraints: FormConstraints,
     initial_value: Option<String>,
+    value: Option<String>,
+    user_edited: bool,
     checked_value: String,
     submit_value: Option<String>,
-    options: Vec<SelectOption>,
+    select: Option<SelectState>,
+    file_input: Option<FileInputState>,
     parent_select_dom_id: Option<i64>,
-    option_value: Option<String>,
+    submit_action: Option<String>,
+    submit_method: Option<String>,
+    submit_enctype: Option<String>,
+    submit_no_validate: bool,
+}
+
+#[derive(Debug)]
+struct FileInputState {
+    multiple: bool,
+    directory: bool,
+    selected: Vec<UploadFile>,
 }
 
 impl InteractiveElementMeta {
+    fn ensure_actionable(&self) -> SahasraResult<()> {
+        if self.disabled || self.inert_or_aria_disabled || self.in_datalist {
+            return Err(SahasraError::TargetNotActionable(
+                "native control is disabled or inert".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn is_file_input(&self) -> bool {
-        self.tag == "input" && self.input_type.as_deref() == Some("file")
+        self.file_input.is_some()
     }
 
     fn is_checkbox(&self) -> bool {
@@ -3321,27 +3813,224 @@ impl InteractiveElementMeta {
             || (self.tag == "input"
                 && matches!(
                     self.input_type.as_deref(),
-                    Some("submit" | "button" | "reset")
+                    Some("submit" | "button" | "reset" | "image")
                 ))
+    }
+
+    fn can_submit_implicitly(&self) -> bool {
+        self.tag == "input"
+            && matches!(
+                self.input_type.as_deref(),
+                Some(
+                    "text"
+                        | "search"
+                        | "url"
+                        | "tel"
+                        | "email"
+                        | "password"
+                        | "date"
+                        | "month"
+                        | "week"
+                        | "time"
+                        | "datetime-local"
+                        | "number"
+                )
+            )
+    }
+
+    fn is_barred_from_validation(&self) -> bool {
+        self.disabled
+            || self.in_datalist
+            || self.is_button_like()
+            || self.input_type.as_deref() == Some("hidden")
+            || (self.readonly && matches!(self.tag.as_str(), "input" | "textarea"))
+    }
+
+    fn validation_error(&self, reason: &str) -> SahasraError {
+        let target = self.name_attr.as_deref().filter(|name| !name.is_empty());
+        // Field values may contain credentials. Identify the control without
+        // including its current value in the error.
+        SahasraError::ProtocolError(match target {
+            Some(name) => format!("Native HTTP Eco form validation failed for {name:?}: {reason}"),
+            None => format!(
+                "Native HTTP Eco form validation failed for unnamed {}: {reason}",
+                self.tag
+            ),
+        })
+    }
+
+    fn validate_value(&self) -> SahasraResult<()> {
+        let constraints = &self.constraints;
+        let value = self.value.as_deref().unwrap_or_default();
+        let kind = self.input_type.as_deref().unwrap_or_default();
+        let fail = |reason| Err(self.validation_error(reason));
+
+        if let Some(select) = &self.select {
+            if constraints.required
+                && (select.selected.is_empty()
+                    || select.selected.first() == select.placeholder.as_ref()
+                        && select.selected.len() == 1)
+            {
+                return fail("required select has no selection");
+            }
+            return Ok(());
+        }
+        if self.is_checkbox() {
+            return if constraints.required && value != "true" {
+                fail("required checkbox is unchecked")
+            } else {
+                Ok(())
+            };
+        }
+        if let Some(input) = &self.file_input {
+            return if constraints.required && input.selected.is_empty() {
+                fail("required file selection is missing")
+            } else {
+                Ok(())
+            };
+        }
+        if matches!(kind, "range" | "color") {
+            return if self.name_attr.as_ref().is_some_and(|name| !name.is_empty()) {
+                fail("range and color form values are unsupported")
+            } else {
+                Ok(())
+            };
+        }
+        if value.is_empty() {
+            return if constraints.required {
+                fail("required value is missing")
+            } else {
+                Ok(())
+            };
+        }
+
+        if constraints.pattern {
+            return fail("HTML pattern validation is unsupported");
+        }
+        if self.user_edited
+            && (constraints.min_length.is_some() || constraints.max_length.is_some())
+        {
+            let length = value.encode_utf16().count();
+            if constraints.min_length.is_some_and(|min| length < min) {
+                return fail("value is shorter than minlength");
+            }
+            if constraints.max_length.is_some_and(|max| length > max) {
+                return fail("value is longer than maxlength");
+            }
+        }
+        if let Some(number) = &constraints.number {
+            return number
+                .validate(value, self.initial_value.as_deref())
+                .map_err(|reason| self.validation_error(reason));
+        }
+        match kind {
+            "email" if !valid_form_email(value, constraints.multiple_email) => {
+                fail("invalid email address")
+            }
+            "url" => validate_form_url(value).map_err(|reason| self.validation_error(reason)),
+            "date" | "month" | "week" | "time" | "datetime-local" => {
+                fail("date and time input validation is unsupported")
+            }
+            _ => Ok(()),
+        }
     }
 }
 
-#[derive(Debug, Clone)]
-enum FormEntry {
-    Hidden { name: String, value: String },
-    Control(i64),
+#[derive(Debug)]
+struct FormConstraints {
+    required: bool,
+    pattern: bool,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    multiple_email: bool,
+    number: Option<NumberConstraints>,
+}
+
+impl FormConstraints {
+    fn from_node(node: &DomNode, input_type: Option<&str>) -> Self {
+        let text = matches!(
+            input_type,
+            Some("text" | "search" | "tel" | "url" | "email" | "password")
+        );
+        let length = |attr| {
+            (text || node.tag == "textarea")
+                .then(|| node.attr(attr).and_then(parse_html_nonnegative_integer))
+                .flatten()
+        };
+        Self {
+            required: node.has_attr("required"),
+            pattern: text && node.has_attr("pattern"),
+            min_length: length("minlength"),
+            max_length: length("maxlength"),
+            multiple_email: input_type == Some("email") && node.has_attr("multiple"),
+            number: (input_type == Some("number")).then(|| NumberConstraints {
+                min: node.attr("min").map(ToOwned::to_owned),
+                max: node.attr("max").map(ToOwned::to_owned),
+                step: node.attr("step").map(ToOwned::to_owned),
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NumberConstraints {
+    min: Option<String>,
+    max: Option<String>,
+    step: Option<String>,
+}
+
+impl NumberConstraints {
+    fn validate(&self, value: &str, initial_value: Option<&str>) -> Result<(), &'static str> {
+        const UNSUPPORTED: &str = "number values and bounds must use plain decimals with up to six fractional digits and magnitude at most 10^9";
+        if !has_form_number_syntax(value) {
+            return Err("invalid number");
+        }
+        let value = scaled_form_number(value).ok_or(UNSUPPORTED)?;
+        let parse = |value: &str| scaled_form_number(value).ok_or(UNSUPPORTED);
+        let min = self.min.as_deref().map(parse).transpose()?;
+        let max = self.max.as_deref().map(parse).transpose()?;
+        if min.is_some_and(|min| value < min) {
+            return Err("number is below min");
+        }
+        if max.is_some_and(|max| value > max) {
+            return Err("number is above max");
+        }
+        if self
+            .step
+            .as_deref()
+            .is_some_and(|step| step.eq_ignore_ascii_case("any"))
+        {
+            return Ok(());
+        }
+        let step = self.step.as_deref().map_or(Ok(FORM_NUMBER_SCALE), parse)?;
+        if step <= 0 {
+            return Err("nonpositive number step is unsupported");
+        }
+        let base = match (min, initial_value.filter(|value| !value.is_empty())) {
+            (Some(min), _) => min,
+            (None, Some(initial)) => parse(initial)?,
+            (None, None) => 0,
+        };
+        if (value - base) % step != 0 {
+            return Err("number does not match step");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
 struct FormMeta {
     action: String,
     method: String,
-    entries: Vec<FormEntry>,
+    enctype: String,
+    no_validate: bool,
+    entries: Vec<i64>,
 }
 
 #[derive(Debug)]
 struct ParsedDocument {
     title: String,
+    base_href: Option<String>,
     nodes: Vec<RawAxNode>,
     iframe_frames: Vec<ParsedSrcdocFrame>,
     dom_nodes: Vec<DomNode>,
@@ -3363,6 +4052,8 @@ struct DomNode {
     children: Vec<DomChild>,
     parent: Option<usize>,
     hidden: bool,
+    disabled: bool,
+    disabled_by_fieldset: bool,
     form_id: Option<usize>,
 }
 
@@ -3377,8 +4068,8 @@ impl DomNode {
 }
 
 fn parse_html_document(html: &str) -> ParsedDocument {
-    let mut next_dom_id = 1i64;
-    let mut parsed = parse_html_document_core(html, &mut next_dom_id, true);
+    let mut next_dom_id = TOP_DOCUMENT_ID;
+    let mut parsed = parse_html_document_core(html, &mut next_dom_id);
     let mut next_form_id = parsed
         .forms
         .keys()
@@ -3397,81 +4088,88 @@ fn parse_html_document(html: &str) -> ParsedDocument {
     parsed
 }
 
-fn parse_html_document_core(html: &str, next_dom_id: &mut i64, keep_forms: bool) -> ParsedDocument {
-    let (title, dom_nodes, forms_raw, form_id_by_html_id) = build_dom_tree(html);
+fn parse_html_document_core(html: &str, next_dom_id: &mut i64) -> ParsedDocument {
+    let (title, dom_nodes, mut forms) = build_dom_tree(html);
+    let base_href = dom_nodes.iter().find_map(|node| {
+        (node.tag == "base")
+            .then(|| node.attr("href"))
+            .flatten()
+            .map(ToOwned::to_owned)
+    });
     let label_for_map = collect_label_for_map(&dom_nodes);
 
     let mut ax_nodes = Vec::new();
-    let mut elements = HashMap::new();
-    let mut forms = if keep_forms {
-        forms_raw
-    } else {
-        HashMap::new()
-    };
+    let mut elements: HashMap<i64, InteractiveElementMeta> = HashMap::new();
     let mut select_dom_ids: HashMap<usize, i64> = HashMap::new();
     let mut dom_to_ax_idx: HashMap<usize, usize> = HashMap::new();
+    let mut form_id_by_html_id = HashMap::new();
+    for node in &dom_nodes {
+        if let Some(id) = node.attr("id").filter(|id| !id.is_empty()) {
+            let form_id = if node.tag == "form" {
+                node.form_id
+            } else {
+                None
+            };
+            form_id_by_html_id.entry(id).or_insert(form_id);
+        }
+    }
+    let document_id = *next_dom_id;
+    let mut checked_radios = HashMap::new();
 
-    for idx in 1..dom_nodes.len() {
-        let node = &dom_nodes[idx];
-        let resolved_form_id = if keep_forms {
-            node.attr("form")
-                .and_then(|fid| form_id_by_html_id.get(fid).copied())
-                .or(node.form_id)
-        } else {
-            None
+    for (idx, node) in dom_nodes.iter().enumerate().skip(1) {
+        let form_id = match node.attr("form") {
+            Some(fid) => form_id_by_html_id.get(fid).copied().flatten(),
+            None => node.form_id,
         };
-
-        if node.tag == "input" && input_type_of(node).eq_ignore_ascii_case("hidden") {
-            if let Some(fid) = resolved_form_id
-                && let Some(form) = forms.get_mut(&fid)
-            {
-                let field_name = node.attr("name").unwrap_or_default().to_owned();
-                let field_val = node.attr("value").unwrap_or_default().to_owned();
-                form.entries.push(FormEntry::Hidden {
-                    name: field_name,
-                    value: field_val,
-                });
-            }
+        let id = *next_dom_id;
+        let meta =
+            build_interactive_meta(idx, &dom_nodes, &select_dom_ids, form_id, id, document_id);
+        let ax = extract_ax_for_dom_node(idx, &dom_nodes, &label_for_map, id, meta.as_ref());
+        if ax.is_none() && meta.is_none() {
             continue;
         }
-
-        let Some(extracted) = extract_ax_for_dom_node(
-            idx,
-            &dom_nodes,
-            &label_for_map,
-            &select_dom_ids,
-            resolved_form_id,
-            *next_dom_id,
-        ) else {
-            continue;
-        };
-
-        let assigned_id = *next_dom_id;
         *next_dom_id = next_dom_id.saturating_add(1);
-
         if node.tag == "select" {
-            select_dom_ids.insert(idx, assigned_id);
+            select_dom_ids.insert(idx, id);
         }
 
-        if let Some(meta) = extracted.meta {
-            if let Some(fid) = meta.form_id
-                && meta.tag != "option"
+        if let Some(ax) = ax {
+            dom_to_ax_idx.insert(idx, ax_nodes.len());
+            ax_nodes.push(ax);
+        }
+        if let Some(meta) = meta {
+            if meta.is_radio()
+                && meta.value.as_deref() == Some("true")
+                && let Some(name) = node.attr("name").filter(|name| !name.is_empty())
+                && let Some((previous_id, previous_ax)) =
+                    checked_radios.insert((form_id, name), (id, dom_to_ax_idx.get(&idx).copied()))
+            {
+                if let Some(previous) = elements.get_mut(&previous_id) {
+                    previous.initial_value = Some("false".to_owned());
+                    previous.value.clone_from(&previous.initial_value);
+                }
+                if let Some(i) = previous_ax {
+                    ax_nodes[i].value = Some("false".to_owned());
+                }
+            }
+            if let Some(fid) = form_id
+                && matches!(
+                    meta.tag.as_str(),
+                    "input" | "button" | "textarea" | "select"
+                )
                 && let Some(form) = forms.get_mut(&fid)
             {
-                form.entries.push(FormEntry::Control(assigned_id));
+                form.entries.push(id);
             }
-            elements.insert(assigned_id, meta);
+            elements.insert(id, meta);
         }
-
-        let ax_idx = ax_nodes.len();
-        dom_to_ax_idx.insert(idx, ax_idx);
-        ax_nodes.push(extracted.ax);
     }
 
     hide_unnamed_static_prose_tables(&dom_nodes, &dom_to_ax_idx, &mut ax_nodes);
 
     ParsedDocument {
         title,
+        base_href,
         nodes: ax_nodes,
         iframe_frames: Vec::new(),
         dom_nodes,
@@ -3505,7 +4203,7 @@ fn extract_srcdoc_iframe_frames(
         if frames.len() >= MAX_IFRAMES_PER_SNAPSHOT {
             break;
         }
-        let mut sub = parse_html_document_core(&srcdoc_html, next_dom_id, true);
+        let mut sub = parse_html_document_core(&srcdoc_html, next_dom_id);
 
         let mut form_id_remap: HashMap<usize, usize> = HashMap::with_capacity(sub.forms.len());
         let mut sorted_form_ids: Vec<usize> = sub.forms.keys().copied().collect();
@@ -3726,6 +4424,61 @@ fn parse_selector_chain(branch: &str) -> Option<Vec<SelectorSegment<'_>>> {
         return None;
     }
     Some(segments)
+}
+
+fn check_static_selector(
+    dom_nodes: &[DomNode],
+    selector: &str,
+    state: sahasra_core::SelectorState,
+) -> SahasraResult<()> {
+    use sahasra_core::SelectorState;
+    match state {
+        SelectorState::Attached => {
+            if find_dom_node_by_selector(dom_nodes, selector).is_some() {
+                return Ok(());
+            }
+        }
+        SelectorState::Detached => {
+            // Never turn unsupported CSS into a successful negative match.
+            let supported = split_selector_list(selector).iter().all(|branch| {
+                parse_selector_chain(branch).is_some_and(|chain| {
+                    chain
+                        .iter()
+                        .all(|part| simple_static_compound(part.compound))
+                })
+            });
+            if !supported {
+                return Err(SahasraError::ProtocolError(
+                    "Native HTTP detached waits only support tag, ID and class selectors with descendant and child combinators".to_owned(),
+                ));
+            }
+            if find_dom_node_by_selector(dom_nodes, selector).is_none() {
+                return Ok(());
+            }
+        }
+        SelectorState::Visible | SelectorState::Hidden => {
+            return Err(SahasraError::ProtocolError(
+                "Visible and hidden selector waits require a rendering engine. Use Full Chromium"
+                    .to_owned(),
+            ));
+        }
+    }
+    Err(SahasraError::ProtocolError(format!(
+        "WaitForSelector condition unmet in NativeHttpEcoDriver: selector `{selector}` must be {state:?}"
+    )))
+}
+
+fn simple_static_compound(compound: &str) -> bool {
+    let mut parts = compound.split(['#', '.']);
+    let tag = parts.next().unwrap_or_default();
+    (tag.is_empty() || tag == "*" || simple_css_name(tag)) && parts.all(simple_css_name)
+}
+
+fn simple_css_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 fn find_dom_node_by_selector(dom_nodes: &[DomNode], selector: &str) -> Option<usize> {
@@ -3962,17 +4715,12 @@ fn is_interactive_ax_role(role: &str) -> bool {
     )
 }
 
-struct ExtractedNode {
-    ax: RawAxNode,
-    meta: Option<InteractiveElementMeta>,
-}
-
 struct DomBuilder {
     nodes: Vec<DomNode>,
     open_stack: Vec<usize>,
     title: String,
     forms: HashMap<usize, FormMeta>,
-    form_id_by_html_id: HashMap<String, usize>,
+    fieldsets_with_first_legend: HashSet<usize>,
     next_form_id: usize,
 }
 
@@ -3985,12 +4733,14 @@ impl DomBuilder {
                 children: Vec::new(),
                 parent: None,
                 hidden: false,
+                disabled: false,
+                disabled_by_fieldset: false,
                 form_id: None,
             }],
             open_stack: vec![0],
             title: String::new(),
             forms: HashMap::new(),
-            form_id_by_html_id: HashMap::new(),
+            fieldsets_with_first_legend: HashSet::new(),
             next_form_id: 1,
         }
     }
@@ -4018,24 +4768,37 @@ impl DomBuilder {
         let parent_form = self.nodes[parent_idx].form_id;
         let closed_dialog = tag == "dialog" && !attrs.contains_key("open");
         let self_hidden = parent_hidden || is_element_hidden(&attrs) || closed_dialog;
+        let parent = &self.nodes[parent_idx];
+        let mut disabled_by_fieldset = parent.disabled_by_fieldset;
+        if parent.tag == "fieldset" && parent.has_attr("disabled") {
+            let first_legend =
+                tag == "legend" && self.fieldsets_with_first_legend.insert(parent_idx);
+            disabled_by_fieldset |= !first_legend;
+        }
+        let disabled = match tag.as_str() {
+            "button" | "input" | "textarea" | "select" | "fieldset" => {
+                attrs.contains_key("disabled") || disabled_by_fieldset
+            }
+            "option" | "optgroup" => {
+                attrs.contains_key("disabled")
+                    || (matches!(parent.tag.as_str(), "select" | "optgroup") && parent.disabled)
+            }
+            _ => false,
+        };
 
         let current_form = if tag == "form" {
             let fid = self.next_form_id;
             self.next_form_id += 1;
             let action = attrs.get("action").cloned().unwrap_or_default();
-            let method = attrs
-                .get("method")
-                .map_or_else(|| "get".to_owned(), |m| m.trim().to_ascii_lowercase());
-            if let Some(html_id) = attrs.get("id")
-                && !html_id.is_empty()
-            {
-                self.form_id_by_html_id.insert(html_id.clone(), fid);
-            }
+            let method = attrs.get("method").cloned().unwrap_or_default();
+            let enctype = attrs.get("enctype").cloned().unwrap_or_default();
             self.forms.insert(
                 fid,
                 FormMeta {
                     action,
                     method,
+                    enctype,
+                    no_validate: attrs.contains_key("novalidate"),
                     entries: Vec::new(),
                 },
             );
@@ -4051,7 +4814,8 @@ impl DomBuilder {
         if is_textarea && !self_closing {
             let (raw_val, after_ta) = scan_rcdata_until_close(html, pos, "textarea");
             next_pos = after_ta;
-            let decoded = decode_html_entities(&raw_val);
+            let decoded = decode_html_entities(&normalize_line_breaks(&raw_val));
+            let decoded = normalize_line_breaks(decoded.strip_prefix('\n').unwrap_or(&decoded));
             if !decoded.is_empty() {
                 children.push(DomChild::Text(decoded));
             }
@@ -4064,6 +4828,8 @@ impl DomBuilder {
             children,
             parent: Some(parent_idx),
             hidden: self_hidden,
+            disabled,
+            disabled_by_fieldset,
             form_id: current_form,
         });
         self.nodes[parent_idx]
@@ -4077,14 +4843,7 @@ impl DomBuilder {
     }
 }
 
-fn build_dom_tree(
-    html: &str,
-) -> (
-    String,
-    Vec<DomNode>,
-    HashMap<usize, FormMeta>,
-    HashMap<String, usize>,
-) {
+fn build_dom_tree(html: &str) -> (String, Vec<DomNode>, HashMap<usize, FormMeta>) {
     let mut builder = DomBuilder::new();
     let bytes = html.as_bytes();
     let len = bytes.len();
@@ -4146,12 +4905,7 @@ fn build_dom_tree(
         pos = builder.push_element(html, pos, tag, attrs, self_closing);
     }
 
-    (
-        builder.title,
-        builder.nodes,
-        builder.forms,
-        builder.form_id_by_html_id,
-    )
+    (builder.title, builder.nodes, builder.forms)
 }
 
 fn try_skip_comment_or_declaration(html: &str, pos: usize) -> Option<usize> {
@@ -4372,7 +5126,7 @@ fn pop_to_matching_tag(open_stack: &mut Vec<usize>, nodes: &[DomNode], tag: &str
 
 fn auto_close_implicit_siblings(open_stack: &mut Vec<usize>, nodes: &[DomNode], incoming: &str) {
     let should_close = match incoming {
-        "option" => open_stack
+        "option" | "optgroup" => open_stack
             .last()
             .is_some_and(|&idx| nodes[idx].tag == "option"),
         "li" => open_stack.last().is_some_and(|&idx| nodes[idx].tag == "li"),
@@ -4393,6 +5147,13 @@ fn auto_close_implicit_siblings(open_stack: &mut Vec<usize>, nodes: &[DomNode], 
         {
             open_stack.pop();
         }
+    }
+    if incoming == "optgroup"
+        && open_stack
+            .last()
+            .is_some_and(|&idx| nodes[idx].tag == "optgroup")
+    {
+        open_stack.pop();
     }
 }
 
@@ -4496,11 +5257,13 @@ fn extract_ax_for_dom_node(
     idx: usize,
     nodes: &[DomNode],
     label_for_map: &HashMap<String, String>,
-    select_dom_ids: &HashMap<usize, i64>,
-    resolved_form_id: Option<usize>,
     assigned_dom_id: i64,
-) -> Option<ExtractedNode> {
+    meta: Option<&InteractiveElementMeta>,
+) -> Option<RawAxNode> {
     let node = &nodes[idx];
+    if node.tag == "input" && input_type_of(node).eq_ignore_ascii_case("hidden") {
+        return None;
+    }
     let explicit_role = node
         .attr("role")
         .map(|r| r.trim().to_ascii_lowercase())
@@ -4509,7 +5272,6 @@ fn extract_ax_for_dom_node(
     let tabindex = node
         .attr("tabindex")
         .and_then(|t| t.trim().parse::<i32>().ok());
-    let disabled = node.has_attr("disabled");
 
     let (role, default_focusable) =
         determine_role_and_focusable(node, explicit_role.as_deref(), tabindex)?;
@@ -4523,7 +5285,7 @@ fn extract_ax_for_dom_node(
         return None;
     }
 
-    let focusable = if disabled {
+    let focusable = if node.disabled {
         false
     } else if let Some(ti) = tabindex {
         ti >= 0
@@ -4532,8 +5294,6 @@ fn extract_ax_for_dom_node(
     };
 
     let name = compute_accessible_name(idx, nodes, label_for_map, &role);
-    let (value, options, parent_select_dom_id, option_value) =
-        compute_value_and_select_meta(idx, nodes, select_dom_ids);
 
     // Decorative <img> without accessible name
     if node.tag == "img" && explicit_role.is_none() && name.is_empty() {
@@ -4542,29 +5302,16 @@ fn extract_ax_for_dom_node(
 
     let hidden = node.hidden || is_collapsed_select_option(nodes, idx);
 
-    let ax = RawAxNode {
+    Some(RawAxNode {
         role,
         name,
-        value: value.clone(),
+        value: meta.and_then(|meta| meta.value.clone()),
         focusable,
         hidden,
         ignored: false,
         backend_dom_node_id: Some(assigned_dom_id),
         bounds: None,
-    };
-
-    let meta = build_interactive_meta(
-        node,
-        assigned_dom_id,
-        resolved_form_id,
-        disabled,
-        value,
-        options,
-        parent_select_dom_id,
-        option_value,
-    );
-
-    Some(ExtractedNode { ax, meta })
+    })
 }
 
 fn determine_role_and_focusable(
@@ -4639,7 +5386,7 @@ fn input_type_of(node: &DomNode) -> &str {
 
 fn map_input_role(input_type: &str) -> &'static str {
     match input_type.to_ascii_lowercase().as_str() {
-        "submit" | "button" | "reset" | "file" => "button",
+        "submit" | "button" | "reset" | "file" | "image" => "button",
         "checkbox" => "checkbox",
         "radio" => "radio",
         "search" => "searchbox",
@@ -4780,87 +5527,253 @@ fn find_table_caption(nodes: &[DomNode], table_idx: usize) -> Option<String> {
     None
 }
 
-fn compute_value_and_select_meta(
-    idx: usize,
-    nodes: &[DomNode],
-    select_dom_ids: &HashMap<usize, i64>,
-) -> (
-    Option<String>,
-    Vec<SelectOption>,
-    Option<i64>,
-    Option<String>,
-) {
-    let node = &nodes[idx];
-    match node.tag.as_str() {
-        "input" => {
-            let itype = input_type_of(node).to_ascii_lowercase();
-            let val = match itype.as_str() {
-                "submit" | "button" | "reset" => None,
-                "checkbox" | "radio" => Some(
-                    if node.has_attr("checked") {
-                        "true"
-                    } else {
-                        "false"
-                    }
-                    .to_owned(),
-                ),
-                _ => Some(node.attr("value").unwrap_or_default().to_owned()),
-            };
-            (val, Vec::new(), None, None)
-        }
-        "textarea" => {
-            let text = collect_raw_text(nodes, idx);
-            (Some(text), Vec::new(), None, None)
-        }
-        "select" => {
-            let (selected_val, options) = collect_select_options(nodes, idx);
-            (Some(selected_val), options, None, None)
-        }
-        "option" => {
-            let label = collect_visible_text(nodes, idx, false);
-            let explicit_val = node.attr("value").map(ToOwned::to_owned);
-            let opt_val = explicit_val.clone().unwrap_or(label);
-            let parent_sel = find_ancestor_select_dom_id(nodes, idx, select_dom_ids);
-            (explicit_val, Vec::new(), parent_sel, Some(opt_val))
-        }
-        _ => (None, Vec::new(), None, None),
+fn normalized_input_type(node: &DomNode) -> String {
+    let value = input_type_of(node).to_ascii_lowercase();
+    match value.as_str() {
+        "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "date" | "month"
+        | "week" | "time" | "datetime-local" | "number" | "range" | "color" | "checkbox"
+        | "radio" | "file" | "submit" | "image" | "reset" | "button" => value,
+        _ => "text".to_owned(),
     }
 }
 
-fn collect_select_options(nodes: &[DomNode], select_idx: usize) -> (String, Vec<SelectOption>) {
-    let mut options = Vec::new();
-    let mut selected: Option<String> = None;
-    collect_select_options_rec(nodes, select_idx, &mut options, &mut selected);
-    let active = selected
-        .or_else(|| options.first().map(|o| o.value.clone()))
-        .unwrap_or_default();
-    (active, options)
+fn normalize_line_breaks(value: &str) -> String {
+    value.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn collect_select_options_rec(
-    nodes: &[DomNode],
-    elem_idx: usize,
-    options: &mut Vec<SelectOption>,
-    selected: &mut Option<String>,
-) {
-    for child in &nodes[elem_idx].children {
-        let DomChild::Element(child_idx) = child else {
-            continue;
-        };
-        let child_node = &nodes[*child_idx];
-        if child_node.tag == "option" {
-            let label = collect_visible_text(nodes, *child_idx, false);
-            let value = child_node
+fn crlf(value: &str) -> String {
+    normalize_line_breaks(value).replace('\n', "\r\n")
+}
+
+fn sanitize_input_value(input_type: &str, multiple_email: bool, value: &str) -> String {
+    match input_type {
+        "text" | "search" | "tel" | "password" => value.replace(['\r', '\n'], ""),
+        "email" if multiple_email => value
+            .replace(['\r', '\n'], "")
+            .split(',')
+            .map(str::trim_ascii)
+            .collect::<Vec<_>>()
+            .join(","),
+        "url" | "email" => value.replace(['\r', '\n'], "").trim_ascii().to_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+fn parse_html_nonnegative_integer(value: &str) -> Option<usize> {
+    let value = value.trim_ascii_start();
+    let digits = value
+        .strip_prefix('+')
+        .unwrap_or(value)
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    (!digits.is_empty()).then(|| digits.parse().unwrap_or(usize::MAX))
+}
+
+fn is_ascii_domain_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_form_email(value: &str, multiple: bool) -> bool {
+    (multiple || !value.contains(','))
+        && value.split(',').all(|address| {
+            address.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && local
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+                    && domain.split('.').all(is_ascii_domain_label)
+            })
+        })
+}
+
+fn validate_form_url(value: &str) -> Result<(), &'static str> {
+    const UNSUPPORTED: &str = "URL validation supports ordinary ASCII HTTP and HTTPS URLs";
+    const INVALID: &str = "invalid absolute URL";
+    let (scheme, _) = value.split_once(':').ok_or(INVALID)?;
+    if !is_valid_scheme(scheme) {
+        return Err(INVALID);
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UNSUPPORTED);
+    }
+    if !value.is_ascii() {
+        return Err(UNSUPPORTED);
+    }
+    if value
+        .bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && !b"!$&'()*+,-./:;=?@_~%#[]".contains(&b))
+        || value.match_indices('%').any(|(at, _)| {
+            !value
+                .as_bytes()
+                .get(at + 1..at + 3)
+                .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return Err(INVALID);
+    }
+    let url = value.parse::<Uri>().map_err(|_| INVALID)?;
+    let authority = url.authority().ok_or(INVALID)?.as_str();
+    if authority.contains(['@', '%']) {
+        return Err(UNSUPPORTED);
+    }
+    let host_and_port = authority
+        .rsplit_once(']')
+        .map_or(authority, |(_, tail)| tail);
+    if host_and_port
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(INVALID);
+    }
+    let parsed = parse_url(value).ok_or(INVALID)?;
+    if authority.starts_with('[') {
+        parsed
+            .host
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| INVALID)?;
+    } else {
+        let host = parsed.host.strip_suffix('.').unwrap_or(&parsed.host);
+        let last = host.rsplit('.').next().unwrap_or_default();
+        if last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            // WHATWG numeric host parsing also accepts short, octal and hex IPs.
+            // Restrict the supported subset to canonical dotted IPv4.
+            parsed
+                .host
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| UNSUPPORTED)?;
+        } else if !host.split('.').all(is_ascii_domain_label) {
+            return Err(UNSUPPORTED);
+        }
+    }
+    Ok(())
+}
+
+fn has_form_number_syntax(value: &str) -> bool {
+    let mantissa = value.split(['e', 'E']).next().unwrap_or_default();
+    !value.starts_with('+')
+        && !mantissa.ends_with('.')
+        && value.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+const FORM_NUMBER_SCALE: i64 = 1_000_000;
+
+fn scaled_form_number(value: &str) -> Option<i64> {
+    if !has_form_number_syntax(value) || value.contains(['e', 'E']) {
+        return None;
+    }
+    let absolute = value.strip_prefix('-').unwrap_or(value);
+    let (whole, fraction) = absolute.split_once('.').unwrap_or((absolute, ""));
+    let whole: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let places = u32::try_from(fraction.len()).ok()?;
+    let multiplier = 10_i64.pow(6_u32.checked_sub(places)?);
+    let fraction: i64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().ok()?
+    };
+    let scaled = whole
+        .checked_mul(FORM_NUMBER_SCALE)?
+        .checked_add(fraction * multiplier)?;
+    (scaled <= 1_000_000_000 * FORM_NUMBER_SCALE).then_some(if value.starts_with('-') {
+        -scaled
+    } else {
+        scaled
+    })
+}
+
+fn collect_select_state(nodes: &[DomNode], select_idx: usize) -> SelectState {
+    let select = &nodes[select_idx];
+    let multiple = select.has_attr("multiple");
+    let display_size = select
+        .attr("size")
+        .and_then(parse_html_nonnegative_integer)
+        .filter(|size| *size > 0)
+        .unwrap_or(if multiple { 4 } else { 1 });
+    let options = element_children(select)
+        .flat_map(|idx| {
+            let direct = (nodes[idx].tag == "option").then_some(idx).into_iter();
+            let grouped = (nodes[idx].tag == "optgroup")
+                .then(|| element_children(&nodes[idx]))
+                .into_iter()
+                .flatten()
+                .filter(|&i| nodes[i].tag == "option");
+            direct.chain(grouped)
+        })
+        .map(|idx| {
+            let node = &nodes[idx];
+            let label = collect_raw_text(nodes, idx)
+                .split_ascii_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            let value = node
                 .attr("value")
                 .map_or_else(|| label.clone(), ToOwned::to_owned);
-            if child_node.has_attr("selected") {
-                *selected = Some(value.clone());
+            SelectOption {
+                dom_idx: idx,
+                value,
+                label: node
+                    .attr("label")
+                    .filter(|s| !s.is_empty())
+                    .map_or(label, ToOwned::to_owned),
+                disabled: node.disabled,
+                initially_selected: node.has_attr("selected"),
             }
-            options.push(SelectOption { value, label });
-        } else if child_node.tag == "optgroup" {
-            collect_select_options_rec(nodes, *child_idx, options, selected);
-        }
+        })
+        .collect::<Vec<_>>();
+
+    let mut selected = options
+        .iter()
+        .enumerate()
+        .filter(|(_, option)| option.initially_selected)
+        .map(|(idx, _)| idx);
+    let defaults = if multiple {
+        selected.collect()
+    } else {
+        selected
+            .next_back()
+            .or_else(|| {
+                if display_size > 1 {
+                    None
+                } else {
+                    options.iter().position(|option| !option.disabled)
+                }
+            })
+            .into_iter()
+            .collect::<Vec<_>>()
+    };
+    let placeholder = (display_size == 1
+        && options.first().is_some_and(|option| {
+            option.value.is_empty() && nodes[option.dom_idx].parent == Some(select_idx)
+        }))
+    .then_some(0);
+    SelectState {
+        options,
+        selected: defaults.clone(),
+        defaults,
+        multiple,
+        placeholder,
     }
+}
+
+fn element_children(node: &DomNode) -> impl Iterator<Item = usize> + '_ {
+    node.children.iter().filter_map(|child| match child {
+        DomChild::Element(idx) => Some(*idx),
+        DomChild::Text(_) => None,
+    })
 }
 
 fn find_ancestor_select_dom_id(
@@ -4900,40 +5813,84 @@ fn is_collapsed_select_option(nodes: &[DomNode], elem_idx: usize) -> bool {
     false
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_interactive_meta(
-    node: &DomNode,
-    dom_id: i64,
+    idx: usize,
+    nodes: &[DomNode],
+    select_dom_ids: &HashMap<usize, i64>,
     form_id: Option<usize>,
-    disabled: bool,
-    initial_value: Option<String>,
-    options: Vec<SelectOption>,
-    parent_select_dom_id: Option<i64>,
-    option_value: Option<String>,
+    dom_id: i64,
+    document_id: i64,
 ) -> Option<InteractiveElementMeta> {
-    let is_interactive_tag = matches!(
-        node.tag.as_str(),
-        "a" | "button" | "input" | "textarea" | "select" | "option"
-    );
-    if !is_interactive_tag {
-        return None;
-    }
-
-    let input_type = if node.tag == "input" {
-        Some(input_type_of(node).to_ascii_lowercase())
-    } else if node.tag == "button" {
-        node.attr("type").map(|t| t.trim().to_ascii_lowercase())
-    } else {
-        None
+    let node = &nodes[idx];
+    let mut input_type = None;
+    let mut select = None;
+    let mut parent_select_dom_id = None;
+    let initial_value = match node.tag.as_str() {
+        "a" => None,
+        "button" => {
+            input_type = node.attr("type").map(str::to_ascii_lowercase);
+            None
+        }
+        "input" => {
+            let kind = normalized_input_type(node);
+            let value = match kind.as_str() {
+                "submit" | "button" | "reset" | "image" => None,
+                "checkbox" | "radio" => Some(node.has_attr("checked").to_string()),
+                "file" => Some(String::new()),
+                _ => Some(sanitize_input_value(
+                    &kind,
+                    node.has_attr("multiple"),
+                    node.attr("value")
+                        .filter(|value| kind != "number" || has_form_number_syntax(value))
+                        .unwrap_or_default(),
+                )),
+            };
+            input_type = Some(kind);
+            value
+        }
+        "textarea" => Some(collect_raw_text(nodes, idx)),
+        "select" => {
+            let state = collect_select_state(nodes, idx);
+            let value = state.value();
+            select = Some(state);
+            Some(value)
+        }
+        "option" => {
+            parent_select_dom_id = find_ancestor_select_dom_id(nodes, idx, select_dom_ids);
+            node.attr("value").map(ToOwned::to_owned)
+        }
+        _ => return None,
     };
 
-    let checked_value = node
-        .attr("value")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| "on".to_owned(), ToOwned::to_owned);
-
+    let constraints = FormConstraints::from_node(node, input_type.as_deref());
+    let file_input =
+        (input_type.as_deref() == Some("file") && node.tag == "input").then(|| FileInputState {
+            multiple: node.has_attr("multiple"),
+            directory: node.has_attr("webkitdirectory"),
+            selected: Vec::new(),
+        });
+    let disables_actions = |ancestor: &DomNode| {
+        ancestor.has_attr("inert")
+            || ancestor
+                .attr("aria-disabled")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    };
+    let mut in_datalist = false;
+    let mut inert_or_aria_disabled = disables_actions(node);
+    let mut parent = node.parent;
+    while let Some(parent_idx) = parent {
+        let ancestor = &nodes[parent_idx];
+        in_datalist |= ancestor.tag == "datalist";
+        inert_or_aria_disabled |= disables_actions(ancestor);
+        if in_datalist && inert_or_aria_disabled {
+            break;
+        }
+        parent = ancestor.parent;
+    }
     Some(InteractiveElementMeta {
         dom_id,
+        document_id,
+        dom_idx: idx,
         tag: node.tag.clone(),
         input_type,
         name_attr: node.attr("name").map(ToOwned::to_owned),
@@ -4943,13 +5900,24 @@ fn build_interactive_meta(
             None
         },
         form_id,
-        disabled,
+        disabled: node.disabled,
+        readonly: node.has_attr("readonly"),
+        inert_or_aria_disabled,
+        aria_readonly: node.attr("aria-readonly") == Some("true"),
+        in_datalist,
+        constraints,
+        value: initial_value.clone(),
         initial_value,
-        checked_value,
+        user_edited: false,
+        checked_value: node.attr("value").unwrap_or("on").to_owned(),
         submit_value: node.attr("value").map(ToOwned::to_owned),
-        options,
+        select,
+        file_input,
         parent_select_dom_id,
-        option_value,
+        submit_action: node.attr("formaction").map(ToOwned::to_owned),
+        submit_method: node.attr("formmethod").map(ToOwned::to_owned),
+        submit_enctype: node.attr("formenctype").map(ToOwned::to_owned),
+        submit_no_validate: node.has_attr("formnovalidate"),
     })
 }
 
@@ -5337,7 +6305,7 @@ mod tests {
         let driver = NativeHttpEcoDriver::new();
         assert_eq!(driver.memory_rss_mb(), Some(2));
         let caps = driver.capabilities();
-        assert_eq!(caps.engine, BrowserEngine::Obscura);
+        assert_eq!(caps.engine, BrowserEngine::NativeHttpEco);
         assert!(!caps.supports_js);
         assert!(!caps.supports_screencast);
         assert!(!caps.supports_input_dispatch);

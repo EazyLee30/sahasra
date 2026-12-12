@@ -378,7 +378,7 @@ read_only_all = get_mcp_tool_descriptors(read_only=True, include_extended=True) 
 | `hand_list` | Canonical MCP | **Yes** | `list_hands(...)` |
 | `hand_navigate` | Canonical MCP | No | `navigate(...)` |
 | `hand_snapshot` | Canonical MCP | **Yes** | `snapshot(...)` |
-| `hand_act` | Canonical MCP | No | `act(...)` (normalizes `fill`→`type`, `press`→`key`, `wait`→`wait_ms`) |
+| `hand_act` | Canonical MCP | No | `act(...)` maps `press` to `key` and `wait` to `wait_ms`. `fill` replaces text. |
 | `hand_batch` | Canonical MCP | No | `batch(...)` |
 | `swarm_run` | Canonical MCP | No | `start_swarm_run(...)` |
 | `swarm_status` | Canonical MCP | **Yes** | `get_swarm_run(...)` |

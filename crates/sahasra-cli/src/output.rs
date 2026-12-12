@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use sahasra_core::network_detail::{NetworkBody, NetworkBodyUnavailable, NetworkDetailResponse};
+
 use sahasra_core::{
     ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, ConsoleLogResponse,
     FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse, LicenseStatusResponse,
@@ -182,14 +184,17 @@ pub fn format_hands_table(hands: &[HandSummary]) -> String {
         return "No hands found.".to_owned();
     }
     let mut out = String::from(
-        "ID     NAME             ENCLAVE      ENGINE        STATE        RSS      URL\n",
+        "ID     NAME             ENCLAVE      ENGINE                     STATE        RSS      URL\n",
     );
     for hand in hands {
-        let engine_col = format!("{}/{}", hand.engine_mode, hand.interaction_mode);
+        let engine_col = format!(
+            "{}/{} ({})",
+            hand.engine_mode, hand.interaction_mode, hand.engine
+        );
         let url_col = hand.url.as_deref().unwrap_or("about:blank");
         let _ = writeln!(
             out,
-            "{:<6} {:<16} {:<12} {:<13} {:<12} {:>4} MiB  {}",
+            "{:<6} {:<16} {:<12} {:<26} {:<12} {:>4} MiB  {}",
             hand.hand_id, hand.name, hand.enclave, engine_col, hand.state, hand.rss_mb, url_col
         );
     }
@@ -237,6 +242,9 @@ pub fn format_resume_response(resp: &ResumeHandResponse) -> String {
         resp.cookies_restored,
         resp.local_storage_restored,
     );
+    if let Some(engine) = resp.engine {
+        let _ = write!(out, "\n  engine      : {engine}");
+    }
     if let Some(note) = resp.human_note.as_deref().filter(|n| !n.is_empty()) {
         let _ = write!(out, "\n  note        : {note}");
     }
@@ -395,6 +403,64 @@ pub fn format_network_logs(resp: &NetworkLogResponse) -> String {
     out
 }
 
+pub fn format_network_detail(resp: &NetworkDetailResponse) -> String {
+    let entry = &resp.entry;
+    let status = entry
+        .status
+        .map_or_else(|| "-".to_owned(), |code| code.to_string());
+    let mut out = format!(
+        "Network request {} on {}\n{} {} {}",
+        entry.request_id, resp.hand_id, status, entry.method, entry.url
+    );
+    if let Some(mime_type) = &entry.mime_type {
+        let _ = write!(out, "\nMIME type {mime_type}");
+    }
+    if let Some(duration_ms) = entry.duration_ms {
+        let _ = write!(out, "\nDuration {duration_ms}ms");
+    }
+    for (label, headers) in [
+        ("Request headers", &resp.request_headers),
+        ("Response headers", &resp.response_headers),
+    ] {
+        if !headers.is_empty() {
+            let _ = write!(out, "\n{label}");
+            for (name, value) in headers {
+                let _ = write!(out, "\n  {name}: {value}");
+            }
+        }
+    }
+    match &resp.body {
+        NetworkBody::NotRequested => out.push_str("\nResponse body not requested"),
+        NetworkBody::Unavailable { reason } => {
+            let description = match reason {
+                NetworkBodyUnavailable::CaptureIncomplete => "request is still in progress",
+                NetworkBodyUnavailable::RequestFailed => "request failed",
+                NetworkBodyUnavailable::UnsupportedResponse => {
+                    "response is missing or is not supported text"
+                }
+                NetworkBodyUnavailable::TooLarge => "response exceeded the capture limit",
+                NetworkBodyUnavailable::NotRetained => "browser did not retain the response",
+            };
+            let _ = write!(out, "\nResponse body unavailable ({description})");
+        }
+        NetworkBody::Text { text, truncated } => {
+            out.push_str(if *truncated {
+                "\nResponse body (truncated)\n"
+            } else {
+                "\nResponse body\n"
+            });
+            for ch in text.chars() {
+                if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    out.extend(ch.escape_default());
+                } else {
+                    out.push(ch);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Formats a [`ScreenshotResponse`] for `sahasra hand screenshot` / `sahasra screenshot`.
 pub fn format_screenshot_response(resp: &ScreenshotResponse, out_path: Option<&Path>) -> String {
     if let Some(path) = out_path {
@@ -512,6 +578,9 @@ pub fn format_migrate_response(resp: &MigrateHandResponse) -> String {
     );
     if let Some(engine) = &resp.target_engine {
         let _ = write!(out, "\n  engine       : {engine}");
+    }
+    if let Some(from_engine) = resp.from_engine {
+        let _ = write!(out, "\n  from_engine  : {from_engine}");
     }
     let _ = write!(
         out,
@@ -1793,7 +1862,10 @@ mod tests {
             hand_id: "h1".to_owned(),
             from_mode: Some(EngineMode::Full),
             to_mode: EngineMode::Eco,
+            from_engine: Some(BrowserEngine::Chromium),
+            to_engine: Some(BrowserEngine::Obscura),
             target_engine: Some("obscura".to_owned()),
+            url_preserved: None,
             migrated_cookies: 7,
             migrated_storage_keys: 3,
             warnings: vec!["canvas state cleared".to_owned()],
@@ -1802,6 +1874,7 @@ mod tests {
         let rendered_mig = format_migrate_response(&migrate);
         assert!(rendered_mig.contains("migrated hand h1 (full -> eco)"));
         assert!(rendered_mig.contains("engine       : obscura"));
+        assert!(rendered_mig.contains("from_engine  : chromium"));
         assert!(rendered_mig.contains("cookies      : 7"));
         assert!(rendered_mig.contains("storage_keys : 3"));
         assert!(rendered_mig.contains("canvas state cleared"));
@@ -2265,6 +2338,7 @@ mod tests {
             clock_offset_ms: Some(-25),
             probe_rtt_ms: Some(14),
             trigger_dispatch_latency_ms: Some(6),
+            trigger_dispatch_latency_us: None,
             checkout_url: Some("https://shop.example/pay/ord-77".to_owned()),
             order_id: Some("ord-77".to_owned()),
             persisted: Some(true),

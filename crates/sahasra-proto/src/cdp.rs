@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
@@ -15,17 +15,19 @@ use http_body_util::{BodyExt, Empty};
 use hyper::body::Bytes;
 use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
     NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
     SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse,
+    SnapshotResponse, sha256_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
-use tokio::sync::{Mutex, broadcast, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, OnceCell, broadcast, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
+use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, warn};
 
 use crate::axtree::{
@@ -33,10 +35,17 @@ use crate::axtree::{
     canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids,
     parse_cdp_ax_tree_scoped,
 };
+use crate::browser_dialogs::BrowserDialogs;
 use crate::driver::{
-    BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    BrowserDriver, CookieRecord, DriverCapabilities, KeyEventKind, KeyInputEvent, META_KEY_MASK,
+    MouseButton, NavigationResult, NetworkBodyAccess, PointerEventKind, PointerInputEvent,
+    ScreencastConfig, ScreencastFrameData, StorageSnapshot, parse_key_action,
 };
+
+mod drag;
+mod network_detail;
+
+use network_detail::{NetworkDetailStore, network_buffer_options};
 
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -163,6 +172,115 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
   return { ok: true, value: this.value };
 }"#;
 
+// Prepare or inspect the resolved DOM object. CDP input performs the edits so
+// Chromium and page listeners see native events.
+const FORM_ACTION_JS: &str = r#"function(action, arg) {
+    const fail = error => ({error});
+    const blocked = reason => ({blocked: reason});
+    if (!this.isConnected || this.nodeType !== 1)
+        return fail("STALE_ELEMENT_REF: target is not a connected element");
+    const doc = this.ownerDocument;
+    const root = this.getRootNode();
+    const editable = this.isContentEditable && !this.parentElement?.isContentEditable;
+    const emptyEditable = () => !this.firstChild ||
+        (this.childNodes.length === 1 && this.firstChild.nodeName === "BR");
+    const value = () => editable ? (emptyEditable() ? "" : this.innerText) : this.value;
+    if (action === "value") return {value: value()};
+    if (action === "checked") return {value: this.checked};
+
+    if (this.matches(":disabled") || this.closest('button:disabled, [inert], [aria-disabled="true" i]'))
+        return blocked("target is disabled or inert");
+    if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
+        return blocked("target is not visible");
+
+    if (action === "check" || action === "uncheck") {
+        if (this.localName !== "input" ||
+            (this.type !== "checkbox" && !(action === "check" && this.type === "radio")))
+            return fail(action === "check" ? "expected a native checkbox or radio button" : "expected a native checkbox");
+        return {value: this.checked};
+    }
+    if (action === "pointer" || action === "frame_point") {
+        const [x, y] = arg;
+        let hit = doc.elementFromPoint(x, y);
+        while (hit) {
+            const shadow = hit.shadowRoot || (root.host === hit ? root : null);
+            const inner = shadow?.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        if (action === "frame_point") {
+            if (hit !== this || !["frame", "iframe"].includes(this.localName))
+                return blocked("target frame does not receive pointer events at the element's center");
+            const rect = this.getBoundingClientRect();
+            const css = doc.defaultView.getComputedStyle(this);
+            return {value: [
+                x - rect.left - parseFloat(css.borderLeftWidth) - parseFloat(css.paddingLeft),
+                y - rect.top - parseFloat(css.borderTopWidth) - parseFloat(css.paddingTop)
+            ]};
+        }
+        for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            if (el === this) return {value: true};
+        }
+        return blocked("target does not receive pointer events at its center");
+    }
+
+    if (action === "edit") {
+        const singleLine = this.localName === "input" &&
+            ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
+        if (!editable && !singleLine && this.localName !== "textarea")
+            return fail("expected a text input, textarea or contenteditable host");
+        if (this.readOnly || this.getAttribute("aria-readonly") === "true")
+            return blocked("target is read-only");
+        if (singleLine && arg.includes("\n"))
+            return fail("single-line text inputs cannot contain line breaks");
+    }
+    this.focus();
+    if (!this.isConnected || root.activeElement !== this)
+        return blocked("target did not receive focus");
+    if (action === "focus" || (editable ? arg === "" && emptyEditable() : value() === arg))
+        return {value: false};
+
+    if (editable) {
+        const range = doc.createRange();
+        range.selectNodeContents(this);
+        const selection = root.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        this.select();
+    }
+    if (!this.isConnected || root.activeElement !== this)
+        return blocked("target lost focus during selection");
+    return {value: true};
+}"#;
+
+enum FormAction<'a> {
+    Fill(&'a str),
+    Clear,
+    SetChecked(bool),
+    Focus,
+    DoubleClick,
+}
+
+impl FormAction<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Fill(_) => "fill",
+            Self::Clear => "clear",
+            Self::SetChecked(true) => "check",
+            Self::SetChecked(false) => "uncheck",
+            Self::Focus => "focus",
+            Self::DoubleClick => "double_click",
+        }
+    }
+}
+
+struct FormActionTarget {
+    backend_id: i64,
+    session_id: Option<String>,
+    remote_object: String,
+}
+
 /// Unsolicited CDP protocol event broadcast by [`CdpClient`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CdpEvent {
@@ -176,25 +294,91 @@ pub struct CdpEvent {
 type PendingMap = HashMap<u64, oneshot::Sender<SahasraResult<Value>>>;
 type DevToolsSinkSlot = Arc<StdMutex<Option<Arc<StdMutex<DevToolsLogStore>>>>>;
 
-#[derive(Debug, Default)]
+/// Unregister responses even when a caller stops waiting because a dialog opened.
+struct PendingCalls<'a> {
+    pending: &'a StdMutex<PendingMap>,
+    ids: &'a [u64],
+}
+
+impl Drop for PendingCalls<'_> {
+    fn drop(&mut self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in self.ids {
+            pending.remove(id);
+        }
+    }
+}
+
+#[derive(Default)]
 struct DevToolsLogStore {
     console: VecDeque<ConsoleEntry>,
     total_console_captured: usize,
     network: VecDeque<NetworkEntry>,
     total_network_captured: usize,
+    network_detail: NetworkDetailStore,
     pending_network_starts: HashMap<String, (Option<f64>, Instant)>,
+    hidden_download_urls: VecDeque<[u8; 32]>,
+    hidden_download_requests: VecDeque<String>,
 }
 
 impl DevToolsLogStore {
-    fn record_event(&mut self, method: &str, params: &Value) {
+    fn hide_download_url(&mut self, url: &str) {
+        let digest = sha256_bytes(url.as_bytes());
+        self.hidden_download_urls.retain(|value| *value != digest);
+        if self.hidden_download_urls.len() >= 32 {
+            self.hidden_download_urls.pop_front();
+        }
+        self.hidden_download_urls.push_back(digest);
+        self.network.retain(|entry| entry.url != url);
+    }
+
+    fn is_hidden_download_event(&mut self, params: &Value) -> bool {
+        let Some(id) = params["requestId"].as_str() else {
+            return false;
+        };
+        if self
+            .hidden_download_requests
+            .iter()
+            .any(|known| known == id)
+        {
+            return true;
+        }
+        if self.hidden_download_urls.is_empty()
+            || ![
+                &params["request"],
+                &params["response"],
+                &params["redirectResponse"],
+            ]
+            .into_iter()
+            .filter_map(|payload| payload["url"].as_str())
+            .any(|url| {
+                self.hidden_download_urls
+                    .contains(&sha256_bytes(url.as_bytes()))
+            })
+        {
+            return false;
+        }
+        if self.hidden_download_requests.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            self.hidden_download_requests.pop_front();
+        }
+        self.hidden_download_requests.push_back(id.to_owned());
+        self.network.retain(|entry| entry.request_id != id);
+        self.pending_network_starts.remove(id);
+        true
+    }
+
+    fn record_event(&mut self, method: &str, params: &Value, is_root_target: bool) {
         match method {
             "Runtime.consoleAPICalled" => self.record_console_api(params),
             "Runtime.exceptionThrown" => self.record_exception_thrown(params),
-            "Network.requestWillBeSent" => self.record_request_will_be_sent(params),
+            "Network.requestWillBeSent" => self.record_request_will_be_sent(params, is_root_target),
             "Network.responseReceived" => self.record_response_received(params),
             "Network.loadingFailed" => self.record_loading_failed(params),
             "Network.loadingFinished" => self.record_loading_finished(params),
             _ => {}
+        }
+        if is_root_target && method != "Network.requestWillBeSent" {
+            self.network_detail.update(method, params);
         }
     }
 
@@ -307,7 +491,7 @@ impl DevToolsLogStore {
         });
     }
 
-    fn record_request_will_be_sent(&mut self, params: &Value) {
+    fn record_request_will_be_sent(&mut self, params: &Value, is_root_target: bool) {
         let Some(request_id) = params
             .get("requestId")
             .and_then(Value::as_str)
@@ -384,6 +568,9 @@ impl DevToolsLogStore {
             error_text: None,
             timestamp_ms,
         });
+        if is_root_target && let Some(entry) = self.network.back() {
+            self.network_detail.request(params, entry);
+        }
     }
 
     fn record_response_received(&mut self, params: &Value) {
@@ -553,6 +740,7 @@ impl DevToolsLogStore {
         if query.clear {
             self.network.clear();
             self.pending_network_starts.clear();
+            self.network_detail.clear();
             self.total_network_captured = 0;
         }
         NetworkLogResponse {
@@ -569,9 +757,10 @@ pub struct CdpClient {
     default_timeout: Duration,
     next_id: AtomicU64,
     outbound_tx: mpsc::Sender<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    pending: Arc<StdMutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
     devtools_sink: DevToolsSinkSlot,
+    pub(crate) dialogs: Arc<BrowserDialogs>,
     closed: Arc<AtomicBool>,
     shutdown_tx: watch::Sender<bool>,
     io_handle: Mutex<Option<JoinHandle<()>>>,
@@ -614,9 +803,10 @@ impl CdpClient {
             })?;
 
         let (outbound_tx, outbound_rx) = mpsc::channel::<String>(OUTBOUND_CHANNEL_CAPACITY);
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(StdMutex::new(HashMap::new()));
         let (events_tx, _) = broadcast::channel::<CdpEvent>(EVENT_BROADCAST_CAPACITY);
         let devtools_sink: DevToolsSinkSlot = Arc::new(StdMutex::new(None));
+        let dialogs = Arc::new(BrowserDialogs::default());
         let closed = Arc::new(AtomicBool::new(false));
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
@@ -626,6 +816,7 @@ impl CdpClient {
             Arc::clone(&pending),
             events_tx.clone(),
             Arc::clone(&devtools_sink),
+            Arc::clone(&dialogs),
             Arc::clone(&closed),
             shutdown_rx,
         ));
@@ -638,6 +829,7 @@ impl CdpClient {
             pending,
             events_tx,
             devtools_sink,
+            dialogs,
             closed,
             shutdown_tx,
             io_handle: Mutex::new(Some(io_handle)),
@@ -707,6 +899,25 @@ impl CdpClient {
         params: Value,
         timeout: Duration,
     ) -> SahasraResult<Value> {
+        self.while_no_dialog(self.call_uninterrupted(session_id, method, params, timeout))
+            .await
+    }
+
+    /// Stops waiting for a page operation if a JavaScript dialog needs a response.
+    pub async fn while_no_dialog<T>(
+        &self,
+        operation: impl std::future::Future<Output = SahasraResult<T>>,
+    ) -> SahasraResult<T> {
+        self.dialogs.interrupt(operation).await
+    }
+
+    pub(crate) async fn call_uninterrupted(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> SahasraResult<Value> {
         if self.is_closed() {
             return Err(SahasraError::ProtocolError(format!(
                 "CDP client is closed (cannot call `{method}`)"
@@ -716,7 +927,7 @@ impl CdpClient {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP client closed before dispatching `{method}`"
@@ -724,6 +935,10 @@ impl CdpClient {
             }
             guard.insert(id, tx);
         }
+        let _cleanup = PendingCalls {
+            pending: &self.pending,
+            ids: &[id],
+        };
 
         let mut req_obj = Map::new();
         req_obj.insert("id".to_owned(), json!(id));
@@ -738,7 +953,6 @@ impl CdpClient {
         })?;
 
         if let Err(err) = self.outbound_tx.send(payload).await {
-            self.pending.lock().await.remove(&id);
             return Err(SahasraError::ProtocolError(format!(
                 "CDP transport closed while sending `{method}`: {err}"
             )));
@@ -749,13 +963,10 @@ impl CdpClient {
             Ok(Err(_)) => Err(SahasraError::ProtocolError(format!(
                 "CDP response channel dropped for `{method}`"
             ))),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(SahasraError::ProtocolError(format!(
-                    "CDP method `{method}` timed out after {}ms",
-                    timeout.as_millis()
-                )))
-            }
+            Err(_) => Err(SahasraError::ProtocolError(format!(
+                "CDP method `{method}` timed out after {}ms",
+                timeout.as_millis()
+            ))),
         }
     }
 
@@ -786,7 +997,7 @@ impl CdpClient {
 
         let mut results = Vec::with_capacity(calls.len());
         for chunk in calls.chunks(PIPELINE_CHUNK_SIZE) {
-            self.send_pipelined_chunk(chunk, timeout, &mut results)
+            self.while_no_dialog(self.send_pipelined_chunk(chunk, timeout, &mut results))
                 .await?;
         }
         Ok(results)
@@ -799,7 +1010,7 @@ impl CdpClient {
         results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         let mut prepared: Vec<(u64, &str, String)> = Vec::with_capacity(chunk.len());
-        let mut receivers: Vec<(u64, &str, oneshot::Receiver<SahasraResult<Value>>)> =
+        let mut receivers: Vec<(&str, oneshot::Receiver<SahasraResult<Value>>)> =
             Vec::with_capacity(chunk.len());
 
         for (method, params) in chunk {
@@ -817,8 +1028,9 @@ impl CdpClient {
             prepared.push((id, *method, payload));
         }
 
+        let ids: Vec<_> = prepared.iter().map(|(id, _, _)| *id).collect();
         {
-            let mut guard = self.pending.lock().await;
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
             if self.is_closed() {
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP client closed before dispatching `{}`",
@@ -828,16 +1040,16 @@ impl CdpClient {
             for (id, method, _) in &prepared {
                 let (tx, rx) = oneshot::channel();
                 guard.insert(*id, tx);
-                receivers.push((*id, *method, rx));
+                receivers.push((*method, rx));
             }
         }
+        let _cleanup = PendingCalls {
+            pending: &self.pending,
+            ids: &ids,
+        };
 
         for (_, method, payload) in prepared {
             if let Err(err) = self.outbound_tx.send(payload).await {
-                let mut guard = self.pending.lock().await;
-                for (pending_id, _, _) in &receivers {
-                    guard.remove(pending_id);
-                }
                 return Err(SahasraError::ProtocolError(format!(
                     "CDP transport closed while sending `{method}`: {err}"
                 )));
@@ -846,19 +1058,13 @@ impl CdpClient {
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut first_err: Option<SahasraError> = None;
-        let mut receivers_iter = receivers.into_iter();
-        while let Some((id, method, rx)) = receivers_iter.next() {
+        for (method, rx) in receivers {
             let outcome = match tokio::time::timeout_at(deadline, rx).await {
                 Ok(Ok(res)) => res,
                 Ok(Err(_)) => Err(SahasraError::ProtocolError(format!(
                     "CDP response channel dropped for `{method}`"
                 ))),
                 Err(_) => {
-                    let mut guard = self.pending.lock().await;
-                    guard.remove(&id);
-                    for (rem_id, _, _) in receivers_iter {
-                        guard.remove(&rem_id);
-                    }
                     return Err(SahasraError::ProtocolError(format!(
                         "CDP method `{method}` timed out after {}ms",
                         timeout.as_millis()
@@ -900,24 +1106,29 @@ impl CdpClient {
                 handle.abort();
             }
         }
-        fail_all_pending(&self.pending, "CDP client closed").await;
+        self.dialogs.clear();
+        fail_all_pending(&self.pending, "CDP client closed");
         Ok(())
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_cdp_io_loop(
     ws_stream: tokio_tungstenite::WebSocketStream<
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     mut outbound_rx: mpsc::Receiver<String>,
-    pending: Arc<Mutex<PendingMap>>,
+    pending: Arc<StdMutex<PendingMap>>,
     events_tx: broadcast::Sender<CdpEvent>,
     devtools_sink: DevToolsSinkSlot,
+    dialogs: Arc<BrowserDialogs>,
     closed: Arc<AtomicBool>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let (mut ws_sink, mut ws_reader) = ws_stream.split();
     let mut exit_reason = "CDP WebSocket connection closed".to_owned();
+    // Tungstenite's trace output includes raw incoming messages and response bodies.
+    let wire_dispatch = tracing::Dispatch::none();
 
     loop {
         tokio::select! {
@@ -940,10 +1151,10 @@ async fn run_cdp_io_loop(
                     break;
                 }
             }
-            incoming = ws_reader.next() => {
+            incoming = ws_reader.next().with_subscriber(wire_dispatch.clone()) => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
-                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink).await;
+                        handle_cdp_text_frame(text.as_str(), &pending, &events_tx, &devtools_sink, &dialogs);
                     }
                     Some(Ok(Message::Ping(data))) => {
                         let _ = ws_sink.send(Message::Pong(data)).await;
@@ -963,7 +1174,8 @@ async fn run_cdp_io_loop(
     }
 
     closed.store(true, Ordering::SeqCst);
-    fail_all_pending(&pending, &exit_reason).await;
+    dialogs.clear();
+    fail_all_pending(&pending, &exit_reason);
 }
 
 async fn flush_outbound_batch<S>(
@@ -995,14 +1207,16 @@ fn is_devtools_log_method(method: &str) -> bool {
             | "Network.responseReceived"
             | "Network.loadingFailed"
             | "Network.loadingFinished"
+            | "Network.dataReceived"
     )
 }
 
-async fn handle_cdp_text_frame(
+fn handle_cdp_text_frame(
     text: &str,
-    pending: &Arc<Mutex<PendingMap>>,
+    pending: &StdMutex<PendingMap>,
     events_tx: &broadcast::Sender<CdpEvent>,
     devtools_sink: &DevToolsSinkSlot,
+    dialogs: &BrowserDialogs,
 ) {
     let parsed: Value = match serde_json::from_str(text) {
         Ok(val) => val,
@@ -1013,7 +1227,10 @@ async fn handle_cdp_text_frame(
     };
 
     if let Some(id) = parsed.get("id").and_then(Value::as_u64) {
-        let sender = pending.lock().await.remove(&id);
+        let sender = pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&id);
         if let Some(tx) = sender {
             let outcome = if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
                 let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
@@ -1047,20 +1264,29 @@ async fn handle_cdp_text_frame(
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
         };
-        if is_devtools_log_method(method) {
+        if dialogs.consume(&event) {
+            return;
+        }
+        if is_devtools_log_method(method) || method.starts_with("Network.") {
             let store = devtools_sink.lock().ok().and_then(|g| g.clone());
             if let Some(store) = store
                 && let Ok(mut guard) = store.lock()
             {
-                guard.record_event(method, &event.params);
+                // Omit the controlled request and its headers from both DevTools logs and
+                // subscriptions, including the script recorder. The download gate uses a
+                // separate CDP connection and still receives the exact URL.
+                if method.starts_with("Network.") && guard.is_hidden_download_event(&event.params) {
+                    return;
+                }
+                guard.record_event(method, &event.params, event.session_id.is_none());
             }
         }
         let _ = events_tx.send(event);
     }
 }
 
-async fn fail_all_pending(pending: &Arc<Mutex<PendingMap>>, reason: &str) {
-    let mut guard = pending.lock().await;
+fn fail_all_pending(pending: &StdMutex<PendingMap>, reason: &str) {
+    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
     for (_, tx) in guard.drain() {
         let _ = tx.send(Err(SahasraError::ProtocolError(reason.to_owned())));
     }
@@ -1204,6 +1430,8 @@ pub struct ChromiumCdpDriver {
     last_url: Mutex<String>,
     last_title: Mutex<String>,
     screencast: Mutex<Option<ScreencastSession>>,
+    keyboard_input: Arc<Mutex<()>>,
+    browser_is_macos: OnceCell<bool>,
     insert_text_supported: AtomicBool,
     closed: AtomicBool,
 }
@@ -1253,6 +1481,9 @@ impl ChromiumCdpDriver {
     /// Wraps an already-connected [`CdpClient`] with custom [`DriverCapabilities`]
     /// (useful for Phase 5 CDP-compatible Eco engines).
     pub fn with_capabilities(client: CdpClient, capabilities: DriverCapabilities) -> Self {
+        if capabilities.engine == sahasra_core::BrowserEngine::Chromium {
+            client.dialogs.enable();
+        }
         let devtools_logs = Arc::new(StdMutex::new(DevToolsLogStore::default()));
         client.attach_devtools_store(Arc::clone(&devtools_logs));
         Self {
@@ -1266,6 +1497,8 @@ impl ChromiumCdpDriver {
             last_url: Mutex::new("about:blank".to_owned()),
             last_title: Mutex::new(String::new()),
             screencast: Mutex::new(None),
+            keyboard_input: Arc::new(Mutex::new(())),
+            browser_is_macos: OnceCell::new(),
             insert_text_supported: AtomicBool::new(true),
             closed: AtomicBool::new(false),
         }
@@ -1274,6 +1507,17 @@ impl ChromiumCdpDriver {
     /// Exposes the underlying [`CdpClient`] for advanced CDP calls or event subscriptions.
     pub fn client(&self) -> &CdpClient {
         &self.client
+    }
+
+    /// Excludes an authorized attachment URL and its request events from browser diagnostics.
+    pub fn hide_controlled_download_url(&self, url: &str) -> SahasraResult<()> {
+        self.devtools_logs
+            .lock()
+            .map_err(|_| {
+                SahasraError::Internal("could not protect download diagnostics".to_owned())
+            })?
+            .hide_download_url(url);
+        Ok(())
     }
 
     /// Invalidates all cached snapshot handles across tracked hands.
@@ -1289,13 +1533,22 @@ impl ChromiumCdpDriver {
         self.oopif_frame_indices.lock().await.clear();
     }
 
+    /// Continues the Hand's handle and revision sequences on a fresh page driver.
+    /// The caller must serialize page operations and retire `previous` after this call.
+    pub async fn inherit_snapshot_sequence(&self, previous: &Self) {
+        let mut destination = self.snapshots.lock().await;
+        let mut snapshots = std::mem::take(&mut *previous.snapshots.lock().await);
+        snapshots.invalidate_for_target_change();
+        *destination = snapshots;
+    }
+
     async fn enable_core_domains(&self) {
         let (page, dom, accessibility, runtime, network) = tokio::join!(
             self.client.call("Page.enable", json!({})),
             self.client.call("DOM.enable", json!({})),
             self.client.call("Accessibility.enable", json!({})),
             self.client.call("Runtime.enable", json!({})),
-            self.client.call("Network.enable", json!({})),
+            self.enable_network_capture(),
         );
         for (method, res) in [
             ("Page.enable", page),
@@ -1307,6 +1560,17 @@ impl ChromiumCdpDriver {
             if let Err(err) = res {
                 debug!("optional CDP domain `{method}` unavailable: {err}");
             }
+        }
+    }
+
+    async fn enable_network_capture(&self) -> SahasraResult<Value> {
+        match self
+            .client
+            .call("Network.enable", network_buffer_options())
+            .await
+        {
+            Ok(value) => Ok(value),
+            Err(_) => self.client.call("Network.enable", json!({})).await,
         }
     }
 
@@ -1394,7 +1658,7 @@ impl ChromiumCdpDriver {
         Ok((frame_id, loader_id))
     }
 
-    fn ensure_open(&self) -> SahasraResult<()> {
+    pub(crate) fn ensure_open(&self) -> SahasraResult<()> {
         if self.closed.load(Ordering::SeqCst) || self.client.is_closed() {
             return Err(SahasraError::ProtocolError(
                 "ChromiumCdpDriver is closed".to_owned(),
@@ -2271,6 +2535,330 @@ impl ChromiumCdpDriver {
         Ok(())
     }
 
+    async fn form_action_target(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+    ) -> SahasraResult<FormActionTarget> {
+        let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+        let backend_id = resolved
+            .backend_dom_node_id
+            .ok_or_else(|| SahasraError::ProtocolError("target has no DOM element".to_owned()))?;
+        let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
+        self.resolve_action_target(backend_id, session_id, real_id)
+            .await
+    }
+
+    async fn resolve_action_target(
+        &self,
+        backend_id: i64,
+        session_id: Option<String>,
+        real_id: i64,
+    ) -> SahasraResult<FormActionTarget> {
+        let node = self
+            .client
+            .call_in_session(
+                session_id.as_deref(),
+                "DOM.resolveNode",
+                json!({ "backendNodeId": real_id }),
+            )
+            .await
+            .map_err(|err| {
+                if is_stale_dom_node_error(&err) {
+                    SahasraError::ProtocolError(format!("{STALE_ELEMENT_REF_CODE}: {err}"))
+                } else {
+                    err
+                }
+            })?;
+        let object_id = node["object"]["objectId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| SahasraError::ProtocolError("target has no DOM object".to_owned()))?;
+        Ok(FormActionTarget {
+            backend_id,
+            session_id,
+            remote_object: object_id.to_owned(),
+        })
+    }
+
+    async fn call_form_target(
+        &self,
+        target: &FormActionTarget,
+        operation: &str,
+        argument: Value,
+    ) -> SahasraResult<Value> {
+        let result = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": target.remote_object,
+                    "functionDeclaration": FORM_ACTION_JS,
+                    "arguments": [{ "value": operation }, { "value": argument }],
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails").filter(|v| !v.is_null()) {
+            return Err(SahasraError::ProtocolError(
+                extract_eval_exception_message(exception).to_owned(),
+            ));
+        }
+        let outcome = &result["result"]["value"];
+        if let Some(reason) = outcome["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
+        if let Some(reason) = outcome["error"].as_str() {
+            return Err(SahasraError::ProtocolError(reason.to_owned()));
+        }
+        outcome.get("value").cloned().ok_or_else(|| {
+            SahasraError::ProtocolError("target returned no action result".to_owned())
+        })
+    }
+
+    async fn execute_form_action(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: FormAction<'_>,
+    ) -> SahasraResult<()> {
+        if !self.capabilities.supports_input_dispatch || !self.capabilities.supports_js {
+            return Err(SahasraError::ProtocolError(format!(
+                "native form actions are not supported by engine `{}`",
+                self.capabilities.engine
+            )));
+        }
+        let result = async {
+            let target = self.form_action_target(hand_id, handle).await?;
+            let result = self.apply_form_action(handle, &target, &action).await;
+            self.release_action_target(&target).await;
+            result
+        }
+        .await;
+        result.map_err(|err| match err {
+            SahasraError::ProtocolError(reason) => SahasraError::ProtocolError(format!(
+                "{} on handle `{handle}` failed: {reason}",
+                action.name()
+            )),
+            other => other,
+        })
+    }
+
+    async fn apply_form_action(
+        &self,
+        handle: &str,
+        target: &FormActionTarget,
+        action: &FormAction<'_>,
+    ) -> SahasraResult<()> {
+        match action {
+            FormAction::Fill(text) => self.replace_form_text(target, text).await,
+            FormAction::Clear => self.replace_form_text(target, "").await,
+            FormAction::Focus => {
+                self.call_form_target(target, "focus", Value::Null).await?;
+                Ok(())
+            }
+            FormAction::SetChecked(checked) => {
+                let desired = Value::Bool(*checked);
+                let before = self
+                    .call_form_target(target, action.name(), Value::Null)
+                    .await?;
+                if before == desired {
+                    return Ok(());
+                }
+                let (x, y) = self.form_pointer_center(handle, target).await?;
+                if self
+                    .call_form_target(target, action.name(), Value::Null)
+                    .await?
+                    == desired
+                {
+                    return Ok(());
+                }
+                self.dispatch_pointer_batch(&[
+                    PointerInputEvent::down(x, y, MouseButton::Left),
+                    PointerInputEvent::up(x, y, MouseButton::Left),
+                ])
+                .await?;
+                if self
+                    .call_form_target(target, "checked", Value::Null)
+                    .await?
+                    != desired
+                {
+                    return Err(SahasraError::ProtocolError(
+                        "target did not reach the requested checked state".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            FormAction::DoubleClick => {
+                let (x, y) = self.form_pointer_center(handle, target).await?;
+                let down = PointerInputEvent::down(x, y, MouseButton::Left);
+                let up = PointerInputEvent::up(x, y, MouseButton::Left);
+                self.dispatch_pointer_batch(&[
+                    down.clone(),
+                    up.clone(),
+                    PointerInputEvent {
+                        click_count: 2,
+                        ..down
+                    },
+                    PointerInputEvent {
+                        click_count: 2,
+                        ..up
+                    },
+                ])
+                .await
+            }
+        }
+    }
+
+    async fn release_action_target(&self, target: &FormActionTarget) {
+        let _ = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.releaseObject",
+                json!({ "objectId": target.remote_object }),
+            )
+            .await;
+    }
+
+    /// Validate the dispatch point in every document, including cross-origin
+    /// and sandboxed frames where window.frameElement is inaccessible to JS.
+    async fn check_pointer_path(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+    ) -> SahasraResult<()> {
+        let mut local = point;
+        let frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&target.backend_id)
+            .cloned();
+        if let Some(frame) = frame {
+            let chain = self
+                .resolve_iframe_owner_chain(&frame.frame_id)
+                .await
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "cannot verify the target frame's pointer path".to_owned(),
+                    )
+                })?;
+            for (session, owner) in chain {
+                let parent = self.resolve_action_target(owner, session, owner).await?;
+                let result = self
+                    .call_form_target(&parent, "frame_point", json!(local))
+                    .await;
+                self.release_action_target(&parent).await;
+                let offset = result?;
+                local = offset[0].as_f64().zip(offset[1].as_f64()).ok_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "could not resolve a pointer inside the target frame".to_owned(),
+                    )
+                })?;
+            }
+        }
+        if self
+            .call_form_target(target, "pointer", json!(local))
+            .await?
+            != Value::Bool(true)
+        {
+            return Err(SahasraError::ProtocolError(
+                "target failed pointer verification".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A stale handle can be re-resolved once before touching the pointer.
+    /// Never retry a button press, including after a navigation or a timeout.
+    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+        let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::ProtocolError(format!("click on handle `{handle}` has no DOM element"))
+        })?;
+        let (id, center) = match self
+            .get_box_model_center_for_backend_id(handle, backend_id, true)
+            .await
+        {
+            Ok(point) => (backend_id, point),
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let id = self
+                    .try_self_heal_backend_node_id(hand_id, &resolved)
+                    .await?;
+                (
+                    id,
+                    self.get_box_model_center_for_backend_id(handle, id, true)
+                        .await?,
+                )
+            }
+            Err(err) => return Err(err),
+        };
+        let (session_id, real_id) = self.resolve_backend_target(id).await;
+        let target = self.resolve_action_target(id, session_id, real_id).await?;
+        let result = async {
+            self.move_to_action_target(&target, center).await?;
+            let (x, y) = center;
+            self.dispatch_pointer_batch(&[
+                PointerInputEvent::down(x, y, MouseButton::Left),
+                PointerInputEvent::up(x, y, MouseButton::Left),
+            ])
+            .await
+        }
+        .await;
+        self.release_action_target(&target).await;
+        result
+    }
+
+    async fn move_to_action_target(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+    ) -> SahasraResult<()> {
+        self.check_pointer_path(target, point).await?;
+        self.dispatch_pointer_input(PointerInputEvent::move_to(point.0, point.1))
+            .await?;
+        // A hover handler can replace or cover the target before mouse-down.
+        self.check_pointer_path(target, point).await
+    }
+
+    async fn form_pointer_center(
+        &self,
+        handle: &str,
+        target: &FormActionTarget,
+    ) -> SahasraResult<(f64, f64)> {
+        let (x, y) = self
+            .get_box_model_center_for_backend_id(handle, target.backend_id, true)
+            .await?;
+        self.move_to_action_target(target, (x, y)).await?;
+        Ok((x, y))
+    }
+
+    async fn replace_form_text(&self, target: &FormActionTarget, text: &str) -> SahasraResult<()> {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.call_form_target(target, "edit", json!(text)).await? == Value::Bool(false) {
+            return Ok(());
+        }
+        if text.is_empty() {
+            self.dispatch_key_action("Backspace").await?;
+        } else {
+            self.type_text(&text, false).await?;
+        }
+        if self
+            .call_form_target(target, "value", Value::Null)
+            .await?
+            .as_str()
+            != Some(text.as_str())
+        {
+            return Err(SahasraError::ProtocolError(
+                "target did not retain the requested text".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn execute_scroll_action(
         &self,
         hand_id: &HandId,
@@ -2417,11 +3005,16 @@ impl ChromiumCdpDriver {
         }
     }
 
-    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+    async fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+        timeout_ms: u64,
+    ) -> SahasraResult<()> {
         let encoded_sel = serde_json::to_string(selector).map_err(|err| {
             SahasraError::ProtocolError(format!("failed to serialize CSS selector: {err}"))
         })?;
-        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let expr = selector_wait_expression(&encoded_sel, state);
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -2443,7 +3036,7 @@ impl ChromiumCdpDriver {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(SahasraError::ProtocolError(format!(
-                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}` to be {state:?}",
                     timeout.as_millis()
                 )));
             }
@@ -2677,6 +3270,10 @@ impl ChromiumCdpDriver {
             .resolve_handle_for_hand(hand_id, handle, None)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     async fn execute_single_action(
         &self,
         hand_id: &HandId,
@@ -2687,12 +3284,13 @@ impl ChromiumCdpDriver {
             ActKind::Navigate { url } => {
                 self.navigate_raw(url).await?;
             }
-            ActKind::Click { handle } => {
-                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
-                let (x, y) = self
-                    .resolve_element_center(hand_id, &resolved, true)
+            ActKind::Click { handle } => self.execute_click_handle(hand_id, handle).await?,
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } => {
+                self.execute_drag_handle(hand_id, handle, target_handle)
                     .await?;
-                self.click_at(x, y).await?;
             }
             ActKind::Type {
                 handle,
@@ -2703,9 +3301,32 @@ impl ChromiumCdpDriver {
                 self.execute_type_handle(hand_id, &resolved, text, *submit)
                     .await?;
             }
+            ActKind::Fill { handle, text } => {
+                self.execute_form_action(hand_id, handle, FormAction::Fill(text))
+                    .await?;
+            }
+            ActKind::Clear { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::Clear)
+                    .await?;
+            }
+            ActKind::Check { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::SetChecked(true))
+                    .await?;
+            }
+            ActKind::Uncheck { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::SetChecked(false))
+                    .await?;
+            }
+            ActKind::Focus { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::Focus)
+                    .await?;
+            }
+            ActKind::DoubleClick { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::DoubleClick)
+                    .await?;
+            }
             ActKind::Key { key } => {
-                let events = [KeyInputEvent::key_down(key), KeyInputEvent::key_up(key)];
-                self.dispatch_key_batch(&events).await?;
+                self.dispatch_key_action(key).await?;
             }
             ActKind::WaitMs { ms } => {
                 if *ms > 0 {
@@ -2752,9 +3373,11 @@ impl ChromiumCdpDriver {
             }
             ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             } => {
-                self.wait_for_selector(selector, *timeout_ms).await?;
+                self.wait_for_selector(selector, *state, *timeout_ms)
+                    .await?;
             }
             ActKind::Upload { handle, files } => {
                 let canonical_paths = validate_and_canonicalize_upload_files(files)?;
@@ -2785,10 +3408,7 @@ impl ChromiumCdpDriver {
         Ok(())
     }
 
-    async fn dispatch_key_batch(&self, events: &[KeyInputEvent]) -> SahasraResult<()> {
-        if events.is_empty() {
-            return Ok(());
-        }
+    fn ensure_keyboard_input(&self) -> SahasraResult<()> {
         self.ensure_open()?;
         if !self.capabilities.supports_input_dispatch {
             return Err(SahasraError::ProtocolError(format!(
@@ -2796,12 +3416,60 @@ impl ChromiumCdpDriver {
                 self.capabilities.engine
             )));
         }
-        let calls: Vec<(&str, Value)> = events
-            .iter()
-            .map(|ev| ("Input.dispatchKeyEvent", key_event_to_cdp_params(ev)))
-            .collect();
-        self.client.call_pipelined(&calls).await?;
         Ok(())
+    }
+
+    async fn dispatch_key_action(&self, key: &str) -> SahasraResult<()> {
+        let events = parse_key_action(key)?;
+        let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
+        self.ensure_keyboard_input()?;
+        let mut calls = key_event_calls(&events);
+        if let Some(index) = events.iter().position(|event| {
+            event.kind == KeyEventKind::RawKeyDown
+                && event.modifiers == META_KEY_MASK
+                && event.key == "a"
+        }) && self.keyboard_runs_on_macos().await
+        {
+            // macOS normally supplies this editing command through its native key bindings.
+            // CDP dispatches directly to Chromium, so attach it to the actual keydown.
+            calls[index].1["commands"] = json!(["selectAll"]);
+        }
+        let client = Arc::clone(&self.client);
+        // Once dispatch begins, keep the lock until the release events have been sent,
+        // even if the caller drops its action future during a CDP round trip.
+        tokio::spawn(async move {
+            let _guard = guard;
+            let result = client.call_pipelined(&calls).await;
+            if result.is_err() && !client.is_closed() {
+                // The failed burst cannot tell us which releases Chrome applied.
+                let releases: Vec<_> = events
+                    .iter()
+                    .filter(|event| event.kind == KeyEventKind::Up)
+                    .map(key_event_call)
+                    .collect();
+                if let Err(err) = client.call_pipelined(&releases).await {
+                    debug!("CDP key release retry failed: {err}");
+                }
+            }
+            result.map(|_| ())
+        })
+        .await
+        .map_err(|err| SahasraError::Internal(format!("key dispatch task failed: {err}")))?
+    }
+
+    async fn keyboard_runs_on_macos(&self) -> bool {
+        self.browser_is_macos
+            .get_or_try_init(|| async {
+                let version = self.client.call("Browser.getVersion", json!({})).await?;
+                Ok::<_, SahasraError>(
+                    version["userAgent"]
+                        .as_str()
+                        .is_some_and(|agent| agent.contains("(Macintosh;")),
+                )
+            })
+            .await
+            .copied()
+            .unwrap_or(false)
     }
 
     async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
@@ -2814,13 +3482,8 @@ impl ChromiumCdpDriver {
     }
 
     pub(crate) async fn type_text(&self, text: &str, submit: bool) -> SahasraResult<()> {
-        self.ensure_open()?;
-        if !self.capabilities.supports_input_dispatch {
-            return Err(SahasraError::ProtocolError(format!(
-                "keyboard input dispatch is not supported by engine `{}`",
-                self.capabilities.engine
-            )));
-        }
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
 
         if self.insert_text_supported.load(Ordering::Relaxed) {
             let calls = build_insert_text_cdp_calls(text, submit);
@@ -2865,7 +3528,10 @@ impl ChromiumCdpDriver {
             events.push(KeyInputEvent::key_down("Enter"));
             events.push(KeyInputEvent::key_up("Enter"));
         }
-        self.dispatch_key_batch(&events).await
+        self.client
+            .call_pipelined(&key_event_calls(&events))
+            .await?;
+        Ok(())
     }
 }
 
@@ -3211,13 +3877,8 @@ impl BrowserDriver for ChromiumCdpDriver {
     }
 
     async fn dispatch_key_input(&self, event: KeyInputEvent) -> SahasraResult<()> {
-        self.ensure_open()?;
-        if !self.capabilities.supports_input_dispatch {
-            return Err(SahasraError::ProtocolError(format!(
-                "keyboard input dispatch is not supported by engine `{}`",
-                self.capabilities.engine
-            )));
-        }
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
 
         self.client
             .call("Input.dispatchKeyEvent", key_event_to_cdp_params(&event))
@@ -3346,6 +4007,15 @@ impl BrowserDriver for ChromiumCdpDriver {
         Ok(store.query_network(hand_id, query))
     }
 
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.inspect_network_request(hand_id, query, access).await
+    }
+
     async fn capture_pdf(
         &self,
         hand_id: &HandId,
@@ -3444,6 +4114,14 @@ fn key_event_to_cdp_params(event: &KeyInputEvent) -> Value {
     params.insert("modifiers".to_owned(), json!(event.modifiers));
     if let Some(code) = &event.code {
         params.insert("code".to_owned(), json!(code));
+        let location = match code.as_str() {
+            "AltLeft" | "ControlLeft" | "MetaLeft" | "ShiftLeft" => Some(1),
+            "AltRight" | "ControlRight" | "MetaRight" | "ShiftRight" => Some(2),
+            _ => None,
+        };
+        if let Some(location) = location {
+            params.insert("location".to_owned(), json!(location));
+        }
     }
     if let Some(text) = &event.text {
         params.insert("text".to_owned(), json!(text));
@@ -3452,6 +4130,14 @@ fn key_event_to_cdp_params(event: &KeyInputEvent) -> Value {
         params.insert("windowsVirtualKeyCode".to_owned(), json!(vk));
     }
     Value::Object(params)
+}
+
+fn key_event_call(event: &KeyInputEvent) -> (&'static str, Value) {
+    ("Input.dispatchKeyEvent", key_event_to_cdp_params(event))
+}
+
+fn key_event_calls(events: &[KeyInputEvent]) -> Vec<(&'static str, Value)> {
+    events.iter().map(key_event_call).collect()
 }
 
 fn build_insert_text_cdp_calls(text: &str, submit: bool) -> Vec<(&'static str, Value)> {
@@ -3833,6 +4519,31 @@ fn is_cdp_method_unsupported_err(err: &SahasraError) -> bool {
         || lower.contains("method not found")
         || lower.contains("wasn't found")
         || lower.contains("unknown method")
+}
+
+/// The selector is a JSON string literal. Keep the default predicate unchanged for CDP peers.
+pub(crate) fn selector_wait_expression(
+    encoded: &str,
+    state: sahasra_core::SelectorState,
+) -> String {
+    use sahasra_core::SelectorState;
+    match state {
+        SelectorState::Attached => format!("Boolean(document.querySelector({encoded}))"),
+        SelectorState::Detached => format!("!document.querySelector({encoded})"),
+        SelectorState::Visible | SelectorState::Hidden => {
+            // Check every match: a hidden template often precedes the rendered element.
+            let negate = if state == SelectorState::Hidden {
+                "!"
+            } else {
+                ""
+            };
+            format!(
+                "{negate}Array.from(document.querySelectorAll({encoded})).some(el => \
+                 getComputedStyle(el).visibility === 'visible' && \
+                 Array.from(el.getClientRects()).some(r => r.width > 0 && r.height > 0))"
+            )
+        }
+    }
 }
 
 pub(crate) fn is_cdp_selector_syntax_error(err: &SahasraError) -> bool {
@@ -4671,6 +5382,8 @@ mod tests {
         eval_expressions: Vec<String>,
         mouse_events: Vec<Value>,
         key_events: Vec<Value>,
+        fail_shift_release_once: bool,
+        user_agent: &'static str,
         screencast_acks: Vec<i64>,
     }
 
@@ -4751,6 +5464,24 @@ mod tests {
         })
     }
 
+    fn handle_mock_key_event(st: &mut MockCdpServerState, id: u64, params: Value) -> Value {
+        let fail_release = params["type"] == "keyUp"
+            && params["key"] == "Shift"
+            && std::mem::take(&mut st.fail_shift_release_once);
+        if params.get("type").and_then(Value::as_str) == Some("keyDown")
+            && let Some(t) = params.get("text").and_then(Value::as_str)
+            && t != "\r"
+        {
+            st.promo_value.push_str(t);
+        }
+        st.key_events.push(params);
+        if fail_release {
+            json!({ "id": id, "error": { "code": -32000, "message": "Shift release failed" } })
+        } else {
+            json!({ "id": id, "result": {} })
+        }
+    }
+
     fn handle_mock_cdp_method(
         st: &mut MockCdpServerState,
         id: u64,
@@ -4765,6 +5496,7 @@ mod tests {
             | "Accessibility.enable"
             | "Runtime.enable"
             | "Network.enable"
+            | "Runtime.releaseObject"
             | "DOM.focus"
             | "Page.stopScreencast" => json!({ "id": id, "result": {} }),
             "Page.navigate" => {
@@ -4785,7 +5517,13 @@ mod tests {
                 let expr = params["expression"].as_str().unwrap_or_default();
                 handle_mock_cdp_eval(st, id, expr)
             }
+            "Browser.getVersion" => json!({ "id": id, "result": { "userAgent": st.user_agent } }),
             "Accessibility.getFullAXTree" => mock_ax_tree_response(st, id),
+            "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
+                "id": id, "result": { "result": { "value": {"value": true} } }
+            }),
+
             "DOM.getBoxModel" => json!({
                 "id": id,
                 "result": { "model": { "content": [100.0, 200.0, 200.0, 200.0, 200.0, 240.0, 100.0, 240.0] } }
@@ -4801,16 +5539,7 @@ mod tests {
                 st.key_events.push(params);
                 json!({ "id": id, "result": {} })
             }
-            "Input.dispatchKeyEvent" => {
-                if params.get("type").and_then(Value::as_str) == Some("keyDown")
-                    && let Some(t) = params.get("text").and_then(Value::as_str)
-                    && t != "\r"
-                {
-                    st.promo_value.push_str(t);
-                }
-                st.key_events.push(params);
-                json!({ "id": id, "result": {} })
-            }
+            "Input.dispatchKeyEvent" => handle_mock_key_event(st, id, params),
             "Network.getCookies" => json!({ "id": id, "result": { "cookies": st.cookies } }),
             "Network.setCookies" => {
                 if let Some(arr) = params["cookies"].as_array() {
@@ -5867,6 +6596,7 @@ mod tests {
                 }
 
                 if let Some((ref target_method, count)) = expected_burst
+                    && params["type"] != "mouseMoved"
                     && (target_method == &method
                         || target_method
                             .strip_suffix('*')
@@ -5915,6 +6645,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn key_action_supplies_macos_select_all_only_for_meta() {
+        for (user_agent, expected) in [
+            (
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+                json!(["selectAll"]),
+            ),
+            ("Mozilla/5.0 (X11; Linux x86_64)", Value::Null),
+        ] {
+            let state = Arc::new(Mutex::new(MockCdpServerState {
+                user_agent,
+                ..Default::default()
+            }));
+            let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+            let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+
+            driver.dispatch_key_action("Cmd+A").await.unwrap();
+            driver.dispatch_key_action("Ctrl+A").await.unwrap();
+            {
+                let state = state.lock().await;
+                let events = &state.key_events;
+                assert_eq!(events[1]["commands"], expected);
+                assert!(events[2].get("commands").is_none());
+                assert!(events[5].get("commands").is_none());
+                assert_eq!(events[5]["modifiers"], 2);
+            }
+
+            driver.close().await.unwrap();
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn key_action_retries_releases_after_a_cdp_error() {
+        let state = Arc::new(Mutex::new(MockCdpServerState {
+            fail_shift_release_once: true,
+            ..Default::default()
+        }));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+
+        let error = driver.dispatch_key_action("Shift+Tab").await.unwrap_err();
+        assert!(error.to_string().contains("Shift release failed"));
+        driver.dispatch_key_action("x").await.unwrap();
+
+        let st = state.lock().await;
+        let events: Vec<_> = st
+            .key_events
+            .iter()
+            .map(|e| {
+                (
+                    e["type"].as_str().unwrap(),
+                    e["key"].as_str().unwrap(),
+                    e["modifiers"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            events,
+            [
+                ("rawKeyDown", "Shift", 8),
+                ("rawKeyDown", "Tab", 8),
+                ("keyUp", "Tab", 8),
+                ("keyUp", "Shift", 0),
+                ("keyUp", "Tab", 8),
+                ("keyUp", "Shift", 0),
+                ("keyDown", "x", 0),
+                ("keyUp", "x", 0),
+            ]
+        );
+        assert_eq!(st.key_events[0]["location"], 1);
+        assert_eq!(st.key_events[6]["text"], "x");
+        assert!(st.key_events[7].get("text").is_none());
+        drop(st);
+
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn act_pipelines_type_click_and_key_in_fifo_bursts() {
         let state = Arc::new(Mutex::new(MockCdpServerState::default()));
         let (ws_url, server) = spawn_burst_barrier_server(Arc::clone(&state)).await;
@@ -5955,8 +6764,8 @@ mod tests {
             assert_eq!(st.key_events[2]["key"], "Enter");
         }
 
-        // 2. Click pipelines all 3 mouse events (move, down, up) in 1 FIFO burst.
-        arm_burst_barrier(&driver, "Input.dispatchMouseEvent", 3).await;
+        // 2. Recheck after the move, then pipeline mouse-down and mouse-up together.
+        arm_burst_barrier(&driver, "Input.dispatchMouseEvent", 2).await;
         let click_req = ActRequest {
             actions: vec![ActKind::Click {
                 handle: "@h10:e3".to_owned(),
@@ -5964,7 +6773,7 @@ mod tests {
         };
         let click_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &click_req))
             .await
-            .expect("click_at must pipeline mouseMoved/mousePressed/mouseReleased concurrently")
+            .expect("button press and release must be pipelined after hit testing")
             .unwrap();
         assert_eq!(click_out.applied, 1);
         {

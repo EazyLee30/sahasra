@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use sahasra_core::{
     ActKind, ActRequest, BrowserEngine, EnclaveConfig, HandId, InteractionMode, MigrationPolicy,
-    SahasraError, SnapshotMode, SnapshotNode, SnapshotRequest,
+    NetworkQuery, SahasraError, SnapshotMode, SnapshotNode, SnapshotRequest,
 };
 use sahasra_proto::{
     AvailableEngines, BrowserDriver, EcoPageSignals, EcoRoutingPolicy, KeyInputEvent, MouseButton,
@@ -816,6 +816,7 @@ struct RecordedRequest {
     method: String,
     target: String,
     cookie_header: Option<String>,
+    content_type: Option<String>,
     body: String,
 }
 
@@ -896,6 +897,7 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<RecordedRequest> {
     let target = parts.next()?.to_owned();
 
     let mut cookie_header = None;
+    let mut content_type = None;
     let mut content_length = 0usize;
     for line in lines {
         if let Some((name, val)) = line.split_once(':') {
@@ -903,6 +905,8 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<RecordedRequest> {
             let trimmed_val = val.trim();
             if trimmed_name.eq_ignore_ascii_case("cookie") {
                 cookie_header = Some(trimmed_val.to_owned());
+            } else if trimmed_name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(trimmed_val.to_owned());
             } else if trimmed_name.eq_ignore_ascii_case("content-length") {
                 content_length = trimmed_val.parse::<usize>().unwrap_or(0);
             }
@@ -925,6 +929,7 @@ async fn read_http_request(socket: &mut TcpStream) -> Option<RecordedRequest> {
         method,
         target,
         cookie_header,
+        content_type,
         body,
     })
 }
@@ -993,6 +998,21 @@ async fn handle_http_connection(
         .map_or((req.target.as_str(), ""), |(p, q)| (p, q));
 
     let response = match (req.method.as_str(), path) {
+        ("GET", "/parity/forms") => build_http_response("200 OK", &[], FORM_PARITY_HTML),
+        ("GET", "/parity/controls") => build_http_response("200 OK", &[], FORM_CONTROLS_HTML),
+        ("GET", "/parity/assets/link%20space//%C3%A9") => build_http_response(
+            "404 Not Found",
+            &[],
+            "<title>Missing Link</title><h1>Display the HTTP error document</h1>",
+        ),
+        ("GET", "/parity/assets/empty") => build_http_response("204 No Content", &[], ""),
+        ("GET", "/parity/assets/reset") => build_http_response("205 Reset Content", &[], ""),
+        ("POST", "/parity/assets/plain") => {
+            build_http_response("303 See Other", &[("Location", "result?done=1")], "")
+        }
+        ("GET", "/parity/assets/result") | ("POST", "/parity/assets/alternate") => {
+            build_http_response("200 OK", &[], "<title>Received</title>")
+        }
         ("GET", "/docs") => {
             let html = render_docs_html(req.cookie_header.as_deref());
             build_http_response("200 OK", &[], &html)
@@ -1041,6 +1061,776 @@ async fn handle_http_connection(
     socket.write_all(&response).await?;
     socket.flush().await?;
     socket.shutdown().await?;
+    Ok(())
+}
+
+const FORM_CONTROLS_HTML: &str = r"<!doctype html>
+<meta charset='utf-8'>
+<title>Static form controls</title>
+<form action='/parity/assets/alternate' method='post'>
+  <input aria-label='Query' name='q' value='old' minlength='4' maxlength='12'>
+  <textarea aria-label='Notes' name='notes'>old notes</textarea>
+  <input aria-label='Empty' name='empty' value='clear me'>
+  <input type='number' aria-label='Number' name='number' value='1'>
+  <input type='checkbox' aria-label='Add' name='add' value='yes'>
+  <input type='checkbox' aria-label='Remove' name='remove' value='yes' checked>
+  <input type='radio' aria-label='Original' name='size' value='S' checked>
+  <input type='radio' aria-label='Replacement' name='size' value='L'>
+  <input aria-label='Read only' name='readonly' readonly value='keep'>
+  <fieldset disabled>
+    <input type='checkbox' aria-label='Disabled' name='disabled' checked>
+  </fieldset>
+  <button name='mode' value='send'>Send</button>
+</form>
+<form>
+  <input type='radio' aria-label='Other form' name='size' checked>
+  <div role='checkbox' aria-label='Custom' aria-checked='false' tabindex='0'></div>
+  <div role='textbox' aria-label='Editable' contenteditable></div>
+  <div inert><input aria-label='Inert' value='keep'></div>
+  <div aria-disabled='true'><input aria-label='Aria disabled' value='keep'></div>
+  <input aria-label='Aria read only' aria-readonly='true' value='keep'>
+  <select aria-label='Locked choice' disabled><option>A</option><option>B</option></select>
+  <input type='email' aria-label='Email'>
+</form>";
+
+async fn act_form_controls(
+    driver: &NativeHttpEcoDriver,
+    hand: &HandId,
+    actions: Vec<ActKind>,
+) -> TestResult {
+    let count = actions.len();
+    assert_eq!(
+        driver.act(hand, &ActRequest { actions }).await?.applied,
+        count
+    );
+    Ok(())
+}
+
+async fn act_form_control(
+    driver: &NativeHttpEcoDriver,
+    hand: &HandId,
+    action: ActKind,
+) -> sahasra_core::SahasraResult<sahasra_core::ActResponse> {
+    driver
+        .act(
+            hand,
+            &ActRequest {
+                actions: vec![action],
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn native_eco_static_form_actions_edit_payload_without_focus_or_submission() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-static-form");
+    let url = server.url("/parity/controls");
+    driver.navigate(&url).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    let fill = |role, name, text: &str| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Fill {
+            handle: handle(role, name)?,
+            text: text.to_owned(),
+        })
+    };
+    let edits = vec![
+        fill("textbox", "Query", "new + café")?,
+        fill("textarea", "Notes", "one\r\ntwo\rthree")?,
+        ActKind::Clear {
+            handle: handle("textbox", "Empty")?,
+        },
+        fill("spinbutton", "Number", "12")?,
+        ActKind::Check {
+            handle: handle("checkbox", "Add")?,
+        },
+        ActKind::Uncheck {
+            handle: handle("checkbox", "Remove")?,
+        },
+        ActKind::Check {
+            handle: handle("radio", "Replacement")?,
+        },
+    ];
+    act_form_controls(&driver, &hand, edits.clone()).await?;
+    let diff = driver
+        .snapshot(
+            &hand,
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(before.rev),
+                ..SnapshotRequest::default()
+            },
+        )
+        .await?;
+    assert!(diff.changed);
+    assert_eq!(diff.rev, before.rev + 1);
+    for (name, value) in [
+        ("Query", "new + café"),
+        ("Notes", "one two three"),
+        ("Empty", ""),
+        ("Number", "12"),
+        ("Add", "true"),
+        ("Remove", "false"),
+        ("Original", "false"),
+        ("Replacement", "true"),
+    ] {
+        let node = diff
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .ok_or_else(|| format!("missing diff for {name}"))?;
+        assert_eq!(node.value.as_deref().unwrap_or_default(), value);
+    }
+    assert!(!diff.nodes.iter().any(|node| node.name == "Other form"));
+
+    let mut repeated = edits;
+    repeated.extend([
+        fill("textbox", "Empty", "")?,
+        ActKind::Key {
+            key: "Enter".to_owned(),
+        },
+    ]);
+    act_form_controls(&driver, &hand, repeated).await?;
+    let unchanged = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.rev, diff.rev);
+    assert_eq!(driver.current_url().await?, url);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    act_form_control(
+        &driver,
+        &hand,
+        ActKind::Click {
+            handle: handle("button", "Send")?,
+        },
+    )
+    .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].target, "/parity/assets/alternate");
+    assert_eq!(
+        requests[1].body,
+        "q=new+%2B+caf%C3%A9&notes=one%0D%0Atwo%0D%0Athree&empty=&number=12&add=yes&size=L&readonly=keep&mode=send"
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_disabled_and_inert_targets_never_report_success() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-disabled");
+    driver.navigate(&server.url("/parity/controls")).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    for action in [
+        ActKind::Fill {
+            handle: handle("textbox", "Aria disabled")?,
+            text: "wrong".to_owned(),
+        },
+        ActKind::Clear {
+            handle: handle("textbox", "Inert")?,
+        },
+        ActKind::Check {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Uncheck {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Click {
+            handle: handle("checkbox", "Disabled")?,
+        },
+        ActKind::Select {
+            handle: handle("combobox", "Locked choice")?,
+            value: "B".to_owned(),
+        },
+    ] {
+        let result = act_form_control(&driver, &hand, action).await;
+        assert!(
+            matches!(result, Err(SahasraError::TargetNotActionable(_))),
+            "{result:?}"
+        );
+    }
+    let read_only = ActKind::Type {
+        handle: handle("textbox", "Read only")?,
+        text: "wrong".to_owned(),
+        submit: true,
+    };
+    let result = act_form_control(&driver, &hand, read_only).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+    );
+    let after = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert_eq!(after.rev, before.rev);
+    assert_eq!(after.nodes, before.nodes);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_static_form_actions_reject_invalid_targets_and_handles() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-invalid-control");
+    let url = server.url("/parity/controls");
+    driver.navigate(&url).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    let fill = |role, name, text: &str| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Fill {
+            handle: handle(role, name)?,
+            text: text.to_owned(),
+        })
+    };
+    let clear = |name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Clear {
+            handle: handle("textbox", name)?,
+        })
+    };
+    let check = |name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Check {
+            handle: handle("checkbox", name)?,
+        })
+    };
+    let actions = [
+        (fill("textbox", "Query", "multi\nline")?, "line breaks"),
+        (fill("textbox", "Query", "🙂🙂🙂🙂🙂🙂🙂")?, "maxlength"),
+        (fill("spinbutton", "Number", "no")?, "invalid number"),
+        (
+            fill("textbox", "Email", " a@example.com ")?,
+            "cannot retain",
+        ),
+        (clear("Read only")?, "read-only"),
+        (fill("textbox", "Aria read only", "wrong")?, "read-only"),
+        (fill("textbox", "Editable", "wrong")?, "native form control"),
+        (fill("radio", "Original", "wrong")?, "text input"),
+        (check("Custom")?, "native form control"),
+        (
+            ActKind::Uncheck {
+                handle: handle("radio", "Replacement")?,
+            },
+            "expected a native checkbox",
+        ),
+        (
+            ActKind::Focus {
+                handle: handle("textbox", "Query")?,
+            },
+            "unsupported",
+        ),
+        (
+            ActKind::DoubleClick {
+                handle: handle("button", "Send")?,
+            },
+            "unsupported",
+        ),
+    ];
+    for (action, reason) in actions {
+        let result = act_form_control(&driver, &hand, action).await;
+        assert!(
+            matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(reason)),
+            "{reason}: {result:?}"
+        );
+    }
+    let fill = fill("textbox", "Query", "good text")?;
+    assert!(matches!(
+        act_form_control(
+            &driver,
+            &hand,
+            ActKind::Clear {
+                handle: " ".to_owned()
+            }
+        )
+        .await,
+        Err(SahasraError::InvalidConfig(_))
+    ));
+    let foreign = HandId::new("eco-foreign-control");
+    let result = act_form_control(&driver, &foreign, fill.clone()).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(STALE_ELEMENT_REF_CODE))
+    );
+    let after = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert_eq!(after.rev, before.rev);
+    assert_eq!(after.nodes, before.nodes);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    driver.navigate(&url).await?;
+    let result = act_form_control(&driver, &hand, fill).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(STALE_ELEMENT_REF_CODE))
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_explicit_edits_preserve_form_validation_and_type_submit() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-validate-control");
+    driver.navigate(&server.url("/parity/controls")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let query = find_handle(&page.nodes, "textbox", "Query")?.to_owned();
+    act_form_controls(
+        &driver,
+        &hand,
+        vec![ActKind::Fill {
+            handle: query.clone(),
+            text: "x".to_owned(),
+        }],
+    )
+    .await?;
+    let submit = ActKind::Click {
+        handle: find_handle(&page.nodes, "button", "Send")?.to_owned(),
+    };
+    let result = act_form_control(&driver, &hand, submit).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains("shorter than minlength"))
+    );
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    act_form_controls(
+        &driver,
+        &hand,
+        vec![ActKind::Type {
+            handle: query,
+            text: "legacy".to_owned(),
+            submit: true,
+        }],
+    )
+    .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].body,
+        "q=legacy&notes=old+notes&empty=clear+me&number=1&remove=yes&size=S&readonly=keep&mode=send"
+    );
+    server.shutdown();
+    Ok(())
+}
+
+const FORM_PARITY_HTML: &str = r##"<!doctype html>
+<meta charset="utf-8">
+<title>Form parity</title>
+<base href="assets/"><base href="/ignored/">
+<a href="./link space//é?x=1&amp;y=2#target">Link to missing page</a>
+<a href="reset">Reset content</a>
+<a href="#anchored">Base fragment</a>
+<input form="report" name="before" value="before">
+<form id="report" method="post" action="result?obsolete=1#saved">
+  <input aria-label="Query" name="q" value="a +é&amp;~=*">
+  <input type="hidden" name="token" value="first">
+  <fieldset disabled>
+    <legend><input name="legend" value="keep"></legend>
+    <a href="empty">No content</a>
+    <input type="hidden" name="token" value="drop">
+    <input aria-label="Disabled field" name="disabled" value="drop">
+    <legend><input name="second_legend" value="drop"></legend>
+  </fieldset>
+  <input type="hidden" name="_charset_" value="ignored">
+  <input aria-label="Read only" name="read" readonly value="keep">
+  <input form="missing" name="owner" value="drop">
+  <input role="presentation" name="presentation" value="keep">
+  <input value="unnamed">
+  <textarea aria-label="Notes" name="notes">
+hello &amp; world
+line 2</textarea>
+  <select aria-label="Choice" name="choice">
+    <optgroup label="Unavailable" disabled><option value="drop">Disabled</option>
+    <optgroup label="Available"><option value="v">Valid</option>
+    <option>  second   choice  </option></optgroup>
+  </select>
+  <select aria-label="Tags" name="tag" multiple>
+    <option value="a" selected>Alpha</option>
+    <option value="b">Beta</option>
+    <option value="a" selected>Another Alpha</option>
+    <option value="drop" selected disabled>Disabled tag</option>
+  </select>
+  <select name="blank" multiple><option>Ignored</option></select>
+  <select name="sized" size="3"><option>Ignored</option></select>
+  <select name="blocked"><option value="drop" disabled selected>Disabled</option></select>
+  <input aria-label="Red" type="checkbox" name="color" value="red" checked>
+  <input aria-label="Empty color" type="checkbox" name="color" value="" checked>
+  <input aria-label="Blue" type="checkbox" name="color">
+  <input aria-label="Small" type="radio" name="size" value="S" checked>
+  <input aria-label="Large" type="radio" name="size" value="L" checked>
+  <button type="button" name="inert" value="drop">Inert</button>
+  <button name="mode" value="get" formmethod="get">Get</button>
+  <button name="mode" value="post"
+          formaction="alternate?retained=1#posted">Post</button>
+  <button name="mode" value="plain" formmethod="post" formenctype="text/plain"
+          formaction="plain?retained=1#posted">Plain</button>
+  <button type="reset">Reset</button>
+</form>
+<input form="report" name="after" value="after">
+<form id="empty" action="result?obsolete=1#empty"><button>Empty</button></form>
+<form id="self" action=""><button>Same page</button></form>
+<form action="result" method="dialog"><button>Dialog only</button></form>
+"##;
+
+const FORM_DEFAULT_FIELDS: &str = concat!(
+    "before=before&q=a+%2B%C3%A9%26%7E%3D*&token=first&legend=keep&_charset_=UTF-8",
+    "&read=keep&presentation=keep&notes=hello+%26+world%0D%0Aline+2",
+    "&choice=v&tag=a&tag=a&color=red&color=&size=L",
+);
+
+#[tokio::test]
+async fn native_eco_submits_successful_defaults_in_document_order() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-form-defaults");
+    driver.navigate(&server.url("/parity/forms?old=1")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let act = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![ActKind::Click {
+                    handle: find_handle(&page.nodes, "button", "Get")?.to_owned(),
+                }],
+            },
+        )
+        .await?;
+    let target = format!("/parity/assets/result?{FORM_DEFAULT_FIELDS}&mode=get&after=after");
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "GET");
+    assert_eq!(requests[1].target, target);
+    assert_eq!(act.url, server.url(&format!("{target}#saved")));
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_submits_edited_controls_and_submitter_overrides() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-form-edits");
+    driver.navigate(&server.url("/parity/forms")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&page.nodes, role, name).map(ToOwned::to_owned);
+    let click = |role, name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Click {
+            handle: handle(role, name)?,
+        })
+    };
+    let act = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Type {
+                        handle: handle("textbox", "Query")?,
+                        text: "updated + é\n".to_owned(),
+                        submit: false,
+                    },
+                    ActKind::Type {
+                        handle: handle("textarea", "Notes")?,
+                        text: "a\rb\nc\r\nd".to_owned(),
+                        submit: false,
+                    },
+                    ActKind::Select {
+                        handle: handle("combobox", "Choice")?,
+                        value: "second choice".to_owned(),
+                    },
+                    click("option", "Beta")?,
+                    click("option", "Alpha")?,
+                    click("checkbox", "Red")?,
+                    click("checkbox", "Blue")?,
+                    click("radio", "Small")?,
+                    click("button", "Post")?,
+                ],
+            },
+        )
+        .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(
+        requests[1].content_type.as_deref(),
+        Some("application/x-www-form-urlencoded")
+    );
+    assert_eq!(requests[1].target, "/parity/assets/alternate?retained=1");
+    assert_eq!(
+        requests[1].body,
+        concat!(
+            "before=before&q=updated+%2B+%C3%A9&token=first&legend=keep&_charset_=UTF-8",
+            "&read=keep&presentation=keep&notes=a%0D%0Ab%0D%0Ac%0D%0Ad",
+            "&choice=second+choice&tag=b&tag=a&color=&color=on&size=S&mode=post&after=after",
+        )
+    );
+    assert_eq!(
+        act.url,
+        server.url("/parity/assets/alternate?retained=1#posted")
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_implicit_submission_uses_the_default_button() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-implicit-submit");
+    driver.navigate(&server.url("/parity/forms")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    for (role, name) in [("textarea", "Notes"), ("textbox", "Disabled field")] {
+        let result = act_form_control(
+            &driver,
+            &hand,
+            ActKind::Type {
+                handle: find_handle(&page.nodes, role, name)?.to_owned(),
+                text: "no navigation".to_owned(),
+                submit: true,
+            },
+        )
+        .await;
+        if name == "Disabled field" {
+            assert!(matches!(result, Err(SahasraError::TargetNotActionable(_))));
+        } else {
+            assert_eq!(result?.applied, 1);
+        }
+        assert_eq!(server.recorded_requests().await.len(), 1);
+    }
+    driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Type {
+                        handle: find_handle(&page.nodes, "textbox", "Query")?.to_owned(),
+                        text: "enter + é".to_owned(),
+                        submit: false,
+                    },
+                    ActKind::Key {
+                        key: "Enter".to_owned(),
+                    },
+                ],
+            },
+        )
+        .await?;
+    assert_eq!(
+        server.recorded_requests().await[1].target,
+        concat!(
+            "/parity/assets/result?before=before&q=enter+%2B+%C3%A9&token=first&legend=keep",
+            "&_charset_=UTF-8&read=keep&presentation=keep&notes=no+navigation%0D%0A",
+            "&choice=v&tag=a&tag=a&color=red&color=&size=L&mode=get&after=after",
+        )
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_resets_defaults_and_posts_plain_text_through_a_redirect() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-plain-submit");
+    driver.navigate(&server.url("/parity/forms")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&page.nodes, role, name).map(ToOwned::to_owned);
+    let click = |role, name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Click {
+            handle: handle(role, name)?,
+        })
+    };
+    let blocked = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Type {
+                        handle: handle("textbox", "Read only")?,
+                        text: "discard".to_owned(),
+                        submit: false,
+                    },
+                    click("button", "Plain")?,
+                ],
+            },
+        )
+        .await;
+    assert!(
+        matches!(blocked, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+    );
+    assert_eq!(server.recorded_requests().await.len(), 1);
+    let act = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Select {
+                        handle: handle("combobox", "Tags")?,
+                        value: "Beta".to_owned(),
+                    },
+                    click("radio", "Small")?,
+                    click("checkbox", "Red")?,
+                    click("button", "Reset")?,
+                    click("button", "Plain")?,
+                ],
+            },
+        )
+        .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].target, "/parity/assets/plain?retained=1");
+    assert_eq!(requests[1].content_type.as_deref(), Some("text/plain"));
+    assert_eq!(
+        requests[1].body,
+        concat!(
+            "before=before\r\nq=a +é&~=*\r\ntoken=first\r\nlegend=keep\r\n_charset_=UTF-8\r\n",
+            "read=keep\r\npresentation=keep\r\nnotes=hello & world\r\nline 2\r\n",
+            "choice=v\r\ntag=a\r\ntag=a\r\ncolor=red\r\ncolor=\r\nsize=L\r\nmode=plain\r\nafter=after\r\n",
+        ),
+    );
+    assert_eq!(requests[2].method, "GET");
+    assert_eq!(requests[2].target, "/parity/assets/result?done=1");
+    assert!(requests[2].body.is_empty());
+    assert_eq!(act.url, server.url("/parity/assets/result?done=1#posted"));
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_checks_resolved_link_form_and_redirect_urls_against_policy() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new().with_url_policy(Arc::new(|url| {
+        if [
+            "/parity/assets/link",
+            "/parity/assets/alternate",
+            "/parity/assets/result",
+        ]
+        .iter()
+        .any(|path| url.contains(path))
+        {
+            return Err("fixture URL denied".to_owned());
+        }
+        Ok(())
+    }));
+    let start_url = server.url("/parity/forms");
+    driver.navigate(&start_url).await?;
+    let hand = HandId::new("eco-form-policy");
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    for (role, name) in [
+        ("link", "Link to missing page"),
+        ("button", "Post"),
+        ("button", "Plain"),
+    ] {
+        let result = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: find_handle(&page.nodes, role, name)?.to_owned(),
+                    }],
+                },
+            )
+            .await;
+        assert!(matches!(result, Err(SahasraError::NetworkBlocked(_))));
+        assert_eq!(driver.current_url().await?, start_url);
+    }
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].target, "/parity/assets/plain?retained=1");
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_resolves_links_and_empty_forms_and_preserves_http_status() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-form-navigation");
+    let start_url = server.url("/parity/forms?old=1#old");
+    driver.navigate(&start_url).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    for (role, name) in [
+        ("link", "No content"),
+        ("link", "Reset content"),
+        ("button", "Dialog only"),
+    ] {
+        driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: find_handle(&page.nodes, role, name)?.to_owned(),
+                    }],
+                },
+            )
+            .await?;
+        assert_eq!(driver.current_url().await?, start_url);
+        assert_eq!(driver.title().await?, "Form parity");
+    }
+    assert_eq!(
+        driver
+            .navigate(&server.url("/parity/assets/empty"))
+            .await?
+            .http_status,
+        Some(204)
+    );
+    assert_eq!(driver.current_url().await?, start_url);
+    for (role, name, expected) in [
+        ("button", "Empty", "/parity/assets/result?#empty"),
+        ("button", "Same page", "/parity/forms?#old"),
+        ("link", "Base fragment", "/parity/assets/#anchored"),
+        (
+            "link",
+            "Link to missing page",
+            "/parity/assets/link%20space//%C3%A9?x=1&y=2#target",
+        ),
+    ] {
+        let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+        let act = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: find_handle(&page.nodes, role, name)?.to_owned(),
+                    }],
+                },
+            )
+            .await?;
+        assert_eq!(act.url, server.url(expected));
+        if name == "Link to missing page" {
+            assert_eq!(driver.title().await?, "Missing Link");
+        }
+        assert_eq!(driver.go_back().await?.url, start_url);
+    }
+    assert_eq!(driver.go_forward().await?.http_status, Some(404));
+    let requests = server.recorded_requests().await;
+    assert_eq!(
+        requests
+            .iter()
+            .map(|r| r.target.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/parity/forms?old=1",
+            "/parity/assets/empty",
+            "/parity/assets/reset",
+            "/parity/assets/empty",
+            "/parity/assets/result?",
+            "/parity/forms?",
+            "/parity/assets/",
+            "/parity/assets/link%20space//%C3%A9?x=1&y=2",
+        ]
+    );
+    let log = driver.network_logs(&hand, &NetworkQuery::default()).await?;
+    assert!(
+        log.entries
+            .iter()
+            .any(|entry| entry.status == Some(205) && !entry.failed)
+    );
+    assert!(
+        log.entries
+            .iter()
+            .any(|entry| entry.status == Some(404) && !entry.failed)
+    );
+    server.shutdown();
     Ok(())
 }
 
@@ -1209,7 +1999,7 @@ async fn native_eco_cold_start_capabilities_and_unsupported_controls() -> TestRe
     assert_eq!(driver.config(), &NativeHttpEcoConfig::default());
 
     let caps = driver.capabilities();
-    assert_eq!(caps.engine, BrowserEngine::Obscura);
+    assert_eq!(caps.engine, BrowserEngine::NativeHttpEco);
     assert_eq!(caps.license, "Apache-2.0");
     assert!(!caps.supports_js);
     assert!(!caps.supports_screencast);

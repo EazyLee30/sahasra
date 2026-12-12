@@ -676,14 +676,17 @@ async fn eco_ssrf_url_policy_network_logs_child_combinator_and_srcdoc_gaps() -> 
             &ActRequest {
                 actions: vec![
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > .direct".to_owned(),
                         timeout_ms: 100,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer>.direct".to_owned(),
                         timeout_ms: 100,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > div > .grandchild".to_owned(),
                         timeout_ms: 100,
                     },
@@ -698,6 +701,7 @@ async fn eco_ssrf_url_policy_network_logs_child_combinator_and_srcdoc_gaps() -> 
                 &hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > .grandchild".to_owned(),
                         timeout_ms: 100,
                     }],
@@ -1345,6 +1349,7 @@ async fn real_chrome_issue_42_all_cdp_regressions() -> TestResult {
             &hand,
             &ActRequest {
                 actions: vec![ActKind::WaitForSelector {
+                    state: sahasra_core::SelectorState::Attached,
                     selector: "#sandbox-frame".to_owned(),
                     timeout_ms: 5_000,
                 }],
@@ -1447,6 +1452,56 @@ async fn real_chrome_issue_42_all_cdp_regressions() -> TestResult {
     let xo_scroll = find_handle(&full_snap, "XOrigin Scroller")?;
     let sb_btn = find_handle(&full_snap, "Sandbox Action")?;
     let sb_scroll = find_handle(&full_snap, "Sandbox Scroller")?;
+
+    // Both child documents can hit their own button while the parent intercepts
+    // the dispatch point. Validate the parent in its own execution context.
+    driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![ActKind::Eval {
+                    expression: r"
+            window.intercepted = 0;
+            window.cover = document.createElement('div');
+            cover.style.cssText = 'position:fixed;inset:0;z-index:2147483647';
+            cover.addEventListener('click', () => intercepted++);
+            document.body.append(cover)
+        "
+                    .to_owned(),
+                }],
+            },
+        )
+        .await?;
+    for button in [&xo_btn, &sb_btn] {
+        let blocked = driver
+            .act(
+                &hand,
+                &ActRequest {
+                    actions: vec![ActKind::Click {
+                        handle: button.clone(),
+                    }],
+                },
+            )
+            .await;
+        assert!(blocked.is_err_and(|e| {
+            e.to_string()
+                .contains("target frame does not receive pointer events")
+        }));
+    }
+    let verified = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![ActKind::Eval {
+                    expression: "cover.remove(); intercepted".to_owned(),
+                }],
+            },
+        )
+        .await?;
+    assert_eq!(
+        verified.eval_results.first().and_then(Value::as_i64),
+        Some(0)
+    );
 
     let iframe_res = driver
         .act(
@@ -1605,6 +1660,7 @@ async fn real_chrome_issue_42_all_cdp_regressions() -> TestResult {
                 &hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "div[".to_owned(),
                         timeout_ms: 10_000,
                     }],

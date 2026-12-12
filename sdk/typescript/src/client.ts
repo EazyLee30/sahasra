@@ -16,6 +16,12 @@ import type {
   AuditRecord,
   BroadcastMultiCursorRequest,
   BroadcastReceipt,
+  BrowserDialogResolution,
+  BrowserDialogStatus,
+  BrowserDownload,
+  BrowserDownloadCommand,
+  BrowserDownloadContent,
+  BrowserDownloadList,
   CallMcpHandRequest,
   CloudNodeSpec,
   ConsoleLogResponse,
@@ -36,6 +42,7 @@ import type {
   FleetSnapshot,
   HandId,
   HandSummary,
+  HandTabs,
   HealthResponse,
   HibernateHandRequest,
   HibernateHandResponse,
@@ -55,7 +62,9 @@ import type {
   MultiCursorGroupSummary,
   NavigateRequest,
   NavigateResponse,
+  NetworkDetailResponse,
   NetworkLogResponse,
+  ResolveBrowserDialog,
   NetworkQuery,
   CancelScheduleResponse,
   CompleteScheduleRequest,
@@ -98,6 +107,7 @@ import type {
   ShutdownDaemonResponse,
   SnapshotRequest,
   SnapshotResponse,
+  TabRequest,
   StartDagRunRequest,
   StartEnclaveProxyRequest,
   StartScriptRecordingRequest,
@@ -552,6 +562,22 @@ export class SahasraClient {
   async getHand(handId: HandId, options?: CallSignalOrOptions): Promise<HandSummary> {
     const id = encodePathSegment(handId, 'handId');
     return this.request<HandSummary>('GET', `/v1/hands/${id}`, undefined, options);
+  }
+
+  /** Lists page tabs and popups in the Hand's Chromium context. */
+  async listTabs(handId: HandId, options?: CallSignalOrOptions): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('GET', `/v1/hands/${id}/tabs`, undefined, options);
+  }
+
+  /** Selects, opens, or closes a page tab owned by the Hand. */
+  async changeTab(
+    handId: HandId,
+    req: TabRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('POST', `/v1/hands/${id}/tabs`, { body: req }, options);
   }
 
   /** `DELETE /v1/hands/{id}` — Closes a Hand and terminates its backing process. */
@@ -1413,6 +1439,22 @@ export class SahasraClient {
     );
   }
 
+  /** Reads a Hand's pending JavaScript dialog even if the page script is blocked. */
+  async browserDialog(handId: HandId, options?: CallSignalOrOptions): Promise<BrowserDialogStatus> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogStatus>('GET', `/v1/hands/${id}/dialog`, undefined, options);
+  }
+
+  /** Explicitly accepts or dismisses the dialog identified by the request. */
+  async resolveBrowserDialog(
+    handId: HandId,
+    request: ResolveBrowserDialog,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDialogResolution> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogResolution>('POST', `/v1/hands/${id}/dialog`, { body: request }, options);
+  }
+
   /** `GET /v1/hands/{id}/console` — Retrieves captured browser console log entries for a Hand. */
   async consoleLogs(
     handId: HandId,
@@ -1461,6 +1503,22 @@ export class SahasraClient {
     );
   }
 
+  /** Retrieves a retained request from the current browser target of a Hand. */
+  async networkDetail(
+    handId: HandId,
+    requestId: string,
+    includeBody = false,
+    options?: CallSignalOrOptions,
+  ): Promise<NetworkDetailResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<NetworkDetailResponse>(
+      'GET',
+      `/v1/hands/${id}/network/detail`,
+      { query: { request_id: requestId, include_body: includeBody } },
+      options,
+    );
+  }
+
   /** `POST /v1/hands/{id}/screenshot` — Captures a viewport, full-page, or selector-scoped screenshot of a Hand. */
   async captureScreenshot(
     handId: HandId,
@@ -1474,6 +1532,47 @@ export class SahasraClient {
       { body: req ?? {} },
       options,
     );
+  }
+
+  /** List the Hand's download metadata. */
+  async browserDownloads(
+    handId: HandId,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadList> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('GET', `/v1/hands/${id}/downloads`, undefined, options);
+  }
+
+  /** Read status for a single download. */
+  async browserDownloadStatus(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}`, undefined, options);
+  }
+
+  /** Enable or cancel a controlled download. */
+  async controlBrowserDownload(
+    handId: HandId,
+    body: BrowserDownloadCommand,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('POST', `/v1/hands/${id}/downloads`, { body }, options);
+  }
+
+  /** Read completed bytes in a base64 envelope. */
+  async browserDownloadContent(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadContent> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}/content`, undefined, options);
   }
 
   /** Alias for {@link captureScreenshot} (`POST /v1/hands/{id}/screenshot`). */

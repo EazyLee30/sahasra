@@ -206,6 +206,7 @@ def _sample_hand(
     state: str = "running",
     url: Optional[str] = "https://example.com",
     engine_mode: str = "full",
+    engine: Optional[str] = None,
     interaction_mode: str = "headless",
 ) -> dict[str, Any]:
     return {
@@ -214,7 +215,7 @@ def _sample_hand(
         "enclave": enclave,
         "kind": "browser",
         "engine_mode": engine_mode,
-        "engine": "chromium" if engine_mode == "full" else "obscura",
+        "engine": engine or ("chromium" if engine_mode == "full" else "obscura"),
         "interaction_mode": interaction_mode,
         "state": state,
         "url": url,
@@ -745,6 +746,7 @@ def _make_handler_class(
                             req.get("enclave", "default"),
                             url=req.get("url"),
                             engine_mode=req.get("engine_mode", "full"),
+                            engine=req.get("engine"),
                             interaction_mode=req.get("interaction_mode", "headless"),
                         ),
                         status=201,
@@ -838,6 +840,12 @@ def _make_handler_class(
 
                 if len(parts) == 2 and method == "GET":
                     sub = parts[1]
+                    if sub == "dialog":
+                        self._send_ok({"hand_id": hand_id, "pending": {
+                            "id": "dlg1", "kind": "prompt", "message": "Name?",
+                            "url": "http://localhost/", "default_prompt": "Guest", "frame_id": None,
+                        }})
+                        return
                     if sub in ("console", "network"):
                         if hand_id == "missing-hand":
                             self._send_api_error(
@@ -916,6 +924,9 @@ def _make_handler_class(
                 if len(parts) == 2 and method == "POST":
                     sub = parts[1]
                     req = body or {}
+                    if sub == "dialog":
+                        self._send_ok({"hand_id": hand_id, "dialog_id": req["dialog_id"], "action": req["action"]})
+                        return
                     if sub == "navigate":
                         self._send_ok(
                             {
@@ -2317,10 +2328,12 @@ class TestSyncClientAllRoutes(unittest.TestCase):
             url="https://example.com/start",
             engine_mode="eco",
             interaction_mode="observe",
+            engine="native_http_eco",
         )
         self.assertEqual(created.hand_id, "h-created")
         self.assertEqual(created.engine_mode, "eco")
-        self.assertEqual(created.engine, "obscura")
+        self.assertEqual(created.engine, "native_http_eco")
+        self.assertEqual(self.fixture.state.last_request()["body"]["engine"], "native_http_eco")
         created_from_dto = self.client.create_hand(
             CreateHandRequest(name="dto-hand", enclave="default", url="https://example.com")
         )
@@ -3536,7 +3549,9 @@ class TestTransportResolutionErrorsAndDTOs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target, "/prefix/v1/hands?state=running&include_hibernated=false")
 
     def test_api_error_envelope_and_headers(self) -> None:
-        self.assertEqual(len(ERROR_CODES), 13)
+        self.assertEqual(len(ERROR_CODES), 15)
+        self.assertIn("TARGET_NOT_ACTIONABLE", ERROR_CODES)
+        self.assertIn("NETWORK_REQUEST_NOT_FOUND", ERROR_CODES)
         self.assertEqual(fallback_error_code_for_status(400), "INVALID_CONFIG")
         self.assertEqual(fallback_error_code_for_status(401), "INVALID_LICENSE")
         self.assertEqual(fallback_error_code_for_status(402), "LICENSE_REQUIRED")
@@ -4780,6 +4795,25 @@ class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase)
     def setUp(self) -> None:
         self.fixture.state.requests.clear()
 
+    async def test_browser_dialog_sync_and_async(self) -> None:
+        with SahasraClient(base_url=self.fixture.base_url) as client:
+            pending = client.browser_dialog("h1").pending
+            self.assertIsNotNone(pending)
+            self.assertEqual(pending.default_prompt, "Guest")
+            self.assertNotIn("Guest", repr(pending))
+            resolution = client.resolve_browser_dialog("h1", pending.id, "accept", text="")
+            self.assertEqual(resolution.action, "accept")
+            req = self.fixture.state.last_request()
+            self.assertEqual(req["path"], "/v1/hands/h1/dialog")
+            self.assertEqual(req["body"], {"dialog_id": "dlg1", "action": "accept", "text": ""})
+
+        async with AsyncSahasraClient(base_url=self.fixture.base_url) as client:
+            status = await client.browser_dialog("h1")
+            self.assertEqual(status.pending.kind, "prompt")
+            result = await client.resolve_browser_dialog("h1", status.pending.id, "dismiss")
+            self.assertEqual(result.action, "dismiss")
+            self.assertEqual(self.fixture.state.last_request()["body"], {"dialog_id": "dlg1", "action": "dismiss"})
+
     def test_wave_l_dtos_and_action_builders_roundtrip(self) -> None:
         snap_req = SnapshotRequest(
             mode="full",
@@ -4827,6 +4861,13 @@ class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase)
                 "timeout_ms": 3000,
             },
         )
+
+        self.assertEqual(
+            act_wait_for_selector("#loading", 900, state="hidden"),
+            {"kind": "wait_for_selector", "selector": "#loading", "timeout_ms": 900, "state": "hidden"},
+        )
+        with self.assertRaises(ValueError):
+            act_wait_for_selector("#loading", state="gone")
 
         # Console / Network / Screenshot DTO roundtrips
         console_resp = ConsoleLogResponse.from_dict(

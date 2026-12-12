@@ -8,7 +8,7 @@
  *   roundtrip latency (`>= 10x` speedup), verifying 100% `WaitingHumanPayment` handoff.
  * - Live mode: targets a running `sahasrad` via `POST /v1/schedules` using both
  *   `execution_profile: "hybrid_protocol"` and `"turbo_browser"` against the local
- *   benchmark shop server, recording real `trigger_dispatch_latency_ms`,
+ *   benchmark shop server, recording daemon dispatch telemetry,
  *   `clock_offset_ms`, `probe_rtt_ms`, and `waiting_human_payment` handoff verification.
  */
 
@@ -26,11 +26,19 @@ import type {
 } from '../types.ts';
 import {
   SahasraApiError,
+  type CreateScheduleRequest,
   type ProtocolPipelineSpec,
   type SahasraClient,
   type ScheduleTaskSummary,
   type ScriptRunResult,
 } from '../../sdk/typescript/src/index.ts';
+
+const HANDOFF_TIMEOUT_MS = 15_000;
+const CLEANUP_TIMEOUT_MS = 5_000;
+type Bg08Client = Pick<
+  SahasraClient,
+  'createSchedule' | 'getSchedule' | 'triggerSchedule' | 'cancelSchedule' | 'deleteHand' | 'runScript'
+>;
 
 export const BG08_DOC_REF =
   'docs/10-turbo-scheduler-and-ota.md#bg-08-hybrid-protocol-latency-gate';
@@ -85,20 +93,23 @@ function makeLatencyMetric(
   metric: string,
   summary: StatisticalSummary,
   note?: string,
+  round = round2,
 ): MeasuredMetric {
   return {
     metric,
-    value: round2(summary.p95),
+    value: round(summary.p95),
     unit: 'ms',
     samples: summary.count,
-    p50: round2(summary.p50),
-    p95: round2(summary.p95),
-    p99: round2(summary.p99),
+    p50: round(summary.p50),
+    p95: round(summary.p95),
+    p99: round(summary.p99),
     ...(note !== undefined ? { note } : {}),
   };
 }
 
-function isUnsupportedEndpoint(err: unknown): boolean {
+function isUnsupportedEndpoint(
+  err: unknown,
+): err is SahasraApiError & { httpStatus: 404 | 405 | 501 } {
   return (
     err instanceof SahasraApiError &&
     (err.httpStatus === 404 || err.httpStatus === 405 || err.httpStatus === 501)
@@ -107,7 +118,7 @@ function isUnsupportedEndpoint(err: unknown): boolean {
 
 /**
  * Builds the 2-step zero-browser `ProtocolPipelineSpec` exercised by BG-08
- * (`check_stock` -> `create_order` with variable chaining and 0 Chromium RAM).
+ * (`check_stock` -> `create_order` with variable chaining and no browser launch reported).
  */
 export function buildBg08TwoStepPipeline(shopBaseUrl: string): ProtocolPipelineSpec {
   return {
@@ -548,7 +559,7 @@ export async function runHarnessBg08(
       }
     }
 
-    // 4. Synthetic 2-step zero-browser ProtocolPipeline execution (0 Chromium RAM):
+    // 4. Synthetic 2-step zero-browser ProtocolPipeline execution (no browser launch reported):
     //    Step 1: GET /api/stock extracting `sku` & `status`
     //    Step 2: interpolate `{{sku}}` -> POST /api/order extracting `order_id` & `checkout_url`
     const pipelineSpec = buildBg08TwoStepPipeline(shop.url);
@@ -609,8 +620,7 @@ export async function runHarnessBg08(
     const browserSummary = summarizeSamples(browserDurations);
     const scriptPipelineSummary = summarizeSamples(scriptPipelineDurations);
 
-    const hybridP50 = Math.max(hybridSummary.p50, 0.05);
-    const speedupRatio = round2(browserSummary.p50 / hybridP50);
+    const speedupRatio = round2(browserSummary.p50 / hybridSummary.p50);
     const handoffPct = round2((handoffVerified / effectiveRounds) * 100);
 
     const metrics: Record<string, MeasuredMetric> = {
@@ -670,7 +680,7 @@ export async function runHarnessBg08(
         value: scriptPipelineBrowserLaunched ? 1 : 0,
         unit: 'bool',
         samples: effectiveRounds,
-        note: 'script_pipeline_browser_launched=false (0 Chromium RAM; 2-step zero-browser ProtocolPipeline)',
+        note: 'script_pipeline_browser_launched=false (no browser launch reported; 2-step zero-browser ProtocolPipeline)',
       },
     };
 
@@ -678,7 +688,7 @@ export async function runHarnessBg08(
       durationMs: round2(performance.now() - startedAt),
       notes: [
         `Synthetic harness BG-08 against local mock shop ${shop.url}: stock_reqs=${shop.stats.stockRequests}, etag_304=${shop.stats.etag304Responses}, order_reqs=${shop.stats.orderRequests}, clock_offset=${calibration.clockOffsetMs} ms.`,
-        `2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds): script_pipeline_latency_ms p50=${round2(scriptPipelineSummary.p50)} ms, p95=${round2(scriptPipelineSummary.p95)} ms, script_pipeline_browser_launched=false (0 Chromium RAM).`,
+        `2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds): script_pipeline_latency_ms p50=${round2(scriptPipelineSummary.p50)} ms, p95=${round2(scriptPipelineSummary.p95)} ms, script_pipeline_browser_launched=false (no browser launch reported).`,
         'Strict compliance: zero CAPTCHA bypass; every triggered order stopped at pending_human_payment with checkout_url handoff.',
       ],
     });
@@ -687,178 +697,189 @@ export async function runHarnessBg08(
   }
 }
 
+function recordDispatch(schedule: ScheduleTaskSummary, samples: number[]): void {
+  const micros = schedule.trigger_dispatch_latency_us;
+  const latency = micros ?? schedule.trigger_dispatch_latency_ms;
+  if (typeof latency === 'number' && Number.isFinite(latency) && latency >= 0) {
+    samples.push(micros == null ? latency : latency / 1000);
+  }
+}
+
 async function waitForScheduleHandoff(
-  client: SahasraClient,
+  client: Bg08Client,
   initial: ScheduleTaskSummary,
-  timeoutMs = 5000,
+  observe: (summary: ScheduleTaskSummary) => void,
+  timeoutMs: number,
 ): Promise<ScheduleTaskSummary> {
   let current = initial;
   const deadline = performance.now() + timeoutMs;
+  const signal = AbortSignal.timeout(timeoutMs);
   let manuallyTriggered = false;
 
-  while (
-    current.state !== 'waiting_human_payment' &&
-    current.state !== 'completed' &&
-    current.state !== 'failed' &&
-    current.state !== 'cancelled' &&
-    performance.now() < deadline
-  ) {
-    if (!manuallyTriggered && (current.state === 'scheduled' || current.state === 'watching')) {
-      manuallyTriggered = true;
-      try {
-        current = await client.triggerSchedule(current.schedule_id);
-        continue;
-      } catch {
-        // Fall back to polling if trigger endpoint is unnecessary or already executing.
+  try {
+    while (!signal.aborted && performance.now() < deadline) {
+      switch (current.state) {
+        case 'waiting_human_payment':
+        case 'completed':
+          return current;
+        case 'failed':
+        case 'cancelled':
+        case 'waiting_human_verification':
+          throw new Error(current.error || current.last_message || 'schedule did not reach handoff');
       }
+      if (!manuallyTriggered && (current.state === 'scheduled' || current.state === 'watching')) {
+        manuallyTriggered = true;
+        try {
+          current = await client.triggerSchedule(current.schedule_id, signal);
+          observe(current);
+          continue;
+        } catch (err) {
+          if (signal.aborted) throw err;
+          // The schedule may have already triggered or may not need a manual trigger.
+        }
+      }
+      await Bun.sleep(Math.max(0, Math.min(25, deadline - performance.now())));
+      if (signal.aborted || performance.now() >= deadline) break;
+      current = await client.getSchedule(current.schedule_id, signal);
+      observe(current);
     }
-    await Bun.sleep(25);
-    current = await client.getSchedule(current.schedule_id);
+  } catch (err) {
+    if (!signal.aborted) throw err;
   }
-
-  return current;
+  throw new Error(`handoff timed out after ${timeoutMs} ms`);
 }
 
 /**
  * Runs BG-08 in live-daemon mode against a running `sahasrad`:
  * exercises `POST /v1/schedules` with both `execution_profile: "hybrid_protocol"` and
  * `execution_profile: "turbo_browser"` against an in-process local benchmark shop server,
- * recording real `trigger_dispatch_latency_ms`, `clock_offset_ms`, `probe_rtt_ms`,
+ * recording daemon dispatch telemetry, `clock_offset_ms`, `probe_rtt_ms`,
  * and `waiting_human_payment` handoff verification.
  */
 export async function runLiveBg08(
-  client: SahasraClient,
+  client: Bg08Client,
   warmupRounds: number,
   sampleRounds: number,
   evaluate: (
     metrics: Record<string, MeasuredMetric>,
     options?: EvaluateGateOptions,
   ) => GateEvaluationResult,
+  handoffTimeoutMs = HANDOFF_TIMEOUT_MS,
 ): Promise<GateEvaluationResult> {
   const startedAt = performance.now();
-  const shop = startBg08ShopServer();
   const effectiveWarmup = Math.max(0, warmupRounds);
   const effectiveRounds = Math.max(1, sampleRounds);
-  const createdScheduleIds = new Set<string>();
-  const createdHandIds = new Set<string>();
+  const notes: string[] = [];
+  const hybridLatencies: number[] = [];
+  const hybridWall: number[] = [];
+  const turboBrowserLatencies: number[] = [];
+  const browserWall: number[] = [];
+  const probeRtts: number[] = [];
+  const clockOffsets: number[] = [];
+  const scriptPipelineLatencies: number[] = [];
+  let handoffVerified = 0;
+  let scriptPipelineBrowserLaunched = false;
+  let scriptPipelineSupported = false;
+  let schedulesSupported = false;
+  let failed = false;
 
-  const cleanupSchedule = async (scheduleId: string, handId?: string | null): Promise<void> => {
-    createdScheduleIds.delete(scheduleId);
-    await client.cancelSchedule(scheduleId).catch(() => undefined);
-    const targetHand = handId?.trim();
-    if (targetHand) {
-      createdHandIds.delete(targetHand);
-      await client.deleteHand(targetHand).catch(() => undefined);
+  const roundName = (i: number) =>
+    i < 0 ? `warmup round ${i + effectiveWarmup + 1}` : `sample round ${i + 1}`;
+  const deleteHand = async (id: string) => {
+    await client.deleteHand(id, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)).catch(() => undefined);
+  };
+  const scheduleRound = async (i: number, request: CreateScheduleRequest) => {
+    const start = performance.now();
+    const hands = new Set<string>();
+    let scheduleId: string | undefined;
+    let state: ScheduleTaskSummary['state'] | 'not_created' = 'not_created';
+    const observe = (summary: ScheduleTaskSummary) => {
+      state = summary.state;
+      if (summary.hand_id) hands.add(summary.hand_id);
+    };
+    try {
+      const initial = await client.createSchedule(request, AbortSignal.timeout(HANDOFF_TIMEOUT_MS));
+      schedulesSupported = true;
+      scheduleId = initial.schedule_id;
+      observe(initial);
+      const summary = await waitForScheduleHandoff(client, initial, observe, handoffTimeoutMs);
+      return { summary, elapsedMs: performance.now() - start };
+    } catch (err) {
+      if (!schedulesSupported && isUnsupportedEndpoint(err)) throw err;
+      throw new Error(
+        `${request.execution_profile} ${roundName(i)} (state=${state}, elapsed=${round2(performance.now() - start)} ms): ${errorMessage(err)}`,
+        { cause: err },
+      );
+    } finally {
+      if (scheduleId) {
+        await client.cancelSchedule(scheduleId, AbortSignal.timeout(CLEANUP_TIMEOUT_MS)).catch(() => undefined);
+      }
+      await Promise.all([...hands].map(deleteHand));
     }
   };
 
-  const notes: string[] = [];
-
+  let shop: Bg08ShopServerHandle | undefined;
   try {
-    const hybridLatencies: number[] = [];
-    const probeRtts: number[] = [];
-    const clockOffsets: number[] = [];
-    let handoffVerified = 0;
-
+    shop = startBg08ShopServer();
     // 1. Run hybrid_protocol rounds via POST /v1/schedules.
     for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
-      let created: ScheduleTaskSummary;
-      const wallStart = performance.now();
-      try {
-        created = await client.createSchedule({
-          name: `bg08-hybrid-${i}`,
-          enclave: 'default',
-          url: `${shop.url}/shop/item`,
-          trigger: {
-            kind: 'poll',
-            interval_ms: 500,
-            max_attempts: 5,
-            watch_mode: 'eco',
-            condition: { kind: 'text_contains', needle: 'available', case_sensitive: false },
-          },
-          handoff_mode: 'wait_for_human_payment',
-          notify_desktop: false,
-          execution_profile: 'hybrid_protocol',
-          calibrate_server_clock: true,
-          protocol_probe: {
-            url: `${shop.url}/api/stock`,
-            method: 'GET',
-            headers: { accept: 'application/json' },
-            match_json_path: 'status',
-            match_contains: 'available',
-            absent_contains: 'sold_out',
-            respect_etag: true,
-          },
-          protocol_action: {
-            url: `${shop.url}/api/order`,
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ sku: 'SAHASRA-BG08', qty: 1 }),
-            extract_checkout_url_json_path: 'checkout_url',
-            extract_order_id_json_path: 'order_id',
-            expected_status_min: 200,
-            expected_status_max: 299,
-          },
-        });
-      } catch (err) {
-        if (isUnsupportedEndpoint(err)) {
-          notes.push(
-            `Live BG-08 skipped: target sahasrad does not expose /v1/schedules (HTTP ${(err as SahasraApiError).httpStatus}).`,
-          );
-          return evaluate({}, { durationMs: round2(performance.now() - startedAt), notes });
+      const { summary, elapsedMs } = await scheduleRound(i, {
+        name: `bg08-hybrid-${i}`,
+        enclave: 'default',
+        url: `${shop.url}/shop/item`,
+        trigger: {
+          kind: 'poll',
+          interval_ms: 500,
+          max_attempts: 5,
+          watch_mode: 'eco',
+          condition: { kind: 'text_contains', needle: 'available', case_sensitive: false },
+        },
+        handoff_mode: 'wait_for_human_payment',
+        notify_desktop: false,
+        execution_profile: 'hybrid_protocol',
+        calibrate_server_clock: true,
+        protocol_probe: {
+          url: `${shop.url}/api/stock`,
+          method: 'GET',
+          headers: { accept: 'application/json' },
+          match_json_path: 'status',
+          match_contains: 'available',
+          absent_contains: 'sold_out',
+          respect_etag: true,
+        },
+        protocol_action: {
+          url: `${shop.url}/api/order`,
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ sku: 'SAHASRA-BG08', qty: 1 }),
+          extract_checkout_url_json_path: 'checkout_url',
+          extract_order_id_json_path: 'order_id',
+          expected_status_min: 200,
+          expected_status_max: 299,
+        },
+      });
+      if (i >= 0) {
+        hybridWall.push(elapsedMs);
+        recordDispatch(summary, hybridLatencies);
+        if (typeof summary.probe_rtt_ms === 'number' && Number.isFinite(summary.probe_rtt_ms)) {
+          probeRtts.push(summary.probe_rtt_ms);
         }
-        throw err;
-      }
-
-      createdScheduleIds.add(created.schedule_id);
-      let spawnedHandId: string | null | undefined = created.hand_id;
-      try {
-        const finalSummary = await waitForScheduleHandoff(client, created);
-        spawnedHandId = finalSummary.hand_id ?? spawnedHandId;
-        if (spawnedHandId) {
-          createdHandIds.add(spawnedHandId);
+        if (typeof summary.clock_offset_ms === 'number' && Number.isFinite(summary.clock_offset_ms)) {
+          clockOffsets.push(summary.clock_offset_ms);
         }
-        const wallElapsedMs = performance.now() - wallStart;
-
-        if (i >= 0) {
-          const dispatchLatency =
-            typeof finalSummary.trigger_dispatch_latency_ms === 'number' &&
-            Number.isFinite(finalSummary.trigger_dispatch_latency_ms)
-              ? finalSummary.trigger_dispatch_latency_ms
-              : wallElapsedMs;
-          hybridLatencies.push(dispatchLatency);
-
-          if (
-            typeof finalSummary.probe_rtt_ms === 'number' &&
-            Number.isFinite(finalSummary.probe_rtt_ms)
-          ) {
-            probeRtts.push(finalSummary.probe_rtt_ms);
-          }
-          if (
-            typeof finalSummary.clock_offset_ms === 'number' &&
-            Number.isFinite(finalSummary.clock_offset_ms)
-          ) {
-            clockOffsets.push(finalSummary.clock_offset_ms);
-          }
-
-          if (
-            finalSummary.state === 'waiting_human_payment' &&
-            typeof finalSummary.checkout_url === 'string' &&
-            finalSummary.checkout_url.length > 0
-          ) {
-            handoffVerified += 1;
-          }
+        if (
+          summary.state === 'waiting_human_payment' &&
+          typeof summary.checkout_url === 'string' &&
+          summary.checkout_url.length > 0
+        ) {
+          handoffVerified += 1;
         }
-      } finally {
-        await cleanupSchedule(created.schedule_id, spawnedHandId);
       }
     }
 
     // 2. Run turbo_browser comparison rounds via POST /v1/schedules.
-    const turboBrowserLatencies: number[] = [];
-    for (let i = 0; i < effectiveRounds; i += 1) {
-      const wallStart = performance.now();
-      const created = await client.createSchedule({
+    for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
+      const { summary, elapsedMs } = await scheduleRound(i, {
         name: `bg08-turbo-browser-${i}`,
         enclave: 'default',
         url: `${shop.url}/shop/item`,
@@ -875,35 +896,18 @@ export async function runLiveBg08(
         execution_profile: 'turbo_browser',
         calibrate_server_clock: true,
       });
-      createdScheduleIds.add(created.schedule_id);
-      let turboHandId: string | null | undefined = created.hand_id;
-      try {
-        const finalSummary = await waitForScheduleHandoff(client, created);
-        turboHandId = finalSummary.hand_id ?? turboHandId;
-        if (turboHandId) {
-          createdHandIds.add(turboHandId);
-        }
-        const wallElapsedMs = performance.now() - wallStart;
-        const dispatchLatency =
-          typeof finalSummary.trigger_dispatch_latency_ms === 'number' &&
-          Number.isFinite(finalSummary.trigger_dispatch_latency_ms)
-            ? finalSummary.trigger_dispatch_latency_ms
-            : wallElapsedMs;
-        turboBrowserLatencies.push(dispatchLatency);
-      } finally {
-        await cleanupSchedule(created.schedule_id, turboHandId);
+      if (i >= 0) {
+        browserWall.push(elapsedMs);
+        recordDispatch(summary, turboBrowserLatencies);
       }
     }
 
     // 3. Run 2-step zero-browser ProtocolPipeline rounds via POST /v1/hands/script/run.
-    const scriptPipelineLatencies: number[] = [];
-    let scriptPipelineBrowserLaunched = false;
-    let scriptPipelineSupported = true;
     const pipelineSpec = buildBg08TwoStepPipeline(shop.url);
 
     for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
       const wallStart = performance.now();
-      let runResult: ScriptRunResult;
+      let runResult: ScriptRunResult | undefined;
       try {
         runResult = await client.runScript({
           kind: 'protocol_pipeline',
@@ -912,125 +916,138 @@ export async function runLiveBg08(
           vars: { sku: 'SAHASRA-BG08', qty: '1' },
           materialize_browser_on_handoff: false,
           notify_desktop: false,
-        });
+        }, AbortSignal.timeout(HANDOFF_TIMEOUT_MS));
+        scriptPipelineSupported = true;
+        const elapsedMs = performance.now() - wallStart;
+        if (!runResult.ok || typeof runResult.browser_launched !== 'boolean') {
+          throw new Error(runResult.error || 'protocol pipeline failed or did not report browser launch state');
+        }
+        if (i >= 0) {
+          scriptPipelineLatencies.push(elapsedMs);
+          if (runResult.browser_launched) scriptPipelineBrowserLaunched = true;
+        }
       } catch (err) {
-        if (isUnsupportedEndpoint(err)) {
-          scriptPipelineSupported = false;
+        if (!scriptPipelineSupported && isUnsupportedEndpoint(err)) {
           notes.push(
-            `2-step zero-browser ProtocolPipeline skipped: target sahasrad does not expose POST /v1/hands/script/run (HTTP ${(err as SahasraApiError).httpStatus}).`,
+            `2-step zero-browser ProtocolPipeline skipped: target sahasrad does not expose POST /v1/hands/script/run (HTTP ${err.httpStatus}).`,
           );
           break;
         }
-        throw err;
+        throw new Error(
+          `script_pipeline ${roundName(i)} (state=${runResult?.handoff_action ?? 'unavailable'}): ${errorMessage(err)}`,
+          { cause: err },
+        );
+      } finally {
+        if (runResult?.hand_id) await deleteHand(runResult.hand_id);
       }
-      const wallElapsedMs = performance.now() - wallStart;
-      if (i >= 0) {
-        const reportedLatency =
-          typeof runResult.total_latency_ms === 'number' &&
-          Number.isFinite(runResult.total_latency_ms)
-            ? runResult.total_latency_ms
-            : wallElapsedMs;
-        scriptPipelineLatencies.push(reportedLatency);
-        if (runResult.browser_launched) {
-          scriptPipelineBrowserLaunched = true;
-        }
-      }
-    }
-
-    const hybridSummary = summarizeSamples(hybridLatencies);
-    const turboSummary = summarizeSamples(turboBrowserLatencies);
-    const hybridP50 = Math.max(hybridSummary.p50, 0.05);
-    const speedupRatio = round2(turboSummary.p50 / hybridP50);
-    const handoffPct = round2((handoffVerified / effectiveRounds) * 100);
-
-    const metrics: Record<string, MeasuredMetric> = {
-      hybrid_trigger_p95_ms: makeLatencyMetric(
-        'hybrid_trigger_p95_ms',
-        hybridSummary,
-        `Live sahasrad hybrid_protocol trigger_dispatch_latency_ms (${effectiveRounds} rounds, p50=${round2(hybridSummary.p50)} ms)`,
-      ),
-      hybrid_vs_browser_speedup_ratio: {
-        metric: 'hybrid_vs_browser_speedup_ratio',
-        value: speedupRatio,
-        unit: 'x',
-        samples: effectiveRounds,
-        note: `Live turbo_browser p50=${round2(turboSummary.p50)} ms vs hybrid_protocol p50=${round2(hybridSummary.p50)} ms`,
-      },
-      human_payment_handoff_pct: {
-        metric: 'human_payment_handoff_pct',
-        value: handoffPct,
-        unit: '%',
-        samples: effectiveRounds,
-        note: `${handoffVerified}/${effectiveRounds} live hybrid_protocol schedules entered waiting_human_payment with checkout_url`,
-      },
-      trigger_dispatch_latency_ms: makeLatencyMetric(
-        'trigger_dispatch_latency_ms',
-        hybridSummary,
-        'Real daemon-reported trigger_dispatch_latency_ms for hybrid_protocol',
-      ),
-      turbo_browser_trigger_p95_ms: makeLatencyMetric(
-        'turbo_browser_trigger_p95_ms',
-        turboSummary,
-        'Real daemon-reported trigger_dispatch_latency_ms for turbo_browser',
-      ),
-    };
-
-    if (scriptPipelineSupported && scriptPipelineLatencies.length > 0) {
-      const spSummary = summarizeSamples(scriptPipelineLatencies);
-      metrics['script_pipeline_latency_ms'] = makeLatencyMetric(
-        'script_pipeline_latency_ms',
-        spSummary,
-        `Live sahasrad POST /v1/hands/script/run 2-step ProtocolPipeline (${scriptPipelineLatencies.length} rounds, p50=${round2(spSummary.p50)} ms)`,
-      );
-      metrics['script_pipeline_browser_launched'] = {
-        metric: 'script_pipeline_browser_launched',
-        value: scriptPipelineBrowserLaunched ? 1 : 0,
-        unit: 'bool',
-        samples: scriptPipelineLatencies.length,
-        note: `script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}; live 2-step ProtocolPipeline)`,
-      };
-      notes.push(
-        `Live 2-step zero-browser ProtocolPipeline (${scriptPipelineLatencies.length} rounds): script_pipeline_latency_ms p50=${round2(spSummary.p50)} ms, p95=${round2(spSummary.p95)} ms, script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}).`,
-      );
-    }
-
-    if (probeRtts.length > 0) {
-      metrics['probe_rtt_ms'] = makeLatencyMetric(
-        'probe_rtt_ms',
-        summarizeSamples(probeRtts),
-        'Real daemon-reported protocol probe RTT',
-      );
-    }
-    if (clockOffsets.length > 0) {
-      const offsetSummary = summarizeSamples(clockOffsets);
-      metrics['clock_offset_ms'] = {
-        metric: 'clock_offset_ms',
-        value: round2(offsetSummary.p50),
-        unit: 'ms',
-        samples: offsetSummary.count,
-        note: 'Real daemon-reported HTTP Date clock calibration offset',
-      };
     }
 
     notes.push(
       `Executed live sahasrad BG-08 against local benchmark shop ${shop.url} (${effectiveRounds} hybrid_protocol + ${effectiveRounds} turbo_browser rounds).`,
     );
-
-    return evaluate(metrics, {
-      durationMs: round2(performance.now() - startedAt),
-      notes,
-    });
   } catch (err) {
-    notes.push(`Live BG-08 skipped due to daemon error: ${errorMessage(err)}`);
-    return evaluate({}, { durationMs: round2(performance.now() - startedAt), notes });
+    if (!schedulesSupported && isUnsupportedEndpoint(err)) {
+      notes.push(`Live BG-08 skipped: target sahasrad does not expose /v1/schedules (HTTP ${err.httpStatus}).`);
+      return evaluate({}, { durationMs: round2(performance.now() - startedAt), notes });
+    }
+    failed = true;
+    notes.push(`Live BG-08 failed: ${errorMessage(err)}`);
   } finally {
-    for (const id of [...createdScheduleIds]) {
-      await cleanupSchedule(id);
-    }
-    for (const handId of [...createdHandIds]) {
-      createdHandIds.delete(handId);
-      await client.deleteHand(handId).catch(() => undefined);
-    }
-    shop.stop();
+    shop?.stop();
   }
+
+  const metrics: Record<string, MeasuredMetric> = {};
+  if (hybridWall.length === effectiveRounds) {
+    metrics.human_payment_handoff_pct = {
+      metric: 'human_payment_handoff_pct',
+      value: round2((handoffVerified / effectiveRounds) * 100),
+      unit: '%',
+      samples: effectiveRounds,
+      note: `${handoffVerified}/${effectiveRounds} schedules entered waiting_human_payment with checkout_url`,
+    };
+  }
+  if (hybridWall.length > 0) {
+    metrics.hybrid_handoff_p95_ms = makeLatencyMetric(
+      'hybrid_handoff_p95_ms', summarizeSamples(hybridWall), 'Client wall time from create through observed handoff',
+    );
+  }
+  if (browserWall.length > 0) {
+    metrics.browser_handoff_p95_ms = makeLatencyMetric(
+      'browser_handoff_p95_ms', summarizeSamples(browserWall), 'Client wall time from create through observed handoff',
+    );
+  }
+  const hybrid = hybridLatencies.length > 0 ? summarizeSamples(hybridLatencies) : null;
+  const turbo = turboBrowserLatencies.length > 0 ? summarizeSamples(turboBrowserLatencies) : null;
+  const dispatchNote = 'Daemon dispatch time in ms, using microseconds when available. A legacy zero lacks sub-ms precision.';
+  const roundDispatch = (value: number) => Number(value.toFixed(3));
+  if (hybrid) {
+    metrics.trigger_dispatch_latency_ms = makeLatencyMetric('trigger_dispatch_latency_ms', hybrid, dispatchNote, roundDispatch);
+    if (hybrid.count === effectiveRounds) {
+      metrics.hybrid_trigger_p95_ms = makeLatencyMetric('hybrid_trigger_p95_ms', hybrid, dispatchNote, roundDispatch);
+    }
+  }
+  if (turbo) {
+    metrics.turbo_browser_trigger_p95_ms = makeLatencyMetric(
+      'turbo_browser_trigger_p95_ms', turbo, dispatchNote, roundDispatch,
+    );
+  }
+  if (hybrid?.count === effectiveRounds && turbo?.count === effectiveRounds && hybrid.p50 > 0 && turbo.p50 > 0) {
+    metrics.hybrid_vs_browser_speedup_ratio = {
+      metric: 'hybrid_vs_browser_speedup_ratio',
+      value: round2(turbo.p50 / hybrid.p50),
+      unit: 'x',
+      samples: effectiveRounds,
+      note: `Daemon dispatch p50: turbo_browser ${turbo.p50} ms, hybrid_protocol ${hybrid.p50} ms`,
+    };
+  } else {
+    notes.push('Speedup left SKIP: missing dispatch telemetry or median below timer resolution.');
+  }
+  for (const [profile, samples] of [['hybrid_protocol', hybridWall], ['turbo_browser', browserWall]] as const) {
+    if (samples.length > 0) {
+      notes.push(`Client ${profile} create-to-handoff p50 (includes polling): ${round2(summarizeSamples(samples).p50)} ms (${samples.length}/${effectiveRounds} samples).`);
+    }
+  }
+
+  if (scriptPipelineSupported && scriptPipelineLatencies.length > 0) {
+    const spSummary = summarizeSamples(scriptPipelineLatencies);
+    metrics['script_pipeline_latency_ms'] = makeLatencyMetric(
+      'script_pipeline_latency_ms',
+      spSummary,
+      `Live sahasrad POST /v1/hands/script/run 2-step ProtocolPipeline (${scriptPipelineLatencies.length} rounds, p50=${round2(spSummary.p50)} ms)`,
+    );
+    metrics['script_pipeline_browser_launched'] = {
+      metric: 'script_pipeline_browser_launched',
+      value: scriptPipelineBrowserLaunched ? 1 : 0,
+      unit: 'bool',
+      samples: scriptPipelineLatencies.length,
+      note: `script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : 'no browser launch reported'}; live 2-step ProtocolPipeline)`,
+    };
+    notes.push(
+      `Live 2-step zero-browser ProtocolPipeline (${scriptPipelineLatencies.length} rounds): script_pipeline_latency_ms p50=${round2(spSummary.p50)} ms, p95=${round2(spSummary.p95)} ms, script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : 'no browser launch reported'}).`,
+    );
+  }
+
+  if (probeRtts.length > 0) {
+    metrics['probe_rtt_ms'] = makeLatencyMetric(
+      'probe_rtt_ms',
+      summarizeSamples(probeRtts),
+      'Real daemon-reported protocol probe RTT',
+    );
+  }
+  if (clockOffsets.length > 0) {
+    const offsetSummary = summarizeSamples(clockOffsets);
+    metrics['clock_offset_ms'] = {
+      metric: 'clock_offset_ms',
+      value: round2(offsetSummary.p50),
+      unit: 'ms',
+      samples: offsetSummary.count,
+      note: 'Real daemon-reported HTTP Date clock calibration offset',
+    };
+  }
+
+  const result = evaluate(metrics, {
+    durationMs: round2(performance.now() - startedAt),
+    notes,
+  });
+  return failed ? { ...result, status: 'FAIL' } : result;
 }

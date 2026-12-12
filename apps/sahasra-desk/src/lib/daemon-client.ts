@@ -45,6 +45,9 @@ import type {
   GovernorEvictionCandidateDto,
   GovernorWatermark,
   HandKind,
+  HandNavigationRequest,
+  HandPageDetails,
+  HandSnapshot,
   HandState,
   HandSummary,
   HealthResponse,
@@ -202,6 +205,7 @@ declare global {
 const MAX_EVENT_BUFFER = 200;
 const REQUEST_TIMEOUT_MS = 3500;
 const EXPORT_REQUEST_TIMEOUT_MS = 15000;
+const BROWSER_OPERATION_TIMEOUT_MS = 45000;
 const TEMPLATE_VAR_REGEX = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
 const SENSITIVE_VAR_REGEX =
   /(totp|otp|token|pass|secret|key|pin|cvv|ssn|auth|cookie|bearer|credential)/i;
@@ -242,17 +246,21 @@ export function defaultDaemonConfig(): DaemonClientConfig {
       : undefined;
   const envUrl = metaEnv?.VITE_SAHASRA_DAEMON_URL;
   const envToken = metaEnv?.VITE_SAHASRA_DAEMON_TOKEN;
+  const tauri = isTauriRuntime();
   return {
-    baseUrl: envUrl?.trim() || 'http://127.0.0.1:47821',
-    bearerToken: envToken?.trim() || '',
+    baseUrl: typeof window !== 'undefined' && !tauri &&
+      (!envUrl?.trim() || /^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(?=[:/]|$)/i.test(envUrl.trim()))
+        ? window.location.origin
+        : envUrl?.trim() || 'http://127.0.0.1:47821',
+    bearerToken: tauri ? '' : envToken?.trim() || '',
   };
 }
 
-function buildHeaders(token: string): Record<string, string> {
+function buildHeaders(token: string, hasBody: boolean): Record<string, string> {
   const headers: Record<string, string> = {
     Accept: 'application/json',
-    'Content-Type': 'application/json',
   };
+  if (hasBody) headers['Content-Type'] = 'application/json';
   if (token.trim()) {
     headers.Authorization = `Bearer ${token.trim()}`;
   }
@@ -309,21 +317,20 @@ function formatAuthRbacReason(endpointLabel: string, err: unknown): string {
 
 function normalizeTakeoverResponse(
   raw: unknown,
-  handId: string,
-  fallbackTokenPrefix: string
+  handId: string
 ): TakeoverResult {
-  const ack = isRecord(raw) ? raw : {};
+  if (!isRecord(raw) || !nonEmptyStringOrNull(raw.takeover_token) ||
+      raw.agent_queue_frozen !== true || normalizeHandState(raw.state) !== 'Paused') {
+    throw new Error('Daemon did not confirm human takeover');
+  }
+  const ack = raw;
   return {
     hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
     state: normalizeHandState(ack.state ?? 'Paused'),
     pause_reason: normalizePauseReason(ack.pause_reason) ?? 'Takeover',
-    takeover_token:
-      typeof ack.takeover_token === 'string' && ack.takeover_token
-        ? ack.takeover_token
-        : `${fallbackTokenPrefix}_${handId}`,
-    agent_queue_frozen:
-      typeof ack.agent_queue_frozen === 'boolean' ? ack.agent_queue_frozen : true,
-    zero_restart: typeof ack.zero_restart === 'boolean' ? ack.zero_restart : true,
+    takeover_token: String(ack.takeover_token),
+    agent_queue_frozen: true,
+    zero_restart: ack.zero_restart === true,
   };
 }
 
@@ -332,13 +339,19 @@ function normalizeResumeResponse(
   handId: string,
   humanNote: string
 ): ResumeResult {
-  const ack = isRecord(raw) ? raw : {};
+  if (!isRecord(raw) || normalizeHandState(raw.state) !== 'Running' ||
+      typeof raw.snapshot_rev !== 'number') {
+    throw new Error('Daemon did not confirm resume');
+  }
+  const ack = raw;
+  const engine = normalizeBrowserEngineId(ack.engine);
   return {
     hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
+    ...(engine && { engine }),
     previous_state: normalizeHandState(ack.previous_state ?? 'Paused'),
-    state: normalizeHandState(ack.state ?? 'Running'),
+    state: 'Running',
     url: typeof ack.url === 'string' && ack.url ? ack.url : 'about:blank',
-    snapshot_rev: Number.isFinite(Number(ack.snapshot_rev)) ? Number(ack.snapshot_rev) : 1,
+    snapshot_rev: raw.snapshot_rev,
     human_note:
       typeof ack.human_note === 'string' ? ack.human_note : humanNote.trim() || null,
   };
@@ -378,7 +391,7 @@ export function buildDefaultDeskDagNodes(
   ];
 }
 
-function extractErrorMessage(err: unknown, fallback: string): string {
+export function extractErrorMessage(err: unknown, fallback: string): string {
   if (err instanceof Error) {
     const msg = err.message.trim();
     if (msg.length > 0) {
@@ -416,7 +429,7 @@ async function fetchJson<T>(
     const response = await fetch(url, {
       ...init,
       headers: {
-        ...buildHeaders(config.bearerToken),
+        ...buildHeaders(config.bearerToken, init?.body != null),
         ...(init?.headers ?? {}),
       },
       signal: controller.signal,
@@ -555,14 +568,12 @@ function normalizePolicy(raw: unknown): EnclavePolicy {
   return 'autonomous';
 }
 
-function normalizeHandSummary(raw: unknown, fallbackIndex = 0): HandSummary | null {
+function normalizeHandSummary(raw: unknown): HandSummary | null {
   if (!isRecord(raw)) {
     return null;
   }
-  const handId =
-    typeof raw.hand_id === 'string' && raw.hand_id.trim()
-      ? raw.hand_id.trim()
-      : `h${fallbackIndex + 1}`;
+  const handId = nonEmptyStringOrNull(raw.hand_id);
+  if (!handId) return null;
   const name =
     typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `Hand ${handId}`;
   const enclave =
@@ -602,6 +613,10 @@ function normalizeHandSummary(raw: unknown, fallbackIndex = 0): HandSummary | nu
         : new Date().toISOString(),
   };
 
+  const engine = normalizeBrowserEngineId(raw.engine);
+  if (engine) {
+    summary.engine = engine;
+  }
   if (typeof raw.agent_label === 'string') {
     summary.agent_label = raw.agent_label;
   }
@@ -658,11 +673,10 @@ function extractHandsArray(raw: unknown): HandSummary[] | null {
     return null;
   }
   const normalized: HandSummary[] = [];
-  for (let i = 0; i < list.length; i += 1) {
-    const item = normalizeHandSummary(list[i], i);
-    if (item) {
-      normalized.push(item);
-    }
+  for (const rawHand of list) {
+    const hand = normalizeHandSummary(rawHand);
+    if (!hand) return null;
+    normalized.push(hand);
   }
   return normalized;
 }
@@ -918,7 +932,7 @@ export async function requestLiveTakeover(
         offlineReasonFromPayload(ack, `Daemon offline while requesting takeover for ${handId}`)
       );
     }
-    return normalizeTakeoverResponse(ack, handId, 'tk_tauri');
+    return normalizeTakeoverResponse(ack, handId);
   }
   const base = config.baseUrl.replace(/\/+$/, '');
   const raw = await fetchJson<unknown>(
@@ -927,9 +941,10 @@ export async function requestLiveTakeover(
     {
       method: 'POST',
       body: JSON.stringify({ reason }),
-    }
+    },
+    BROWSER_OPERATION_TIMEOUT_MS
   );
-  return normalizeTakeoverResponse(raw, handId, 'tk_http');
+  return normalizeTakeoverResponse(raw, handId);
 }
 
 export async function requestLiveResume(
@@ -962,7 +977,8 @@ export async function requestLiveResume(
         snapshot: refreshSnapshot,
         note: humanNote.trim() || undefined,
       }),
-    }
+    },
+    BROWSER_OPERATION_TIMEOUT_MS
   );
   return normalizeResumeResponse(raw, handId, humanNote);
 }
@@ -2586,6 +2602,7 @@ function normalizeBrowserEngineId(raw: unknown): BrowserEngineId | null {
   const value = String(raw).trim().toLowerCase();
   if (
     value === 'chromium' ||
+    value === 'native_http_eco' ||
     value === 'obscura' ||
     value === 'moli' ||
     value === 'lightpanda' ||
@@ -3844,6 +3861,7 @@ export function normalizeScheduleTaskSummary(
     clock_offset_ms: optionalFiniteNumber(raw.clock_offset_ms),
     probe_rtt_ms: optionalFiniteNumber(raw.probe_rtt_ms),
     trigger_dispatch_latency_ms: optionalFiniteNumber(raw.trigger_dispatch_latency_ms),
+    trigger_dispatch_latency_us: optionalFiniteNumber(raw.trigger_dispatch_latency_us),
     checkout_url: nonEmptyStringOrNull(raw.checkout_url),
     order_id: nonEmptyStringOrNull(raw.order_id),
     persisted: typeof raw.persisted === 'boolean' ? raw.persisted : true,
@@ -5247,6 +5265,7 @@ export class DaemonControlClient {
   private config: DaemonClientConfig;
   private _connectionMode: ConnectionMode = 'demo-simulation';
   private _daemonConnected = false;
+  private snapshotGeneration = 0;
   private eventBuffer: DaemonEventDto[] = [];
   private listeners: Set<(event: DaemonEventDto) => void> = new Set();
   private seqCounter = 0;
@@ -5475,26 +5494,12 @@ export class DaemonControlClient {
     };
   }
 
-  private buildDemoSnapshot(
-    currentHands: HandSummary[] | undefined,
-    currentEdition: Edition,
-    fallbackReason: string | null,
-    authError: string | null = null
-  ): DaemonSnapshotResult {
-    this._connectionMode = 'demo-simulation';
+  public setDataSource(preferLive: boolean): void {
+    this.snapshotGeneration += 1;
     this._daemonConnected = false;
-    const hands =
-      currentHands && currentHands.length > 0 ? currentHands : [...INITIAL_DEMO_HANDS];
-    return {
-      mode: 'demo-simulation',
-      daemonConnected: false,
-      fallbackReason,
-      authError,
-      health: computeDemoHealth(hands, currentEdition),
-      hands,
-      license: buildLicenseStatus(currentEdition),
-      auditRecords: [...INITIAL_DEMO_AUDIT_RECORDS],
-    };
+    this._connectionMode = preferLive
+      ? (isTauriRuntime() ? 'live-tauri' : 'live-http')
+      : 'demo-simulation';
   }
 
   public async fetchSnapshot(
@@ -5502,152 +5507,153 @@ export class DaemonControlClient {
     currentHands?: HandSummary[],
     currentEdition: Edition = 'community'
   ): Promise<DaemonSnapshotResult> {
-    if (!preferLive) {
-      return this.buildDemoSnapshot(currentHands, currentEdition, null);
-    }
-
-    const started = nowMs();
     const tauri = getTauriInternals();
-
-    if (tauri) {
-      try {
-        const healthRaw = await tauri.invoke<Record<string, unknown>>('daemon_health');
-        if (isOfflineHealthPayload(healthRaw)) {
-          const socketPath = String(healthRaw.socket_path ?? '~/.sahasra/sahasrad.sock');
-          const reason = offlineReasonFromPayload(
-            healthRaw,
-            `Local sahasrad daemon offline at ${socketPath}. Running interactive demo simulation.`
-          );
-          return this.buildDemoSnapshot(currentHands, currentEdition, reason);
-        }
-
-        const latency = nowMs() - started;
-        const health = normalizeHealthPayload(healthRaw, latency);
-
-        let hands: HandSummary[] = currentHands ? [...currentHands] : [];
-        try {
-          const handsRaw = await tauri.invoke<unknown>('list_hands');
-          if (isRecord(handsRaw) && handsRaw.daemon_connected === false && isAuthOrRbacError(handsRaw)) {
-            const authReason = formatAuthRbacReason('sahasrad /v1/hands', handsRaw);
-            return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
-          }
-          const extracted = extractHandsArray(handsRaw);
-          if (extracted !== null) {
-            hands = extracted;
-          }
-        } catch (err) {
-          if (isAuthOrRbacError(err)) {
-            const authReason = formatAuthRbacReason('sahasrad /v1/hands', err);
-            return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
-          }
-          // Retain previous hands if list_hands fails transiently.
-        }
-
-        this._connectionMode = 'live-tauri';
-        this._daemonConnected = true;
-
-        let license = buildLicenseStatus(health.edition);
-        try {
-          const licenseRaw = await tauri.invoke<unknown>('license_status');
-          license = normalizeLicensePayload(licenseRaw, health.edition);
-        } catch {
-          // Fall back to edition-derived license metadata.
-        }
-
-        let auditRecords: AuditRecordDto[] = [];
-        try {
-          const auditRaw = await tauri.invoke<unknown>('list_audit_events', { limit: 50 });
-          auditRecords = extractAuditRecords(auditRaw);
-        } catch {
-          auditRecords = [];
-        }
-
-        return {
-          mode: 'live-tauri',
-          daemonConnected: true,
-          fallbackReason: null,
-          authError: null,
-          health,
-          hands,
-          license,
-          auditRecords,
-        };
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : 'Tauri UDS IPC unavailable';
-        return this.buildDemoSnapshot(
-          currentHands,
-          currentEdition,
-          `Tauri UDS bridge unreachable (${detail}). Running interactive demo simulation.`
-        );
-      }
+    const mode = preferLive ? (tauri ? 'live-tauri' : 'live-http') : 'demo-simulation';
+    if (mode !== this._connectionMode) this.setDataSource(preferLive);
+    const generation = ++this.snapshotGeneration;
+    if (!preferLive) {
+      const hands = currentHands ?? [...INITIAL_DEMO_HANDS];
+      return {
+        mode,
+        daemonConnected: false,
+        fallbackReason: null,
+        health: computeDemoHealth(hands, currentEdition),
+        hands,
+        license: buildLicenseStatus(currentEdition),
+        auditRecords: [...INITIAL_DEMO_AUDIT_RECORDS],
+      };
     }
 
-    const base = this.config.baseUrl.replace(/\/+$/, '');
+    const config = this.config;
+    const base = config.baseUrl.replace(/\/+$/, '');
+    const healthPath = tauri ? 'local sahasrad' : `${base}/v1/health`;
+    const handsPath = tauri ? 'sahasrad /v1/hands' : `${base}/v1/hands`;
+    const get = (path: string, command: string, args?: Record<string, unknown>) =>
+      tauri ? tauri.invoke<unknown>(command, args) : fetchJson<unknown>(`${base}${path}`, config);
+    let endpoint = healthPath;
     try {
-      const healthRaw = await fetchJson<Record<string, unknown>>(`${base}/v1/health`, this.config);
-      if (isOfflineHealthPayload(healthRaw)) {
-        const reason = offlineReasonFromPayload(
-          healthRaw,
-          `Daemon offline at ${base}/v1/health. Running interactive demo simulation.`
-        );
-        return this.buildDemoSnapshot(currentHands, currentEdition, reason);
+      const started = nowMs();
+      const healthRaw = await get('/v1/health', 'daemon_health');
+      if (!isRecord(healthRaw) || isOfflineHealthPayload(healthRaw) ||
+        (typeof healthRaw.version !== 'string' && typeof healthRaw.daemon_version !== 'string')) {
+        throw new Error(extractErrorMessage(healthRaw, 'Invalid or offline daemon health response'));
+      }
+      const health = normalizeHealthPayload(healthRaw, nowMs() - started);
+      endpoint = handsPath;
+      const handsRaw = await get('/v1/hands', 'list_hands');
+      const hands = extractHandsArray(handsRaw);
+      if (hands === null) {
+        throw new Error(extractErrorMessage(handsRaw, 'Invalid or offline Hand list response'));
       }
 
-      const latency = nowMs() - started;
-      const health = normalizeHealthPayload(healthRaw, latency);
-
-      let hands: HandSummary[] = currentHands ? [...currentHands] : [];
-      try {
-        const handsRaw = await fetchJson<unknown>(`${base}/v1/hands`, this.config);
-        const extracted = extractHandsArray(handsRaw);
-        if (extracted !== null) {
-          hands = extracted;
-        }
-      } catch (err) {
-        if (isAuthOrRbacError(err)) {
-          const authReason = formatAuthRbacReason(`${base}/v1/hands`, err);
-          return this.buildDemoSnapshot(currentHands, currentEdition, authReason, authReason);
-        }
-        // Retain current list if hands endpoint fails transiently.
-      }
-
-      this._connectionMode = 'live-http';
-      this._daemonConnected = true;
-
-      let license = buildLicenseStatus(health.edition);
-      try {
-        const licenseRaw = await fetchJson<unknown>(`${base}/v1/license`, this.config);
-        license = normalizeLicensePayload(licenseRaw, health.edition);
-      } catch {
-        // Fall back to edition-derived license metadata.
-      }
-
-      let auditRecords: AuditRecordDto[] = [];
-      try {
-        const auditRaw = await fetchJson<unknown>(`${base}/v1/audit?limit=50`, this.config);
-        auditRecords = extractAuditRecords(auditRaw);
-      } catch {
-        auditRecords = [];
-      }
-
+      const [licenseResult, auditResult] = await Promise.allSettled([
+        get('/v1/license', 'license_status'),
+        get('/v1/audit?limit=50', 'list_audit_events', { limit: 50 }),
+      ]);
+      if (generation === this.snapshotGeneration) this._daemonConnected = true;
       return {
-        mode: 'live-http',
+        mode,
         daemonConnected: true,
         fallbackReason: null,
         authError: null,
         health,
         hands,
-        license,
-        auditRecords,
+        license: licenseResult.status === 'fulfilled'
+          ? normalizeLicensePayload(licenseResult.value, health.edition)
+          : buildLicenseStatus(health.edition),
+        auditRecords: auditResult.status === 'fulfilled'
+          ? extractAuditRecords(auditResult.value)
+          : [],
       };
     } catch (err) {
-      const detail = err instanceof Error ? err.message : 'Unable to reach sahasrad';
-      return this.buildDemoSnapshot(
-        currentHands,
-        currentEdition,
-        `Daemon unreachable at ${base}/v1/health (${detail}). Running interactive demo simulation.`
-      );
+      if (generation === this.snapshotGeneration) this._daemonConnected = false;
+      const authError = isAuthOrRbacError(err) ? formatAuthRbacReason(endpoint, err) : null;
+      return {
+        mode,
+        daemonConnected: false,
+        fallbackReason: authError ?? `${endpoint}: ${extractErrorMessage(err, 'Unable to reach daemon')}`,
+        authError,
+        health: normalizeHealthPayload({ status: 'offline' }, 0),
+        hands: [],
+        license: buildLicenseStatus('community'),
+        auditRecords: [],
+      };
     }
+  }
+
+  private requireLiveConnection(): void {
+    if (!this._daemonConnected) throw new Error('Sahasra daemon is offline. Refresh the connection and try again.');
+  }
+
+  private async requestBrowserOperation(
+    path: string,
+    init: RequestInit,
+    command: string,
+    args: Record<string, unknown>,
+    timeoutMs = BROWSER_OPERATION_TIMEOUT_MS
+  ): Promise<Record<string, unknown>> {
+    this.requireLiveConnection();
+    let raw: unknown;
+    if (this._connectionMode === 'live-tauri') {
+      const tauri = getTauriInternals();
+      if (!tauri) throw new Error('Tauri IPC is unavailable');
+      try {
+        const response = await tauri.invoke<unknown>(command, args);
+        const bridge = unwrapBridgeResponse(response);
+        if (!bridge.connected || !bridge.ok) {
+          throw new Error(extractErrorMessage(response, `Daemon rejected ${command}`));
+        }
+        raw = bridge.data;
+      } catch (err) {
+        throw new Error(extractErrorMessage(err, `Daemon rejected ${command}`));
+      }
+    } else {
+      const base = this.config.baseUrl.replace(/\/+$/, '');
+      raw = await fetchJson<unknown>(`${base}${path}`, this.config, init, timeoutMs);
+    }
+    if (!isRecord(raw)) throw new Error(`Invalid response from ${path}`);
+    return raw;
+  }
+
+  public async getHand(handId: string): Promise<HandSummary> {
+    const raw = await this.requestBrowserOperation(
+      `/v1/hands/${encodeURIComponent(handId)}`, {}, 'get_hand', { handId }, REQUEST_TIMEOUT_MS
+    );
+    const hand = normalizeHandSummary(raw);
+    if (hand?.hand_id !== handId) throw new Error('Invalid Hand details');
+    return hand;
+  }
+
+  public async navigateHand(hand: HandSummary, payload: HandNavigationRequest): Promise<HandPageDetails> {
+    if (this._connectionMode === 'demo-simulation') {
+      const url = payload.action === 'goto' ? payload.url : hand.url;
+      return { url, title: url === hand.url ? hand.title : url, snapshot_rev: hand.snapshot_rev };
+    }
+    const handId = hand.hand_id;
+    const raw = await this.requestBrowserOperation(
+      `/v1/hands/${encodeURIComponent(handId)}/navigate`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'navigate_hand', { handId, payload }
+    );
+    if (typeof raw.url !== 'string' || typeof raw.title !== 'string' ||
+        typeof raw.snapshot_rev !== 'number') throw new Error('Invalid navigation response');
+    return { url: raw.url, title: raw.title, snapshot_rev: raw.snapshot_rev };
+  }
+
+  public async snapshotHand(hand: HandSummary): Promise<HandSnapshot> {
+    if (this._connectionMode === 'demo-simulation') {
+      return { url: hand.url, title: hand.title, snapshot_rev: hand.snapshot_rev, text: `Demo snapshot: ${hand.title}\n${hand.url}` };
+    }
+    const handId = hand.hand_id;
+    const payload = { mode: 'full', max_nodes: 200, include_text: true };
+    const raw = await this.requestBrowserOperation(
+      `/v1/hands/${encodeURIComponent(handId)}/snapshot`,
+      { method: 'POST', body: JSON.stringify(payload) },
+      'snapshot_hand', { handId, payload }
+    );
+    if (typeof raw.url !== 'string' || typeof raw.title !== 'string' ||
+        typeof raw.rev !== 'number' || typeof raw.text !== 'string') throw new Error('Invalid snapshot response');
+    return { url: raw.url, title: raw.title, snapshot_rev: raw.rev, text: raw.text };
   }
 
   public async createHand(req: CreateHandRequestDto): Promise<HandSummary> {
@@ -5657,74 +5663,41 @@ export class DaemonControlClient {
     const engineMode: EngineMode = req.engine_mode ?? 'full';
     const interactionMode: InteractionMode = req.interaction_mode ?? 'observe';
 
-    let created: HandSummary | null = null;
-
-    if (this._daemonConnected) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('create_hand', {
-            name,
-            enclave,
-            url,
-            engineMode,
-            interactionMode,
-          });
-          if (isRecord(resp) && resp.daemon_connected !== false && resp.ok !== false) {
-            const inner = isRecord(resp.data) ? resp.data : resp;
-            if (typeof inner.hand_id === 'string') {
-              created = normalizeHandSummary(inner);
-            }
-          }
-        } catch {
-          created = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(`${base}/v1/hands`, this.config, {
-            method: 'POST',
-            body: JSON.stringify({
-              name,
-              enclave,
-              url,
-              engine_mode: engineMode,
-              interaction_mode: interactionMode,
-            }),
-          });
-          created = normalizeHandSummary(resp);
-        } catch {
-          created = null;
-        }
-      }
+    if (this._connectionMode !== 'demo-simulation') {
+      const raw = await this.requestBrowserOperation('/v1/hands', {
+        method: 'POST',
+        body: JSON.stringify({ name, enclave, url, engine_mode: engineMode, engine: req.engine, interaction_mode: interactionMode }),
+      }, 'create_hand', { name, enclave, url, engineMode, engine: req.engine, interactionMode });
+      if (!nonEmptyStringOrNull(raw.hand_id)) throw new Error('Daemon did not return the created Hand');
+      const created = normalizeHandSummary(raw);
+      if (!created) throw new Error('Invalid created Hand response');
+      return created;
     }
 
-    if (!created) {
-      const nextNum = this.demoHandCounter++;
-      const handId = `h${nextNum}`;
-      const now = new Date().toISOString();
-      created = {
-        hand_id: handId,
-        uuid: `demo-hand-${handId}-${Date.now().toString(36)}`,
-        name,
-        enclave,
-        kind: engineMode === 'cli' ? 'cli' : 'browser',
-        engine_mode: engineMode,
-        interaction_mode: interactionMode,
-        policy: enclave === 'work' || enclave === 'staging' ? 'supervised' : 'autonomous',
-        state: 'Running',
-        pause_reason: null,
-        url,
-        title: name,
-        rss_mb: engineMode === 'eco' ? 68 : engineMode === 'cli' ? 42 : 156,
-        snapshot_rev: 1,
-        agent_label: 'sahasra-desk',
-        last_action: 'hand created',
-        chromium_pid: 48500 + nextNum,
-        cursor: null,
-        updated_at: now,
-      };
-    }
+    const nextNum = this.demoHandCounter++;
+    const handId = `h${nextNum}`;
+    const now = new Date().toISOString();
+    const created: HandSummary = {
+      hand_id: handId,
+      uuid: `demo-hand-${handId}-${Date.now().toString(36)}`,
+      name,
+      enclave,
+      kind: engineMode === 'cli' ? 'cli' : 'browser',
+      engine_mode: engineMode,
+      interaction_mode: interactionMode,
+      policy: enclave === 'work' || enclave === 'staging' ? 'supervised' : 'autonomous',
+      state: 'Running',
+      pause_reason: null,
+      url,
+      title: name,
+      rss_mb: engineMode === 'eco' ? 68 : engineMode === 'cli' ? 42 : 156,
+      snapshot_rev: 1,
+      agent_label: 'sahasra-desk',
+      last_action: 'hand created',
+      chromium_pid: 48500 + nextNum,
+      cursor: null,
+      updated_at: now,
+    };
 
     this.emitEvent({
       type: 'hand.state_changed',
@@ -5747,26 +5720,14 @@ export class DaemonControlClient {
   }
 
   public async deleteHand(handId: string): Promise<{ hand_id: string; deleted: boolean }> {
-    if (this._daemonConnected) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          await tauri.invoke<unknown>('delete_hand', { handId });
-        } catch {
-          // Still emit local closure fallback when offline.
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(handId)}`,
-            this.config,
-            { method: 'DELETE' }
-          );
-        } catch {
-          // Still emit local closure fallback when offline.
-        }
+    if (this._connectionMode !== 'demo-simulation') {
+      const result = await this.requestBrowserOperation(
+        `/v1/hands/${encodeURIComponent(handId)}`, { method: 'DELETE' }, 'delete_hand', { handId }
+      );
+      if (normalizeHandState(result.state) !== 'Closed' && result.deleted !== true) {
+        throw new Error('Daemon did not confirm that the Hand closed');
       }
+      return { hand_id: handId, deleted: true };
     }
 
     this.emitEvent({
@@ -5789,26 +5750,20 @@ export class DaemonControlClient {
     handId: string,
     reason = 'Control Deck keyboard takeover'
   ): Promise<TakeoverResult> {
-    let result: TakeoverResult | null = null;
-
-    if (this._daemonConnected) {
-      try {
-        result = await requestLiveTakeover(this.config, handId, reason);
-      } catch {
-        result = null;
-      }
+    if (this._connectionMode !== 'demo-simulation') {
+      this.requireLiveConnection();
+      return await requestLiveTakeover(this.config, handId, reason)
+        .catch((err: unknown) => { throw new Error(extractErrorMessage(err, 'Takeover failed')); });
     }
 
-    if (!result) {
-      result = {
-        hand_id: handId,
-        state: 'Paused',
-        pause_reason: 'Takeover',
-        takeover_token: `tk_demo_${handId}_${Date.now().toString(36)}`,
-        agent_queue_frozen: true,
-        zero_restart: true,
-      };
-    }
+    const result: TakeoverResult = {
+      hand_id: handId,
+      state: 'Paused',
+      pause_reason: 'Takeover',
+      takeover_token: `tk_demo_${handId}_${Date.now().toString(36)}`,
+      agent_queue_frozen: true,
+      zero_restart: true,
+    };
 
     this.emitEvent({
       type: 'takeover.acquired',
@@ -5834,22 +5789,20 @@ export class DaemonControlClient {
     refreshSnapshot = true
   ): Promise<ResumeResult> {
     const trimmedNote = humanNote.trim();
-    let result: ResumeResult | null = null;
-
-    if (this._daemonConnected) {
-      result = await requestLiveResume(this.config, handId, trimmedNote, refreshSnapshot);
+    if (this._connectionMode !== 'demo-simulation') {
+      this.requireLiveConnection();
+      return await requestLiveResume(this.config, handId, trimmedNote, refreshSnapshot)
+        .catch((err: unknown) => { throw new Error(extractErrorMessage(err, 'Resume failed')); });
     }
 
-    if (!result) {
-      result = {
-        hand_id: handId,
-        previous_state: 'Paused',
-        state: 'Running',
-        url: 'about:blank',
-        snapshot_rev: refreshSnapshot ? 2 : 1,
-        human_note: trimmedNote || null,
-      };
-    }
+    const result: ResumeResult = {
+      hand_id: handId,
+      previous_state: 'Paused',
+      state: 'Running',
+      url: 'about:blank',
+      snapshot_rev: refreshSnapshot ? 2 : 1,
+      human_note: trimmedNote || null,
+    };
 
     const effectiveNote = result.human_note ?? (trimmedNote || null);
     const noteSuffix = effectiveNote ? ` · "${effectiveNote}"` : '';
@@ -5876,95 +5829,52 @@ export class DaemonControlClient {
     const concurrency = Math.max(1, Math.round(req.concurrency));
     const enclave = req.enclave.trim() || 'research';
     const name = req.name.trim() || 'ad-hoc-swarm';
-    const sanitizedReq: SwarmRunRequestDto = {
+    if (this._connectionMode !== 'demo-simulation') {
+      const payload = {
+        concurrency,
+        enclave,
+        tasks: req.tasks.map(task => ({ id: task.id, url: task.url, enclave: task.enclave })),
+      };
+      const raw = await this.requestBrowserOperation(
+        '/v1/swarms', { method: 'POST', body: JSON.stringify(payload) }, 'launch_swarm_run', { payload }
+      );
+      if (!nonEmptyStringOrNull(raw.swarm_id) || !Array.isArray(raw.results)) {
+        throw new Error('Invalid Swarm run response');
+      }
+      return normalizeSwarmRun(raw, { ...req, name, concurrency, enclave });
+    }
+
+    const swarmId = `sw_${Date.now().toString(36).toUpperCase()}`;
+    const activeSlots = Math.min(concurrency, req.tasks.length);
+    const results: SwarmTaskResultDto[] = req.tasks.map((task, idx) => {
+      const isActive = idx < activeSlots;
+      return {
+        task_id: task.id || `task-${idx + 1}`,
+        hand_id: isActive ? `h_sw_${idx + 1}` : null,
+        state: isActive ? 'running' : 'queued',
+        url: task.url,
+        elapsed_ms: isActive ? 180 + idx * 95 : 0,
+        snapshot_rev: isActive ? 1 : null,
+        output: isActive ? `Executing: ${task.goal || 'Navigate & capture snapshot'}` : null,
+        error: null,
+      };
+    });
+
+    const run: SwarmRunDto = {
+      swarm_id: swarmId,
       name,
-      concurrency,
+      status: req.tasks.length === 0 ? 'Completed' : 'Running',
       engine_mode: req.engine_mode,
       enclave,
-      tasks: req.tasks,
+      concurrency,
+      total: req.tasks.length,
+      completed: 0,
+      running: activeSlots,
+      paused: 0,
+      failed: 0,
+      created_at: new Date().toISOString(),
+      results,
     };
-
-    let run: SwarmRunDto | null = null;
-
-    if (this._daemonConnected) {
-      const wirePayload = {
-        name,
-        concurrency,
-        engine_mode: req.engine_mode,
-        enclave,
-        tasks: req.tasks.map((task) => ({
-          id: task.id,
-          url: task.url,
-          enclave: task.enclave ?? enclave,
-          actions: [{ kind: 'wait_ms', ms: 250 }],
-          goal: task.goal,
-        })),
-      };
-
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('launch_swarm_run', {
-            payload: wirePayload,
-          });
-          if (isRecord(resp) && resp.daemon_connected !== false && resp.ok !== false) {
-            const inner = isRecord(resp.data) ? resp.data : resp;
-            if (typeof inner.swarm_id === 'string' || Array.isArray(inner.results)) {
-              run = normalizeSwarmRun(inner, sanitizedReq);
-            }
-          }
-        } catch {
-          run = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(`${base}/v1/swarms`, this.config, {
-            method: 'POST',
-            body: JSON.stringify(wirePayload),
-          });
-          if (isRecord(resp)) {
-            run = normalizeSwarmRun(resp, sanitizedReq);
-          }
-        } catch {
-          run = null;
-        }
-      }
-    }
-
-    if (!run) {
-      const swarmId = `sw_${Date.now().toString(36).toUpperCase()}`;
-      const activeSlots = Math.min(concurrency, req.tasks.length);
-      const results: SwarmTaskResultDto[] = req.tasks.map((task, idx) => {
-        const isActive = idx < activeSlots;
-        return {
-          task_id: task.id || `task-${idx + 1}`,
-          hand_id: isActive ? `h_sw_${idx + 1}` : null,
-          state: isActive ? 'running' : 'queued',
-          url: task.url,
-          elapsed_ms: isActive ? 180 + idx * 95 : 0,
-          snapshot_rev: isActive ? 1 : null,
-          output: isActive ? `Executing: ${task.goal || 'Navigate & capture snapshot'}` : null,
-          error: null,
-        };
-      });
-
-      run = {
-        swarm_id: swarmId,
-        name,
-        status: req.tasks.length === 0 ? 'Completed' : 'Running',
-        engine_mode: req.engine_mode,
-        enclave,
-        concurrency,
-        total: req.tasks.length,
-        completed: 0,
-        running: activeSlots,
-        paused: 0,
-        failed: 0,
-        created_at: new Date().toISOString(),
-        results,
-      };
-    }
 
     this.emitEvent({
       type: 'swarm.progress',
@@ -6049,85 +5959,57 @@ export class DaemonControlClient {
     currentHand?: HandSummary
   ): Promise<HibernateResultDto> {
     const trimmedReason = reason?.trim() || null;
-    let result: HibernateResultDto | null = null;
 
-    if (this._daemonConnected) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('hibernate_hand', {
-            handId,
-            reason: trimmedReason,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
-            result = normalizeHibernateResult(
-              unwrapped.data,
-              handId,
-              trimmedReason,
-              currentHand
-            );
-          }
-        } catch {
-          result = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(handId)}/hibernate`,
-            this.config,
-            {
-              method: 'POST',
-              body: JSON.stringify({ reason: trimmedReason }),
-            }
-          );
-          result = normalizeHibernateResult(resp, handId, trimmedReason, currentHand);
-        } catch {
-          result = null;
-        }
+    if (this._connectionMode !== 'demo-simulation') {
+      const raw = await this.requestBrowserOperation(
+        `/v1/hands/${encodeURIComponent(handId)}/hibernate`,
+        { method: 'POST', body: JSON.stringify({ reason: trimmedReason }) },
+        'hibernate_hand', { handId, reason: trimmedReason }
+      );
+      const hibernated = normalizeHibernateResult(raw, handId, trimmedReason, currentHand);
+      if (!hibernated || normalizeHandState(raw.state) !== 'Hibernated') {
+        throw new Error('Daemon did not confirm hibernation');
       }
+      return hibernated;
     }
 
-    if (!result) {
-      const tracked = this.demoHandState.get(handId);
-      const demoHand = findDemoHand(handId);
-      const previousState: HandState =
-        currentHand?.state ?? tracked?.state ?? demoHand?.state ?? 'Running';
-      const reclaimedMb =
-        currentHand?.rss_mb ?? tracked?.rss_mb ?? demoHand?.rss_mb ?? 148;
-      const baseCheckpoint =
-        currentHand?.checkpoint_rev ??
-        currentHand?.snapshot_rev ??
-        tracked?.checkpoint_rev ??
-        demoHand?.checkpoint_rev ??
-        demoHand?.snapshot_rev ??
-        0;
-      const checkpointRev = baseCheckpoint + 1;
-      const hibernatedAt = new Date().toISOString();
+    const tracked = this.demoHandState.get(handId);
+    const demoHand = findDemoHand(handId);
+    const previousState: HandState =
+      currentHand?.state ?? tracked?.state ?? demoHand?.state ?? 'Running';
+    const reclaimedMb =
+      currentHand?.rss_mb ?? tracked?.rss_mb ?? demoHand?.rss_mb ?? 148;
+    const baseCheckpoint =
+      currentHand?.checkpoint_rev ??
+      currentHand?.snapshot_rev ??
+      tracked?.checkpoint_rev ??
+      demoHand?.checkpoint_rev ??
+      demoHand?.snapshot_rev ??
+      0;
+    const checkpointRev = baseCheckpoint + 1;
+    const hibernatedAt = new Date().toISOString();
 
-      result = {
-        hand_id: handId,
-        previous_state: previousState,
-        state: 'Hibernated',
-        checkpoint_rev: checkpointRev,
-        reclaimed_mb: Math.max(0, reclaimedMb),
-        rss_mb: 0,
-        reason: trimmedReason,
-        hibernated_at: hibernatedAt,
-      };
+    const result: HibernateResultDto = {
+      hand_id: handId,
+      previous_state: previousState,
+      state: 'Hibernated',
+      checkpoint_rev: checkpointRev,
+      reclaimed_mb: Math.max(0, reclaimedMb),
+      rss_mb: 0,
+      reason: trimmedReason,
+      hibernated_at: hibernatedAt,
+    };
 
-      this.demoHandState.set(handId, {
-        state: 'Hibernated',
-        engine_mode:
-          currentHand?.engine_mode ?? tracked?.engine_mode ?? demoHand?.engine_mode ?? 'full',
-        rss_mb: 0,
-        snapshot_rev:
-          currentHand?.snapshot_rev ?? tracked?.snapshot_rev ?? demoHand?.snapshot_rev ?? checkpointRev,
-        checkpoint_rev: checkpointRev,
-        url: currentHand?.url ?? tracked?.url ?? demoHand?.url ?? 'about:blank',
-      });
-    }
+    this.demoHandState.set(handId, {
+      state: 'Hibernated',
+      engine_mode:
+        currentHand?.engine_mode ?? tracked?.engine_mode ?? demoHand?.engine_mode ?? 'full',
+      rss_mb: 0,
+      snapshot_rev:
+        currentHand?.snapshot_rev ?? tracked?.snapshot_rev ?? demoHand?.snapshot_rev ?? checkpointRev,
+      checkpoint_rev: checkpointRev,
+      url: currentHand?.url ?? tracked?.url ?? demoHand?.url ?? 'about:blank',
+    });
 
     const reasonSuffix = result.reason ? ` (${result.reason})` : '';
     this.emitEvent({
@@ -6159,115 +6041,79 @@ export class DaemonControlClient {
     const trimmedReason = reason?.trim() || undefined;
     const trimmedTargetEngine = options?.targetEngine?.trim() || undefined;
     const currentHand = options?.currentHand;
-    let report: MigrationReportDto | null = null;
 
-    if (this._daemonConnected) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('migrate_hand', {
-            handId,
-            targetMode,
-            targetEngine: trimmedTargetEngine ?? null,
-            reason: trimmedReason ?? null,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
-            report = normalizeMigrationReport(
-              unwrapped.data,
-              handId,
-              targetMode,
-              currentHand
-            );
-          }
-        } catch {
-          report = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(handId)}/migrate`,
-            this.config,
-            {
-              method: 'POST',
-              body: JSON.stringify({
-                target_mode: targetMode,
-                target_engine: trimmedTargetEngine,
-                reason: trimmedReason,
-              }),
-            }
-          );
-          report = normalizeMigrationReport(resp, handId, targetMode, currentHand);
-        } catch {
-          report = null;
-        }
-      }
+    if (this._connectionMode !== 'demo-simulation') {
+      const raw = await this.requestBrowserOperation(
+        `/v1/hands/${encodeURIComponent(handId)}/migrate`,
+        { method: 'POST', body: JSON.stringify({ target_mode: targetMode, target_engine: trimmedTargetEngine, reason: trimmedReason }) },
+        'migrate_hand', { handId, targetMode, targetEngine: trimmedTargetEngine ?? null, reason: trimmedReason ?? null }
+      );
+      const migrated = normalizeMigrationReport(raw, handId, targetMode, currentHand);
+      if (!migrated) throw new Error('Invalid engine migration response');
+      return migrated;
     }
 
-    if (!report) {
-      const tracked = this.demoHandState.get(handId);
-      const demoHand = findDemoHand(handId);
-      const fromMode: EngineMode =
-        currentHand?.engine_mode ??
-        tracked?.engine_mode ??
-        demoHand?.engine_mode ??
-        (targetMode === 'eco' ? 'full' : 'eco');
-      const toMode: EngineMode = targetMode;
-      const fromEngine = engineNameForMode(fromMode);
-      const toEngine = trimmedTargetEngine ?? engineNameForMode(toMode);
-      const previousRssMb =
-        currentHand?.rss_mb ??
-        tracked?.rss_mb ??
-        demoHand?.rss_mb ??
-        (fromMode === 'eco' ? 68 : 168);
-      const newRssMb = toMode === 'eco' ? 68 : 168;
-      const snapshotRev =
-        (currentHand?.snapshot_rev ?? tracked?.snapshot_rev ?? demoHand?.snapshot_rev ?? 1) + 1;
-      const url = currentHand?.url ?? tracked?.url ?? demoHand?.url ?? 'about:blank';
-      const migratedAt = new Date().toISOString();
+    const tracked = this.demoHandState.get(handId);
+    const demoHand = findDemoHand(handId);
+    const fromMode: EngineMode =
+      currentHand?.engine_mode ??
+      tracked?.engine_mode ??
+      demoHand?.engine_mode ??
+      (targetMode === 'eco' ? 'full' : 'eco');
+    const toMode: EngineMode = targetMode;
+    const fromEngine = engineNameForMode(fromMode);
+    const toEngine = trimmedTargetEngine ?? engineNameForMode(toMode);
+    const previousRssMb =
+      currentHand?.rss_mb ??
+      tracked?.rss_mb ??
+      demoHand?.rss_mb ??
+      (fromMode === 'eco' ? 68 : 168);
+    const newRssMb = toMode === 'eco' ? 68 : 168;
+    const snapshotRev =
+      (currentHand?.snapshot_rev ?? tracked?.snapshot_rev ?? demoHand?.snapshot_rev ?? 1) + 1;
+    const url = currentHand?.url ?? tracked?.url ?? demoHand?.url ?? 'about:blank';
+    const migratedAt = new Date().toISOString();
 
-      report = {
-        hand_id: handId,
-        from_mode: fromMode,
-        to_mode: toMode,
-        from_engine: fromEngine,
-        to_engine: toEngine,
-        url,
-        url_preserved: true,
-        cookies_migrated: toMode === 'eco' ? 18 : 22,
-        local_storage_keys_migrated: toMode === 'eco' ? 11 : 14,
-        form_fields_migrated: 3,
-        runtime_rehydrated: true,
-        duration_ms: toMode === 'eco' ? 420 : 540,
-        previous_rss_mb: previousRssMb,
-        new_rss_mb: newRssMb,
-        snapshot_rev: snapshotRev,
-        degradations: [
-          'js_heap_not_migrated',
-          'indexeddb_not_migrated',
-          'service_worker_restarted',
-        ],
-        warnings: [
-          'In-memory JavaScript heap and transient SPA state were not migrated; target engine rehydrated from URL, cookies, and localStorage.',
-          'IndexedDB stores and active Service Workers were restarted on the target engine.',
-          toMode === 'eco'
-            ? 'Eco engine lowers RSS footprint (~68 MiB) but requires migrating back to Full for Zero-restart Takeover.'
-            : 'Full Chromium CDP engine enabled (~168 MiB); Zero-restart Takeover and screencast observation are ready.',
-        ],
-        migrated_at: migratedAt,
-      };
+    const report: MigrationReportDto = {
+      hand_id: handId,
+      from_mode: fromMode,
+      to_mode: toMode,
+      from_engine: fromEngine,
+      to_engine: toEngine,
+      url,
+      url_preserved: true,
+      cookies_migrated: toMode === 'eco' ? 18 : 22,
+      local_storage_keys_migrated: toMode === 'eco' ? 11 : 14,
+      form_fields_migrated: 3,
+      runtime_rehydrated: true,
+      duration_ms: toMode === 'eco' ? 420 : 540,
+      previous_rss_mb: previousRssMb,
+      new_rss_mb: newRssMb,
+      snapshot_rev: snapshotRev,
+      degradations: [
+        'js_heap_not_migrated',
+        'indexeddb_not_migrated',
+        'service_worker_restarted',
+      ],
+      warnings: [
+        'In-memory JavaScript heap and transient SPA state were not migrated; target engine rehydrated from URL, cookies, and localStorage.',
+        'IndexedDB stores and active Service Workers were restarted on the target engine.',
+        toMode === 'eco'
+          ? 'Eco engine lowers RSS footprint (~68 MiB) but requires migrating back to Full for Zero-restart Takeover.'
+          : 'Full Chromium CDP engine enabled (~168 MiB); Zero-restart Takeover and screencast observation are ready.',
+      ],
+      migrated_at: migratedAt,
+    };
 
-      this.demoHandState.set(handId, {
-        state: currentHand?.state ?? tracked?.state ?? demoHand?.state ?? 'Running',
-        engine_mode: toMode,
-        rss_mb: newRssMb,
-        snapshot_rev: snapshotRev,
-        checkpoint_rev:
-          currentHand?.checkpoint_rev ?? tracked?.checkpoint_rev ?? demoHand?.checkpoint_rev ?? snapshotRev,
-        url,
-      });
-    }
+    this.demoHandState.set(handId, {
+      state: currentHand?.state ?? tracked?.state ?? demoHand?.state ?? 'Running',
+      engine_mode: toMode,
+      rss_mb: newRssMb,
+      snapshot_rev: snapshotRev,
+      checkpoint_rev:
+        currentHand?.checkpoint_rev ?? tracked?.checkpoint_rev ?? demoHand?.checkpoint_rev ?? snapshotRev,
+      url,
+    });
 
     this.emitEvent({
       type: 'engine.migrated',
@@ -7199,13 +7045,62 @@ export class DaemonControlClient {
   public subscribeScreencast(
     handId: string,
     opts: ScreencastSubscribeOptions,
-    onFrame: (frame: ScreencastWireFrameDto) => void
+    onFrame: (frame: ScreencastWireFrameDto) => void,
+    onError?: (message: string) => void
   ): () => void {
     const targetFps = Math.max(1, Math.min(30, Math.round(opts.fps ?? 24)));
     const quality = Math.max(10, Math.min(100, Math.round(opts.quality ?? 70)));
     const maxWidth = Math.max(64, Math.round(opts.max_width ?? 1280));
     const maxHeight = Math.max(64, Math.round(opts.max_height ?? 720));
     const profile: 'grid' | 'focus' = opts.profile ?? 'focus';
+
+    if (this._connectionMode === 'demo-simulation') {
+      return this.startDemoScreencast(handId, targetFps, quality, profile, opts.hand, onFrame);
+    }
+
+    let active = true;
+    let polling = false;
+    let sequence = 0;
+    const trackCaptureFps = createRollingFpsTracker(2000, 5);
+    let timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+    const capture = async () => {
+      try {
+        const shot = await this.captureScreenshot(handId, { format: 'jpeg', quality });
+        if (active) onFrame({
+          hand_id: handId,
+          seq: ++sequence,
+          format: normalizeScreencastFormat(shot.format),
+          data_base64: shot.data_b64,
+          width: shot.width,
+          height: shot.height,
+          timestamp_ms: Date.now(),
+          fps_target: 2,
+          measured_fps: trackCaptureFps(nowMs(), 2),
+          source: 'screenshot',
+          byte_length: shot.byte_len,
+        });
+      } catch (err) {
+        if (active) onError?.(extractErrorMessage(err, 'Could not capture the Hand viewport'));
+      }
+      if (active) timer = globalThis.setTimeout(capture, 500);
+    };
+
+    let socket: WebSocket | undefined;
+    const stopSocket = () => {
+      if (!socket) return;
+      socket.onmessage = null;
+      socket.onerror = null;
+      socket.onclose = null;
+      socket.close();
+      socket = undefined;
+    };
+    const startPolling = () => {
+      if (!active || polling) return;
+      polling = true;
+      globalThis.clearTimeout(timer);
+      stopSocket();
+      void capture();
+    };
 
     if (this._connectionMode === 'live-http' && typeof WebSocket !== 'undefined') {
       const base = this.config.baseUrl.replace(/\/+$/, '');
@@ -7214,94 +7109,53 @@ export class DaemonControlClient {
       const tokenParam = trimmedToken ? `&token=${encodeURIComponent(trimmedToken)}` : '';
       const wsUrl = `${wsBase}/v1/hands/${encodeURIComponent(handId)}/stream?fps=${targetFps}&quality=${quality}&max_width=${maxWidth}&max_height=${maxHeight}${tokenParam}`;
 
-      let socket: WebSocket;
       try {
         socket = new WebSocket(wsUrl);
       } catch {
-        return this.startDemoScreencast(handId, targetFps, quality, profile, opts.hand, onFrame);
+        // The native capture endpoint also works when WebSocket setup fails.
       }
 
-      let unsubscribed = false;
-      let wsFrameSeq = 0;
-      const trackFps = createRollingFpsTracker(1500, 15);
-
-      socket.onmessage = (msgEvent: MessageEvent) => {
-        if (unsubscribed || typeof msgEvent.data !== 'string') {
-          return;
-        }
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(msgEvent.data);
-        } catch {
-          return;
-        }
-
-        const frame = parseScreencastWsFrame(
-          parsed,
-          handId,
-          targetFps,
-          () => ++wsFrameSeq,
-          () => trackFps(nowMs(), targetFps)
-        );
-        if (!frame || unsubscribed) {
-          return;
-        }
-
-        const openState =
-          typeof WebSocket !== 'undefined' && typeof WebSocket.OPEN === 'number'
-            ? WebSocket.OPEN
-            : 1;
-        if (
-          typeof socket.send === 'function' &&
-          (socket.readyState === openState || socket.readyState === 1)
-        ) {
-          try {
-            socket.send(
-              JSON.stringify({
-                type: 'screencast.ack',
-                seq: frame.seq,
-              })
-            );
-          } catch {
-            // Ignore ack send failures on closing sockets.
+      if (socket) {
+        let wsFrameSeq = 0;
+        const trackFps = createRollingFpsTracker(1500, 15);
+        timer = globalThis.setTimeout(startPolling, 2000);
+        socket.onmessage = (msgEvent: MessageEvent) => {
+          if (!active || typeof msgEvent.data !== 'string') {
+            return;
           }
-        }
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(msgEvent.data);
+          } catch {
+            return;
+          }
 
-        try {
+          const frame = parseScreencastWsFrame(
+            parsed,
+            handId,
+            targetFps,
+            () => ++wsFrameSeq,
+            () => trackFps(nowMs(), targetFps)
+          );
+          if (!frame || frame.hand_id !== handId) {
+            return;
+          }
+
+          globalThis.clearTimeout(timer);
           onFrame(frame);
-        } catch {
-          // Isolate subscriber callback exceptions.
-        }
-      };
+        };
 
-      socket.onerror = () => {
-        // Errors are tolerated silently; teardown handles socket cleanup.
-      };
-
-      socket.onclose = () => {
-        if (!unsubscribed) {
-          socket.onmessage = null;
-        }
-      };
-
-      return () => {
-        if (unsubscribed) {
-          return;
-        }
-        unsubscribed = true;
-        socket.onmessage = null;
-        socket.onerror = null;
-        socket.onclose = null;
-        socket.onopen = null;
-        try {
-          socket.close();
-        } catch {
-          // Ignore close errors during teardown.
-        }
-      };
+        socket.onerror = startPolling;
+        socket.onclose = startPolling;
+      }
     }
 
-    return this.startDemoScreencast(handId, targetFps, quality, profile, opts.hand, onFrame);
+    if (!socket) startPolling();
+    return () => {
+      active = false;
+      globalThis.clearTimeout(timer);
+      stopSocket();
+    };
   }
 
   public async sendHandInput(
@@ -7311,49 +7165,15 @@ export class DaemonControlClient {
     const started = nowMs();
     let result: HumanInputResponseDto | null = null;
 
-    if (this._daemonConnected) {
-      const tauri = getTauriInternals();
-      if (this._connectionMode === 'live-tauri' && tauri) {
-        try {
-          const resp = await tauri.invoke<unknown>('send_hand_input', {
-            handId,
-            payload: input,
-          });
-          const unwrapped = unwrapBridgeResponse(resp);
-          if (unwrapped.connected && unwrapped.ok && isRecord(unwrapped.data)) {
-            result = normalizeHumanInputResponse(
-              unwrapped.data,
-              handId,
-              input.kind,
-              'tauri_uds',
-              nowMs() - started
-            );
-          }
-        } catch {
-          result = null;
-        }
-      } else if (this._connectionMode === 'live-http') {
-        try {
-          const base = this.config.baseUrl.replace(/\/+$/, '');
-          const resp = await fetchJson<unknown>(
-            `${base}/v1/hands/${encodeURIComponent(handId)}/input`,
-            this.config,
-            {
-              method: 'POST',
-              body: JSON.stringify(input),
-            }
-          );
-          result = normalizeHumanInputResponse(
-            resp,
-            handId,
-            input.kind,
-            'http',
-            nowMs() - started
-          );
-        } catch {
-          result = null;
-        }
-      }
+    if (this._connectionMode !== 'demo-simulation') {
+      const raw = await this.requestBrowserOperation(
+        `/v1/hands/${encodeURIComponent(handId)}/input`,
+        { method: 'POST', body: JSON.stringify(input) },
+        'send_hand_input', { handId, payload: input }, REQUEST_TIMEOUT_MS
+      );
+      result = normalizeHumanInputResponse(raw, handId, input.kind,
+        this._connectionMode === 'live-tauri' ? 'tauri_uds' : 'http', nowMs() - started);
+      if (!result || typeof raw.accepted !== 'boolean') throw new Error('Invalid daemon input response');
     }
 
     const seq = ++this.demoInputSeq;
@@ -7370,8 +7190,6 @@ export class DaemonControlClient {
         timestamp,
         error: null,
       };
-    } else {
-      this.recordDemoInput(handId, input, seq, result.timestamp);
     }
 
     const isNoisyPointerMove = input.kind === 'pointer' && input.event === 'move';
@@ -10982,6 +10800,7 @@ export class DaemonControlClient {
     if (limit !== undefined) wireQuery.limit = limit;
     if (clear) wireQuery.clear = true;
 
+    if (this._connectionMode !== 'demo-simulation') this.requireLiveConnection();
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
@@ -11077,6 +10896,7 @@ export class DaemonControlClient {
     if (limit !== undefined) wireQuery.limit = limit;
     if (clear) wireQuery.clear = true;
 
+    if (this._connectionMode !== 'demo-simulation') this.requireLiveConnection();
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
@@ -11182,6 +11002,7 @@ export class DaemonControlClient {
 
     let result: ScreenshotResponse | null = null;
 
+    if (this._connectionMode !== 'demo-simulation') this.requireLiveConnection();
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {
@@ -11301,6 +11122,7 @@ export class DaemonControlClient {
 
     let result: PdfExportResponse | null = null;
 
+    if (this._connectionMode !== 'demo-simulation') this.requireLiveConnection();
     if (this._daemonConnected) {
       const tauri = getTauriInternals();
       if (this._connectionMode === 'live-tauri' && tauri) {

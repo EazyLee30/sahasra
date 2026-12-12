@@ -238,6 +238,11 @@ async fn hybrid_protocol_clock_calibrated_countdown_and_instant_checkout_handoff
     let dispatch_ms = waiting
         .trigger_dispatch_latency_ms
         .expect("trigger_dispatch_latency_ms populated");
+    let elapsed_micros = waiting
+        .trigger_dispatch_latency_us
+        .expect("real protocol dispatch measured in microseconds");
+    assert!(elapsed_micros > 0);
+    assert_eq!(elapsed_micros / 1000, dispatch_ms);
     eprintln!(
         "measured hybrid_protocol dispatch_latency_ms={dispatch_ms}ms, probe_rtt_ms={:?}, clock_offset_ms={:?}",
         waiting.probe_rtt_ms, waiting.clock_offset_ms
@@ -723,6 +728,7 @@ async fn schedule_persists_to_disk_and_rehydrates_across_manager_restart() {
     assert_eq!(restored.execution_profile, ExecutionProfile::TurboBrowser);
     assert_eq!(restored.state, WatchTaskState::Scheduled);
     assert!(restored.persisted);
+    assert!(restored.trigger_dispatch_latency_us.is_none());
 
     // Ensure next generated schedule ID does not collide with rehydrated ID.
     let second = manager2
@@ -938,6 +944,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
                 enclave: "default".to_owned(),
                 url: Some("https://shop.example/pay".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),
@@ -1112,7 +1119,7 @@ async fn turbo_browser_pre_resolves_handle_and_dispatches_on_calibrated_trigger(
     let create_req = CreateScheduleRequest {
         name: "turbo-click-drop".to_owned(),
         enclave: Some("default".to_owned()),
-        url: "https://shop.example/turbo".to_owned(),
+        url: "http://127.0.0.1:9999/turbo".to_owned(),
         existing_hand_id: None,
         trigger: WatchTrigger::At {
             run_at: Utc::now() + chrono::Duration::milliseconds(120),
@@ -1157,8 +1164,78 @@ async fn turbo_browser_pre_resolves_handle_and_dispatches_on_calibrated_trigger(
         "{ready:?}"
     );
     assert_eq!(ready.execution_profile, ExecutionProfile::TurboBrowser);
-    assert!(ready.trigger_dispatch_latency_ms.is_some());
+    let dispatch_us = ready
+        .trigger_dispatch_latency_us
+        .expect("pre-resolved browser action measured in microseconds");
+    assert_eq!(ready.trigger_dispatch_latency_ms, Some(dispatch_us / 1000));
     assert!(ready.takeover_token.is_some());
+
+    state.scheduler().cancel_all().await;
+}
+
+#[tokio::test]
+async fn browser_handoff_without_a_dispatch_has_no_latency_measurement() {
+    let state = AppState::local_default(GlobalConfig::default(), "mem://no-dispatch");
+    let router = build_router(state.clone());
+
+    for profile in [
+        ExecutionProfile::HybridProtocol,
+        ExecutionProfile::TurboBrowser,
+    ] {
+        let req = CreateScheduleRequest {
+            name: format!("no-action-{profile:?}"),
+            enclave: Some("default".to_owned()),
+            url: "http://127.0.0.1:9999/item".to_owned(),
+            existing_hand_id: None,
+            trigger: WatchTrigger::Poll {
+                interval_ms: 500,
+                max_attempts: Some(1),
+                watch_mode: EngineMode::Full,
+                condition: WatchCondition::Always,
+            },
+            pre_payment_actions: Vec::new(),
+            handoff_mode: HumanHandoffMode::WaitForHumanReview,
+            notify_desktop: false,
+            captcha_guard_keywords: Vec::new(),
+            execution_profile: profile,
+            calibrate_server_clock: false,
+            protocol_probe: None,
+            protocol_action: None,
+            script_name: None,
+            script_pipeline: None,
+            script_vars: BTreeMap::new(),
+        };
+        let (status, env) = call_json::<ScheduleTaskSummary>(
+            &router,
+            Method::POST,
+            "/v1/schedules",
+            Some(serde_json::to_value(&req).unwrap()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let schedule_id = env.data.unwrap().schedule_id;
+        let ready = wait_for_schedule_state(
+            &router,
+            &schedule_id,
+            WatchTaskState::WaitingHumanPayment,
+            Duration::from_secs(5),
+        )
+        .await;
+        assert_eq!(
+            ready.state,
+            WatchTaskState::WaitingHumanPayment,
+            "{ready:?}"
+        );
+        let wire = serde_json::to_value(&ready).unwrap();
+        assert!(
+            wire.get("trigger_dispatch_latency_ms").is_none(),
+            "{ready:?}"
+        );
+        assert!(
+            wire.get("trigger_dispatch_latency_us").is_none(),
+            "{ready:?}"
+        );
+    }
 
     state.scheduler().cancel_all().await;
 }

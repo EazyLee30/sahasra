@@ -7,11 +7,15 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Method};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
+use axum::http::{HeaderMap, HeaderValue, Method, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActRequest, ActResponse, AuditRecord, CallerSource, CloudNodeSpec, ConsoleLogResponse,
     ConsoleQuery, CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId,
@@ -64,6 +68,8 @@ use crate::v02_controls::{
     HumanInputRequest, HumanInputResponse, RamGovernorEnforceRequest, RamGovernorEnforceResponse,
     RamGovernorStatus,
 };
+
+mod tabs;
 use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 
 /// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
@@ -98,24 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/script/run", post(run_script_hand))
         .route("/v1/scripts", get(list_scripts).post(upsert_script))
         .route("/v1/scripts/{name}", get(get_script).delete(delete_script))
-        .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
-        .route("/v1/hands/{id}/navigate", post(navigate_hand))
-        .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
-        .route("/v1/hands/{id}/console", get(hand_console_logs))
-        .route("/v1/hands/{id}/network", get(hand_network_logs))
-        .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
-        .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
-        .route("/v1/hands/{id}/act", post(act_hand))
-        .route("/v1/hands/{id}/batch", post(act_hand))
-        .route("/v1/hands/{id}/takeover", post(takeover_hand))
-        .route("/v1/hands/{id}/resume", post(resume_hand))
-        .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
-        .route("/v1/hands/{id}/migrate", post(migrate_hand))
-        .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
-        .route("/v1/hands/{id}/input", post(send_human_input_hand))
-        .route("/v1/hands/{id}/record/start", post(start_hand_recording))
-        .route("/v1/hands/{id}/record/status", get(hand_recording_status))
-        .route("/v1/hands/{id}/record/stop", post(stop_hand_recording))
+        .merge(browser_hand_routes())
         .route("/v1/governor/status", get(governor_status))
         .route("/v1/governor/enforce", post(enforce_governor))
         .route("/v1/swarm/runs", get(list_swarm_runs).post(start_swarm_run))
@@ -162,6 +151,34 @@ pub fn build_router(state: AppState) -> Router {
             rbac_auth_middleware,
         ))
         .with_state(state)
+}
+
+fn browser_hand_routes() -> Router<AppState> {
+    crate::downloads_routes::router()
+        .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
+        .route("/v1/hands/{id}/navigate", post(navigate_hand))
+        .route("/v1/hands/{id}/tabs", get(tabs::list).post(tabs::change))
+        .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
+        .route(
+            "/v1/hands/{id}/dialog",
+            get(hand_browser_dialog).post(resolve_hand_browser_dialog),
+        )
+        .route("/v1/hands/{id}/console", get(hand_console_logs))
+        .route("/v1/hands/{id}/network", get(hand_network_logs))
+        .route("/v1/hands/{id}/network/detail", get(hand_network_detail))
+        .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
+        .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
+        .route("/v1/hands/{id}/act", post(act_hand))
+        .route("/v1/hands/{id}/batch", post(act_hand))
+        .route("/v1/hands/{id}/takeover", post(takeover_hand))
+        .route("/v1/hands/{id}/resume", post(resume_hand))
+        .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
+        .route("/v1/hands/{id}/migrate", post(migrate_hand))
+        .route("/v1/hands/{id}/stream", get(hand_screencast_ws_handler))
+        .route("/v1/hands/{id}/input", post(send_human_input_hand))
+        .route("/v1/hands/{id}/record/start", post(start_hand_recording))
+        .route("/v1/hands/{id}/record/status", get(hand_recording_status))
+        .route("/v1/hands/{id}/record/stop", post(stop_hand_recording))
 }
 
 const MAX_AUTH_BODY_INSPECT_BYTES: usize = 4 * 1024 * 1024;
@@ -770,6 +787,27 @@ async fn snapshot_hand(
     ok_json(response)
 }
 
+async fn hand_browser_dialog(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<BrowserDialogStatus> {
+    ok_json(state.backend().browser_dialog(&HandId::new(id)).await?)
+}
+
+async fn resolve_hand_browser_dialog(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<BrowserDialogResolution> {
+    let req: ResolveBrowserDialog = parse_json_body(&extract_body(body)?)?;
+    ok_json(
+        state
+            .backend()
+            .resolve_browser_dialog(&HandId::new(id), req)
+            .await?,
+    )
+}
+
 async fn hand_console_logs(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -790,6 +828,33 @@ async fn hand_network_logs(
     let hand_id = HandId::new(id);
     let response = state.backend().network_logs(&hand_id, filter).await?;
     ok_json(response)
+}
+
+async fn hand_network_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    if uri.query().is_none_or(|query| query.len() > 512) {
+        return Err(SahasraError::InvalidConfig(
+            "network detail requires a query of at most 512 bytes".to_owned(),
+        )
+        .into());
+    }
+    let Query(query) = Query::<NetworkDetailQuery>::try_from_uri(&uri).map_err(|_| {
+        SahasraError::InvalidConfig(
+            "network detail requires request_id and an optional include_body boolean".to_owned(),
+        )
+    })?;
+    let response = state
+        .backend()
+        .network_detail(&HandId::new(id), query)
+        .await?;
+    let mut response = ok_json(response)?.into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn hand_capture_screenshot(
@@ -1449,7 +1514,7 @@ fn extract_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiErr
     })
 }
 
-fn extract_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+pub(crate) fn extract_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
     body.map_err(|err| {
         ApiError(SahasraError::InvalidConfig(format!(
             "failed to read request body: {err}"

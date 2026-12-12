@@ -125,24 +125,22 @@ GitHub-hosted Linux and macOS CI covers the Rust workspace, Sahasra Desk, SDKs, 
 
 ## Benchmarks
 
-### Head-to-Head Benchmark Summary
+We ran all four tools against the same loopback pages in Chrome 159 on an Apple M5 (24 GiB, 1280 × 713 CSS pixels). Each time is the median of 12 measured runs across four blocks. Other work on the host affected timings, particularly cold starts.
 
-Measured live on **Apple M5** (10 logical cores, 24 GiB RAM), `darwin arm64` (`27.0.0`), `Google Chrome 158.0.8127.108`, `1280×720`, against a deterministic offline `127.0.0.1` fixture server with direct local binaries (zero `npx` overhead; 1 warmup + 3 measured rounds; `sahasra 1.3.2` @ `f71e1ab503f1`, `2026-12-07T14:52:05.070Z`). Contender versions: Playwright MCP `0.0.86`, Chrome DevTools MCP `1.15.0`, Vercel `agent-browser 0.45.0`, `cua-driver 0.70.0`. See the [Wave K Head-to-Head Report](benchmarks/results/wave-k/head-to-head.md) and [Head-to-Head Methodology](benchmarks/head-to-head/README.md) for full tables and reproduction steps.
+| Tool | MCP tools · tokens | Cold start (ms) | Warm interaction (ms) | Docs text (tokens) | RSS, 1 → 5 sessions (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sahasra Full `1.3.4` | 25 · 3,475 | 1,014.4 | 19.5 | 1,954 | 503.7 → 791.8 |
+| Playwright MCP `0.0.87` | 25 · 4,717 | 997.3 | 602.0 | 2,694 | 700.8 → 1,394.1 |
+| Chrome DevTools MCP `1.16.0` | 37 · 8,089 | 1,402.8 | 497.6 | 2,318 | 740.2 → 1,148.7 |
+| agent-browser `0.45.0` | — (CLI) | 3,021.8 | 70.5 | 2,342 | 994.2 → 4,066.3 |
 
-| Dimension | Sahasra `1.3.2` | Playwright MCP (`0.0.86`) | Chrome DevTools MCP (`1.15.0`) | Vercel `agent-browser` (`0.45.0`) | CUA / Vision (`cua-driver 0.70.0`) |
-| --- | --- | --- | --- | --- | --- |
-| **B1 · MCP Schema Tax** (`tools/list`) | `--profile core`: `10` tools · `4,545 B` · `1,677` tok (`5.0 ms`)<br>Default full: `24` tools · `12,897 B` · `4,802` tok (`4.9 ms`) | `25` tools · `21,199 B` · `7,059` tok (`150.6 ms`) | `33` tools · `33,210 B` · `10,985` tok (`121.4 ms`) | `0` tools · `0 B` · `0` tok (CLI-first) | `63` tools · `205,858 B` · `69,619` tok (`27.4 ms`) |
-| **B2 · Cold Start P50** (`/docs`) | `eco`: `1.4 ms`<br>`full` warm daemon: `385.0 ms`<br>`full` cold daemon + MCP: `439.9 ms` | `477.2 ms` | `647.9 ms` | `3473.8 ms` | `648.9 ms` (PNG capture only) |
-| **B3 · Snapshot & Post-Action Diff** (`/docs` · post-action `/spa`) | Compact: `414` · `255` tok<br>`include_text=true`: `2,452` · `345` tok<br>MCP wire JSON: `505` · `421` tok<br>`eco`: `428` tok (`/docs`) | `3,203` · `1,283` tok | `2,789` · `909` tok | `-c --delta`: `2,826` · `1,193` tok<br>`-i -c`: `895` tok (`/docs`) | `1,229` tok/frame (`205,236 B` `/docs` PNG) |
-| **B4 · Multi-Step `/spa` P50** (`fill` → `click` → `Live events: 1`) | `6.3 ms` (1-RTT `hand_batch`)<br>`6.0 ms` (2-RTT) · `7.0 ms` (3-RTT) | `556.8 ms` (2-RTT) | `491.9 ms` (2-RTT) | `32.2 ms` (3-RTT CLI) | N/A |
-| **B5 · 1 vs 5 Concurrent RSS + Hibernation** | `full`: `535.9 MiB` → `1052.0 MiB` → `27.5 MiB` (`97.4%` reclaimed)<br>`eco`: `19.3 MiB` → `20.7 MiB` | `836.6 MiB` → `1841.4 MiB` (no hibernate) | `886.3 MiB` → `1421.1 MiB` (no hibernate) | `1214.8 MiB` → `5461.6 MiB` (no hibernate) | N/A (single OS desktop) |
+Cold start ends at the first readable snapshot. The warm task fills an empty filter and clicks once. We checked that eight rows became four and the counter rose from zero to one. Sahasra used one batch, both other MCP servers used two calls, and agent-browser ran three CLI commands. Each tool kept its default waits.
 
-> **Honest capability boundaries**: Each tool shines in a distinct niche — **Playwright MCP** is best for cross-browser testing across Firefox and WebKit; **Chrome DevTools MCP** leads for deep performance/LCP traces, Lighthouse audits, and heap snapshots; **`agent-browser`** eliminates persistent MCP schema overhead with a 0-schema CLI-first workflow; and **CUA (`cua-driver`)** excels at driving arbitrary non-browser native OS desktop apps.
-
-The earlier `v1.3.0` live gate run on an Apple Silicon host (10 CPUs, 24 GiB RAM, commit `ada256ccadeb`) had **7 passing gates and 1 warning**, documented in the [v1.3.0 live report](benchmarks/results/v1.3.0-loop2/bg01-08.md). See the [benchmark suite](benchmarks/) to reproduce all measurements.
+Text counts use `o200k_base` and include visible text for the docs page. Snapshot formats and session isolation vary. RSS is one process-tree sample per session count and can count shared pages multiple times. [Local results and raw data](benchmarks/results/v1.3.4/README.md) · [Reproduce the comparison](benchmarks/head-to-head/README.md)
 
 ## Documentation and community
 
+- [Test browser actions from source](docs/browser-verification.md) · [Nine page effects on the installed release and a development build](benchmarks/results/v1.3.4/action-outcomes.md)
 - [Quickstart and takeover demo](docs/07-quickstart-and-demo-playbook.md) · [Sahasra Desk source](apps/sahasra-desk/) · [Packaging](packaging/README.md)
 - [Architecture](docs/02-architecture-and-domain-design.md) · [Roadmap](docs/04-project-plan-and-roadmap.md) · [Changelog](CHANGELOG.md)
 - [Contributing](CONTRIBUTING.md) · [Security policy](SECURITY.md) · [Apache-2.0 license](LICENSE)

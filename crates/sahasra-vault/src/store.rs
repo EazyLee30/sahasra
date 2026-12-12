@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteRow, SqliteSynchronous,
 };
-use sqlx::{Row, SqlitePool};
+use sqlx::{Row, SqliteConnection, SqlitePool};
 use tokio::sync::Mutex;
 use tracing::debug;
 
@@ -289,13 +289,48 @@ ON CONFLICT(name) DO UPDATE SET
 
     /// Inserts or updates a [`HandSummary`] record.
     pub async fn upsert_hand(&self, hand: &HandSummary) -> SahasraResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to acquire hand connection: {err}"))
+        })?;
+        Self::write_hand(&mut conn, hand).await?;
+        Ok(())
+    }
+
+    /// Commits a Hand and its session checkpoint together. A missing checkpoint removes
+    /// the previous one. An older update leaves both rows intact.
+    pub async fn commit_hand_session(
+        &self,
+        hand: &HandSummary,
+        checkpoint: Option<&SessionCheckpoint>,
+    ) -> SahasraResult<()> {
+        if checkpoint.is_some_and(|cp| cp.hand_id != hand.hand_id || cp.enclave != hand.enclave) {
+            return Err(SahasraError::VaultError(
+                "session checkpoint must belong to the same hand and enclave".to_owned(),
+            ));
+        }
+        let mut tx = self.pool.begin().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to begin hand session write: {err}"))
+        })?;
+        if Self::write_hand(&mut tx, hand).await? {
+            if let Some(checkpoint) = checkpoint {
+                Self::write_checkpoint(&mut tx, checkpoint).await?;
+            } else {
+                Self::remove_checkpoint(&mut tx, &hand.hand_id).await?;
+            }
+        }
+        tx.commit().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to commit hand session: {err}"))
+        })
+    }
+
+    async fn write_hand(conn: &mut SqliteConnection, hand: &HandSummary) -> SahasraResult<bool> {
         let rss_mb = u64_to_i64("rss_mb", hand.rss_mb)?;
         let pid = hand.pid.map(i64::from);
         let snapshot_rev = u64_to_i64("snapshot_rev", hand.snapshot_rev)?;
         let created_at = format_timestamp(hand.created_at);
         let updated_at = format_timestamp(hand.updated_at);
 
-        sqlx::query(
+        let result = sqlx::query(
             "\
 INSERT INTO hands (
     hand_id, name, enclave, kind, engine_mode, engine, interaction_mode,
@@ -315,7 +350,8 @@ ON CONFLICT(hand_id) DO UPDATE SET
     rss_mb = excluded.rss_mb,
     pid = excluded.pid,
     snapshot_rev = excluded.snapshot_rev,
-    updated_at = excluded.updated_at",
+    updated_at = excluded.updated_at
+WHERE excluded.updated_at >= hands.updated_at",
         )
         .bind(hand.hand_id.as_str())
         .bind(&hand.name)
@@ -332,13 +368,13 @@ ON CONFLICT(hand_id) DO UPDATE SET
         .bind(snapshot_rev)
         .bind(&created_at)
         .bind(&updated_at)
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .map_err(|err| {
             SahasraError::VaultError(format!("failed to upsert hand `{}`: {err}", hand.hand_id))
         })?;
 
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     /// Fetches a persisted [`HandSummary`] by [`HandId`].
@@ -407,6 +443,16 @@ ORDER BY created_at ASC, hand_id ASC",
 
     /// Inserts or replaces a [`SessionCheckpoint`] for a Hand.
     pub async fn save_checkpoint(&self, checkpoint: &SessionCheckpoint) -> SahasraResult<()> {
+        let mut conn = self.pool.acquire().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to acquire checkpoint connection: {err}"))
+        })?;
+        Self::write_checkpoint(&mut conn, checkpoint).await
+    }
+
+    async fn write_checkpoint(
+        conn: &mut SqliteConnection,
+        checkpoint: &SessionCheckpoint,
+    ) -> SahasraResult<()> {
         let cookies_json = serde_json::to_string(&checkpoint.cookies).map_err(|err| {
             SahasraError::VaultError(format!(
                 "failed to serialize cookies for checkpoint `{}`: {err}",
@@ -449,7 +495,7 @@ ON CONFLICT(hand_id) DO UPDATE SET
         .bind(&local_storage_json)
         .bind(&metadata_json)
         .bind(&saved_at)
-        .execute(&self.pool)
+        .execute(conn)
         .await
         .map_err(|err| {
             SahasraError::VaultError(format!(
@@ -486,9 +532,19 @@ WHERE hand_id = ?1",
 
     /// Deletes a persisted [`SessionCheckpoint`] by [`HandId`], returning `true` if removed.
     pub async fn delete_checkpoint(&self, hand_id: &HandId) -> SahasraResult<bool> {
+        let mut conn = self.pool.acquire().await.map_err(|err| {
+            SahasraError::VaultError(format!("failed to acquire checkpoint connection: {err}"))
+        })?;
+        Self::remove_checkpoint(&mut conn, hand_id).await
+    }
+
+    async fn remove_checkpoint(
+        conn: &mut SqliteConnection,
+        hand_id: &HandId,
+    ) -> SahasraResult<bool> {
         let result = sqlx::query("DELETE FROM session_checkpoints WHERE hand_id = ?1")
             .bind(hand_id.as_str())
-            .execute(&self.pool)
+            .execute(conn)
             .await
             .map_err(|err| {
                 SahasraError::VaultError(format!(
@@ -1180,6 +1236,7 @@ fn parse_engine_mode(raw: &str) -> SahasraResult<EngineMode> {
 fn parse_browser_engine(raw: &str) -> SahasraResult<BrowserEngine> {
     match raw {
         "chromium" => Ok(BrowserEngine::Chromium),
+        "native_http_eco" => Ok(BrowserEngine::NativeHttpEco),
         "obscura" => Ok(BrowserEngine::Obscura),
         "moli" => Ok(BrowserEngine::Moli),
         "lightpanda" => Ok(BrowserEngine::Lightpanda),
@@ -1366,6 +1423,46 @@ mod tests {
             created_at: base,
             updated_at: base + ChronoDuration::seconds(10),
         }
+    }
+
+    #[tokio::test]
+    async fn hand_session_ignores_a_late_active_update_after_hibernation_or_close()
+    -> SahasraResult<()> {
+        let store = VaultStore::open_in_memory().await?;
+        let active = sample_hand("h1", "default", HandState::Running, 0);
+        let stale = SessionCheckpoint::new(
+            active.hand_id.clone(),
+            &active.enclave,
+            "http://127.0.0.1/stale",
+            serde_json::json!([]),
+            serde_json::json!({}),
+            serde_json::json!({}),
+        );
+        let mut hibernated = active.clone();
+        hibernated.state = HandState::Hibernated;
+        hibernated.updated_at += ChronoDuration::seconds(1);
+        let mut saved = stale.clone();
+        saved.url = "http://127.0.0.1/ready".to_owned();
+        saved.local_storage = serde_json::json!({"test": "saved"});
+        store.commit_hand_session(&hibernated, Some(&saved)).await?;
+        store.commit_hand_session(&active, Some(&stale)).await?;
+        assert_eq!(
+            store.get_hand(&active.hand_id).await?,
+            Some(hibernated.clone())
+        );
+        assert_eq!(
+            store.load_checkpoint(&active.hand_id).await?,
+            Some(saved.clone())
+        );
+
+        let mut closed = hibernated.clone();
+        closed.state = HandState::Closed;
+        closed.updated_at += ChronoDuration::seconds(1);
+        store.commit_hand_session(&closed, None).await?;
+        store.commit_hand_session(&hibernated, Some(&saved)).await?;
+        assert_eq!(store.get_hand(&active.hand_id).await?, Some(closed));
+        assert!(store.load_checkpoint(&active.hand_id).await?.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -1705,6 +1802,7 @@ mod tests {
         let engines = [
             (EngineMode::Full, BrowserEngine::Chromium),
             (EngineMode::Full, BrowserEngine::Camoufox),
+            (EngineMode::Eco, BrowserEngine::NativeHttpEco),
             (EngineMode::Eco, BrowserEngine::Obscura),
             (EngineMode::Eco, BrowserEngine::Moli),
             (EngineMode::Eco, BrowserEngine::Lightpanda),

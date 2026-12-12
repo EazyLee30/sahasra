@@ -29,16 +29,19 @@ use sahasra_cli::top::TopSnapshot;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ApiEnvelope, BrowserEngine, CommercialFeature, ConsoleEntry,
     ConsoleLogResponse, CreateHandRequest, Edition, EnclaveConfig, EngineMode, ErrorCode, HandId,
-    HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NetworkEntry,
-    NetworkLogResponse, PdfExportRequest, PdfExportResponse, SahasraError, ScreenshotRequest,
-    ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskResult, SwarmTaskSpec, SwarmTaskState,
-    TakeoverRequest,
+    HandKind, HandState, HandSummary, HealthResponse, InteractionMode, NavigateRequest,
+    NavigateResponse, NetworkEntry, NetworkLogResponse, PdfExportRequest, PdfExportResponse,
+    SahasraError, ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult,
+    SwarmTaskSpec, SwarmTaskState, TakeoverRequest,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, oneshot};
+
+#[path = "support/network_detail_cli.rs"]
+mod network_detail_cli;
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -405,7 +408,7 @@ fn handle_create_hand(state: &mut MockDaemonState, body: &str) -> (u16, String) 
         enclave: req.enclave,
         kind: HandKind::Browser,
         engine_mode: req.engine_mode,
-        engine: BrowserEngine::Chromium,
+        engine: req.engine.unwrap_or(BrowserEngine::Chromium),
         interaction_mode: req.interaction_mode,
         state: HandState::Running,
         url: req.url.or_else(|| Some("about:blank".to_owned())),
@@ -468,6 +471,20 @@ fn handle_hand_subroute(
 
     match (method, sub) {
         ("GET", "") => ok_json(200, hand),
+        ("GET", "dialog") => ok_json(
+            200,
+            &json!({
+                "hand_id": hand_id,
+                "pending": { "id": "dlg1", "kind": "prompt", "message": "Name?", "url": "http://localhost/", "default_prompt": "Guest", "frame_id": null }
+            }),
+        ),
+        ("POST", "dialog") => {
+            let req: Value = serde_json::from_str(body).unwrap();
+            ok_json(
+                200,
+                &json!({ "hand_id": hand_id, "dialog_id": req["dialog_id"], "action": req["action"] }),
+            )
+        }
         ("DELETE", "") => {
             hand.state = HandState::Closed;
             hand.rss_mb = 0;
@@ -475,31 +492,21 @@ fn handle_hand_subroute(
             state.hands.remove(hand_id);
             ok_json(200, &closed)
         }
-        ("POST", "snapshot") => {
-            let req: SnapshotRequest = serde_json::from_str(body).unwrap();
-            let snap = SnapshotResponse {
-                hand_id: hand.hand_id.clone(),
-                rev: hand.snapshot_rev,
-                url: hand.url.clone().unwrap_or_default(),
-                title: hand.title.clone().unwrap_or_default(),
-                changed: req.mode == SnapshotMode::Full || req.since_rev != Some(hand.snapshot_rev),
-                mode: req.mode,
-                nodes: vec![SnapshotNode {
-                    handle: format!("@{}:e1", hand.hand_id),
-                    role: "button".to_owned(),
-                    name: "Submit".to_owned(),
-                    value: None,
-                    focusable: true,
-                }],
-                removed_handles: if req.mode == SnapshotMode::Diff {
-                    vec![format!("@{}:e0", hand.hand_id)]
-                } else {
-                    Vec::new()
+        ("POST", "navigate") => {
+            let req: NavigateRequest = serde_json::from_str(body).unwrap();
+            let url = req.url.unwrap_or_else(|| hand.url.clone().unwrap());
+            hand.url = Some(url.clone());
+            ok_json(
+                200,
+                &NavigateResponse {
+                    hand_id: hand.hand_id.clone(),
+                    url,
+                    title: hand.title.clone().unwrap(),
+                    snapshot_rev: hand.snapshot_rev,
                 },
-                text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
-            };
-            ok_json(200, &snap)
+            )
         }
+        ("POST", "snapshot") => handle_mock_snapshot(hand, body),
         ("POST", "act" | "batch") => {
             let req: ActRequest = serde_json::from_str(body).unwrap();
             for action in &req.actions {
@@ -539,12 +546,39 @@ fn handle_hand_subroute(
         }
         ("GET", "console") => handle_mock_console(&hand.hand_id, query),
         ("GET", "network") => handle_mock_network(&hand.hand_id, query),
+        ("GET", "network/detail") => network_detail_cli::mock_response(&hand.hand_id, query),
         ("POST", "screenshot") => handle_mock_screenshot(&hand.hand_id, body),
         ("POST", "pdf") => handle_mock_pdf(&hand.hand_id, body),
         _ => err_json(&SahasraError::Internal(format!(
             "unknown hand route {method} {path}"
         ))),
     }
+}
+
+fn handle_mock_snapshot(hand: &HandSummary, body: &str) -> (u16, String) {
+    let req: SnapshotRequest = serde_json::from_str(body).unwrap();
+    let snap = SnapshotResponse {
+        hand_id: hand.hand_id.clone(),
+        rev: hand.snapshot_rev,
+        url: hand.url.clone().unwrap_or_default(),
+        title: hand.title.clone().unwrap_or_default(),
+        changed: req.mode == SnapshotMode::Full || req.since_rev != Some(hand.snapshot_rev),
+        mode: req.mode,
+        nodes: vec![SnapshotNode {
+            handle: format!("@{}:e1", hand.hand_id),
+            role: "button".to_owned(),
+            name: "Submit".to_owned(),
+            value: None,
+            focusable: true,
+        }],
+        removed_handles: if req.mode == SnapshotMode::Diff {
+            vec![format!("@{}:e0", hand.hand_id)]
+        } else {
+            Vec::new()
+        },
+        text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
+    };
+    ok_json(200, &snap)
 }
 
 fn handle_mock_console(hand_id: &HandId, query: &str) -> (u16, String) {
@@ -736,6 +770,7 @@ async fn daemon_client_hand_actions_and_lifecycle_over_real_uds() {
             enclave: "default".to_owned(),
             url: Some("https://example.com".to_owned()),
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await
@@ -1008,6 +1043,7 @@ async fn cli_execute_accepts_eco_engine_and_rejects_empty_name() {
     assert_eq!(reqs[0].target, "/v1/hands");
     let sent_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
+    assert!(sent_body.get("engine").is_none());
 }
 
 #[tokio::test]
@@ -1424,6 +1460,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
                     "name": "eco-mcp",
                     "enclave": "research",
                     "engine": "eco",
+                    "driver": "native_http_eco",
                     "url": "https://example.com"
                 }),
             ),
@@ -1453,6 +1490,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
     let created: HandSummary =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(created.name, "eco-mcp");
+    assert_eq!(created.engine, BrowserEngine::NativeHttpEco);
     assert_eq!(created.engine_mode, EngineMode::Eco);
 
     assert_eq!(resps[2]["result"]["isError"], true);
@@ -1472,6 +1510,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
     assert_eq!(recorded.requests[0].target, "/v1/hands");
     let sent_body: Value = serde_json::from_str(&recorded.requests[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
+    assert_eq!(sent_body["engine"], "native_http_eco");
 }
 
 #[tokio::test]
@@ -1906,7 +1945,15 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let inspect_props = &inspect_tool["inputSchema"]["properties"];
     assert_eq!(
         inspect_props["kind"]["enum"],
-        json!(["console", "network", "screenshot", "pdf"])
+        json!([
+            "console",
+            "network",
+            "screenshot",
+            "pdf",
+            "dialog",
+            "tabs",
+            "downloads"
+        ])
     );
     assert_eq!(inspect_props["landscape"]["type"], "boolean");
     assert_eq!(inspect_props["print_background"]["type"], "boolean");
@@ -1919,8 +1966,20 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     );
 
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
+    assert_eq!(
+        act_props["state"]["enum"],
+        json!(["attached", "detached", "visible", "hidden"])
+    );
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
+        "drag",
+        "fill",
+        "clear",
+        "check",
+        "uncheck",
+        "focus",
+        "double_click",
+        "dialog",
         "hover",
         "select",
         "scroll",
@@ -1928,6 +1987,11 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         "wait_for_text",
         "wait_for_url",
         "wait_for_selector",
+        "back",
+        "forward",
+        "reload",
+        "download_enable",
+        "download_cancel",
     ] {
         assert!(
             act_enum.iter().any(|v| v.as_str() == Some(verb)),
@@ -1963,6 +2027,133 @@ async fn run_cli_with_sock(
     full_cmd.extend_from_slice(sub_args);
     let cli = Cli::try_parse_from(full_cmd).unwrap();
     sahasra_cli::execute(cli, out_cfg).await.unwrap()
+}
+
+#[tokio::test]
+async fn browser_history_cli_uses_native_navigation() {
+    let server = MockUdsServer::start("clihistory");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "history", "default");
+
+    for verb in ["back", "forward", "reload"] {
+        let outcome = run_cli_with_sock(
+            server.socket_path().to_str().unwrap(),
+            &["hand", verb, "h1"],
+            OutputConfig::new(true, false, false),
+        )
+        .await;
+        assert_eq!(outcome.exit_code, EXIT_OK);
+        let output: Value = serde_json::from_str(&outcome.stdout).unwrap();
+        assert_eq!(output["data"]["hand_id"], "h1");
+        assert_eq!(output["data"]["title"], "Example Domain");
+    }
+
+    let state = server.state.lock().await;
+    assert_eq!(state.requests.len(), 3);
+    for (request, verb) in state.requests.iter().zip(["back", "forward", "reload"]) {
+        assert_eq!(request.target, "/v1/hands/h1/navigate");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body, json!({ "action": verb, "url": null }));
+    }
+}
+
+#[tokio::test]
+async fn browser_history_mcp_routes_and_validates_before_mutation() {
+    let server = MockUdsServer::start("mcphistory");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "history", "default");
+    let client = server
+        .client()
+        .with_bearer_token(Some("fixture-token".to_owned()));
+    let frames = [
+        mcp_call(
+            1,
+            "hand_navigate",
+            &json!({"hand_id":"h1","action":"back","return_snapshot":true}),
+        ),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"forward","return_diff":true,"expected_rev":1}),
+        ),
+        mcp_call(
+            3,
+            "hand_batch",
+            &json!({"hand_id":"h1","steps":[{"kind":"reload"}]}),
+        ),
+        mcp_call(
+            4,
+            "hand_batch",
+            &json!({"hand_id":"h1","steps":[{"action":"navigate","url":"http://127.0.0.1/a"},{"action":"back"}]}),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"back","kind":"click"}),
+        ),
+        mcp_call(
+            6,
+            "hand_act",
+            &json!({"hand_id":"h1","action":"reload","expression":"location.reload()"}),
+        ),
+        mcp_call(
+            7,
+            "hand_navigate",
+            &json!({"hand_id":"h1","action":"forward","url":"http://127.0.0.1/"}),
+        ),
+    ];
+    let replies = run_mcp_session(&frames, McpConfig::default(), &client).await;
+    for (reply, is_error) in replies
+        .iter()
+        .zip([false, false, false, true, true, true, true])
+    {
+        assert_eq!(reply["result"]["isError"], is_error, "{reply}");
+    }
+    let read_only = McpConfig {
+        read_only: true,
+        ..McpConfig::default()
+    };
+    let blocked = run_mcp_session(&frames[..3], read_only, &client).await;
+    assert!(
+        blocked
+            .iter()
+            .all(|reply| reply["result"]["isError"] == true)
+    );
+
+    let denied_enclave = McpConfig {
+        enclave_allow: vec!["other".to_owned()],
+        ..McpConfig::default()
+    };
+    let blocked = run_mcp_session(&frames[..3], denied_enclave, &client).await;
+    assert!(
+        blocked
+            .iter()
+            .all(|reply| reply["result"]["isError"] == true)
+    );
+
+    let state = server.state.lock().await;
+    let posts: Vec<_> = state
+        .requests
+        .iter()
+        .filter(|request| request.method == "POST")
+        .collect();
+    assert_eq!(posts.len(), 5);
+    for (request, action) in [posts[0], posts[2], posts[4]]
+        .into_iter()
+        .zip(["back", "forward", "reload"])
+    {
+        assert_eq!(request.target, "/v1/hands/h1/navigate");
+        assert_eq!(request.headers["authorization"], "Bearer fixture-token");
+        assert_eq!(request.headers["x-sahasra-caller"], "mcp_agent");
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        assert_eq!(body, json!({ "action": action, "url": null }));
+    }
 }
 
 #[tokio::test]
@@ -2048,6 +2239,7 @@ async fn cli_scoped_snapshot_and_rich_act_subcommands_e2e() {
                 timeout_ms: 3_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: ".receipt".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -2184,6 +2376,65 @@ async fn cli_devtools_screenshot_out_file_and_metadata_e2e() {
 }
 
 #[tokio::test]
+async fn mcp_dialog_inspection_is_read_only_and_resolution_uses_the_dialog_route() {
+    let server = MockUdsServer::start("mcpdialog");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "dialog-hand", "default");
+    let client = server.client();
+    let frames = vec![
+        mcp_call(1, "hand_inspect", &json!({"hand_id":"h1", "kind":"dialog"})),
+        mcp_call(
+            2,
+            "hand_act",
+            &json!({"hand_id":"h1", "action":"dialog", "value":"accept", "ref":"dlg1", "text":""}),
+        ),
+    ];
+    let config = |read_only| McpConfig {
+        enclave_allow: vec!["default".to_owned()],
+        read_only,
+        client_name: None,
+        profile: McpProfile::Core,
+    };
+
+    let read_only = run_mcp_session(&frames, config(true), &client).await;
+    assert_eq!(read_only[0]["result"]["isError"], false);
+    assert_eq!(read_only[1]["result"]["isError"], true);
+    let pending: Value = serde_json::from_str(
+        read_only[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(pending["pending"]["id"], "dlg1");
+    assert!(
+        server
+            .state
+            .lock()
+            .await
+            .requests
+            .iter()
+            .all(|req| req.method == "GET")
+    );
+
+    let writable = run_mcp_session(&frames, config(false), &client).await;
+    assert_eq!(writable[1]["result"]["isError"], false);
+    let state = server.state.lock().await;
+    let posted = state
+        .requests
+        .iter()
+        .find(|req| req.method == "POST")
+        .unwrap();
+    assert_eq!(posted.target, "/v1/hands/h1/dialog");
+    assert_eq!(
+        serde_json::from_str::<Value>(&posted.body).unwrap(),
+        json!({"action":"accept", "dialog_id":"dlg1", "text":""})
+    );
+}
+
+#[tokio::test]
 async fn mcp_hand_inspect_console_network_screenshot_multimodal_and_read_only() {
     let server = MockUdsServer::start("mcpinspect");
     {
@@ -2313,6 +2564,40 @@ fn build_hand_inspect_mcp_frames() -> Vec<Value> {
     ]
 }
 
+#[tokio::test]
+async fn mcp_selector_wait_rejects_invalid_states_before_dispatch() {
+    let server = MockUdsServer::start("mcpselstate");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "wait-state", "default");
+    let bad = [json!(null), json!(false), json!(""), json!("gone")];
+    let frames: Vec<_> = bad.iter().map(|state| mcp_call(1, "hand_act", &json!({
+        "hand_id": "h1", "action": "wait_for_selector", "selector": ".ready", "state": state
+    }))).collect();
+    let resps = run_mcp_session(&frames, McpConfig::default(), &server.client()).await;
+    assert_eq!(resps.len(), bad.len());
+    for resp in &resps {
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("state")
+        );
+    }
+    assert!(
+        !server
+            .state
+            .lock()
+            .await
+            .requests
+            .iter()
+            .any(|req| req.target.ends_with("/act"))
+    );
+}
+
 fn build_rich_act_mcp_frames() -> Vec<Value> {
     vec![
         mcp_call(
@@ -2361,11 +2646,92 @@ fn build_rich_act_mcp_frames() -> Vec<Value> {
                     { "action": "scroll", "ref": "@h1:e5", "dx": -20, "dy": 300 },
                     { "action": "wait_text", "text": "Spinner", "absent": true },
                     { "action": "wait_url", "url": "/checkout" },
-                    { "action": "wait_selector", "selector": "#pay-btn", "timeout_ms": 2000 }
+                    { "action": "wait_selector", "selector": "#pay-btn", "state": "visible", "timeout_ms": 2000 }
                 ]
             }),
         ),
     ]
+}
+
+#[tokio::test]
+async fn mcp_form_actions_use_native_wire_kinds() {
+    let server = MockUdsServer::start("mcpform");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "form-hand", "default");
+    let client = server.client();
+    let steps = json!([
+        { "action": "fill", "ref": "@h1:e1", "value": "" },
+        { "kind": "clear", "handle": "@h1:e1" },
+        { "action": "check", "handle": "@h1:e2" },
+        { "kind": "uncheck", "handle": "@h1:e2" },
+        { "action": "focus", "ref": "@h1:e1" },
+        { "action": "double_click", "ref": "@h1:e3" },
+        { "action": "type", "ref": "@h1:e1", "text": "legacy", "submit": true }
+    ]);
+    let frames = [
+        mcp_call(
+            1,
+            "hand_act",
+            &json!({
+                "hand_id": "h1", "action": "fill", "ref": "@h1:e1", "text": "replace"
+            }),
+        ),
+        mcp_call(2, "hand_batch", &json!({ "hand_id": "h1", "steps": steps })),
+        mcp_call(
+            3,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "check", "ref": " " }),
+        ),
+        mcp_call(
+            4,
+            "hand_batch",
+            &json!({ "hand_id": "h1", "steps": [
+            { "kind": "double_click", "handle": "" }
+        ] }),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({
+                "hand_id": "h1", "action": "fill", "ref": "@h1:e1", "text": "replace", "submit": true
+            }),
+        ),
+    ];
+    let responses = run_mcp_session(&frames, McpConfig::default(), &client).await;
+    assert_eq!(responses.len(), 5);
+    for (i, response) in responses.iter().enumerate() {
+        assert_eq!(response["result"]["isError"], i >= 2, "{response}");
+    }
+    let recorded = server.state.lock().await;
+    let bodies: Vec<Value> = recorded
+        .requests
+        .iter()
+        .filter(|req| {
+            matches!(
+                req.target.as_str(),
+                "/v1/hands/h1/act" | "/v1/hands/h1/batch"
+            )
+        })
+        .map(|req| serde_json::from_str(&req.body).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({ "actions": [{ "kind": "fill", "handle": "@h1:e1", "text": "replace" }] }),
+            json!({ "actions": [
+            { "kind": "fill", "handle": "@h1:e1", "text": "" },
+            { "kind": "clear", "handle": "@h1:e1" },
+            { "kind": "check", "handle": "@h1:e2" },
+            { "kind": "uncheck", "handle": "@h1:e2" },
+            { "kind": "focus", "handle": "@h1:e1" },
+            { "kind": "double_click", "handle": "@h1:e3" },
+            { "kind": "type", "handle": "@h1:e1", "text": "legacy", "submit": true }
+        ] }),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -2427,6 +2793,7 @@ async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() 
                 timeout_ms: 6_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: ".ready".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -2464,6 +2831,7 @@ async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() 
                 timeout_ms: 5_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Visible,
                 selector: "#pay-btn".to_owned(),
                 timeout_ms: 2_000,
             },

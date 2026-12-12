@@ -92,8 +92,8 @@ afterEach(() => {
   setMockTauriInvoke(undefined);
 });
 
-describe('DaemonControlClient — live vs demo automatic fallback', () => {
-  test('falls back cleanly to demo-simulation when HTTP /v1/health fails', async () => {
+describe('DaemonControlClient — live connection status and explicit demo', () => {
+  test('keeps HTTP live mode when /v1/health fails', async () => {
     globalThis.fetch = (async () => {
       throw new Error('ECONNREFUSED 127.0.0.1:47821');
     }) as unknown as typeof fetch;
@@ -101,17 +101,26 @@ describe('DaemonControlClient — live vs demo automatic fallback', () => {
     const client = createDaemonClient({ baseUrl: 'http://127.0.0.1:47821', bearerToken: '' });
     const snapshot = await client.fetchSnapshot(true);
 
-    expect(snapshot.mode).toBe('demo-simulation');
+    expect(snapshot.mode).toBe('live-http');
     expect(snapshot.daemonConnected).toBe(false);
     expect(snapshot.fallbackReason).toContain('ECONNREFUSED');
-    expect(snapshot.hands.length).toBe(INITIAL_DEMO_HANDS.length);
-    expect(snapshot.auditRecords.length).toBe(INITIAL_DEMO_AUDIT_RECORDS.length);
+    expect(snapshot.hands).toEqual([]);
+    expect(snapshot.auditRecords).toEqual([]);
     expect(snapshot.health.daemon_connected).toBe(false);
-    expect(client.connectionMode).toBe('demo-simulation');
+    expect(client.connectionMode).toBe('live-http');
     expect(client.daemonConnected).toBe(false);
+    await expect(client.createHand({ name: 'offline' })).rejects.toThrow('offline');
+    await expect(client.deleteHand('h1')).rejects.toThrow('offline');
+    await expect(client.getConsoleLogs('h1')).rejects.toThrow('offline');
+    expect(client.getRecentEvents()).toEqual([]);
+
+    client.setDataSource(false);
+    const demo = await client.createHand({ name: 'demo' });
+    expect(demo.name).toBe('demo');
+    expect(client.getRecentEvents()).toHaveLength(1);
   });
 
-  test('falls back cleanly to demo-simulation when Tauri daemon_health returns daemon_connected: false', async () => {
+  test('keeps Tauri live mode when daemon_health reports an offline socket', async () => {
     setMockTauriInvoke(async (cmd) => {
       if (cmd === 'daemon_health') {
         return {
@@ -135,11 +144,11 @@ describe('DaemonControlClient — live vs demo automatic fallback', () => {
     const client = createDaemonClient();
     const snapshot = await client.fetchSnapshot(true, INITIAL_DEMO_HANDS, 'pro');
 
-    expect(snapshot.mode).toBe('demo-simulation');
+    expect(snapshot.mode).toBe('live-tauri');
     expect(snapshot.daemonConnected).toBe(false);
     expect(snapshot.fallbackReason).toContain('UDS socket not found');
-    expect(snapshot.license.edition).toBe('pro');
-    expect(client.connectionMode).toBe('demo-simulation');
+    expect(snapshot.hands).toEqual([]);
+    expect(client.connectionMode).toBe('live-tauri');
     expect(client.daemonConnected).toBe(false);
 
     let liveErr: Error | null = null;
@@ -795,6 +804,107 @@ async function connectClientToMockHttp(
   return { client, requests };
 }
 
+describe('Live browser Hand lifecycle', () => {
+  const url = 'http://127.0.0.1:49100/fixture';
+  const hand = { hand_id: 'h3', name: 'fixture', state: 'running', pid: 123, url: 'about:blank' };
+  const page = { hand_id: 'h3', url, title: 'Fixture', snapshot_rev: 4 };
+  const snapshot = { hand_id: 'h3', url, title: 'Fixture', rev: 5, text: 'button "Local fixture"' };
+
+  test('HTTP uses actual Hand endpoints and rejects denied mutations', async () => {
+    const { client, requests } = await connectClientToMockHttp((requestUrl, method) => {
+      const path = new URL(requestUrl).pathname;
+      const denied = { error: { code: 'POLICY_DENIED', message: 'Hand policy denied' } };
+      if (path.endsWith('/takeover') || path.endsWith('/h4')) return makeJsonResponse(denied, 403);
+      const data = path.endsWith('/navigate') ? page : path.endsWith('/snapshot') ? snapshot
+        : { ...hand, state: method === 'DELETE' ? 'closed' : 'running' };
+      return makeJsonResponse({ ok: true, data });
+    });
+    const created = await client.createHand({ name: 'fixture' });
+    expect(created.chromium_pid).toBe(123);
+    expect((await client.navigateHand(created, { action: 'goto', url })).url).toBe(url);
+    await client.navigateHand(created, { action: 'reload' });
+    expect(await client.snapshotHand(created)).toEqual({
+      url, title: 'Fixture', snapshot_rev: 5, text: snapshot.text,
+    });
+    expect((await client.getHand('h3')).state).toBe('Running');
+    expect((await client.deleteHand('h3')).deleted).toBe(true);
+    await expect(client.deleteHand('h4')).rejects.toThrow('Hand policy denied');
+    await expect(client.takeoverHand('h3')).rejects.toThrow('Hand policy denied');
+    expect(client.getRecentEvents()).toEqual([]);
+    expect(requests.slice(4).map(({ url: endpoint, method, body }) => [new URL(endpoint).pathname, method, body])).toEqual([
+      ['/v1/hands', 'POST', { name: 'fixture', enclave: 'default', url: 'about:blank', engine_mode: 'full', interaction_mode: 'observe' }],
+      ['/v1/hands/h3/navigate', 'POST', { action: 'goto', url }],
+      ['/v1/hands/h3/navigate', 'POST', { action: 'reload' }],
+      ['/v1/hands/h3/snapshot', 'POST', { mode: 'full', max_nodes: 200, include_text: true }],
+      ['/v1/hands/h3', 'GET', null],
+      ['/v1/hands/h3', 'DELETE', null],
+      ['/v1/hands/h4', 'DELETE', null],
+      ['/v1/hands/h3/takeover', 'POST', { reason: 'Control Deck keyboard takeover' }],
+    ]);
+  });
+
+  test('Tauri mirrors browser operations and renders only real capture frames', async () => {
+    const { client, calls } = await connectClientToMockTauri(async (command) => {
+      switch (command) {
+        case 'create_hand':
+        case 'get_hand':
+          return { daemon_connected: true, ok: true, data: hand };
+        case 'navigate_hand':
+          return { daemon_connected: true, ok: true, data: page };
+        case 'snapshot_hand':
+          return { daemon_connected: true, ok: true, data: snapshot };
+        case 'delete_hand':
+          return { daemon_connected: true, ok: true, data: { ...hand, state: 'closed' } };
+        case 'takeover_hand':
+          throw 'HTTP 403: Hand policy denied';
+        case 'capture_hand_screenshot':
+          return { daemon_connected: true, ok: true, data: {
+            hand_id: 'h3', format: 'jpeg', mime_type: 'image/jpeg', data_b64: 'YWJj',
+            width: 1280, height: 800, byte_len: 3,
+          } };
+        default:
+          throw new Error(`Unexpected command ${command}`);
+      }
+    });
+    const created = await client.createHand({ name: 'fixture' });
+    await client.getHand(created.hand_id);
+    await client.navigateHand(created, { action: 'back' });
+    expect((await client.snapshotHand(created)).snapshot_rev).toBe(5);
+    await expect(client.takeoverHand(created.hand_id)).rejects.toThrow('Hand policy denied');
+    const frame = await new Promise<ScreencastWireFrameDto>((resolve, reject) => {
+      const stop = client.subscribeScreencast('h3', {}, (frame) => { stop(); resolve(frame); },
+        (message) => { stop(); reject(new Error(message)); });
+    });
+    expect(frame.source).toBe('screenshot');
+    expect(frame.data_base64).toBe('YWJj');
+    await client.deleteHand('h3');
+    expect(calls.find(call => call.cmd === 'navigate_hand')?.args).toEqual({ handId: 'h3', payload: { action: 'back' } });
+    expect(calls.find(call => call.cmd === 'snapshot_hand')?.args).toEqual({
+      handId: 'h3', payload: { mode: 'full', max_nodes: 200, include_text: true },
+    });
+  });
+
+  test('Swarm launch sends the daemon task schema and does not fabricate a run on refusal', async () => {
+    let denied = false;
+    const { client, requests } = await connectClientToMockHttp(() => denied
+      ? makeJsonResponse({ error: { message: 'Swarm refused' } }, 403)
+      : makeJsonResponse({ ok: true, data: {
+          swarm_id: 'sw_3', total: 1, completed: 0, failed: 0, running: 1,
+          results: [{ task_id: 'fixture', hand_id: 'h3', state: 'running', url }],
+        } }));
+    const request = {
+      name: 'fixture', concurrency: 1, engine_mode: 'full' as const, enclave: 'default',
+      tasks: [{ id: 'fixture', url, goal: 'Inspect local page' }],
+    };
+    expect((await client.launchSwarmRun(request)).swarm_id).toBe('sw_3');
+    expect(requests.at(-1)?.body).toEqual({
+      concurrency: 1, enclave: 'default', tasks: [{ id: 'fixture', url }],
+    });
+    denied = true;
+    await expect(client.launchSwarmRun(request)).rejects.toThrow('Swarm refused');
+  });
+});
+
 describe('DaemonControlClient — Phase 5 hibernateHand', () => {
   test('demo mode transitions hand to Hibernated at 0 MiB and emits hand.hibernated', async () => {
     const client = createDaemonClient();
@@ -820,7 +930,7 @@ describe('DaemonControlClient — Phase 5 hibernateHand', () => {
     expect(events[0]?.summary).toContain('0 MiB');
   });
 
-  test('live-tauri invokes hibernate_hand and falls back cleanly when daemon_connected is false', async () => {
+  test('live-tauri invokes hibernate_hand and reports a disconnected bridge', async () => {
     let returnOffline = false;
     const { client, calls } = await connectClientToMockTauri(async (cmd) => {
       if (cmd === 'hibernate_hand') {
@@ -864,10 +974,7 @@ describe('DaemonControlClient — Phase 5 hibernateHand', () => {
     });
 
     returnOffline = true;
-    const fallbackRes = await client.hibernateHand('h2', 'Offline fallback');
-    expect(fallbackRes.state).toBe('Hibernated');
-    expect(fallbackRes.rss_mb).toBe(0);
-    expect(fallbackRes.hand_id).toBe('h2');
+    await expect(client.hibernateHand('h2')).rejects.toThrow('socket disconnected');
   });
 
   test('live-http sends POST /v1/hands/:id/hibernate and unwraps ApiEnvelope', async () => {
@@ -1635,7 +1742,7 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     expect(frames.length).toBe(countAtUnsub);
   });
 
-  test('live-http opens /v1/hands/:id/stream WebSocket with canonical query params, parses ScreencastWireFrame, sends ack, and closes cleanly', async () => {
+  test('live-http opens /v1/hands/:id/stream WebSocket with canonical query params, parses ScreencastWireFrame and closes cleanly', async () => {
     MockScreencastWebSocket.instances = [];
     globalThis.WebSocket = MockScreencastWebSocket as unknown as typeof WebSocket;
 
@@ -1704,10 +1811,6 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     expect(frames[1]?.timestamp_ms).toBe(1764678600050);
     expect(frames[1]?.source).toBe('ws');
     expect(frames[1]?.measured_fps).toBeGreaterThan(0);
-
-    expect(socket.sent.length).toBe(2);
-    expect(JSON.parse(socket.sent[0]!)).toEqual({ type: 'screencast.ack', seq: 101 });
-    expect(JSON.parse(socket.sent[1]!)).toEqual({ type: 'screencast.ack', seq: 102 });
 
     unsubscribe();
     expect(socket.closed).toBe(true);
@@ -1794,7 +1897,7 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
     );
   });
 
-  test('live-http sends canonical POST /v1/hands/:id/input payloads and falls back cleanly when offline', async () => {
+  test('live-http sends canonical input payloads and reports transport errors', async () => {
     let failNext = false;
     const { client, requests } = await connectClientToMockHttp((url, method, body) => {
       if (url.endsWith('/v1/hands/h3/input') && method === 'POST') {
@@ -1861,23 +1964,13 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
       modifiers: 0,
     });
 
-    // Offline fallback degrades cleanly to demo response
     failNext = true;
-    const fallbackRes = await client.sendHandInput('h3', {
-      kind: 'pointer',
-      event: 'wheel',
-      x: 500,
-      y: 300,
-      delta_x: 0,
-      delta_y: -120,
-    });
-    expect(fallbackRes.accepted).toBe(true);
-    expect(fallbackRes.kind).toBe('pointer');
-    expect(fallbackRes.dispatched_to).toBe('demo');
-    expect(fallbackRes.rtt_ms).toBeGreaterThanOrEqual(0.1);
+    await expect(client.sendHandInput('h3', {
+      kind: 'pointer', event: 'wheel', x: 500, y: 300, delta_y: -120,
+    })).rejects.toThrow('ECONNRESET');
   });
 
-  test('live-tauri invokes send_hand_input with canonical payload and falls back cleanly when daemon_connected is false', async () => {
+  test('live-tauri invokes send_hand_input and reports a disconnected bridge', async () => {
     let returnOffline = false;
     const { client, calls } = await connectClientToMockTauri(async (cmd, args) => {
       if (cmd === 'send_hand_input') {
@@ -1941,18 +2034,9 @@ describe('DaemonControlClient — v0.2 sendHandInput (pointer & keyboard)', () =
     });
 
     returnOffline = true;
-    const fallback = await client.sendHandInput('h3', {
-      kind: 'key',
-      event: 'char',
-      key: 'x',
-      code: 'KeyX',
-      text: 'x',
-      modifiers: 0,
-    });
-    expect(fallback.accepted).toBe(true);
-    expect(fallback.kind).toBe('key');
-    expect(fallback.dispatched_to).toBe('demo');
-    expect(fallback.rtt_ms).toBeGreaterThanOrEqual(0.1);
+    await expect(client.sendHandInput('h3', {
+      kind: 'key', event: 'char', key: 'x', code: 'KeyX', text: 'x',
+    })).rejects.toThrow('UDS socket offline');
   });
 });
 
@@ -2470,7 +2554,7 @@ describe('DaemonControlClient — Wave D getEngineMatrix', () => {
     ]);
 
     const nativeEco = matrix.entries.find((e) => e.engine_id === 'native_http_eco')!;
-    expect(nativeEco.engine).toBeNull();
+    expect(nativeEco.engine).toBe('native_http_eco');
     expect(nativeEco.engine_mode).toBe('eco');
     expect(nativeEco.built_in).toBe(true);
     expect(nativeEco.available).toBe(true);
@@ -2504,6 +2588,28 @@ describe('DaemonControlClient — Wave D getEngineMatrix', () => {
     expect(camoufox.engine_mode).toBe('full');
     expect(camoufox.supports_zero_restart_takeover).toBe(true);
     expect(camoufox.byob_agpl_external).toBe(false);
+  });
+
+  test('live-tauri keeps the native engine and surfaces unavailable explicit drivers', async () => {
+    const { client } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'create_hand' && args?.engine === 'native_http_eco') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: { hand_id: 'h-native', engine_mode: 'eco', engine: 'native_http_eco' },
+        };
+      }
+      throw new Error('requested Eco engine obscura is unavailable');
+    });
+
+    const native = await client.createHand({ name: 'native', engine_mode: 'eco', engine: 'native_http_eco' });
+    expect(native.engine).toBe('native_http_eco');
+    await expect(
+      client.createHand({ name: 'external', engine_mode: 'eco', engine: 'obscura' })
+    ).rejects.toThrow('unavailable');
+    await expect(
+      client.migrateHand(native.hand_id, 'eco', undefined, { targetEngine: 'obscura' })
+    ).rejects.toThrow('unavailable');
   });
 
   test('live-tauri invokes get_engine_matrix and falls back to demo matrix when offline', async () => {
@@ -4359,6 +4465,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
       clock_offset_ms: 12,
       probe_rtt_ms: 7,
       trigger_dispatch_latency_ms: 9,
+      trigger_dispatch_latency_us: 9_321,
       checkout_url: 'https://example.com/checkout/ORD-1',
       order_id: 'ORD-1',
       persisted: true,
@@ -4374,6 +4481,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
     expect(canonical?.clock_offset_ms).toBe(12);
     expect(canonical?.probe_rtt_ms).toBe(7);
     expect(canonical?.trigger_dispatch_latency_ms).toBe(9);
+    expect(canonical?.trigger_dispatch_latency_us).toBe(9_321);
     expect(canonical?.order_id).toBe('ORD-1');
     expect(canonical?.checkout_url).toBe('https://example.com/checkout/ORD-1');
     expect(canonical?.persisted).toBe(true);
@@ -4393,6 +4501,7 @@ describe('DaemonControlClient — Wave E Schedule Watch-and-Order Normalizers & 
     expect(legacy?.execution_profile).toBe('standard_browser');
     expect(legacy?.last_note).toBe('CAPTCHA halted safely');
     expect(legacy?.last_condition_matched).toBe(true);
+    expect(legacy?.trigger_dispatch_latency_us).toBeNull();
 
     const cancelled = normalizeCancelScheduleResponse(
       { schedule_id: 'sched_v101', cancelled: true },
@@ -6938,7 +7047,8 @@ describe('Issue #46 regressions — RBAC 401/403, live takeover/resume, proxy & 
       const snap = await client.fetchSnapshot(true, INITIAL_DEMO_HANDS);
 
       expect(snap.daemonConnected).toBe(false);
-      expect(snap.mode).toBe('demo-simulation');
+      expect(snap.mode).toBe('live-http');
+      expect(snap.hands).toEqual([]);
       expect(snap.fallbackReason).toContain(`HTTP ${status}`);
       expect(snap.fallbackReason).toContain('RBAC');
       expect(snap.authError).toBe(snap.fallbackReason);

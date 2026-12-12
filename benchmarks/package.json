@@ -1,12 +1,13 @@
 {
   "name": "@sahasra/benchmarks",
   "version": "1.3.0",
-  "description": "Offline synthetic fixture harness and live sahasrad benchmark runner for Sahasra BG-01..BG-07 verification gates",
+  "description": "Offline synthetic fixture harness and live sahasrad benchmark runner for Sahasra BG-01..BG-08 verification gates",
   "license": "Apache-2.0",
   "private": true,
   "type": "module",
   "scripts": {
     "bench:harness": "bun run runner.ts --mode harness --gate all",
+    "bench:local": "bun run run-local.ts",
     "bench:daemon": "bun run runner.ts --mode daemon --gate all",
     "test": "bun test tests/benchmarks.test.ts"
   }

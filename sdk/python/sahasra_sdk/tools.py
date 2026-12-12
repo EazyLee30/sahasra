@@ -20,7 +20,7 @@ import math
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 from .errors import SahasraApiError
-from .types import _normalize_protocol_pipeline
+from .types import _SELECTOR_STATES, _normalize_protocol_pipeline
 
 if TYPE_CHECKING:
     from .async_client import AsyncSahasraClient
@@ -119,6 +119,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "enum": ["full", "eco"],
                     "description": "Alias for `engine`",
+                },
+                "driver": {
+                    "type": "string",
+                    "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"],
+                    "description": "Explicit browser driver",
                 },
                 "interaction": {
                     "type": "string",
@@ -249,7 +254,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_act",
         "description": (
             "Execute a single atomic interaction on a compact element handle "
-            "(click, type, fill, key, press, wait, eval, navigate, hover, select, "
+            "(click, drag, double_click, type, fill, clear, check, uncheck, focus, "
+            "key, press, wait, eval, navigate, hover, select, "
             "scroll, upload, wait_for_text, wait_for_url, wait_for_selector)."
         ),
         "inputSchema": {
@@ -260,11 +266,16 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "description": "Target Hand ID or name",
                 },
                 "action": {
-                    "type": "string",
                     "enum": [
                         "click",
+                        "drag",
                         "type",
                         "fill",
+                        "clear",
+                        "check",
+                        "uncheck",
+                        "focus",
+                        "double_click",
                         "key",
                         "press",
                         "wait",
@@ -279,6 +290,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "wait_for_text",
                         "wait_for_url",
                         "wait_for_selector",
+                        "download_enable",
+                        "download_cancel",
                     ],
                     "description": "Atomic action verb",
                 },
@@ -301,7 +314,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "value": {
                     "type": "string",
-                    "description": "Option value for `select` or alias for `text`",
+                    "description": "Destination handle for `drag`, option for `select`, or alias for `text`",
                 },
                 "submit": {
                     "type": "boolean",
@@ -336,6 +349,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "selector": {
                     "type": "string",
                     "description": "CSS selector for wait_for_selector",
+                },
+                "state": {
+                    "type": "string",
+                    "enum": list(_SELECTOR_STATES),
+                    "description": "Selector state to wait for (default attached)",
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -568,7 +586,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": (
                         "Optional target browser engine driver "
-                        "(chromium, obscura, moli, lightpanda, camoufox)"
+                        "(chromium, native_http_eco, obscura, moli, lightpanda, camoufox)"
                     ),
                 },
                 "target_engine": {
@@ -1199,7 +1217,7 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_inspect",
         "description": (
             "Read-only DevTools inspection of a Hand (`console`, `network`, "
-            "`screenshot`, or `pdf`)."
+            "`screenshot`, `pdf`, or `downloads`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1210,8 +1228,8 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "kind": {
                     "type": "string",
-                    "enum": ["console", "network", "screenshot", "pdf"],
-                    "description": "Inspection kind (`console`, `network`, `screenshot`, or `pdf`)",
+                    "enum": ["console", "network", "screenshot", "pdf", "downloads"],
+                    "description": "Inspection kind",
                 },
                 "level": {
                     "type": "string",
@@ -1235,6 +1253,16 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "integer",
                     "minimum": 1,
                     "description": "Maximum number of console/network entries to return",
+                },
+                "request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Inspect this retained request on the current Hand target",
+                },
+                "include_body": {
+                    "type": "boolean",
+                    "description": "With request_id, include a bounded text response body when available",
                 },
                 "full_page": {
                     "type": "boolean",
@@ -1542,15 +1570,26 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "kind": "navigate",
             "url": _require_str(step, "url"),
         }
-    if verb == "click":
+    if verb in ("click", "clear", "check", "uncheck", "focus", "double_click"):
         return {
-            "kind": "click",
+            "kind": verb,
             "handle": _require_one_of_str(step, ("ref", "handle")),
+        }
+    if verb == "drag":
+        destination_keys = ("target_handle",) if step.get("kind") is not None else ("value", "target_ref")
+        return {
+            "kind": "drag",
+            "handle": _require_one_of_str(step, ("ref", "handle")),
+            "target_handle": _require_one_of_str(step, destination_keys),
         }
     if verb in ("type", "fill"):
         handle = _require_one_of_str(step, ("ref", "handle"))
         text = _require_one_of_str(step, ("text", "value"), allow_empty=True)
         submit = _opt_bool(step, "submit", default=False)
+        if verb == "fill":
+            if submit:
+                raise _invalid_config("`submit` is available on `type` only")
+            return {"kind": "fill", "handle": handle, "text": text}
         return {
             "kind": "type",
             "handle": handle,
@@ -1656,12 +1695,18 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "kind": "wait_for_selector",
             "selector": _require_str(step, "selector"),
         }
+        if "state" in step:
+            state = _require_str(step, "state")
+            if state not in _SELECTOR_STATES:
+                raise _invalid_config("selector state must be attached, detached, visible or hidden")
+            out["state"] = state
         timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
     raise _invalid_config(
-        f"Unsupported action `{raw_verb}`; expected click, type, fill, key, "
+        f"Unsupported action `{raw_verb}`; expected click, double_click, type, fill, "
+        "clear, check, uncheck, focus, key, "
         "press, wait, wait_ms, eval, navigate, hover, select, scroll, upload, "
         "wait_for_text, wait_for_url, or wait_for_selector"
     )
@@ -1823,14 +1868,16 @@ def _extract_hand_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
         raise _invalid_config(
             f"Invalid interaction mode `{interaction_mode}`; expected `headless` or `observe`"
         )
-    url = _opt_str(args, "url")
-    return {
+    params = {
         "name": name,
         "enclave": enclave,
         "engine_mode": engine_mode,
         "interaction_mode": interaction_mode,
-        "url": url,
+        "url": _opt_str(args, "url"),
     }
+    if driver := _opt_str(args, "driver"):
+        params["engine"] = driver
+    return params
 
 
 def _extract_hand_list_params(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -1884,6 +1931,15 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
         "selector": selector,
         "include_iframes": include_iframes,
     }
+
+
+def _hand_act_download(args: Mapping[str, Any]) -> Optional[dict[str, str]]:
+    action = args.get("action")
+    if action == "download_enable":
+        return {"action": "enable", "url": _require_str(args, "url")}
+    if action == "download_cancel":
+        return {"action": "cancel", "download_id": _require_str(args, "ref")}
+    return None
 
 
 def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -2269,6 +2325,11 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
             "`hand_inspect` is strictly read-only and does not support `clear`"
         )
 
+    if kind != "network" and ("request_id" in args or "include_body" in args):
+        raise _invalid_config("`request_id` and `include_body` require `kind=network`")
+    if kind == "downloads":
+        return {"hand_id": hand_id, "kind": kind}
+
     if kind == "console":
         return {
             "hand_id": hand_id,
@@ -2278,6 +2339,21 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     if kind == "network":
+        if "request_id" in args:
+            request_id = _require_str(args, "request_id")
+            if any(
+                args.get(key) is not None
+                for key in ("status_min", "url_contains", "failed_only", "limit")
+            ):
+                raise _invalid_config("`request_id` cannot be combined with network list filters")
+            return {
+                "hand_id": hand_id,
+                "kind": "network_detail",
+                "request_id": request_id,
+                "include_body": _opt_bool(args, "include_body") or False,
+            }
+        if "include_body" in args:
+            raise _invalid_config("`include_body` requires `request_id`")
         return {
             "hand_id": hand_id,
             "kind": "network",
@@ -2321,7 +2397,7 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     raise _invalid_config(
-        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, or `pdf`"
+        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, `pdf`, or `downloads`"
     )
 
 
@@ -2355,6 +2431,7 @@ def dispatch_tool_call(
                 url=params["url"],
                 engine_mode=params["engine_mode"],
                 interaction_mode=params["interaction_mode"],
+                **({"engine": params["engine"]} if "engine" in params else {}),
             ),
         )
 
@@ -2398,6 +2475,9 @@ def dispatch_tool_call(
         )
 
     if name == "hand_act":
+        download = _hand_act_download(args)
+        if download is not None:
+            return _wrap_result(name, client.control_browser_download(_require_str(args, "hand_id"), download))
         params = _extract_hand_act_params(args)
         act_resp = client.act(params["hand_id"], [params["step"]])
         serialized = _serialize_value(act_resp)
@@ -2625,6 +2705,8 @@ def dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "downloads":
+            return _wrap_result(name, client.browser_downloads(params["hand_id"]))
         if kind == "console":
             return _wrap_result(
                 name,
@@ -2633,6 +2715,15 @@ def dispatch_tool_call(
                     level=params["level"],
                     limit=params["limit"],
                     clear=False,
+                ),
+            )
+        if kind == "network_detail":
+            return _wrap_result(
+                name,
+                client.network_detail(
+                    params["hand_id"],
+                    params["request_id"],
+                    include_body=params["include_body"],
                 ),
             )
         if kind == "network":
@@ -2696,6 +2787,7 @@ async def async_dispatch_tool_call(
                 url=params["url"],
                 engine_mode=params["engine_mode"],
                 interaction_mode=params["interaction_mode"],
+                **({"engine": params["engine"]} if "engine" in params else {}),
             ),
         )
 
@@ -2739,6 +2831,9 @@ async def async_dispatch_tool_call(
         )
 
     if name == "hand_act":
+        download = _hand_act_download(args)
+        if download is not None:
+            return _wrap_result(name, await client.control_browser_download(_require_str(args, "hand_id"), download))
         params = _extract_hand_act_params(args)
         act_resp = await client.act(params["hand_id"], [params["step"]])
         serialized = _serialize_value(act_resp)
@@ -2966,6 +3061,8 @@ async def async_dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "downloads":
+            return _wrap_result(name, await client.browser_downloads(params["hand_id"]))
         if kind == "console":
             return _wrap_result(
                 name,
@@ -2974,6 +3071,15 @@ async def async_dispatch_tool_call(
                     level=params["level"],
                     limit=params["limit"],
                     clear=False,
+                ),
+            )
+        if kind == "network_detail":
+            return _wrap_result(
+                name,
+                await client.network_detail(
+                    params["hand_id"],
+                    params["request_id"],
+                    include_body=params["include_body"],
                 ),
             )
         if kind == "network":

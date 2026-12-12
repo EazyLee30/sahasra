@@ -124,6 +124,7 @@ interface ProcessWritableStream {
 }
 
 interface Process {
+  exitCode?: number;
   readonly argv: string[];
   readonly env: Record<string, string | undefined>;
   readonly platform: string;
@@ -202,6 +203,7 @@ declare module 'node:os' {
 
 declare module 'node:child_process' {
   export interface ExecFileSyncOptions {
+    input?: string;
     cwd?: string;
     encoding?: 'utf8' | 'utf-8';
     timeout?: number;
@@ -238,4 +240,16 @@ declare module 'node:path' {
   export function extname(path: string): string;
   export function join(...paths: string[]): string;
   export function resolve(...paths: string[]): string;
+}
+
+declare module 'node:net' {
+  interface ProbeSocket {
+    setTimeout(ms: number, callback: () => void): void;
+    on(event: 'data', callback: (chunk: Uint8Array) => void): void;
+    on(event: 'error', callback: (error: Error) => void): void;
+    on(event: 'close', callback: () => void): void;
+    write(data: string): void;
+    destroy(): void;
+  }
+  export function createConnection(port: number, hostname: string, onConnect: () => void): ProbeSocket;
 }

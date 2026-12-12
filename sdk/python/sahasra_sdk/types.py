@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
-from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union
+from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union, cast
 
 from .errors import ERROR_CODES, ErrorCode, SahasraApiError
 
@@ -28,7 +28,9 @@ HandId = str
 
 HandKind = Literal["browser", "cli", "api", "mcp", "desktop"]
 EngineMode = Literal["full", "eco"]
-BrowserEngine = Literal["chromium", "obscura", "moli", "lightpanda", "camoufox"]
+BrowserEngine = Literal[
+    "chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"
+]
 InteractionMode = Literal["headless", "observe", "takeover"]
 HandState = Literal[
     "created",
@@ -784,6 +786,50 @@ class HandSummary:
 
 
 @dataclass
+class BrowserTab:
+    tab_id: str
+    url: str
+    title: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserTab:
+        m = _require_mapping(data, cls.__name__)
+        return cls(tab_id=m["tab_id"], url=m["url"], title=m["title"])
+
+
+@dataclass
+class HandTabs:
+    hand_id: HandId
+    active_tab_id: Optional[str]
+    tabs: list[BrowserTab]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HandTabs:
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=m["hand_id"],
+            active_tab_id=m.get("active_tab_id"),
+            tabs=[BrowserTab.from_dict(tab) for tab in m["tabs"]],
+        )
+
+
+class SelectOrCloseTab(TypedDict):
+    action: Literal["select", "close"]
+    tab_id: str
+
+
+class _OpenTabOptions(TypedDict, total=False):
+    url: str
+
+
+class OpenTab(_OpenTabOptions):
+    action: Literal["open"]
+
+
+TabRequest = Union[SelectOrCloseTab, OpenTab]
+
+
+@dataclass
 class CreateHandRequest:
     """Request DTO for ``POST /v1/hands``."""
 
@@ -792,6 +838,7 @@ class CreateHandRequest:
     url: Optional[str] = None
     engine_mode: EngineMode = "full"
     interaction_mode: InteractionMode = "headless"
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CreateHandRequest:
@@ -804,6 +851,7 @@ class CreateHandRequest:
             url=m.get("url"),
             engine_mode=m.get("engine_mode", "full"),
             interaction_mode=m.get("interaction_mode", "headless"),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -813,6 +861,7 @@ class CreateHandRequest:
                 "enclave": self.enclave,
                 "url": self.url,
                 "engine_mode": self.engine_mode,
+                "engine": self.engine,
                 "interaction_mode": self.interaction_mode,
             }
         )
@@ -1020,9 +1069,44 @@ def act_click(handle: str) -> dict[str, Any]:
     return {"kind": "click", "handle": handle}
 
 
+def act_drag(handle: str, target_handle: str) -> dict[str, Any]:
+    """Drag the element at a source snapshot handle to a destination handle."""
+    return {"kind": "drag", "handle": handle, "target_handle": target_handle}
+
+
 def act_type(handle: str, text: str, submit: bool = False) -> dict[str, Any]:
     """Build a ``type`` action dictionary targeting a compact snapshot handle."""
     return {"kind": "type", "handle": handle, "text": text, "submit": bool(submit)}
+
+
+def act_fill(handle: str, text: str) -> dict[str, Any]:
+    """Replace all text in the editable element at a snapshot handle."""
+    return {"kind": "fill", "handle": handle, "text": text}
+
+
+def act_clear(handle: str) -> dict[str, Any]:
+    """Clear the editable element at a snapshot handle."""
+    return {"kind": "clear", "handle": handle}
+
+
+def act_check(handle: str) -> dict[str, Any]:
+    """Check the native checkbox or radio button at a snapshot handle."""
+    return {"kind": "check", "handle": handle}
+
+
+def act_uncheck(handle: str) -> dict[str, Any]:
+    """Uncheck the native checkbox at a snapshot handle."""
+    return {"kind": "uncheck", "handle": handle}
+
+
+def act_focus(handle: str) -> dict[str, Any]:
+    """Give the element at a snapshot handle keyboard focus."""
+    return {"kind": "focus", "handle": handle}
+
+
+def act_double_click(handle: str) -> dict[str, Any]:
+    """Double-click the element at a snapshot handle."""
+    return {"kind": "double_click", "handle": handle}
 
 
 def act_key(key: str) -> dict[str, Any]:
@@ -1096,15 +1180,23 @@ def act_wait_for_url(
     )
 
 
+_SELECTOR_STATES = ("attached", "detached", "visible", "hidden")
+
+
 def act_wait_for_selector(
     selector: str,
     timeout_ms: Optional[int] = None,
+    *,
+    state: Optional[Literal["attached", "detached", "visible", "hidden"]] = None,
 ) -> dict[str, Any]:
-    """Build a ``wait_for_selector`` action dictionary waiting for a CSS selector."""
+    """Wait for CSS matches, defaulting to attached. Hidden includes no matches."""
+    if state is not None and state not in _SELECTOR_STATES:
+        raise ValueError("selector state must be attached, detached, visible or hidden")
     return _omit_none(
         {
             "kind": "wait_for_selector",
             "selector": selector,
+            "state": state,
             "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
         }
     )
@@ -1276,6 +1368,7 @@ class ResumeResponse:
     restored_from_checkpoint: bool = False
     cookies_restored: int = 0
     local_storage_restored: int = 0
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ResumeResponse:
@@ -1294,10 +1387,11 @@ class ResumeResponse:
             restored_from_checkpoint=bool(m.get("restored_from_checkpoint", False)),
             cookies_restored=int(m.get("cookies_restored", 0)),
             local_storage_restored=int(m.get("local_storage_restored", 0)),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "hand_id": self.hand_id,
             "previous_state": self.previous_state,
             "state": self.state,
@@ -1310,6 +1404,9 @@ class ResumeResponse:
             "cookies_restored": self.cookies_restored,
             "local_storage_restored": self.local_storage_restored,
         }
+        if self.engine is not None:
+            data["engine"] = self.engine
+        return data
 
 
 @dataclass
@@ -3006,6 +3103,84 @@ class AuditLoggedEvent:
         }
 
 
+BrowserDownloadState = Literal["armed", "in_progress", "completed", "canceled"]
+
+
+@dataclass
+class BrowserDownload:
+    """Metadata for a Hand's controlled download."""
+
+    download_id: str
+    state: BrowserDownloadState
+    suggested_name: Optional[str]
+    received_bytes: int
+    total_bytes: Optional[int]
+    reason: Optional[str]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownload:
+        value = _require_mapping(data, cls.__name__)
+        total = value.get("total_bytes")
+        if not (
+            isinstance(value.get("download_id"), str)
+            and value.get("state") in ("armed", "in_progress", "completed", "canceled")
+            and _is_int(value.get("received_bytes"))
+            and (total is None or _is_int(total))
+            and _is_optional_str(value.get("suggested_name"))
+            and _is_optional_str(value.get("reason"))
+        ):
+            raise _protocol_schema_error(cls.__name__, value, "invalid download metadata")
+        return cls(
+            download_id=value["download_id"],
+            state=value["state"],
+            suggested_name=value.get("suggested_name"),
+            received_bytes=value["received_bytes"],
+            total_bytes=total,
+            reason=value.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "download_id": self.download_id,
+            "state": self.state,
+            "suggested_name": self.suggested_name,
+            "received_bytes": self.received_bytes,
+            "total_bytes": self.total_bytes,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class BrowserDownloadList:
+    hand_id: HandId
+    entries: list[BrowserDownload]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownloadList:
+        if not isinstance(data.get("hand_id"), str) or not isinstance(data.get("entries"), list):
+            raise _protocol_schema_error(cls.__name__, data, "invalid download list")
+        return cls(data["hand_id"], [BrowserDownload.from_dict(entry) for entry in data["entries"]])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"hand_id": self.hand_id, "entries": [entry.to_dict() for entry in self.entries]}
+
+
+@dataclass
+class HandDownloadChangedEvent:
+    hand_id: HandId
+    download: BrowserDownload
+    timestamp: str
+    type: Literal["hand_download_changed"] = "hand_download_changed"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "hand_id": self.hand_id,
+            "download": self.download.to_dict(),
+            "timestamp": self.timestamp,
+        }
+
+
 DaemonEvent = Union[
     HandStateChangedEvent,
     CursorMovedEvent,
@@ -3013,6 +3188,7 @@ DaemonEvent = Union[
     TakeoverRequestedEvent,
     RamPressureWarningEvent,
     AuditLoggedEvent,
+    HandDownloadChangedEvent,
 ]
 
 
@@ -3033,6 +3209,14 @@ def parse_daemon_event(raw: Union[str, bytes, Mapping[str, Any]]) -> DaemonEvent
     event_type = parsed.get("type")
     if not isinstance(event_type, str):
         raise _protocol_schema_error("DaemonEvent", parsed, "missing string `type` discriminator")
+
+    if event_type == "hand_download_changed":
+        hand_id = parsed.get("hand_id")
+        timestamp = parsed.get("timestamp")
+        download = parsed.get("download")
+        if not (isinstance(hand_id, str) and isinstance(timestamp, str) and isinstance(download, Mapping)):
+            raise _protocol_schema_error("DaemonEvent", parsed, "invalid hand_download_changed fields")
+        return HandDownloadChangedEvent(hand_id, BrowserDownload.from_dict(download), timestamp)
 
     if event_type == "hand_state_changed":
         from_val = parsed.get("from")
@@ -5339,6 +5523,62 @@ class ConsoleLogResponse:
         }
 
 
+BrowserDialogKind = Literal["alert", "confirm", "prompt", "beforeunload"]
+BrowserDialogAction = Literal["accept", "dismiss"]
+
+
+@dataclass
+class PendingBrowserDialog:
+    """Metadata for the current JavaScript dialog on a live Chromium Hand."""
+
+    id: str
+    kind: BrowserDialogKind
+    message: str = field(repr=False)
+    url: str = field(repr=False)
+    default_prompt: Optional[str] = field(default=None, repr=False)
+    frame_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingBrowserDialog:
+        return cls(
+            id=str(data["id"]),
+            kind=cast(BrowserDialogKind, data["kind"]),
+            message=str(data["message"]),
+            url=str(data["url"]),
+            default_prompt=data.get("default_prompt"),
+            frame_id=data.get("frame_id"),
+        )
+
+
+@dataclass
+class BrowserDialogStatus:
+    hand_id: HandId
+    pending: Optional[PendingBrowserDialog]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogStatus:
+        pending = data["pending"]
+        return cls(
+            hand_id=str(data["hand_id"]),
+            pending=PendingBrowserDialog.from_dict(pending) if pending is not None else None,
+        )
+
+
+@dataclass
+class BrowserDialogResolution:
+    hand_id: HandId
+    dialog_id: str
+    action: BrowserDialogAction
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogResolution:
+        return cls(
+            hand_id=str(data["hand_id"]),
+            dialog_id=str(data["dialog_id"]),
+            action=cast(BrowserDialogAction, data["action"]),
+        )
+
+
 @dataclass
 class NetworkEntry:
     """Single browser network request/response entry returned by ``GET /v1/hands/{id}/network``."""
@@ -5426,6 +5666,61 @@ class NetworkLogResponse:
             "hand_id": self.hand_id,
             "entries": [entry.to_dict() for entry in self.entries],
             "total_captured": self.total_captured,
+        }
+
+
+@dataclass
+class NetworkBody:
+    status: str
+    text: Optional[str] = field(default=None, repr=False)
+    truncated: Optional[bool] = None
+    reason: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkBody:
+        return cls(
+            status=data["status"],
+            text=data.get("text"),
+            truncated=data.get("truncated"),
+            reason=data.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status}
+        for key in ("text", "truncated", "reason"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
+
+
+@dataclass
+class NetworkDetailResponse:
+    """A retained request on the current browser target of a Hand."""
+
+    hand_id: HandId
+    entry: NetworkEntry
+    request_headers: dict[str, str]
+    response_headers: dict[str, str]
+    body: NetworkBody
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkDetailResponse:
+        return cls(
+            hand_id=data["hand_id"],
+            entry=NetworkEntry.from_dict(data["entry"]),
+            request_headers=dict(data["request_headers"]),
+            response_headers=dict(data["response_headers"]),
+            body=NetworkBody.from_dict(data["body"]),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "entry": self.entry.to_dict(),
+            "request_headers": dict(self.request_headers),
+            "response_headers": dict(self.response_headers),
+            "body": self.body.to_dict(),
         }
 
 
@@ -5611,6 +5906,10 @@ __all__ = [
     "CursorMovedEvent",
     "DAEMON_EVENT_TYPES",
     "DaemonEvent",
+    "BrowserDownload",
+    "BrowserDownloadList",
+    "BrowserDownloadState",
+    "HandDownloadChangedEvent",
     "DaemonEventType",
     "DagApproveRequest",
     "DagNodeSpec",
@@ -5763,7 +6062,14 @@ __all__ = [
     "ConsoleLogLevel",
     "ConsoleEntry",
     "ConsoleLogResponse",
+    "BrowserDialogAction",
+    "BrowserDialogKind",
+    "BrowserDialogResolution",
+    "BrowserDialogStatus",
+    "PendingBrowserDialog",
     "NetworkEntry",
+    "NetworkBody",
+    "NetworkDetailResponse",
     "NetworkLogResponse",
     "ScreenshotFormat",
     "ScreenshotRequest",

@@ -5,12 +5,52 @@ use serde::{Deserialize, Serialize};
 
 use crate::commercial::Edition;
 use crate::config::SwarmTaskSpec;
-use crate::domain::{EngineMode, HandId, HandState, InteractionMode};
+use crate::domain::{BrowserEngine, EngineMode, HandId, HandState, InteractionMode};
 use crate::error::{ErrorCode, SahasraError};
 use crate::ext::AuditRecord;
 
 fn default_enclave_name() -> String {
     "default".to_owned()
+}
+
+/// Navigation action executed by `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigateAction {
+    #[default]
+    Goto,
+    Back,
+    Forward,
+    Reload,
+}
+
+impl NavigateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Goto => "goto",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+/// Request DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NavigateRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub action: NavigateAction,
+}
+
+/// Response DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigateResponse {
+    pub hand_id: HandId,
+    pub url: String,
+    pub title: String,
+    pub snapshot_rev: u64,
 }
 
 /// Structured error payload nested inside [`ApiEnvelope`].
@@ -89,6 +129,9 @@ pub struct CreateHandRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub engine_mode: EngineMode,
+    /// Explicit driver selection. When absent, the daemon selects a driver for the mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
     #[serde(default)]
     pub interaction_mode: InteractionMode,
 }
@@ -162,6 +205,42 @@ pub struct SnapshotResponse {
     pub text: String,
 }
 
+/// Completion condition for a selector wait. The default preserves the original wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorState {
+    /// At least one matching element exists, regardless of visibility.
+    #[default]
+    Attached,
+    /// No matching element exists.
+    Detached,
+    /// At least one matching element has a visible, nonempty layout box.
+    Visible,
+    /// No match has a visible, nonempty layout box. This includes absence.
+    Hidden,
+}
+
+impl SelectorState {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if takes &T
+    fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached)
+    }
+}
+
+impl std::str::FromStr for SelectorState {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "attached" => Ok(Self::Attached),
+            "detached" => Ok(Self::Detached),
+            "visible" => Ok(Self::Visible),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err("selector state must be attached, detached, visible or hidden"),
+        }
+    }
+}
+
 /// Atomic browser action step used in `hand_act`, `hand_batch`, and Swarm manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -172,11 +251,41 @@ pub enum ActKind {
     Click {
         handle: String,
     },
+    /// Drags from one snapshot element to another with the left mouse button.
+    Drag {
+        handle: String,
+        target_handle: String,
+    },
     Type {
         handle: String,
         text: String,
         #[serde(default)]
         submit: bool,
+    },
+    /// Replaces the contents of an editable text control.
+    Fill {
+        handle: String,
+        text: String,
+    },
+    /// Removes all contents of an editable text control.
+    Clear {
+        handle: String,
+    },
+    /// Checks a native checkbox or radio button if it is unchecked.
+    Check {
+        handle: String,
+    },
+    /// Unchecks a native checkbox if it is checked.
+    Uncheck {
+        handle: String,
+    },
+    /// Moves keyboard focus to a focusable element.
+    Focus {
+        handle: String,
+    },
+    /// Dispatches a left-button double click on an element.
+    DoubleClick {
+        handle: String,
     },
     Key {
         key: String,
@@ -219,9 +328,11 @@ pub enum ActKind {
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
-    /// Waits until a DOM element matching CSS `selector` exists.
+    /// Waits for a CSS selector to reach the requested state.
     WaitForSelector {
         selector: String,
+        #[serde(default, skip_serializing_if = "SelectorState::is_attached")]
+        state: SelectorState,
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
@@ -463,6 +574,11 @@ pub struct SwarmRunStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    HandDownloadChanged {
+        hand_id: HandId,
+        download: crate::downloads::BrowserDownload,
+        timestamp: DateTime<Utc>,
+    },
     HandStateChanged {
         hand_id: HandId,
         from: HandState,
@@ -518,6 +634,29 @@ pub enum DaemonEvent {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_state_preserves_legacy_requests_and_rejects_unknown_states() {
+        let old = serde_json::json!({"kind":"wait_for_selector","selector":"#ok","timeout_ms":250});
+        let action: ActKind = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            action,
+            ActKind::WaitForSelector {
+                state: SelectorState::Attached,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(action).unwrap(), old);
+        for state in ["visible", "detached", "hidden"] {
+            let mut request = old.clone();
+            request["state"] = serde_json::json!(state);
+            let action: ActKind = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), request);
+        }
+        let mut invalid = old;
+        invalid["state"] = serde_json::json!("gone");
+        assert!(serde_json::from_value::<ActKind>(invalid).is_err());
+    }
 
     #[test]
     fn api_envelope_ok_and_err_roundtrip() {

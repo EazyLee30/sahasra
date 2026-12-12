@@ -1,0 +1,662 @@
+{
+  "timestamp": "2026-12-12T11:39:18.142Z",
+  "versions": {
+    "chrome": "Google Chrome 159.0.8154.58",
+    "sahasra": "sahasra 1.3.4",
+    "sahasrad": "sahasrad 1.3.4",
+    "playwright": "Version 0.0.87",
+    "devtools": "1.16.0",
+    "agentBrowser": "agent-browser 0.45.0"
+  },
+  "viewport": "1280x713",
+  "rows": [
+    {
+      "tool": "Sahasra",
+      "task": "hover",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 1,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "fill",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "NEWold",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "clear",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "select",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "shift-tab",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "double-click",
+      "verdict": "rejected",
+      "response": "error",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "covered",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 1,
+        "value": "old",
+        "choice": "red",
+        "focus": "",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "disabled",
+      "verdict": "false success",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "hover",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 1,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "fill",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "NEW",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "clear",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "select",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "shift-tab",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": true,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "prev",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "double-click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 2,
+        "doubles": 1,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "covered",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "disabled",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "hover",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 1,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "fill",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "NEW",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "clear",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "select",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "shift-tab",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": true,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "prev",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "double-click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 2,
+        "doubles": 1,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "covered",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "disabled",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "hover",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 1,
+        "doubles": 0,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "fill",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "NEW",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "clear",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "select",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "shift-tab",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": true,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "prev",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "double-click",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 2,
+        "doubles": 1,
+        "hovers": 1,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "btn",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "covered",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "disabled",
+      "verdict": "pass",
+      "response": "blocked",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    }
+  ]
+}

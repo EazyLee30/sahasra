@@ -35,6 +35,7 @@ import {
   type ConsoleEntry,
   type ConsoleLogResponse,
   type ConsoleQuery,
+  type CreateHandRequest,
   type CreateMultiCursorGroupRequest,
   type CreateScheduleRequest,
   type DaemonEvent,
@@ -1498,13 +1499,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           return jsonEnvelope(listHandsWrapped ? { hands } : hands);
         }
         if (req.method === 'POST' && url.pathname === '/v1/hands') {
-          const payload = body as {
-            name: string;
-            enclave?: string;
-            url?: string | null;
-            engine_mode?: 'full' | 'eco';
-            interaction_mode?: 'headless' | 'observe' | 'takeover';
-          };
+          const payload = body as CreateHandRequest;
           return jsonEnvelope(
             makeHandSummary({
               hand_id: 'h3',
@@ -1512,6 +1507,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
               enclave: payload.enclave ?? 'default',
               url: payload.url ?? null,
               engine_mode: payload.engine_mode ?? 'full',
+              engine: payload.engine ?? 'chromium',
               interaction_mode: payload.interaction_mode ?? 'headless',
             }),
             201,
@@ -2341,14 +2337,16 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
   });
 
   test('constants mirror all Rust core ErrorCode, CommercialFeature, and DaemonEvent enums', () => {
-    expect(ERROR_CODES).toHaveLength(13);
+    expect(ERROR_CODES).toHaveLength(15);
+    expect(ERROR_CODES).toContain('TARGET_NOT_ACTIONABLE');
+    expect(ERROR_CODES).toContain('NETWORK_REQUEST_NOT_FOUND');
     expect(ERROR_CODES).toContain('RAM_BUDGET_EXCEEDED');
     expect(ERROR_CODES).toContain('LICENSE_REQUIRED');
     expect(ERROR_CODES).toContain('INVALID_STATE_TRANSITION');
     expect(COMMERCIAL_FEATURES).toHaveLength(15);
     expect(COMMERCIAL_FEATURES).toContain('core_runtime');
     expect(COMMERCIAL_FEATURES).toContain('remote_live_takeover');
-    expect(DAEMON_EVENT_TYPES).toHaveLength(6);
+    expect(DAEMON_EVENT_TYPES).toHaveLength(7);
     expect(DAEMON_EVENT_TYPES).toEqual([
       'hand_state_changed',
       'cursor_moved',
@@ -2356,7 +2354,48 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       'takeover_requested',
       'ram_pressure_warning',
       'audit_logged',
+      'hand_download_changed',
     ]);
+  });
+
+  test('controlled downloads use scoped routes and validate metadata events', async () => {
+    const download = {
+      download_id: 'opaque-id',
+      state: 'completed',
+      suggested_name: 'display.bin',
+      received_bytes: 4,
+      total_bytes: 4,
+      reason: null,
+    } as const;
+    const requests: Array<[string, string, unknown]> = [];
+    const client = createSahasraClient({
+      baseUrl: 'http://127.0.0.1:8080',
+      fetch: (async (input, init) => {
+        const pathname = new URL(String(input)).pathname;
+        requests.push([init?.method ?? 'GET', pathname, init?.body ?? null]);
+        const data = pathname.endsWith('/content')
+          ? { byte_len: 4, data_b64: 'AP8NCg==' }
+          : pathname.endsWith('/downloads') && init?.method === 'GET'
+            ? { hand_id: 'h1', entries: [download] }
+            : download;
+        return Response.json({ ok: true, data, error: null });
+      }) as typeof fetch,
+    });
+    await client.controlBrowserDownload('h1', { action: 'enable', url: 'http://127.0.0.1:8080/file' });
+    expect((await client.browserDownloads('h1')).entries).toEqual([download]);
+    expect(await client.browserDownloadStatus('h1', download.download_id)).toEqual(download);
+    expect(await client.browserDownloadContent('h1', download.download_id)).toEqual({
+      byte_len: 4, data_b64: 'AP8NCg==',
+    });
+    expect(requests).toEqual([
+      ['POST', '/v1/hands/h1/downloads', '{"action":"enable","url":"http://127.0.0.1:8080/file"}'],
+      ['GET', '/v1/hands/h1/downloads', null],
+      ['GET', '/v1/hands/h1/downloads/opaque-id', null],
+      ['GET', '/v1/hands/h1/downloads/opaque-id/content', null],
+    ]);
+    const event = { type: 'hand_download_changed', hand_id: 'h1', timestamp: '2026-01-01T00:00:00Z', download };
+    expect(parseDaemonEvent(JSON.stringify(event))).toEqual(event);
+    expect(isDaemonEvent({ ...event, download: { ...download, state: 'unknown' } })).toBe(false);
   });
 
   test('health() and license() send Bearer auth and decode exact DTOs', async () => {
@@ -2422,11 +2461,13 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       name: 'docs-hand',
       enclave: 'research',
       url: 'https://docs.rs',
-      engine_mode: 'full',
+      engine_mode: 'eco',
+      engine: 'native_http_eco',
       interaction_mode: 'observe',
     });
     expect(created.hand_id).toBe('h3');
     expect(created.name).toBe('docs-hand');
+    expect(created.engine).toBe('native_http_eco');
     expect(created.enclave).toBe('research');
     expect(created.interaction_mode).toBe('observe');
     expect(recordedRequests[2]?.method).toBe('POST');
@@ -2436,7 +2477,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       name: 'docs-hand',
       enclave: 'research',
       url: 'https://docs.rs',
-      engine_mode: 'full',
+      engine_mode: 'eco',
+      engine: 'native_http_eco',
       interaction_mode: 'observe',
     });
 
@@ -2496,13 +2538,20 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     const allActions: ActKind[] = [
       { kind: 'navigate', url: 'https://example.com/checkout' },
       { kind: 'type', handle: '@h1:e1', text: 'SAVE10', submit: false },
+      { kind: 'fill', handle: '@h1:e1', text: 'NEW10' },
+      { kind: 'clear', handle: '@h1:e1' },
+      { kind: 'check', handle: '@h1:e3' },
+      { kind: 'uncheck', handle: '@h1:e3' },
+      { kind: 'focus', handle: '@h1:e1' },
+      { kind: 'double_click', handle: '@h1:e2' },
       { kind: 'click', handle: '@h1:e2' },
+      { kind: 'drag', handle: '@h1:e2', target_handle: '@h1:e3' },
       { kind: 'key', key: 'Enter' },
       { kind: 'wait_ms', ms: 150 },
       { kind: 'eval', expression: 'document.title' },
     ];
     const actRes = await client.act('h1', { actions: allActions });
-    expect(actRes.applied).toBe(6);
+    expect(actRes.applied).toBe(allActions.length);
     expect(actRes.eval_results).toEqual(['eval:document.title']);
     expect(recordedRequests[3]?.pathname).toBe('/v1/hands/h1/act');
     expect(recordedRequests[3]?.body).toEqual({ actions: allActions });
@@ -6780,6 +6829,31 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
           return wrap(payload);
         }
 
+        if (url.pathname === '/v1/hands/h1/dialog') {
+          if (req.method === 'GET') {
+            return wrap({ hand_id: 'h1', pending: {
+              id: 'dlg1', kind: 'prompt', message: 'Name?', url: 'http://localhost/',
+              default_prompt: 'Guest', frame_id: null,
+            } });
+          }
+          const decision = body as { dialog_id: string; action: string };
+          return wrap({ hand_id: 'h1', dialog_id: decision.dialog_id, action: decision.action });
+        }
+        if (req.method === 'GET' && url.pathname.endsWith('/network/detail')) {
+          const handId = decodeURIComponent(
+            url.pathname.slice('/v1/hands/'.length, -'/network/detail'.length),
+          );
+          return wrap({
+            hand_id: handId,
+            entry: { request_id: url.searchParams.get('request_id') },
+            request_headers: { accept: 'application/json' },
+            response_headers: { 'content-type': 'application/json' },
+            body: url.searchParams.get('include_body') === 'true'
+              ? { status: 'text', text: '{"fixture":true}', truncated: false }
+              : { status: 'not_requested' },
+          });
+        }
+
         if (req.method === 'GET' && url.pathname.endsWith('/network')) {
           const handId = decodeURIComponent(
             url.pathname.slice('/v1/hands/'.length, -'/network'.length),
@@ -6947,7 +7021,7 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
       { kind: 'scroll', delta_y: -150 },
       { kind: 'wait_for_text', text: 'Order confirmed', absent: false, timeout_ms: 5000 },
       { kind: 'wait_for_url', pattern: '/checkout/complete', timeout_ms: 8000 },
-      { kind: 'wait_for_selector', selector: '[data-status="ready"]', timeout_ms: 3000 },
+      { kind: 'wait_for_selector', selector: '[data-status="ready"]', state: 'visible', timeout_ms: 3000 },
     ];
 
     const actRes = await client.act('h1', { actions: [actions[0]!] });
@@ -6957,6 +7031,33 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
     const batchRes = await client.batch('h1', { actions });
     expect(batchRes.applied).toBe(7);
     expect(observed[2]?.body).toEqual({ actions });
+  });
+
+  test('dialog inspection and explicit resolution preserve empty prompt text', async () => {
+    const client = createSahasraClient({ baseUrl: waveLBaseUrl });
+    const status = await client.browserDialog('h1');
+    expect(status.pending?.kind).toBe('prompt');
+    expect(status.pending?.default_prompt).toBe('Guest');
+    const resolution = await client.resolveBrowserDialog('h1', {
+      dialog_id: 'dlg1', action: 'accept', text: '',
+    });
+    expect(resolution).toEqual({ hand_id: 'h1', dialog_id: 'dlg1', action: 'accept' });
+    expect(observed.map(({ method, rawPath, body }) => [method, rawPath, body])).toEqual([
+      ['GET', '/v1/hands/h1/dialog', undefined],
+      ['POST', '/v1/hands/h1/dialog', { dialog_id: 'dlg1', action: 'accept', text: '' }],
+    ]);
+  });
+
+  test('networkDetail encodes the Hand and opts in to body text', async () => {
+    const client = createSahasraClient({ baseUrl: waveLBaseUrl });
+    const metadata = await client.networkDetail('hand/dev 1', '42:1');
+    expect(metadata.body).toEqual({ status: 'not_requested' });
+    const detail = await client.networkDetail('hand/dev 1', '42:1', true);
+    expect(detail.entry.request_id).toBe('42:1');
+    expect(detail.body).toEqual({ status: 'text', text: '{"fixture":true}', truncated: false });
+    expect(observed[1]?.rawPath).toBe(
+      '/v1/hands/hand%2Fdev%201/network/detail?request_id=42%3A1&include_body=true',
+    );
   });
 
   test('consoleLogs, networkLogs, captureScreenshot, and screenshot alias handle query params, payloads, encoding, and errors', async () => {

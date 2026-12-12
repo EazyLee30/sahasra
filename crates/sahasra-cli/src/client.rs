@@ -10,14 +10,22 @@ use hyper::body::Bytes;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
     EnclaveConfig, EnclavePolicyMode, EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot,
     HandId, HandState, HandSummary, HealthResponse, InteractionMode, IsolationLevel,
-    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, PdfExportRequest,
-    PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest, ScreenshotResponse,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    LicenseStatusResponse, NavigateRequest, NavigateResponse, NetworkLogResponse, NetworkQuery,
+    OverflowMode, PdfExportRequest, PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -146,6 +154,8 @@ impl From<TakeoverWireResponse> for TakeoverHandResponse {
 pub struct ResumeHandResponse {
     pub hand_id: HandId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_state: Option<HandState>,
     pub state: HandState,
     pub interaction_mode: InteractionMode,
@@ -182,6 +192,7 @@ impl From<ResumeWireResponse> for ResumeHandResponse {
             ResumeWireResponse::Rich(resp) => *resp,
             ResumeWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.clone(),
+                engine: Some(hand.engine),
                 previous_state: None,
                 state: hand.state,
                 interaction_mode: hand.interaction_mode,
@@ -268,7 +279,13 @@ pub struct MigrateHandResponse {
     pub from_mode: Option<EngineMode>,
     pub to_mode: EngineMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_preserved: Option<bool>,
     #[serde(default)]
     pub migrated_cookies: usize,
     #[serde(default)]
@@ -291,12 +308,20 @@ enum MigrateWireResponse {
 impl From<MigrateWireResponse> for MigrateHandResponse {
     fn from(wire: MigrateWireResponse) -> Self {
         match wire {
-            MigrateWireResponse::Rich(resp) => *resp,
+            MigrateWireResponse::Rich(mut resp) => {
+                if let Some(engine) = resp.to_engine {
+                    resp.target_engine = Some(engine.as_str().to_owned());
+                }
+                *resp
+            }
             MigrateWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.as_str().to_owned(),
                 from_mode: None,
                 to_mode: hand.engine_mode,
+                from_engine: None,
+                to_engine: Some(hand.engine),
                 target_engine: Some(hand.engine.as_str().to_owned()),
+                url_preserved: None,
                 migrated_cookies: 0,
                 migrated_storage_keys: 0,
                 warnings: Vec::new(),
@@ -1080,6 +1105,8 @@ pub struct ScheduleTaskSummaryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_dispatch_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dispatch_latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
@@ -1840,12 +1867,41 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// `GET /v1/hands/{id}/tabs`
+    pub async fn list_tabs(&self, hand: &str) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/{id}/tabs`
+    pub async fn change_tab(
+        &self,
+        hand: &str,
+        request: &sahasra_core::tabs::TabRequest,
+    ) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.post(&path, request).await
+    }
+
     /// `DELETE /v1/hands/{id}`
     pub async fn delete_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}", encode_uri_component(valid_hand));
         self.request::<(), HandSummary>(Method::DELETE, &path, None)
             .await
+    }
+
+    /// `POST /v1/hands/{id}/navigate`
+    pub async fn navigate_hand(
+        &self,
+        hand: &str,
+        req: &NavigateRequest,
+    ) -> Result<NavigateResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/navigate", encode_uri_component(valid_hand));
+        self.post(&path, req).await
     }
 
     /// `POST /v1/hands/{id}/snapshot`
@@ -1864,6 +1920,27 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}/act", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// `GET /v1/hands/{id}/dialog`
+    pub async fn browser_dialog(&self, hand: &str) -> Result<BrowserDialogStatus, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.get(&format!("/v1/hands/{}/dialog", encode_uri_component(hand)))
+            .await
+    }
+
+    /// `POST /v1/hands/{id}/dialog`
+    pub async fn resolve_browser_dialog(
+        &self,
+        hand: &str,
+        req: &ResolveBrowserDialog,
+    ) -> Result<BrowserDialogResolution, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.post(
+            &format!("/v1/hands/{}/dialog", encode_uri_component(hand)),
+            req,
+        )
+        .await
     }
 
     /// `POST /v1/hands/{id}/batch`
@@ -2334,6 +2411,24 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// `GET /v1/hands/{id}/network/detail`
+    pub async fn network_detail(
+        &self,
+        hand_id: &str,
+        query: &NetworkDetailQuery,
+    ) -> Result<NetworkDetailResponse, CliError> {
+        let hand_id = encode_uri_component(validate_hand_path_segment(hand_id)?);
+        query
+            .validate()
+            .map_err(|err| CliError::usage("INVALID_CONFIG", err.to_string(), None))?;
+        let request_id = encode_uri_component(&query.request_id);
+        let path = format!(
+            "/v1/hands/{hand_id}/network/detail?request_id={request_id}&include_body={}",
+            query.include_body
+        );
+        self.get(&path).await
+    }
+
     /// `POST /v1/hands/{id}/screenshot`
     pub async fn capture_screenshot(
         &self,
@@ -2343,6 +2438,39 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand_id)?;
         let path = format!("/v1/hands/{}/screenshot", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// Read the metadata for the Hand's retained downloads.
+    pub async fn browser_downloads(&self, hand: &str) -> Result<BrowserDownloadList, CliError> {
+        self.get(&downloads_path(hand)?).await
+    }
+
+    /// Read one download's status.
+    pub async fn browser_download_status(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownload, CliError> {
+        self.get(&download_path(hand, id)?).await
+    }
+
+    /// Retrieve the exact bytes of a completed download in a base64 envelope.
+    pub async fn browser_download_content(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownloadContent, CliError> {
+        self.get(&format!("{}/content", download_path(hand, id)?))
+            .await
+    }
+
+    /// Enable or cancel a controlled download.
+    pub async fn control_browser_download(
+        &self,
+        hand: &str,
+        command: &BrowserDownloadCommand,
+    ) -> Result<BrowserDownload, CliError> {
+        self.post(&downloads_path(hand)?, command).await
     }
 
     /// `POST /v1/hands/{id}/pdf`
@@ -2774,6 +2902,27 @@ pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError
     )
 }
 
+fn downloads_path(hand: &str) -> Result<String, CliError> {
+    Ok(format!(
+        "/v1/hands/{}/downloads",
+        encode_uri_component(validate_hand_path_segment(hand)?)
+    ))
+}
+
+fn download_path(hand: &str, id: &str) -> Result<String, CliError> {
+    let id = validate_path_segment(
+        id,
+        "download identifier",
+        None,
+        "Use the ID returned when enabling the download.",
+    )?;
+    Ok(format!(
+        "{}/{}",
+        downloads_path(hand)?,
+        encode_uri_component(id)
+    ))
+}
+
 /// Validates an RBAC token identifier used inside `/v1/rbac/tokens/{id}` URL path segments.
 ///
 /// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
@@ -2832,6 +2981,21 @@ mod tests {
         assert_eq!(rich.migrated_storage_keys, 5);
         assert_eq!(rich.warnings, vec!["webgl context dropped"]);
         assert!(rich.hand.is_none());
+
+        let live_wire: MigrateWireResponse = serde_json::from_value(serde_json::json!({
+            "hand_id": "h1",
+            "from_mode": "full",
+            "to_mode": "eco",
+            "from_engine": "chromium",
+            "to_engine": "native_http_eco",
+            "url_preserved": true,
+        }))
+        .unwrap();
+        let live = MigrateHandResponse::from(live_wire);
+        assert_eq!(live.from_engine, Some(BrowserEngine::Chromium));
+        assert_eq!(live.to_engine, Some(BrowserEngine::NativeHttpEco));
+        assert_eq!(live.target_engine.as_deref(), Some("native_http_eco"));
+        assert_eq!(live.url_preserved, Some(true));
 
         let now = Utc::now();
         let summary = HandSummary {
@@ -3065,7 +3229,7 @@ mod tests {
             entries: vec![
                 EngineMatrixEntry {
                     engine_id: "native_http_eco".to_owned(),
-                    engine: None,
+                    engine: Some(BrowserEngine::NativeHttpEco),
                     engine_mode: EngineMode::Eco,
                     available: true,
                     built_in: true,
@@ -3656,6 +3820,7 @@ mod tests {
         .unwrap();
         assert!(legacy_summary.execution_profile.is_none());
         assert!(legacy_summary.clock_offset_ms.is_none());
+        assert!(legacy_summary.trigger_dispatch_latency_us.is_none());
         assert!(legacy_summary.persisted.is_none());
 
         let turbo_summary = ScheduleTaskSummaryDto {
@@ -3676,6 +3841,7 @@ mod tests {
             clock_offset_ms: Some(-42),
             probe_rtt_ms: Some(18),
             trigger_dispatch_latency_ms: Some(9),
+            trigger_dispatch_latency_us: Some(9_321),
             checkout_url: Some("https://shop.example/checkout/ord-99".to_owned()),
             order_id: Some("ord-99".to_owned()),
             persisted: Some(true),

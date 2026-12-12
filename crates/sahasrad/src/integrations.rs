@@ -830,6 +830,10 @@ impl DaemonHandTaskExecutor {
         .await
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     async fn apply_action(
         &self,
         ctx: &TaskExecContext<'_>,
@@ -838,6 +842,18 @@ impl DaemonHandTaskExecutor {
         snapshot_rev: &mut u64,
     ) -> SwarmResult<()> {
         match action {
+            ActKind::Drag { .. } => Err(SwarmError::Core(SahasraError::ProtocolError(
+                "drag is not supported by the simulated Swarm browser engine".to_owned(),
+            ))),
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => Err(SwarmError::Core(SahasraError::ProtocolError(
+                "native form actions are not supported by the simulated Swarm browser engine"
+                    .to_owned(),
+            ))),
             ActKind::Navigate { url } => {
                 let target = url.trim();
                 if target.is_empty() {

@@ -274,12 +274,15 @@ impl PolicyEnforcementHook for DefaultPolicyHook {
                     }
                 }
                 PolicyAction::ExecuteAction { action_name, url } => {
-                    if enclave
-                        .policy
-                        .pause_on_actions
-                        .iter()
-                        .any(|blocked| blocked == action_name)
-                    {
+                    // Keep existing pauses in force for the richer text and pointer actions.
+                    let related_action = match action_name.as_str() {
+                        "fill" | "clear" => Some("type"),
+                        "check" | "uncheck" | "double_click" | "drag" => Some("click"),
+                        _ => None,
+                    };
+                    if enclave.policy.pause_on_actions.iter().any(|blocked| {
+                        blocked == action_name || Some(blocked.as_str()) == related_action
+                    }) {
                         return Ok(PolicyDecision::RequireApproval {
                             reason: format!(
                                 "supervised enclave `{}` paused sensitive action `{action_name}`",
@@ -577,6 +580,64 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(safe_nav, PolicyDecision::Allow);
+    }
+
+    #[test]
+    fn supervised_policy_pauses_drag_by_name_and_click() {
+        let auth = AuthContext::local_community("local-user");
+        let mut enclave = EnclaveConfig::default_for("qa");
+        enclave.policy.mode = EnclavePolicyMode::Supervised;
+        let action = PolicyAction::ExecuteAction {
+            action_name: "drag".to_owned(),
+            url: None,
+        };
+        for blocked in ["drag", "click"] {
+            enclave.policy.pause_on_actions = vec![blocked.to_owned()];
+            assert!(matches!(
+                poll_ready(DefaultPolicyHook.evaluate(
+                    &auth,
+                    CallerSource::McpAgent,
+                    &enclave,
+                    &action,
+                ))
+                .unwrap(),
+                PolicyDecision::RequireApproval { .. },
+            ));
+        }
+    }
+
+    #[test]
+    fn supervised_policy_pauses_native_form_actions_by_name_and_existing_action() {
+        let auth = AuthContext::local_community("local-user");
+        let mut enclave = EnclaveConfig::default_for("qa");
+        enclave.policy.mode = EnclavePolicyMode::Supervised;
+        for (action, existing) in [
+            ("fill", "type"),
+            ("clear", "type"),
+            ("check", "click"),
+            ("uncheck", "click"),
+            ("double_click", "click"),
+            ("focus", "focus"),
+        ] {
+            let policy_action = PolicyAction::ExecuteAction {
+                action_name: action.to_owned(),
+                url: None,
+            };
+            for blocked in [action, existing] {
+                enclave.policy.pause_on_actions = vec![blocked.to_owned()];
+                let decision = poll_ready(DefaultPolicyHook.evaluate(
+                    &auth,
+                    CallerSource::McpAgent,
+                    &enclave,
+                    &policy_action,
+                ))
+                .unwrap();
+                assert!(
+                    matches!(decision, PolicyDecision::RequireApproval { .. }),
+                    "{action}"
+                );
+            }
+        }
     }
 
     #[test]

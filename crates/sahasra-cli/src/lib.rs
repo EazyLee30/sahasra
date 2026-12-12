@@ -3,12 +3,14 @@
 
 pub mod cli;
 pub mod client;
+mod downloads;
 pub mod enclave_clone;
 pub mod enclave_exec;
 pub mod error;
 pub mod license;
 pub mod mcp;
 pub mod output;
+mod tabs;
 pub mod top;
 
 use std::collections::BTreeMap;
@@ -18,21 +20,24 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use base64::Engine as _;
+use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
-    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NetworkQuery,
-    PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest, SnapshotMode, SnapshotRequest,
-    SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NavigateAction,
+    NavigateRequest, NetworkQuery, PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest,
+    SnapshotMode, SnapshotRequest, SwarmRunRequest, SwarmRunStatus, SwarmTaskFile, SwarmTaskState,
+    TakeoverRequest,
 };
 use tokio::process::Command as TokioCommand;
 
 use crate::cli::{
     ApiArgs, AuditCommand, Cli, CliShellKind, Command, DagCommand, DagRunArgs, DesktopArgs,
     DesktopCommand, EnclaveCommand, EnvArgs, ExecArgs, FleetAddArgs, FleetCommand, FleetPlanArgs,
-    HandCommand, HandConsoleArgs, HandCreateArgs, HandNetworkArgs, HandPdfArgs, HandScreenshotArgs,
-    LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs, ReloadArgs, ScheduleCommand,
-    ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs, ScriptRecordStopArgs, ScriptRunArgs,
-    ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs, SyncCommand, UpdateCommand, UpdatePolicyArgs,
-    WatchArgs,
+    HandCommand, HandConsoleArgs, HandCreateArgs, HandDialogCommand, HandNetworkArgs, HandPdfArgs,
+    HandScreenshotArgs, LicenseCommand, McpArgs, McpSubcommand, RbacCommand, RbacMintArgs,
+    ReloadArgs, ScheduleCommand, ScriptCommand, ScriptRecordCommand, ScriptRecordStartArgs,
+    ScriptRecordStopArgs, ScriptRunArgs, ScriptSaveArgs, StartArgs, StopArgs, SwarmArgs,
+    SyncCommand, UpdateCommand, UpdatePolicyArgs, WatchArgs,
 };
 use crate::client::{
     ApiRequestSpec, CompleteScheduleRequestDto, ConfigReloadRequest, CreateScheduleRequestDto,
@@ -727,12 +732,42 @@ async fn execute_hand_operation(
     }
 }
 
+async fn execute_hand_history(
+    hand: &str,
+    action: NavigateAction,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let resp = client
+        .navigate_hand(hand, &NavigateRequest { action, url: None })
+        .await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resp,
+        |nav| {
+            format!(
+                "Hand {} at {}\n  title        : {}\n  snapshot_rev : {}",
+                nav.hand_id, nav.url, nav.title, nav.snapshot_rev
+            )
+        },
+    )))
+}
+
 async fn execute_hand_command(
     cmd: HandCommand,
     client: &DaemonClient,
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     match cmd {
+        HandCommand::Back(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Back, client, out_cfg).await
+        }
+        HandCommand::Forward(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Forward, client, out_cfg).await
+        }
+        HandCommand::Reload(args) => {
+            execute_hand_history(&args.hand, NavigateAction::Reload, client, out_cfg).await
+        }
         HandCommand::Create(args) => {
             let req = build_create_hand_request(&args)?;
             let hand = client.create_hand(&req).await?;
@@ -799,10 +834,76 @@ async fn execute_hand_command(
             )))
         }
         HandCommand::Console(args) => execute_hand_console(args, client, out_cfg).await,
+        HandCommand::Dialog { command } => execute_hand_dialog(command, client, out_cfg).await,
+        HandCommand::Tabs { command } => tabs::execute(command, client, out_cfg).await,
         HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
+        HandCommand::Downloads(args) => downloads::execute(args, client, out_cfg).await,
         HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
         HandCommand::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,
     }
+}
+
+async fn execute_hand_dialog(
+    command: HandDialogCommand,
+    client: &DaemonClient,
+    out_cfg: OutputConfig,
+) -> Result<CommandOutcome, CliError> {
+    let (hand, dialog_id, action, text) = match command {
+        HandDialogCommand::Status { hand } => {
+            let status = client.browser_dialog(&hand).await?;
+            return Ok(CommandOutcome::ok(output::format_success(
+                out_cfg,
+                &status,
+                |status| match &status.pending {
+                    Some(dialog) => {
+                        let default = dialog
+                            .default_prompt
+                            .as_ref()
+                            .map_or_else(String::new, |text| {
+                                format!("\nDefault prompt text {text:?}")
+                            });
+                        format!(
+                            "{:?} {} at {:?}\n{:?}{default}",
+                            dialog.kind, dialog.id, dialog.url, dialog.message
+                        )
+                    }
+                    None => format!("No pending dialog for {}", status.hand_id),
+                },
+            )));
+        }
+        HandDialogCommand::Accept {
+            hand,
+            dialog_id,
+            text,
+        } => (hand, dialog_id, BrowserDialogAction::Accept, text),
+        HandDialogCommand::Dismiss { hand, dialog_id } => {
+            (hand, dialog_id, BrowserDialogAction::Dismiss, None)
+        }
+    };
+    let resolved = client
+        .resolve_browser_dialog(
+            &hand,
+            &ResolveBrowserDialog {
+                dialog_id,
+                action,
+                text,
+            },
+        )
+        .await?;
+    Ok(CommandOutcome::ok(output::format_success(
+        out_cfg,
+        &resolved,
+        |resolved| {
+            let verb = match resolved.action {
+                BrowserDialogAction::Accept => "Accepted",
+                BrowserDialogAction::Dismiss => "Dismissed",
+            };
+            format!(
+                "{verb} dialog {} for {}",
+                resolved.dialog_id, resolved.hand_id
+            )
+        },
+    )))
 }
 
 async fn execute_hand_console(
@@ -838,6 +939,18 @@ async fn execute_hand_network(
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    if let Some(request_id) = args.request_id {
+        let query = NetworkDetailQuery {
+            request_id,
+            include_body: args.include_body,
+        };
+        let resp = client.network_detail(&valid_hand, &query).await?;
+        return Ok(CommandOutcome::ok(output::format_success(
+            out_cfg,
+            &resp,
+            output::format_network_detail,
+        )));
+    }
     validate_optional_http_status(args.status_min, "`--status-min`")?;
     if args.limit == Some(0) {
         return Err(CliError::usage(
@@ -2775,6 +2888,7 @@ pub fn build_create_hand_request(args: &HandCreateArgs) -> Result<CreateHandRequ
         enclave: args.enclave.clone(),
         url: args.url.clone(),
         engine_mode: EngineMode::from(args.engine),
+        engine: args.driver.map(Into::into),
         interaction_mode: args.interaction.into(),
     })
 }
@@ -3186,11 +3300,16 @@ mod tests {
             name: "eco-reader".to_owned(),
             enclave: "research".to_owned(),
             engine: crate::cli::CliEngineMode::Eco,
+            driver: Some(crate::cli::CliBrowserEngine::NativeHttpEco),
             interaction: crate::cli::CliInteractionMode::Headless,
             url: Some("https://example.com".to_owned()),
         })
         .unwrap();
         assert_eq!(create_req.engine_mode, EngineMode::Eco);
+        assert_eq!(
+            create_req.engine,
+            Some(sahasra_core::BrowserEngine::NativeHttpEco)
+        );
         assert_eq!(create_req.name, "eco-reader");
         assert_eq!(create_req.enclave, "research");
 

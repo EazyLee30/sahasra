@@ -142,6 +142,28 @@ impl MockDriverState {
         }
     }
 
+    fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+    ) -> SahasraResult<()> {
+        if state != sahasra_core::SelectorState::Attached {
+            return Err(SahasraError::ProtocolError(
+                "the mock driver only supports attached selector waits".to_owned(),
+            ));
+        }
+        if !mock_selector_matches_nodes(&self.current_nodes, selector) {
+            return Err(SahasraError::ProtocolError(format!(
+                "mock WaitForSelector condition unmet for `{selector}`"
+            )));
+        }
+        Ok(())
+    }
+
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     fn apply_action(
         &mut self,
         hand_id: &HandId,
@@ -149,6 +171,21 @@ impl MockDriverState {
         eval_results: &mut Vec<serde_json::Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Drag { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "drag is not supported by the mock browser engine".to_owned(),
+                ));
+            }
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "native form actions are not supported by the mock browser engine".to_owned(),
+                ));
+            }
             ActKind::Navigate { url } => {
                 self.apply_navigation(url);
             }
@@ -228,13 +265,9 @@ impl MockDriverState {
                     )));
                 }
             }
-            ActKind::WaitForSelector { selector, .. } => {
-                if !mock_selector_matches_nodes(&self.current_nodes, selector) {
-                    return Err(SahasraError::ProtocolError(format!(
-                        "mock WaitForSelector condition unmet for `{selector}`"
-                    )));
-                }
-            }
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => self.wait_for_selector(selector, *state)?,
             ActKind::Upload { handle, files } => {
                 let basenames = validate_and_format_upload_basenames(files)?;
                 let resolved = self

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleEntry,
@@ -24,6 +25,7 @@ use sahasra_core::{
     ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest,
     SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
 };
+pub use sahasra_core::{NavigateAction, NavigateRequest, NavigateResponse};
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, EvictionCandidate,
@@ -62,6 +64,14 @@ use crate::v02_controls::{
 
 /// Boxed `Send` future type used for dyn-compatible async methods on [`ControlPlaneBackend`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
+
+pub(crate) fn downloads_unsupported() -> SahasraError {
+    SahasraError::InvalidConfig("controlled downloads require a live Full Chromium Hand".to_owned())
+}
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
@@ -273,46 +283,6 @@ const fn default_resume_snapshot() -> bool {
     true
 }
 
-/// Navigation action executed by `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum NavigateAction {
-    #[default]
-    Goto,
-    Back,
-    Forward,
-    Reload,
-}
-
-impl NavigateAction {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Goto => "goto",
-            Self::Back => "back",
-            Self::Forward => "forward",
-            Self::Reload => "reload",
-        }
-    }
-}
-
-/// Request DTO for `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct NavigateRequest {
-    #[serde(default)]
-    pub url: Option<String>,
-    #[serde(default)]
-    pub action: NavigateAction,
-}
-
-/// Response DTO for `POST /v1/hands/{id}/navigate`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NavigateResponse {
-    pub hand_id: HandId,
-    pub url: String,
-    pub title: String,
-    pub snapshot_rev: u64,
-}
-
 /// Response DTO for `POST /v1/hands/{id}/takeover`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TakeoverResponse {
@@ -348,6 +318,8 @@ impl Default for ResumeRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResumeResponse {
     pub hand_id: HandId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
     pub previous_state: HandState,
     pub state: HandState,
     pub interaction_mode: InteractionMode,
@@ -406,6 +378,12 @@ pub struct SwarmRunStatusResponse {
 /// Multi-cursor group summary paired with its authoritative participating enclaves.
 pub type MultiCursorGroupWithEnclaves = (MultiCursorGroupInfo, Vec<String>);
 
+pub(crate) fn browser_dialog_unsupported() -> SahasraError {
+    SahasraError::ProtocolError(
+        "JavaScript dialogs require a live Chromium browser Hand".to_owned(),
+    )
+}
+
 /// Dyn-compatible control-plane backend contract used by HTTP routes and WebSocket streams.
 pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
     fn health(&self) -> BoxFuture<'_, SahasraResult<HealthResponse>>;
@@ -434,6 +412,18 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         req: SnapshotRequest,
     ) -> BoxFuture<'_, SahasraResult<SnapshotResponse>>;
 
+    fn hand_tabs(
+        &self,
+        _hand_id: &HandId,
+        _request: Option<sahasra_core::tabs::TabRequest>,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::tabs::HandTabs>> {
+        Box::pin(async {
+            Err(SahasraError::InvalidConfig(
+                "tab management requires a live Full Chromium Hand".to_owned(),
+            ))
+        })
+    }
+
     fn console_logs(
         &self,
         hand_id: &HandId,
@@ -445,6 +435,64 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         hand_id: &HandId,
         query: NetworkQuery,
     ) -> BoxFuture<'_, SahasraResult<NetworkLogResponse>>;
+
+    fn browser_dialog(
+        &self,
+        _hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::browser_dialogs::BrowserDialogStatus>> {
+        Box::pin(async { Err(browser_dialog_unsupported()) })
+    }
+
+    fn resolve_browser_dialog(
+        &self,
+        _hand_id: &HandId,
+        _req: sahasra_core::browser_dialogs::ResolveBrowserDialog,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::browser_dialogs::BrowserDialogResolution>> {
+        Box::pin(async { Err(browser_dialog_unsupported()) })
+    }
+
+    fn network_detail(
+        &self,
+        _hand_id: &HandId,
+        _query: NetworkDetailQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkDetailResponse>> {
+        Box::pin(async {
+            Err(SahasraError::ProtocolError(
+                "network request detail requires a live browser target".to_owned(),
+            ))
+        })
+    }
+
+    fn browser_downloads(
+        &self,
+        _hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadList>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn browser_download_status(
+        &self,
+        _hand_id: &HandId,
+        _id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn browser_download_content(
+        &self,
+        _hand_id: &HandId,
+        _id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadContent>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn control_browser_download(
+        &self,
+        _hand_id: &HandId,
+        _command: BrowserDownloadCommand,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
 
     fn capture_screenshot(
         &self,
@@ -757,6 +805,7 @@ struct NewHandParams {
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: BrowserEngine,
     interaction_mode: InteractionMode,
     takeover_token: Option<String>,
     pid: u32,
@@ -786,7 +835,7 @@ struct HandRecord {
 impl HandRecord {
     fn new(params: NewHandParams) -> Self {
         let now = Utc::now();
-        let engine = default_browser_engine(params.engine_mode);
+        let engine = params.engine;
         let rss_mb = estimated_ram_mb_for(params.engine_mode);
         let effective_url = params
             .url
@@ -1079,6 +1128,10 @@ impl HandRecord {
         )
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     fn apply_single_action(
         &mut self,
         action: &ActKind,
@@ -1086,6 +1139,17 @@ impl HandRecord {
     ) -> SahasraResult<Option<DaemonEvent>> {
         let now = Utc::now();
         match action {
+            ActKind::Drag { .. } => Err(SahasraError::ProtocolError(
+                "drag is not supported by the simulated browser engine".to_owned(),
+            )),
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => Err(SahasraError::ProtocolError(
+                "native form actions are not supported by the simulated browser engine".to_owned(),
+            )),
             ActKind::Navigate { url } => {
                 let trimmed = url.trim();
                 if trimmed.is_empty() {
@@ -1173,14 +1237,27 @@ impl HandRecord {
                 self.upsert_status_node(format!("wait_for_url:{}", pattern.trim()));
                 Ok(None)
             }
-            ActKind::WaitForSelector { selector, .. } => {
-                self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
-                Ok(None)
-            }
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => self.apply_selector_wait(selector, *state),
             ActKind::Upload { handle, files } => {
                 self.apply_upload_action(handle, files, actor, now)
             }
         }
+    }
+
+    fn apply_selector_wait(
+        &mut self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+    ) -> SahasraResult<Option<DaemonEvent>> {
+        if state != sahasra_core::SelectorState::Attached {
+            return Err(SahasraError::ProtocolError(
+                "the simulated backend only supports attached selector waits".to_owned(),
+            ));
+        }
+        self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
+        Ok(None)
     }
 
     fn find_node_index_or_log_error(&mut self, handle: &str) -> SahasraResult<usize> {
@@ -1248,6 +1325,7 @@ struct ValidatedCreateHand {
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: BrowserEngine,
     interaction_mode: InteractionMode,
 }
 
@@ -1877,8 +1955,36 @@ impl LocalDaemonBackend {
                     action_name: "click".to_owned(),
                     url: active_url.clone(),
                 },
+                ActKind::Drag { .. } => PolicyAction::ExecuteAction {
+                    action_name: "drag".to_owned(),
+                    url: active_url.clone(),
+                },
                 ActKind::Type { .. } => PolicyAction::ExecuteAction {
                     action_name: "type".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Fill { .. } => PolicyAction::ExecuteAction {
+                    action_name: "fill".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Clear { .. } => PolicyAction::ExecuteAction {
+                    action_name: "clear".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Check { .. } => PolicyAction::ExecuteAction {
+                    action_name: "check".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Uncheck { .. } => PolicyAction::ExecuteAction {
+                    action_name: "uncheck".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Focus { .. } => PolicyAction::ExecuteAction {
+                    action_name: "focus".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::DoubleClick { .. } => PolicyAction::ExecuteAction {
+                    action_name: "double_click".to_owned(),
                     url: active_url.clone(),
                 },
                 ActKind::Key { .. } => PolicyAction::ExecuteAction {
@@ -2083,6 +2189,7 @@ impl LocalDaemonBackend {
             enclave: validated.enclave,
             url: validated.url,
             engine_mode: validated.engine_mode,
+            engine: validated.engine,
             interaction_mode: validated.interaction_mode,
             takeover_token,
             pid,
@@ -3021,6 +3128,7 @@ impl LocalDaemonBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state: HandState::Hibernated,
             state: HandState::Running,
             interaction_mode,
@@ -3151,6 +3259,7 @@ impl LocalDaemonBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state,
             state: HandState::Running,
             interaction_mode,
@@ -5869,11 +5978,21 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
         None
     };
 
+    let engine = req
+        .engine
+        .unwrap_or_else(|| default_browser_engine(req.engine_mode));
+    if !engine.supports_mode(req.engine_mode) {
+        return Err(SahasraError::InvalidConfig(format!(
+            "engine `{engine}` does not support mode `{}`",
+            req.engine_mode
+        )));
+    }
     Ok(ValidatedCreateHand {
         name: name.to_owned(),
         enclave: req.enclave,
         url,
         engine_mode: req.engine_mode,
+        engine,
         interaction_mode: req.interaction_mode,
     })
 }
@@ -5951,6 +6070,26 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
             ActKind::Hover { handle } if handle.trim().is_empty() => {
                 return Err(SahasraError::InvalidConfig(
                     "hover action requires a non-empty handle".to_owned(),
+                ));
+            }
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+                return Err(SahasraError::InvalidConfig(
+                    "drag action requires non-empty source and destination handles".to_owned(),
+                ));
+            }
+            ActKind::Fill { handle, .. }
+            | ActKind::Clear { handle }
+            | ActKind::Check { handle }
+            | ActKind::Uncheck { handle }
+            | ActKind::Focus { handle }
+            | ActKind::DoubleClick { handle }
+                if handle.trim().is_empty() =>
+            {
+                return Err(SahasraError::InvalidConfig(
+                    "native form action requires a non-empty handle".to_owned(),
                 ));
             }
             ActKind::Select { handle, .. } if handle.trim().is_empty() => {
@@ -6570,6 +6709,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6645,6 +6785,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6718,6 +6859,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6814,6 +6956,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6824,6 +6967,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await
@@ -6890,6 +7034,7 @@ mod tests {
                 enclave: "strict".to_owned(),
                 url: Some("https://allowed.example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -6987,6 +7132,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com/app".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -7095,6 +7241,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("https://example.com".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
