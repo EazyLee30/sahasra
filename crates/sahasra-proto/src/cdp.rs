@@ -174,31 +174,32 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
 
 // The same probe runs before DOM.focus and again before dispatch because
 // focusing a field can redirect focus or change the field's editability.
-const TYPE_TARGET_JS: &str = r#"function(requireFocus) {
+const TYPE_TARGET_JS: &str = r#"function(typeCheck) {
     if (!this.isConnected) return {detached: true};
-    const editor = this.localName === "input"
-        ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
-        : this.localName === "textarea" ||
-          (this.isContentEditable && this.localName !== "button" && this.localName !== "select");
-    if (!editor) return {blocked: "expected an editable text input, textarea or contenteditable element"};
-    if (this.matches(":disabled")) return {blocked: "target is disabled"};
-    for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
-        if (el.matches('[inert], [aria-disabled="true" i]'))
-            return {blocked: "target is disabled or inert"};
+    if (typeCheck !== "frame") {
+        const editor = this.localName === "input"
+            ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
+            : this.localName === "textarea" ||
+              (this.isContentEditable && this.localName !== "button" && this.localName !== "select");
+        if (!editor) return {blocked: "expected an editable text input, textarea or contenteditable element"};
+        if (this.matches(":disabled")) return {blocked: "target is disabled"};
+        for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            if (el.matches('[inert], [aria-disabled="true" i]'))
+                return {blocked: "target is disabled or inert"};
+        }
+        if (this.readOnly || this.matches('[aria-readonly="true" i]'))
+            return {blocked: "target is read-only"};
+        const doc = this.ownerDocument;
+        if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
+            return {blocked: "target is not visible"};
     }
-    if (this.readOnly || this.matches('[aria-readonly="true" i]'))
-        return {blocked: "target is read-only"};
-    const doc = this.ownerDocument;
-    if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
-        return {blocked: "target is not visible"};
-    if (requireFocus) {
+    if (typeCheck !== "editable") {
         for (let el = this; el;) {
             const root = el.getRootNode();
             if (root.activeElement !== el)
                 return {blocked: "target did not retain keyboard focus"};
             el = root.host;
         }
-        if (!doc.hasFocus()) return {blocked: "target document does not have keyboard focus"};
     }
     return {ready: true};
 }"#;
@@ -2434,7 +2435,7 @@ impl ChromiumCdpDriver {
         };
         // A focus handler may redirect focus or remove the element. Do not
         // heal or retry the dispatch after a focus attempt has succeeded.
-        let result = match self.check_type_target(&target, true).await {
+        let result = match self.check_type_focus_path(&target).await {
             Ok(()) => self.type_text_locked(text, submit).await,
             Err(err) => Err(err),
         };
@@ -2448,7 +2449,7 @@ impl ChromiumCdpDriver {
             .resolve_action_target(backend_id, session_id, real_id)
             .await?;
         let result = async {
-            self.check_type_target(&target, false).await?;
+            self.check_type_target(&target, "editable").await?;
             self.client
                 .call_in_session(
                     target.session_id.as_deref(),
@@ -2465,10 +2466,41 @@ impl ChromiumCdpDriver {
         Ok(target)
     }
 
+    async fn check_type_focus_path(&self, target: &FormActionTarget) -> SahasraResult<()> {
+        let frame_id = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&target.backend_id)
+            .map(|frame| frame.frame_id.clone());
+        if let Some(frame_id) = frame_id {
+            // CDP input targets the page even when its native window is in the
+            // background. Verify its DOM focus chain without relying on OS focus.
+            let owners = self
+                .resolve_iframe_owner_chain(&frame_id)
+                .await
+                .filter(|owners| !owners.is_empty())
+                .ok_or_else(|| {
+                    SahasraError::TargetNotActionable(
+                        "could not verify the type target's frame focus".to_owned(),
+                    )
+                })?;
+            for (session, backend_id) in owners {
+                let owner = self
+                    .resolve_action_target(backend_id, session, backend_id)
+                    .await?;
+                let result = self.check_type_target(&owner, "frame").await;
+                self.release_action_target(&owner).await;
+                result?;
+            }
+        }
+        self.check_type_target(target, "focused").await
+    }
+
     async fn check_type_target(
         &self,
         target: &FormActionTarget,
-        require_focus: bool,
+        operation: &str,
     ) -> SahasraResult<()> {
         let result = self
             .client
@@ -2478,7 +2510,7 @@ impl ChromiumCdpDriver {
                 json!({
                     "objectId": target.remote_object,
                     "functionDeclaration": TYPE_TARGET_JS,
-                    "arguments": [{ "value": require_focus }],
+                    "arguments": [{ "value": operation }],
                     "returnByValue": true,
                 }),
             )
