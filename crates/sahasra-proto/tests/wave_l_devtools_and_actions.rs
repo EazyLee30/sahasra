@@ -594,7 +594,7 @@ async fn verify_unsupported_eco_input(
             "unsupported native input",
         )?;
         assert!(
-            matches!(error, SahasraError::ProtocolError(ref message) if message.contains("Full Chromium")),
+            matches!(error, SahasraError::InvalidConfig(ref message) if message.contains("Full Chromium")),
             "{error:?}"
         );
     }
@@ -673,7 +673,7 @@ async fn verify_native_eco_actions(
             .await,
         "invalid native eco option",
     )?;
-    assert!(matches!(bad_opt, SahasraError::ProtocolError(_)));
+    assert!(matches!(bad_opt, SahasraError::TargetNotActionable(_)));
 
     assert!(
         driver

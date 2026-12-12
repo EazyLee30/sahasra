@@ -168,7 +168,7 @@ async fn native_eco_type_rejects_non_text_controls_before_edit_focus_or_submit()
                 )
                 .await;
             assert!(
-                matches!(result, Err(SahasraError::ProtocolError(ref message))
+                matches!(result, Err(SahasraError::TargetNotActionable(ref message))
                     if message.contains("type on handle") && message.contains("expected a")),
                 "{name} with submit={submit}: {result:?}"
             );

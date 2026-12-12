@@ -775,14 +775,13 @@ impl NativeHttpEcoDriver {
     ) -> SahasraResult<()> {
         match action {
             ActKind::Drag { .. } => {
-                return Err(SahasraError::ProtocolError(
-                    "drag is not supported by the native HTTP Eco engine".to_owned(),
-                ));
+                return Err(rendered_action_required("drag"));
             }
-            ActKind::Focus { .. } | ActKind::DoubleClick { .. } => {
-                return Err(SahasraError::ProtocolError(
-                    "focus and double click require a rendered browser and are unsupported by the native HTTP Eco engine".to_owned(),
-                ));
+            ActKind::Focus { .. } => {
+                return Err(rendered_action_required("focus"));
+            }
+            ActKind::DoubleClick { .. } => {
+                return Err(rendered_action_required("double click"));
             }
             ActKind::WaitMs { ms } => {
                 self.state.lock().await.ensure_open()?;
@@ -1420,9 +1419,7 @@ impl NativeDriverState {
         submit: bool,
     ) -> SahasraResult<Option<FormSubmissionPlan>> {
         let meta = self.form_action_control(hand_id, handle, "type")?;
-        if meta.readonly || meta.aria_readonly {
-            return Err(form_action_error("type", handle, "target is read-only"));
-        }
+        meta.ensure_value_writable("type", handle)?;
         if meta.select.is_some() {
             self.apply_select_action(hand_id, handle, text)?;
         } else {
@@ -1457,20 +1454,14 @@ impl NativeDriverState {
             ActKind::Hover { handle } => {
                 self.snapshots
                     .resolve_handle_for_hand(hand_id, handle, None)?;
-                Err(SahasraError::ProtocolError(
-                    "hover requires a rendered page. Use Full Chromium instead of Native HTTP Eco"
-                        .to_owned(),
-                ))
+                Err(rendered_action_required("hover"))
             }
             ActKind::Select { handle, value } => self.apply_select_action(hand_id, handle, value),
             ActKind::Scroll { handle, .. } => {
                 if let Some(h) = handle {
                     self.snapshots.resolve_handle_for_hand(hand_id, h, None)?;
                 }
-                Err(SahasraError::ProtocolError(
-                    "scroll requires a rendered page. Use Full Chromium instead of Native HTTP Eco"
-                        .to_owned(),
-                ))
+                Err(rendered_action_required("scroll"))
             }
             ActKind::WaitForText { text, absent, .. } => self.check_wait_for_text(text, *absent),
             ActKind::WaitForUrl { pattern, .. } => {
@@ -1525,9 +1516,7 @@ impl NativeDriverState {
         if input_type.is_none() && meta.tag != "textarea" {
             return Err(fail("expected a text input or textarea"));
         }
-        if meta.readonly || meta.aria_readonly {
-            return Err(fail("target is read-only"));
-        }
+        meta.ensure_value_writable(action, handle)?;
         let value = if let Some(input_type) = input_type {
             if text.contains(['\n', '\r']) {
                 return Err(fail("single-line text inputs cannot contain line breaks"));
@@ -1599,13 +1588,15 @@ impl NativeDriverState {
             .and_then(|id| self.elements.get(&id))
             .and_then(|meta| Some((meta, meta.file_input.as_ref()?)));
         let Some((meta, input)) = target else {
-            return Err(SahasraError::ProtocolError(format!(
-                "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
-            )));
+            return Err(form_action_error(
+                "upload",
+                handle,
+                "target element is not an <input type=\"file\"> control",
+            ));
         };
         meta.ensure_actionable()?;
         if input.directory {
-            return Err(SahasraError::ProtocolError(
+            return Err(SahasraError::InvalidConfig(
                 "directory upload is unsupported in Native HTTP Eco".to_owned(),
             ));
         }
@@ -1645,28 +1636,22 @@ impl NativeDriverState {
         handle: &str,
         value: &str,
     ) -> SahasraResult<()> {
-        let resolved = self
-            .snapshots
-            .resolve_handle_for_hand(hand_id, handle, None)?;
-        let Some(meta) = resolved
-            .backend_dom_node_id
-            .and_then(|id| self.elements.get(&id))
-        else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: target element is not a <select> control"
-            )));
-        };
+        let meta = self.form_action_control(hand_id, handle, "select")?;
         let Some(select) = &meta.select else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: target element is not a <select> control"
-            )));
+            return Err(form_action_error(
+                "select",
+                handle,
+                "target element is not a <select> control",
+            ));
         };
-        meta.ensure_actionable()?;
+        meta.ensure_value_writable("select", handle)?;
         let id = meta.dom_id;
         let Some(option) = find_select_option(&select.options, value) else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: no enabled <option> matched {value:?}"
-            )));
+            return Err(form_action_error(
+                "select",
+                handle,
+                &format!("no enabled <option> matched {value:?}"),
+            ));
         };
         self.choose_option(id, option, false);
         self.focused_dom_id = Some(id);
@@ -1826,6 +1811,9 @@ impl NativeDriverState {
 
         if let Some(m) = dom_id.and_then(|id| self.elements.get(&id)) {
             m.ensure_actionable()?;
+            if let Some(parent) = m.parent_select_dom_id.and_then(|id| self.elements.get(&id)) {
+                parent.ensure_value_writable("click", handle)?;
+            }
             self.focused_dom_id = dom_id;
             if let Some(ref href) = m.href {
                 let href = href.clone();
@@ -2158,7 +2146,7 @@ impl NativeDriverState {
         if key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("Return") {
             self.press_enter()
         } else {
-            Err(SahasraError::ProtocolError(
+            Err(SahasraError::InvalidConfig(
                 "Native HTTP Eco only supports Enter for form actions. Use Full Chromium for other keys".to_owned(),
             ))
         }
@@ -2328,13 +2316,19 @@ impl NativeDriverState {
 }
 
 fn unsupported_js_eval_error(expression: &str) -> SahasraError {
-    SahasraError::ProtocolError(format!(
+    SahasraError::InvalidConfig(format!(
         "NativeHttpEcoDriver (built-in Eco HTTP mode) has no JavaScript runtime and cannot evaluate `{expression}`; only basic document/location/cookie/storage expressions are supported — use `--engine full` or connect an external Eco CDP engine (Obscura, Moli, or Lightpanda) for arbitrary JavaScript evaluation"
     ))
 }
 
+fn rendered_action_required(action: &str) -> SahasraError {
+    SahasraError::InvalidConfig(format!(
+        "{action} is unsupported in Native HTTP Eco because it requires a rendered page. Use Full Chromium"
+    ))
+}
+
 fn form_action_error(action: &str, handle: &str, reason: &str) -> SahasraError {
-    SahasraError::ProtocolError(format!("{action} on handle `{handle}` failed: {reason}"))
+    SahasraError::TargetNotActionable(format!("{action} on handle `{handle}` failed: {reason}"))
 }
 
 fn find_select_option(options: &[SelectOption], input: &str) -> Option<usize> {
@@ -3763,6 +3757,13 @@ impl InteractiveElementMeta {
         Ok(())
     }
 
+    fn ensure_value_writable(&self, action: &str, handle: &str) -> SahasraResult<()> {
+        if self.readonly || self.aria_readonly {
+            return Err(form_action_error(action, handle, "target is read-only"));
+        }
+        Ok(())
+    }
+
     fn single_line_text_input_type(&self) -> Option<&str> {
         self.input_type.as_deref().filter(|kind| {
             self.tag == "input"
@@ -4435,7 +4436,7 @@ fn check_static_selector(
                 })
             });
             if !supported {
-                return Err(SahasraError::ProtocolError(
+                return Err(SahasraError::InvalidConfig(
                     "Native HTTP detached waits only support tag, ID and class selectors with descendant and child combinators".to_owned(),
                 ));
             }
@@ -4444,7 +4445,7 @@ fn check_static_selector(
             }
         }
         SelectorState::Visible | SelectorState::Hidden => {
-            return Err(SahasraError::ProtocolError(
+            return Err(SahasraError::InvalidConfig(
                 "Visible and hidden selector waits require a rendering engine. Use Full Chromium"
                     .to_owned(),
             ));
@@ -6990,8 +6991,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, SahasraError::ProtocolError(_)),
-                "expected ProtocolError for `{unsupported}`, got {err:?}"
+                matches!(err, SahasraError::InvalidConfig(_)),
+                "expected InvalidConfig for `{unsupported}`, got {err:?}"
             );
             let msg = err.to_string();
             assert!(
