@@ -186,6 +186,11 @@ declare module 'bun:test' {
   export function afterEach(fn: () => void | Promise<void>): void;
 }
 
+declare module 'node:zlib' {
+  export function crc32(data: Uint8Array): number;
+  export function inflateSync(data: Uint8Array, options: { maxOutputLength: number }): Uint8Array;
+}
+
 declare module 'node:os' {
   export interface CpuInfo {
     model: string;

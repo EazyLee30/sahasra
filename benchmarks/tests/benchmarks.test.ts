@@ -1,4 +1,4 @@
-import { runTimedBlocks } from '../head-to-head/runner.ts';
+import { ecoSelection, runMeasuredRounds, runTimedBlocks } from '../head-to-head/runner.ts';
 import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
 import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -3418,14 +3418,36 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => countHandHosts(ids, live, live)).toThrow('distinct');
   });
 
+  test('only label native Eco on an explicit driver request and confirmation', async () => {
+    const mcp = (properties: Record<string, unknown>) => ({
+      async listTools() { return [{ name: 'hand_create', inputSchema: { properties } }]; },
+    });
+    const old = await ecoSelection(mcp({}));
+    expect(old.args).toEqual({ engine: 'eco' });
+    expect(old.label).toContain('unverified');
+    const created = { hand_id: 'h1', engine_mode: 'eco', engine: 'lightpanda' };
+    old.verify(created);
+    const current = await ecoSelection(mcp({ driver: { enum: ['native_http_eco', 'lightpanda'] } }));
+    expect(current.args).toEqual({ engine: 'eco', driver: 'native_http_eco' });
+    current.verify({ ...created, engine: 'native_http_eco' });
+    expect(() => current.verify(created)).toThrow('native HTTP Eco');
+    expect(() => current.verify({ ...created, engine_mode: 'full' })).toThrow('Eco Hand');
+    expect(() => old.verify({ ...created, hand_id: '' })).toThrow('Eco Hand');
+    await expect(ecoSelection(mcp({ driver: { enum: ['lightpanda'] } }))).rejects.toThrow('advertise');
+    await expect(ecoSelection({ async listTools() { return []; } })).rejects.toThrow('hand_create');
+  });
+
   test('requires the right page and both state changes in timed responses', () => {
     verifyPage('Search documentation', 'http://127.0.0.1/docs');
     expect(() => verifyPage('Sahasra', 'http://127.0.0.1/docs')).toThrow();
     verifyInitial('Showing 8 of 8 hands. Live events: 0');
-    verifyMutation('Showing 4 of 8 hands. Live events: 1');
+    verifyMutation('Showing 4 of 8 hands (filter=eco). Live events: 1');
+    expect(() => verifyMutation('Showing 4 of 8 hands. Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=full). Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=ecology). Live events: 1')).toThrow();
     expect(() => verifyInitial('Showing 4 of 8 hands. Live events: 1')).toThrow();
-    expect(() => verifyMutation('Showing 8 of 8 hands. Live events: 1')).toThrow();
-    expect(() => verifyMutation('Showing 4 of 8 hands. Live events: 10')).toThrow();
+    expect(() => verifyMutation('Showing 8 of 8 hands (filter=eco). Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=eco). Live events: 10')).toThrow();
     expect(countTokens('Example text', false)).toBeGreaterThan(0);
   });
 
@@ -3436,6 +3458,15 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => readViewport('Viewport 0x0')).toThrow();
     expect(extractImageBytes(image)).toBe(68);
     expect(pngBytes(image, '1x1')).toBe(68);
+    const payload = atob(data);
+    const checkPng = (raw: string) => pngBytes({
+      content: [{ type: 'image', mimeType: 'image/png', data: btoa(raw) }],
+    }, '1x1');
+    expect(() => checkPng(payload.slice(0, 33))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, -12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 33) + payload.slice(-12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 41) + '\0' + payload.slice(42))).toThrow('Invalid PNG chunk IDAT');
+    expect(() => checkPng(payload + 'garbage')).toThrow('Incomplete PNG');
     expect(() => pngBytes(image, '1280x713')).toThrow();
     expect(() => pngBytes({ content: [] }, '1x1')).toThrow();
     expect(() => pngBytes({ content: [{ type: 'image', mimeType: 'image/png', data: 'QQ==' }] }, '1x1')).toThrow();
@@ -3448,6 +3479,37 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => sessionPid(json, 'other')).toThrow();
     session.active = false;
     expect(() => sessionPid(JSON.stringify({ data: session }), 'ours')).toThrow();
+  });
+
+  test('an interrupted comparison identifies the block, variant and sample without retrying', async () => {
+    let calls = 0;
+    const fail = () => runMeasuredRounds('PNG', 1, 3, async i => {
+      calls++;
+      if (i === 2) throw new Error('deadline');
+      return 10;
+    });
+    await expect(runTimedBlocks({ blocks: 4, rounds: 3 }, async () => {
+      await fail();
+      return [];
+    })).rejects.toThrow(/block 1\/4.*PNG failed at sample 2\/3.*deadline/);
+    expect(calls).toBe(3);
+    await expect(runMeasuredRounds('PNG', 1, 3, async () => {
+      throw new Error('unavailable');
+    })).rejects.toThrow(/PNG failed at warmup 1\/1.*unavailable/);
+  });
+
+  test('MCP timeouts identify the tool and omit the call arguments', async () => {
+    const mcp = McpStdioClient.spawn(['bun', '-e', 'await Bun.sleep(60000)']);
+    try {
+      const error = await mcp.callTool('take_snapshot', { value: 'sensitive-example' }, 20)
+        .then(() => 'unexpected success', (reason: unknown) => String(reason));
+      expect(error).toContain('take_snapshot');
+      expect(error).toContain('timed out');
+      expect(error).not.toContain('sensitive-example');
+      expect(error).not.toContain('stderr=');
+    } finally {
+      await mcp.close();
+    }
   });
 
   test('MCP tool-level errors cannot count as successful samples', async () => {

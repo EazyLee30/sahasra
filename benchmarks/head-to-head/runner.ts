@@ -16,6 +16,7 @@ import { arch, cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { startFixtureServer } from '../fixtures/server.ts';
+import { B5_STATIC_FILTERED_SPA_PATH } from '../fixtures/pages.ts';
 import {
   OFFLINE_TOKENIZER_LABEL,
   type StatisticalSummary,
@@ -24,6 +25,7 @@ import {
 import {
   type DiscoveredBinaries,
   McpStdioClient,
+  ToolActionError,
   collectDescendantPids,
   discoverBinaries,
   extractToolText,
@@ -34,6 +36,10 @@ import {
 import {
   countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage,
 } from './validation.ts';
+import {
+  b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
+  playwrightB5Pages, verifyB5Fixture, verifyB5Hands, B5StorageProbe, type B5Hand, type B5StorageSample,
+} from './b5-validation.ts';
 
 let viewport = '1280x720';
 let chromeExecutable: string | undefined;
@@ -127,6 +133,7 @@ interface MemoryPoint {
 }
 
 interface B5Row {
+  storageAtLoad?: B5StorageSample[];
   contender: string;
   status: 'OK' | 'SKIP';
   oneSession: MemoryPoint | null;
@@ -400,7 +407,9 @@ export async function runAgentBrowser(
     stdout: 'pipe',
     stderr: 'pipe',
   });
+  let timedOut = false;
   const timer = setTimeout(() => {
+    timedOut = true;
     try { proc.kill('SIGKILL'); } catch { /* The child already exited. */ }
   }, timeoutMs);
   try {
@@ -410,7 +419,9 @@ export async function runAgentBrowser(
       proc.exited,
     ]);
     if (exitCode !== 0 && args[0] !== 'close') {
-      throw new Error('agent-browser ' + args[0] + ' failed (' + exitCode + '): ' + stderr.slice(0, 400));
+      if (timedOut) throw new Error('agent-browser ' + args[0] + ' timed out');
+      const Failure = exitCode === 1 ? ToolActionError : Error;
+      throw new Failure('agent-browser ' + args[0] + ' failed (' + exitCode + '): ' + stderr.slice(0, 400));
     }
     return { stdout, stderr, exitCode };
   } finally {
@@ -729,7 +740,8 @@ async function runB1SchemaTax(bins: DiscoveredBinaries, exact: boolean): Promise
   return rows;
 }
 
-async function runMeasuredRounds(
+export async function runMeasuredRounds(
+  variant: string,
   warmup: number,
   rounds: number,
   fn: (iteration: number) => Promise<number>,
@@ -737,9 +749,12 @@ async function runMeasuredRounds(
   const samples: number[] = [];
   const total = warmup + rounds;
   for (let i = 0; i < total; i += 1) {
-    const elapsed = round1(await fn(i));
-    if (i >= warmup) {
-      samples.push(elapsed);
+    try {
+      const elapsed = round1(await fn(i));
+      if (i >= warmup) samples.push(elapsed);
+    } catch (cause) {
+      const step = i < warmup ? `warmup ${i + 1}/${warmup}` : `sample ${i - warmup + 1}/${rounds}`;
+      throw new Error(`${variant} failed at ${step}. ${String(cause)}`, { cause });
     }
   }
   return samples;
@@ -755,7 +770,12 @@ export async function runTimedBlocks<T extends B2Row | B4Row>(
 ): Promise<T[]> {
   const rows: T[] = [];
   for (let block = 0; block < cfg.blocks; block++) {
-    const current = await run();
+    let current: T[];
+    try {
+      current = await run();
+    } catch (cause) {
+      throw new Error(`Timed block ${block + 1}/${cfg.blocks} failed. ${String(cause)}`, { cause });
+    }
     if (block && current.length !== rows.length) throw new Error('Contenders changed between blocks');
     for (const [i, row] of current.entries()) {
       const previous = rows[i];
@@ -777,6 +797,32 @@ export async function runTimedBlocks<T extends B2Row | B4Row>(
   return rows;
 }
 
+/** Ask for a native Eco Hand only when the CLI can make that guarantee.
+ * Older CLIs can auto-select external browsers and mislabel their fallback.
+ * Keep the legacy results comparable without inferring a specific engine.
+ */
+export async function ecoSelection(mcp: Pick<McpStdioClient, 'listTools'>) {
+  const tools = await mcp.listTools();
+  const schema = tools.find(t => t.name === 'hand_create')?.inputSchema;
+  if (!schema) throw new Error('Cannot identify the hand_create driver capabilities');
+  const properties = schema.properties as { driver?: { enum?: unknown } } | undefined;
+  const choices = properties?.driver?.enum;
+  const explicit = Array.isArray(choices) && choices.includes('native_http_eco');
+  if (properties?.driver && !explicit) throw new Error('CLI does not advertise the native HTTP Eco driver');
+  return {
+    args: explicit ? { engine: 'eco', driver: 'native_http_eco' } : { engine: 'eco' },
+    label: explicit ? 'Native HTTP Eco' : 'automatic driver, unverified',
+    verify(created: Record<string, unknown>) {
+      if (typeof created.hand_id !== 'string' || !created.hand_id || created.engine_mode !== 'eco') {
+        throw new Error('Expected a live Eco Hand');
+      }
+      if (explicit && created.engine !== 'native_http_eco') {
+        throw new Error('Daemon did not confirm native HTTP Eco');
+      }
+    },
+  };
+}
+
 async function runB2ColdStart(
   bins: DiscoveredBinaries,
   baseUrl: string,
@@ -791,17 +837,19 @@ async function runB2ColdStart(
     const mcp = daemon.spawnMcp();
     try {
       await mcp.initialize();
-      const ecoSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const eco = await ecoSelection(mcp);
+      const ecoSamples = await runMeasuredRounds('Sahasra Eco', cfg.warmup, cfg.rounds, async (iter) => {
         const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
             await mcp.callTool('hand_create', {
               name: `b2-eco-${iter}`,
-              engine: 'eco',
+              ...eco.args,
               url: docsUrl,
             }),
           ),
         );
+        eco.verify(created);
         const handId = String(created.hand_id ?? '');
         try {
           const snap = parseJsonObject(
@@ -816,16 +864,16 @@ async function runB2ColdStart(
         }
       });
       rows.push({
-        contender: 'Sahasra `eco` (pure-Rust HTTP/AXTree)',
+        contender: 'Sahasra `eco` (' + eco.label + ')',
         scope: 'Warm daemon -> cold Eco Hand + /docs snapshot',
         status: 'OK',
         summaryMs: summarizeSamples(ecoSamples),
         samplesMs: ecoSamples,
-        note: 'Zero Chromium subprocess; deterministic HTML->AXTree extraction (static/SSR pages)',
+        note: 'Created a fresh Eco Hand on the running daemon (' + eco.label + ')',
       });
 
       // 2. Sahasra Full (warm daemon -> cold Chromium Hand + first snapshot)
-      const fullWarmSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const fullWarmSamples = await runMeasuredRounds('Sahasra Full (warm daemon)', cfg.warmup, cfg.rounds, async (iter) => {
         const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
@@ -863,7 +911,7 @@ async function runB2ColdStart(
     }
 
     // 3. Sahasra Full (cold daemon + cold MCP + cold Chromium Hand + first snapshot)
-    const fullColdAllSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const fullColdAllSamples = await runMeasuredRounds('Sahasra Full (cold daemon)', cfg.warmup, cfg.rounds, async (iter) => {
       const t0 = nowMs();
       const daemon = await SahasraTestDaemon.start(bins);
       const mcp = daemon.spawnMcp();
@@ -903,7 +951,7 @@ async function runB2ColdStart(
 
   // 4. Playwright MCP
   if (bins.playwrightMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Playwright MCP', cfg.warmup, cfg.rounds, async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'pw-b2-'));
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn(
@@ -948,7 +996,7 @@ async function runB2ColdStart(
 
   // 5. Chrome DevTools MCP
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Chrome DevTools MCP (snapshot)', cfg.warmup, cfg.rounds, async () => {
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,
@@ -984,7 +1032,7 @@ async function runB2ColdStart(
 
   // 6. Vercel agent-browser
   if (bins.agentBrowser) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const samples = await runMeasuredRounds('agent-browser', cfg.warmup, cfg.rounds, async (iter) => {
       const sess = `h2h_b2_${Date.now()}_${iter}`;
       const t0 = nowMs();
       try {
@@ -1009,7 +1057,7 @@ async function runB2ColdStart(
 
   // 7. DevTools capture (cold Chrome -> navigate + PNG)
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Chrome DevTools MCP (PNG)', cfg.warmup, cfg.rounds, async () => {
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,
@@ -1027,6 +1075,8 @@ async function runB2ColdStart(
         const shot = await mcp.callTool('take_screenshot', { pageId, format: 'png' });
         const elapsed = nowMs() - t0;
         pngBytes(shot, viewport);
+        // Confirm the capture target outside the timing window.
+        verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId })), docsUrl);
         return elapsed;
       } finally {
         await mcp.close();
@@ -1034,11 +1084,11 @@ async function runB2ColdStart(
     });
     rows.push({
       contender: 'Chrome DevTools MCP (PNG capture)',
-      scope: 'Cold Chrome -> new_page + take_screenshot (PNG)',
+      scope: 'Cold MCP + Chrome through navigation and PNG capture',
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Measures real browser PNG capture only; excludes vision-model inference latency and teardown',
+      note: 'Includes MCP startup, initialization, navigation and screenshot. Checks image dimensions, chunk checksums, scanline data and the docs page after timing. Excludes inference and teardown.',
     });
   }
 
@@ -1117,6 +1167,11 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       );
       const batchDiffObj = parseJsonObject(batchDiffRaw);
       const compactDiffText = String(batchDiffObj.diff ?? '');
+      // Compact deltas omit static status text. Verify separately, without
+      // adding this snapshot to the payload measured above.
+      verifyMutation(extractSahasraSnapshotText(parseJsonObject(extractToolText(
+        await mcp.callTool('hand_snapshot', { hand_id: fullId, include_text: true }),
+      ))));
 
       // Reset /spa, capture include_text baseline, and execute 1-RTT hand_batch(return_diff=true, include_text=true)
       await mcp.callTool('hand_navigate', { hand_id: fullId, url: `${baseUrl}/spa` });
@@ -1127,6 +1182,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
           ),
         ),
       );
+      verifyInitial(spaTextBase);
       const searchRef2 = parseSahasraHandle(spaTextBase, 'Filter hands');
       const btnRef2 = parseSahasraHandle(spaTextBase, 'Increment Counter');
       const includeTextDiffRaw = extractToolText(
@@ -1142,6 +1198,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       );
       const includeTextDiffObj = parseJsonObject(includeTextDiffRaw);
       const includeTextDiffText = String(includeTextDiffObj.diff ?? '');
+      verifyMutation(includeTextDiffText);
 
       await mcp.callTool('hand_close', { hand_id: fullId });
 
@@ -1188,15 +1245,17 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       });
 
       // Eco Hand across 4 pages
+      const eco = await ecoSelection(mcp);
       const createdEco = parseJsonObject(
         extractToolText(
           await mcp.callTool('hand_create', {
             name: 'b3-eco',
-            engine: 'eco',
+            ...eco.args,
             url: `${baseUrl}/docs`,
           }),
         ),
       );
+      eco.verify(createdEco);
       const ecoId = String(createdEco.hand_id ?? '');
       const ecoPages: Partial<Record<FixturePath, PagePayloadMetrics>> = {};
       for (const path of FIXTURE_PAGES) {
@@ -1214,12 +1273,12 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       await mcp.callTool('hand_close', { hand_id: ecoId });
 
       rows.push({
-        contender: 'Sahasra `eco` (pure-Rust compact text)',
-        mode: 'Static HTML -> AXTree (`snapshot.text`)',
+        contender: 'Sahasra `eco` (' + eco.label + ')',
+        mode: 'Eco compact text (`snapshot.text`)',
         status: 'OK',
         pages: ecoPages,
         postActionSpa: null,
-        note: 'Pure-Rust HTTP/HTML parser (no JS runtime; SPA client-side mutations require `full` or `hand_migrate`)',
+        note: 'Eco snapshots only. The interaction benchmark uses Full Chromium.',
       });
     } finally {
       await mcp.close();
@@ -1263,11 +1322,13 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
         extractToolText(await mcp.callTool('browser_snapshot', {})),
         tmp,
       );
+      verifyInitial(spaSnap);
       const searchRef = /searchbox "Filter hands" \[ref=([^\]]+)\]/.exec(spaSnap)?.[1] ?? '';
       const btnRef = /button "Increment Counter" \[ref=([^\]]+)\]/.exec(spaSnap)?.[1] ?? '';
       await mcp.callTool('browser_type', { target: searchRef, text: 'eco' });
       const clickRes = await mcp.callTool('browser_click', { target: btnRef });
       const postSnap = resolvePlaywrightSnapshotText(extractToolText(clickRes), tmp);
+      verifyMutation(postSnap);
       await mcp.callTool('browser_close', {});
       rows.push({
         contender: 'Playwright MCP (`@playwright/mcp`)',
@@ -1327,12 +1388,14 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       // Post-action on /spa
       await mcp.callTool('navigate_page', { pageId, url: `${baseUrl}/spa` });
       const spaSnap = extractToolText(await mcp.callTool('take_snapshot', { pageId }));
+      verifyInitial(spaSnap);
       const searchUid = /uid=([^\s]+)\s+searchbox\s+"Filter hands"/.exec(spaSnap)?.[1] ?? '';
       const btnUid = /uid=([^\s]+)\s+button\s+"Increment Counter"/.exec(spaSnap)?.[1] ?? '';
       await mcp.callTool('fill', { pageId, uid: searchUid, value: 'eco' });
       const clickText = extractToolText(
         await mcp.callTool('click', { pageId, uid: btnUid, includeSnapshot: true }),
       );
+      verifyMutation(clickText);
       const postShot = await mcp.callTool('take_screenshot', { pageId, format: 'png' });
 
       rows.push({
@@ -1360,7 +1423,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
           containsLiveEvents1: null,
           note: 'Visual page content was not graded.',
         },
-        note: 'CSS dimensions verified in PNG header. No image-token conversion.',
+        note: 'PNG dimensions, checksums and scanline data verified. No image-token conversion.',
       });
     } finally {
       await mcp.close();
@@ -1392,11 +1455,13 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       // Post-action delta on /spa
       await runAgentBrowser(bins.agentBrowser, sess, ['open', `${baseUrl}/spa`]);
       const baseDelta = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
+      verifyInitial(baseDelta.stdout);
       const searchRef = /searchbox "Filter hands" \[ref=([^\]]+)\]/.exec(baseDelta.stdout)?.[1] ?? '';
       const btnRef = /button "Increment Counter" \[ref=([^\]]+)\]/.exec(baseDelta.stdout)?.[1] ?? '';
       await runAgentBrowser(bins.agentBrowser, sess, ['fill', `@${searchRef}`, 'eco']);
       await runAgentBrowser(bins.agentBrowser, sess, ['click', `@${btnRef}`]);
       const postDelta = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
+      verifyMutation(postDelta.stdout);
 
       rows.push({
         contender: 'Vercel `agent-browser` (`snapshot -i -c`)',
@@ -1752,153 +1817,128 @@ async function runB4InteractionLatency(
   return rows;
 }
 
+async function measureB5Sahasra(
+  bins: DiscoveredBinaries, engine: 'full' | 'eco', urls: readonly string[],
+): Promise<B5Row> {
+  const daemon = await SahasraTestDaemon.start(bins);
+  const mcp = daemon.spawnMcp();
+  try {
+    await mcp.initialize();
+    const eco = engine === 'eco' ? await ecoSelection(mcp) : null;
+    const storage = eco ? null : new B5StorageProbe();
+    const roots = [daemon.pid, mcp.pid];
+    const list = async (): Promise<B5Hand[]> => {
+      const result = parseJsonObject(extractToolText(await mcp.callTool('hand_list', {})));
+      if (!Array.isArray(result.hands)) throw new Error('Missing B5 Hand inventory');
+      return result.hands as B5Hand[];
+    };
+
+    const ids: string[] = [];
+    const create = async (url: string) => {
+      const created = parseJsonObject(extractToolText(await mcp.callTool('hand_create', {
+        name: `b5-${engine}-${ids.length + 1}`,
+        ...(eco?.args ?? { engine }),
+        url,
+      })));
+      eco?.verify(created);
+      if (typeof created.hand_id !== 'string' || !created.hand_id || ids.includes(created.hand_id)) {
+        throw new Error('Missing or repeated B5 Hand ID');
+      }
+      ids.push(created.hand_id);
+    };
+    const verifyLive = async (expectedUrls: readonly string[]) => {
+      for (const [index, url] of expectedUrls.entries()) {
+        const handId = ids[index];
+        const snapshot = parseJsonObject(extractToolText(await mcp.callTool('hand_snapshot', {
+          hand_id: handId, include_text: true,
+        })));
+        if (snapshot.hand_id !== handId || snapshot.url !== url) {
+          throw new Error(`Unexpected B5 snapshot identity for ${handId} at ${url}`);
+        }
+        const text = extractSahasraSnapshotText(snapshot);
+        if (storage) storage.observe(text, url);
+        else verifyB5Fixture(text, url);
+      }
+      return verifyB5Hands(await list(), ids, expectedUrls);
+    };
+
+    await create(urls[0]!);
+    await Bun.sleep(engine === 'full' ? 600 : 300);
+    const one = await verifyLive(urls.slice(0, 1));
+    if (!eco) {
+      const pid = one[0]?.pid;
+      if (typeof pid !== 'number' || !collectDescendantPids(daemon.pid).includes(pid)) {
+        throw new Error('Unverified Full Hand browser host PID at the one-session sample');
+      }
+    }
+    const mem1 = measureProcessTreeRssMb(roots);
+
+    for (const url of urls.slice(1)) await create(url);
+    await Bun.sleep(engine === 'full' ? 800 : 300);
+    const live = await verifyLive(urls);
+    const hostCount = eco ? undefined
+      : countHandHosts(ids, live.map(hand => hand.pid), collectDescendantPids(daemon.pid));
+    const mem5 = measureProcessTreeRssMb(roots);
+
+    for (const handId of ids) await mcp.callTool('hand_hibernate', { hand_id: handId, reason: 'bench-b5' });
+    await Bun.sleep(engine === 'full' ? 900 : 300);
+    verifyB5Hands(await list(), ids, urls, 'hibernated');
+    const memHib = measureProcessTreeRssMb(roots);
+    const reclaimedPct = mem5.totalRssMb > 0
+      ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
+      : 0;
+
+    for (const handId of ids) await mcp.callTool('hand_close', { hand_id: handId });
+
+    return {
+      contender: eco ? `Sahasra \`eco\` (${eco.label})` : 'Sahasra `full` (Chromium Hands)',
+      status: 'OK',
+      oneSession: {
+        rssMb: mem1.totalRssMb, processCount: mem1.processCount,
+        ...(eco ? {} : { browserHostCount: 1 }),
+      },
+      fiveSessions: {
+        rssMb: mem5.totalRssMb, processCount: mem5.processCount,
+        ...(hostCount === undefined ? {} : { browserHostCount: hostCount }),
+      },
+      postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
+      hibernationReclaimedPct: reclaimedPct,
+      storageAtLoad: storage?.results(),
+      note: eco
+        ? 'Five distinct live Hands verified. The fifth fixture serves the same filtered fleet HTML at a dedicated path.'
+        : `Five distinct live Hands verified on ${hostCount} daemon-owned Chromium host(s). All five reported hibernated before the final RSS sample.`,
+    };
+  } finally {
+    await mcp.close();
+    await daemon.stop();
+  }
+}
+
 async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): Promise<B5Row[]> {
   const rows: B5Row[] = [];
-  const fiveUrls = [
+  const fixtures = [
     `${baseUrl}/stress`,
     `${baseUrl}/docs`,
     `${baseUrl}/spa`,
     `${baseUrl}/checkout`,
     `${baseUrl}/spa?state=filtered`,
   ];
+  const fiveUrls = fixtures.map((fixture, index) => {
+    const u = new URL(fixture);
+    u.searchParams.set('b5probe', String(index + 1));
+    return u.href;
+  });
 
-  // 1. Sahasra Full (1 Hand -> 5 concurrent Hands -> all 5 hibernated)
   if (bins.sahasraCli && bins.sahasraDaemon && bins.chromePath) {
-    const daemon = await SahasraTestDaemon.start(bins);
-    const mcp = daemon.spawnMcp();
-    try {
-      await mcp.initialize();
-      const handIds: string[] = [];
-      const browserHosts: unknown[] = [];
-      const first = parseJsonObject(
-        extractToolText(
-          await mcp.callTool('hand_create', {
-            name: 'b5-full-1',
-            engine: 'full',
-            url: fiveUrls[0],
-          }),
-        ),
-      );
-      browserHosts.push(first.pid);
-      handIds.push(String(first.hand_id ?? ''));
-      verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handIds[0] })), fiveUrls[0]!);
-      await Bun.sleep(600);
-      const mem1 = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-
-      for (let i = 1; i < fiveUrls.length; i += 1) {
-        const created = parseJsonObject(
-          extractToolText(
-            await mcp.callTool('hand_create', {
-              name: `b5-full-${i + 1}`,
-              engine: 'full',
-              url: fiveUrls[i],
-            }),
-          ),
-        );
-        browserHosts.push(created.pid);
-        const hid = String(created.hand_id ?? '');
-        handIds.push(hid);
-        verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: hid })), fiveUrls[i]!);
-      }
-      await Bun.sleep(800);
-      const hostCount = countHandHosts(handIds, browserHosts, collectDescendantPids(daemon.pid));
-      const mem5 = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-
-      for (const hid of handIds) {
-        await mcp.callTool('hand_hibernate', { hand_id: hid, reason: 'bench-b5' });
-      }
-      await Bun.sleep(900);
-      const memHib = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-      const reclaimedPct =
-        mem5.totalRssMb > 0
-          ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
-          : 0;
-
-      for (const hid of handIds) {
-        await mcp.callTool('hand_close', { hand_id: hid });
-      }
-
-      rows.push({
-        contender: 'Sahasra `full` (Chromium Hands)',
-        status: 'OK',
-        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount, browserHostCount: 1 },
-        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount, browserHostCount: hostCount },
-        postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
-        hibernationReclaimedPct: reclaimedPct,
-        note: `The daemon reported ${hostCount} distinct browser ${hostCount === 1 ? 'PID' : 'PIDs'} for five Hands. All were in its process tree. RSS was sampled again after hibernating all five.`,
-      });
-    } finally {
-      await mcp.close();
-      await daemon.stop();
-    }
-
-    // 2. Sahasra Eco (1 Hand -> 5 concurrent Hands -> all 5 hibernated)
-    const ecoDaemon = await SahasraTestDaemon.start(bins);
-    const ecoMcp = ecoDaemon.spawnMcp();
-    try {
-      await ecoMcp.initialize();
-      const handIds: string[] = [];
-      const first = parseJsonObject(
-        extractToolText(
-          await ecoMcp.callTool('hand_create', {
-            name: 'b5-eco-1',
-            engine: 'eco',
-            url: fiveUrls[0],
-          }),
-        ),
-      );
-      handIds.push(String(first.hand_id ?? ''));
-      verifyPage(extractToolText(await ecoMcp.callTool('hand_snapshot', { hand_id: handIds[0] })), fiveUrls[0]!);
-      await Bun.sleep(300);
-      const mem1 = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-
-      for (let i = 1; i < fiveUrls.length; i += 1) {
-        const created = parseJsonObject(
-          extractToolText(
-            await ecoMcp.callTool('hand_create', {
-              name: `b5-eco-${i + 1}`,
-              engine: 'eco',
-              url: fiveUrls[i],
-            }),
-          ),
-        );
-        const hid = String(created.hand_id ?? '');
-        handIds.push(hid);
-        verifyPage(extractToolText(await ecoMcp.callTool('hand_snapshot', { hand_id: hid })), fiveUrls[i]!);
-      }
-      await Bun.sleep(300);
-      const mem5 = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-
-      for (const hid of handIds) {
-        await ecoMcp.callTool('hand_hibernate', { hand_id: hid, reason: 'bench-b5' });
-      }
-      await Bun.sleep(300);
-      const memHib = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-      const reclaimedPct =
-        mem5.totalRssMb > 0
-          ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
-          : 0;
-
-      for (const hid of handIds) {
-        await ecoMcp.callTool('hand_close', { hand_id: hid });
-      }
-
-      rows.push({
-        contender: 'Sahasra `eco` (pure-Rust in-daemon HTTP/AXTree)',
-        status: 'OK',
-        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
-        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
-        postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
-        hibernationReclaimedPct: reclaimedPct,
-        note: 'Daemon + MCP client process, static HTML only',
-      });
-    } finally {
-      await ecoMcp.close();
-      await ecoDaemon.stop();
+    for (const engine of ['full', 'eco'] as const) {
+      const urls = engine === 'full'
+        ? fiveUrls
+        : [...fixtures.slice(0, -1), baseUrl + B5_STATIC_FILTERED_SPA_PATH];
+      rows.push(await measureB5Sahasra(bins, engine, urls));
     }
   }
 
-  // 3. Playwright MCP (1 tab -> 5 isolated-context tabs inside shared browser)
+  // Playwright MCP starts with its default tab and requests a new context for each additional tab.
   if (bins.playwrightMcp && bins.chromePath) {
     const tmp = mkdtempSync(join(tmpdir(), 'pw-b5-'));
     const mcp = McpStdioClient.spawn(
@@ -1917,31 +1957,47 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     );
     try {
       await mcp.initialize();
+      const storage = new B5StorageProbe();
+      const tabsTool = (await mcp.listTools()).find(tool => tool.name === 'browser_tabs');
+      const canRequestContext = !!b5ToolProperty(tabsTool, 'isolatedContext');
+      const canNavigateNewTab = !!b5ToolProperty(tabsTool, 'url');
+      const verifyTabs = async (urls: readonly string[]) => {
+        const pages = matchB5Pages(playwrightB5Pages(await mcp.callTool('browser_tabs', { action: 'list' })), urls);
+        for (const page of pages) {
+          await mcp.callTool('browser_tabs', { action: 'select', index: page.id });
+          const snapshot = await mcp.callTool('browser_snapshot', {});
+          storage.observe(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
+        }
+        return pages;
+      };
+
       await mcp.callTool('browser_navigate', { url: fiveUrls[0] });
-      verifyPage(resolvePlaywrightSnapshotText(extractToolText(await mcp.callTool('browser_snapshot', {})), tmp), fiveUrls[0]!);
       await Bun.sleep(600);
+      await verifyTabs(fiveUrls.slice(0, 1));
       const mem1 = measureProcessTreeRssMb([mcp.pid]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
         await mcp.callTool('browser_tabs', {
           action: 'new',
-          url: fiveUrls[i],
-          isolatedContext: `pw-ctx-${i}`,
+          ...(canNavigateNewTab ? { url: fiveUrls[i] } : {}),
+          ...(canRequestContext ? { isolatedContext: `pw-ctx-${i}` } : {}),
         });
-        verifyPage(resolvePlaywrightSnapshotText(extractToolText(await mcp.callTool('browser_snapshot', {})), tmp), fiveUrls[i]!);
+        if (!canNavigateNewTab) await mcp.callTool('browser_navigate', { url: fiveUrls[i] });
       }
       await Bun.sleep(800);
+      const pages = await verifyTabs(fiveUrls);
       const mem5 = measureProcessTreeRssMb([mcp.pid]);
       await mcp.callTool('browser_close', {});
 
       rows.push({
-        contender: 'Playwright MCP (`@playwright/mcp`, 5 isolated contexts)',
+        contender: 'Playwright MCP (`@playwright/mcp`, 5 tabs)',
         status: 'OK',
         oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Shares one Chromium browser process across 5 isolated browser contexts (no hibernation step measured)',
+        storageAtLoad: storage.results(),
+        note: `Five distinct live tabs verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
       await mcp.close();
@@ -1949,7 +2005,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     }
   }
 
-  // 4. Chrome DevTools MCP (1 page -> 5 isolated-context pages inside shared browser)
+  // Chrome DevTools MCP requests one context per fixture page when supported.
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
     const mcp = McpStdioClient.spawn([
       bins.chromeDevtoolsMcp,
@@ -1962,60 +2018,76 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     ]);
     try {
       await mcp.initialize();
-      const first = await mcp.callTool('new_page', { url: fiveUrls[0], isolatedContext: 'cd-ctx-0' });
-      const firstId = parseChromeDevtoolsPageId(extractToolText(first));
-      verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId: firstId })), fiveUrls[0]!);
+      const storage = new B5StorageProbe();
+      const newPageTool = (await mcp.listTools()).find(tool => tool.name === 'new_page');
+      const canRequestContext = !!b5ToolProperty(newPageTool, 'isolatedContext');
+      const openPage = (url: string, i: number) => mcp.callTool('new_page', {
+        url,
+        ...(canRequestContext ? { isolatedContext: `cd-ctx-${i}` } : {}),
+      });
+      const verifyPages = async (urls: readonly string[]) => {
+        const pages = matchB5Pages(devtoolsB5Pages(await mcp.callTool('list_pages', {})), urls);
+        for (const page of pages) {
+          const snapshot = await mcp.callTool('take_snapshot', { pageId: page.id });
+          storage.observe(extractToolText(snapshot), page.url);
+        }
+        return pages;
+      };
+
+      await openPage(fiveUrls[0]!, 0);
       await Bun.sleep(600);
+      await verifyPages(fiveUrls.slice(0, 1));
       const mem1 = measureProcessTreeRssMb([mcp.pid]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
-        const pg = await mcp.callTool('new_page', {
-          url: fiveUrls[i],
-          isolatedContext: `cd-ctx-${i}`,
-        });
-        const pid = parseChromeDevtoolsPageId(extractToolText(pg));
-        verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId: pid })), fiveUrls[i]!);
+        await openPage(fiveUrls[i]!, i);
       }
       await Bun.sleep(800);
+      const pages = await verifyPages(fiveUrls);
       const mem5 = measureProcessTreeRssMb([mcp.pid]);
 
       rows.push({
-        contender: 'Chrome DevTools MCP (5 isolated contexts)',
+        contender: 'Chrome DevTools MCP (5 pages)',
         status: 'OK',
         oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Shares one Chromium browser process across 5 isolated contexts (no hibernation step measured)',
+        storageAtLoad: storage.results(),
+        note: `Five distinct live pages verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
       await mcp.close();
     }
   }
 
-  // 5. Vercel agent-browser (1 session -> 5 concurrent --session daemons)
+  // Vercel agent-browser uses five named --session instances.
   if (bins.agentBrowser) {
+    const storage = new B5StorageProbe();
     const prefix = `h2h_b5_${Date.now()}`;
     const sessions = fiveUrls.map((_, idx) => `${prefix}_${idx + 1}`);
-    const roots: number[] = [];
-    const recordSession = async (i: number) => {
+    const openSession = (i: number) => runAgentBrowser(bins.agentBrowser!, sessions[i]!, ['open', fiveUrls[i]!]);
+    const verifySession = async (i: number) => {
       const session = sessions[i]!;
       const url = fiveUrls[i]!;
-      await runAgentBrowser(bins.agentBrowser!, session, ['open', url]);
+      const currentUrl = await runAgentBrowser(bins.agentBrowser!, session, ['get', 'url']);
+      if (currentUrl.stdout.trim() !== url) throw new Error(`Unexpected B5 page in session ${session}`);
       const snap = await runAgentBrowser(bins.agentBrowser!, session, ['snapshot', '-c']);
-      verifyPage(snap.stdout, url);
+      storage.observe(snap.stdout, url);
       const info = await runAgentBrowser(bins.agentBrowser!, session, ['session', 'info', '--json']);
-      roots.push(sessionPid(info.stdout, session));
+      return sessionPid(info.stdout, session);
     };
     try {
-      await recordSession(0);
+      await openSession(0);
       await Bun.sleep(600);
-      const mem1 = measureProcessTreeRssMb(roots);
+      const mem1 = measureProcessTreeRssMb([await verifySession(0)]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
-        await recordSession(i);
+        await openSession(i);
       }
       await Bun.sleep(800);
+      const roots: number[] = [];
+      for (const i of sessions.keys()) roots.push(await verifySession(i));
       const mem5 = measureProcessTreeRssMb(roots);
 
       rows.push({
@@ -2025,7 +2097,8 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Spawns one independent daemon + Chromium tree per `--session` (no hibernation step measured)',
+        storageAtLoad: storage.results(),
+        note: `Five live session pages verified. RSS includes ${new Set(roots).size} distinct reported session process roots and their descendants. No hibernation sample.`,
       });
     } finally {
       for (const s of sessions) {
@@ -2102,7 +2175,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     lines.push('## B2 — Cold Start + First Readable Snapshot Latency (`/docs`)');
     lines.push('');
     lines.push(
-      'Fresh process or Hand to first readable `/docs` snapshot. The PNG row times capture only. Boot may benefit from warm OS caches.',
+      'Fresh process or Hand to first readable `/docs` snapshot. The PNG row includes MCP startup, browser launch, navigation and capture. Boot may benefit from warm OS caches.',
     );
     lines.push('');
     lines.push('| Contender | Measured Scope | P50 (ms) | P95 (ms) | Mean (ms) | Min–Max (ms) | Notes |');
@@ -2157,7 +2230,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     lines.push('## B4 — Multi-Step Interaction E2E Latency (`/spa`)');
     lines.push('');
     lines.push(
-      'Measures warm-page interaction latency for a 2-step user workflow (`fill "Filter hands" = "eco"` -> `click "Increment Counter"` -> observe updated state) with both the counter (0 to 1) and visible rows (8 to 4) checked every round.',
+      'Measures warm-page interaction latency for a 2-step user workflow (`fill "Filter hands" = "eco"` -> `click "Increment Counter"` -> observe updated state) with the filter value, counter (0 to 1) and visible rows (8 to 4) checked every round.',
     );
     lines.push('');
     lines.push('| Contender | Flow | RTTs | Both changes verified | P50 (ms) | P95 (ms) | Mean (ms) | Notes |');
@@ -2186,10 +2259,14 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     for (const r of report.b5MemoryFootprint) {
       const fmtMem = (pt: MemoryPoint | null): string =>
         pt ? `${formatNum(pt.rssMb, 1)} MiB (${pt.processCount})` : 'N/A';
+      const storage = r.storageAtLoad;
+      const evidence = storage
+        ? ` Fresh at load on ${storage.filter(v => v.cookie === 'fresh').length}/5 pages for the cookie and ${storage.filter(v => v.localStorage === 'fresh').length}/5 for localStorage.`
+        : '';
       const rec =
         r.hibernationReclaimedPct !== null ? `${formatNum(r.hibernationReclaimedPct, 1)}%` : 'N/A';
       lines.push(
-        `| ${r.contender} | ${fmtMem(r.oneSession)} | ${fmtMem(r.fiveSessions)} | ${fmtMem(r.postHibernateFive)} | ${rec} | ${r.note} |`,
+        `| ${r.contender} | ${fmtMem(r.oneSession)} | ${fmtMem(r.fiveSessions)} | ${fmtMem(r.postHibernateFive)} | ${rec} | ${r.note}${evidence} |`,
       );
     }
     lines.push('');
@@ -2213,7 +2290,7 @@ async function main(): Promise<void> {
   const bins = discoverBinaries(repoRoot);
   chromeExecutable = bins.chromePath ?? undefined;
 
-  const server = startFixtureServer();
+  const server = startFixtureServer({ enableB5StorageProbe: cfg.suites.has('B5') });
   process.stderr.write(`[h2h] Fixture server listening at ${server.url}\n`);
   process.stderr.write(`[h2h] Suites: ${[...cfg.suites].join(', ')} (warmup=${cfg.warmup}, rounds=${cfg.rounds}, blocks=${cfg.blocks})\n`);
 
