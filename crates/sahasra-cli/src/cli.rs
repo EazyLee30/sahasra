@@ -721,10 +721,13 @@ pub enum ActSubcommand {
         timeout_ms: u64,
     },
 
-    /// Wait until a DOM element matching a CSS selector exists.
+    /// Wait until a CSS selector reaches the requested state.
     WaitSelector {
         /// CSS selector to wait for.
         selector: String,
+        /// Required state (attached, detached, visible or hidden).
+        #[arg(long, default_value = "attached")]
+        state: sahasra_core::SelectorState,
         /// Maximum wait duration in milliseconds.
         #[arg(long, default_value_t = 5_000, value_name = "MS")]
         timeout_ms: u64,
@@ -794,9 +797,11 @@ impl From<ActSubcommand> for ActKind {
             },
             ActSubcommand::WaitSelector {
                 selector,
+                state,
                 timeout_ms,
             } => Self::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             },
             ActSubcommand::Upload { handle, files } => Self::Upload { handle, files },
@@ -2662,7 +2667,24 @@ mod tests {
             (
                 &["sahasra", "act", "h1", "wait-selector", "form.checkout"],
                 ActKind::WaitForSelector {
+                    state: sahasra_core::SelectorState::Attached,
                     selector: "form.checkout".to_owned(),
+                    timeout_ms: 5_000,
+                },
+            ),
+            (
+                &[
+                    "sahasra",
+                    "act",
+                    "h1",
+                    "wait-selector",
+                    "#spinner",
+                    "--state",
+                    "hidden",
+                ],
+                ActKind::WaitForSelector {
+                    state: sahasra_core::SelectorState::Hidden,
+                    selector: "#spinner".to_owned(),
                     timeout_ms: 5_000,
                 },
             ),

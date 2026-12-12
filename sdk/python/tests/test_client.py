@@ -4832,6 +4832,13 @@ class TestWaveLDevToolsAndRichActionsSyncAsync(unittest.IsolatedAsyncioTestCase)
             },
         )
 
+        self.assertEqual(
+            act_wait_for_selector("#loading", 900, state="hidden"),
+            {"kind": "wait_for_selector", "selector": "#loading", "timeout_ms": 900, "state": "hidden"},
+        )
+        with self.assertRaises(ValueError):
+            act_wait_for_selector("#loading", state="gone")
+
         # Console / Network / Screenshot DTO roundtrips
         console_resp = ConsoleLogResponse.from_dict(
             {

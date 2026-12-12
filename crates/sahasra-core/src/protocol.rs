@@ -205,6 +205,42 @@ pub struct SnapshotResponse {
     pub text: String,
 }
 
+/// Completion condition for a selector wait. The default preserves the original wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorState {
+    /// At least one matching element exists, regardless of visibility.
+    #[default]
+    Attached,
+    /// No matching element exists.
+    Detached,
+    /// At least one matching element has a visible, nonempty layout box.
+    Visible,
+    /// No match has a visible, nonempty layout box. This includes absence.
+    Hidden,
+}
+
+impl SelectorState {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if takes &T
+    fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached)
+    }
+}
+
+impl std::str::FromStr for SelectorState {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "attached" => Ok(Self::Attached),
+            "detached" => Ok(Self::Detached),
+            "visible" => Ok(Self::Visible),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err("selector state must be attached, detached, visible or hidden"),
+        }
+    }
+}
+
 /// Atomic browser action step used in `hand_act`, `hand_batch`, and Swarm manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -287,9 +323,11 @@ pub enum ActKind {
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
-    /// Waits until a DOM element matching CSS `selector` exists.
+    /// Waits for a CSS selector to reach the requested state.
     WaitForSelector {
         selector: String,
+        #[serde(default, skip_serializing_if = "SelectorState::is_attached")]
+        state: SelectorState,
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
@@ -586,6 +624,29 @@ pub enum DaemonEvent {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_state_preserves_legacy_requests_and_rejects_unknown_states() {
+        let old = serde_json::json!({"kind":"wait_for_selector","selector":"#ok","timeout_ms":250});
+        let action: ActKind = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            action,
+            ActKind::WaitForSelector {
+                state: SelectorState::Attached,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(action).unwrap(), old);
+        for state in ["visible", "detached", "hidden"] {
+            let mut request = old.clone();
+            request["state"] = serde_json::json!(state);
+            let action: ActKind = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), request);
+        }
+        let mut invalid = old;
+        invalid["state"] = serde_json::json!("gone");
+        assert!(serde_json::from_value::<ActKind>(invalid).is_err());
+    }
 
     #[test]
     fn api_envelope_ok_and_err_roundtrip() {

@@ -1753,6 +1753,7 @@ async fn rest_new_act_kinds_execution_and_validation() -> TestResult {
                 timeout_ms: 5_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: "#checkout-ready".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -1795,6 +1796,7 @@ async fn rest_new_act_kinds_execution_and_validation() -> TestResult {
             timeout_ms: 1_000,
         },
         ActKind::WaitForSelector {
+            state: sahasra_core::SelectorState::Attached,
             selector: "\n\t".to_owned(),
             timeout_ms: 1_000,
         },

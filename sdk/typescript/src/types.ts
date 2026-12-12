@@ -388,6 +388,8 @@ export type ActKind =
   | {
       kind: 'wait_for_selector';
       selector: string;
+      /** Defaults to attached. Hidden also succeeds if there are no matches. */
+      state?: 'attached' | 'detached' | 'visible' | 'hidden';
       timeout_ms?: number;
     }
   | {

@@ -242,7 +242,14 @@ impl MockDriverState {
                     )));
                 }
             }
-            ActKind::WaitForSelector { selector, .. } => {
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => {
+                if *state != sahasra_core::SelectorState::Attached {
+                    return Err(SahasraError::ProtocolError(
+                        "the mock driver only supports attached selector waits".to_owned(),
+                    ));
+                }
                 if !mock_selector_matches_nodes(&self.current_nodes, selector) {
                     return Err(SahasraError::ProtocolError(format!(
                         "mock WaitForSelector condition unmet for `{selector}`"

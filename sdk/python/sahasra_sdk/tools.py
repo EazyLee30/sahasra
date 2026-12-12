@@ -20,7 +20,7 @@ import math
 from typing import TYPE_CHECKING, Any, Optional, Union
 
 from .errors import SahasraApiError
-from .types import _normalize_protocol_pipeline
+from .types import _SELECTOR_STATES, _normalize_protocol_pipeline
 
 if TYPE_CHECKING:
     from .async_client import AsyncSahasraClient
@@ -347,6 +347,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "selector": {
                     "type": "string",
                     "description": "CSS selector for wait_for_selector",
+                },
+                "state": {
+                    "type": "string",
+                    "enum": list(_SELECTOR_STATES),
+                    "description": "Selector state to wait for (default attached)",
                 },
                 "timeout_ms": {
                     "type": "integer",
@@ -1671,6 +1676,11 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "kind": "wait_for_selector",
             "selector": _require_str(step, "selector"),
         }
+        if "state" in step:
+            state = _require_str(step, "state")
+            if state not in _SELECTOR_STATES:
+                raise _invalid_config("selector state must be attached, detached, visible or hidden")
+            out["state"] = state
         timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms

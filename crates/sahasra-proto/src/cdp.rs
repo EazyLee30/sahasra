@@ -2857,11 +2857,16 @@ impl ChromiumCdpDriver {
         }
     }
 
-    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+    async fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+        timeout_ms: u64,
+    ) -> SahasraResult<()> {
         let encoded_sel = serde_json::to_string(selector).map_err(|err| {
             SahasraError::ProtocolError(format!("failed to serialize CSS selector: {err}"))
         })?;
-        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let expr = selector_wait_expression(&encoded_sel, state);
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -2883,7 +2888,7 @@ impl ChromiumCdpDriver {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(SahasraError::ProtocolError(format!(
-                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}` to be {state:?}",
                     timeout.as_millis()
                 )));
             }
@@ -3213,9 +3218,11 @@ impl ChromiumCdpDriver {
             }
             ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             } => {
-                self.wait_for_selector(selector, *timeout_ms).await?;
+                self.wait_for_selector(selector, *state, *timeout_ms)
+                    .await?;
             }
             ActKind::Upload { handle, files } => {
                 let canonical_paths = validate_and_canonicalize_upload_files(files)?;
@@ -4348,6 +4355,31 @@ fn is_cdp_method_unsupported_err(err: &SahasraError) -> bool {
         || lower.contains("method not found")
         || lower.contains("wasn't found")
         || lower.contains("unknown method")
+}
+
+/// The selector is a JSON string literal. Keep the default predicate unchanged for CDP peers.
+pub(crate) fn selector_wait_expression(
+    encoded: &str,
+    state: sahasra_core::SelectorState,
+) -> String {
+    use sahasra_core::SelectorState;
+    match state {
+        SelectorState::Attached => format!("Boolean(document.querySelector({encoded}))"),
+        SelectorState::Detached => format!("!document.querySelector({encoded})"),
+        SelectorState::Visible | SelectorState::Hidden => {
+            // Check every match: a hidden template often precedes the rendered element.
+            let negate = if state == SelectorState::Hidden {
+                "!"
+            } else {
+                ""
+            };
+            format!(
+                "{negate}Array.from(document.querySelectorAll({encoded})).some(el => \
+                 getComputedStyle(el).visibility === 'visible' && \
+                 Array.from(el.getClientRects()).some(r => r.width > 0 && r.height > 0))"
+            )
+        }
+    }
 }
 
 pub(crate) fn is_cdp_selector_syntax_error(err: &SahasraError) -> bool {

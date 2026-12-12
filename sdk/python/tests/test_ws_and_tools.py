@@ -1038,6 +1038,14 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             normalize_action_step({"action": "wait-selector", "selector": "#main", "timeout_ms": 1500}),
             {"kind": "wait_for_selector", "selector": "#main", "timeout_ms": 1500},
         )
+        for state in ("attached", "detached", "visible", "hidden"):
+            self.assertEqual(
+                normalize_action_step({"action": "wait_for_selector", "selector": ".x", "state": state}),
+                {"kind": "wait_for_selector", "selector": ".x", "state": state},
+            )
+        for invalid_state in (None, False, "", "gone"):
+            with self.assertRaises(SahasraApiError):
+                normalize_action_step({"action": "wait-selector", "selector": ".x", "state": invalid_state})
         self.assertEqual(
             normalize_action_step({"action": "upload", "ref": "@h1:e7", "files": ["/tmp/a.pdf", "/tmp/b.png"]}),
             {"kind": "upload", "handle": "@h1:e7", "files": ["/tmp/a.pdf", "/tmp/b.png"]},

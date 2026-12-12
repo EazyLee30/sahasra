@@ -1124,8 +1124,10 @@ fn expand_action_tokens(
         },
         ActKind::WaitForSelector {
             selector,
+            state,
             timeout_ms,
         } => ActKind::WaitForSelector {
+            state: *state,
             selector: expand_upstream_tokens(selector, upstream),
             timeout_ms: *timeout_ms,
         },

@@ -1938,6 +1938,10 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     );
 
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
+    assert_eq!(
+        act_props["state"]["enum"],
+        json!(["attached", "detached", "visible", "hidden"])
+    );
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
         "fill",
@@ -2203,6 +2207,7 @@ async fn cli_scoped_snapshot_and_rich_act_subcommands_e2e() {
                 timeout_ms: 3_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: ".receipt".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -2468,6 +2473,40 @@ fn build_hand_inspect_mcp_frames() -> Vec<Value> {
     ]
 }
 
+#[tokio::test]
+async fn mcp_selector_wait_rejects_invalid_states_before_dispatch() {
+    let server = MockUdsServer::start("mcpselstate");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "wait-state", "default");
+    let bad = [json!(null), json!(false), json!(""), json!("gone")];
+    let frames: Vec<_> = bad.iter().map(|state| mcp_call(1, "hand_act", &json!({
+        "hand_id": "h1", "action": "wait_for_selector", "selector": ".ready", "state": state
+    }))).collect();
+    let resps = run_mcp_session(&frames, McpConfig::default(), &server.client()).await;
+    assert_eq!(resps.len(), bad.len());
+    for resp in &resps {
+        assert_eq!(resp["result"]["isError"], true, "{resp}");
+        assert!(
+            resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("state")
+        );
+    }
+    assert!(
+        !server
+            .state
+            .lock()
+            .await
+            .requests
+            .iter()
+            .any(|req| req.target.ends_with("/act"))
+    );
+}
+
 fn build_rich_act_mcp_frames() -> Vec<Value> {
     vec![
         mcp_call(
@@ -2516,7 +2555,7 @@ fn build_rich_act_mcp_frames() -> Vec<Value> {
                     { "action": "scroll", "ref": "@h1:e5", "dx": -20, "dy": 300 },
                     { "action": "wait_text", "text": "Spinner", "absent": true },
                     { "action": "wait_url", "url": "/checkout" },
-                    { "action": "wait_selector", "selector": "#pay-btn", "timeout_ms": 2000 }
+                    { "action": "wait_selector", "selector": "#pay-btn", "state": "visible", "timeout_ms": 2000 }
                 ]
             }),
         ),
@@ -2663,6 +2702,7 @@ async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() 
                 timeout_ms: 6_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: ".ready".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -2700,6 +2740,7 @@ async fn mcp_hand_act_and_batch_parse_all_six_new_actions_and_scoped_snapshot() 
                 timeout_ms: 5_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Visible,
                 selector: "#pay-btn".to_owned(),
                 timeout_ms: 2_000,
             },
