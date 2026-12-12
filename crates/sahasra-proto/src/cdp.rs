@@ -144,34 +144,43 @@ const IFRAME_ELEMENT_CENTER_JS: &str = r"function(scrollIntoView) {
   }
   return { x, y };
 }";
-pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
+pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
   if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
     return { ok: false, error: 'target element is not a <select> control' };
   }
-  const t = String(target);
-  const tTrim = t.trim();
-  const tLower = tTrim.toLowerCase();
-  const opts = Array.from(this.options || []);
-  let matched = opts.find((opt) => opt.value === t || (opt.textContent || '').trim() === tTrim);
+  const blocked = reason => ({ ok: false, blocked: reason });
+  const disabled = el => el.disabled || el.matches?.(':disabled') ||
+    el.closest?.('[inert], [aria-disabled="true" i], optgroup[disabled]');
+  if (this.isConnected === false) return { ok: false, error: 'STALE_ELEMENT_REF: detached select' };
+  if (disabled(this) || this.matches?.('[aria-readonly="true" i]'))
+    return blocked('select is disabled, inert or read-only');
+  if (requireLayout && (!this.getClientRects().length ||
+      this.ownerDocument.defaultView.getComputedStyle(this).visibility !== 'visible'))
+    return blocked('select is not visible');
+
+  const text = String(target);
+  const trimmed = text.trim();
+  const lower = trimmed.toLowerCase();
+  const label = opt => (opt.label || opt.textContent || '').trim();
+  const options = Array.from(this.options || []);
+  const match = opts => opts.find(opt => opt.value === text)
+    || opts.find(opt => label(opt) === trimmed)
+    || opts.find(opt => String(opt.value || '').trim().toLowerCase() === lower
+      || label(opt).toLowerCase() === lower);
+  const matched = match(options.filter(opt => !disabled(opt)));
   if (!matched) {
-    matched = opts.find((opt) =>
-      String(opt.value || '').trim().toLowerCase() === tLower
-        || (opt.textContent || '').trim().toLowerCase() === tLower
-    );
+    if (match(options)) return blocked('matching option is disabled or inert');
+    return { ok: false, error: 'no <option> matched "' + text + '" among ' + options.length + ' options' };
   }
-  if (!matched) {
-    return {
-      ok: false,
-      error: 'no <option> matched "' + t + '" among ' + opts.length + ' options'
-    };
-  }
-  this.value = matched.value;
-  matched.selected = true;
+
+  // Selecting by value can activate an earlier, disabled duplicate.
+  this.selectedIndex = options.indexOf(matched);
+  if (!matched.selected)
+    return { ok: false, error: 'failed to select the matched option' };
   this.dispatchEvent(new Event('input', { bubbles: true }));
   this.dispatchEvent(new Event('change', { bubbles: true }));
   return { ok: true, value: this.value };
 }"#;
-
 // Prepare or inspect the resolved DOM object. CDP input performs the edits so
 // Chromium and page listeners see native events.
 const FORM_ACTION_JS: &str = r#"function(action, arg) {
@@ -2503,11 +2512,20 @@ impl ChromiumCdpDriver {
                 json!({
                     "objectId": object_id,
                     "functionDeclaration": SELECT_OPTION_JS,
-                    "arguments": [{ "value": value }],
+                    "arguments": [{ "value": value }, { "value": true }],
                     "returnByValue": true,
                 }),
             )
-            .await?;
+            .await;
+        let _ = self
+            .client
+            .call_in_session(
+                session_id.as_deref(),
+                "Runtime.releaseObject",
+                json!({ "objectId": object_id }),
+            )
+            .await;
+        let call_res = call_res?;
 
         if let Some(exc) = call_res.get("exceptionDetails").filter(|v| !v.is_null()) {
             let msg = extract_eval_exception_message(exc);
@@ -2521,6 +2539,9 @@ impl ChromiumCdpDriver {
             .get("result")
             .and_then(|r| r.get("value"))
             .unwrap_or(&Value::Null);
+        if let Some(reason) = outcome["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         if outcome.get("ok").and_then(Value::as_bool) != Some(true) {
             let reason = outcome
                 .get("error")

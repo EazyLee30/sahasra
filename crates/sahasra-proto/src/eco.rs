@@ -2356,6 +2356,9 @@ fn build_js_scroll_script(
 
 fn check_js_action_outcome(result: &Value, action: &str, target: &str) -> SahasraResult<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        if let Some(reason) = result["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         let reason = result
             .get("error")
             .and_then(Value::as_str)

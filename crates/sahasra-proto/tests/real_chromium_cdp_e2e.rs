@@ -35,6 +35,8 @@ use tokio::task::JoinHandle;
 
 #[path = "real_chromium_cdp_e2e/drag.rs"]
 mod drag;
+#[path = "real_chromium_cdp_e2e/select.rs"]
+mod select;
 
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
@@ -1620,6 +1622,7 @@ async fn real_chromium_native_form_actions() -> TestResult {
     verify_blocked_form_pointer_targets(&driver, &hand, &snapshot).await?;
     verify_invalid_form_targets(&driver, &hand, &snapshot).await?;
     verify_form_input_types_and_frame(&driver, &hand).await?;
+    select::verify_option_targeting(&driver, &hand).await?;
     driver.close().await?;
     Ok(())
 }
