@@ -341,6 +341,14 @@ impl SnapshotEngine {
         }
     }
 
+    /// Drops element handles and diff baselines when switching page targets.
+    pub(crate) fn invalidate_for_target_change(&mut self) {
+        for state in self.hands.values_mut() {
+            state.invalidate();
+            state.history.clear();
+        }
+    }
+
     /// Prunes `raw_nodes`, assigns stable `@<hand_id>:e<seq>` handles, updates per-hand
     /// revision state, and renders either a full compact snapshot or an incremental Delta Diff.
     pub fn capture(

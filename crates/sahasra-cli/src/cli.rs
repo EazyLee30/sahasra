@@ -277,6 +277,12 @@ pub enum HandCommand {
     /// List managed Hands with optional state and Enclave filters.
     List(HandListArgs),
 
+    /// List, select, open, or close page tabs within a Chromium Hand.
+    Tabs {
+        #[command(subcommand)]
+        command: HandTabsCommand,
+    },
+
     /// Inspect full metadata and runtime metrics for a single Hand.
     Inspect {
         /// Hand ID (e.g. `h1`) or unique Hand name.
@@ -313,6 +319,8 @@ pub enum HandCommand {
     /// Export the current page of a Hand to PDF.
     Pdf(HandPdfArgs),
 }
+
+pub use crate::tabs::HandTabsCommand;
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]

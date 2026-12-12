@@ -1289,6 +1289,15 @@ impl ChromiumCdpDriver {
         self.oopif_frame_indices.lock().await.clear();
     }
 
+    /// Continues the Hand's handle and revision sequences on a fresh page driver.
+    /// The caller must serialize page operations and retire `previous` after this call.
+    pub async fn inherit_snapshot_sequence(&self, previous: &Self) {
+        let mut destination = self.snapshots.lock().await;
+        let mut snapshots = std::mem::take(&mut *previous.snapshots.lock().await);
+        snapshots.invalidate_for_target_change();
+        *destination = snapshots;
+    }
+
     async fn enable_core_domains(&self) {
         let (page, dom, accessibility, runtime, network) = tokio::join!(
             self.client.call("Page.enable", json!({})),

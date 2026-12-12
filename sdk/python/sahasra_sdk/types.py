@@ -784,6 +784,50 @@ class HandSummary:
 
 
 @dataclass
+class BrowserTab:
+    tab_id: str
+    url: str
+    title: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserTab:
+        m = _require_mapping(data, cls.__name__)
+        return cls(tab_id=m["tab_id"], url=m["url"], title=m["title"])
+
+
+@dataclass
+class HandTabs:
+    hand_id: HandId
+    active_tab_id: Optional[str]
+    tabs: list[BrowserTab]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HandTabs:
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=m["hand_id"],
+            active_tab_id=m.get("active_tab_id"),
+            tabs=[BrowserTab.from_dict(tab) for tab in m["tabs"]],
+        )
+
+
+class SelectOrCloseTab(TypedDict):
+    action: Literal["select", "close"]
+    tab_id: str
+
+
+class _OpenTabOptions(TypedDict, total=False):
+    url: str
+
+
+class OpenTab(_OpenTabOptions):
+    action: Literal["open"]
+
+
+TabRequest = Union[SelectOrCloseTab, OpenTab]
+
+
+@dataclass
 class CreateHandRequest:
     """Request DTO for ``POST /v1/hands``."""
 

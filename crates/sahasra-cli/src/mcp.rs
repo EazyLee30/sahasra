@@ -972,6 +972,8 @@ async fn call_hand_snapshot(
     Ok(out)
 }
 
+mod tabs;
+
 async fn call_hand_inspect(
     args: &Value,
     config: &McpConfig,
@@ -996,9 +998,10 @@ async fn call_hand_inspect(
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
         "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
         "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
+        "tabs" => tabs::list(hand_id, config, client).await,
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, or `pdf`"
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, or `tabs`"
             ),
             Some(hand_id),
         )),
@@ -1199,6 +1202,12 @@ async fn call_hand_act(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    if args["action"]
+        .as_str()
+        .is_some_and(|action| action.trim().eq_ignore_ascii_case("tab"))
+    {
+        return tabs::change(hand_id, args, config, client).await;
+    }
     let act_kind = parse_mcp_action(args, Some(hand_id))?;
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
     let include_text =
@@ -3220,7 +3229,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf",
+        "description": "Inspect console/net/img/pdf/tabs",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3231,7 +3240,7 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
+                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf", "tabs"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -3742,7 +3751,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Act on Hand",
+        "description": "Act on Hand. For tab, value=open/select/close with url or ref.",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3770,7 +3779,8 @@ fn hand_act_tool_definition() -> Value {
                         "wait_for_url",
                         "wait_for_selector",
                         "eval",
-                        "navigate"
+                        "navigate",
+                        "tab"
                     ]
                 },
                 "ref": { "type": "string" },
