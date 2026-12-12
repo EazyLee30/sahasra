@@ -6,6 +6,8 @@
  */
 
 import {
+  B5_STATIC_FILTERED_SPA_PATH,
+  B5_STATIC_FILTERED_SPA_TITLE,
   FIXTURE_PAGES,
   getFixturePage,
   renderCheckoutStepHtml,
@@ -203,6 +205,10 @@ export function startFixtureServer(
             ? renderSpaStateHtml(state)
             : getFixturePage('interactive-spa').html;
         return htmlResponse(html);
+      }
+
+      if (pathname === B5_STATIC_FILTERED_SPA_PATH && (method === 'GET' || method === 'HEAD')) {
+        return htmlResponse(renderSpaStateHtml('filtered', B5_STATIC_FILTERED_SPA_TITLE));
       }
 
       if (pathname === '/checkout' && (method === 'GET' || method === 'HEAD')) {

@@ -1,0 +1,104 @@
+import { B5_STATIC_FILTERED_SPA_PATH, B5_STATIC_FILTERED_SPA_TITLE } from '../fixtures/pages.ts';
+import { extractToolText, type McpToolCallResult, type McpToolDef } from './mcp_client.ts';
+import { verifyPage } from './validation.ts';
+
+const unfilteredIds = [1, 2, 3, 4, 5, 6, 7, 8];
+const filteredIds = [3, 7];
+
+export function verifyB5Fixture(text: string, url: string): void {
+  const page = new URL(url);
+  const isStaticFiltered = page.pathname === B5_STATIC_FILTERED_SPA_PATH;
+  if (!isStaticFiltered) verifyPage(text, url);
+  if (page.pathname !== '/spa' && !isStaticFiltered) return;
+
+  const filtered = isStaticFiltered || page.searchParams.get('state') === 'filtered';
+  const expectedIds = filtered ? filteredIds : unfilteredIds;
+  const observedIds = [...new Set(Array.from(text.matchAll(/\bObserve hand-(\d+)\b/g),
+    (match) => Number(match[1])))].sort((a, b) => a - b);
+  const stateMarker = isStaticFiltered ? B5_STATIC_FILTERED_SPA_TITLE
+    : filtered ? 'Showing 2 of 8 hands (filtered)' : 'Showing 8 of 8 hands';
+  if (!text.includes(stateMarker) || observedIds.join(',') !== expectedIds.join(',')) {
+    throw new Error(`Unexpected B5 fixture state at ${page.pathname}${page.search}: expected "${stateMarker}" and rows ${expectedIds.join(', ')}`);
+  }
+}
+
+interface PageEntry {
+  id: number;
+  url: string;
+  isolatedContext?: string;
+  crashed?: boolean;
+}
+
+export function playwrightB5Pages(response: McpToolCallResult): PageEntry[] {
+  return Array.from(extractToolText(response).matchAll(
+    /^- (\d+):(?: \(current\))? \[[^\r\n]*\]\(([^\s)]+)\)([^\r\n]*)$/gm,
+  ), ([, id, url = '', suffix = '']) => ({
+    id: Number(id),
+    url,
+    crashed: suffix.includes('[crashed]'),
+    isolatedContext: /\[isolatedContext: ([^\]]+)\]/.exec(suffix)?.[1],
+  }));
+}
+
+export function devtoolsB5Pages(response: McpToolCallResult): PageEntry[] {
+  const structured = response.structuredContent as { pages?: PageEntry[] } | undefined;
+  if (Array.isArray(structured?.pages)) return structured.pages;
+  return Array.from(extractToolText(response).matchAll(
+    /^(\d+): (?:[^\r\n]* \((https?:\/\/[^\s)]+)\)|(https?:\/\/\S+))([^\r\n]*)$/gm,
+  ), ([, id, titleUrl, bareUrl, suffix = '']) => ({
+    id: Number(id),
+    url: titleUrl ?? bareUrl ?? '',
+    isolatedContext: /\bisolatedContext=([^\s]+)/.exec(suffix)?.[1],
+  }));
+}
+
+export function matchB5Pages(pages: readonly PageEntry[], expectedUrls: readonly string[]): PageEntry[] {
+  const matched = expectedUrls.map(url => {
+    const entries = pages.filter(page => page.url === url);
+    const page = entries[0];
+    if (entries.length !== 1 || !page || !Number.isSafeInteger(page.id) || page.id < 0 || page.crashed) {
+      throw new Error(`Expected one live B5 page for ${url}`);
+    }
+    return page;
+  });
+  if (new Set(matched.map(page => page.id)).size !== expectedUrls.length) {
+    throw new Error('Expected distinct B5 page IDs');
+  }
+  return matched;
+}
+
+export function b5ContextNote(pages: readonly PageEntry[], requested: boolean): string {
+  if (!requested) return 'Per-page isolation was unavailable in the tool schema';
+  const named = pages.flatMap(page => page.isolatedContext ? [page.isolatedContext] : []);
+  const distinct = new Set(named).size;
+  return `Isolated contexts requested. The tool reported ${distinct} distinct context ${distinct === 1 ? 'name' : 'names'} across ${named.length} of ${pages.length} pages`;
+}
+
+export function b5ToolProperty(tool: McpToolDef | undefined, property: string): unknown {
+  const fields = tool?.inputSchema?.properties;
+  return fields && typeof fields === 'object' ? (fields as Record<string, unknown>)[property] : undefined;
+}
+
+export interface B5Hand {
+  hand_id: string;
+  url?: string;
+  state?: string;
+  pid?: number | null;
+}
+
+export function verifyB5Hands(
+  hands: readonly B5Hand[], ids: readonly string[], urls: readonly string[], state = 'running',
+): B5Hand[] {
+  if (ids.length !== urls.length || hands.length !== ids.length || new Set(ids).size !== ids.length ||
+      new Set(hands.map(hand => hand.hand_id)).size !== hands.length) {
+    throw new Error(`Expected ${urls.length} distinct B5 Hands`);
+  }
+  return ids.map((id, index) => {
+    const hand = hands.find(item => item.hand_id === id);
+    if (!id || !hand || hand.state?.toLowerCase() !== state ||
+        (state === 'running' && hand.url !== urls[index])) {
+      throw new Error(`Expected B5 Hand ${id} to be ${state} at ${urls[index]}`);
+    }
+    return hand;
+  });
+}

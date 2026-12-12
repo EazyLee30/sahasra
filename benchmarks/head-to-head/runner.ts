@@ -16,6 +16,7 @@ import { arch, cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import { startFixtureServer } from '../fixtures/server.ts';
+import { B5_STATIC_FILTERED_SPA_PATH } from '../fixtures/pages.ts';
 import {
   OFFLINE_TOKENIZER_LABEL,
   type StatisticalSummary,
@@ -35,6 +36,10 @@ import {
 import {
   countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage,
 } from './validation.ts';
+import {
+  b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
+  playwrightB5Pages, verifyB5Fixture, verifyB5Hands, type B5Hand,
+} from './b5-validation.ts';
 
 let viewport = '1280x720';
 let chromeExecutable: string | undefined;
@@ -1757,6 +1762,99 @@ async function runB4InteractionLatency(
   return rows;
 }
 
+async function measureB5Sahasra(
+  bins: DiscoveredBinaries, engine: 'full' | 'eco', urls: readonly string[],
+): Promise<B5Row> {
+  const daemon = await SahasraTestDaemon.start(bins);
+  const mcp = daemon.spawnMcp();
+  try {
+    await mcp.initialize();
+    const eco = engine === 'eco' ? await ecoSelection(mcp) : null;
+    const roots = [daemon.pid, mcp.pid];
+    const list = async (): Promise<B5Hand[]> => {
+      const result = parseJsonObject(extractToolText(await mcp.callTool('hand_list', {})));
+      if (!Array.isArray(result.hands)) throw new Error('Missing B5 Hand inventory');
+      return result.hands as B5Hand[];
+    };
+
+    const ids: string[] = [];
+    const create = async (url: string) => {
+      const created = parseJsonObject(extractToolText(await mcp.callTool('hand_create', {
+        name: `b5-${engine}-${ids.length + 1}`,
+        ...(eco?.args ?? { engine }),
+        url,
+      })));
+      eco?.verify(created);
+      if (typeof created.hand_id !== 'string' || !created.hand_id || ids.includes(created.hand_id)) {
+        throw new Error('Missing or repeated B5 Hand ID');
+      }
+      ids.push(created.hand_id);
+    };
+    const verifyLive = async (expectedUrls: readonly string[]) => {
+      for (const [index, url] of expectedUrls.entries()) {
+        const handId = ids[index];
+        const snapshot = parseJsonObject(extractToolText(await mcp.callTool('hand_snapshot', {
+          hand_id: handId, include_text: true,
+        })));
+        if (snapshot.hand_id !== handId || snapshot.url !== url) {
+          throw new Error(`Unexpected B5 snapshot identity for ${handId} at ${url}`);
+        }
+        verifyB5Fixture(extractSahasraSnapshotText(snapshot), url);
+      }
+      return verifyB5Hands(await list(), ids, expectedUrls);
+    };
+
+    await create(urls[0]!);
+    await Bun.sleep(engine === 'full' ? 600 : 300);
+    const one = await verifyLive(urls.slice(0, 1));
+    if (!eco) {
+      const pid = one[0]?.pid;
+      if (typeof pid !== 'number' || !collectDescendantPids(daemon.pid).includes(pid)) {
+        throw new Error('Unverified Full Hand browser host PID at the one-session sample');
+      }
+    }
+    const mem1 = measureProcessTreeRssMb(roots);
+
+    for (const url of urls.slice(1)) await create(url);
+    await Bun.sleep(engine === 'full' ? 800 : 300);
+    const live = await verifyLive(urls);
+    const hostCount = eco ? undefined
+      : countHandHosts(ids, live.map(hand => hand.pid), collectDescendantPids(daemon.pid));
+    const mem5 = measureProcessTreeRssMb(roots);
+
+    for (const handId of ids) await mcp.callTool('hand_hibernate', { hand_id: handId, reason: 'bench-b5' });
+    await Bun.sleep(engine === 'full' ? 900 : 300);
+    verifyB5Hands(await list(), ids, urls, 'hibernated');
+    const memHib = measureProcessTreeRssMb(roots);
+    const reclaimedPct = mem5.totalRssMb > 0
+      ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
+      : 0;
+
+    for (const handId of ids) await mcp.callTool('hand_close', { hand_id: handId });
+
+    return {
+      contender: eco ? `Sahasra \`eco\` (${eco.label})` : 'Sahasra `full` (Chromium Hands)',
+      status: 'OK',
+      oneSession: {
+        rssMb: mem1.totalRssMb, processCount: mem1.processCount,
+        ...(eco ? {} : { browserHostCount: 1 }),
+      },
+      fiveSessions: {
+        rssMb: mem5.totalRssMb, processCount: mem5.processCount,
+        ...(hostCount === undefined ? {} : { browserHostCount: hostCount }),
+      },
+      postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
+      hibernationReclaimedPct: reclaimedPct,
+      note: eco
+        ? 'Five distinct live Hands verified. The fifth fixture serves the same filtered fleet HTML at a dedicated path.'
+        : `Five distinct live Hands verified on ${hostCount} daemon-owned Chromium host(s). All five reported hibernated before the final RSS sample.`,
+    };
+  } finally {
+    await mcp.close();
+    await daemon.stop();
+  }
+}
+
 async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): Promise<B5Row[]> {
   const rows: B5Row[] = [];
   const fiveUrls = [
@@ -1767,143 +1865,16 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     `${baseUrl}/spa?state=filtered`,
   ];
 
-  // 1. Sahasra Full (1 Hand -> 5 concurrent Hands -> all 5 hibernated)
   if (bins.sahasraCli && bins.sahasraDaemon && bins.chromePath) {
-    const daemon = await SahasraTestDaemon.start(bins);
-    const mcp = daemon.spawnMcp();
-    try {
-      await mcp.initialize();
-      const handIds: string[] = [];
-      const browserHosts: unknown[] = [];
-      const first = parseJsonObject(
-        extractToolText(
-          await mcp.callTool('hand_create', {
-            name: 'b5-full-1',
-            engine: 'full',
-            url: fiveUrls[0],
-          }),
-        ),
-      );
-      browserHosts.push(first.pid);
-      handIds.push(String(first.hand_id ?? ''));
-      verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: handIds[0] })), fiveUrls[0]!);
-      await Bun.sleep(600);
-      const mem1 = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-
-      for (let i = 1; i < fiveUrls.length; i += 1) {
-        const created = parseJsonObject(
-          extractToolText(
-            await mcp.callTool('hand_create', {
-              name: `b5-full-${i + 1}`,
-              engine: 'full',
-              url: fiveUrls[i],
-            }),
-          ),
-        );
-        browserHosts.push(created.pid);
-        const hid = String(created.hand_id ?? '');
-        handIds.push(hid);
-        verifyPage(extractToolText(await mcp.callTool('hand_snapshot', { hand_id: hid })), fiveUrls[i]!);
-      }
-      await Bun.sleep(800);
-      const hostCount = countHandHosts(handIds, browserHosts, collectDescendantPids(daemon.pid));
-      const mem5 = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-
-      for (const hid of handIds) {
-        await mcp.callTool('hand_hibernate', { hand_id: hid, reason: 'bench-b5' });
-      }
-      await Bun.sleep(900);
-      const memHib = measureProcessTreeRssMb([daemon.pid, mcp.pid]);
-      const reclaimedPct =
-        mem5.totalRssMb > 0
-          ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
-          : 0;
-
-      for (const hid of handIds) {
-        await mcp.callTool('hand_close', { hand_id: hid });
-      }
-
-      rows.push({
-        contender: 'Sahasra `full` (Chromium Hands)',
-        status: 'OK',
-        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount, browserHostCount: 1 },
-        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount, browserHostCount: hostCount },
-        postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
-        hibernationReclaimedPct: reclaimedPct,
-        note: `The daemon reported ${hostCount} distinct browser ${hostCount === 1 ? 'PID' : 'PIDs'} for five Hands. All were in its process tree. RSS was sampled again after hibernating all five.`,
-      });
-    } finally {
-      await mcp.close();
-      await daemon.stop();
-    }
-
-    // 2. Sahasra Eco (1 Hand -> 5 concurrent Hands -> all 5 hibernated)
-    const ecoDaemon = await SahasraTestDaemon.start(bins);
-    const ecoMcp = ecoDaemon.spawnMcp();
-    try {
-      await ecoMcp.initialize();
-      const handIds: string[] = [];
-      const first = parseJsonObject(
-        extractToolText(
-          await ecoMcp.callTool('hand_create', {
-            name: 'b5-eco-1',
-            engine: 'eco',
-            url: fiveUrls[0],
-          }),
-        ),
-      );
-      handIds.push(String(first.hand_id ?? ''));
-      verifyPage(extractToolText(await ecoMcp.callTool('hand_snapshot', { hand_id: handIds[0] })), fiveUrls[0]!);
-      await Bun.sleep(300);
-      const mem1 = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-
-      for (let i = 1; i < fiveUrls.length; i += 1) {
-        const created = parseJsonObject(
-          extractToolText(
-            await ecoMcp.callTool('hand_create', {
-              name: `b5-eco-${i + 1}`,
-              engine: 'eco',
-              url: fiveUrls[i],
-            }),
-          ),
-        );
-        const hid = String(created.hand_id ?? '');
-        handIds.push(hid);
-        verifyPage(extractToolText(await ecoMcp.callTool('hand_snapshot', { hand_id: hid })), fiveUrls[i]!);
-      }
-      await Bun.sleep(300);
-      const mem5 = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-
-      for (const hid of handIds) {
-        await ecoMcp.callTool('hand_hibernate', { hand_id: hid, reason: 'bench-b5' });
-      }
-      await Bun.sleep(300);
-      const memHib = measureProcessTreeRssMb([ecoDaemon.pid, ecoMcp.pid]);
-      const reclaimedPct =
-        mem5.totalRssMb > 0
-          ? round1(((mem5.totalRssMb - memHib.totalRssMb) / mem5.totalRssMb) * 100)
-          : 0;
-
-      for (const hid of handIds) {
-        await ecoMcp.callTool('hand_close', { hand_id: hid });
-      }
-
-      rows.push({
-        contender: 'Sahasra `eco` (pure-Rust in-daemon HTTP/AXTree)',
-        status: 'OK',
-        oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
-        fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
-        postHibernateFive: { rssMb: memHib.totalRssMb, processCount: memHib.processCount },
-        hibernationReclaimedPct: reclaimedPct,
-        note: 'Daemon + MCP client process, static HTML only',
-      });
-    } finally {
-      await ecoMcp.close();
-      await ecoDaemon.stop();
+    for (const engine of ['full', 'eco'] as const) {
+      const urls = engine === 'full'
+        ? fiveUrls
+        : [...fiveUrls.slice(0, -1), baseUrl + B5_STATIC_FILTERED_SPA_PATH];
+      rows.push(await measureB5Sahasra(bins, engine, urls));
     }
   }
 
-  // 3. Playwright MCP (1 tab -> 5 isolated-context tabs inside shared browser)
+  // Playwright MCP starts with its default tab and requests a new context for each additional tab.
   if (bins.playwrightMcp && bins.chromePath) {
     const tmp = mkdtempSync(join(tmpdir(), 'pw-b5-'));
     const mcp = McpStdioClient.spawn(
@@ -1922,31 +1893,45 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     );
     try {
       await mcp.initialize();
+      const tabsTool = (await mcp.listTools()).find(tool => tool.name === 'browser_tabs');
+      const canRequestContext = !!b5ToolProperty(tabsTool, 'isolatedContext');
+      const canNavigateNewTab = !!b5ToolProperty(tabsTool, 'url');
+      const verifyTabs = async (urls: readonly string[]) => {
+        const pages = matchB5Pages(playwrightB5Pages(await mcp.callTool('browser_tabs', { action: 'list' })), urls);
+        for (const page of pages) {
+          await mcp.callTool('browser_tabs', { action: 'select', index: page.id });
+          const snapshot = await mcp.callTool('browser_snapshot', {});
+          verifyB5Fixture(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
+        }
+        return pages;
+      };
+
       await mcp.callTool('browser_navigate', { url: fiveUrls[0] });
-      verifyPage(resolvePlaywrightSnapshotText(extractToolText(await mcp.callTool('browser_snapshot', {})), tmp), fiveUrls[0]!);
       await Bun.sleep(600);
+      await verifyTabs(fiveUrls.slice(0, 1));
       const mem1 = measureProcessTreeRssMb([mcp.pid]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
         await mcp.callTool('browser_tabs', {
           action: 'new',
-          url: fiveUrls[i],
-          isolatedContext: `pw-ctx-${i}`,
+          ...(canNavigateNewTab ? { url: fiveUrls[i] } : {}),
+          ...(canRequestContext ? { isolatedContext: `pw-ctx-${i}` } : {}),
         });
-        verifyPage(resolvePlaywrightSnapshotText(extractToolText(await mcp.callTool('browser_snapshot', {})), tmp), fiveUrls[i]!);
+        if (!canNavigateNewTab) await mcp.callTool('browser_navigate', { url: fiveUrls[i] });
       }
       await Bun.sleep(800);
+      const pages = await verifyTabs(fiveUrls);
       const mem5 = measureProcessTreeRssMb([mcp.pid]);
       await mcp.callTool('browser_close', {});
 
       rows.push({
-        contender: 'Playwright MCP (`@playwright/mcp`, 5 isolated contexts)',
+        contender: 'Playwright MCP (`@playwright/mcp`, 5 tabs)',
         status: 'OK',
         oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Shares one Chromium browser process across 5 isolated browser contexts (no hibernation step measured)',
+        note: `Five distinct live tabs verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
       await mcp.close();
@@ -1954,7 +1939,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     }
   }
 
-  // 4. Chrome DevTools MCP (1 page -> 5 isolated-context pages inside shared browser)
+  // Chrome DevTools MCP requests one context per fixture page when supported.
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
     const mcp = McpStdioClient.spawn([
       bins.chromeDevtoolsMcp,
@@ -1967,60 +1952,73 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     ]);
     try {
       await mcp.initialize();
-      const first = await mcp.callTool('new_page', { url: fiveUrls[0], isolatedContext: 'cd-ctx-0' });
-      const firstId = parseChromeDevtoolsPageId(extractToolText(first));
-      verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId: firstId })), fiveUrls[0]!);
+      const newPageTool = (await mcp.listTools()).find(tool => tool.name === 'new_page');
+      const canRequestContext = !!b5ToolProperty(newPageTool, 'isolatedContext');
+      const openPage = (url: string, i: number) => mcp.callTool('new_page', {
+        url,
+        ...(canRequestContext ? { isolatedContext: `cd-ctx-${i}` } : {}),
+      });
+      const verifyPages = async (urls: readonly string[]) => {
+        const pages = matchB5Pages(devtoolsB5Pages(await mcp.callTool('list_pages', {})), urls);
+        for (const page of pages) {
+          const snapshot = await mcp.callTool('take_snapshot', { pageId: page.id });
+          verifyB5Fixture(extractToolText(snapshot), page.url);
+        }
+        return pages;
+      };
+
+      await openPage(fiveUrls[0]!, 0);
       await Bun.sleep(600);
+      await verifyPages(fiveUrls.slice(0, 1));
       const mem1 = measureProcessTreeRssMb([mcp.pid]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
-        const pg = await mcp.callTool('new_page', {
-          url: fiveUrls[i],
-          isolatedContext: `cd-ctx-${i}`,
-        });
-        const pid = parseChromeDevtoolsPageId(extractToolText(pg));
-        verifyPage(extractToolText(await mcp.callTool('take_snapshot', { pageId: pid })), fiveUrls[i]!);
+        await openPage(fiveUrls[i]!, i);
       }
       await Bun.sleep(800);
+      const pages = await verifyPages(fiveUrls);
       const mem5 = measureProcessTreeRssMb([mcp.pid]);
 
       rows.push({
-        contender: 'Chrome DevTools MCP (5 isolated contexts)',
+        contender: 'Chrome DevTools MCP (5 pages)',
         status: 'OK',
         oneSession: { rssMb: mem1.totalRssMb, processCount: mem1.processCount },
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Shares one Chromium browser process across 5 isolated contexts (no hibernation step measured)',
+        note: `Five distinct live pages verified. ${b5ContextNote(pages, canRequestContext)}. No hibernation sample.`,
       });
     } finally {
       await mcp.close();
     }
   }
 
-  // 5. Vercel agent-browser (1 session -> 5 concurrent --session daemons)
+  // Vercel agent-browser uses five named --session instances.
   if (bins.agentBrowser) {
     const prefix = `h2h_b5_${Date.now()}`;
     const sessions = fiveUrls.map((_, idx) => `${prefix}_${idx + 1}`);
-    const roots: number[] = [];
-    const recordSession = async (i: number) => {
+    const openSession = (i: number) => runAgentBrowser(bins.agentBrowser!, sessions[i]!, ['open', fiveUrls[i]!]);
+    const verifySession = async (i: number) => {
       const session = sessions[i]!;
       const url = fiveUrls[i]!;
-      await runAgentBrowser(bins.agentBrowser!, session, ['open', url]);
+      const currentUrl = await runAgentBrowser(bins.agentBrowser!, session, ['get', 'url']);
+      if (currentUrl.stdout.trim() !== url) throw new Error(`Unexpected B5 page in session ${session}`);
       const snap = await runAgentBrowser(bins.agentBrowser!, session, ['snapshot', '-c']);
-      verifyPage(snap.stdout, url);
+      verifyB5Fixture(snap.stdout, url);
       const info = await runAgentBrowser(bins.agentBrowser!, session, ['session', 'info', '--json']);
-      roots.push(sessionPid(info.stdout, session));
+      return sessionPid(info.stdout, session);
     };
     try {
-      await recordSession(0);
+      await openSession(0);
       await Bun.sleep(600);
-      const mem1 = measureProcessTreeRssMb(roots);
+      const mem1 = measureProcessTreeRssMb([await verifySession(0)]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
-        await recordSession(i);
+        await openSession(i);
       }
       await Bun.sleep(800);
+      const roots: number[] = [];
+      for (const i of sessions.keys()) roots.push(await verifySession(i));
       const mem5 = measureProcessTreeRssMb(roots);
 
       rows.push({
@@ -2030,7 +2028,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         fiveSessions: { rssMb: mem5.totalRssMb, processCount: mem5.processCount },
         postHibernateFive: null,
         hibernationReclaimedPct: null,
-        note: 'Spawns one independent daemon + Chromium tree per `--session` (no hibernation step measured)',
+        note: `Five live session pages verified. RSS includes ${new Set(roots).size} distinct reported session process roots and their descendants. No hibernation sample.`,
       });
     } finally {
       for (const s of sessions) {
