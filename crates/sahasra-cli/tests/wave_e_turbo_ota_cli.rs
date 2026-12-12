@@ -430,6 +430,7 @@ fn handle_create_schedule(state: &mut WaveEMockState, body: &str) -> (u16, Strin
         clock_offset_ms: req.calibrate_server_clock.filter(|&v| v).map(|_| -18),
         probe_rtt_ms: req.protocol_probe.as_ref().map(|_| 11),
         trigger_dispatch_latency_ms: Some(4),
+        trigger_dispatch_latency_us: Some(4_123),
         checkout_url: has_action.then(|| "https://shop.example/checkout/ord-55".to_owned()),
         order_id: has_action.then(|| "ord-55".to_owned()),
         persisted: Some(true),
@@ -973,6 +974,7 @@ async fn mcp_wave_e_tools_list_21_and_calls() {
     assert_eq!(watch_payload["clock_offset_ms"], -18);
     assert_eq!(watch_payload["probe_rtt_ms"], 11);
     assert_eq!(watch_payload["trigger_dispatch_latency_ms"], 4);
+    assert_eq!(watch_payload["trigger_dispatch_latency_us"], 4_123);
     assert_eq!(watch_payload["order_id"], "ord-55");
     assert_eq!(
         watch_payload["checkout_url"],
