@@ -4,6 +4,7 @@ import { DagWorkflowDrawer } from './components/DagWorkflowDrawer';
 import { EcosystemDrawer, type EcosystemTabId } from './components/EcosystemDrawer';
 import { EngineProxyDrawer } from './components/EngineProxyDrawer';
 import { EventTimeline } from './components/EventTimeline';
+import { HandDetailsModal, NewHandModal } from './components/HandControls';
 import { HeaderBar } from './components/HeaderBar';
 import { MultiCursorBar } from './components/MultiCursorBar';
 import { ScriptStudioDrawer } from './components/ScriptStudioDrawer';
@@ -31,6 +32,7 @@ import {
   createDaemonClient,
   daemonEventToDto,
   defaultDaemonConfig,
+  extractErrorMessage,
   isTauriRuntime,
   type DaemonClientConfig,
   type DaemonControlClient,
@@ -40,6 +42,9 @@ import type {
   CompleteScheduleRequestDto,
   ConnectionMode,
   CreateScheduleRequestDto,
+  CreateHandRequestDto,
+  HandNavigationRequest,
+  HandSnapshot,
   DaemonConnectionState,
   DaemonEventDto,
   DagRunSummaryDto,
@@ -63,6 +68,7 @@ import type {
   ScheduleTaskSummaryDto,
   ScreencastSubscribeOptions,
   ScreencastWireFrameDto,
+  ScreenshotResponse,
   ScriptRunResultDto,
   ScriptSummaryDto,
   SwarmRunDto,
@@ -108,25 +114,29 @@ export function App() {
   const initialLiveConfigured =
     Boolean(import.meta.env.VITE_SAHASRA_DAEMON_URL?.trim()) || isTauriRuntime();
 
-  const [daemonClient] = useState<DaemonControlClient>(() => createDaemonClient());
+  const [daemonClient] = useState<DaemonControlClient>(() => {
+    const client = createDaemonClient();
+    client.setDataSource(initialLiveConfigured);
+    return client;
+  });
   const [dataSourceMode, setDataSourceMode] = useState<DataSourceMode>(
     initialLiveConfigured ? 'live' : 'demo'
   );
   const [daemonConfig, setDaemonConfig] = useState<DaemonClientConfig>(() =>
     defaultDaemonConfig()
   );
-  const [connectionMode, setConnectionMode] = useState<ConnectionMode>('demo-simulation');
+  const [connectionMode, setConnectionMode] = useState<ConnectionMode>(daemonClient.connectionMode);
   const [connectionState, setConnectionState] = useState<DaemonConnectionState>(
     initialLiveConfigured ? 'reconnecting' : 'demo'
   );
   const [liveError, setLiveError] = useState<string | null>(null);
 
-  const [hands, setHands] = useState<HandSummary[]>(INITIAL_DEMO_HANDS);
+  const [hands, setHands] = useState<HandSummary[]>(initialLiveConfigured ? [] : INITIAL_DEMO_HANDS);
   const [liveHealth, setLiveHealth] = useState<HealthResponse | null>(null);
-  const [activeSwarmRun, setActiveSwarmRun] = useState<SwarmRunDto>(INITIAL_DEMO_SWARM_RUN);
-  const [auditRecords, setAuditRecords] = useState<AuditRecordDto[]>(INITIAL_DEMO_AUDIT_RECORDS);
+  const [activeSwarmRun, setActiveSwarmRun] = useState<SwarmRunDto | null>(initialLiveConfigured ? null : INITIAL_DEMO_SWARM_RUN);
+  const [auditRecords, setAuditRecords] = useState<AuditRecordDto[]>(initialLiveConfigured ? [] : INITIAL_DEMO_AUDIT_RECORDS);
   const [events, setEvents] = useState<DaemonEventDto[]>(() =>
-    INITIAL_DEMO_EVENTS.map(daemonEventToDto).reverse()
+    initialLiveConfigured ? [] : INITIAL_DEMO_EVENTS.map(daemonEventToDto).reverse()
   );
 
   const [licenseStatus, setLicenseStatus] = useState<LicenseStatusResponse>(() =>
@@ -143,9 +153,9 @@ export function App() {
   const [eventTimelineOpen, setEventTimelineOpen] = useState(false);
   const [swarmLauncherOpen, setSwarmLauncherOpen] = useState(false);
 
-  const [dagRuns, setDagRuns] = useState<DagRunSummaryDto[]>(INITIAL_DEMO_DAG_RUNS);
+  const [dagRuns, setDagRuns] = useState<DagRunSummaryDto[]>(initialLiveConfigured ? [] : INITIAL_DEMO_DAG_RUNS);
   const [enclaveProxies, setEnclaveProxies] = useState<EnclaveProxyStatusDto[]>(() =>
-    Object.values(INITIAL_DEMO_ENCLAVE_PROXIES)
+    initialLiveConfigured ? [] : Object.values(INITIAL_DEMO_ENCLAVE_PROXIES)
   );
   const [latestMigration, setLatestMigration] = useState<MigrationReportDto | null>(null);
   const [governorStatus, setGovernorStatus] = useState<RamGovernorStatusDto | null>(null);
@@ -159,13 +169,13 @@ export function App() {
   const [watchOrderDrawerOpen, setWatchOrderDrawerOpen] = useState(false);
   const [scriptStudioDrawerOpen, setScriptStudioDrawerOpen] = useState(false);
   const [schedules, setSchedules] = useState<ScheduleTaskSummaryDto[]>(() => [
-    ...INITIAL_DEMO_SCHEDULES,
+    ...(initialLiveConfigured ? [] : INITIAL_DEMO_SCHEDULES),
   ]);
   const [scripts, setScripts] = useState<ScriptSummaryDto[]>(() =>
-    INITIAL_DEMO_SCRIPTS.map((script) => scriptRecordToSummary(script))
+    initialLiveConfigured ? [] : INITIAL_DEMO_SCRIPTS.map(script => scriptRecordToSummary(script))
   );
   const [watchBusy, setWatchBusy] = useState(false);
-  const [otaStatus, setOtaStatus] = useState<OtaStatusResponseDto | null>(INITIAL_DEMO_OTA_STATUS);
+  const [otaStatus, setOtaStatus] = useState<OtaStatusResponseDto | null>(initialLiveConfigured ? null : INITIAL_DEMO_OTA_STATUS);
   const [hotSwapReconnecting, setHotSwapReconnecting] = useState(false);
   const [hotSwapNotice, setHotSwapNotice] = useState<string | null>(null);
   const [dagBusy, setDagBusy] = useState(false);
@@ -175,7 +185,7 @@ export function App() {
   const [gridLayout, setGridLayout] = useState<GridLayout>('3x2');
   const [filter, setFilter] = useState<HandFilter>('all');
   const [page, setPage] = useState(0);
-  const [selectedHandId, setSelectedHandId] = useState<string | null>('h1');
+  const [selectedHandId, setSelectedHandId] = useState<string | null>(initialLiveConfigured ? null : 'h1');
   const [focusedTakeoverHandId, setFocusedTakeoverHandId] = useState<string | null>(null);
   const [allPaused, setAllPaused] = useState(false);
 
@@ -183,9 +193,13 @@ export function App() {
   handsRef.current = hands;
   const editionRef = useRef(licenseStatus.edition);
   editionRef.current = licenseStatus.edition;
-  const auditRecordsRef = useRef(auditRecords);
-  auditRecordsRef.current = auditRecords;
-  const wasConnectedRef = useRef(false);
+  const latestProbeRef = useRef(0);
+  const handMutationRef = useRef(0);
+  const handOperationBusyRef = useRef(false);
+  const preferLiveRef = useRef(initialLiveConfigured);
+  const [newHandOpen, setNewHandOpen] = useState(false);
+  const [detailsHandId, setDetailsHandId] = useState<string | null>(null);
+  const [handError, setHandError] = useState<string | null>(null);
   const lastKnownDaemonVersionRef = useRef<string | null>(null);
   const hotSwapGraceFailuresRef = useRef(0);
   const otaSwapExpectedRef = useRef(false);
@@ -201,19 +215,67 @@ export function App() {
 
   // Connect live WebSocket event stream whenever operating over live HTTP loopback
   useEffect(() => {
-    if (connectionMode !== 'live-http') {
+    if (connectionMode !== 'live-http' || connectionState !== 'online') {
       return;
     }
     return daemonClient.connectEventStream();
-  }, [daemonClient, connectionMode, daemonConfig]);
+  }, [daemonClient, connectionMode, connectionState, daemonConfig]);
 
   const handleDaemonConfigChange = useCallback(
     (nextConfig: DaemonClientConfig) => {
+      if (handOperationBusyRef.current) return;
+      latestProbeRef.current++;
       daemonClient.setConfig(nextConfig);
+      daemonClient.setDataSource(true);
+      setConnectionState('reconnecting');
+      setLiveError(null);
+      setHands([]);
+      setActiveSwarmRun(null);
+      setEvents([]);
+      setAuditRecords([]);
+      setFocusedTakeoverHandId(null);
+      setDetailsHandId(null);
+      setNewHandOpen(false);
+      lastKnownDaemonVersionRef.current = null;
       setDaemonConfig(nextConfig);
     },
     [daemonClient]
   );
+
+  const changeDataSource = (mode: DataSourceMode) => {
+    const preferLive = mode === 'live';
+    if (preferLive === preferLiveRef.current || handOperationBusyRef.current) return;
+    preferLiveRef.current = preferLive;
+    latestProbeRef.current++;
+    daemonClient.setDataSource(preferLive);
+    daemonClient.clearEvents();
+    setDataSourceMode(mode);
+    setConnectionMode(daemonClient.connectionMode);
+    setConnectionState(preferLive ? 'reconnecting' : 'demo');
+    setHands(preferLive ? [] : INITIAL_DEMO_HANDS);
+    setEvents(preferLive ? [] : INITIAL_DEMO_EVENTS.map(daemonEventToDto).reverse());
+    setAuditRecords(preferLive ? [] : INITIAL_DEMO_AUDIT_RECORDS);
+    setActiveSwarmRun(preferLive ? null : INITIAL_DEMO_SWARM_RUN);
+    setLicenseStatus(buildLicenseStatus('community'));
+    setDagRuns(preferLive ? [] : INITIAL_DEMO_DAG_RUNS);
+    setEnclaveProxies(preferLive ? [] : Object.values(INITIAL_DEMO_ENCLAVE_PROXIES));
+    setSchedules(preferLive ? [] : [...INITIAL_DEMO_SCHEDULES]);
+    setScripts(preferLive ? [] : INITIAL_DEMO_SCRIPTS.map(script => scriptRecordToSummary(script)));
+    setOtaStatus(preferLive ? null : INITIAL_DEMO_OTA_STATUS);
+    setLiveHealth(null);
+    setGovernorStatus(null);
+    setHandError(null);
+    setLiveError(null);
+    setAllPaused(false);
+    setMultiCursorOpen(false);
+    setFocusedTakeoverHandId(null);
+    setDetailsHandId(null);
+    setNewHandOpen(false);
+    setSelectedHandId(null);
+    setFilter('all');
+    setPage(0);
+    lastKnownDaemonVersionRef.current = null;
+  };
 
   // Auto-dismiss subtle hot-swap confirmation pill after 8s
   useEffect(() => {
@@ -226,10 +288,10 @@ export function App() {
 
   const probeDaemon = useCallback(
     async (preferLive: boolean) => {
-      if (preferLive) {
-        setConnectionState((prev) => (prev === 'online' ? 'online' : 'reconnecting'));
-      } else {
-        wasConnectedRef.current = false;
+      if (preferLive !== preferLiveRef.current) return;
+      const probeId = ++latestProbeRef.current;
+      const mutationAtStart = handMutationRef.current;
+      if (!preferLive) {
         otaSwapExpectedRef.current = false;
         hotSwapGraceFailuresRef.current = 0;
         setHotSwapReconnecting(false);
@@ -241,7 +303,9 @@ export function App() {
         editionRef.current
       );
 
-      if (snapshot.daemonConnected && !snapshot.authError) {
+      if (probeId !== latestProbeRef.current) return;
+
+      if (snapshot.daemonConnected) {
         const previousVersion = lastKnownDaemonVersionRef.current;
         const nextVersion = snapshot.health.daemon_version;
         const recoveredFromHotSwap =
@@ -249,7 +313,6 @@ export function App() {
           otaSwapExpectedRef.current ||
           (previousVersion !== null && previousVersion !== nextVersion);
 
-        wasConnectedRef.current = true;
         lastKnownDaemonVersionRef.current = nextVersion;
         hotSwapGraceFailuresRef.current = 0;
         otaSwapExpectedRef.current = false;
@@ -257,7 +320,13 @@ export function App() {
 
         setConnectionMode(snapshot.mode);
         setLiveHealth(snapshot.health);
-        setHands(snapshot.hands);
+        if (!handOperationBusyRef.current && mutationAtStart === handMutationRef.current) {
+          setHands(prev => snapshot.hands.map(hand => {
+            const previous = prev.find(item => item.hand_id === hand.hand_id);
+            if (previous?.interaction_mode !== 'takeover' || hand.interaction_mode !== 'takeover') return hand;
+            return { ...hand, takeover_token: previous.takeover_token, takeover_reason: previous.takeover_reason };
+          }));
+        }
         setLicenseStatus(snapshot.license);
         setAuditRecords(snapshot.auditRecords);
         setConnectionState('online');
@@ -283,40 +352,27 @@ export function App() {
             },
           });
         }
-      } else if (
-        preferLive &&
-        !snapshot.authError &&
-        (wasConnectedRef.current || otaSwapExpectedRef.current)
-      ) {
-        hotSwapGraceFailuresRef.current += 1;
-        if (hotSwapGraceFailuresRef.current <= 8) {
-          // Preserve active drawer state, modal focus, and last-known live snapshot
-          // during a brief OTA binary hot-swap reconnect window.
+      } else if (preferLive) {
+        if (otaSwapExpectedRef.current && !snapshot.authError && ++hotSwapGraceFailuresRef.current <= 8) {
           setConnectionState('reconnecting');
           setHotSwapReconnecting(true);
-          setLiveError(null);
           return;
         }
         otaSwapExpectedRef.current = false;
         setHotSwapReconnecting(false);
         setConnectionMode(snapshot.mode);
         setLiveHealth(null);
+        setHands([]);
+        setAuditRecords([]);
+        setFocusedTakeoverHandId(null);
+        setDetailsHandId(null);
+        setNewHandOpen(false);
         setConnectionState('offline');
-        setLiveError(snapshot.fallbackReason);
-      } else {
-        otaSwapExpectedRef.current = false;
-        setHotSwapReconnecting(false);
-        setConnectionMode(snapshot.mode);
-        setLiveHealth(null);
-        setConnectionState(preferLive ? 'offline' : 'demo');
         setLiveError(snapshot.authError ?? snapshot.fallbackReason);
-        if (snapshot.auditRecords.length > 0 && auditRecordsRef.current.length === 0) {
-          setAuditRecords(snapshot.auditRecords);
-        }
+        return;
       }
 
-      const effectiveHands =
-        snapshot.daemonConnected && !snapshot.authError ? snapshot.hands : handsRef.current;
+      const effectiveHands = snapshot.daemonConnected ? snapshot.hands : handsRef.current;
       const trackedEnclaves = collectTrackedEnclaves(effectiveHands);
       const [runsResult, proxiesResult, governorResult, schedulesResult, otaResult, scriptsResult] =
         await Promise.allSettled([
@@ -327,6 +383,7 @@ export function App() {
           daemonClient.getOtaStatus(),
           daemonClient.listScripts(),
         ]);
+      if (probeId !== latestProbeRef.current) return;
       if (runsResult.status === 'fulfilled') {
         setDagRuns(runsResult.value);
       }
@@ -371,17 +428,20 @@ export function App() {
     }
 
     const intervalMs = hotSwapReconnecting ? 1200 : 5000;
-    if (!hotSwapReconnecting) {
-      void probeDaemon(true);
-    }
-    const timer = window.setInterval(() => {
-      void probeDaemon(true);
-    }, intervalMs);
-
-    return () => window.clearInterval(timer);
+    let active = true;
+    let timer: number;
+    const poll = async () => {
+      await probeDaemon(true);
+      if (active) timer = window.setTimeout(poll, intervalMs);
+    };
+    timer = window.setTimeout(poll, hotSwapReconnecting ? intervalMs : 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [dataSourceMode, daemonConfig, hotSwapReconnecting, probeDaemon]);
 
-  // Subtle live cursor telemetry simulation whenever running in demo-simulation (explicit or fallback)
+  // Animate example cursor telemetry only in Demo.
   useEffect(() => {
     if (connectionMode !== 'demo-simulation' || allPaused || focusedTakeoverHandId) {
       return;
@@ -460,9 +520,18 @@ export function App() {
   }, [filteredHands, safePage, capacity]);
 
   const focusedTakeoverHand = useMemo(
-    () => hands.find((h) => h.hand_id === focusedTakeoverHandId) ?? null,
+    () => hands.find((h) => h.hand_id === focusedTakeoverHandId && h.state === 'Paused') ?? null,
     [hands, focusedTakeoverHandId]
   );
+
+  useEffect(() => {
+    if (detailsHandId && !hands.some(hand => hand.hand_id === detailsHandId)) {
+      setDetailsHandId(null);
+    }
+    if (focusedTakeoverHandId && !focusedTakeoverHand) {
+      setFocusedTakeoverHandId(null);
+    }
+  }, [hands, detailsHandId, focusedTakeoverHand, focusedTakeoverHandId]);
 
   const runningCount = useMemo(
     () => hands.filter((h) => h.state === 'Running').length,
@@ -549,119 +618,124 @@ export function App() {
     return 'Waiting for control plane events…';
   }, [events, auditRecords]);
 
+  const runHandOperation = useCallback(async <T,>(key: string, operation: () => Promise<T>) => {
+    if (handOperationBusyRef.current) return;
+    handOperationBusyRef.current = true;
+    handMutationRef.current++;
+    setBusyHandId(key);
+    setHandError(null);
+    try {
+      return await operation();
+    } catch (err) {
+      setHandError(extractErrorMessage(err, 'Hand operation failed'));
+    } finally {
+      handMutationRef.current++;
+      handOperationBusyRef.current = false;
+      setBusyHandId(null);
+    }
+  }, []);
+
+  const updateHand = useCallback((handId: string, details: Partial<HandSummary>) => {
+    setHands(prev => prev.map(hand => hand.hand_id === handId ? { ...hand, ...details } : hand));
+  }, []);
+
+  const refreshHand = useCallback(async (handId: string) => {
+    try {
+      updateHand(handId, await daemonClient.getHand(handId));
+    } catch (err) {
+      setHandError('Operation succeeded. Could not refresh Hand details. ' + extractErrorMessage(err, ''));
+    }
+  }, [daemonClient, updateHand]);
+
+  const handleCreateHand = async (request: CreateHandRequestDto) => {
+    await runHandOperation('new-hand', async () => {
+      const hand = await daemonClient.createHand(request);
+      setHands(prev => [hand, ...prev.filter(item => item.hand_id !== hand.hand_id)]);
+      setNewHandOpen(false);
+      setSelectedHandId(hand.hand_id);
+      setDetailsHandId(hand.hand_id);
+      setFilter('all');
+      setPage(0);
+    });
+  };
+
+  const handleNavigateHand = async (hand: HandSummary, request: HandNavigationRequest) =>
+    runHandOperation(hand.hand_id, async () => {
+      const page = await daemonClient.navigateHand(hand, request);
+      updateHand(hand.hand_id, page);
+      return page;
+    });
+
+  const handleSnapshotHand = async (hand: HandSummary): Promise<HandSnapshot | undefined> =>
+    runHandOperation(hand.hand_id, async () => {
+      const snapshot = await daemonClient.snapshotHand(hand);
+      updateHand(hand.hand_id, {
+        url: snapshot.url, title: snapshot.title, snapshot_rev: snapshot.snapshot_rev,
+      });
+      return snapshot;
+    });
+
+  const handlePreviewHand = (handId: string): Promise<ScreenshotResponse | undefined> =>
+    runHandOperation(handId, () => daemonClient.captureScreenshot(handId, { format: 'jpeg', quality: 72 }));
+
+  const handleCloseHand = async (handId: string) => {
+    await runHandOperation(handId, async () => {
+      await daemonClient.deleteHand(handId);
+      setHands(prev => prev.filter(hand => hand.hand_id !== handId));
+      setDetailsHandId(null);
+      setSelectedHandId(current => current === handId ? null : current);
+    });
+  };
+
+  const showHandDetails = (handId: string) => {
+    setHandError(null);
+    setSelectedHandId(handId);
+    setDetailsHandId(handId);
+  };
+
   const handleTakeover = useCallback(
     async (handId: string) => {
-      const target = handsRef.current.find((h) => h.hand_id === handId);
-      if (!target) {
-        return;
-      }
-
-      const fallbackToken = target.takeover_token ?? `tk_${handId}_${Date.now().toString(36)}`;
-      const isHibernated = target.state === 'Hibernated';
-
-      setHands((prev) =>
-        prev.map((h) =>
-          h.hand_id === handId
-            ? {
-                ...h,
-                state: 'Paused',
-                pause_reason: 'Takeover',
-                interaction_mode: 'takeover',
-                rss_mb: isHibernated && h.rss_mb <= 0 ? 148 : h.rss_mb,
-                takeover_token: fallbackToken,
-                takeover_reason: isHibernated
-                  ? 'Session resumed directly into Zero-restart Takeover.'
-                  : h.takeover_reason,
-                agent_queue_depth: h.agent_queue_depth ?? 1,
-                updated_at: new Date().toISOString(),
-              }
-            : h
-        )
-      );
-
-      setSelectedHandId(handId);
-      setFocusedTakeoverHandId(handId);
-
-      const ack = await daemonClient.takeoverHand(
-        handId,
-        target.takeover_reason ?? 'Control Deck keyboard takeover'
-      );
-
-      setHands((prev) =>
-        prev.map((h) =>
-          h.hand_id === handId
-            ? {
-                ...h,
-                state: ack.state,
-                pause_reason: ack.pause_reason,
-                takeover_token: ack.takeover_token,
-                updated_at: new Date().toISOString(),
-              }
-            : h
-        )
-      );
+      const target = handsRef.current.find(h => h.hand_id === handId);
+      if (!target || target.kind !== 'browser' ||
+          (target.state !== 'Running' && target.state !== 'Paused')) return;
+      await runHandOperation(handId, async () => {
+        // The daemon authorizes input separately. An existing takeover can be
+        // focused without making another takeover request.
+        if (target.interaction_mode !== 'takeover') {
+          const reason = 'Control Deck takeover';
+          const ack = await daemonClient.takeoverHand(handId, reason);
+          updateHand(handId, {
+            state: ack.state, pause_reason: ack.pause_reason, interaction_mode: 'takeover',
+            takeover_token: ack.takeover_token, takeover_reason: reason,
+          });
+        }
+        setDetailsHandId(null);
+        setSelectedHandId(handId);
+        setFocusedTakeoverHandId(handId);
+      });
     },
-    [daemonClient]
+    [daemonClient, runHandOperation, updateHand]
   );
 
   const handleResume = useCallback(
     async (handId: string, humanNote: string, refreshSnapshot: boolean) => {
-      const target = handsRef.current.find((h) => h.hand_id === handId);
-      if (!target) {
-        return;
-      }
-
-      const trimmedNote = humanNote.trim();
-      const localNextRev = refreshSnapshot ? target.snapshot_rev + 1 : target.snapshot_rev;
-
-      setHands((prev) =>
-        prev.map((h) =>
-          h.hand_id === handId
-            ? {
-                ...h,
-                state: 'Running',
-                pause_reason: null,
-                interaction_mode: 'observe',
-                takeover_token: null,
-                takeover_reason: null,
-                agent_queue_depth: 0,
-                snapshot_rev: localNextRev,
-                last_action: trimmedNote
-                  ? `resumed · rev #${localNextRev}`
-                  : `snapshot rev #${localNextRev}`,
-                updated_at: new Date().toISOString(),
-              }
-            : h
-        )
-      );
-
-      setFocusedTakeoverHandId((current) => (current === handId ? null : current));
-
-      try {
-        const res = await daemonClient.resumeHand(handId, trimmedNote, refreshSnapshot);
-
-        setHands((prev) =>
-          prev.map((h) =>
-            h.hand_id === handId
-              ? {
-                  ...h,
-                  state: res.state,
-                  url: res.url && res.url !== 'about:blank' ? res.url : h.url,
-                  snapshot_rev: Math.max(localNextRev, res.snapshot_rev),
-                  last_action: trimmedNote
-                    ? `resumed · rev #${Math.max(localNextRev, res.snapshot_rev)}`
-                    : `snapshot rev #${Math.max(localNextRev, res.snapshot_rev)}`,
-                }
-              : h
-          )
-        );
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : `Failed to resume hand ${handId}`;
-        setHands((prev) => prev.map((h) => (h.hand_id === handId ? target : h)));
-        setLiveError(detail);
-      }
+      const target = handsRef.current.find(h => h.hand_id === handId);
+      if (!target) return;
+      await runHandOperation(handId, async () => {
+        const res = await daemonClient.resumeHand(handId, humanNote, refreshSnapshot);
+        const demo = daemonClient.connectionMode === 'demo-simulation';
+        updateHand(handId, {
+          state: res.state, pause_reason: null, interaction_mode: 'observe',
+          takeover_token: null, takeover_reason: null, agent_queue_depth: 0,
+          url: demo ? target.url : res.url,
+          snapshot_rev: demo ? target.snapshot_rev + Number(refreshSnapshot) : res.snapshot_rev,
+          ...(demo && target.state === 'Hibernated' ? { rss_mb: 146 } : {}),
+        });
+        setFocusedTakeoverHandId(current => current === handId ? null : current);
+        if (!demo) await refreshHand(handId);
+      });
     },
-    [daemonClient]
+    [daemonClient, refreshHand, runHandOperation, updateHand]
   );
 
   const handleTakeoverInputEvent = useCallback(
@@ -700,117 +774,8 @@ export function App() {
     [daemonClient]
   );
 
-  const handleWakeHand = useCallback(
-    async (handId: string) => {
-      const target = handsRef.current.find((h) => h.hand_id === handId);
-      if (!target) {
-        return;
-      }
-
-      if (daemonClient.daemonConnected) {
-        setBusyHandId(handId);
-        try {
-          const res = await daemonClient.resumeHand(
-            handId,
-            'Control Deck wake from hibernation',
-            true
-          );
-          const nextRev =
-            res.snapshot_rev > 0
-              ? res.snapshot_rev
-              : (target.checkpoint_rev ?? target.snapshot_rev) + 1;
-          setHands((prev) =>
-            prev.map((h) =>
-              h.hand_id === handId
-                ? {
-                    ...h,
-                    state: res.state,
-                    pause_reason: null,
-                    interaction_mode: 'observe',
-                    url: res.url && res.url !== 'about:blank' ? res.url : h.url,
-                    rss_mb: h.rss_mb > 0 ? h.rss_mb : 146,
-                    snapshot_rev: nextRev,
-                    last_action: `resumed ckpt #${nextRev}`,
-                    updated_at: new Date().toISOString(),
-                  }
-                : h
-            )
-          );
-          setLiveError(null);
-          daemonClient.emitEvent({
-            type: 'hand.state_changed',
-            category: 'hand',
-            level: 'info',
-            hand_id: handId,
-            summary: `${handId} · ${res.previous_state} → ${res.state} (Session Resume checkpoint restored)`,
-            payload: {
-              from_state: res.previous_state,
-              to_state: res.state,
-              engine_mode: target.engine_mode,
-              interaction_mode: 'observe',
-              url: res.url && res.url !== 'about:blank' ? res.url : target.url,
-              snapshot_rev: nextRev,
-            },
-          });
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : `Failed to wake hand ${handId}`;
-          setLiveError(detail);
-          daemonClient.emitEvent({
-            type: 'hand.state_changed',
-            category: 'hand',
-            level: 'error',
-            hand_id: handId,
-            summary: `${handId} · Wake failed (${detail})`,
-            payload: {
-              from_state: target.state,
-              to_state: target.state,
-              error: detail,
-            },
-          });
-        } finally {
-          setBusyHandId((current) => (current === handId ? null : current));
-        }
-        return;
-      }
-
-      const restoredRev = (target.checkpoint_rev ?? target.snapshot_rev) + 1;
-      setHands((prev) =>
-        prev.map((h) =>
-          h.hand_id === handId
-            ? {
-                ...h,
-                state: 'Running',
-                pause_reason: null,
-                interaction_mode: 'observe',
-                rss_mb: 146,
-                snapshot_rev: restoredRev,
-                last_action: `resumed ckpt #${restoredRev}`,
-                chromium_pid: 48410,
-                updated_at: new Date().toISOString(),
-              }
-            : h
-        )
-      );
-
-      daemonClient.emitEvent({
-        type: 'hand.state_changed',
-        category: 'hand',
-        level: 'info',
-        hand_id: handId,
-        summary: `${handId} · Hibernated → Running (Session Resume checkpoint restored)`,
-        payload: {
-          from_state: 'Hibernated',
-          to_state: 'Running',
-          engine_mode: target.engine_mode,
-          interaction_mode: 'observe',
-          url: target.url,
-          rss_mb: 146,
-          checkpoint_rev: restoredRev,
-        },
-      });
-    },
-    [daemonClient]
-  );
+  const handleWakeHand = (handId: string) =>
+    void handleResume(handId, '', true);
 
   const handleTogglePauseAll = useCallback(() => {
     setAllPaused((prev) => {
@@ -946,71 +911,33 @@ export function App() {
 
   const handleHibernateHand = useCallback(
     async (handId: string, reason?: string) => {
-      const targetHand = handsRef.current.find((h) => h.hand_id === handId);
-      if (!targetHand) {
-        return;
-      }
-      setBusyHandId(handId);
-      try {
-        const result = await daemonClient.hibernateHand(handId, reason, targetHand);
-        setHands((prev) =>
-          prev.map((h) =>
-            h.hand_id === handId
-              ? {
-                  ...h,
-                  state: 'Hibernated',
-                  rss_mb: 0,
-                  pause_reason: null,
-                  takeover_token: null,
-                  takeover_reason: null,
-                  checkpoint_rev: result.checkpoint_rev,
-                  chromium_pid: null,
-                  cursor: null,
-                  last_action: 'hibernated (0 MiB)',
-                  updated_at: result.hibernated_at,
-                }
-              : h
-          )
-        );
-        setFocusedTakeoverHandId((current) => (current === handId ? null : current));
-      } finally {
-        setBusyHandId((current) => (current === handId ? null : current));
-      }
-    },
-    [daemonClient]
+      const target = handsRef.current.find(hand => hand.hand_id === handId);
+      if (!target) return;
+      await runHandOperation(handId, async () => {
+        const result = await daemonClient.hibernateHand(handId, reason, target);
+        updateHand(handId, {
+          state: result.state, rss_mb: result.rss_mb, pause_reason: null,
+          takeover_token: null, takeover_reason: null, chromium_pid: null, cursor: null,
+          ...(daemonClient.connectionMode === 'demo-simulation' ? { checkpoint_rev: result.checkpoint_rev } : {}),
+        });
+        setFocusedTakeoverHandId(current => current === handId ? null : current);
+      });
+    }, [daemonClient, runHandOperation, updateHand]
   );
 
   const handleMigrateHand = useCallback(
     async (handId: string, targetMode: 'eco' | 'full', reason?: string) => {
-      const targetHand = handsRef.current.find((h) => h.hand_id === handId);
-      if (!targetHand) {
-        return;
-      }
-      setBusyHandId(handId);
-      try {
-        const report = await daemonClient.migrateHand(handId, targetMode, reason, {
-          currentHand: targetHand,
+      const target = handsRef.current.find(hand => hand.hand_id === handId);
+      if (!target) return;
+      await runHandOperation(handId, async () => {
+        const report = await daemonClient.migrateHand(handId, targetMode, reason, { currentHand: target });
+        updateHand(handId, {
+          engine_mode: report.to_mode, rss_mb: report.new_rss_mb, snapshot_rev: report.snapshot_rev,
         });
-        setHands((prev) =>
-          prev.map((h) =>
-            h.hand_id === handId
-              ? {
-                  ...h,
-                  engine_mode: report.to_mode,
-                  rss_mb: report.new_rss_mb,
-                  snapshot_rev: report.snapshot_rev,
-                  last_action: `migrated → ${report.to_mode.toUpperCase()}`,
-                  updated_at: report.migrated_at,
-                }
-              : h
-          )
-        );
         setLatestMigration(report);
-      } finally {
-        setBusyHandId((current) => (current === handId ? null : current));
-      }
-    },
-    [daemonClient]
+        if (daemonClient.connectionMode !== 'demo-simulation') await refreshHand(handId);
+      });
+    }, [daemonClient, refreshHand, runHandOperation, updateHand]
   );
 
   const handleRefreshDagRuns = useCallback(async () => {
@@ -1415,14 +1342,26 @@ export function App() {
     [connectionMode, dataSourceMode, probeDaemon]
   );
 
+  const canUseControls = dataSourceMode === 'demo' || connectionState === 'online';
+  const isDemo = dataSourceMode === 'demo';
+  const detailsHand = hands.find(hand => hand.hand_id === detailsHandId);
+
   // Global Control Deck keyboard shortcuts (1-9 Takeover, Esc Resume/Close, [/] density, f filter, e events, Space pause)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) {
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) {
         return;
       }
 
       if (event.key === 'Escape') {
+        if (newHandOpen || detailsHandId) {
+          if (!handOperationBusyRef.current) {
+            setNewHandOpen(false);
+            setDetailsHandId(null);
+            setHandError(null);
+          }
+          return;
+        }
         if (scriptStudioDrawerOpen) {
           event.preventDefault();
           setScriptStudioDrawerOpen(false);
@@ -1463,16 +1402,11 @@ export function App() {
           setSwarmLauncherOpen(false);
           return;
         }
-        if (focusedTakeoverHandId) {
-          event.preventDefault();
-          void handleResume(focusedTakeoverHandId, '', true);
-          return;
-        }
         return;
       }
 
       if (
-        event.key.toLowerCase() === 'e' &&
+        event.key.toLowerCase() === 'e' && canUseControls && !newHandOpen && !detailsHandId &&
         !scriptStudioDrawerOpen &&
         !watchOrderDrawerOpen &&
         !ecosystemDrawerOpen &&
@@ -1489,7 +1423,7 @@ export function App() {
       }
 
       if (
-        scriptStudioDrawerOpen ||
+        !canUseControls || newHandOpen || detailsHandId || scriptStudioDrawerOpen ||
         watchOrderDrawerOpen ||
         ecosystemDrawerOpen ||
         dagDrawerOpen ||
@@ -1532,7 +1466,8 @@ export function App() {
         return;
       }
 
-      if (event.key === ' ' && selectedHandId) {
+      if (event.key === ' ' && selectedHandId && dataSourceMode === 'demo' &&
+          !(event.target instanceof HTMLButtonElement)) {
         const selected = handsRef.current.find((h) => h.hand_id === selectedHandId);
         if (selected && selected.state !== 'Hibernated') {
           event.preventDefault();
@@ -1559,6 +1494,7 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    canUseControls, dataSourceMode, newHandOpen, detailsHandId,
     scriptStudioDrawerOpen,
     watchOrderDrawerOpen,
     ecosystemDrawerOpen,
@@ -1575,9 +1511,9 @@ export function App() {
     handleResume,
   ]);
 
-  const swarmPct = Math.round(
-    (activeSwarmRun.completed / Math.max(1, activeSwarmRun.total)) * 100
-  );
+  const swarmPct = activeSwarmRun
+    ? Math.round((activeSwarmRun.completed / Math.max(1, activeSwarmRun.total)) * 100)
+    : 0;
 
   return (
     <div className="desk-shell">
@@ -1607,7 +1543,8 @@ export function App() {
           setGridLayout(layout);
           setPage(0);
         }}
-        onDataSourceModeChange={setDataSourceMode}
+        onDataSourceModeChange={changeDataSource}
+        controlsBusy={busyHandId !== null}
         onDaemonConfigChange={handleDaemonConfigChange}
         onRetryLive={() => {
           void probeDaemon(true);
@@ -1626,7 +1563,21 @@ export function App() {
       />
 
       <main className="desk-main">
-        <SwarmGrid
+        {handError && !newHandOpen && !detailsHand && !focusedTakeoverHand && (
+          <p className="hand-operation-error" role="alert">{handError}</p>
+        )}
+        {!canUseControls ? (
+          <div className="empty-grid-state">
+            <h2>{connectionState === 'offline' ? 'Daemon connection unavailable' : 'Connecting to Sahasra'}</h2>
+            <p>{isTauriRuntime()
+              ? 'Start the local daemon with sahasra start, then refresh. Launch Desk with SAHASRA_SOCKET or SAHASRA_TOKEN when your daemon uses a custom socket or token.'
+              : 'Start sahasrad --listen-tcp 127.0.0.1:47821 for the local Desk proxy, then refresh.'}</p>
+          </div>
+        ) : <SwarmGrid
+          demo={isDemo}
+          onNewHand={() => { setHandError(null); setNewHandOpen(true); }}
+          onInspectHand={showHandDetails}
+          onRefresh={isDemo ? undefined : () => { void probeDaemon(true); }}
           hands={hands}
           visibleHands={visibleHands}
           gridLayout={gridLayout}
@@ -1673,13 +1624,12 @@ export function App() {
           }}
           onTogglePauseAll={handleTogglePauseAll}
           onToggleMultiCursor={() => setMultiCursorOpen((prev) => !prev)}
-          onOpenSwarmLauncher={() => setSwarmLauncherOpen(true)}
           onOpenCommercialDrawer={() => setCommercialDrawerOpen(true)}
-        />
+        />}
       </main>
 
-      <footer className="desk-footer">
-        <button
+      {canUseControls && <footer className="desk-footer">
+        {activeSwarmRun && <button
           type="button"
           className="swarm-progress-strip swarm-progress-strip--btn"
           onClick={() => setSwarmLauncherOpen(true)}
@@ -1692,7 +1642,7 @@ export function App() {
           <span className="swarm-progress-count">
             {activeSwarmRun.completed} / {activeSwarmRun.total}
           </span>
-        </button>
+        </button>}
 
         <button
           type="button"
@@ -1711,9 +1661,9 @@ export function App() {
           <span>
             <span className="kbd">Esc</span>Resume
           </span>
-          <span>
+          {isDemo && <span>
             <span className="kbd">Space</span>Pause
-          </span>
+          </span>}
           <span>
             <span className="kbd">[ ]</span>Density
           </span>
@@ -1724,21 +1674,37 @@ export function App() {
             <span className="kbd">e</span>Events
           </span>
         </div>
-      </footer>
+      </footer>}
 
+      {canUseControls && newHandOpen && (
+        <NewHandModal busy={busyHandId !== null} error={handError}
+          onCreate={handleCreateHand} onDismiss={() => { setNewHandOpen(false); setHandError(null); }}
+        />
+      )}
+      {canUseControls && detailsHand && (
+        <HandDetailsModal key={detailsHand.hand_id} hand={detailsHand}
+          connectionMode={connectionMode} daemonClient={daemonClient}
+          busy={busyHandId !== null} error={handError}
+          onNavigate={handleNavigateHand} onSnapshot={handleSnapshotHand} onPreview={handlePreviewHand}
+          onCloseHand={handleCloseHand}
+          onDismiss={() => { setDetailsHandId(null); setHandError(null); }}
+        />
+      )}
       <TakeoverModal
-        hand={focusedTakeoverHand}
+        hand={canUseControls ? focusedTakeoverHand : null}
+        error={handError}
+        busy={busyHandId !== null}
         connectionMode={connectionMode}
         daemonClient={daemonClient}
         onResume={handleResume}
-        onDismiss={() => setFocusedTakeoverHandId(null)}
+        onDismiss={() => { setFocusedTakeoverHandId(null); setHandError(null); }}
         onSendInputEvent={handleTakeoverInputEvent}
         subscribeScreencast={handleSubscribeScreencast}
         onSendHandInput={handleSendHandInput}
       />
 
       <EventTimeline
-        open={eventTimelineOpen}
+        open={canUseControls && eventTimelineOpen}
         events={events}
         auditRecords={auditRecords}
         connectionMode={connectionMode}
@@ -1748,7 +1714,8 @@ export function App() {
       />
 
       <SwarmLauncherModal
-        open={swarmLauncherOpen}
+        key={connectionMode}
+        open={canUseControls && swarmLauncherOpen}
         edition={licenseStatus.edition}
         activeRun={activeSwarmRun}
         connectionMode={connectionMode}
@@ -1757,7 +1724,7 @@ export function App() {
       />
 
       <CommercialDrawer
-        open={commercialDrawerOpen}
+        open={canUseControls && commercialDrawerOpen}
         connectionMode={connectionMode}
         daemonClient={daemonClient}
         licenseStatus={licenseStatus}
@@ -1767,7 +1734,7 @@ export function App() {
       />
 
       <DagWorkflowDrawer
-        open={dagDrawerOpen}
+        open={canUseControls && dagDrawerOpen}
         runs={dagRuns}
         connectionMode={connectionMode}
         busy={dagBusy}
@@ -1779,7 +1746,7 @@ export function App() {
       />
 
       <EcosystemDrawer
-        open={ecosystemDrawerOpen}
+        open={canUseControls && ecosystemDrawerOpen}
         initialTab={ecosystemInitialTab}
         connectionMode={connectionMode}
         daemonClient={daemonClient}
@@ -1794,7 +1761,7 @@ export function App() {
       />
 
       <WatchOrderDrawer
-        open={watchOrderDrawerOpen}
+        open={canUseControls && watchOrderDrawerOpen}
         schedules={schedules}
         scripts={scripts}
         enclaves={trackedEnclaves}
@@ -1810,7 +1777,7 @@ export function App() {
       />
 
       <ScriptStudioDrawer
-        open={scriptStudioDrawerOpen}
+        open={canUseControls && scriptStudioDrawerOpen}
         scripts={scripts}
         hands={hands}
         enclaves={trackedEnclaves}
@@ -1822,7 +1789,7 @@ export function App() {
       />
 
       <EngineProxyDrawer
-        open={engineProxyDrawerOpen}
+        open={canUseControls && engineProxyDrawerOpen}
         hands={hands}
         proxies={enclaveProxies}
         latestMigration={latestMigration}

@@ -32,13 +32,16 @@ import { DevToolsInspectorPanel } from './DevToolsInspectorPanel';
 export interface TakeoverModalProps {
   hand: HandSummary | null;
   connectionMode: ConnectionMode;
+  error?: string | null;
+  busy?: boolean;
   onResume: (handId: string, humanNote: string, refreshSnapshot: boolean) => void | Promise<void>;
   onDismiss: () => void;
   onSendInputEvent?: (handId: string, summary: string) => void;
   subscribeScreencast?: (
     handId: string,
     opts: ScreencastSubscribeOptions,
-    onFrame: (frame: ScreencastWireFrameDto) => void
+    onFrame: (frame: ScreencastWireFrameDto) => void,
+    onError?: (message: string) => void
   ) => () => void;
   onSendHandInput?: (
     handId: string,
@@ -264,6 +267,8 @@ function TakeoverVirtualCursor({
 export function TakeoverModal({
   hand,
   connectionMode,
+  error,
+  busy = false,
   onResume,
   onDismiss,
   onSendInputEvent,
@@ -284,6 +289,8 @@ export function TakeoverModal({
   const [resuming, setResuming] = useState(false);
 
   const [qualityPreset, setQualityPreset] = useState<ScreencastQualityPreset>('balanced');
+  const [streamError, setStreamError] = useState<string | null>(null);
+  const [inputError, setInputError] = useState<string | null>(null);
   const [latestFrame, setLatestFrame] = useState<ScreencastWireFrameDto | null>(null);
   const [lastRttMs, setLastRttMs] = useState<number | null>(null);
   const [lastDispatchedTo, setLastDispatchedTo] = useState<
@@ -350,7 +357,8 @@ export function TakeoverModal({
   );
 
   const handId = hand?.hand_id ?? null;
-  const takeoverToken = hand?.takeover_token ?? 'tk_live';
+  const takeoverToken = hand?.takeover_token;
+  const demo = connectionMode === 'demo-simulation';
   const frameWidth =
     latestFrame && latestFrame.width > 0 ? latestFrame.width : DEFAULT_FRAME_WIDTH;
   const frameHeight =
@@ -360,12 +368,12 @@ export function TakeoverModal({
   handRef.current = hand;
   const activeHandIdRef = useRef(handId);
   activeHandIdRef.current = handId;
-  const takeoverTokenRef = useRef(takeoverToken);
-  takeoverTokenRef.current = takeoverToken;
+  const canSendInputRef = useRef(false);
+  canSendInputRef.current = !busy && (demo || latestFrame !== null);
+  const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const inputPendingRef = useRef(0);
   const frameDimensionsRef = useRef({ width: frameWidth, height: frameHeight });
   frameDimensionsRef.current = { width: frameWidth, height: frameHeight };
-  const qualityPresetRef = useRef(qualityPreset);
-  qualityPresetRef.current = qualityPreset;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -386,7 +394,6 @@ export function TakeoverModal({
       return;
     }
 
-    const initialPreset = QUALITY_PRESETS[qualityPresetRef.current];
     setHumanNote('');
     setRefreshSnapshot(true);
     setHumanCursor({ xPct: 54, yPct: 56 });
@@ -399,10 +406,13 @@ export function TakeoverModal({
     setViewportFocused(false);
     lastMoveSentAtRef.current = 0;
     lastWheelSentAtRef.current = 0;
-    setInputLog([
-      `takeover.acquired token=${takeoverTokenRef.current} zero_restart=true`,
-      `CDP Page.startScreencast profile=focus (${initialPreset.fps}fps, q=${initialPreset.quality})`,
-    ]);
+    setStreamError(null);
+    setInputError(null);
+    setInputLog([]);
+  }, [handId]);
+
+  useEffect(() => {
+    if (handId) viewportRef.current?.focus();
   }, [handId]);
 
   useEffect(() => {
@@ -437,7 +447,13 @@ export function TakeoverModal({
         if (!active || !mountedRef.current || frame.hand_id !== handId) {
           return;
         }
+        setStreamError(null);
         setLatestFrame(frame);
+      },
+      (message) => {
+        if (!active) return;
+        setLatestFrame(null);
+        setStreamError(message);
       }
     );
 
@@ -445,7 +461,7 @@ export function TakeoverModal({
       active = false;
       unsubscribe();
     };
-  }, [handId, qualityPreset, subscribeScreencast]);
+  }, [handId, qualityPreset, connectionMode, subscribeScreencast]);
 
   const appendTelemetry = useCallback(
     (targetHandId: string, entry: string, emitLegacyCallback: boolean) => {
@@ -464,7 +480,7 @@ export function TakeoverModal({
       options?: { logTelemetry?: boolean }
     ) => {
       const targetHandId = activeHandIdRef.current;
-      if (!targetHandId) {
+      if (!targetHandId || !canSendInputRef.current) {
         return;
       }
 
@@ -477,10 +493,18 @@ export function TakeoverModal({
         return;
       }
 
-      void onSendHandInput(targetHandId, input)
-        .then((res) => {
+      if (!shouldLog && input.kind === 'pointer' && input.event === 'move' && inputPendingRef.current > 0) return;
+      inputPendingRef.current++;
+      inputQueueRef.current = inputQueueRef.current.then(async () => {
+          if (!mountedRef.current || activeHandIdRef.current !== targetHandId || !canSendInputRef.current) return;
+          const res = await onSendHandInput(targetHandId, input);
           if (!mountedRef.current || activeHandIdRef.current !== targetHandId) {
             return;
+          }
+          if (res.accepted) {
+            if (shouldLog) setInputError(null);
+          } else {
+            setInputError(res.error || 'The daemon rejected the input.');
           }
           setLastRttMs(res.rtt_ms);
           setLastDispatchedTo(res.dispatched_to);
@@ -498,11 +522,12 @@ export function TakeoverModal({
           if (!mountedRef.current || activeHandIdRef.current !== targetHandId) {
             return;
           }
+          const message = err instanceof Error ? err.message : 'Input dispatch failed';
+          setInputError(message);
           if (shouldLog) {
-            const message = err instanceof Error ? err.message : 'input dispatch failed';
             appendTelemetry(targetHandId, `${telemetryLabel} · error (${message})`, false);
           }
-        });
+        }).finally(() => { inputPendingRef.current--; });
     },
     [appendTelemetry, onSendHandInput]
   );
@@ -568,13 +593,15 @@ export function TakeoverModal({
     return null;
   }
 
-  const queueDepth = hand.agent_queue_depth ?? 1;
+  const queueDepth = hand.agent_queue_depth;
+  const queueCount = queueDepth === undefined ? '' : ` · ${queueDepth} held`;
   const activePreset = QUALITY_PRESETS[qualityPreset];
   const frameDataUrl = latestFrame
     ? `data:image/${latestFrame.format === 'svg' ? 'svg+xml' : latestFrame.format};base64,${latestFrame.data_base64}`
     : null;
 
   const handleCopyToken = async () => {
+    if (!takeoverToken) return;
     if (copyTimerRef.current !== null) {
       clearTimeout(copyTimerRef.current);
     }
@@ -727,7 +754,7 @@ export function TakeoverModal({
       return;
     }
 
-    // Let Escape bubble to App.tsx so Esc still hands back control
+    // Let Escape reach the takeover dialog so it can include the handoff note.
     if (event.key === 'Escape') {
       return;
     }
@@ -800,7 +827,7 @@ export function TakeoverModal({
   };
 
   const triggerResume = async () => {
-    if (resuming) {
+    if (resuming || busy) {
       return;
     }
     setResuming(true);
@@ -822,6 +849,12 @@ export function TakeoverModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="takeover-modal-title"
+      onKeyDown={(event) => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        void triggerResume();
+      }}
     >
       <div className="takeover-modal">
         <div className="takeover-banner">
@@ -831,7 +864,7 @@ export function TakeoverModal({
               HUMAN TAKEOVER ACTIVE — {hand.hand_id.toUpperCase()} · {hand.name}
             </span>
             <span className="takeover-badge takeover-badge--queue">
-              Agent Queue Frozen · {queueDepth} held
+              Agent Queue Frozen{queueCount}
             </span>
             <span className="takeover-badge takeover-badge--pid">
               Zero-restart ·{' '}
@@ -845,7 +878,7 @@ export function TakeoverModal({
           </div>
 
           <div className="takeover-banner-right">
-            <div className="takeover-token-chip" title="Explicit takeover ownership token">
+            {takeoverToken && <div className="takeover-token-chip" title="Explicit takeover ownership token">
               <span className="takeover-token-label">Token</span>
               <code className="takeover-token-value">{takeoverToken}</code>
               <button
@@ -862,7 +895,7 @@ export function TakeoverModal({
                     ? 'Unavailable'
                     : 'Copy'}
               </button>
-            </div>
+            </div>}
 
             <span className="takeover-banner-meta">
               <span className="kbd">Esc</span> to hand back control
@@ -870,6 +903,9 @@ export function TakeoverModal({
           </div>
         </div>
 
+        {(error || inputError || streamError) && (
+          <p role="alert" className="hand-operation-error">{error || inputError || streamError}</p>
+        )}
         <div className="takeover-body">
           <div className="takeover-canvas-pane">
             <div className="takeover-address-bar">
@@ -898,7 +934,7 @@ export function TakeoverModal({
                 <span
                   className={`screencast-hud-pill screencast-hud-pill--source ${
                     latestFrame
-                      ? latestFrame.source === 'ws'
+                      ? latestFrame.source !== 'demo'
                         ? 'screencast-hud-pill--ws'
                         : 'screencast-hud-pill--demo'
                       : 'screencast-hud-pill--standby'
@@ -970,18 +1006,17 @@ export function TakeoverModal({
                     ref={frameImgRef}
                     className="screencast-frame-img"
                     src={frameDataUrl}
-                    alt={`Live screencast frame #${latestFrame.seq} for ${hand.name}`}
+                    alt={`Browser viewport for ${hand.name}`}
                     draggable={false}
                   />
                 ) : (
                   <div className="screencast-fallback">
                     <span className="stage-mock-eyebrow">
-                      Live CDP Screencast Focus Viewport ({hand.policy})
+                      Browser viewport
                     </span>
                     <h3 className="stage-mock-heading">{hand.title}</h3>
                     <p className="stage-mock-desc">
-                      {hand.takeover_reason ||
-                        'Connecting to focus screencast stream… Click this viewport to forward pointer, wheel, and keyboard input while the external Agent command queue remains frozen.'}
+                      {streamError ? 'Waiting for the viewport to recover.' : 'Waiting for the browser viewport.'}
                     </p>
                     <span className="screencast-fallback-status">
                       Awaiting live frame · {activePreset.label} ({activePreset.fps} FPS, Q
@@ -1017,7 +1052,7 @@ export function TakeoverModal({
               onTelemetry={(entry) => appendTelemetry(hand.hand_id, entry, false)}
             />
 
-            <div className="screencast-quickbar">
+            {demo && <div className="screencast-quickbar">
               <span className="screencast-quickbar-hint" title={hand.takeover_reason ?? undefined}>
                 {hand.takeover_reason ||
                   'Click canvas to focus · Pointer, wheel & keyboard forwarded live.'}
@@ -1048,7 +1083,7 @@ export function TakeoverModal({
                   Simulate 2FA Passed
                 </button>
               </div>
-            </div>
+            </div>}
           </div>
 
           <aside className="takeover-inspector" aria-label="Takeover session telemetry">
@@ -1067,7 +1102,7 @@ export function TakeoverModal({
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Takeover Token</span>
-                  <span className="inspector-v">{takeoverToken}</span>
+                  <span className="inspector-v">{takeoverToken ?? '—'}</span>
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Control Link</span>
@@ -1099,7 +1134,7 @@ export function TakeoverModal({
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Agent Queue</span>
-                  <span className="inspector-v">Frozen ({queueDepth} held)</span>
+                  <span className="inspector-v">Frozen{queueCount}</span>
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Engine</span>
@@ -1108,7 +1143,7 @@ export function TakeoverModal({
                 <div className="inspector-kv">
                   <span className="inspector-k">Enclave</span>
                   <span className="inspector-v">
-                    {hand.enclave} ({hand.policy})
+                    {hand.enclave}
                   </span>
                 </div>
                 <div className="inspector-kv">
@@ -1121,7 +1156,7 @@ export function TakeoverModal({
                 </div>
                 <div className="inspector-kv">
                   <span className="inspector-k">Agent Owner</span>
-                  <span className="inspector-v">{hand.agent_label ?? 'mcp-client'}</span>
+                  <span className="inspector-v">{hand.agent_label ?? '—'}</span>
                 </div>
               </div>
             </div>
@@ -1165,15 +1200,15 @@ export function TakeoverModal({
                 checked={refreshSnapshot}
                 onChange={(e) => setRefreshSnapshot(e.target.checked)}
               />
-              <span>Refresh AXTree (+1 rev)</span>
+              <span>Refresh snapshot on resume</span>
             </label>
           </div>
 
           <div className="card-actions">
-            <button type="button" className="btn" onClick={onDismiss} disabled={resuming}>
+            <button type="button" className="btn" onClick={onDismiss} disabled={resuming || busy}>
               Keep Frozen
             </button>
-            <button type="submit" className="btn btn--gold" disabled={resuming}>
+            <button type="submit" className="btn btn--gold" disabled={resuming || busy}>
               {resuming ? 'Resuming…' : 'Resume Agent (Esc)'}
             </button>
           </div>
