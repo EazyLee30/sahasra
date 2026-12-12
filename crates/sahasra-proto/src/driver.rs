@@ -369,6 +369,149 @@ fn normalize_key_name(key: String) -> String {
     }
 }
 
+const ALT_KEY_MASK: u8 = 1;
+const CONTROL_KEY_MASK: u8 = 2;
+pub(crate) const META_KEY_MASK: u8 = 4;
+const SHIFT_KEY_MASK: u8 = 8;
+
+/// Expands a validated key action into a balanced sequence of keyboard events.
+pub(crate) fn parse_key_action(input: &str) -> SahasraResult<Vec<KeyInputEvent>> {
+    let invalid = |reason: &str| {
+        SahasraError::InvalidConfig(format!("invalid key action {input:?}: {reason}"))
+    };
+    let input = match input {
+        " " | "\t" | "\r" | "\n" => input,
+        _ => input.trim(),
+    };
+    let chord = input.rsplit_once('+').filter(|_| input != "+");
+    let mut events = Vec::new();
+    let mut modifiers = 0;
+
+    let primary = if let Some((prefix, primary)) = chord {
+        for part in prefix.split('+') {
+            let key = action_key_name(part.trim());
+            let mask = key_modifier(&key);
+            if mask == 0 {
+                return Err(invalid("expected a modifier before '+'"));
+            }
+            if modifiers & mask != 0 {
+                return Err(invalid("duplicate modifier"));
+            }
+            modifiers |= mask;
+            events.push(action_key_down(key, modifiers));
+        }
+        if primary.trim().is_empty() {
+            return Err(invalid("expected a key after '+'"));
+        }
+        let key = action_key_name(primary.trim());
+        if key_modifier(&key) != 0 {
+            return Err(invalid("expected a non-modifier as the final key"));
+        }
+        key
+    } else {
+        action_key_name(input)
+    };
+
+    modifiers |= key_modifier(&primary);
+    let down = action_key_down(primary, modifiers);
+    let mut chars = down.key.chars();
+    let single_printable =
+        chars.next().is_some_and(|ch| !ch.is_control()) && chars.next().is_none();
+    if down.windows_virtual_key_code.is_none() && !single_printable {
+        return Err(invalid("unknown key name"));
+    }
+    events.push(down);
+    for index in (0..events.len()).rev() {
+        let mut up = events[index].clone();
+        modifiers &= !key_modifier(&up.key);
+        up.kind = KeyEventKind::Up;
+        up.modifiers = modifiers;
+        up.text = None;
+        events.push(up);
+    }
+    Ok(events)
+}
+
+fn action_key_down(mut key: String, modifiers: u8) -> KeyInputEvent {
+    if modifiers != 0 && key.len() == 1 {
+        let ch = char::from(key.as_bytes()[0]);
+        key = if modifiers & SHIFT_KEY_MASK != 0 {
+            "`1234567890-=[]\\;',./"
+                .chars()
+                .zip("~!@#$%^&*()_+{}|:\"<>?".chars())
+                .find_map(|(plain, shifted)| (ch == plain).then_some(shifted))
+                .unwrap_or_else(|| ch.to_ascii_uppercase())
+        } else {
+            ch.to_ascii_lowercase()
+        }
+        .to_string();
+    }
+    let mut event = KeyInputEvent::key_down(key);
+    event.modifiers = modifiers;
+    if modifiers & (ALT_KEY_MASK | CONTROL_KEY_MASK | META_KEY_MASK) != 0 {
+        event.text = None;
+    }
+    if event.text.is_none() {
+        event.kind = KeyEventKind::RawKeyDown;
+    }
+    event
+}
+
+fn key_modifier(key: &str) -> u8 {
+    match key {
+        "Alt" => ALT_KEY_MASK,
+        "Control" => CONTROL_KEY_MASK,
+        "Meta" => META_KEY_MASK,
+        "Shift" => SHIFT_KEY_MASK,
+        _ => 0,
+    }
+}
+
+fn action_key_name(key: &str) -> String {
+    let name = match key.to_ascii_lowercase().as_str() {
+        "alt" | "option" => "Alt",
+        "ctrl" | "control" => "Control",
+        "cmd" | "command" | "meta" | "super" | "win" => "Meta",
+        "shift" => "Shift",
+        "enter" | "return" | "\n" | "\r" => "Enter",
+        "tab" | "\t" => "Tab",
+        "escape" | "esc" => "Escape",
+        "backspace" => "Backspace",
+        "delete" | "del" => "Delete",
+        "insert" | "ins" => "Insert",
+        "home" => "Home",
+        "end" => "End",
+        "pageup" | "pgup" => "PageUp",
+        "pagedown" | "pgdn" => "PageDown",
+        "arrowup" | "up" => "ArrowUp",
+        "arrowdown" | "down" => "ArrowDown",
+        "arrowleft" | "left" => "ArrowLeft",
+        "arrowright" | "right" => "ArrowRight",
+        "space" | "spacebar" => " ",
+        "plus" => "+",
+        _ => {
+            let upper = key.to_ascii_uppercase();
+            return if function_key_vk(&upper).is_some() {
+                upper
+            } else {
+                key.to_owned()
+            };
+        }
+    };
+    name.to_owned()
+}
+
+fn function_key_vk(key: &str) -> Option<i32> {
+    let number = key.strip_prefix('F')?;
+    if !number.starts_with(|ch: char| ch.is_ascii_digit() && ch != '0') {
+        return None;
+    }
+    let number = number.parse::<u8>().ok()?;
+    (1..=24)
+        .contains(&number)
+        .then_some(111 + i32::from(number))
+}
+
 fn key_metadata(key: &str) -> (Option<String>, Option<i32>, Option<String>) {
     match key {
         "Enter" | "\n" | "\r" => (Some("Enter".to_owned()), Some(13), Some("\r".to_owned())),
@@ -386,6 +529,10 @@ fn key_metadata(key: &str) -> (Option<String>, Option<i32>, Option<String>) {
         "ArrowLeft" => (Some("ArrowLeft".to_owned()), Some(37), None),
         "ArrowRight" => (Some("ArrowRight".to_owned()), Some(39), None),
         "Space" | " " => (Some("Space".to_owned()), Some(32), Some(" ".to_owned())),
+        "Alt" => (Some("AltLeft".to_owned()), Some(18), None),
+        "Control" => (Some("ControlLeft".to_owned()), Some(17), None),
+        "Meta" => (Some("MetaLeft".to_owned()), Some(91), None),
+        "Shift" => (Some("ShiftLeft".to_owned()), Some(16), None),
         other if other.chars().count() == 1 => {
             let Some(ch) = other.chars().next() else {
                 return (None, None, None);
@@ -393,7 +540,10 @@ fn key_metadata(key: &str) -> (Option<String>, Option<i32>, Option<String>) {
             let (code, vk) = single_char_code_and_vk(ch);
             (code, vk, Some(other.to_owned()))
         }
-        _ => (None, None, None),
+        other => match function_key_vk(other) {
+            Some(vk) => (Some(other.to_owned()), Some(vk), None),
+            None => (None, None, None),
+        },
     }
 }
 
@@ -591,6 +741,101 @@ mod tests {
         let camoufox = DriverCapabilities::for_engine(BrowserEngine::Camoufox);
         assert!(camoufox.supports_zero_restart_takeover);
         assert_eq!(camoufox.license, "MPL-2.0");
+    }
+
+    #[test]
+    fn key_action_orders_modifiers_and_releases_them_in_reverse() {
+        use KeyEventKind::{RawKeyDown, Up};
+
+        let events = parse_key_action(" option + Ctrl + Command + SHIFT + a ").unwrap();
+        let shape: Vec<_> = events
+            .iter()
+            .map(|event| (event.kind, event.key.as_str(), event.modifiers))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (RawKeyDown, "Alt", 1),
+                (RawKeyDown, "Control", 3),
+                (RawKeyDown, "Meta", 7),
+                (RawKeyDown, "Shift", 15),
+                (RawKeyDown, "A", 15),
+                (Up, "A", 15),
+                (Up, "Shift", 7),
+                (Up, "Meta", 3),
+                (Up, "Control", 1),
+                (Up, "Alt", 0),
+            ],
+        );
+        assert!(events.iter().all(|event| event.text.is_none()));
+        assert_eq!(events[2].code.as_deref(), Some("MetaLeft"));
+        assert_eq!(events[2].windows_virtual_key_code, Some(91));
+        assert_eq!(events[4].code.as_deref(), Some("KeyA"));
+        assert_eq!(events[4].windows_virtual_key_code, Some(65));
+    }
+
+    #[test]
+    fn key_action_resolves_aliases_and_keeps_printable_text() {
+        for (name, key, code, vk, text) in [
+            ("eSc", "Escape", Some("Escape"), Some(27), None),
+            ("RETURN", "Enter", Some("Enter"), Some(13), Some("\r")),
+            ("PgDn", "PageDown", Some("PageDown"), Some(34), None),
+            ("left", "ArrowLeft", Some("ArrowLeft"), Some(37), None),
+            ("Spacebar", " ", Some("Space"), Some(32), Some(" ")),
+            ("f12", "F12", Some("F12"), Some(123), None),
+            ("+", "+", Some("Equal"), Some(187), Some("+")),
+            ("é", "é", None, None, Some("é")),
+        ] {
+            let events = parse_key_action(name).unwrap();
+            assert_eq!(events.len(), 2);
+            let down = &events[0];
+            let up = &events[1];
+            assert_eq!(down.key, key);
+            assert_eq!(down.code.as_deref(), code);
+            assert_eq!(down.windows_virtual_key_code, vk);
+            assert_eq!(down.text.as_deref(), text);
+            assert_eq!(up.key, key);
+            assert_eq!(up.modifiers, 0);
+            assert_eq!(up.text, None);
+        }
+
+        let shifted = parse_key_action("Shift+1").unwrap();
+        assert_eq!(shifted[1].key, "!");
+        assert_eq!(shifted[1].code.as_deref(), Some("Digit1"));
+        assert_eq!(shifted[1].text.as_deref(), Some("!"));
+        let shortcut = parse_key_action("Ctrl+A").unwrap();
+        assert_eq!(shortcut[1].key, "a");
+        assert_eq!(shortcut[1].text, None);
+        assert_eq!(parse_key_action("Ctrl+Plus").unwrap()[1].key, "+");
+        let command = parse_key_action("Cmd").unwrap();
+        assert_eq!(command[0].modifiers, 4);
+        assert_eq!(command[1].modifiers, 0);
+    }
+
+    #[test]
+    fn key_action_rejects_invalid_names_and_chords() {
+        for name in [
+            "",
+            "   ",
+            "KeyA",
+            "UnknownKey",
+            "Control+UnknownKey",
+            "F01",
+            "F25",
+            "ßa",
+            "\u{1}",
+            "Control+",
+            "+Tab",
+            "Shift++Tab",
+            "Alt+Control",
+            "Ctrl+Control+a",
+            "a+Shift+b",
+        ] {
+            let Err(SahasraError::InvalidConfig(message)) = parse_key_action(name) else {
+                panic!("expected invalid key error for {name:?}");
+            };
+            assert!(message.contains(&format!("{name:?}")));
+        }
     }
 
     #[test]
