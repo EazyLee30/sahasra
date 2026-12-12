@@ -183,6 +183,15 @@ export function startFixtureServer(
         });
       }
 
+      if (pathname === '/viewport') {
+        // The headless browser's outer window size is not necessarily its CSS viewport.
+        return htmlResponse(
+          '<!doctype html><title>Probe</title><h1></h1><script>' +
+          'document.querySelector("h1").textContent = "Viewport " + innerWidth + "x" + innerHeight' +
+          '</script>',
+        );
+      }
+
       if (pathname === '/docs' && (method === 'GET' || method === 'HEAD')) {
         return htmlResponse(getFixturePage('static-docs').html);
       }

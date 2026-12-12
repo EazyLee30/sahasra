@@ -107,7 +107,7 @@ function isUnsupportedEndpoint(err: unknown): boolean {
 
 /**
  * Builds the 2-step zero-browser `ProtocolPipelineSpec` exercised by BG-08
- * (`check_stock` -> `create_order` with variable chaining and 0 Chromium RAM).
+ * (`check_stock` -> `create_order` with variable chaining and no browser launch reported).
  */
 export function buildBg08TwoStepPipeline(shopBaseUrl: string): ProtocolPipelineSpec {
   return {
@@ -548,7 +548,7 @@ export async function runHarnessBg08(
       }
     }
 
-    // 4. Synthetic 2-step zero-browser ProtocolPipeline execution (0 Chromium RAM):
+    // 4. Synthetic 2-step zero-browser ProtocolPipeline execution (no browser launch reported):
     //    Step 1: GET /api/stock extracting `sku` & `status`
     //    Step 2: interpolate `{{sku}}` -> POST /api/order extracting `order_id` & `checkout_url`
     const pipelineSpec = buildBg08TwoStepPipeline(shop.url);
@@ -609,8 +609,7 @@ export async function runHarnessBg08(
     const browserSummary = summarizeSamples(browserDurations);
     const scriptPipelineSummary = summarizeSamples(scriptPipelineDurations);
 
-    const hybridP50 = Math.max(hybridSummary.p50, 0.05);
-    const speedupRatio = round2(browserSummary.p50 / hybridP50);
+    const speedupRatio = round2(browserSummary.p50 / hybridSummary.p50);
     const handoffPct = round2((handoffVerified / effectiveRounds) * 100);
 
     const metrics: Record<string, MeasuredMetric> = {
@@ -670,7 +669,7 @@ export async function runHarnessBg08(
         value: scriptPipelineBrowserLaunched ? 1 : 0,
         unit: 'bool',
         samples: effectiveRounds,
-        note: 'script_pipeline_browser_launched=false (0 Chromium RAM; 2-step zero-browser ProtocolPipeline)',
+        note: 'script_pipeline_browser_launched=false (no browser launch reported; 2-step zero-browser ProtocolPipeline)',
       },
     };
 
@@ -678,13 +677,21 @@ export async function runHarnessBg08(
       durationMs: round2(performance.now() - startedAt),
       notes: [
         `Synthetic harness BG-08 against local mock shop ${shop.url}: stock_reqs=${shop.stats.stockRequests}, etag_304=${shop.stats.etag304Responses}, order_reqs=${shop.stats.orderRequests}, clock_offset=${calibration.clockOffsetMs} ms.`,
-        `2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds): script_pipeline_latency_ms p50=${round2(scriptPipelineSummary.p50)} ms, p95=${round2(scriptPipelineSummary.p95)} ms, script_pipeline_browser_launched=false (0 Chromium RAM).`,
+        `2-step zero-browser ProtocolPipeline (${effectiveRounds} rounds): script_pipeline_latency_ms p50=${round2(scriptPipelineSummary.p50)} ms, p95=${round2(scriptPipelineSummary.p95)} ms, script_pipeline_browser_launched=false (no browser launch reported).`,
         'Strict compliance: zero CAPTCHA bypass; every triggered order stopped at pending_human_payment with checkout_url handoff.',
       ],
     });
   } finally {
     shop.stop();
   }
+}
+
+function recordDispatch(schedule: ScheduleTaskSummary, samples: number[]): void {
+  const latency = schedule.trigger_dispatch_latency_ms;
+  if (schedule.state !== 'completed' && schedule.state !== 'waiting_human_payment') {
+    throw new Error('Schedule did not reach a successful handoff: ' + schedule.state);
+  }
+  if (typeof latency === 'number' && Number.isFinite(latency) && latency >= 0) samples.push(latency);
 }
 
 async function waitForScheduleHandoff(
@@ -756,6 +763,8 @@ export async function runLiveBg08(
 
   try {
     const hybridLatencies: number[] = [];
+    const hybridWall: number[] = [];
+    const browserWall: number[] = [];
     const probeRtts: number[] = [];
     const clockOffsets: number[] = [];
     let handoffVerified = 0;
@@ -821,12 +830,8 @@ export async function runLiveBg08(
         const wallElapsedMs = performance.now() - wallStart;
 
         if (i >= 0) {
-          const dispatchLatency =
-            typeof finalSummary.trigger_dispatch_latency_ms === 'number' &&
-            Number.isFinite(finalSummary.trigger_dispatch_latency_ms)
-              ? finalSummary.trigger_dispatch_latency_ms
-              : wallElapsedMs;
-          hybridLatencies.push(dispatchLatency);
+          hybridWall.push(wallElapsedMs);
+          recordDispatch(finalSummary, hybridLatencies);
 
           if (
             typeof finalSummary.probe_rtt_ms === 'number' &&
@@ -856,7 +861,7 @@ export async function runLiveBg08(
 
     // 2. Run turbo_browser comparison rounds via POST /v1/schedules.
     const turboBrowserLatencies: number[] = [];
-    for (let i = 0; i < effectiveRounds; i += 1) {
+    for (let i = -effectiveWarmup; i < effectiveRounds; i += 1) {
       const wallStart = performance.now();
       const created = await client.createSchedule({
         name: `bg08-turbo-browser-${i}`,
@@ -884,12 +889,10 @@ export async function runLiveBg08(
           createdHandIds.add(turboHandId);
         }
         const wallElapsedMs = performance.now() - wallStart;
-        const dispatchLatency =
-          typeof finalSummary.trigger_dispatch_latency_ms === 'number' &&
-          Number.isFinite(finalSummary.trigger_dispatch_latency_ms)
-            ? finalSummary.trigger_dispatch_latency_ms
-            : wallElapsedMs;
-        turboBrowserLatencies.push(dispatchLatency);
+        if (i >= 0) {
+          browserWall.push(wallElapsedMs);
+          recordDispatch(finalSummary, turboBrowserLatencies);
+        }
       } finally {
         await cleanupSchedule(created.schedule_id, turboHandId);
       }
@@ -925,55 +928,55 @@ export async function runLiveBg08(
       }
       const wallElapsedMs = performance.now() - wallStart;
       if (i >= 0) {
-        const reportedLatency =
-          typeof runResult.total_latency_ms === 'number' &&
-          Number.isFinite(runResult.total_latency_ms)
-            ? runResult.total_latency_ms
-            : wallElapsedMs;
-        scriptPipelineLatencies.push(reportedLatency);
+        if (!runResult.ok || typeof runResult.browser_launched !== 'boolean') {
+          throw new Error('The protocol pipeline failed or did not report browser launch state');
+        }
+        scriptPipelineLatencies.push(wallElapsedMs);
         if (runResult.browser_launched) {
           scriptPipelineBrowserLaunched = true;
         }
       }
     }
 
-    const hybridSummary = summarizeSamples(hybridLatencies);
-    const turboSummary = summarizeSamples(turboBrowserLatencies);
-    const hybridP50 = Math.max(hybridSummary.p50, 0.05);
-    const speedupRatio = round2(turboSummary.p50 / hybridP50);
-    const handoffPct = round2((handoffVerified / effectiveRounds) * 100);
-
     const metrics: Record<string, MeasuredMetric> = {
-      hybrid_trigger_p95_ms: makeLatencyMetric(
-        'hybrid_trigger_p95_ms',
-        hybridSummary,
-        `Live sahasrad hybrid_protocol trigger_dispatch_latency_ms (${effectiveRounds} rounds, p50=${round2(hybridSummary.p50)} ms)`,
-      ),
-      hybrid_vs_browser_speedup_ratio: {
-        metric: 'hybrid_vs_browser_speedup_ratio',
-        value: speedupRatio,
-        unit: 'x',
-        samples: effectiveRounds,
-        note: `Live turbo_browser p50=${round2(turboSummary.p50)} ms vs hybrid_protocol p50=${round2(hybridSummary.p50)} ms`,
-      },
       human_payment_handoff_pct: {
         metric: 'human_payment_handoff_pct',
-        value: handoffPct,
+        value: round2((handoffVerified / effectiveRounds) * 100),
         unit: '%',
         samples: effectiveRounds,
-        note: `${handoffVerified}/${effectiveRounds} live hybrid_protocol schedules entered waiting_human_payment with checkout_url`,
+        note: `${handoffVerified}/${effectiveRounds} schedules entered waiting_human_payment with checkout_url`,
       },
-      trigger_dispatch_latency_ms: makeLatencyMetric(
-        'trigger_dispatch_latency_ms',
-        hybridSummary,
-        'Real daemon-reported trigger_dispatch_latency_ms for hybrid_protocol',
+      hybrid_handoff_p95_ms: makeLatencyMetric(
+        'hybrid_handoff_p95_ms', summarizeSamples(hybridWall), 'Client wall time from create through observed handoff',
       ),
-      turbo_browser_trigger_p95_ms: makeLatencyMetric(
-        'turbo_browser_trigger_p95_ms',
-        turboSummary,
-        'Real daemon-reported trigger_dispatch_latency_ms for turbo_browser',
+      browser_handoff_p95_ms: makeLatencyMetric(
+        'browser_handoff_p95_ms', summarizeSamples(browserWall), 'Client wall time from create through observed handoff',
       ),
     };
+    const hybrid = hybridLatencies.length === effectiveRounds ? summarizeSamples(hybridLatencies) : null;
+    const turbo = turboBrowserLatencies.length === effectiveRounds ? summarizeSamples(turboBrowserLatencies) : null;
+    if (hybrid) {
+      const label = 'Daemon dispatch time in ms. Zero can indicate sub-millisecond work.';
+      metrics.hybrid_trigger_p95_ms = makeLatencyMetric('hybrid_trigger_p95_ms', hybrid, label);
+      metrics.trigger_dispatch_latency_ms = makeLatencyMetric('trigger_dispatch_latency_ms', hybrid, label);
+    }
+    if (turbo) {
+      metrics.turbo_browser_trigger_p95_ms = makeLatencyMetric(
+        'turbo_browser_trigger_p95_ms', turbo, 'Daemon dispatch time for turbo_browser',
+      );
+    }
+    if (hybrid && turbo && hybrid.p50 > 0 && turbo.p50 > 0) {
+      metrics.hybrid_vs_browser_speedup_ratio = {
+        metric: 'hybrid_vs_browser_speedup_ratio',
+        value: round2(turbo.p50 / hybrid.p50),
+        unit: 'x',
+        samples: effectiveRounds,
+        note: `Daemon dispatch p50: turbo_browser ${turbo.p50} ms, hybrid_protocol ${hybrid.p50} ms`,
+      };
+    } else {
+      notes.push('Speedup left SKIP: missing dispatch telemetry or median below timer resolution.');
+    }
+    notes.push(`Client create-to-handoff p50 (includes polling): hybrid ${round2(summarizeSamples(hybridWall).p50)} ms, browser ${round2(summarizeSamples(browserWall).p50)} ms.`);
 
     if (scriptPipelineSupported && scriptPipelineLatencies.length > 0) {
       const spSummary = summarizeSamples(scriptPipelineLatencies);
@@ -987,10 +990,10 @@ export async function runLiveBg08(
         value: scriptPipelineBrowserLaunched ? 1 : 0,
         unit: 'bool',
         samples: scriptPipelineLatencies.length,
-        note: `script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}; live 2-step ProtocolPipeline)`,
+        note: `script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : 'no browser launch reported'}; live 2-step ProtocolPipeline)`,
       };
       notes.push(
-        `Live 2-step zero-browser ProtocolPipeline (${scriptPipelineLatencies.length} rounds): script_pipeline_latency_ms p50=${round2(spSummary.p50)} ms, p95=${round2(spSummary.p95)} ms, script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : '0 Chromium RAM'}).`,
+        `Live 2-step zero-browser ProtocolPipeline (${scriptPipelineLatencies.length} rounds): script_pipeline_latency_ms p50=${round2(spSummary.p50)} ms, p95=${round2(spSummary.p95)} ms, script_pipeline_browser_launched=${scriptPipelineBrowserLaunched} (${scriptPipelineBrowserLaunched ? 'Chromium launched' : 'no browser launch reported'}).`,
       );
     }
 
