@@ -1286,6 +1286,57 @@ async fn verify_form_text_actions(
     Ok(())
 }
 
+async fn verify_native_click_targeting(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let target = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
+    let click = ActKind::Click { handle: target };
+    eval_js_value(
+        driver,
+        r"
+      window.hits = [];
+      window.button = document.getElementById('apply-btn');
+      window.showCover = () => {
+        const overlay = document.createElement('div');
+        overlay.id = 'test-cover';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:9000';
+        overlay.onclick = () => hits.push('overlay');
+        document.body.append(overlay);
+      };
+      button.onclick = () => hits.push('target');
+      showCover()
+    ",
+    )
+    .await?;
+    assert!(
+        form_act(driver, hand, vec![click.clone()]).await.is_err(),
+        "covered target must fail before dispatch"
+    );
+    assert_eq!(eval_js_value(driver, "hits").await?, json!([]));
+    eval_js_value(
+        driver,
+        "document.getElementById('test-cover').remove(); button.disabled = true",
+    )
+    .await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    eval_js_value(
+        driver,
+        "button.disabled = false; button.style.visibility = 'hidden'",
+    )
+    .await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    eval_js_value(driver, "button.style.visibility = ''; button.addEventListener('mousemove', showCover, {once:true})").await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    assert_eq!(eval_js_value(driver, "hits").await?, json!([]));
+    // The center hits the button's child span. It should bubble to the button.
+    eval_js_value(driver, "document.getElementById('test-cover').remove()").await?;
+    form_act(driver, hand, vec![click]).await?;
+    assert_eq!(eval_js_value(driver, "hits").await?, json!(["target"]));
+    Ok(())
+}
+
 async fn verify_form_pointer_actions(
     driver: &ChromiumCdpDriver,
     hand: &HandId,
@@ -1558,6 +1609,7 @@ async fn real_chromium_native_form_actions() -> TestResult {
     let snapshot = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
 
     verify_form_text_actions(&driver, &hand, &snapshot).await?;
+    verify_native_click_targeting(&driver, &hand, &snapshot).await?;
     verify_form_pointer_actions(&driver, &hand, &snapshot).await?;
     verify_blocked_form_pointer_targets(&driver, &hand, &snapshot).await?;
     verify_invalid_form_targets(&driver, &hand, &snapshot).await?;

@@ -178,7 +178,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     if (action === "value") return {value: value()};
     if (action === "checked") return {value: this.checked};
 
-    if (this.matches(":disabled") || this.closest('[inert], [aria-disabled="true"]'))
+    if (this.matches(":disabled") || this.closest('button:disabled, [inert], [aria-disabled="true" i]'))
         return fail("target is disabled or inert");
     if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
         return fail("target is not visible");
@@ -189,28 +189,24 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             return fail(action === "check" ? "expected a native checkbox or radio button" : "expected a native checkbox");
         return {value: this.checked};
     }
-    if (action === "pointer") {
-        const rect = this.getBoundingClientRect();
-        const win = doc.defaultView;
-        const [x, y] = win === win.top
-            ? arg : [rect.left + rect.width / 2, rect.top + rect.height / 2];
-        if (win !== win.top) {
-            let child = win;
-            let frame;
-            while (child !== win.top) {
-                frame = child.frameElement;
-                if (!frame) return fail("native form pointer actions require same-origin frames");
-                child = child.parent;
-            }
-            if (child.document.elementFromPoint(...arg) !== frame)
-                return fail("target frame does not receive pointer events at the element's center");
-        }
+    if (action === "pointer" || action === "frame_point") {
+        const [x, y] = arg;
         let hit = doc.elementFromPoint(x, y);
         while (hit) {
             const shadow = hit.shadowRoot || (root.host === hit ? root : null);
             const inner = shadow?.elementFromPoint(x, y);
             if (!inner || inner === hit) break;
             hit = inner;
+        }
+        if (action === "frame_point") {
+            if (hit !== this || !["frame", "iframe"].includes(this.localName))
+                return fail("target frame does not receive pointer events at the element's center");
+            const rect = this.getBoundingClientRect();
+            const css = doc.defaultView.getComputedStyle(this);
+            return {value: [
+                x - rect.left - parseFloat(css.borderLeftWidth) - parseFloat(css.paddingLeft),
+                y - rect.top - parseFloat(css.borderTopWidth) - parseFloat(css.paddingTop)
+            ]};
         }
         for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
             if (el === this) return {value: true};
@@ -2393,6 +2389,16 @@ impl ChromiumCdpDriver {
             .backend_dom_node_id
             .ok_or_else(|| SahasraError::ProtocolError("target has no DOM element".to_owned()))?;
         let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
+        self.resolve_action_target(backend_id, session_id, real_id)
+            .await
+    }
+
+    async fn resolve_action_target(
+        &self,
+        backend_id: i64,
+        session_id: Option<String>,
+        real_id: i64,
+    ) -> SahasraResult<FormActionTarget> {
         let node = self
             .client
             .call_in_session(
@@ -2467,14 +2473,7 @@ impl ChromiumCdpDriver {
         let result = async {
             let target = self.form_action_target(hand_id, handle).await?;
             let result = self.apply_form_action(handle, &target, &action).await;
-            let _ = self
-                .client
-                .call_in_session(
-                    target.session_id.as_deref(),
-                    "Runtime.releaseObject",
-                    json!({ "objectId": target.remote_object }),
-                )
-                .await;
+            self.release_action_target(&target).await;
             result
         }
         .await;
@@ -2553,6 +2552,119 @@ impl ChromiumCdpDriver {
         }
     }
 
+    async fn release_action_target(&self, target: &FormActionTarget) {
+        let _ = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.releaseObject",
+                json!({ "objectId": target.remote_object }),
+            )
+            .await;
+    }
+
+    /// Validate the dispatch point in every document, including cross-origin
+    /// and sandboxed frames where window.frameElement is inaccessible to JS.
+    async fn check_pointer_path(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+    ) -> SahasraResult<()> {
+        let mut local = point;
+        let frame = self
+            .iframe_backend_frames
+            .lock()
+            .await
+            .get(&target.backend_id)
+            .cloned();
+        if let Some(frame) = frame {
+            let chain = self
+                .resolve_iframe_owner_chain(&frame.frame_id)
+                .await
+                .filter(|path| !path.is_empty())
+                .ok_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "cannot verify the target frame's pointer path".to_owned(),
+                    )
+                })?;
+            for (session, owner) in chain {
+                let parent = self.resolve_action_target(owner, session, owner).await?;
+                let result = self
+                    .call_form_target(&parent, "frame_point", json!(local))
+                    .await;
+                self.release_action_target(&parent).await;
+                let offset = result?;
+                local = offset[0].as_f64().zip(offset[1].as_f64()).ok_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "could not resolve a pointer inside the target frame".to_owned(),
+                    )
+                })?;
+            }
+        }
+        if self
+            .call_form_target(target, "pointer", json!(local))
+            .await?
+            != Value::Bool(true)
+        {
+            return Err(SahasraError::ProtocolError(
+                "target failed pointer verification".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// A stale handle can be re-resolved once before touching the pointer.
+    /// Never retry a button press, including after a navigation or a timeout.
+    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+        let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+        let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::ProtocolError(format!("click on handle `{handle}` has no DOM element"))
+        })?;
+        let (id, center) = match self
+            .get_box_model_center_for_backend_id(handle, backend_id, true)
+            .await
+        {
+            Ok(point) => (backend_id, point),
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let id = self
+                    .try_self_heal_backend_node_id(hand_id, &resolved)
+                    .await?;
+                (
+                    id,
+                    self.get_box_model_center_for_backend_id(handle, id, true)
+                        .await?,
+                )
+            }
+            Err(err) => return Err(err),
+        };
+        let (session_id, real_id) = self.resolve_backend_target(id).await;
+        let target = self.resolve_action_target(id, session_id, real_id).await?;
+        let result = async {
+            self.move_to_action_target(&target, center).await?;
+            let (x, y) = center;
+            self.dispatch_pointer_batch(&[
+                PointerInputEvent::down(x, y, MouseButton::Left),
+                PointerInputEvent::up(x, y, MouseButton::Left),
+            ])
+            .await
+        }
+        .await;
+        self.release_action_target(&target).await;
+        result
+    }
+
+    async fn move_to_action_target(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+    ) -> SahasraResult<()> {
+        self.check_pointer_path(target, point).await?;
+        self.dispatch_pointer_input(PointerInputEvent::move_to(point.0, point.1))
+            .await?;
+        // A hover handler can replace or cover the target before mouse-down.
+        self.check_pointer_path(target, point).await
+    }
+
     async fn form_pointer_center(
         &self,
         handle: &str,
@@ -2561,13 +2673,7 @@ impl ChromiumCdpDriver {
         let (x, y) = self
             .get_box_model_center_for_backend_id(handle, target.backend_id, true)
             .await?;
-        self.call_form_target(target, "pointer", json!([x, y]))
-            .await?;
-        self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
-            .await?;
-        // Moving the pointer can open a menu or otherwise cover the target.
-        self.call_form_target(target, "pointer", json!([x, y]))
-            .await?;
+        self.move_to_action_target(target, (x, y)).await?;
         Ok((x, y))
     }
 
@@ -3020,13 +3126,7 @@ impl ChromiumCdpDriver {
             ActKind::Navigate { url } => {
                 self.navigate_raw(url).await?;
             }
-            ActKind::Click { handle } => {
-                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
-                let (x, y) = self
-                    .resolve_element_center(hand_id, &resolved, true)
-                    .await?;
-                self.click_at(x, y).await?;
-            }
+            ActKind::Click { handle } => self.execute_click_handle(hand_id, handle).await?,
             ActKind::Type {
                 handle,
                 text,
@@ -5122,6 +5222,7 @@ mod tests {
             | "Accessibility.enable"
             | "Runtime.enable"
             | "Network.enable"
+            | "Runtime.releaseObject"
             | "DOM.focus"
             | "Page.stopScreencast" => json!({ "id": id, "result": {} }),
             "Page.navigate" => {
@@ -5143,6 +5244,11 @@ mod tests {
                 handle_mock_cdp_eval(st, id, expr)
             }
             "Accessibility.getFullAXTree" => mock_ax_tree_response(st, id),
+            "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
+                "id": id, "result": { "result": { "value": {"value": true} } }
+            }),
+
             "DOM.getBoxModel" => json!({
                 "id": id,
                 "result": { "model": { "content": [100.0, 200.0, 200.0, 200.0, 200.0, 240.0, 100.0, 240.0] } }
@@ -6224,6 +6330,7 @@ mod tests {
                 }
 
                 if let Some((ref target_method, count)) = expected_burst
+                    && params["type"] != "mouseMoved"
                     && (target_method == &method
                         || target_method
                             .strip_suffix('*')
@@ -6312,8 +6419,8 @@ mod tests {
             assert_eq!(st.key_events[2]["key"], "Enter");
         }
 
-        // 2. Click pipelines all 3 mouse events (move, down, up) in 1 FIFO burst.
-        arm_burst_barrier(&driver, "Input.dispatchMouseEvent", 3).await;
+        // 2. Recheck after the move, then pipeline mouse-down and mouse-up together.
+        arm_burst_barrier(&driver, "Input.dispatchMouseEvent", 2).await;
         let click_req = ActRequest {
             actions: vec![ActKind::Click {
                 handle: "@h10:e3".to_owned(),
@@ -6321,7 +6428,7 @@ mod tests {
         };
         let click_out = tokio::time::timeout(Duration::from_secs(2), driver.act(&hand, &click_req))
             .await
-            .expect("click_at must pipeline mouseMoved/mousePressed/mouseReleased concurrently")
+            .expect("button press and release must be pipelined after hit testing")
             .unwrap();
         assert_eq!(click_out.applied, 1);
         {

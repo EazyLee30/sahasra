@@ -10055,6 +10055,7 @@ mod tests {
             | "Accessibility.enable"
             | "Runtime.enable"
             | "Network.enable"
+            | "Runtime.releaseObject"
             | "DOM.focus"
             | "Browser.close"
             | "Input.dispatchKeyEvent" => json!({ "id": id, "result": {} }),
@@ -10112,6 +10113,11 @@ mod tests {
                 handle_mock_cdp_eval(state, id, expr)
             }
             "Accessibility.getFullAXTree" => mock_ax_tree_payload(state, id),
+            "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
+                "id": id, "result": { "result": { "value": {"value": true} } }
+            }),
+
             "DOM.getBoxModel" => json!({
                 "id": id,
                 "result": {
