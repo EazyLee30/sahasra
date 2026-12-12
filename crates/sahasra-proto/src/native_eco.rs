@@ -1378,13 +1378,14 @@ impl NativeDriverState {
                     {
                         Some(sanitize_input_value(
                             meta.input_type.as_deref().unwrap_or("text"),
+                            meta.constraints.multiple_email,
                             text,
                         ))
                     }
                     _ => None,
                 };
                 if let Some(value) = new_value {
-                    self.set_control_value(id, value);
+                    self.edit_control_value(id, value);
                 }
             }
         } else if let Some(node) =
@@ -1483,6 +1484,9 @@ impl NativeDriverState {
                 "select on handle `{handle}` failed: target element is not a <select> control"
             )));
         };
+        if meta.disabled {
+            return Ok(());
+        }
         let id = meta.dom_id;
         let Some(option) = find_select_option(&select.options, value) else {
             return Err(SahasraError::ProtocolError(format!(
@@ -1755,6 +1759,13 @@ impl NativeDriverState {
             .map(|meta| meta.dom_id)
     }
 
+    fn edit_control_value(&mut self, id: i64, value: String) {
+        if let Some(meta) = self.elements.get_mut(&id) {
+            meta.user_edited = true;
+        }
+        self.set_control_value(id, value);
+    }
+
     fn reset_form(&mut self, form_id: usize) {
         let Some(form) = self.forms.get(&form_id) else {
             return;
@@ -1762,6 +1773,7 @@ impl NativeDriverState {
         for id in &form.entries {
             if let Some(meta) = self.elements.get_mut(id) {
                 meta.value.clone_from(&meta.initial_value);
+                meta.user_edited = false;
                 if let Some(select) = &mut meta.select {
                     select.selected.clone_from(&select.defaults);
                 }
@@ -1786,6 +1798,39 @@ impl NativeDriverState {
         }
     }
 
+    fn validate_form(&self, form: &FormMeta) -> SahasraResult<()> {
+        let controls = || form.entries.iter().filter_map(|id| self.elements.get(id));
+        let mut required_radio_groups = HashSet::new();
+        let mut checked_radio_groups = HashSet::new();
+        for radio in controls().filter(|meta| meta.is_radio()) {
+            if let Some(name) = radio.name_attr.as_deref().filter(|name| !name.is_empty()) {
+                if radio.constraints.required {
+                    required_radio_groups.insert(name);
+                }
+                if radio.value.as_deref() == Some("true") {
+                    checked_radio_groups.insert(name);
+                }
+            }
+        }
+
+        for meta in controls().filter(|meta| !meta.is_barred_from_validation()) {
+            if meta.is_radio() {
+                let missing = match meta.name_attr.as_deref().filter(|name| !name.is_empty()) {
+                    Some(name) => {
+                        required_radio_groups.contains(name) && !checked_radio_groups.contains(name)
+                    }
+                    None => meta.constraints.required && meta.value.as_deref() != Some("true"),
+                };
+                if missing {
+                    return Err(meta.validation_error("required radio group has no selection"));
+                }
+            } else {
+                meta.validate_value()?;
+            }
+        }
+        Ok(())
+    }
+
     fn build_form_submission(
         &self,
         form_id: usize,
@@ -1800,6 +1845,9 @@ impl NativeDriverState {
             .unwrap_or(&form.method);
         if method.eq_ignore_ascii_case("dialog") {
             return Ok(None);
+        }
+        if !form.no_validate && !submitter.is_some_and(|meta| meta.submit_no_validate) {
+            self.validate_form(form)?;
         }
         let action = submitter
             .and_then(|m| m.submit_action.as_deref())
@@ -1822,7 +1870,11 @@ impl NativeDriverState {
         }
         let mut fields = Vec::new();
         for id in &form.entries {
-            let Some(meta) = self.elements.get(id).filter(|meta| !meta.disabled) else {
+            let Some(meta) = self
+                .elements
+                .get(id)
+                .filter(|meta| !meta.disabled && !meta.in_datalist)
+            else {
                 continue;
             };
             let Some(name) = meta.name_attr.as_ref().filter(|name| !name.is_empty()) else {
@@ -1858,7 +1910,17 @@ impl NativeDriverState {
             {
                 fields.push((name.clone(), "UTF-8".to_owned()));
             } else {
-                fields.push((name.clone(), meta.value.clone().unwrap_or_default()));
+                let value = meta.value.as_deref().unwrap_or_default();
+                // Invalid numeric edits represent a bad-input state with an empty
+                // submission value, even when validation was explicitly bypassed.
+                let value = if meta.input_type.as_deref() == Some("number")
+                    && !has_form_number_syntax(value)
+                {
+                    ""
+                } else {
+                    value
+                };
+                fields.push((name.clone(), value.to_owned()));
             }
         }
 
@@ -1889,7 +1951,7 @@ impl NativeDriverState {
         if meta.tag == "textarea" && !meta.readonly {
             let mut value = meta.value.clone().unwrap_or_default();
             value.push('\n');
-            self.set_control_value(meta.dom_id, value);
+            self.edit_control_value(meta.dom_id, value);
             return Ok(None);
         }
         let Some(form_id) = meta.form_id else {
@@ -3401,6 +3463,7 @@ struct SelectState {
     selected: Vec<usize>,
     defaults: Vec<usize>,
     multiple: bool,
+    placeholder: Option<usize>,
 }
 
 impl SelectState {
@@ -3426,6 +3489,7 @@ impl SelectState {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent control attributes and edit state.
 struct InteractiveElementMeta {
     dom_id: i64,
     document_id: i64,
@@ -3437,8 +3501,11 @@ struct InteractiveElementMeta {
     form_id: Option<usize>,
     disabled: bool,
     readonly: bool,
+    in_datalist: bool,
+    constraints: FormConstraints,
     initial_value: Option<String>,
     value: Option<String>,
+    user_edited: bool,
     checked_value: String,
     submit_value: Option<String>,
     select: Option<SelectState>,
@@ -3446,6 +3513,7 @@ struct InteractiveElementMeta {
     submit_action: Option<String>,
     submit_method: Option<String>,
     submit_enctype: Option<String>,
+    submit_no_validate: bool,
 }
 
 impl InteractiveElementMeta {
@@ -3504,6 +3572,181 @@ impl InteractiveElementMeta {
                 )
             )
     }
+
+    fn is_barred_from_validation(&self) -> bool {
+        self.disabled
+            || self.in_datalist
+            || self.is_button_like()
+            || self.input_type.as_deref() == Some("hidden")
+            || (self.readonly && matches!(self.tag.as_str(), "input" | "textarea"))
+    }
+
+    fn validation_error(&self, reason: &str) -> SahasraError {
+        let target = self.name_attr.as_deref().filter(|name| !name.is_empty());
+        // Field values may contain credentials. Identify the control without
+        // including its current value in the error.
+        SahasraError::ProtocolError(match target {
+            Some(name) => format!("Native HTTP Eco form validation failed for {name:?}: {reason}"),
+            None => format!(
+                "Native HTTP Eco form validation failed for unnamed {}: {reason}",
+                self.tag
+            ),
+        })
+    }
+
+    fn validate_value(&self) -> SahasraResult<()> {
+        let constraints = &self.constraints;
+        let value = self.value.as_deref().unwrap_or_default();
+        let kind = self.input_type.as_deref().unwrap_or_default();
+        let fail = |reason| Err(self.validation_error(reason));
+
+        if let Some(select) = &self.select {
+            if constraints.required
+                && (select.selected.is_empty()
+                    || select.selected.first() == select.placeholder.as_ref()
+                        && select.selected.len() == 1)
+            {
+                return fail("required select has no selection");
+            }
+            return Ok(());
+        }
+        if self.is_checkbox() {
+            return if constraints.required && value != "true" {
+                fail("required checkbox is unchecked")
+            } else {
+                Ok(())
+            };
+        }
+        if self.is_file_input() && (constraints.required || !value.is_empty()) {
+            return fail("file input validation is unsupported");
+        }
+        if matches!(kind, "range" | "color") {
+            return if self.name_attr.as_ref().is_some_and(|name| !name.is_empty()) {
+                fail("range and color form values are unsupported")
+            } else {
+                Ok(())
+            };
+        }
+        if value.is_empty() {
+            return if constraints.required {
+                fail("required value is missing")
+            } else {
+                Ok(())
+            };
+        }
+
+        if constraints.pattern {
+            return fail("HTML pattern validation is unsupported");
+        }
+        if self.user_edited
+            && (constraints.min_length.is_some() || constraints.max_length.is_some())
+        {
+            let length = value.encode_utf16().count();
+            if constraints.min_length.is_some_and(|min| length < min) {
+                return fail("value is shorter than minlength");
+            }
+            if constraints.max_length.is_some_and(|max| length > max) {
+                return fail("value is longer than maxlength");
+            }
+        }
+        if let Some(number) = &constraints.number {
+            return number
+                .validate(value, self.initial_value.as_deref())
+                .map_err(|reason| self.validation_error(reason));
+        }
+        match kind {
+            "email" if !valid_form_email(value, constraints.multiple_email) => {
+                fail("invalid email address")
+            }
+            "url" => validate_form_url(value).map_err(|reason| self.validation_error(reason)),
+            "date" | "month" | "week" | "time" | "datetime-local" => {
+                fail("date and time input validation is unsupported")
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct FormConstraints {
+    required: bool,
+    pattern: bool,
+    min_length: Option<usize>,
+    max_length: Option<usize>,
+    multiple_email: bool,
+    number: Option<NumberConstraints>,
+}
+
+impl FormConstraints {
+    fn from_node(node: &DomNode, input_type: Option<&str>) -> Self {
+        let text = matches!(
+            input_type,
+            Some("text" | "search" | "tel" | "url" | "email" | "password")
+        );
+        let length = |attr| {
+            (text || node.tag == "textarea")
+                .then(|| node.attr(attr).and_then(parse_html_nonnegative_integer))
+                .flatten()
+        };
+        Self {
+            required: node.has_attr("required"),
+            pattern: text && node.has_attr("pattern"),
+            min_length: length("minlength"),
+            max_length: length("maxlength"),
+            multiple_email: input_type == Some("email") && node.has_attr("multiple"),
+            number: (input_type == Some("number")).then(|| NumberConstraints {
+                min: node.attr("min").map(ToOwned::to_owned),
+                max: node.attr("max").map(ToOwned::to_owned),
+                step: node.attr("step").map(ToOwned::to_owned),
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct NumberConstraints {
+    min: Option<String>,
+    max: Option<String>,
+    step: Option<String>,
+}
+
+impl NumberConstraints {
+    fn validate(&self, value: &str, initial_value: Option<&str>) -> Result<(), &'static str> {
+        const UNSUPPORTED: &str = "number values and bounds must use plain decimals with up to six fractional digits and magnitude at most 10^9";
+        if !has_form_number_syntax(value) {
+            return Err("invalid number");
+        }
+        let value = scaled_form_number(value).ok_or(UNSUPPORTED)?;
+        let parse = |value: &str| scaled_form_number(value).ok_or(UNSUPPORTED);
+        let min = self.min.as_deref().map(parse).transpose()?;
+        let max = self.max.as_deref().map(parse).transpose()?;
+        if min.is_some_and(|min| value < min) {
+            return Err("number is below min");
+        }
+        if max.is_some_and(|max| value > max) {
+            return Err("number is above max");
+        }
+        if self
+            .step
+            .as_deref()
+            .is_some_and(|step| step.eq_ignore_ascii_case("any"))
+        {
+            return Ok(());
+        }
+        let step = self.step.as_deref().map_or(Ok(FORM_NUMBER_SCALE), parse)?;
+        if step <= 0 {
+            return Err("nonpositive number step is unsupported");
+        }
+        let base = match (min, initial_value.filter(|value| !value.is_empty())) {
+            (Some(min), _) => min,
+            (None, Some(initial)) => parse(initial)?,
+            (None, None) => 0,
+        };
+        if (value - base) % step != 0 {
+            return Err("number does not match step");
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3511,6 +3754,7 @@ struct FormMeta {
     action: String,
     method: String,
     enctype: String,
+    no_validate: bool,
     entries: Vec<i64>,
 }
 
@@ -4285,6 +4529,7 @@ impl DomBuilder {
                     action,
                     method,
                     enctype,
+                    no_validate: attrs.contains_key("novalidate"),
                     entries: Vec::new(),
                 },
             );
@@ -5031,17 +5276,164 @@ fn crlf(value: &str) -> String {
     normalize_line_breaks(value).replace('\n', "\r\n")
 }
 
-fn sanitize_input_value(input_type: &str, value: &str) -> String {
+fn sanitize_input_value(input_type: &str, multiple_email: bool, value: &str) -> String {
     match input_type {
         "text" | "search" | "tel" | "password" => value.replace(['\r', '\n'], ""),
+        "email" if multiple_email => value
+            .replace(['\r', '\n'], "")
+            .split(',')
+            .map(str::trim_ascii)
+            .collect::<Vec<_>>()
+            .join(","),
         "url" | "email" => value.replace(['\r', '\n'], "").trim_ascii().to_owned(),
         _ => value.to_owned(),
     }
 }
 
+fn parse_html_nonnegative_integer(value: &str) -> Option<usize> {
+    let value = value.trim_ascii_start();
+    let digits = value
+        .strip_prefix('+')
+        .unwrap_or(value)
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?;
+    (!digits.is_empty()).then(|| digits.parse().unwrap_or(usize::MAX))
+}
+
+fn is_ascii_domain_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn valid_form_email(value: &str, multiple: bool) -> bool {
+    (multiple || !value.contains(','))
+        && value.split(',').all(|address| {
+            address.split_once('@').is_some_and(|(local, domain)| {
+                !local.is_empty()
+                    && local
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".!#$%&'*+-/=?^_`{|}~".contains(&b))
+                    && domain.split('.').all(is_ascii_domain_label)
+            })
+        })
+}
+
+fn validate_form_url(value: &str) -> Result<(), &'static str> {
+    const UNSUPPORTED: &str = "URL validation supports ordinary ASCII HTTP and HTTPS URLs";
+    const INVALID: &str = "invalid absolute URL";
+    let (scheme, _) = value.split_once(':').ok_or(INVALID)?;
+    if !is_valid_scheme(scheme) {
+        return Err(INVALID);
+    }
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(UNSUPPORTED);
+    }
+    if !value.is_ascii() {
+        return Err(UNSUPPORTED);
+    }
+    if value
+        .bytes()
+        .any(|b| !b.is_ascii_alphanumeric() && !b"!$&'()*+,-./:;=?@_~%#[]".contains(&b))
+        || value.match_indices('%').any(|(at, _)| {
+            !value
+                .as_bytes()
+                .get(at + 1..at + 3)
+                .is_some_and(|escape| escape.iter().all(u8::is_ascii_hexdigit))
+        })
+    {
+        return Err(INVALID);
+    }
+    let url = value.parse::<Uri>().map_err(|_| INVALID)?;
+    let authority = url.authority().ok_or(INVALID)?.as_str();
+    if authority.contains(['@', '%']) {
+        return Err(UNSUPPORTED);
+    }
+    let host_and_port = authority
+        .rsplit_once(']')
+        .map_or(authority, |(_, tail)| tail);
+    if host_and_port
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| !port.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return Err(INVALID);
+    }
+    let parsed = parse_url(value).ok_or(INVALID)?;
+    if authority.starts_with('[') {
+        parsed
+            .host
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| INVALID)?;
+    } else {
+        let host = parsed.host.strip_suffix('.').unwrap_or(&parsed.host);
+        let last = host.rsplit('.').next().unwrap_or_default();
+        if last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            // WHATWG numeric host parsing also accepts short, octal and hex IPs.
+            // Restrict the supported subset to canonical dotted IPv4.
+            parsed
+                .host
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|_| UNSUPPORTED)?;
+        } else if !host.split('.').all(is_ascii_domain_label) {
+            return Err(UNSUPPORTED);
+        }
+    }
+    Ok(())
+}
+
+fn has_form_number_syntax(value: &str) -> bool {
+    let mantissa = value.split(['e', 'E']).next().unwrap_or_default();
+    !value.starts_with('+')
+        && !mantissa.ends_with('.')
+        && value.parse::<f64>().is_ok_and(f64::is_finite)
+}
+
+const FORM_NUMBER_SCALE: i64 = 1_000_000;
+
+fn scaled_form_number(value: &str) -> Option<i64> {
+    if !has_form_number_syntax(value) || value.contains(['e', 'E']) {
+        return None;
+    }
+    let absolute = value.strip_prefix('-').unwrap_or(value);
+    let (whole, fraction) = absolute.split_once('.').unwrap_or((absolute, ""));
+    let whole: i64 = if whole.is_empty() {
+        0
+    } else {
+        whole.parse().ok()?
+    };
+    let places = u32::try_from(fraction.len()).ok()?;
+    let multiplier = 10_i64.pow(6_u32.checked_sub(places)?);
+    let fraction: i64 = if fraction.is_empty() {
+        0
+    } else {
+        fraction.parse().ok()?
+    };
+    let scaled = whole
+        .checked_mul(FORM_NUMBER_SCALE)?
+        .checked_add(fraction * multiplier)?;
+    (scaled <= 1_000_000_000 * FORM_NUMBER_SCALE).then_some(if value.starts_with('-') {
+        -scaled
+    } else {
+        scaled
+    })
+}
+
 fn collect_select_state(nodes: &[DomNode], select_idx: usize) -> SelectState {
     let select = &nodes[select_idx];
     let multiple = select.has_attr("multiple");
+    let display_size = select
+        .attr("size")
+        .and_then(parse_html_nonnegative_integer)
+        .filter(|size| *size > 0)
+        .unwrap_or(if multiple { 4 } else { 1 });
     let options = element_children(select)
         .flat_map(|idx| {
             let direct = (nodes[idx].tag == "option").then_some(idx).into_iter();
@@ -5085,11 +5477,7 @@ fn collect_select_state(nodes: &[DomNode], select_idx: usize) -> SelectState {
         selected
             .next_back()
             .or_else(|| {
-                let expanded = select
-                    .attr("size")
-                    .and_then(|size| size.trim().parse::<usize>().ok())
-                    .is_some_and(|size| size > 1);
-                if expanded {
+                if display_size > 1 {
                     None
                 } else {
                     options.iter().position(|option| !option.disabled)
@@ -5098,11 +5486,17 @@ fn collect_select_state(nodes: &[DomNode], select_idx: usize) -> SelectState {
             .into_iter()
             .collect::<Vec<_>>()
     };
+    let placeholder = (display_size == 1
+        && options.first().is_some_and(|option| {
+            option.value.is_empty() && nodes[option.dom_idx].parent == Some(select_idx)
+        }))
+    .then_some(0);
     SelectState {
         options,
         selected: defaults.clone(),
         defaults,
         multiple,
+        placeholder,
     }
 }
 
@@ -5176,7 +5570,10 @@ fn build_interactive_meta(
                 "file" => Some(String::new()),
                 _ => Some(sanitize_input_value(
                     &kind,
-                    node.attr("value").unwrap_or_default(),
+                    node.has_attr("multiple"),
+                    node.attr("value")
+                        .filter(|value| kind != "number" || has_form_number_syntax(value))
+                        .unwrap_or_default(),
                 )),
             };
             input_type = Some(kind);
@@ -5196,6 +5593,14 @@ fn build_interactive_meta(
         _ => return None,
     };
 
+    let constraints = FormConstraints::from_node(node, input_type.as_deref());
+    let mut parent = node.parent;
+    let in_datalist = std::iter::from_fn(|| {
+        let ancestor = &nodes[parent?];
+        parent = ancestor.parent;
+        Some(ancestor)
+    })
+    .any(|ancestor| ancestor.tag == "datalist");
     Some(InteractiveElementMeta {
         dom_id,
         document_id,
@@ -5211,8 +5616,11 @@ fn build_interactive_meta(
         form_id,
         disabled: node.disabled,
         readonly: node.has_attr("readonly"),
+        in_datalist,
+        constraints,
         value: initial_value.clone(),
         initial_value,
+        user_edited: false,
         checked_value: node.attr("value").unwrap_or("on").to_owned(),
         submit_value: node.attr("value").map(ToOwned::to_owned),
         select,
@@ -5220,6 +5628,7 @@ fn build_interactive_meta(
         submit_action: node.attr("formaction").map(ToOwned::to_owned),
         submit_method: node.attr("formmethod").map(ToOwned::to_owned),
         submit_enctype: node.attr("formenctype").map(ToOwned::to_owned),
+        submit_no_validate: node.has_attr("formnovalidate"),
     })
 }
 

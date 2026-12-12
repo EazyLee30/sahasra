@@ -290,6 +290,13 @@ Implemented in [`crates/sahasra-runtime/src/engine_matrix.rs`](../crates/sahasra
 - **`default_full_engine`**: `"chromium"` when Chromium/Chrome is discovered; otherwise `"none"` (an installed `camoufox` binary is reported as available for explicit selection without silently replacing Chromium as `default_full_engine`).
 - **Strict AGPL Boundary**: `cargo-deny` v2 ([`deny.toml`](../deny.toml)) forbids all AGPL/GPL/LGPL crates across the workspace. `lightpanda` (`byob_agpl_external: true`) is strictly user-supplied out-of-process over CDP WebSocket.
 
+**Native HTTP Eco form validation.** For static HTML forms, button activation and implicit Enter submission check constraints before creating a GET or POST request. A failed check returns a protocol error naming the control and leaves the current page open so the value can be corrected. Field values are omitted from errors.
+
+- Required checks cover text inputs, textareas, selects, checkbox checkedness, and radio groups. The checks use current values and selections, including HTML defaults and resets. Disabled controls and controls in disabled fieldsets are skipped, with the usual first-legend exception. Readonly inputs and textareas are skipped. An unnamed control can block validation, and a selected disabled option can satisfy a required select while being omitted from the submitted fields.
+- Text length checks apply to edits and count UTF-16 code units. Email checks support single and comma-separated addresses. URL field checks support ordinary ASCII HTTP and HTTPS addresses. Number checks cover `min`, `max`, and `step` (including `any`) for plain decimals of magnitude at most 10⁹ with up to six fractional digits.
+- Active HTML `pattern` checks, unsupported URL and numeric formats, nonempty date/time values, required or populated file controls, and named range or color values produce a protocol error when native validation is enabled. Use a full browser for forms that depend on JavaScript validation, browser-specific controls, or upload behavior.
+- A form's `novalidate` or the activated submitter's `formnovalidate` skips these checks. GET and POST encoding and the existing outbound URL policy still apply.
+
 ### 3.2 Phase 7 Multi-Kind Hands (`ApiHand`, `McpHand`, `DesktopHand`) & Phase 4 Hybrid DAGs
 
 #### 1. `ApiHand` (`POST /v1/hands/api/invoke`, [`crates/sahasra-runtime/src/api_hand.rs`](../crates/sahasra-runtime/src/api_hand.rs))
