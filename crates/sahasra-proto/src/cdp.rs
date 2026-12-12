@@ -176,6 +176,7 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
 // Chromium and page listeners see native events.
 const FORM_ACTION_JS: &str = r#"function(action, arg) {
     const fail = error => ({error});
+    const blocked = reason => ({blocked: reason});
     if (!this.isConnected || this.nodeType !== 1)
         return fail("STALE_ELEMENT_REF: target is not a connected element");
     const doc = this.ownerDocument;
@@ -188,9 +189,9 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     if (action === "checked") return {value: this.checked};
 
     if (this.matches(":disabled") || this.closest('button:disabled, [inert], [aria-disabled="true" i]'))
-        return fail("target is disabled or inert");
+        return blocked("target is disabled or inert");
     if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
-        return fail("target is not visible");
+        return blocked("target is not visible");
 
     if (action === "check" || action === "uncheck") {
         if (this.localName !== "input" ||
@@ -209,7 +210,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         }
         if (action === "frame_point") {
             if (hit !== this || !["frame", "iframe"].includes(this.localName))
-                return fail("target frame does not receive pointer events at the element's center");
+                return blocked("target frame does not receive pointer events at the element's center");
             const rect = this.getBoundingClientRect();
             const css = doc.defaultView.getComputedStyle(this);
             return {value: [
@@ -220,7 +221,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
             if (el === this) return {value: true};
         }
-        return fail("target does not receive pointer events at its center");
+        return blocked("target does not receive pointer events at its center");
     }
 
     if (action === "edit") {
@@ -229,13 +230,13 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         if (!editable && !singleLine && this.localName !== "textarea")
             return fail("expected a text input, textarea or contenteditable host");
         if (this.readOnly || this.getAttribute("aria-readonly") === "true")
-            return fail("target is read-only");
+            return blocked("target is read-only");
         if (singleLine && arg.includes("\n"))
             return fail("single-line text inputs cannot contain line breaks");
     }
     this.focus();
     if (!this.isConnected || root.activeElement !== this)
-        return fail("target did not receive focus");
+        return blocked("target did not receive focus");
     if (action === "focus" || (editable ? arg === "" && emptyEditable() : value() === arg))
         return {value: false};
 
@@ -249,7 +250,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         this.select();
     }
     if (!this.isConnected || root.activeElement !== this)
-        return fail("target lost focus during selection");
+        return blocked("target lost focus during selection");
     return {value: true};
 }"#;
 
@@ -2541,6 +2542,9 @@ impl ChromiumCdpDriver {
             ));
         }
         let outcome = &result["result"]["value"];
+        if let Some(reason) = outcome["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         if let Some(reason) = outcome["error"].as_str() {
             return Err(SahasraError::ProtocolError(reason.to_owned()));
         }

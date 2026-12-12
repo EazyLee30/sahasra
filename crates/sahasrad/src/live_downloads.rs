@@ -38,6 +38,7 @@ impl LiveBrowserRuntime {
                 debug_port,
                 process,
                 driver,
+                ..
             } => {
                 if downloads.is_none() {
                     let ws =

@@ -2337,7 +2337,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
   });
 
   test('constants mirror all Rust core ErrorCode, CommercialFeature, and DaemonEvent enums', () => {
-    expect(ERROR_CODES).toHaveLength(14);
+    expect(ERROR_CODES).toHaveLength(15);
+    expect(ERROR_CODES).toContain('TARGET_NOT_ACTIONABLE');
     expect(ERROR_CODES).toContain('NETWORK_REQUEST_NOT_FOUND');
     expect(ERROR_CODES).toContain('RAM_BUDGET_EXCEEDED');
     expect(ERROR_CODES).toContain('LICENSE_REQUIRED');

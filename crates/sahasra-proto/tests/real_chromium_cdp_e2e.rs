@@ -1315,7 +1315,9 @@ async fn verify_native_click_targeting(
     )
     .await?;
     assert!(
-        form_act(driver, hand, vec![click.clone()]).await.is_err(),
+        form_act(driver, hand, vec![click.clone()])
+            .await
+            .is_err_and(|err| matches!(err, sahasra_core::SahasraError::TargetNotActionable(_))),
         "covered target must fail before dispatch"
     );
     assert_eq!(eval_js_value(driver, "hits").await?, json!([]));
