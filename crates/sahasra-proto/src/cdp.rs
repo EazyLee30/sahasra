@@ -181,6 +181,38 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
   this.dispatchEvent(new Event('change', { bubbles: true }));
   return { ok: true, value: this.value };
 }"#;
+
+// The same probe runs before DOM.focus and again before dispatch because
+// focusing a field can redirect focus or change the field's editability.
+const TYPE_TARGET_JS: &str = r#"function(requireFocus) {
+    if (!this.isConnected) return {detached: true};
+    const editor = this.localName === "input"
+        ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
+        : this.localName === "textarea" ||
+          (this.isContentEditable && this.localName !== "button" && this.localName !== "select");
+    if (!editor) return {blocked: "expected an editable text input, textarea or contenteditable element"};
+    if (this.matches(":disabled")) return {blocked: "target is disabled"};
+    for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+        if (el.matches('[inert], [aria-disabled="true" i]'))
+            return {blocked: "target is disabled or inert"};
+    }
+    if (this.readOnly || this.matches('[aria-readonly="true" i]'))
+        return {blocked: "target is read-only"};
+    const doc = this.ownerDocument;
+    if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
+        return {blocked: "target is not visible"};
+    if (requireFocus) {
+        for (let el = this; el;) {
+            const root = el.getRootNode();
+            if (root.activeElement !== el)
+                return {blocked: "target did not retain keyboard focus"};
+            el = root.host;
+        }
+        if (!doc.hasFocus()) return {blocked: "target document does not have keyboard focus"};
+    }
+    return {ready: true};
+}"#;
+
 // Prepare or inspect the resolved DOM object. CDP input performs the edits so
 // Chromium and page listeners see native events.
 const FORM_ACTION_JS: &str = r#"function(action, arg) {
@@ -2395,62 +2427,95 @@ impl ChromiumCdpDriver {
         text: &str,
         submit: bool,
     ) -> SahasraResult<()> {
-        let mut focused = false;
-        let mut active_backend_id = resolved.backend_dom_node_id;
+        let _guard = self.keyboard_input.lock().await;
+        self.ensure_keyboard_input()?;
+        let backend_id = resolved.backend_dom_node_id.ok_or_else(|| {
+            SahasraError::TargetNotActionable(format!(
+                "type on handle `{}` requires a DOM element",
+                resolved.handle
+            ))
+        })?;
+        let target = match self.focus_type_target(backend_id).await {
+            Err(err) if is_stale_dom_node_error(&err) => {
+                let healed_id = self
+                    .try_self_heal_backend_node_id(hand_id, resolved)
+                    .await?;
+                self.focus_type_target(healed_id).await?
+            }
+            other => other?,
+        };
+        // A focus handler may redirect focus or remove the element. Do not
+        // heal or retry the dispatch after a focus attempt has succeeded.
+        let result = match self.check_type_target(&target, true).await {
+            Ok(()) => self.type_text_locked(text, submit).await,
+            Err(err) => Err(err),
+        };
+        self.release_action_target(&target).await;
+        result
+    }
 
-        if let Some(backend_id) = active_backend_id {
-            let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
-            match self
-                .client
+    async fn focus_type_target(&self, backend_id: i64) -> SahasraResult<FormActionTarget> {
+        let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
+        let target = self
+            .resolve_action_target(backend_id, session_id, real_id)
+            .await?;
+        let result = async {
+            self.check_type_target(&target, false).await?;
+            self.client
                 .call_in_session(
-                    session_id.as_deref(),
+                    target.session_id.as_deref(),
                     "DOM.focus",
                     json!({ "backendNodeId": real_id }),
                 )
                 .await
-            {
-                Ok(_) => {
-                    focused = true;
-                }
-                Err(err) if is_stale_dom_node_error(&err) => {
-                    let healed_id = self
-                        .try_self_heal_backend_node_id(hand_id, resolved)
-                        .await?;
-                    active_backend_id = Some(healed_id);
-                    let (healed_session, healed_real) =
-                        self.resolve_backend_target(healed_id).await;
-                    if self
-                        .client
-                        .call_in_session(
-                            healed_session.as_deref(),
-                            "DOM.focus",
-                            json!({ "backendNodeId": healed_real }),
-                        )
-                        .await
-                        .is_ok()
-                    {
-                        focused = true;
-                    } else {
-                        let (x, y) = self
-                            .get_box_model_center_for_backend_id(&resolved.handle, healed_id, false)
-                            .await?;
-                        self.click_at(x, y).await?;
-                        focused = true;
-                    }
-                }
-                Err(_) => {}
-            }
         }
-
-        if !focused {
-            let mut updated = resolved.clone();
-            updated.backend_dom_node_id = active_backend_id;
-            if let Ok((x, y)) = self.resolve_element_center(hand_id, &updated, false).await {
-                self.click_at(x, y).await?;
-            }
+        .await;
+        if let Err(err) = result {
+            self.release_action_target(&target).await;
+            return Err(err);
         }
+        Ok(target)
+    }
 
-        self.type_text(text, submit).await
+    async fn check_type_target(
+        &self,
+        target: &FormActionTarget,
+        require_focus: bool,
+    ) -> SahasraResult<()> {
+        let result = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": target.remote_object,
+                    "functionDeclaration": TYPE_TARGET_JS,
+                    "arguments": [{ "value": require_focus }],
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails").filter(|v| !v.is_null()) {
+            return Err(SahasraError::TargetNotActionable(format!(
+                "could not verify the type target: {}",
+                extract_eval_exception_message(exception)
+            )));
+        }
+        let outcome = &result["result"]["value"];
+        if outcome["detached"].as_bool() == Some(true) {
+            return Err(SahasraError::ProtocolError(format!(
+                "{STALE_ELEMENT_REF_CODE}: type target node is detached"
+            )));
+        }
+        if outcome["ready"].as_bool() == Some(true) {
+            return Ok(());
+        }
+        Err(SahasraError::TargetNotActionable(
+            outcome["blocked"]
+                .as_str()
+                .unwrap_or("could not verify the type target")
+                .to_owned(),
+        ))
     }
 
     async fn execute_select_handle(
@@ -3527,19 +3592,13 @@ impl ChromiumCdpDriver {
             .unwrap_or(false)
     }
 
-    async fn click_at(&self, x: f64, y: f64) -> SahasraResult<()> {
-        let events = [
-            PointerInputEvent::move_to(x, y),
-            PointerInputEvent::down(x, y, MouseButton::Left),
-            PointerInputEvent::up(x, y, MouseButton::Left),
-        ];
-        self.dispatch_pointer_batch(&events).await
-    }
-
     pub(crate) async fn type_text(&self, text: &str, submit: bool) -> SahasraResult<()> {
         let _guard = self.keyboard_input.lock().await;
         self.ensure_keyboard_input()?;
+        self.type_text_locked(text, submit).await
+    }
 
+    async fn type_text_locked(&self, text: &str, submit: bool) -> SahasraResult<()> {
         if self.insert_text_supported.load(Ordering::Relaxed) {
             let calls = build_insert_text_cdp_calls(text, submit);
             if calls.is_empty() {
@@ -5575,6 +5634,9 @@ mod tests {
             "Browser.getVersion" => json!({ "id": id, "result": { "userAgent": st.user_agent } }),
             "Accessibility.getFullAXTree" => mock_ax_tree_response(st, id),
             "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["functionDeclaration"] == TYPE_TARGET_JS => json!({
+                "id": id, "result": { "result": { "value": {"ready": true} } }
+            }),
             "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
                 "id": id, "result": { "result": { "value": {"value": true} } }
             }),
