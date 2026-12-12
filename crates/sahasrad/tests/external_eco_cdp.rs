@@ -961,7 +961,7 @@ while True:
 
         let unavailable = opt_out_backend
             .migrate_hand(
-                fallback.hand_id.clone(),
+                &fallback.hand_id,
                 MigrateRequest {
                     target_mode: EngineMode::Eco,
                     target_engine: Some(BrowserEngine::Obscura),
