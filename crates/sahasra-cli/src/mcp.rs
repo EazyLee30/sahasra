@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use sahasra_core::network_detail::{MAX_NETWORK_REQUEST_ID_BYTES, NetworkDetailQuery};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
     InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
@@ -3266,7 +3266,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf",
+        "description": "Inspect browser",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3277,16 +3277,16 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
+                "kind": { "enum": ["console", "network", "screenshot", "pdf"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
                 "failed_only": { "type": "boolean" },
                 "limit": { "type": "integer" },
-                "request_id": { "type": "string", "minLength": 1, "maxLength": MAX_NETWORK_REQUEST_ID_BYTES, "description": "Inspect this retained network request on the current Hand target" },
-                "include_body": { "type": "boolean", "description": "With request_id, include a bounded text response body when available" },
+                "request_id": { "type": "string" },
+                "include_body": { "type": "boolean" },
                 "full_page": { "type": "boolean" },
-                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "format": { "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer" },
                 "selector": { "type": "string" },
                 "landscape": { "type": "boolean" },

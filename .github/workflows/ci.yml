@@ -49,13 +49,13 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Unit & integration tests
-        run: cargo test --workspace
       - name: Browser network detail localhost fixture
         env:
           SAHASRA_E2E_CHROME_REQUIRED: "1"
           SAHASRA_CHROMIUM_NO_SANDBOX: "1"
         run: cargo test -p sahasrad --test browser_network_detail -- --nocapture
+      - name: Unit & integration tests
+        run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
         run: cargo test -p sahasra-proto --test w2_token_compression_gate -- --nocapture
       - name: Check rustdoc
