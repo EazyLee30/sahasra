@@ -6780,6 +6780,17 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
           return wrap(payload);
         }
 
+        if (url.pathname === '/v1/hands/h1/dialog') {
+          if (req.method === 'GET') {
+            return wrap({ hand_id: 'h1', pending: {
+              id: 'dlg1', kind: 'prompt', message: 'Name?', url: 'http://localhost/',
+              default_prompt: 'Guest', frame_id: null,
+            } });
+          }
+          const decision = body as { dialog_id: string; action: string };
+          return wrap({ hand_id: 'h1', dialog_id: decision.dialog_id, action: decision.action });
+        }
+
         if (req.method === 'GET' && url.pathname.endsWith('/network')) {
           const handId = decodeURIComponent(
             url.pathname.slice('/v1/hands/'.length, -'/network'.length),
@@ -6957,6 +6968,21 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
     const batchRes = await client.batch('h1', { actions });
     expect(batchRes.applied).toBe(7);
     expect(observed[2]?.body).toEqual({ actions });
+  });
+
+  test('dialog inspection and explicit resolution preserve empty prompt text', async () => {
+    const client = createSahasraClient({ baseUrl: waveLBaseUrl });
+    const status = await client.browserDialog('h1');
+    expect(status.pending?.kind).toBe('prompt');
+    expect(status.pending?.default_prompt).toBe('Guest');
+    const resolution = await client.resolveBrowserDialog('h1', {
+      dialog_id: 'dlg1', action: 'accept', text: '',
+    });
+    expect(resolution).toEqual({ hand_id: 'h1', dialog_id: 'dlg1', action: 'accept' });
+    expect(observed.map(({ method, rawPath, body }) => [method, rawPath, body])).toEqual([
+      ['GET', '/v1/hands/h1/dialog', undefined],
+      ['POST', '/v1/hands/h1/dialog', { dialog_id: 'dlg1', action: 'accept', text: '' }],
+    ]);
   });
 
   test('consoleLogs, networkLogs, captureScreenshot, and screenshot alias handle query params, payloads, encoding, and errors', async () => {

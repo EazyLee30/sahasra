@@ -30,13 +30,15 @@ impl BrowserDialogs {
     /// Consume dialog events on the receive loop, including sensitive `userInput` on close.
     /// Chromium handles these on the top-level page session, even for dialogs from frames.
     pub(crate) fn consume(&self, event: &CdpEvent) -> bool {
-        if !matches!(
-            event.method.as_str(),
-            "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"
-        ) {
+        if !self.enabled.load(Ordering::Relaxed)
+            || !matches!(
+                event.method.as_str(),
+                "Page.javascriptDialogOpening" | "Page.javascriptDialogClosed"
+            )
+        {
             return false;
         }
-        if event.session_id.is_none() && self.enabled.load(Ordering::Relaxed) {
+        if event.session_id.is_none() {
             if event.method == "Page.javascriptDialogClosed" {
                 self.clear();
             } else if let Some(dialog) = parse_opening(&event.params) {
@@ -108,35 +110,39 @@ impl ChromiumCdpDriver {
                 "JavaScript dialog changed; inspect the pending dialog again".to_owned(),
             ));
         }
-        self.client()
-            .call_uninterrupted(
-                None,
-                "Page.handleJavaScriptDialog",
-                params,
-                RESOLUTION_TIMEOUT,
-            )
-            .await
-            .map_err(|_| {
-                SahasraError::ProtocolError(
-                    "Chromium could not resolve the JavaScript dialog".to_owned(),
+        tokio::time::timeout(RESOLUTION_TIMEOUT, async {
+            self.client()
+                .call_uninterrupted(
+                    None,
+                    "Page.handleJavaScriptDialog",
+                    params,
+                    RESOLUTION_TIMEOUT,
                 )
-            })?;
-        tokio::time::timeout(
-            RESOLUTION_TIMEOUT,
-            changes.wait_for(|dialog| {
-                dialog
-                    .as_ref()
-                    .is_none_or(|dialog| dialog.id != req.dialog_id)
-            }),
-        )
+                .await
+                .map_err(|_| {
+                    SahasraError::ProtocolError(
+                        "Chromium could not resolve the JavaScript dialog".to_owned(),
+                    )
+                })?;
+            changes
+                .wait_for(|dialog| {
+                    dialog
+                        .as_ref()
+                        .is_none_or(|dialog| dialog.id != req.dialog_id)
+                })
+                .await
+                .map_err(|_| {
+                    SahasraError::ProtocolError("Chromium dialog tracking closed".to_owned())
+                })?;
+            Ok(())
+        })
         .await
         .map_err(|_| {
             SahasraError::ProtocolError(
-                "Chromium did not report the JavaScript dialog closing".to_owned(),
+                "timed out resolving the JavaScript dialog; inspect the pending dialog again"
+                    .to_owned(),
             )
         })?
-        .map_err(|_| SahasraError::ProtocolError("Chromium dialog tracking closed".to_owned()))?;
-        Ok(())
     }
 }
 

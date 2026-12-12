@@ -3399,14 +3399,14 @@ impl LiveChromiumBackend {
             };
             let driver = entry.current_driver().await?;
 
-            let batch = self.execute_act_batch(
+            let batch = Box::pin(self.execute_act_batch(
                 &driver,
                 &canonical_id,
                 &auth.principal,
                 &req.actions,
                 initial_rev,
                 &entry.cancel,
-            );
+            ));
             let (applied, last_snapshot_rev, eval_results) = match &driver {
                 LiveHandDriver::Chromium(cdp) => cdp.client().while_no_dialog(batch).await?,
                 _ => batch.await?,

@@ -89,6 +89,7 @@ async fn run_dialog_cases(router: Router, url: String) -> TestResult {
     let other = create_hand(&router, "dialog-other", "full", None).await?;
     let alert_id = check_click_dialog(&router, &path, &url, &other).await?;
     check_eval_dialog(&router, &act_path, &dialog_path, &alert_id).await?;
+    check_beforeunload(&router, &path, &url).await?;
 
     let eco = create_hand(&router, "dialog-unsupported", "eco", None).await?;
     let eco_path = format!("/v1/hands/{}/dialog", eco.hand_id);
@@ -226,6 +227,46 @@ async fn check_takeover_dialog(
     Ok(())
 }
 
+async fn check_beforeunload(router: &Router, path: &str, url: &str) -> TestResult {
+    // The real click earlier gave this document the sticky activation Chromium
+    // requires before allowing a beforeunload dialog.
+    let (status, _) = eval(router, &format!("{path}/act"), "window.onbeforeunload = event => { event.preventDefault(); event.returnValue = true; }; true").await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, envelope) = timeout(
+        Duration::from_secs(5),
+        request(
+            router,
+            Method::POST,
+            &format!("{path}/navigate"),
+            Some(json!({ "url": format!("{url}next") })),
+            None,
+        ),
+    )
+    .await??;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{envelope}");
+    let dialog_path = format!("{path}/dialog");
+    let pending = read_dialog(router, &dialog_path)
+        .await?
+        .ok_or_else(|| std::io::Error::other("missing beforeunload dialog"))?;
+    assert_eq!(
+        pending.kind,
+        sahasra_core::browser_dialogs::BrowserDialogKind::BeforeUnload
+    );
+    let (status, envelope) = request(
+        router,
+        Method::POST,
+        &dialog_path,
+        Some(json!({"dialog_id": pending.id, "action":"dismiss"})),
+        None,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{envelope}");
+    let (status, envelope) = eval(router, &format!("{path}/act"), "window.location.href").await?;
+    assert_eq!(status, StatusCode::OK, "{envelope}");
+    assert_eq!(envelope["data"]["eval_results"], json!([url]));
+    Ok(())
+}
+
 async fn check_eval_dialog(
     router: &Router,
     act: &str,
@@ -348,7 +389,9 @@ async fn real_chromium_browser_dialogs() -> TestResult {
     let fixture = tokio::spawn(async move {
         axum::serve(
             listener,
-            Router::new().route("/", get(|| async { Html(FIXTURE) })),
+            Router::new()
+                .route("/", get(|| async { Html(FIXTURE) }))
+                .route("/next", get(|| async { Html("<title>Next</title>") })),
         )
         .await
     });
