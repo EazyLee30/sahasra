@@ -24,7 +24,7 @@ pub enum HandDownloadsCommand {
     List,
     /// Inspect a single download.
     Status { download_id: String },
-    /// Allow one same-origin loopback HTTP attachment before clicking its link.
+    /// Allow one same-origin HTTPS or literal-loopback HTTP attachment before clicking its link.
     Enable { url: String },
     /// Cancel an armed or in-progress download.
     Cancel { download_id: String },

@@ -20,7 +20,7 @@ use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
     NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
     SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse,
+    SnapshotResponse, sha256_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -317,9 +317,56 @@ struct DevToolsLogStore {
     total_network_captured: usize,
     network_detail: NetworkDetailStore,
     pending_network_starts: HashMap<String, (Option<f64>, Instant)>,
+    hidden_download_urls: VecDeque<[u8; 32]>,
+    hidden_download_requests: VecDeque<String>,
 }
 
 impl DevToolsLogStore {
+    fn hide_download_url(&mut self, url: &str) {
+        let digest = sha256_bytes(url.as_bytes());
+        self.hidden_download_urls.retain(|value| *value != digest);
+        if self.hidden_download_urls.len() >= 32 {
+            self.hidden_download_urls.pop_front();
+        }
+        self.hidden_download_urls.push_back(digest);
+        self.network.retain(|entry| entry.url != url);
+    }
+
+    fn is_hidden_download_event(&mut self, params: &Value) -> bool {
+        let Some(id) = params["requestId"].as_str() else {
+            return false;
+        };
+        if self
+            .hidden_download_requests
+            .iter()
+            .any(|known| known == id)
+        {
+            return true;
+        }
+        if self.hidden_download_urls.is_empty()
+            || ![
+                &params["request"],
+                &params["response"],
+                &params["redirectResponse"],
+            ]
+            .into_iter()
+            .filter_map(|payload| payload["url"].as_str())
+            .any(|url| {
+                self.hidden_download_urls
+                    .contains(&sha256_bytes(url.as_bytes()))
+            })
+        {
+            return false;
+        }
+        if self.hidden_download_requests.len() >= MAX_DEVTOOLS_LOG_ENTRIES {
+            self.hidden_download_requests.pop_front();
+        }
+        self.hidden_download_requests.push_back(id.to_owned());
+        self.network.retain(|entry| entry.request_id != id);
+        self.pending_network_starts.remove(id);
+        true
+    }
+
     fn record_event(&mut self, method: &str, params: &Value, is_root_target: bool) {
         match method {
             "Runtime.consoleAPICalled" => self.record_console_api(params),
@@ -1220,11 +1267,17 @@ fn handle_cdp_text_frame(
         if dialogs.consume(&event) {
             return;
         }
-        if is_devtools_log_method(method) {
+        if is_devtools_log_method(method) || method.starts_with("Network.") {
             let store = devtools_sink.lock().ok().and_then(|g| g.clone());
             if let Some(store) = store
                 && let Ok(mut guard) = store.lock()
             {
+                // Omit the controlled request and its headers from both DevTools logs and
+                // subscriptions, including the script recorder. The download gate uses a
+                // separate CDP connection and still receives the exact URL.
+                if method.starts_with("Network.") && guard.is_hidden_download_event(&event.params) {
+                    return;
+                }
                 guard.record_event(method, &event.params, event.session_id.is_none());
             }
         }
@@ -1454,6 +1507,17 @@ impl ChromiumCdpDriver {
     /// Exposes the underlying [`CdpClient`] for advanced CDP calls or event subscriptions.
     pub fn client(&self) -> &CdpClient {
         &self.client
+    }
+
+    /// Excludes an authorized attachment URL and its request events from browser diagnostics.
+    pub fn hide_controlled_download_url(&self, url: &str) -> SahasraResult<()> {
+        self.devtools_logs
+            .lock()
+            .map_err(|_| {
+                SahasraError::Internal("could not protect download diagnostics".to_owned())
+            })?
+            .hide_download_url(url);
+        Ok(())
     }
 
     /// Invalidates all cached snapshot handles across tracked hands.

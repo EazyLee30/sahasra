@@ -1,9 +1,9 @@
 # Controlled browser downloads
 
-A live Full Chromium Hand can retain one explicitly authorized attachment at a time. Open the local page in the Hand, enable the exact attachment URL, and then click the link or otherwise trigger that top-level navigation.
+A live Full Chromium Hand can retain one explicitly authorized attachment at a time. Open the page in the Hand, enable the exact attachment URL, and then click the link or otherwise trigger that top-level navigation.
 
 ```sh
-sahasra hand downloads h1 enable http://127.0.0.1:8080/export
+sahasra hand downloads h1 enable https://files.example.com/export
 sahasra snapshot h1
 sahasra act h1 click @h1:e4
 sahasra hand downloads h1 list
@@ -15,10 +15,11 @@ Use the element handle from your snapshot and the download ID returned by `enabl
 
 ## Access and limits
 
-- The URL must be same-origin with the current page and use HTTP on a literal loopback address, such as `127.0.0.1` or `[::1]`. Only a top-level `GET` to the authorized URL can be captured. The response must be an HTTP 200 attachment and provide a single `Content-Length` with identity encoding. Redirects, blobs, cross-origin and external downloads, partial responses, and chunked or compressed responses are outside this flow.
+- The page and attachment must share a scheme, host, and effective port. HTTPS uses Chromium's normal certificate validation. Plain HTTP is available only on literal loopback IPs such as `127.0.0.1` or `[::1]`. Both URLs must be free of embedded credentials, and the attachment URL must omit fragments.
+- Only a direct, top-level `GET` to the exact authorized URL can be captured, including its query string. The response must be an HTTP 200 attachment with a single `Content-Length` and identity encoding. Redirects, blobs, cross-origin requests, and partial, chunked, or compressed responses are outside this flow.
 - Each transfer has an 8 MiB maximum and a 60-second window from enable to completion. Each Hand retains up to four entries, with at most 32 MiB of completed content. Terminal entries expire after five minutes. Enabling a fifth entry evicts the oldest. Close, hibernation, or runtime replacement discards the Hand's files. Takeover and primary-page navigation cancel any open download authorization.
 - Chrome writes approved transfers to a private, disposable staging directory identified by a browser-generated GUID. Completion is checked against the approved byte count before retention. The site-provided name is a display label. The download API accepts only the URL or opaque ID, and the CLI alone receives the operator's output path.
-- The normal enclave, network, RBAC, and takeover checks apply. The bytes remain scoped to the Hand that captured them, including when Hands share a Chromium process.
+- The normal enclave, network, RBAC, and takeover checks apply. Download responses and events omit the attachment URL. Network audit records contain the host and port, and the Hand's network diagnostics and script recorder omit the authorized request. For URLs with a query string, metadata also omits the suggested name. The bytes remain scoped to the Hand that captured them, including when Hands share a Chromium process.
 
 ## API and MCP
 
@@ -26,7 +27,7 @@ Use the element handle from your snapshot and the download ID returned by `enabl
 | --- | --- |
 | List metadata | `GET /v1/hands/{id}/downloads` |
 | Read status | `GET /v1/hands/{id}/downloads/{download_id}` |
-| Enable | `POST /v1/hands/{id}/downloads` with `{"action":"enable","url":"http://127.0.0.1:8080/export"}` |
+| Enable | `POST /v1/hands/{id}/downloads` with `{"action":"enable","url":"https://files.example.com/export"}` |
 | Cancel | `POST /v1/hands/{id}/downloads` with `{"action":"cancel","download_id":"…"}` |
 | Read completed bytes | `GET /v1/hands/{id}/downloads/{download_id}/content` returns `byte_len` and `data_b64` in the JSON envelope |
 

@@ -1,14 +1,15 @@
 use sahasra_core::downloads::{
     BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
 };
+use sahasra_proto::BrowserDriver as _;
 
 use super::{
-    AuditRecord, EngineMode, HandId, LiveBrowserRuntime, LiveChromiumBackend, LiveHandEntry,
-    PolicyAction, SahasraError, SahasraResult, json, poll_browser_ws_url,
+    AuditRecord, EngineMode, HandId, LiveBrowserRuntime, LiveChromiumBackend, LiveHandDriver,
+    LiveHandEntry, PolicyAction, SahasraError, SahasraResult, json, poll_browser_ws_url,
     require_inspectable_state, require_running_state,
 };
 use crate::backend::downloads_unsupported;
-use crate::downloads::{HandDownloads, local_attachment_url};
+use crate::downloads::{HandDownloads, attachment_url};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -193,24 +194,29 @@ impl LiveChromiumBackend {
                 url: current_url,
             }),
         )
-        .await?;
+        .await
+        .map_err(|error| match error {
+            SahasraError::PolicyDenied(_) => SahasraError::PolicyDenied(
+                "download action was denied by enclave policy".to_owned(),
+            ),
+            _ => SahasraError::Internal("could not evaluate download policy".to_owned()),
+        })?;
         let approved_url = if let BrowserDownloadCommand::Enable { url } = &command {
-            let page_url = entry
-                .current_driver()
-                .await?
-                .current_url()
-                .await
-                .map_err(|_| {
-                    SahasraError::ProtocolError("could not inspect the download page".to_owned())
-                })?;
-            let url = local_attachment_url(&page_url, url)?;
+            let LiveHandDriver::Chromium(driver) = entry.current_driver().await? else {
+                return Err(downloads_unsupported());
+            };
+            let page_url = driver.current_url().await.map_err(|_| {
+                SahasraError::ProtocolError("could not inspect the download page".to_owned())
+            })?;
+            let url = attachment_url(&page_url, url)?;
             self.enforce_network_url(
                 &enclave,
-                url.as_str(),
+                &url.origin().ascii_serialization(),
                 Some(entry.hand_id.clone()),
                 &req_auth.auth.principal,
             )
             .await?;
+            driver.hide_controlled_download_url(url.as_str())?;
             Some(url)
         } else {
             None
