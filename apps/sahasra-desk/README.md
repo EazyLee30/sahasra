@@ -1,0 +1,38 @@
+# Sahasra Desk
+
+## Connect to a daemon
+
+For native Desk, start the daemon with `sahasra start` and launch Desk. The native bridge uses the local daemon socket. For a custom socket or an RBAC-protected daemon, pass `SAHASRA_SOCKET` and `SAHASRA_TOKEN` to the Desk process. Select **Refresh Connection** after starting the daemon.
+
+For Desk in a browser, use the Vite server's same-origin HTTP and WebSocket proxy. In separate local terminals, run:
+
+```sh
+sahasrad --listen-tcp 127.0.0.1:47821
+```
+
+```sh
+cd apps/sahasra-desk
+bun install --frozen-lockfile
+bun run dev
+```
+
+Open `http://127.0.0.1:1420` and select **Live**. Keep the displayed HTTP base URL set to Desk's own origin. To use another local daemon port, set `VITE_SAHASRA_DAEMON_URL=http://127.0.0.1:<port>` when running Vite. If the daemon requires a Bearer token, enter it in Desk and apply the connection. `bun run preview` also supports the proxy. A separately hosted build needs a same-origin gateway forwarding `/v1/` and WebSocket upgrades to the daemon. Sahasrad v1.3.4 does not serve CORS headers.
+
+## Browser Hands
+
+Choose **New Hand** to start a Full browser Hand. The daemon needs a local Chromium-compatible browser. Leave the start URL blank for `about:blank`.
+
+Use **Inspect** to navigate, go back or forward, reload, capture page and accessibility snapshots, and open console, network, or export controls. **Close Hand** ends the browser session after confirmation. **Refresh Hands** reads the list from the daemon, including Hands created externally.
+
+Use **Hibernate** and **Wake** to checkpoint and restore a Hand. **Takeover** opens the browser viewport with human input forwarding. Native Desk displays periodically refreshed screenshots through the socket. HTTP Desk uses the daemon's screencast with screenshot capture as a fallback. **Keep Frozen** dismisses the viewport, and **Focus** reopens it. **Resume Agent** or Escape submits the handoff note and returns control to the agent.
+
+**Demo** loads interactive fixtures. Live connection, permission, and Hand-operation errors appear in Desk.
+
+## Checks
+
+```sh
+bun test
+bun run typecheck
+bun run build
+CARGO_BUILD_JOBS=2 cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+```
