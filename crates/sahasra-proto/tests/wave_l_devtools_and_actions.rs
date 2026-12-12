@@ -782,6 +782,10 @@ fn handle_self_heal_cdp_rpc(
             };
             (resp, Vec::new())
         }
+        "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => (
+            json!({ "id": id, "result": { "result": { "value": {"value": true} } } }),
+            Vec::new(),
+        ),
         "Runtime.callFunctionOn" => {
             let target = params["arguments"][0]["value"]
                 .as_str()
