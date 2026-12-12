@@ -169,6 +169,8 @@ Additional non-gated telemetry recorded in the JSON report: `trigger_dispatch_la
 
 Live BG-08 converts the daemon's microsecond samples to milliseconds when available and falls back to legacy millisecond samples. Both profiles need a dispatch sample for every measured round and a positive median to report speedup. Client create-to-handoff latency includes polling and is recorded separately.
 
+Each live schedule has 15 seconds after creation to reach handoff. A failed, cancelled, or timed-out schedule fails BG-08, including during warmup. The report names the profile, round, and last observed state and retains measurements from completed sample rounds. When the daemon lacks the schedules endpoint, BG-08 reports a skip.
+
 ```bash
 # Offline deterministic harness verification
 bun run benchmarks/runner.ts --mode harness --gate bg08 --warmup 1 --rounds 3
