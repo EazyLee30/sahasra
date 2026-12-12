@@ -19,6 +19,8 @@ We tested the installed release against local HTTP fixtures on 2026-12-12. The C
 
 The [full comparison](head-to-head.md) and [raw samples](head-to-head.json) also cover four different page shapes, compact snapshots and PNG sizes. The PNG row is Chrome DevTools capture only. The optional cua-driver check only lists tools. No vision model or desktop task was timed.
 
+For behavior on prefilled, covered and disabled controls, see the [separate action comparison](action-outcomes.md). It includes a source build and uses no performance timings.
+
 ## How much did the timings change?
 
 The primary run used four blocks. A block exercises each variant in the same order with a fresh session, one warmup and three recorded observations per variant. B2 creates a new browser or Hand for each cold sample. B4 reuses a loaded browser within the block. The table above pools the twelve measured observations for each variant. Only these two suites use repeated timing.
