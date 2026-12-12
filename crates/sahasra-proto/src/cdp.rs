@@ -176,9 +176,10 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
 // focusing a field can redirect focus or change the field's editability.
 const TYPE_TARGET_JS: &str = r#"function(requireFocus) {
     if (!this.isConnected) return {detached: true};
-    const editor = this.localName === "textarea" || this.isContentEditable ||
-        (this.localName === "input" &&
-         ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type));
+    const editor = this.localName === "input"
+        ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
+        : this.localName === "textarea" ||
+          (this.isContentEditable && this.localName !== "button" && this.localName !== "select");
     if (!editor) return {blocked: "expected an editable text input, textarea or contenteditable element"};
     if (this.matches(":disabled")) return {blocked: "target is disabled"};
     for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {

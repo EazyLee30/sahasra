@@ -11,7 +11,7 @@ use super::{
     wait_for_page_load_complete,
 };
 
-pub(super) const HTML: &str = r##"<!doctype html>
+pub(super) const HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <title>Type target fixture</title>
 <form id="form">
@@ -47,7 +47,7 @@ pub(super) const HTML: &str = r##"<!doctype html>
   remote.hostname = 'localhost';
   document.querySelector('#remote-frame').src = remote;
 </script>
-"##;
+"#;
 
 pub(super) const FRAME_HTML: &str =
     r#"<!doctype html><meta charset="utf-8"><label>Cross-origin editor <input></label>"#;
@@ -142,12 +142,14 @@ async fn type_rejects_invalid_targets_without_dispatching_clicks_text_or_enter()
     };
     fixture
         .eval(
-            r#"
+            r"
         document.querySelector('#first').focus();
         document.querySelector('#hidden').hidden = true;
+        document.querySelector('#apply-btn').contentEditable = 'true';
+        document.querySelector('#checkbox').contentEditable = 'true';
         window.oldDetached = document.querySelector('#detached');
         oldDetached.remove();
-    "#,
+    ",
         )
         .await?;
     let button = find_handle_by_role_and_name(&fixture.snapshot, "button", "Ordinary button")?;
@@ -195,12 +197,12 @@ async fn type_keeps_caret_insertion_submit_healing_and_frame_routing() -> TestRe
     };
     fixture
         .eval(
-            r#"
+            r"
         document.querySelector('#first').focus();
         document.querySelector('#first').setSelectionRange(2, 2);
         window.oldReplaced = document.querySelector('#replace');
         oldReplaced.replaceWith(oldReplaced.cloneNode());
-    "#,
+    ",
         )
         .await?;
     let first = fixture.textbox("First field")?;
@@ -231,12 +233,12 @@ async fn type_keeps_caret_insertion_submit_healing_and_frame_routing() -> TestRe
     assert_eq!(
         fixture
             .eval(
-                r#"[
+                r"[
         document.querySelector('#replace').value, oldReplaced.value,
         document.querySelector('#edit').textContent,
         document.querySelector('#local-frame').contentDocument.querySelector('input').value,
         document.activeElement.id
-    ]"#
+    ]"
             )
             .await?,
         json!(["healed", "", "editable", "local typed", "remote-frame"])
