@@ -10129,6 +10129,37 @@ mod tests {
     static MOCK_PID_COUNTER: AtomicU64 = AtomicU64::new(900_000_000);
 
     #[derive(Debug)]
+    struct MockLocalStoragePreload {
+        origin: (String, String, u16),
+        entries: BTreeMap<String, String>,
+    }
+
+    impl MockLocalStoragePreload {
+        fn from_source(source: &str) -> Option<Self> {
+            let (_, target) = source.split_once("new URL(")?;
+            let target: String = serde_json::Deserializer::from_str(target)
+                .into_iter()
+                .next()?
+                .ok()?;
+            let (_, entries) = source.split_once("JSON.parse(")?;
+            let entries: String = serde_json::Deserializer::from_str(entries)
+                .into_iter()
+                .next()?
+                .ok()?;
+            Some(Self {
+                origin: Self::origin(&target)?,
+                entries: serde_json::from_str(&entries).ok()?,
+            })
+        }
+
+        fn origin(url: &str) -> Option<(String, String, u16)> {
+            let (scheme, _) = url.split_once("://")?;
+            let (host, port) = NetPolicyGuard::parse_url_host_port(url)?;
+            Some((scheme.to_ascii_lowercase(), host, port))
+        }
+    }
+
+    #[derive(Debug)]
     struct MockCdpPageState {
         history: Vec<(i64, String, String)>,
         current_index: usize,
@@ -10137,6 +10168,8 @@ mod tests {
         click_count: usize,
         cookies: Vec<Value>,
         local_storage: BTreeMap<String, String>,
+        local_storage_preload: Option<MockLocalStoragePreload>,
+        local_storage_preloaded: bool,
         blocked_urls: Vec<String>,
     }
 
@@ -10150,6 +10183,8 @@ mod tests {
                 click_count: 0,
                 cookies: Vec::new(),
                 local_storage: BTreeMap::new(),
+                local_storage_preload: None,
+                local_storage_preloaded: false,
                 blocked_urls: Vec::new(),
             }
         }
@@ -10162,6 +10197,16 @@ mod tests {
                 .map_or(("about:blank", "Blank"), |(_, url, title)| {
                     (url.as_str(), title.as_str())
                 })
+        }
+
+        fn apply_local_storage_preload(&mut self, url: &str) {
+            self.local_storage_preloaded = false;
+            if let Some(preload) = &self.local_storage_preload
+                && MockLocalStoragePreload::origin(url).as_ref() == Some(&preload.origin)
+            {
+                self.local_storage.extend(preload.entries.clone());
+                self.local_storage_preloaded = true;
+            }
         }
     }
 
@@ -10249,14 +10294,65 @@ mod tests {
         }
     }
 
+    fn handle_mock_cdp_preload(
+        state: &mut MockCdpPageState,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        const PRELOAD_ID: &str = "mock-storage-preload";
+        const CONTEXT_ID: u64 = 42;
+        let result = match method {
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let Some(preload) = params["source"]
+                    .as_str()
+                    .and_then(MockLocalStoragePreload::from_source)
+                    .filter(|_| {
+                        params["worldName"] == SESSION_RESTORE_WORLD
+                            && state.local_storage_preload.is_none()
+                    })
+                else {
+                    return Some(json!({
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid localStorage preload registration" },
+                    }));
+                };
+                state.local_storage_preload = Some(preload);
+                json!({ "identifier": PRELOAD_ID })
+            }
+            "Page.removeScriptToEvaluateOnNewDocument"
+                if params["identifier"] == PRELOAD_ID && state.local_storage_preload.is_some() =>
+            {
+                state.local_storage_preload = None;
+                json!({})
+            }
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F1" } } }),
+            "Page.createIsolatedWorld"
+                if params["frameId"] == "F1" && params["worldName"] == SESSION_RESTORE_WORLD =>
+            {
+                json!({ "executionContextId": CONTEXT_ID })
+            }
+            "Runtime.evaluate"
+                if params["contextId"].as_u64() == Some(CONTEXT_ID)
+                    && params["expression"] == "globalThis.localStorageRestored === true" =>
+            {
+                json!({ "result": { "type": "boolean", "value": state.local_storage_preloaded } })
+            }
+            _ => return None,
+        };
+        Some(json!({ "id": id, "result": result }))
+    }
+
     fn handle_mock_cdp_rpc(
         state: &mut MockCdpPageState,
         id: u64,
         method: &str,
         params: &Value,
     ) -> (Value, Vec<Value>) {
-        if let Some(network_resp) = handle_mock_cdp_network(state, id, method, params) {
-            return (network_resp, Vec::new());
+        if let Some(response) = handle_mock_cdp_network(state, id, method, params)
+            .or_else(|| handle_mock_cdp_preload(state, id, method, params))
+        {
+            return (response, Vec::new());
         }
         let mut events = Vec::new();
         let response = match method {
@@ -10274,6 +10370,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("about:blank")
                     .to_owned();
+                state.apply_local_storage_preload(&url);
                 let title = format!("Title for {url}");
                 state.history.truncate(state.current_index + 1);
                 let entry_id = state.next_entry_id;
@@ -11663,6 +11760,17 @@ while True:
                 .iter()
                 .any(|c| c.name == "auth" && c.value == "v1")
         );
+        let storage = backend
+            .get_hand_entry(&hand_id)
+            .await?
+            .current_driver()
+            .await?
+            .export_storage()
+            .await?;
+        assert_eq!(
+            storage.local_storage.get("k1").map(String::as_str),
+            Some("v1")
+        );
 
         backend.shutdown().await;
         assert!(wait_unix_pid_exit(new_moli_pid, Duration::from_secs(2)).await);
@@ -12271,7 +12379,12 @@ while True:
             'life0: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async { Ok(StorageSnapshot::default()) })
+            Box::pin(async {
+                Ok(StorageSnapshot {
+                    url: self.current_url().await?,
+                    ..StorageSnapshot::default()
+                })
+            })
         }
 
         fn import_storage<'life0, 'life1, 'async_trait>(
@@ -13224,6 +13337,7 @@ while True:
             .await?;
         assert_eq!(hib.hand_id, hand_id);
         assert_eq!(hib.state, HandState::Hibernated);
+        assert_eq!(hib.url.as_deref(), Some("https://example.com/devtools"));
 
         // Delete (close) by name must resolve cleanly and return canonical hand_id.
         let deleted = backend.delete_hand(&by_name).await?;
