@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sahasra_core::{ActKind, ActRequest, HandId, SahasraResult, SnapshotRequest, SnapshotResponse};
+use sahasra_net::EnvProxyConfig;
 use sahasra_proto::{BrowserDriver, NativeHttpEcoConfig, NativeHttpEcoDriver};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -42,7 +43,7 @@ impl Fixture {
                 request_timeout: Duration::from_secs(2),
                 ..NativeHttpEcoConfig::default()
             },
-            Default::default(),
+            EnvProxyConfig::default(),
         )
         .with_url_policy(Arc::new(move |candidate| {
             candidate

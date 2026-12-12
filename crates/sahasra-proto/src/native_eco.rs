@@ -3491,6 +3491,7 @@ impl SelectState {
 }
 
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // Independent control attributes and edit state.
 struct InteractiveElementMeta {
     dom_id: i64,
     document_id: i64,
