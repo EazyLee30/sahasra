@@ -1717,12 +1717,14 @@ fn get_hand(hand_id: String) -> Result<BridgeResponseDto, String> {
 
 #[tauri::command]
 async fn navigate_hand(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
-    browser_operation(move |client| hand_page_operation(&client, &hand_id, "navigate", payload)).await
+    browser_operation(move |client| hand_page_operation(&client, &hand_id, "navigate", payload))
+        .await
 }
 
 #[tauri::command]
 async fn snapshot_hand(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
-    browser_operation(move |client| hand_page_operation(&client, &hand_id, "snapshot", payload)).await
+    browser_operation(move |client| hand_page_operation(&client, &hand_id, "snapshot", payload))
+        .await
 }
 
 #[tauri::command]
@@ -1750,7 +1752,10 @@ async fn send_hand_input(hand_id: String, payload: Value) -> Result<BridgeRespon
 }
 
 #[tauri::command]
-async fn hibernate_hand(hand_id: String, reason: Option<String>) -> Result<BridgeResponseDto, String> {
+async fn hibernate_hand(
+    hand_id: String,
+    reason: Option<String>,
+) -> Result<BridgeResponseDto, String> {
     browser_operation(move |client| hibernate_hand_with_client(&client, hand_id, reason)).await
 }
 
@@ -2468,13 +2473,21 @@ mod tests {
             r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"cannot inspect Hand","retryable":false}}"#,
         );
         let error =
-            hand_page_operation(&socket.client(), "h7", "snapshot", json!({"mode": "full"})).unwrap_err();
-        assert_eq!(server.join().unwrap().0, "POST /v1/hands/h7/snapshot HTTP/1.1");
+            hand_page_operation(&socket.client(), "h7", "snapshot", json!({"mode": "full"}))
+                .unwrap_err();
+        assert_eq!(
+            server.join().unwrap().0,
+            "POST /v1/hands/h7/snapshot HTTP/1.1"
+        );
         assert!(error.contains("HTTP 403"));
         assert!(error.contains("cannot inspect Hand"));
 
         let missing = TestSocket::new("pageoff").client();
-        assert!(!get_hand_with_client(&missing, "h7").unwrap().daemon_connected);
+        assert!(
+            !get_hand_with_client(&missing, "h7")
+                .unwrap()
+                .daemon_connected
+        );
         assert!(hand_page_operation(&missing, "../h7", "snapshot", json!({})).is_err());
         assert!(hand_page_operation(&missing, "h7", "snapshot", Value::Null).is_err());
     }
