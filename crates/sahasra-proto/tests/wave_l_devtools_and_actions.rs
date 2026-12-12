@@ -21,7 +21,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::{
     ActKind, ActRequest, ConsoleEntry, ConsoleQuery, HandId, NetworkEntry, NetworkQuery,
-    SahasraError, ScreenshotRequest, SnapshotMode, SnapshotRequest,
+    SahasraError, ScreenshotRequest, SelectorState, SnapshotMode, SnapshotRequest,
 };
 use sahasra_proto::{
     BrowserDriver, ChromiumCdpDriver, LiteChromiumConfig, LiteChromiumDriver, MockBrowserDriver,
@@ -138,6 +138,7 @@ async fn mock_driver_rich_actions_and_screenshots() -> TestResult {
                         timeout_ms: 500,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "button".to_owned(),
                         timeout_ms: 500,
                     },
@@ -192,6 +193,7 @@ async fn verify_mock_negative_waits_and_screenshots(
                 hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#nonexistent".to_owned(),
                         timeout_ms: 50,
                     }],
@@ -446,6 +448,8 @@ async fn native_http_eco_rich_actions_and_scoped_snapshots() -> TestResult {
     let data_url = format!("data:text/html;charset=utf-8,{html}");
     driver.navigate(&data_url).await?;
 
+    verify_native_selector_states(&driver, &hand).await?;
+
     // Full snapshot includes both sections.
     let full = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
     assert!(full.text.contains("Outside Button"));
@@ -509,6 +513,42 @@ async fn native_http_eco_rich_actions_and_scoped_snapshots() -> TestResult {
     verify_native_eco_actions(&driver, &hand, &select_handle, &submit_handle).await
 }
 
+fn selector_request(selector: &str, state: SelectorState, timeout_ms: u64) -> ActRequest {
+    ActRequest {
+        actions: vec![ActKind::WaitForSelector {
+            selector: selector.to_owned(),
+            state,
+            timeout_ms,
+        }],
+    }
+}
+
+async fn verify_native_selector_states(driver: &NativeHttpEcoDriver, hand: &HandId) -> TestResult {
+    driver
+        .act(
+            hand,
+            &selector_request("#gone, form > .missing", SelectorState::Detached, 100),
+        )
+        .await?;
+    for (selector, state) in [
+        ("form > select", SelectorState::Detached),
+        ("#gone, [", SelectorState::Detached),
+        ("#gone,", SelectorState::Detached),
+        ("form:has(input)", SelectorState::Detached),
+        ("#tier", SelectorState::Visible),
+        (".gone", SelectorState::Hidden),
+    ] {
+        assert!(
+            driver
+                .act(hand, &selector_request(selector, state, 100))
+                .await
+                .is_err(),
+            "{selector} {state:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn verify_native_eco_actions(
     driver: &NativeHttpEcoDriver,
     hand: &HandId,
@@ -552,6 +592,7 @@ async fn verify_native_eco_actions(
                         timeout_ms: 100,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#target-section select".to_owned(),
                         timeout_ms: 100,
                     },
@@ -614,6 +655,7 @@ async fn verify_native_eco_actions(
                 hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: ".missing-class".to_owned(),
                         timeout_ms: 50,
                     }],
@@ -1874,6 +1916,60 @@ async fn verify_live_scoped_and_rich_actions(
     Ok(())
 }
 
+async fn verify_live_selector_states(driver: &ChromiumCdpDriver, hand: &HandId) -> TestResult {
+    use SelectorState::{Attached, Detached, Hidden, Visible};
+    let eval = |js: &str| ActRequest {
+        actions: vec![ActKind::Eval {
+            expression: js.to_owned(),
+        }],
+    };
+    driver.act(hand, &eval(r#"document.body.insertAdjacentHTML('beforeend',
+        '<div class="wait-probe" hidden>hidden first</div><div class="wait-probe" id="wait-box" style="visibility:hidden">ready</div>')"#)).await?;
+    for state in [Attached, Hidden] {
+        driver
+            .act(hand, &selector_request(".wait-probe", state, 500))
+            .await?;
+    }
+    for state in [Visible, Detached] {
+        let err = expect_err(
+            driver
+                .act(hand, &selector_request(".wait-probe", state, 120))
+                .await,
+            "hidden but attached",
+        )?;
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+    driver.act(hand, &eval("setTimeout(() => document.getElementById('wait-box').style.visibility='visible', 100)")).await?;
+    driver
+        .act(hand, &selector_request(".wait-probe", Visible, 3000))
+        .await?;
+    assert!(
+        driver
+            .act(hand, &selector_request(".wait-probe", Hidden, 120))
+            .await
+            .is_err()
+    );
+    driver.act(hand, &eval("document.getElementById('wait-box').style.cssText='width:0;height:0;overflow:hidden'")).await?;
+    driver
+        .act(hand, &selector_request(".wait-probe", Hidden, 500))
+        .await?;
+    driver.act(hand, &eval("setTimeout(() => document.querySelectorAll('.wait-probe').forEach(el => el.remove()), 100)")).await?;
+    driver
+        .act(hand, &selector_request(".wait-probe", Detached, 3000))
+        .await?;
+    driver
+        .act(hand, &selector_request(".wait-probe", Hidden, 500))
+        .await?;
+    for state in [Hidden, Detached] {
+        let err = expect_err(
+            driver.act(hand, &selector_request("[", state, 1000)).await,
+            "invalid CSS",
+        )?;
+        assert!(!err.to_string().contains("timed out"), "{err}");
+    }
+    Ok(())
+}
+
 async fn verify_live_waits_and_self_healing(
     driver: &ChromiumCdpDriver,
     hand: &HandId,
@@ -1892,6 +1988,7 @@ async fn verify_live_waits_and_self_healing(
                         timeout_ms: 3_000,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#late-badge".to_owned(),
                         timeout_ms: 3_000,
                     },
@@ -2023,6 +2120,7 @@ async fn real_chromium_wave_l_devtools_rich_actions_scoping_and_self_healing() -
             &hand,
             &ActRequest {
                 actions: vec![ActKind::WaitForSelector {
+                    state: sahasra_core::SelectorState::Attached,
                     selector: "#target-section".to_owned(),
                     timeout_ms: 10_000,
                 }],
@@ -2034,6 +2132,7 @@ async fn real_chromium_wave_l_devtools_rich_actions_scoping_and_self_healing() -
     verify_live_screenshots(&driver, &hand).await?;
     verify_live_scoped_and_rich_actions(&driver, &hand).await?;
     verify_live_waits_and_self_healing(&driver, &hand).await?;
+    verify_live_selector_states(&driver, &hand).await?;
 
     driver.close().await?;
     drop(chrome);
@@ -2189,6 +2288,7 @@ async fn eco_cdp_driver_dom_fallback_rich_actions_and_scoped_snapshot() -> TestR
                         timeout_ms: 500,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#target-section".to_owned(),
                         timeout_ms: 500,
                     },

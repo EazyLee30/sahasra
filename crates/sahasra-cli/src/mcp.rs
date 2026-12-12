@@ -2926,8 +2926,15 @@ fn parse_mcp_wait_action(
         }
         _ => {
             let selector = required_str(val, "selector", hand_id)?.to_owned();
+            let state = match val.get("state") {
+                None => sahasra_core::SelectorState::Attached,
+                Some(_) => required_str(val, "state", hand_id)?
+                    .parse()
+                    .map_err(|msg| invalid_arg_error(msg, hand_id))?,
+            };
             Ok(ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             })
         }
@@ -3238,7 +3245,7 @@ fn wave_l_tool_definitions() -> Vec<Value> {
                 "failed_only": { "type": "boolean" },
                 "limit": { "type": "integer" },
                 "full_page": { "type": "boolean" },
-                "format": { "type": "string", "enum": ["png", "jpeg"] },
+                "format": { "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer" },
                 "selector": { "type": "string" },
                 "landscape": { "type": "boolean" },
@@ -3595,8 +3602,8 @@ fn phase456_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "to": { "type": "string", "enum": ["eco", "full"] },
-                    "target_mode": { "type": "string", "enum": ["eco", "full"] },
+                    "to": { "enum": ["eco", "full"] },
+                    "target_mode": { "enum": ["eco", "full"] },
                     "engine": { "type": "string" },
                     "target_engine": { "type": "string" },
                     "reason": { "type": "string" }
@@ -3724,7 +3731,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["full", "diff"], "default": "full" },
+                    "mode": { "enum": ["full", "diff"], "default": "full" },
                     "since_rev": { "type": "integer" },
                     "max_nodes": { "type": "integer" },
                     "include_text": { "type": "boolean", "default": false },
@@ -3784,6 +3791,7 @@ fn hand_act_tool_definition() -> Value {
                 "delta_y": { "type": "integer" },
                 "pattern": { "type": "string" },
                 "selector": { "type": "string" },
+                "state": { "type": "string", "enum": ["attached", "detached", "visible", "hidden"] },
                 "absent": { "type": "boolean" },
                 "ms": { "type": "integer" },
                 "timeout_ms": { "type": "integer" },
@@ -3855,7 +3863,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "hand_id": { "type": "string" },
                     "reason": { "type": "string" },
-                    "category": { "type": "string", "enum": ["auth", "captcha", "payment", "approval", "other"] }
+                    "category": { "enum": ["auth", "captcha", "payment", "approval", "other"] }
                 },
                 "required": ["hand_id"]
             }
@@ -3873,7 +3881,7 @@ fn action_and_swarm_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "mode": { "type": "string", "enum": ["close", "hibernate"], "default": "close" }
+                    "mode": { "enum": ["close", "hibernate"], "default": "close" }
                 },
                 "required": ["hand_id"]
             }

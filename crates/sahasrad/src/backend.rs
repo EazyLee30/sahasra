@@ -1173,7 +1173,14 @@ impl HandRecord {
                 self.upsert_status_node(format!("wait_for_url:{}", pattern.trim()));
                 Ok(None)
             }
-            ActKind::WaitForSelector { selector, .. } => {
+            ActKind::WaitForSelector {
+                selector, state, ..
+            } => {
+                if *state != sahasra_core::SelectorState::Attached {
+                    return Err(SahasraError::ProtocolError(
+                        "the simulated backend only supports attached selector waits".to_owned(),
+                    ));
+                }
                 self.upsert_status_node(format!("wait_for_selector:{}", selector.trim()));
                 Ok(None)
             }

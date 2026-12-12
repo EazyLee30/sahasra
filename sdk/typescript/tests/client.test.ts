@@ -6947,7 +6947,7 @@ describe('Wave L — DevTools observability, scoped snapshots, and rich ActKind 
       { kind: 'scroll', delta_y: -150 },
       { kind: 'wait_for_text', text: 'Order confirmed', absent: false, timeout_ms: 5000 },
       { kind: 'wait_for_url', pattern: '/checkout/complete', timeout_ms: 8000 },
-      { kind: 'wait_for_selector', selector: '[data-status="ready"]', timeout_ms: 3000 },
+      { kind: 'wait_for_selector', selector: '[data-status="ready"]', state: 'visible', timeout_ms: 3000 },
     ];
 
     const actRes = await client.act('h1', { actions: [actions[0]!] });

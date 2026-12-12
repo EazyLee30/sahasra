@@ -676,14 +676,17 @@ async fn eco_ssrf_url_policy_network_logs_child_combinator_and_srcdoc_gaps() -> 
             &ActRequest {
                 actions: vec![
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > .direct".to_owned(),
                         timeout_ms: 100,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer>.direct".to_owned(),
                         timeout_ms: 100,
                     },
                     ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > div > .grandchild".to_owned(),
                         timeout_ms: 100,
                     },
@@ -698,6 +701,7 @@ async fn eco_ssrf_url_policy_network_logs_child_combinator_and_srcdoc_gaps() -> 
                 &hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "#outer > .grandchild".to_owned(),
                         timeout_ms: 100,
                     }],
@@ -1345,6 +1349,7 @@ async fn real_chrome_issue_42_all_cdp_regressions() -> TestResult {
             &hand,
             &ActRequest {
                 actions: vec![ActKind::WaitForSelector {
+                    state: sahasra_core::SelectorState::Attached,
                     selector: "#sandbox-frame".to_owned(),
                     timeout_ms: 5_000,
                 }],
@@ -1605,6 +1610,7 @@ async fn real_chrome_issue_42_all_cdp_regressions() -> TestResult {
                 &hand,
                 &ActRequest {
                     actions: vec![ActKind::WaitForSelector {
+                        state: sahasra_core::SelectorState::Attached,
                         selector: "div[".to_owned(),
                         timeout_ms: 10_000,
                     }],
