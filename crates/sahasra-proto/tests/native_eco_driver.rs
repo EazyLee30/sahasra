@@ -1638,6 +1638,25 @@ async fn native_eco_resets_defaults_and_posts_plain_text_through_a_redirect() ->
             handle: handle(role, name)?,
         })
     };
+    let blocked = driver
+        .act(
+            &hand,
+            &ActRequest {
+                actions: vec![
+                    ActKind::Type {
+                        handle: handle("textbox", "Read only")?,
+                        text: "discard".to_owned(),
+                        submit: false,
+                    },
+                    click("button", "Plain")?,
+                ],
+            },
+        )
+        .await;
+    assert!(
+        matches!(blocked, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+    );
+    assert_eq!(server.recorded_requests().await.len(), 1);
     let act = driver
         .act(
             &hand,
@@ -1650,11 +1669,6 @@ async fn native_eco_resets_defaults_and_posts_plain_text_through_a_redirect() ->
                     click("radio", "Small")?,
                     click("checkbox", "Red")?,
                     click("button", "Reset")?,
-                    ActKind::Type {
-                        handle: handle("textbox", "Read only")?,
-                        text: "discard".to_owned(),
-                        submit: false,
-                    },
                     click("button", "Plain")?,
                 ],
             },
