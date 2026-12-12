@@ -40,6 +40,8 @@ mod select;
 
 #[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
 mod hover_actionability;
+#[path = "real_chromium_cdp_e2e/type_identity.rs"]
+mod type_identity;
 #[path = "real_chromium_cdp_e2e/type_targets.rs"]
 mod type_targets;
 
@@ -385,6 +387,7 @@ impl FixtureServerGuard {
                         "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
                         "/type-targets" => http_response("200 OK", "text/html; charset=utf-8", type_targets::HTML),
                         "/type-target-frame" => http_response("200 OK", "text/html; charset=utf-8", type_targets::FRAME_HTML),
+                        "/type-identity" => http_response("200 OK", "text/html; charset=utf-8", type_identity::HTML),
                         "/favicon.ico" => {
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_owned()
