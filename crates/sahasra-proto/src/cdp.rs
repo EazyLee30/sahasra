@@ -4811,6 +4811,24 @@ mod tests {
         })
     }
 
+    fn handle_mock_key_event(st: &mut MockCdpServerState, id: u64, params: Value) -> Value {
+        let fail_release = params["type"] == "keyUp"
+            && params["key"] == "Shift"
+            && std::mem::take(&mut st.fail_shift_release_once);
+        if params.get("type").and_then(Value::as_str) == Some("keyDown")
+            && let Some(t) = params.get("text").and_then(Value::as_str)
+            && t != "\r"
+        {
+            st.promo_value.push_str(t);
+        }
+        st.key_events.push(params);
+        if fail_release {
+            json!({ "id": id, "error": { "code": -32000, "message": "Shift release failed" } })
+        } else {
+            json!({ "id": id, "result": {} })
+        }
+    }
+
     fn handle_mock_cdp_method(
         st: &mut MockCdpServerState,
         id: u64,
@@ -4862,23 +4880,7 @@ mod tests {
                 st.key_events.push(params);
                 json!({ "id": id, "result": {} })
             }
-            "Input.dispatchKeyEvent" => {
-                let fail_release = params["type"] == "keyUp"
-                    && params["key"] == "Shift"
-                    && std::mem::take(&mut st.fail_shift_release_once);
-                if params.get("type").and_then(Value::as_str) == Some("keyDown")
-                    && let Some(t) = params.get("text").and_then(Value::as_str)
-                    && t != "\r"
-                {
-                    st.promo_value.push_str(t);
-                }
-                st.key_events.push(params);
-                if fail_release {
-                    json!({ "id": id, "error": { "code": -32000, "message": "Shift release failed" } })
-                } else {
-                    json!({ "id": id, "result": {} })
-                }
-            }
+            "Input.dispatchKeyEvent" => handle_mock_key_event(st, id, params),
             "Network.getCookies" => json!({ "id": id, "result": { "cookies": st.cookies } }),
             "Network.setCookies" => {
                 if let Some(arr) = params["cookies"].as_array() {
