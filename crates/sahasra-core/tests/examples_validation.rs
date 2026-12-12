@@ -277,6 +277,7 @@ fn example_swarm_competitor_research_parses_six_tasks_and_all_act_kinds() {
             let kind = match action {
                 ActKind::Navigate { .. } => "navigate",
                 ActKind::Click { .. } => "click",
+                ActKind::Drag { .. } => "drag",
                 ActKind::Type { .. } => "type",
                 ActKind::Fill { .. } => "fill",
                 ActKind::Clear { .. } => "clear",

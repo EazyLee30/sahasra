@@ -2693,6 +2693,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         "click" => Ok(ActKind::Click {
             handle: required_action_handle(val, "`click`", hand_id)?,
         }),
+        "drag" => parse_mcp_drag_action(val, hand_id),
         "type" | "fill" => {
             let handle = required_action_handle(val, &format!("`{action}`"), hand_id)?;
             let text = get_non_null_alias(val, "text", "value")
@@ -2766,7 +2767,7 @@ fn parse_mcp_action(val: &Value, hand_id: Option<&str>) -> Result<ActKind, McpTo
         | "wait_selector" => parse_mcp_wait_action(action, val, hand_id),
         other => Err(invalid_arg_error(
             &format!(
-                "unsupported action `{other}`; expected click|double_click|type|fill|clear|check|uncheck|focus|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
+                "unsupported action `{other}`; expected click|drag|double_click|type|fill|clear|check|uncheck|focus|key|press|hover|select|scroll|upload|wait|wait_for_text|wait_for_url|wait_for_selector|eval|navigate"
             ),
             hand_id,
         )),
@@ -2810,6 +2811,15 @@ fn validate_wire_mcp_action(
                 ));
             }
         }
+        ActKind::Drag {
+            handle,
+            target_handle,
+        } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+            return Err(invalid_arg_error(
+                "`drag` requires non-empty `handle` and `target_handle`",
+                hand_id,
+            ));
+        }
         _ => {}
     }
     if matches!(kind, ActKind::Fill { .. })
@@ -2821,6 +2831,25 @@ fn validate_wire_mcp_action(
         ));
     }
     Ok(kind)
+}
+
+fn parse_mcp_drag_action(
+    val: &Value,
+    hand_id: Option<&str>,
+) -> Result<ActKind, McpToolErrorPayload> {
+    let handle = required_action_handle(val, "`drag`", hand_id)?;
+    let target_handle = get_non_null_alias(val, "value", "target_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|target| !target.is_empty())
+        .ok_or_else(|| {
+            invalid_arg_error("`drag` requires non-empty `value` or `target_ref`", hand_id)
+        })?
+        .to_owned();
+    Ok(ActKind::Drag {
+        handle,
+        target_handle,
+    })
 }
 
 fn parse_mcp_upload_action(
@@ -3788,7 +3817,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
 fn hand_act_tool_definition() -> Value {
     json!({
         "name": "hand_act",
-        "description": "Run action",
+        "description": "Act. Drag to value.",
         "annotations": {
             "readOnlyHint": false,
             "destructiveHint": true,
@@ -3800,9 +3829,9 @@ fn hand_act_tool_definition() -> Value {
             "properties": {
                 "hand_id": { "type": "string" },
                 "action": {
-                    "type": "string",
                     "enum": [
                         "click",
+                        "drag",
                         "type",
                         "fill",
                         "clear",
@@ -3967,4 +3996,36 @@ fn swarm_run_tool_definition() -> Value {
             "required": ["tasks"]
         }
     })
+}
+
+#[cfg(test)]
+mod drag_tests {
+    use super::{ActKind, json, parse_mcp_action};
+
+    #[test]
+    fn parses_drag_endpoints_in_shorthand_and_wire_actions() {
+        let expected = ActKind::Drag {
+            handle: "@h1:e1".into(),
+            target_handle: "@h1:e2".into(),
+        };
+        for destination_key in ["value", "target_ref"] {
+            let mut action = json!({"action": "drag", "ref": "@h1:e1"});
+            action[destination_key] = json!("@h1:e2");
+            assert_eq!(
+                parse_mcp_action(&action, Some("h1")).ok(),
+                Some(expected.clone())
+            );
+        }
+        let action = json!({"kind": "drag", "handle": "@h1:e1", "target_handle": "@h1:e2"});
+        assert_eq!(parse_mcp_action(&action, Some("h1")).ok(), Some(expected));
+
+        for invalid in [
+            json!({"action": "drag", "ref": "@h1:e1"}),
+            json!({"action": "drag", "value": "@h1:e2"}),
+            json!({"action": "drag", "ref": "@h1:e1", "value": "  "}),
+            json!({"kind": "drag", "handle": "@h1:e1", "target_handle": ""}),
+        ] {
+            assert!(parse_mcp_action(&invalid, Some("h1")).is_err(), "{invalid}");
+        }
+    }
 }

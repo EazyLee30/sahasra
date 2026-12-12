@@ -1921,6 +1921,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
+        "drag",
         "fill",
         "clear",
         "check",

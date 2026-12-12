@@ -601,6 +601,9 @@ impl DagNodeExecutor {
         snapshot_rev: &mut u64,
     ) -> SwarmResult<()> {
         match action {
+            ActKind::Drag { .. } => Err(SwarmError::Core(SahasraError::ProtocolError(
+                "drag is not supported by the simulated DAG browser engine".to_owned(),
+            ))),
             ActKind::Fill { .. }
             | ActKind::Clear { .. }
             | ActKind::Check { .. }

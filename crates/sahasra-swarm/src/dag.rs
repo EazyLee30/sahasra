@@ -1137,6 +1137,7 @@ fn expand_action_tokens(
                 .collect(),
         },
         ActKind::Click { .. }
+        | ActKind::Drag { .. }
         | ActKind::Clear { .. }
         | ActKind::Check { .. }
         | ActKind::Uncheck { .. }

@@ -316,6 +316,11 @@ export type ActKind =
       handle: string;
     }
   | {
+      kind: 'drag';
+      handle: string;
+      target_handle: string;
+    }
+  | {
       kind: 'type';
       handle: string;
       text: string;

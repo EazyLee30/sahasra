@@ -38,6 +38,8 @@ use crate::driver::{
     PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 
+mod drag;
+
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(10);
 const OUTBOUND_CHANNEL_CAPACITY: usize = 256;
@@ -3127,6 +3129,13 @@ impl ChromiumCdpDriver {
                 self.navigate_raw(url).await?;
             }
             ActKind::Click { handle } => self.execute_click_handle(hand_id, handle).await?,
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } => {
+                self.execute_drag_handle(hand_id, handle, target_handle)
+                    .await?;
+            }
             ActKind::Type {
                 handle,
                 text,
