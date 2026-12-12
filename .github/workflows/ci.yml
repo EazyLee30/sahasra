@@ -50,7 +50,9 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Controlled browser downloads with real Chrome
-        run: cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
+        run: |
+          cargo build -p sahasra-cli
+          SAHASRA_DOWNLOAD_TEST_CLI="$PWD/target/debug/sahasra" +            cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)

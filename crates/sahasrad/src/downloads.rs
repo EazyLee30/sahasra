@@ -94,10 +94,15 @@ impl CaptureState {
         });
     }
 
-    async fn discard_front(&mut self) {
-        if let Some(path) = self.entries.pop_front().and_then(|entry| entry.path) {
-            let _ = tokio::fs::remove_file(path).await;
+    async fn discard_front(&mut self) -> SahasraResult<()> {
+        if let Some(path) = self.entries.front().and_then(|entry| entry.path.as_ref())
+            && let Err(err) = tokio::fs::remove_file(path).await
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(storage_error(err));
         }
+        self.entries.pop_front();
+        Ok(())
     }
 
     async fn purge(&mut self) {
@@ -106,7 +111,9 @@ impl CaptureState {
             .front()
             .is_some_and(|entry| entry.expires <= Instant::now())
         {
-            self.discard_front().await;
+            if self.discard_front().await.is_err() {
+                break;
+            }
         }
     }
 
@@ -201,10 +208,16 @@ impl CaptureCdp {
             return;
         };
         let args = json!({ "requestId": request_id });
+        // While Chrome can write to the staging directory, only the first header-checked
+        // response may proceed through our interception pattern.
+        if active.approved_length.is_some() {
+            self.abort_response(request_id).await;
+            state.active = Some(active);
+            return;
+        }
         if params["request"]["url"].as_str() != Some(active.url.as_str())
             || params["frameId"].as_str() != Some(active.frame_id.as_str())
             || params["request"]["method"].as_str() != Some("GET")
-            || active.approved_length.is_some()
         {
             let _ = self.page.call("Fetch.continueRequest", args).await;
             state.active = Some(active);
@@ -225,6 +238,12 @@ impl CaptureCdp {
             }
             Err(reason) => reason,
         };
+        self.disarm(&mut active).await;
+        self.abort_response(request_id).await;
+        self.finish(state, active, Some(reason), None).await;
+    }
+
+    async fn abort_response(&self, request_id: &str) {
         let _ = self
             .page
             .call(
@@ -232,7 +251,6 @@ impl CaptureCdp {
                 json!({ "requestId": request_id, "errorReason": "Aborted" }),
             )
             .await;
-        self.finish(state, active, Some(reason), None).await;
     }
 
     async fn browser_event(&self, state: &mut CaptureState, mut active: Active, event: &CdpEvent) {
@@ -446,7 +464,7 @@ impl HandDownloads {
         local_attachment_url(frame["url"].as_str().unwrap_or_default(), url.as_str())?;
         state.purge().await;
         if state.entries.len() == MAX_ENTRIES {
-            state.discard_front().await;
+            state.discard_front().await?;
         }
         let directory = tempfile::tempdir_in(state.directory.path()).map_err(storage_error)?;
         let info = BrowserDownload {
