@@ -519,6 +519,7 @@ fn handle_create_schedule(state: &mut WaveFMockState, body: &str) -> (u16, Strin
         clock_offset_ms: Some(-6),
         probe_rtt_ms: Some(5),
         trigger_dispatch_latency_ms: Some(3),
+        trigger_dispatch_latency_us: None,
         checkout_url: None,
         order_id: None,
         persisted: Some(true),

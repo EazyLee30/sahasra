@@ -1105,6 +1105,8 @@ pub struct ScheduleTaskSummaryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_dispatch_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dispatch_latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
@@ -3818,6 +3820,7 @@ mod tests {
         .unwrap();
         assert!(legacy_summary.execution_profile.is_none());
         assert!(legacy_summary.clock_offset_ms.is_none());
+        assert!(legacy_summary.trigger_dispatch_latency_us.is_none());
         assert!(legacy_summary.persisted.is_none());
 
         let turbo_summary = ScheduleTaskSummaryDto {
@@ -3838,6 +3841,7 @@ mod tests {
             clock_offset_ms: Some(-42),
             probe_rtt_ms: Some(18),
             trigger_dispatch_latency_ms: Some(9),
+            trigger_dispatch_latency_us: Some(9_321),
             checkout_url: Some("https://shop.example/checkout/ord-99".to_owned()),
             order_id: Some("ord-99".to_owned()),
             persisted: Some(true),

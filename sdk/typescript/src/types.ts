@@ -1811,6 +1811,8 @@ export interface ScheduleTaskSummary {
   clock_offset_ms?: number | null;
   probe_rtt_ms?: number | null;
   trigger_dispatch_latency_ms?: number | null;
+  /** Same daemon dispatch interval in whole microseconds, when measured. */
+  trigger_dispatch_latency_us?: number | null;
   checkout_url?: string | null;
   order_id?: string | null;
   script_name?: string | null;

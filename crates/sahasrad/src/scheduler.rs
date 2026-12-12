@@ -390,12 +390,24 @@ pub struct ScheduleTaskSummary {
     pub probe_rtt_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_dispatch_latency_ms: Option<u64>,
+    /// Same dispatch interval as `trigger_dispatch_latency_ms`, truncated to microseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dispatch_latency_us: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
     #[serde(default)]
     pub persisted: bool,
+}
+
+impl ScheduleTaskSummary {
+    fn record_dispatch_latency(&mut self, elapsed: Option<Duration>) {
+        self.trigger_dispatch_latency_ms =
+            elapsed.map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX));
+        self.trigger_dispatch_latency_us =
+            elapsed.and_then(|duration| u64::try_from(duration.as_micros()).ok());
+    }
 }
 
 /// Response payload for `DELETE /v1/schedules/{id}`.
@@ -702,6 +714,7 @@ impl ScheduleManager {
             clock_offset_ms: None,
             probe_rtt_ms: None,
             trigger_dispatch_latency_ms: None,
+            trigger_dispatch_latency_us: None,
             checkout_url: None,
             order_id: None,
             persisted,
@@ -1976,9 +1989,8 @@ async fn dispatch_script_pipeline_once(
     };
 
     let result = ctx.scripts.run_script(run_req).await?;
-    let dispatch_latency_ms =
-        u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    apply_script_handoff_outcome(ctx, entry, result, attempt, dispatch_latency_ms, cancel_rx).await
+    let dispatch_latency = dispatch_start.elapsed();
+    apply_script_handoff_outcome(ctx, entry, result, attempt, dispatch_latency, cancel_rx).await
 }
 
 async fn apply_script_handoff_outcome(
@@ -1986,7 +1998,7 @@ async fn apply_script_handoff_outcome(
     entry: &Arc<ManagedScheduleEntry>,
     result: crate::scripts::ScriptRunResult,
     attempt: u32,
-    dispatch_latency_ms: u64,
+    dispatch_latency: Duration,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> SahasraResult<ScriptDispatchOutcome> {
     if result.handoff_action == ScriptHandoffAction::Done && !result.ok {
@@ -2034,7 +2046,7 @@ async fn apply_script_handoff_outcome(
     {
         let mut summary = entry.summary.write().await;
         summary.state = next_state;
-        summary.trigger_dispatch_latency_ms = Some(dispatch_latency_ms);
+        summary.record_dispatch_latency(Some(dispatch_latency));
         summary.order_id = result.order_id;
         summary.checkout_url = result.checkout_url;
         if result.hand_id.is_some() {
@@ -2402,11 +2414,10 @@ async fn dispatch_hybrid_protocol_action_and_handoff(
         )
         .await?;
 
-        let dispatch_latency_ms =
-            u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let dispatch_latency = dispatch_start.elapsed();
         {
             let mut summary = entry.summary.write().await;
-            summary.trigger_dispatch_latency_ms = Some(dispatch_latency_ms);
+            summary.record_dispatch_latency(Some(dispatch_latency));
             summary.updated_at = Utc::now();
         }
 
@@ -2443,9 +2454,7 @@ async fn dispatch_hybrid_protocol_action_and_handoff(
         cookies_to_transfer = parse_set_cookie_headers(&action_spec.url, &resp.set_cookies);
         extracted_checkout_url = record_protocol_action_outputs(entry, &action_spec, &resp).await;
     } else {
-        let dispatch_latency_ms =
-            u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        entry.summary.write().await.trigger_dispatch_latency_ms = Some(dispatch_latency_ms);
+        entry.summary.write().await.record_dispatch_latency(None);
     }
 
     let hand_id = if let Some(hid) = prewarmed_hand {
@@ -2594,15 +2603,20 @@ async fn dispatch_pre_resolved_if_present(
 ) -> SahasraResult<()> {
     let dispatch_start = Instant::now();
     let pre_handle = entry.pre_resolved_handle_id.write().await.take();
-    if let (Some(handle), Some(first_step)) = (pre_handle, entry.spec.pre_payment_actions.first()) {
+    let elapsed = if let (Some(handle), Some(first_step)) =
+        (pre_handle, entry.spec.pre_payment_actions.first())
+    {
         if ensure_full {
             ensure_full_engine_for_handoff(&ctx.backend, hand_id).await?;
         }
-        dispatch_pre_resolved_step(&ctx.backend, hand_id, &handle, first_step).await?;
+        let dispatched =
+            dispatch_pre_resolved_step(&ctx.backend, hand_id, &handle, first_step).await?;
         *entry.next_action_index.write().await = 1;
-    }
-    let dispatch_ms = u64::try_from(dispatch_start.elapsed().as_millis()).unwrap_or(u64::MAX);
-    entry.summary.write().await.trigger_dispatch_latency_ms = Some(dispatch_ms);
+        dispatched.then(|| dispatch_start.elapsed())
+    } else {
+        None
+    };
+    entry.summary.write().await.record_dispatch_latency(elapsed);
     Ok(())
 }
 
@@ -2629,39 +2643,29 @@ async fn dispatch_pre_resolved_step(
     hand_id: &HandId,
     handle: &str,
     step: &WatchActionStep,
-) -> SahasraResult<()> {
-    match step {
-        WatchActionStep::ClickText { .. } => {
-            let _ = backend
-                .act(
-                    hand_id,
-                    ActRequest {
-                        actions: vec![ActKind::Click {
-                            handle: handle.to_owned(),
-                        }],
-                    },
-                )
-                .await?;
-        }
-        WatchActionStep::TypeInto { text, submit, .. } => {
-            let _ = backend
-                .act(
-                    hand_id,
-                    ActRequest {
-                        actions: vec![ActKind::Type {
-                            handle: handle.to_owned(),
-                            text: text.clone(),
-                            submit: *submit,
-                        }],
-                    },
-                )
-                .await?;
-        }
+) -> SahasraResult<bool> {
+    let action = match step {
+        WatchActionStep::ClickText { .. } => ActKind::Click {
+            handle: handle.to_owned(),
+        },
+        WatchActionStep::TypeInto { text, submit, .. } => ActKind::Type {
+            handle: handle.to_owned(),
+            text: text.clone(),
+            submit: *submit,
+        },
         WatchActionStep::Navigate { .. }
         | WatchActionStep::PressKey { .. }
-        | WatchActionStep::WaitMs { .. } => {}
-    }
-    Ok(())
+        | WatchActionStep::WaitMs { .. } => return Ok(false),
+    };
+    let response = backend
+        .act(
+            hand_id,
+            ActRequest {
+                actions: vec![action],
+            },
+        )
+        .await?;
+    Ok(response.applied > 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

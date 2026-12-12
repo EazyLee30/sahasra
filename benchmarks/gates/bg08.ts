@@ -8,7 +8,7 @@
  *   roundtrip latency (`>= 10x` speedup), verifying 100% `WaitingHumanPayment` handoff.
  * - Live mode: targets a running `sahasrad` via `POST /v1/schedules` using both
  *   `execution_profile: "hybrid_protocol"` and `"turbo_browser"` against the local
- *   benchmark shop server, recording real `trigger_dispatch_latency_ms`,
+ *   benchmark shop server, recording daemon dispatch telemetry,
  *   `clock_offset_ms`, `probe_rtt_ms`, and `waiting_human_payment` handoff verification.
  */
 
@@ -85,15 +85,16 @@ function makeLatencyMetric(
   metric: string,
   summary: StatisticalSummary,
   note?: string,
+  round = round2,
 ): MeasuredMetric {
   return {
     metric,
-    value: round2(summary.p95),
+    value: round(summary.p95),
     unit: 'ms',
     samples: summary.count,
-    p50: round2(summary.p50),
-    p95: round2(summary.p95),
-    p99: round2(summary.p99),
+    p50: round(summary.p50),
+    p95: round(summary.p95),
+    p99: round(summary.p99),
     ...(note !== undefined ? { note } : {}),
   };
 }
@@ -687,11 +688,14 @@ export async function runHarnessBg08(
 }
 
 function recordDispatch(schedule: ScheduleTaskSummary, samples: number[]): void {
-  const latency = schedule.trigger_dispatch_latency_ms;
   if (schedule.state !== 'completed' && schedule.state !== 'waiting_human_payment') {
     throw new Error('Schedule did not reach a successful handoff: ' + schedule.state);
   }
-  if (typeof latency === 'number' && Number.isFinite(latency) && latency >= 0) samples.push(latency);
+  const micros = schedule.trigger_dispatch_latency_us;
+  const latency = micros ?? schedule.trigger_dispatch_latency_ms;
+  if (typeof latency === 'number' && Number.isFinite(latency) && latency >= 0) {
+    samples.push(micros == null ? latency : latency / 1000);
+  }
 }
 
 async function waitForScheduleHandoff(
@@ -730,7 +734,7 @@ async function waitForScheduleHandoff(
  * Runs BG-08 in live-daemon mode against a running `sahasrad`:
  * exercises `POST /v1/schedules` with both `execution_profile: "hybrid_protocol"` and
  * `execution_profile: "turbo_browser"` against an in-process local benchmark shop server,
- * recording real `trigger_dispatch_latency_ms`, `clock_offset_ms`, `probe_rtt_ms`,
+ * recording daemon dispatch telemetry, `clock_offset_ms`, `probe_rtt_ms`,
  * and `waiting_human_payment` handoff verification.
  */
 export async function runLiveBg08(
@@ -955,14 +959,15 @@ export async function runLiveBg08(
     };
     const hybrid = hybridLatencies.length === effectiveRounds ? summarizeSamples(hybridLatencies) : null;
     const turbo = turboBrowserLatencies.length === effectiveRounds ? summarizeSamples(turboBrowserLatencies) : null;
+    const dispatchNote = 'Daemon dispatch time in ms, using microseconds when available. A legacy zero lacks sub-ms precision.';
+    const roundDispatch = (value: number) => Number(value.toFixed(3));
     if (hybrid) {
-      const label = 'Daemon dispatch time in ms. Zero can indicate sub-millisecond work.';
-      metrics.hybrid_trigger_p95_ms = makeLatencyMetric('hybrid_trigger_p95_ms', hybrid, label);
-      metrics.trigger_dispatch_latency_ms = makeLatencyMetric('trigger_dispatch_latency_ms', hybrid, label);
+      metrics.hybrid_trigger_p95_ms = makeLatencyMetric('hybrid_trigger_p95_ms', hybrid, dispatchNote, roundDispatch);
+      metrics.trigger_dispatch_latency_ms = makeLatencyMetric('trigger_dispatch_latency_ms', hybrid, dispatchNote, roundDispatch);
     }
     if (turbo) {
       metrics.turbo_browser_trigger_p95_ms = makeLatencyMetric(
-        'turbo_browser_trigger_p95_ms', turbo, 'Daemon dispatch time for turbo_browser',
+        'turbo_browser_trigger_p95_ms', turbo, dispatchNote, roundDispatch,
       );
     }
     if (hybrid && turbo && hybrid.p50 > 0 && turbo.p50 > 0) {

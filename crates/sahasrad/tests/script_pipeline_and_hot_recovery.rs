@@ -834,7 +834,13 @@ async fn script_pipeline_schedule_runs_zero_browser_until_handoff() {
         waiting.checkout_url.as_deref(),
         Some(format!("http://{addr}/pay?id=ORD-SCH-42").as_str())
     );
-    assert!(waiting.trigger_dispatch_latency_ms.is_some());
+    let dispatch_us = waiting
+        .trigger_dispatch_latency_us
+        .expect("script execution measured in microseconds");
+    assert_eq!(
+        waiting.trigger_dispatch_latency_ms,
+        Some(dispatch_us / 1000)
+    );
     assert!(waiting.takeover_token.is_some());
 
     let hand_id = waiting.hand_id.expect("handoff Hand materialized");

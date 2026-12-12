@@ -2338,6 +2338,7 @@ mod tests {
             clock_offset_ms: Some(-25),
             probe_rtt_ms: Some(14),
             trigger_dispatch_latency_ms: Some(6),
+            trigger_dispatch_latency_us: None,
             checkout_url: Some("https://shop.example/pay/ord-77".to_owned()),
             order_id: Some("ord-77".to_owned()),
             persisted: Some(true),

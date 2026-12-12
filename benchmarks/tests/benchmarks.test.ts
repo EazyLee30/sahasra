@@ -2891,7 +2891,9 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
     let schedSeq = 0;
     let scriptRunCount = 0;
     let supportScriptRunEndpoint = true;
-    let hybridDispatch = 4.2;
+    let hybridDispatchMs: number | undefined = 0;
+    let hybridDispatchUs: number | undefined = 3;
+    let browserDispatchUs: number | undefined = 68_543;
 
     const mockDaemon = Bun.serve({
       hostname: '127.0.0.1',
@@ -3071,7 +3073,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
             execution_profile: profile,
             clock_offset_ms: body.calibrate_server_clock ? -2.4 : null,
             probe_rtt_ms: probeRttMs,
-            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? hybridDispatch : 68.5,
+            trigger_dispatch_latency_ms: profile === 'hybrid_protocol' ? hybridDispatchMs : 68,
+            trigger_dispatch_latency_us: profile === 'hybrid_protocol' ? hybridDispatchUs : browserDispatchUs,
             checkout_url: checkoutUrl,
             order_id: orderId,
             persisted: true,
@@ -3122,10 +3125,10 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       const bg08 = report.gates[0]!;
       expect(bg08.gateId).toBe('BG-08');
       expect(bg08.status).toBe('PASS');
-      expect(bg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(4.2);
-      expect(bg08.metrics['trigger_dispatch_latency_ms']?.value).toBe(4.2);
-      expect(bg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.5);
-      expect(bg08.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(15);
+      expect(bg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(0.003);
+      expect(bg08.metrics['trigger_dispatch_latency_ms']?.value).toBe(0.003);
+      expect(bg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68.543);
+      expect(bg08.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBe(22_847.67);
       expect(bg08.metrics['human_payment_handoff_pct']?.value).toBe(100);
       expect(bg08.metrics['clock_offset_ms']?.value).toBe(-2.4);
       expect(bg08.metrics['probe_rtt_ms']?.value).toBeGreaterThan(0);
@@ -3157,7 +3160,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
 
       // 2. Graceful degradation when legacy daemon returns HTTP 404 on /v1/hands/script/run
       supportScriptRunEndpoint = false;
-      hybridDispatch = 0;
+      hybridDispatchUs = undefined;
+      browserDispatchUs = undefined;
       const legacyReport = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-08'],
@@ -3167,6 +3171,8 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       });
       const legacyBg08 = legacyReport.gates[0]!;
       expect(legacyBg08.status).toBe('PASS');
+      expect(legacyBg08.metrics['hybrid_trigger_p95_ms']?.value).toBe(0);
+      expect(legacyBg08.metrics['turbo_browser_trigger_p95_ms']?.value).toBe(68);
       expect(legacyBg08.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
       expect(legacyBg08.metrics['hybrid_handoff_p95_ms']?.value).toBeGreaterThan(0);
       expect(legacyBg08.metrics['script_pipeline_latency_ms']).toBeUndefined();
@@ -3174,6 +3180,20 @@ describe('BG-08 Hybrid Protocol vs Turbo Browser Latency Gate (benchmarks/gates/
       expect(
         legacyBg08.notes.some((n) => n.includes('/v1/hands/script/run') && n.includes('HTTP 404')),
       ).toBe(true);
+
+      // A handoff without an observed dispatch must not substitute client time.
+      hybridDispatchMs = undefined;
+      const missingReport = await runBenchmarks({
+        mode: 'daemon',
+        gates: ['BG-08'],
+        baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+        warmupRounds: 0,
+        sampleRounds: 1,
+      });
+      const missingBg08 = missingReport.gates[0]!;
+      expect(missingBg08.metrics['hybrid_trigger_p95_ms']).toBeUndefined();
+      expect(missingBg08.metrics['hybrid_vs_browser_speedup_ratio']).toBeUndefined();
+      expect(missingBg08.metrics['hybrid_handoff_p95_ms']).toBeDefined();
     } finally {
       mockDaemon.stop(true);
     }
