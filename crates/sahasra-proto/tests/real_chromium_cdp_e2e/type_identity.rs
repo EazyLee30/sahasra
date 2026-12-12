@@ -396,3 +396,79 @@ async fn form_edits_recheck_focus_and_disabled_shadow_hosts_before_input() -> Te
     fixture.driver.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn rejected_form_edits_do_not_activate_a_background_page() -> TestResult {
+    let Some(fixture) = IdentityFixture::start().await? else {
+        return Ok(());
+    };
+    let disabled = fixture.textbox("Input redirects focus")?;
+    let readonly = fixture.textbox("Other editor")?;
+    fixture
+        .eval(
+            r"
+        document.querySelector('#redirect').disabled = true;
+        document.querySelector('#other').readOnly = true;
+    ",
+        )
+        .await?;
+    let client = fixture.driver.client();
+    let page = client
+        .call("Target.createTarget", json!({"url":"about:blank"}))
+        .await?;
+    client
+        .call(
+            "Target.activateTarget",
+            json!({"targetId":page["targetId"]}),
+        )
+        .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while fixture.eval("document.hasFocus()").await? != json!(false) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        TestResult::Ok(())
+    })
+    .await??;
+    fixture
+        .eval("window.activations = 0; window.addEventListener('focus', () => ++activations)")
+        .await?;
+    for action in [
+        ActKind::Focus { handle: disabled },
+        ActKind::Fill {
+            handle: readonly.clone(),
+            text: "wrong".to_owned(),
+        },
+        ActKind::Clear {
+            handle: readonly.clone(),
+        },
+    ] {
+        let result = super::form_act(&fixture.driver, &fixture.hand, vec![action]).await;
+        assert!(result.is_err_and(|err| err.code() == ErrorCode::TargetNotActionable));
+        assert_eq!(
+            fixture
+                .eval("[document.hasFocus(), activations, document.querySelector('#other').value]")
+                .await?,
+            json!([false, 0, "untouched"])
+        );
+    }
+    fixture
+        .eval("document.querySelector('#other').readOnly = false")
+        .await?;
+    super::form_act(
+        &fixture.driver,
+        &fixture.hand,
+        vec![ActKind::Fill {
+            handle: readonly,
+            text: "ready".to_owned(),
+        }],
+    )
+    .await?;
+    assert_eq!(
+        fixture
+            .eval("[document.hasFocus(), document.querySelector('#other').value]")
+            .await?,
+        json!([true, "ready"])
+    );
+    fixture.driver.close().await?;
+    Ok(())
+}

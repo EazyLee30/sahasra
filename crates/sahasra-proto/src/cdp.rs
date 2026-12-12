@@ -320,7 +320,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         return blocked("target does not receive pointer events at its center");
     }
 
-    if (action === "edit") {
+    if (action === "edit" || action === "activated_edit") {
         const singleLine = this.localName === "input" &&
             ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
         if (!editable && !singleLine && this.localName !== "textarea")
@@ -329,6 +329,8 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             return blocked("target is read-only");
         if (singleLine && arg.includes("\n"))
             return fail("single-line text inputs cannot contain line breaks");
+        // Avoid blurring another page for a disabled or read-only target.
+        if (action === "edit" && !doc.hasFocus()) return {value: "activate"};
     }
     this.focus();
     if (!this.isConnected || root.activeElement !== this)
@@ -2909,8 +2911,8 @@ impl ChromiumCdpDriver {
             FormAction::Clear => self.replace_form_text(target, "").await,
             FormAction::Focus => {
                 let _guard = self.keyboard_input.lock().await;
-                self.client.call("Page.bringToFront", json!({})).await?;
                 self.call_form_target(target, "focus", Value::Null).await?;
+                self.client.call("Page.bringToFront", json!({})).await?;
                 self.check_focus_path(target, "focus").await
             }
             FormAction::SetChecked(checked) => {
@@ -3203,8 +3205,15 @@ impl ChromiumCdpDriver {
         // the whole focus path before Backspace or each insertion and Enter.
         let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
         self.ensure_keyboard_input()?;
-        self.client.call("Page.bringToFront", json!({})).await?;
-        if self.call_form_target(target, "edit", json!(text)).await? == Value::Bool(false) {
+        let mut prepared = self.call_form_target(target, "edit", json!(text)).await?;
+        if prepared == "activate" {
+            self.client.call("Page.bringToFront", json!({})).await?;
+            // A visibility handler can change the control. Revalidate it.
+            prepared = self
+                .call_form_target(target, "activated_edit", json!(text))
+                .await?;
+        }
+        if prepared == Value::Bool(false) {
             return self.check_focus_path(target, "focused").await;
         }
         if text.is_empty() {
