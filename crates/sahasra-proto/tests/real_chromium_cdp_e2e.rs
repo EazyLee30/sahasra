@@ -35,6 +35,9 @@ use tokio::task::JoinHandle;
 
 #[path = "real_chromium_cdp_e2e/drag.rs"]
 mod drag;
+
+#[path = "real_chromium_cdp_e2e/frame_pointer_geometry.rs"]
+mod frame_pointer_geometry;
 #[path = "real_chromium_cdp_e2e/select.rs"]
 mod select;
 
@@ -384,6 +387,7 @@ impl FixtureServerGuard {
                         "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
                         "/form-actions" => http_response("200 OK", "text/html; charset=utf-8", FORM_ACTIONS_HTML),
                         "/drag" => http_response("200 OK", "text/html; charset=utf-8", drag::HTML),
+                        "/frame-pointer-geometry" => http_response("200 OK", "text/html; charset=utf-8", frame_pointer_geometry::HTML),
                         "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
                         "/type-targets" => http_response("200 OK", "text/html; charset=utf-8", type_targets::HTML),
                         "/type-target-frame" => http_response("200 OK", "text/html; charset=utf-8", type_targets::FRAME_HTML),
