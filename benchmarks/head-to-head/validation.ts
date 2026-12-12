@@ -67,8 +67,8 @@ export function verifyInitial(text: string): void {
 
 /** Require both expected state changes in the response being timed. */
 export function verifyMutation(text: string): void {
-  if (!/Live events: 1\b/.test(text) || !text.includes('Showing 4 of 8 hands')) {
-    throw new Error('SPA response did not confirm both the filter and the counter');
+  if (!/Live events: 1\b/.test(text) || !text.includes('Showing 4 of 8 hands (filter=eco)')) {
+    throw new Error('SPA response did not confirm the exact Eco filter, row count and counter');
   }
 }
 

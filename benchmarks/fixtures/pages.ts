@@ -913,7 +913,10 @@ ${rowMarkup}
           if (match) visible += 1;
         }
         if (kpiVisible) kpiVisible.textContent = String(visible);
-        if (statusEl) statusEl.textContent = 'Showing ' + visible + ' of ' + rows.length + ' hands';
+        // Both engine names match four rows. Echo the actual filter so a
+        // comparison can tell which operation produced the visible count.
+        if (statusEl) statusEl.textContent = 'Showing ' + visible + ' of ' + rows.length + ' hands' +
+          (search?.value ? ' (filter=' + search.value + ')' : '');
       };
 
       search?.addEventListener('input', applyFilters);

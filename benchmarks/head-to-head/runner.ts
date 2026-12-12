@@ -782,6 +782,32 @@ export async function runTimedBlocks<T extends B2Row | B4Row>(
   return rows;
 }
 
+/** Ask for a native Eco Hand only when the CLI can make that guarantee.
+ * Older CLIs can auto-select external browsers and mislabel their fallback.
+ * Keep the legacy results comparable without inferring a specific engine.
+ */
+export async function ecoSelection(mcp: Pick<McpStdioClient, 'listTools'>) {
+  const tools = await mcp.listTools();
+  const schema = tools.find(t => t.name === 'hand_create')?.inputSchema;
+  if (!schema) throw new Error('Cannot identify the hand_create driver capabilities');
+  const properties = schema.properties as { driver?: { enum?: unknown } } | undefined;
+  const choices = properties?.driver?.enum;
+  const explicit = Array.isArray(choices) && choices.includes('native_http_eco');
+  if (properties?.driver && !explicit) throw new Error('CLI does not advertise the native HTTP Eco driver');
+  return {
+    args: explicit ? { engine: 'eco', driver: 'native_http_eco' } : { engine: 'eco' },
+    label: explicit ? 'Native HTTP Eco' : 'automatic driver, unverified',
+    verify(created: Record<string, unknown>) {
+      if (typeof created.hand_id !== 'string' || !created.hand_id || created.engine_mode !== 'eco') {
+        throw new Error('Expected a live Eco Hand');
+      }
+      if (explicit && created.engine !== 'native_http_eco') {
+        throw new Error('Daemon did not confirm native HTTP Eco');
+      }
+    },
+  };
+}
+
 async function runB2ColdStart(
   bins: DiscoveredBinaries,
   baseUrl: string,
@@ -796,17 +822,19 @@ async function runB2ColdStart(
     const mcp = daemon.spawnMcp();
     try {
       await mcp.initialize();
+      const eco = await ecoSelection(mcp);
       const ecoSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
         const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
             await mcp.callTool('hand_create', {
               name: `b2-eco-${iter}`,
-              engine: 'eco',
+              ...eco.args,
               url: docsUrl,
             }),
           ),
         );
+        eco.verify(created);
         const handId = String(created.hand_id ?? '');
         try {
           const snap = parseJsonObject(
@@ -821,12 +849,12 @@ async function runB2ColdStart(
         }
       });
       rows.push({
-        contender: 'Sahasra `eco` (pure-Rust HTTP/AXTree)',
+        contender: 'Sahasra `eco` (' + eco.label + ')',
         scope: 'Warm daemon -> cold Eco Hand + /docs snapshot',
         status: 'OK',
         summaryMs: summarizeSamples(ecoSamples),
         samplesMs: ecoSamples,
-        note: 'Zero Chromium subprocess; deterministic HTML->AXTree extraction (static/SSR pages)',
+        note: 'Created a fresh Eco Hand on the running daemon (' + eco.label + ')',
       });
 
       // 2. Sahasra Full (warm daemon -> cold Chromium Hand + first snapshot)
@@ -1039,11 +1067,11 @@ async function runB2ColdStart(
     });
     rows.push({
       contender: 'Chrome DevTools MCP (PNG capture)',
-      scope: 'Cold Chrome -> new_page + take_screenshot (PNG)',
+      scope: 'Cold MCP + Chrome through navigation and PNG capture',
       status: 'OK',
       summaryMs: summarizeSamples(samples),
       samplesMs: samples,
-      note: 'Measures real browser PNG capture only; excludes vision-model inference latency and teardown',
+      note: 'Includes MCP startup, initialization, navigation and screenshot. Checks PNG header and dimensions. Excludes inference and teardown.',
     });
   }
 
@@ -1122,6 +1150,11 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       );
       const batchDiffObj = parseJsonObject(batchDiffRaw);
       const compactDiffText = String(batchDiffObj.diff ?? '');
+      // Compact deltas omit static status text. Verify separately, without
+      // adding this snapshot to the payload measured above.
+      verifyMutation(extractSahasraSnapshotText(parseJsonObject(extractToolText(
+        await mcp.callTool('hand_snapshot', { hand_id: fullId, include_text: true }),
+      ))));
 
       // Reset /spa, capture include_text baseline, and execute 1-RTT hand_batch(return_diff=true, include_text=true)
       await mcp.callTool('hand_navigate', { hand_id: fullId, url: `${baseUrl}/spa` });
@@ -1132,6 +1165,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
           ),
         ),
       );
+      verifyInitial(spaTextBase);
       const searchRef2 = parseSahasraHandle(spaTextBase, 'Filter hands');
       const btnRef2 = parseSahasraHandle(spaTextBase, 'Increment Counter');
       const includeTextDiffRaw = extractToolText(
@@ -1147,6 +1181,7 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       );
       const includeTextDiffObj = parseJsonObject(includeTextDiffRaw);
       const includeTextDiffText = String(includeTextDiffObj.diff ?? '');
+      verifyMutation(includeTextDiffText);
 
       await mcp.callTool('hand_close', { hand_id: fullId });
 
@@ -1193,15 +1228,17 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       });
 
       // Eco Hand across 4 pages
+      const eco = await ecoSelection(mcp);
       const createdEco = parseJsonObject(
         extractToolText(
           await mcp.callTool('hand_create', {
             name: 'b3-eco',
-            engine: 'eco',
+            ...eco.args,
             url: `${baseUrl}/docs`,
           }),
         ),
       );
+      eco.verify(createdEco);
       const ecoId = String(createdEco.hand_id ?? '');
       const ecoPages: Partial<Record<FixturePath, PagePayloadMetrics>> = {};
       for (const path of FIXTURE_PAGES) {
@@ -1219,12 +1256,12 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       await mcp.callTool('hand_close', { hand_id: ecoId });
 
       rows.push({
-        contender: 'Sahasra `eco` (pure-Rust compact text)',
-        mode: 'Static HTML -> AXTree (`snapshot.text`)',
+        contender: 'Sahasra `eco` (' + eco.label + ')',
+        mode: 'Eco compact text (`snapshot.text`)',
         status: 'OK',
         pages: ecoPages,
         postActionSpa: null,
-        note: 'Pure-Rust HTTP/HTML parser (no JS runtime; SPA client-side mutations require `full` or `hand_migrate`)',
+        note: 'Eco snapshots only. The interaction benchmark uses Full Chromium.',
       });
     } finally {
       await mcp.close();
@@ -1268,11 +1305,13 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
         extractToolText(await mcp.callTool('browser_snapshot', {})),
         tmp,
       );
+      verifyInitial(spaSnap);
       const searchRef = /searchbox "Filter hands" \[ref=([^\]]+)\]/.exec(spaSnap)?.[1] ?? '';
       const btnRef = /button "Increment Counter" \[ref=([^\]]+)\]/.exec(spaSnap)?.[1] ?? '';
       await mcp.callTool('browser_type', { target: searchRef, text: 'eco' });
       const clickRes = await mcp.callTool('browser_click', { target: btnRef });
       const postSnap = resolvePlaywrightSnapshotText(extractToolText(clickRes), tmp);
+      verifyMutation(postSnap);
       await mcp.callTool('browser_close', {});
       rows.push({
         contender: 'Playwright MCP (`@playwright/mcp`)',
@@ -1332,12 +1371,14 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       // Post-action on /spa
       await mcp.callTool('navigate_page', { pageId, url: `${baseUrl}/spa` });
       const spaSnap = extractToolText(await mcp.callTool('take_snapshot', { pageId }));
+      verifyInitial(spaSnap);
       const searchUid = /uid=([^\s]+)\s+searchbox\s+"Filter hands"/.exec(spaSnap)?.[1] ?? '';
       const btnUid = /uid=([^\s]+)\s+button\s+"Increment Counter"/.exec(spaSnap)?.[1] ?? '';
       await mcp.callTool('fill', { pageId, uid: searchUid, value: 'eco' });
       const clickText = extractToolText(
         await mcp.callTool('click', { pageId, uid: btnUid, includeSnapshot: true }),
       );
+      verifyMutation(clickText);
       const postShot = await mcp.callTool('take_screenshot', { pageId, format: 'png' });
 
       rows.push({
@@ -1397,11 +1438,13 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
       // Post-action delta on /spa
       await runAgentBrowser(bins.agentBrowser, sess, ['open', `${baseUrl}/spa`]);
       const baseDelta = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
+      verifyInitial(baseDelta.stdout);
       const searchRef = /searchbox "Filter hands" \[ref=([^\]]+)\]/.exec(baseDelta.stdout)?.[1] ?? '';
       const btnRef = /button "Increment Counter" \[ref=([^\]]+)\]/.exec(baseDelta.stdout)?.[1] ?? '';
       await runAgentBrowser(bins.agentBrowser, sess, ['fill', `@${searchRef}`, 'eco']);
       await runAgentBrowser(bins.agentBrowser, sess, ['click', `@${btnRef}`]);
       const postDelta = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
+      verifyMutation(postDelta.stdout);
 
       rows.push({
         contender: 'Vercel `agent-browser` (`snapshot -i -c`)',
@@ -2107,7 +2150,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     lines.push('## B2 — Cold Start + First Readable Snapshot Latency (`/docs`)');
     lines.push('');
     lines.push(
-      'Fresh process or Hand to first readable `/docs` snapshot. The PNG row times capture only. Boot may benefit from warm OS caches.',
+      'Fresh process or Hand to first readable `/docs` snapshot. The PNG row includes MCP startup, browser launch, navigation and capture. Boot may benefit from warm OS caches.',
     );
     lines.push('');
     lines.push('| Contender | Measured Scope | P50 (ms) | P95 (ms) | Mean (ms) | Min–Max (ms) | Notes |');
@@ -2162,7 +2205,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     lines.push('## B4 — Multi-Step Interaction E2E Latency (`/spa`)');
     lines.push('');
     lines.push(
-      'Measures warm-page interaction latency for a 2-step user workflow (`fill "Filter hands" = "eco"` -> `click "Increment Counter"` -> observe updated state) with both the counter (0 to 1) and visible rows (8 to 4) checked every round.',
+      'Measures warm-page interaction latency for a 2-step user workflow (`fill "Filter hands" = "eco"` -> `click "Increment Counter"` -> observe updated state) with the filter value, counter (0 to 1) and visible rows (8 to 4) checked every round.',
     );
     lines.push('');
     lines.push('| Contender | Flow | RTTs | Both changes verified | P50 (ms) | P95 (ms) | Mean (ms) | Notes |');
