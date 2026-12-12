@@ -275,7 +275,9 @@ impl LiveHandDriver {
     }
 }
 
-type ChromiumHostPool = Arc<TokioMutex<HashMap<(String, EngineMode), Arc<SharedChromiumHost>>>>;
+type ChromiumHosts = HashMap<(String, EngineMode), Arc<SharedChromiumHost>>;
+type ChromiumHostPool = Arc<TokioMutex<ChromiumHosts>>;
+type ChromiumHostPoolGuard<'a> = tokio::sync::MutexGuard<'a, ChromiumHosts>;
 
 struct SharedChromiumHost {
     host_key: (String, EngineMode),
@@ -291,24 +293,6 @@ impl SharedChromiumHost {
     async fn is_alive(&self) -> bool {
         !self.browser_cdp.is_closed()
             && self.process.try_check_exit().await.ok().flatten().is_none()
-    }
-
-    fn decrement_active_hands(&self) -> usize {
-        let mut current = self.active_hands.load(Ordering::SeqCst);
-        loop {
-            if current == 0 {
-                return 0;
-            }
-            match self.active_hands.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return current - 1,
-                Err(actual) => current = actual,
-            }
-        }
     }
 
     async fn shutdown_host(&self, probe_os_processes: bool) {
@@ -1954,12 +1938,12 @@ impl LiveChromiumBackend {
         })
     }
 
-    async fn launch_shared_chromium_host(
+    async fn launch_shared_chromium_host<'pool>(
         &self,
-        enclave: &str,
-        engine_mode: EngineMode,
-    ) -> SahasraResult<Arc<SharedChromiumHost>> {
-        let host_key = (enclave.to_owned(), engine_mode);
+        mut pool: ChromiumHostPoolGuard<'pool>,
+        host_key: &(String, EngineMode),
+    ) -> SahasraResult<(ChromiumHostPoolGuard<'pool>, Arc<SharedChromiumHost>)> {
+        let (enclave, engine_mode) = host_key;
         let chromium_bin = self.current_config_snapshot().chromium_bin;
         let discovered = discover_chromium(chromium_bin.as_deref())?;
         let pool_hand_id = HandId::new(format!(
@@ -1970,6 +1954,7 @@ impl LiveChromiumBackend {
             }
         ));
         let profile_dir = self.allocate_profile_dir(enclave, &pool_hand_id);
+        let debug_port = allocate_ephemeral_port()?;
         tokio::fs::create_dir_all(&profile_dir)
             .await
             .map_err(|err| {
@@ -1979,40 +1964,33 @@ impl LiveChromiumBackend {
                 ))
             })?;
 
-        let debug_port = allocate_ephemeral_port()?;
         let spec = build_chromium_launch_spec(
             &pool_hand_id,
             discovered.path,
             profile_dir.clone(),
             debug_port,
-            engine_mode,
+            *engine_mode,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = match self.launcher.launch(&spec).await {
             Ok(proc_handle) => Arc::from(proc_handle),
             Err(err) => {
+                drop(pool);
                 let _ = tokio::fs::remove_dir_all(&profile_dir).await;
                 return Err(err);
             }
         };
         let pid = process.pid();
 
-        let browser_ws_url =
-            match poll_browser_ws_url(debug_port, process.as_ref(), CDP_DISCOVERY_TIMEOUT).await {
-                Ok(ws_url) => ws_url,
-                Err(err) => {
-                    let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
-                    if self.probe_os_processes {
-                        sweep_profile_helper_processes(&profile_dir).await;
-                    }
-                    let _ = tokio::fs::remove_dir_all(&profile_dir).await;
-                    return Err(err);
-                }
-            };
-
-        let browser_cdp = match CdpClient::connect(&browser_ws_url).await {
+        let connect = async {
+            let url =
+                poll_browser_ws_url(debug_port, process.as_ref(), CDP_DISCOVERY_TIMEOUT).await?;
+            CdpClient::connect(url).await
+        };
+        let browser_cdp = match connect.await {
             Ok(client) => Arc::new(client),
             Err(err) => {
+                drop(pool);
                 let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
                 if self.probe_os_processes {
                     sweep_profile_helper_processes(&profile_dir).await;
@@ -2022,59 +2000,68 @@ impl LiveChromiumBackend {
             }
         };
 
-        Ok(Arc::new(SharedChromiumHost {
-            host_key,
+        let host = Arc::new(SharedChromiumHost {
+            host_key: host_key.clone(),
             pid,
             debug_port,
             profile_dir,
             browser_cdp,
             process,
             active_hands: AtomicUsize::new(0),
-        }))
+        });
+        pool.insert(host_key.clone(), Arc::clone(&host));
+        Ok((pool, host))
     }
 
-    async fn evict_unhealthy_pooled_host(
+    async fn rollback_pooled_context(
         &self,
-        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
-        host_key: &(String, EngineMode),
+        mut pool: ChromiumHostPoolGuard<'_>,
         host: &Arc<SharedChromiumHost>,
         freshly_launched: bool,
+        browser_context_id: Option<&str>,
     ) {
-        if freshly_launched || !host.is_alive().await {
-            if pool
-                .get(host_key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, host))
-            {
-                pool.remove(host_key);
-            }
-            if host.active_hands.load(Ordering::SeqCst) == 0 {
-                host.shutdown_host(self.probe_os_processes).await;
-            }
+        let should_shutdown = (freshly_launched || !host.is_alive().await)
+            && evict_current_pooled_host(&mut pool, host)
+            && host.active_hands.load(Ordering::SeqCst) == 0;
+        drop(pool);
+
+        if let Some(browser_context_id) = browser_context_id
+            && !host.browser_cdp.is_closed()
+        {
+            let _ = host
+                .browser_cdp
+                .call_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": browser_context_id }),
+                    BROWSER_CLOSE_RPC_TIMEOUT,
+                )
+                .await;
+        }
+        if should_shutdown {
+            host.shutdown_host(self.probe_os_processes).await;
         }
     }
 
     async fn acquire_or_launch_pooled_host(
         &self,
-        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
         host_key: &(String, EngineMode),
-        enclave: &str,
-        engine_mode: EngineMode,
-    ) -> SahasraResult<(Arc<SharedChromiumHost>, bool)> {
-        if let Some(host) = pool.get(host_key).cloned() {
-            if host.is_alive().await {
-                return Ok((host, false));
+    ) -> SahasraResult<(ChromiumHostPoolGuard<'_>, Arc<SharedChromiumHost>, bool)> {
+        loop {
+            let mut pool = self.chromium_pool.lock().await;
+            if let Some(host) = pool.get(host_key).cloned() {
+                if host.is_alive().await {
+                    return Ok((pool, host, false));
+                }
+                pool.remove(host_key);
+                if host.active_hands.load(Ordering::SeqCst) == 0 {
+                    drop(pool);
+                    host.shutdown_host(self.probe_os_processes).await;
+                    continue;
+                }
             }
-            if let Some(stale) = pool.remove(host_key)
-                && stale.active_hands.load(Ordering::SeqCst) == 0
-            {
-                stale.shutdown_host(self.probe_os_processes).await;
-            }
+            let (pool, host) = self.launch_shared_chromium_host(pool, host_key).await?;
+            return Ok((pool, host, true));
         }
-        let launched = self
-            .launch_shared_chromium_host(enclave, engine_mode)
-            .await?;
-        pool.insert(host_key.clone(), Arc::clone(&launched));
-        Ok((launched, true))
     }
 
     async fn allocate_pooled_context_and_target(
@@ -2083,12 +2070,10 @@ impl LiveChromiumBackend {
         engine_mode: EngineMode,
     ) -> SahasraResult<(Arc<SharedChromiumHost>, String, String, bool)> {
         let host_key = (enclave.to_owned(), engine_mode);
-        let mut pool = self.chromium_pool.lock().await;
 
         for attempt in 0..2_u8 {
-            let (host, freshly_launched) = self
-                .acquire_or_launch_pooled_host(&mut pool, &host_key, enclave, engine_mode)
-                .await?;
+            let (pool, host, freshly_launched) =
+                self.acquire_or_launch_pooled_host(&host_key).await?;
 
             let create_ctx = host
                 .browser_cdp
@@ -2102,7 +2087,7 @@ impl LiveChromiumBackend {
                 .and_then(|val| val["browserContextId"].as_str().map(ToOwned::to_owned))
                 .filter(|id| !id.is_empty())
             else {
-                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
+                self.rollback_pooled_context(pool, &host, freshly_launched, None)
                     .await;
                 if !freshly_launched && attempt == 0 {
                     tracing::warn!(
@@ -2139,18 +2124,13 @@ impl LiveChromiumBackend {
                 .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
                 .filter(|id| !id.is_empty())
             else {
-                if !host.browser_cdp.is_closed() {
-                    let _ = host
-                        .browser_cdp
-                        .call_with_timeout(
-                            "Target.disposeBrowserContext",
-                            json!({ "browserContextId": browser_context_id }),
-                            BROWSER_CLOSE_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
-                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
-                    .await;
+                self.rollback_pooled_context(
+                    pool,
+                    &host,
+                    freshly_launched,
+                    Some(&browser_context_id),
+                )
+                .await;
                 if !freshly_launched && attempt == 0 {
                     tracing::warn!(
                         enclave = %enclave,
@@ -2167,6 +2147,7 @@ impl LiveChromiumBackend {
             };
 
             host.active_hands.fetch_add(1, Ordering::SeqCst);
+            drop(pool);
             if freshly_launched {
                 let browser_cdp = Arc::clone(&host.browser_cdp);
                 let keep_target_id = target_id.clone();
@@ -8679,6 +8660,18 @@ async fn close_unused_default_targets(browser_cdp: &CdpClient, keep_target_id: &
     }
 }
 
+fn evict_current_pooled_host(pool: &mut ChromiumHosts, host: &Arc<SharedChromiumHost>) -> bool {
+    if pool
+        .get(&host.host_key)
+        .is_some_and(|current| Arc::ptr_eq(current, host))
+    {
+        pool.remove(&host.host_key);
+        true
+    } else {
+        false
+    }
+}
+
 async fn release_pooled_browser_context(
     pool: &ChromiumHostPool,
     host: &Arc<SharedChromiumHost>,
@@ -8706,17 +8699,22 @@ async fn release_pooled_browser_context(
             .await;
     }
 
-    let remaining = host.decrement_active_hands();
     let dead_after_close = !alive || !host.is_alive().await;
 
     let should_shutdown = {
-        let mut guard = pool.lock().await;
-        let is_current = guard
-            .get(&host.host_key)
-            .is_some_and(|existing| Arc::ptr_eq(existing, host));
-        if is_current && (remaining == 0 || dead_after_close) {
-            guard.remove(&host.host_key);
+        let mut pool = pool.lock().await;
+        // Acquisitions increment under this lock. The last decrement must
+        // detach the host before another acquisition can observe it.
+        let active = host.active_hands.load(Ordering::SeqCst);
+        if active == 0 {
+            return;
         }
+        let remaining = active - 1;
+        host.active_hands.store(remaining, Ordering::SeqCst);
+        if remaining == 0 || dead_after_close {
+            evict_current_pooled_host(&mut pool, host);
+        }
+        // A previously evicted host still belongs to its remaining Hands.
         remaining == 0
     };
 
@@ -10786,7 +10784,15 @@ mod tests {
         cdp_endpoint: String,
         terminated: Arc<AtomicBool>,
         terminate_count: Arc<AtomicUsize>,
+        second_exit_check: Option<Arc<MockExitCheckGate>>,
         server_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockExitCheckGate {
+        checks: AtomicUsize,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
     }
 
     impl Drop for MockManagedProcess {
@@ -10826,6 +10832,12 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
+                if let Some(gate) = &self.second_exit_check
+                    && gate.checks.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    gate.entered.notify_one();
+                    gate.resume.notified().await;
+                }
                 if self.terminated.load(Ordering::SeqCst) {
                     Ok(Some(sahasra_runtime::ProcessExitStatus {
                         code: Some(0),
@@ -10978,6 +10990,7 @@ mod tests {
                     cdp_endpoint: format!("http://127.0.0.1:{port}"),
                     terminated: Arc::new(AtomicBool::new(false)),
                     terminate_count: Arc::clone(&self.terminate_count),
+                    second_exit_check: None,
                     server_handle: StdMutex::new(Some(server_handle)),
                 };
                 Ok(Box::new(proc_handle) as Box<dyn ManagedBrowserProcess>)
@@ -11640,11 +11653,13 @@ Shared_Clean:     140000 kB
         assert_eq!(distribute_shared_rss_mb(192, 1, 0), 192);
     }
 
-    #[tokio::test]
-    async fn dead_pooled_chromium_host_evicts_cleanly_without_refcount_leak()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let profile_dir = temp.path().join("pooled-profile");
+    async fn mock_pooled_host(
+        profile_dir: PathBuf,
+        pid: u32,
+        active_hands: usize,
+        second_exit_check: Option<Arc<MockExitCheckGate>>,
+    ) -> Result<(Arc<SharedChromiumHost>, Arc<MockManagedProcess>), Box<dyn std::error::Error>>
+    {
         std::fs::create_dir_all(&profile_dir)?;
 
         let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
@@ -11653,53 +11668,124 @@ Shared_Clean:     140000 kB
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
         let browser_cdp = Arc::new(CdpClient::connect(&ws_url).await?);
 
-        let terminated = Arc::new(AtomicBool::new(false));
-        let terminate_count = Arc::new(AtomicUsize::new(0));
-        let process: Arc<dyn ManagedBrowserProcess> = Arc::new(MockManagedProcess {
-            pid: 99_001,
+        let process = Arc::new(MockManagedProcess {
+            pid,
             cdp_endpoint: ws_url,
-            terminated: Arc::clone(&terminated),
-            terminate_count: Arc::clone(&terminate_count),
+            terminated: Arc::new(AtomicBool::new(false)),
+            terminate_count: Arc::new(AtomicUsize::new(0)),
+            second_exit_check,
             server_handle: StdMutex::new(Some(server_handle)),
         });
 
-        let host_key = ("default".to_owned(), EngineMode::Full);
         let host = Arc::new(SharedChromiumHost {
-            host_key: host_key.clone(),
-            pid: 99_001,
+            host_key: ("default".to_owned(), EngineMode::Full),
+            pid,
             debug_port: port,
-            profile_dir: profile_dir.clone(),
+            profile_dir,
             browser_cdp,
-            process,
-            active_hands: AtomicUsize::new(2),
+            process: Arc::clone(&process) as Arc<dyn ManagedBrowserProcess>,
+            active_hands: AtomicUsize::new(active_hands),
         });
+        Ok((host, process))
+    }
 
+    #[tokio::test]
+    async fn pooled_last_release_keeps_host_acquired_under_pool_lock() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let gate = Arc::new(MockExitCheckGate::default());
+        let (host, process) = mock_pooled_host(
+            temp.path().join("pooled-profile"),
+            99_001,
+            1,
+            Some(Arc::clone(&gate)),
+        )
+        .await?;
+        let pool = Arc::new(TokioMutex::new(HashMap::from([(
+            host.host_key.clone(),
+            Arc::clone(&host),
+        )])));
+
+        let release = release_pooled_browser_context(&pool, &host, "ctx-1", "tgt-1", false);
+        tokio::pin!(release);
+        tokio::select! {
+            () = gate.entered.notified() => {}
+            () = &mut release => return Err("release skipped its post-close liveness check".into()),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                return Err("release did not reach its post-close liveness check".into());
+            }
+        }
+
+        // Drive the release to the contended mutex, then commit the new Hand's
+        // reference while still holding the same lock used by pooled allocation.
+        let acquisition = pool.lock().await;
+        gate.resume.notify_one();
+        assert!(futures_util::poll!(&mut release).is_pending());
+        let reused = acquisition.get(&host.host_key).ok_or("missing pool host")?;
+        assert!(Arc::ptr_eq(reused, &host));
+        assert_eq!(reused.active_hands.fetch_add(1, Ordering::SeqCst), 1);
+        drop(acquisition);
+        release.await;
+
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 1);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 0);
+        assert!(host.is_alive().await);
+        assert!(host.profile_dir.exists());
+        assert!(pool.lock().await.contains_key(&host.host_key));
+
+        release_pooled_browser_context(&pool, &host, "ctx-2", "tgt-2", false).await;
+        assert!(pool.lock().await.is_empty());
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!host.profile_dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dead_pooled_chromium_host_evicts_cleanly_without_refcount_leak() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let (host, process) =
+            mock_pooled_host(temp.path().join("pooled-profile"), 99_001, 2, None).await?;
+        let host_key = &host.host_key;
         let pool: ChromiumHostPool = Arc::new(TokioMutex::new(HashMap::new()));
         pool.lock()
             .await
             .insert(host_key.clone(), Arc::clone(&host));
 
         // Simulate unexpected Chromium host process crash while 2 Hands hold contexts.
-        terminated.store(true, Ordering::SeqCst);
+        process.terminated.store(true, Ordering::SeqCst);
         assert!(!host.is_alive().await);
 
         // First Hand releases: dead host must be immediately evicted from pool so no new Hand
         // acquires it, while refcount cleanly drops 2 -> 1 without underflow.
         release_pooled_browser_context(&pool, &host, "ctx-1", "tgt-1", false).await;
-        assert!(pool.lock().await.get(&host_key).is_none());
+        assert!(pool.lock().await.get(host_key).is_none());
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 1);
+
+        let (replacement, _) =
+            mock_pooled_host(temp.path().join("replacement-profile"), 99_002, 1, None).await?;
+        pool.lock()
+            .await
+            .insert(host_key.clone(), Arc::clone(&replacement));
 
         // Second (last) Hand releases: even though host was already evicted from pool earlier,
         // active_hands drops 1 -> 0 and shutdown_host MUST run to terminate & remove profile_dir.
         release_pooled_browser_context(&pool, &host, "ctx-2", "tgt-2", false).await;
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
-        assert!(terminate_count.load(Ordering::SeqCst) >= 1);
-        assert!(!profile_dir.exists());
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!host.profile_dir.exists());
+        assert!(
+            pool.lock()
+                .await
+                .get(host_key)
+                .is_some_and(|current| Arc::ptr_eq(current, &replacement))
+        );
 
-        // Extra defensive release at refcount == 0 must not underflow active_hands.
+        // An extra release must neither underflow nor take ownership of shutdown again.
         release_pooled_browser_context(&pool, &host, "ctx-extra", "tgt-extra", false).await;
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
 
+        release_pooled_browser_context(&pool, &replacement, "ctx-new", "tgt-new", false).await;
         Ok(())
     }
 
