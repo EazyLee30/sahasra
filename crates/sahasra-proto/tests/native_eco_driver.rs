@@ -999,6 +999,7 @@ async fn handle_http_connection(
 
     let response = match (req.method.as_str(), path) {
         ("GET", "/parity/forms") => build_http_response("200 OK", &[], FORM_PARITY_HTML),
+        ("GET", "/parity/controls") => build_http_response("200 OK", &[], FORM_CONTROLS_HTML),
         ("GET", "/parity/assets/link%20space//%C3%A9") => build_http_response(
             "404 Not Found",
             &[],
@@ -1060,6 +1061,304 @@ async fn handle_http_connection(
     socket.write_all(&response).await?;
     socket.flush().await?;
     socket.shutdown().await?;
+    Ok(())
+}
+
+const FORM_CONTROLS_HTML: &str = r"<!doctype html>
+<meta charset='utf-8'>
+<title>Static form controls</title>
+<form action='/parity/assets/alternate' method='post'>
+  <input aria-label='Query' name='q' value='old' minlength='4' maxlength='12'>
+  <textarea aria-label='Notes' name='notes'>old notes</textarea>
+  <input aria-label='Empty' name='empty' value='clear me'>
+  <input type='number' aria-label='Number' name='number' value='1'>
+  <input type='checkbox' aria-label='Add' name='add' value='yes'>
+  <input type='checkbox' aria-label='Remove' name='remove' value='yes' checked>
+  <input type='radio' aria-label='Original' name='size' value='S' checked>
+  <input type='radio' aria-label='Replacement' name='size' value='L'>
+  <input aria-label='Read only' name='readonly' readonly value='keep'>
+  <fieldset disabled>
+    <input type='checkbox' aria-label='Disabled' name='disabled' checked>
+  </fieldset>
+  <button name='mode' value='send'>Send</button>
+</form>
+<form>
+  <input type='radio' aria-label='Other form' name='size' checked>
+  <div role='checkbox' aria-label='Custom' aria-checked='false' tabindex='0'></div>
+  <div role='textbox' aria-label='Editable' contenteditable></div>
+  <div inert><input aria-label='Inert' value='keep'></div>
+  <div aria-disabled='true'><input aria-label='Aria disabled' value='keep'></div>
+  <input aria-label='Aria read only' aria-readonly='true' value='keep'>
+  <input type='email' aria-label='Email'>
+</form>";
+
+async fn act_form_controls(
+    driver: &NativeHttpEcoDriver,
+    hand: &HandId,
+    actions: Vec<ActKind>,
+) -> TestResult {
+    let count = actions.len();
+    assert_eq!(
+        driver.act(hand, &ActRequest { actions }).await?.applied,
+        count
+    );
+    Ok(())
+}
+
+async fn act_form_control(
+    driver: &NativeHttpEcoDriver,
+    hand: &HandId,
+    action: ActKind,
+) -> sahasra_core::SahasraResult<sahasra_core::ActResponse> {
+    driver
+        .act(
+            hand,
+            &ActRequest {
+                actions: vec![action],
+            },
+        )
+        .await
+}
+
+#[tokio::test]
+async fn native_eco_static_form_actions_edit_payload_without_focus_or_submission() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-static-form");
+    let url = server.url("/parity/controls");
+    driver.navigate(&url).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    let fill = |role, name, text: &str| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Fill {
+            handle: handle(role, name)?,
+            text: text.to_owned(),
+        })
+    };
+    let edits = vec![
+        fill("textbox", "Query", "new + café")?,
+        fill("textarea", "Notes", "one\r\ntwo\rthree")?,
+        ActKind::Clear {
+            handle: handle("textbox", "Empty")?,
+        },
+        fill("spinbutton", "Number", "12")?,
+        ActKind::Check {
+            handle: handle("checkbox", "Add")?,
+        },
+        ActKind::Uncheck {
+            handle: handle("checkbox", "Remove")?,
+        },
+        ActKind::Check {
+            handle: handle("radio", "Replacement")?,
+        },
+    ];
+    act_form_controls(&driver, &hand, edits.clone()).await?;
+    let diff = driver
+        .snapshot(
+            &hand,
+            &SnapshotRequest {
+                mode: SnapshotMode::Diff,
+                since_rev: Some(before.rev),
+                ..SnapshotRequest::default()
+            },
+        )
+        .await?;
+    assert!(diff.changed);
+    assert_eq!(diff.rev, before.rev + 1);
+    for (name, value) in [
+        ("Query", "new + café"),
+        ("Notes", "one two three"),
+        ("Empty", ""),
+        ("Number", "12"),
+        ("Add", "true"),
+        ("Remove", "false"),
+        ("Original", "false"),
+        ("Replacement", "true"),
+    ] {
+        let node = diff
+            .nodes
+            .iter()
+            .find(|node| node.name == name)
+            .ok_or_else(|| format!("missing diff for {name}"))?;
+        assert_eq!(node.value.as_deref().unwrap_or_default(), value);
+    }
+    assert!(!diff.nodes.iter().any(|node| node.name == "Other form"));
+
+    let mut repeated = edits;
+    repeated.extend([
+        fill("textbox", "Empty", "")?,
+        ActKind::Key {
+            key: "Enter".to_owned(),
+        },
+    ]);
+    act_form_controls(&driver, &hand, repeated).await?;
+    let unchanged = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert!(!unchanged.changed);
+    assert_eq!(unchanged.rev, diff.rev);
+    assert_eq!(driver.current_url().await?, url);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    act_form_control(
+        &driver,
+        &hand,
+        ActKind::Click {
+            handle: handle("button", "Send")?,
+        },
+    )
+    .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[1].target, "/parity/assets/alternate");
+    assert_eq!(
+        requests[1].body,
+        "q=new+%2B+caf%C3%A9&notes=one%0D%0Atwo%0D%0Athree&empty=&number=12&add=yes&size=L&readonly=keep&mode=send"
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_static_form_actions_reject_invalid_targets_and_handles() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-invalid-control");
+    let url = server.url("/parity/controls");
+    driver.navigate(&url).await?;
+    let before = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let handle = |role, name| find_handle(&before.nodes, role, name).map(ToOwned::to_owned);
+    let fill = |role, name, text: &str| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Fill {
+            handle: handle(role, name)?,
+            text: text.to_owned(),
+        })
+    };
+    let clear = |name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Clear {
+            handle: handle("textbox", name)?,
+        })
+    };
+    let check = |name| -> Result<_, Box<dyn Error>> {
+        Ok(ActKind::Check {
+            handle: handle("checkbox", name)?,
+        })
+    };
+    let actions = [
+        (fill("textbox", "Query", "multi\nline")?, "line breaks"),
+        (fill("textbox", "Query", "🙂🙂🙂🙂🙂🙂🙂")?, "maxlength"),
+        (fill("spinbutton", "Number", "no")?, "invalid number"),
+        (
+            fill("textbox", "Email", " a@example.com ")?,
+            "cannot retain",
+        ),
+        (clear("Read only")?, "read-only"),
+        (fill("textbox", "Aria read only", "wrong")?, "read-only"),
+        (fill("textbox", "Aria disabled", "wrong")?, "disabled"),
+        (clear("Inert")?, "inert"),
+        (fill("textbox", "Editable", "wrong")?, "native form control"),
+        (fill("radio", "Original", "wrong")?, "text input"),
+        (check("Disabled")?, "disabled"),
+        (check("Custom")?, "native form control"),
+        (
+            ActKind::Uncheck {
+                handle: handle("radio", "Replacement")?,
+            },
+            "expected a native checkbox",
+        ),
+        (
+            ActKind::Focus {
+                handle: handle("textbox", "Query")?,
+            },
+            "unsupported",
+        ),
+        (
+            ActKind::DoubleClick {
+                handle: handle("button", "Send")?,
+            },
+            "unsupported",
+        ),
+    ];
+    for (action, reason) in actions {
+        let result = act_form_control(&driver, &hand, action).await;
+        assert!(
+            matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(reason)),
+            "{reason}: {result:?}"
+        );
+    }
+    let fill = fill("textbox", "Query", "good text")?;
+    assert!(matches!(
+        act_form_control(
+            &driver,
+            &hand,
+            ActKind::Clear {
+                handle: " ".to_owned()
+            }
+        )
+        .await,
+        Err(SahasraError::InvalidConfig(_))
+    ));
+    let foreign = HandId::new("eco-foreign-control");
+    let result = act_form_control(&driver, &foreign, fill.clone()).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(STALE_ELEMENT_REF_CODE))
+    );
+    let after = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    assert_eq!(after.rev, before.rev);
+    assert_eq!(after.nodes, before.nodes);
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    driver.navigate(&url).await?;
+    let result = act_form_control(&driver, &hand, fill).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(STALE_ELEMENT_REF_CODE))
+    );
+    server.shutdown();
+    Ok(())
+}
+
+#[tokio::test]
+async fn native_eco_explicit_edits_preserve_form_validation_and_type_submit() -> TestResult {
+    let server = FixtureServer::start().await?;
+    let driver = NativeHttpEcoDriver::new();
+    let hand = HandId::new("eco-validate-control");
+    driver.navigate(&server.url("/parity/controls")).await?;
+    let page = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+    let query = find_handle(&page.nodes, "textbox", "Query")?.to_owned();
+    act_form_controls(
+        &driver,
+        &hand,
+        vec![ActKind::Fill {
+            handle: query.clone(),
+            text: "x".to_owned(),
+        }],
+    )
+    .await?;
+    let submit = ActKind::Click {
+        handle: find_handle(&page.nodes, "button", "Send")?.to_owned(),
+    };
+    let result = act_form_control(&driver, &hand, submit).await;
+    assert!(
+        matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains("shorter than minlength"))
+    );
+    assert_eq!(server.recorded_requests().await.len(), 1);
+
+    act_form_controls(
+        &driver,
+        &hand,
+        vec![ActKind::Type {
+            handle: query,
+            text: "legacy".to_owned(),
+            submit: true,
+        }],
+    )
+    .await?;
+    let requests = server.recorded_requests().await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1].body,
+        "q=legacy&notes=old+notes&empty=clear+me&number=1&remove=yes&size=S&readonly=keep&mode=send"
+    );
+    server.shutdown();
     Ok(())
 }
 

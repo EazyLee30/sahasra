@@ -1,19 +1,25 @@
 # Browser form actions
 
-Take a snapshot of a Full Chromium Hand and use its compact handles for form actions. The CLI uses kebab-case subcommands. MCP and the SDKs use snake-case wire kinds.
+Take a snapshot of your Hand and use its compact handles for form actions. The CLI uses kebab-case subcommands. MCP and the SDKs use snake-case wire kinds.
 
 | CLI under `sahasra act HAND` | MCP action and wire kind | Behavior |
 | --- | --- | --- |
-| `fill HANDLE TEXT` | `fill` | Focus the editor and replace its contents. An empty string clears it. |
-| `clear HANDLE` | `clear` | Focus the editor and delete its contents. |
+| `fill HANDLE TEXT` | `fill` | Replace the field's contents. An empty string clears it. |
+| `clear HANDLE` | `clear` | Delete the field's contents. |
 | `check HANDLE` | `check` | Check a native checkbox or radio button. |
 | `uncheck HANDLE` | `uncheck` | Uncheck a native checkbox. |
 | `focus HANDLE` | `focus` | Move keyboard focus to a focusable element. |
 | `double-click HANDLE` | `double_click` | Send a left-button double click at the element's center. |
 
-`fill` and `clear` accept text, search, telephone, URL, password, email and number inputs, textareas, and contenteditable hosts. Chromium delivers trusted `beforeinput` and `input` events for edits. Text controls fire `change` on browser commit, typically when focus leaves. Clearing an already empty field produces no edit event. `type` continues to insert text at the current selection and supports `--submit`. To replace a value and press Enter, use a batch with `fill` followed by `key`.
+`fill` and `clear` accept text, search, telephone, URL, password, email and number inputs, and textareas. Full Chromium also accepts contenteditable hosts. Chromium moves focus and delivers trusted `beforeinput` and `input` events for edits. Text controls fire `change` on browser commit, typically when focus leaves. Clearing an already empty field produces no edit event. Chromium's `type` continues to insert text at the current selection and supports `--submit`. To replace a value and press Enter in Chromium, use a batch with `fill` followed by `key`.
 
-`check` and `uncheck` inspect the native checked state before clicking. Repeating either action at the requested state produces no click, input, or change events. A state change follows Chromium's normal click, input, and change event sequence. `focus` produces normal focus and blur events when focus changes. `double_click` produces two click events with counts 1 and 2, followed by a `dblclick` with count 2.
+In Chromium, `check` and `uncheck` inspect the native checked state before clicking. Repeating either action at the requested state produces no click, input, or change events. A state change follows Chromium's normal click, input, and change event sequence. `focus` produces normal focus and blur events when focus changes. `double_click` produces two click events with counts 1 and 2, followed by a `dblclick` with count 2.
+
+## Native HTTP Eco
+
+The built-in Native HTTP Eco driver applies `fill`, `clear`, `check`, and `uncheck` to static native controls. Checking a radio clears the checked peer in the same form and radio group. Repeating an edit or checked-state action at the requested value leaves the snapshot revision unchanged. Disabled and inert targets reject these actions. Read-only fields reject edits, and a single-line field rejects input it cannot retain, such as a line break or text beyond `maxlength`.
+
+These operations update the snapshot and the values used by subsequent form submission. They leave keyboard focus alone and produce no DOM events or network requests. Use an explicit submit-button click, or use the existing Eco `type --submit` behavior where implicit submission applies. Contenteditable, `focus`, and `double_click` require Full Chromium. Other Eco engines and the simulated browser report unsupported-action errors for these six actions.
 
 ## MCP and SDKs
 
@@ -40,7 +46,7 @@ TypeScript accepts the wire objects as `ActKind` in `act` and `batch`. The Pytho
 
 ## Errors and policy
 
-Take a fresh snapshot if the handle has detached or belongs to another Hand. Actions fail for unsuitable, disabled, or hidden elements, and edits fail for read-only fields. For `click`, `double_click` and changes to checked state, Chromium tests the center of the target after scrolling and again after moving the mouse. A nested child is a valid hit. A disabled control, an overlay or an unverified iframe path causes an error before mouse-down. Each frame owner is checked in its parent document, including cross-origin and sandboxed frames. Layout changes during a press can still affect where the release lands. If the page cancels an edit or click, or Chromium constrains the requested value, the mutation can fail its state check after input has started. Enable the Full Chromium engine to use these actions. Eco engines and the simulated browser report an unsupported-action error.
+Take a fresh snapshot if the handle has detached or belongs to another Hand. Actions fail for unsuitable, disabled, or hidden elements, and edits fail for read-only fields. For `click`, `double_click` and changes to checked state, Chromium tests the center of the target after scrolling and again after moving the mouse. A nested child is a valid hit. A disabled control, an overlay or an unverified iframe path causes an error before mouse-down. Each frame owner is checked in its parent document, including cross-origin and sandboxed frames. Layout changes during a press can still affect where the release lands. If the page cancels an edit or click, or Chromium constrains the requested value, the mutation can fail its state check after input has started.
 
 These actions use the existing Hand write permissions, MCP profile and read-only settings, and supervised enclave policy. `pause_on_actions` accepts each wire kind. Existing `type` pauses also cover `fill` and `clear`. Existing `click` pauses also cover `check`, `uncheck`, and `double_click`.
 
@@ -53,4 +59,10 @@ Run the regression with an installed Chrome or Chromium. The test suite starts a
 ```sh
 CARGO_BUILD_JOBS=2 SAHASRA_E2E_CHROME_REQUIRED=1 \
   cargo test -p sahasra-proto --test real_chromium_cdp_e2e real_chromium_native_form_actions
+```
+
+Run the Native HTTP Eco regressions with the loopback HTTP fixtures.
+
+```sh
+cargo test -p sahasra-proto --test native_eco_driver
 ```

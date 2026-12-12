@@ -758,15 +758,9 @@ impl NativeHttpEcoDriver {
                     "drag is not supported by the native HTTP Eco engine".to_owned(),
                 ));
             }
-            ActKind::Fill { .. }
-            | ActKind::Clear { .. }
-            | ActKind::Check { .. }
-            | ActKind::Uncheck { .. }
-            | ActKind::Focus { .. }
-            | ActKind::DoubleClick { .. } => {
+            ActKind::Focus { .. } | ActKind::DoubleClick { .. } => {
                 return Err(SahasraError::ProtocolError(
-                    "native form actions are not supported by the native HTTP Eco engine"
-                        .to_owned(),
+                    "focus and double click require a rendered browser and are unsupported by the native HTTP Eco engine".to_owned(),
                 ));
             }
             ActKind::WaitMs { ms } => {
@@ -827,6 +821,10 @@ impl NativeHttpEcoDriver {
                 eval_results.push(val);
             }
             ActKind::Hover { .. }
+            | ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
             | ActKind::Select { .. }
             | ActKind::Scroll { .. }
             | ActKind::WaitForText { .. }
@@ -1408,6 +1406,10 @@ impl NativeDriverState {
 
     fn apply_sync_action(&mut self, hand_id: &HandId, action: &ActKind) -> SahasraResult<()> {
         match action {
+            ActKind::Fill { handle, text } => self.replace_form_text(hand_id, handle, "fill", text),
+            ActKind::Clear { handle } => self.replace_form_text(hand_id, handle, "clear", ""),
+            ActKind::Check { handle } => self.set_form_checked(hand_id, handle, true),
+            ActKind::Uncheck { handle } => self.set_form_checked(hand_id, handle, false),
             ActKind::Hover { handle } => {
                 self.snapshots
                     .resolve_handle_for_hand(hand_id, handle, None)?;
@@ -1436,6 +1438,112 @@ impl NativeDriverState {
             ActKind::Upload { handle, files } => self.apply_upload_action(hand_id, handle, files),
             _ => Ok(()),
         }
+    }
+
+    fn form_action_control(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+    ) -> SahasraResult<&InteractiveElementMeta> {
+        if handle.trim().is_empty() {
+            return Err(SahasraError::InvalidConfig(
+                "native form action requires a non-empty handle".to_owned(),
+            ));
+        }
+        let resolved = self
+            .snapshots
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        let meta = resolved
+            .backend_dom_node_id
+            .and_then(|id| self.elements.get(&id))
+            .ok_or_else(|| form_action_error(action, handle, "expected a native form control"))?;
+        if meta.disabled || meta.inert_or_aria_disabled || meta.in_datalist {
+            return Err(form_action_error(
+                action,
+                handle,
+                "target is disabled or inert",
+            ));
+        }
+        Ok(meta)
+    }
+
+    fn replace_form_text(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        action: &str,
+        text: &str,
+    ) -> SahasraResult<()> {
+        let meta = self.form_action_control(hand_id, handle, action)?;
+        let input_type = meta.input_type.as_deref().unwrap_or_default();
+        let fail = |reason| form_action_error(action, handle, reason);
+        let single_line = meta.tag == "input"
+            && matches!(
+                input_type,
+                "text" | "search" | "tel" | "url" | "password" | "email" | "number"
+            );
+        if !single_line && meta.tag != "textarea" {
+            return Err(fail("expected a text input or textarea"));
+        }
+        if meta.readonly || meta.aria_readonly {
+            return Err(fail("target is read-only"));
+        }
+        let value = if single_line {
+            if text.contains(['\n', '\r']) {
+                return Err(fail("single-line text inputs cannot contain line breaks"));
+            }
+            if input_type == "number" && !text.is_empty() && !has_form_number_syntax(text) {
+                return Err(fail("invalid number"));
+            }
+            let sanitized = sanitize_input_value(input_type, meta.constraints.multiple_email, text);
+            if sanitized != text {
+                return Err(fail("target cannot retain the requested text"));
+            }
+            sanitized
+        } else {
+            normalize_line_breaks(text)
+        };
+        if meta.value.as_deref() == Some(value.as_str()) {
+            return Ok(());
+        }
+        if meta
+            .constraints
+            .max_length
+            .is_some_and(|max| value.encode_utf16().count() > max)
+        {
+            return Err(fail("value is longer than maxlength"));
+        }
+        self.edit_control_value(meta.dom_id, value);
+        Ok(())
+    }
+
+    fn set_form_checked(
+        &mut self,
+        hand_id: &HandId,
+        handle: &str,
+        checked: bool,
+    ) -> SahasraResult<()> {
+        let action = if checked { "check" } else { "uncheck" };
+        let meta = self.form_action_control(hand_id, handle, action)?;
+        let id = meta.dom_id;
+        let is_radio = checked && meta.is_radio();
+        if !meta.is_checkbox() && !is_radio {
+            let reason = if checked {
+                "expected a native checkbox or radio button"
+            } else {
+                "expected a native checkbox"
+            };
+            return Err(form_action_error(action, handle, reason));
+        }
+        if (meta.value.as_deref() == Some("true")) != checked {
+            if is_radio {
+                self.select_radio(id);
+            } else {
+                self.set_control_value(id, checked.to_string());
+            }
+        }
+        Ok(())
     }
 
     fn apply_upload_action(
@@ -1670,12 +1778,7 @@ impl NativeDriverState {
                 return Ok(ClickOutcome::Done);
             }
             if m.is_radio() {
-                let sibling = self.checked_radio_peer(m);
-                let id = m.dom_id;
-                if let Some(sibling) = sibling {
-                    self.set_control_value(sibling, "false".to_owned());
-                }
-                self.set_control_value(id, "true".to_owned());
+                self.select_radio(m.dom_id);
                 return Ok(ClickOutcome::Done);
             }
             if let Some(select_dom_id) = m.parent_select_dom_id {
@@ -1762,6 +1865,17 @@ impl NativeDriverState {
                     && other.name_attr.as_deref() == Some(group_name)
             })
             .map(|meta| meta.dom_id)
+    }
+
+    fn select_radio(&mut self, id: i64) {
+        if let Some(sibling) = self
+            .elements
+            .get(&id)
+            .and_then(|meta| self.checked_radio_peer(meta))
+        {
+            self.set_control_value(sibling, "false".to_owned());
+        }
+        self.set_control_value(id, "true".to_owned());
     }
 
     fn edit_control_value(&mut self, id: i64, value: String) {
@@ -2113,6 +2227,10 @@ fn unsupported_js_eval_error(expression: &str) -> SahasraError {
     SahasraError::ProtocolError(format!(
         "NativeHttpEcoDriver (built-in Eco HTTP mode) has no JavaScript runtime and cannot evaluate `{expression}`; only basic document/location/cookie/storage expressions are supported — use `--engine full` or connect an external Eco CDP engine (Obscura, Moli, or Lightpanda) for arbitrary JavaScript evaluation"
     ))
+}
+
+fn form_action_error(action: &str, handle: &str, reason: &str) -> SahasraError {
+    SahasraError::ProtocolError(format!("{action} on handle `{handle}` failed: {reason}"))
 }
 
 fn find_select_option(options: &[SelectOption], input: &str) -> Option<usize> {
@@ -3506,6 +3624,8 @@ struct InteractiveElementMeta {
     form_id: Option<usize>,
     disabled: bool,
     readonly: bool,
+    inert_or_aria_disabled: bool,
+    aria_readonly: bool,
     in_datalist: bool,
     constraints: FormConstraints,
     initial_value: Option<String>,
@@ -5599,13 +5719,24 @@ fn build_interactive_meta(
     };
 
     let constraints = FormConstraints::from_node(node, input_type.as_deref());
+    let disables_actions = |ancestor: &DomNode| {
+        ancestor.has_attr("inert")
+            || ancestor
+                .attr("aria-disabled")
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+    };
+    let mut in_datalist = false;
+    let mut inert_or_aria_disabled = disables_actions(node);
     let mut parent = node.parent;
-    let in_datalist = std::iter::from_fn(|| {
-        let ancestor = &nodes[parent?];
+    while let Some(parent_idx) = parent {
+        let ancestor = &nodes[parent_idx];
+        in_datalist |= ancestor.tag == "datalist";
+        inert_or_aria_disabled |= disables_actions(ancestor);
+        if in_datalist && inert_or_aria_disabled {
+            break;
+        }
         parent = ancestor.parent;
-        Some(ancestor)
-    })
-    .any(|ancestor| ancestor.tag == "datalist");
+    }
     Some(InteractiveElementMeta {
         dom_id,
         document_id,
@@ -5621,6 +5752,8 @@ fn build_interactive_meta(
         form_id,
         disabled: node.disabled,
         readonly: node.has_attr("readonly"),
+        inert_or_aria_disabled,
+        aria_readonly: node.attr("aria-readonly") == Some("true"),
         in_datalist,
         constraints,
         value: initial_value.clone(),
