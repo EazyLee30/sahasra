@@ -1508,6 +1508,30 @@ impl LiveChromiumBackend {
                     action_name: "type".to_owned(),
                     url: active_url.clone(),
                 },
+                ActKind::Fill { .. } => PolicyAction::ExecuteAction {
+                    action_name: "fill".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Clear { .. } => PolicyAction::ExecuteAction {
+                    action_name: "clear".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Check { .. } => PolicyAction::ExecuteAction {
+                    action_name: "check".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Uncheck { .. } => PolicyAction::ExecuteAction {
+                    action_name: "uncheck".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::Focus { .. } => PolicyAction::ExecuteAction {
+                    action_name: "focus".to_owned(),
+                    url: active_url.clone(),
+                },
+                ActKind::DoubleClick { .. } => PolicyAction::ExecuteAction {
+                    action_name: "double_click".to_owned(),
+                    url: active_url.clone(),
+                },
                 ActKind::Key { .. } => PolicyAction::ExecuteAction {
                     action_name: "key".to_owned(),
                     url: active_url.clone(),
@@ -9263,6 +9287,18 @@ fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
                     "hover action requires a non-empty handle".to_owned(),
                 ));
             }
+            ActKind::Fill { handle, .. }
+            | ActKind::Clear { handle }
+            | ActKind::Check { handle }
+            | ActKind::Uncheck { handle }
+            | ActKind::Focus { handle }
+            | ActKind::DoubleClick { handle }
+                if handle.trim().is_empty() =>
+            {
+                return Err(SahasraError::InvalidConfig(
+                    "native form action requires a non-empty handle".to_owned(),
+                ));
+            }
             ActKind::Select { handle, .. } if handle.trim().is_empty() => {
                 return Err(SahasraError::InvalidConfig(
                     "select action requires a non-empty handle".to_owned(),
@@ -9452,6 +9488,14 @@ fn cursor_event_for_action(
         ActKind::Click { handle } => (Some(handle.clone()), Some(format!("click:{handle}"))),
         ActKind::Hover { handle } => (Some(handle.clone()), Some(format!("hover:{handle}"))),
         ActKind::Type { handle, .. } => (Some(handle.clone()), Some(format!("type:{handle}"))),
+        ActKind::Fill { handle, .. } => (Some(handle.clone()), Some(format!("fill:{handle}"))),
+        ActKind::Clear { handle } => (Some(handle.clone()), Some(format!("clear:{handle}"))),
+        ActKind::Check { handle } => (Some(handle.clone()), Some(format!("check:{handle}"))),
+        ActKind::Uncheck { handle } => (Some(handle.clone()), Some(format!("uncheck:{handle}"))),
+        ActKind::Focus { handle } => (Some(handle.clone()), Some(format!("focus:{handle}"))),
+        ActKind::DoubleClick { handle } => {
+            (Some(handle.clone()), Some(format!("double_click:{handle}")))
+        }
         ActKind::Select { handle, .. } => (Some(handle.clone()), Some(format!("select:{handle}"))),
         ActKind::Upload { handle, .. } => (Some(handle.clone()), Some(format!("upload:{handle}"))),
         ActKind::Scroll { handle, .. } => (handle.clone(), Some("scroll".to_owned())),

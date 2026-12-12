@@ -1098,6 +1098,10 @@ fn expand_action_tokens(
         ActKind::Eval { expression } => ActKind::Eval {
             expression: expand_upstream_tokens(expression, upstream),
         },
+        ActKind::Fill { handle, text } => ActKind::Fill {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+        },
         ActKind::Select { handle, value } => ActKind::Select {
             handle: handle.clone(),
             value: expand_upstream_tokens(value, upstream),
@@ -1133,6 +1137,11 @@ fn expand_action_tokens(
                 .collect(),
         },
         ActKind::Click { .. }
+        | ActKind::Clear { .. }
+        | ActKind::Check { .. }
+        | ActKind::Uncheck { .. }
+        | ActKind::Focus { .. }
+        | ActKind::DoubleClick { .. }
         | ActKind::Hover { .. }
         | ActKind::Scroll { .. }
         | ActKind::Key { .. }

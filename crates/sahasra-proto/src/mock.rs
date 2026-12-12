@@ -142,6 +142,10 @@ impl MockDriverState {
         }
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     fn apply_action(
         &mut self,
         hand_id: &HandId,
@@ -149,6 +153,16 @@ impl MockDriverState {
         eval_results: &mut Vec<serde_json::Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "native form actions are not supported by the mock browser engine".to_owned(),
+                ));
+            }
             ActKind::Navigate { url } => {
                 self.apply_navigation(url);
             }

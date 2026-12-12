@@ -2496,13 +2496,19 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
     const allActions: ActKind[] = [
       { kind: 'navigate', url: 'https://example.com/checkout' },
       { kind: 'type', handle: '@h1:e1', text: 'SAVE10', submit: false },
+      { kind: 'fill', handle: '@h1:e1', text: 'NEW10' },
+      { kind: 'clear', handle: '@h1:e1' },
+      { kind: 'check', handle: '@h1:e3' },
+      { kind: 'uncheck', handle: '@h1:e3' },
+      { kind: 'focus', handle: '@h1:e1' },
+      { kind: 'double_click', handle: '@h1:e2' },
       { kind: 'click', handle: '@h1:e2' },
       { kind: 'key', key: 'Enter' },
       { kind: 'wait_ms', ms: 150 },
       { kind: 'eval', expression: 'document.title' },
     ];
     const actRes = await client.act('h1', { actions: allActions });
-    expect(actRes.applied).toBe(6);
+    expect(actRes.applied).toBe(allActions.length);
     expect(actRes.eval_results).toEqual(['eval:document.title']);
     expect(recordedRequests[3]?.pathname).toBe('/v1/hands/h1/act');
     expect(recordedRequests[3]?.body).toEqual({ actions: allActions });

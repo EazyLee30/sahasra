@@ -1921,6 +1921,12 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let act_props = &find_tool("hand_act")["inputSchema"]["properties"];
     let act_enum = act_props["action"]["enum"].as_array().unwrap();
     for verb in [
+        "fill",
+        "clear",
+        "check",
+        "uncheck",
+        "focus",
+        "double_click",
         "hover",
         "select",
         "scroll",
@@ -2366,6 +2372,87 @@ fn build_rich_act_mcp_frames() -> Vec<Value> {
             }),
         ),
     ]
+}
+
+#[tokio::test]
+async fn mcp_form_actions_use_native_wire_kinds() {
+    let server = MockUdsServer::start("mcpform");
+    server
+        .state
+        .lock()
+        .await
+        .insert_seed_hand("h1", "form-hand", "default");
+    let client = server.client();
+    let steps = json!([
+        { "action": "fill", "ref": "@h1:e1", "value": "" },
+        { "kind": "clear", "handle": "@h1:e1" },
+        { "action": "check", "handle": "@h1:e2" },
+        { "kind": "uncheck", "handle": "@h1:e2" },
+        { "action": "focus", "ref": "@h1:e1" },
+        { "action": "double_click", "ref": "@h1:e3" },
+        { "action": "type", "ref": "@h1:e1", "text": "legacy", "submit": true }
+    ]);
+    let frames = [
+        mcp_call(
+            1,
+            "hand_act",
+            &json!({
+                "hand_id": "h1", "action": "fill", "ref": "@h1:e1", "text": "replace"
+            }),
+        ),
+        mcp_call(2, "hand_batch", &json!({ "hand_id": "h1", "steps": steps })),
+        mcp_call(
+            3,
+            "hand_act",
+            &json!({ "hand_id": "h1", "action": "check", "ref": " " }),
+        ),
+        mcp_call(
+            4,
+            "hand_batch",
+            &json!({ "hand_id": "h1", "steps": [
+            { "kind": "double_click", "handle": "" }
+        ] }),
+        ),
+        mcp_call(
+            5,
+            "hand_act",
+            &json!({
+                "hand_id": "h1", "action": "fill", "ref": "@h1:e1", "text": "replace", "submit": true
+            }),
+        ),
+    ];
+    let responses = run_mcp_session(&frames, McpConfig::default(), &client).await;
+    assert_eq!(responses.len(), 5);
+    for (i, response) in responses.iter().enumerate() {
+        assert_eq!(response["result"]["isError"], i >= 2, "{response}");
+    }
+    let recorded = server.state.lock().await;
+    let bodies: Vec<Value> = recorded
+        .requests
+        .iter()
+        .filter(|req| {
+            matches!(
+                req.target.as_str(),
+                "/v1/hands/h1/act" | "/v1/hands/h1/batch"
+            )
+        })
+        .map(|req| serde_json::from_str(&req.body).unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            json!({ "actions": [{ "kind": "fill", "handle": "@h1:e1", "text": "replace" }] }),
+            json!({ "actions": [
+            { "kind": "fill", "handle": "@h1:e1", "text": "" },
+            { "kind": "clear", "handle": "@h1:e1" },
+            { "kind": "check", "handle": "@h1:e2" },
+            { "kind": "uncheck", "handle": "@h1:e2" },
+            { "kind": "focus", "handle": "@h1:e1" },
+            { "kind": "double_click", "handle": "@h1:e3" },
+            { "kind": "type", "handle": "@h1:e1", "text": "legacy", "submit": true }
+        ] }),
+        ]
+    );
 }
 
 #[tokio::test]
