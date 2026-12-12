@@ -12,6 +12,9 @@ use axum::http::{HeaderMap, Method};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
 use sahasra_core::{
     ActRequest, ActResponse, AuditRecord, CallerSource, CloudNodeSpec, ConsoleLogResponse,
     ConsoleQuery, CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId,
@@ -101,6 +104,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}", get(get_hand).delete(delete_hand))
         .route("/v1/hands/{id}/navigate", post(navigate_hand))
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
+        .route(
+            "/v1/hands/{id}/dialog",
+            get(hand_browser_dialog).post(resolve_hand_browser_dialog),
+        )
         .route("/v1/hands/{id}/console", get(hand_console_logs))
         .route("/v1/hands/{id}/network", get(hand_network_logs))
         .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
@@ -768,6 +775,27 @@ async fn snapshot_hand(
     let hand_id = HandId::new(id);
     let response = state.backend().snapshot(&hand_id, req).await?;
     ok_json(response)
+}
+
+async fn hand_browser_dialog(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> ApiResult<BrowserDialogStatus> {
+    ok_json(state.backend().browser_dialog(&HandId::new(id)).await?)
+}
+
+async fn resolve_hand_browser_dialog(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<BrowserDialogResolution> {
+    let req: ResolveBrowserDialog = parse_json_body(&extract_body(body)?)?;
+    ok_json(
+        state
+            .backend()
+            .resolve_browser_dialog(&HandId::new(id), req)
+            .await?,
+    )
 }
 
 async fn hand_console_logs(

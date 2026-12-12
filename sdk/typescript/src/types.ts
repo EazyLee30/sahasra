@@ -2222,6 +2222,33 @@ export interface ConsoleLogResponse {
   total_captured: number;
 }
 
+/** A modal on the Hand's active Chromium page. */
+export interface PendingBrowserDialog {
+  id: string;
+  kind: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  url: string;
+  default_prompt: string | null;
+  frame_id: string | null;
+}
+
+export interface BrowserDialogStatus {
+  hand_id: HandId;
+  pending: PendingBrowserDialog | null;
+}
+
+/** The dialog_id comes from browserDialog(). Text applies to accepted prompts. */
+export type ResolveBrowserDialog = { dialog_id: string } & (
+  | { action: 'accept'; text?: string }
+  | { action: 'dismiss'; text?: never }
+);
+
+export interface BrowserDialogResolution {
+  hand_id: HandId;
+  dialog_id: string;
+  action: ResolveBrowserDialog['action'];
+}
+
 /** Single browser network request/response entry returned by `GET /v1/hands/{id}/network`. */
 export interface NetworkEntry {
   request_id: string;

@@ -369,6 +369,12 @@ pub struct SwarmRunStatusResponse {
 /// Multi-cursor group summary paired with its authoritative participating enclaves.
 pub type MultiCursorGroupWithEnclaves = (MultiCursorGroupInfo, Vec<String>);
 
+pub(crate) fn browser_dialog_unsupported() -> SahasraError {
+    SahasraError::ProtocolError(
+        "JavaScript dialogs require a live Chromium browser Hand".to_owned(),
+    )
+}
+
 /// Dyn-compatible control-plane backend contract used by HTTP routes and WebSocket streams.
 pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
     fn health(&self) -> BoxFuture<'_, SahasraResult<HealthResponse>>;
@@ -408,6 +414,21 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         hand_id: &HandId,
         query: NetworkQuery,
     ) -> BoxFuture<'_, SahasraResult<NetworkLogResponse>>;
+
+    fn browser_dialog(
+        &self,
+        _hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::browser_dialogs::BrowserDialogStatus>> {
+        Box::pin(async { Err(browser_dialog_unsupported()) })
+    }
+
+    fn resolve_browser_dialog(
+        &self,
+        _hand_id: &HandId,
+        _req: sahasra_core::browser_dialogs::ResolveBrowserDialog,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::browser_dialogs::BrowserDialogResolution>> {
+        Box::pin(async { Err(browser_dialog_unsupported()) })
+    }
 
     fn capture_screenshot(
         &self,

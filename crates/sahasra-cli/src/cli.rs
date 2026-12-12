@@ -313,6 +313,12 @@ pub enum HandCommand {
     /// Read captured browser console logs from a Hand.
     Console(HandConsoleArgs),
 
+    /// Inspect or explicitly resolve a JavaScript dialog.
+    Dialog {
+        #[command(subcommand)]
+        command: HandDialogCommand,
+    },
+
     /// Read captured HTTP/Fetch/XHR network logs from a Hand.
     Network(HandNetworkArgs),
 
@@ -328,6 +334,33 @@ pub enum HandCommand {
 pub struct HandHistoryArgs {
     /// Hand ID (e.g. `h1`) or unique Hand name.
     pub hand: String,
+}
+
+/// Subcommands under `sahasra hand dialog`.
+#[derive(Subcommand, Clone)]
+pub enum HandDialogCommand {
+    /// Read the pending dialog and its ID.
+    Status { hand: String },
+    /// Accept the observed dialog.
+    Accept {
+        hand: String,
+        dialog_id: String,
+        /// Enter text in a prompt. Omit to use the default.
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Dismiss the observed dialog.
+    Dismiss { hand: String, dialog_id: String },
+}
+
+impl std::fmt::Debug for HandDialogCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { .. } => f.write_str("Status"),
+            Self::Accept { .. } => f.write_str("Accept"),
+            Self::Dismiss { .. } => f.write_str("Dismiss"),
+        }
+    }
 }
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.

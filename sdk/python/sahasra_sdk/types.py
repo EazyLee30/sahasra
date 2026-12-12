@@ -12,7 +12,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 import json
-from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union
+from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union, cast
 
 from .errors import ERROR_CODES, ErrorCode, SahasraApiError
 
@@ -5387,6 +5387,62 @@ class ConsoleLogResponse:
         }
 
 
+BrowserDialogKind = Literal["alert", "confirm", "prompt", "beforeunload"]
+BrowserDialogAction = Literal["accept", "dismiss"]
+
+
+@dataclass
+class PendingBrowserDialog:
+    """Metadata for the current JavaScript dialog on a live Chromium Hand."""
+
+    id: str
+    kind: BrowserDialogKind
+    message: str = field(repr=False)
+    url: str = field(repr=False)
+    default_prompt: Optional[str] = field(default=None, repr=False)
+    frame_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingBrowserDialog:
+        return cls(
+            id=str(data["id"]),
+            kind=cast(BrowserDialogKind, data["kind"]),
+            message=str(data["message"]),
+            url=str(data["url"]),
+            default_prompt=data.get("default_prompt"),
+            frame_id=data.get("frame_id"),
+        )
+
+
+@dataclass
+class BrowserDialogStatus:
+    hand_id: HandId
+    pending: Optional[PendingBrowserDialog]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogStatus:
+        pending = data["pending"]
+        return cls(
+            hand_id=str(data["hand_id"]),
+            pending=PendingBrowserDialog.from_dict(pending) if pending is not None else None,
+        )
+
+
+@dataclass
+class BrowserDialogResolution:
+    hand_id: HandId
+    dialog_id: str
+    action: BrowserDialogAction
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogResolution:
+        return cls(
+            hand_id=str(data["hand_id"]),
+            dialog_id=str(data["dialog_id"]),
+            action=cast(BrowserDialogAction, data["action"]),
+        )
+
+
 @dataclass
 class NetworkEntry:
     """Single browser network request/response entry returned by ``GET /v1/hands/{id}/network``."""
@@ -5811,6 +5867,11 @@ __all__ = [
     "ConsoleLogLevel",
     "ConsoleEntry",
     "ConsoleLogResponse",
+    "BrowserDialogAction",
+    "BrowserDialogKind",
+    "BrowserDialogResolution",
+    "BrowserDialogStatus",
+    "PendingBrowserDialog",
     "NetworkEntry",
     "NetworkLogResponse",
     "ScreenshotFormat",
