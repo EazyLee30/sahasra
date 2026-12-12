@@ -2544,6 +2544,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       { kind: 'focus', handle: '@h1:e1' },
       { kind: 'double_click', handle: '@h1:e2' },
       { kind: 'click', handle: '@h1:e2' },
+      { kind: 'drag', handle: '@h1:e2', target_handle: '@h1:e3' },
       { kind: 'key', key: 'Enter' },
       { kind: 'wait_ms', ms: 150 },
       { kind: 'eval', expression: 'document.title' },

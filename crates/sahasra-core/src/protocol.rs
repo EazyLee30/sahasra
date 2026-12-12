@@ -251,6 +251,11 @@ pub enum ActKind {
     Click {
         handle: String,
     },
+    /// Drags from one snapshot element to another with the left mouse button.
+    Drag {
+        handle: String,
+        target_handle: String,
+    },
     Type {
         handle: String,
         text: String,

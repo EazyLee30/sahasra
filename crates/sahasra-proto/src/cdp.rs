@@ -42,6 +42,7 @@ use crate::driver::{
     ScreencastConfig, ScreencastFrameData, StorageSnapshot, parse_key_action,
 };
 
+mod drag;
 mod network_detail;
 
 use network_detail::{NetworkDetailStore, network_buffer_options};
@@ -3222,6 +3223,13 @@ impl ChromiumCdpDriver {
                 self.navigate_raw(url).await?;
             }
             ActKind::Click { handle } => self.execute_click_handle(hand_id, handle).await?,
+            ActKind::Drag {
+                handle,
+                target_handle,
+            } => {
+                self.execute_drag_handle(hand_id, handle, target_handle)
+                    .await?;
+            }
             ActKind::Type {
                 handle,
                 text,

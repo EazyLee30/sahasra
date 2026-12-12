@@ -842,6 +842,9 @@ impl DaemonHandTaskExecutor {
         snapshot_rev: &mut u64,
     ) -> SwarmResult<()> {
         match action {
+            ActKind::Drag { .. } => Err(SwarmError::Core(SahasraError::ProtocolError(
+                "drag is not supported by the simulated Swarm browser engine".to_owned(),
+            ))),
             ActKind::Fill { .. }
             | ActKind::Clear { .. }
             | ActKind::Check { .. }

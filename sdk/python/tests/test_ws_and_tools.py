@@ -39,6 +39,7 @@ from sahasra_sdk import (
     act_check,
     act_clear,
     act_double_click,
+    act_drag,
     act_fill,
     act_focus,
     act_uncheck,
@@ -973,6 +974,23 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
         mcp[0]["inputSchema"]["properties"]["mutated"] = {"type": "string"}
         fresh_mcp = get_mcp_tool_descriptors()
         self.assertNotIn("mutated", fresh_mcp[0]["inputSchema"]["properties"])
+
+    def test_drag_normalization(self) -> None:
+        expected = {"kind": "drag", "handle": "@h1:e1", "target_handle": "@h1:e2"}
+        self.assertEqual(act_drag("@h1:e1", "@h1:e2"), expected)
+        self.assertEqual(normalize_action_step(expected), expected)
+        for destination in ("value", "target_ref"):
+            with self.subTest(destination=destination):
+                self.assertEqual(
+                    normalize_action_step(
+                        {"action": "drag", "ref": "@h1:e1", destination: "@h1:e2"}
+                    ),
+                    expected,
+                )
+        with self.assertRaises(SahasraApiError):
+            normalize_action_step({"action": "drag", "ref": "@h1:e1"})
+        with self.assertRaises(SahasraApiError):
+            normalize_action_step({**expected, "target_handle": " "})
 
     def test_shorthand_action_normalization(self) -> None:
         self.assertEqual(

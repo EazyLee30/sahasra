@@ -669,6 +669,14 @@ pub enum ActSubcommand {
         handle: String,
     },
 
+    /// Drag a source snapshot handle onto a destination snapshot handle.
+    Drag {
+        /// Source element handle.
+        handle: String,
+        /// Destination element handle.
+        target_handle: String,
+    },
+
     /// Type text into an input element handle.
     Type {
         /// Compact element handle from `sahasra snapshot`.
@@ -800,6 +808,13 @@ impl From<ActSubcommand> for ActKind {
     fn from(value: ActSubcommand) -> Self {
         match value {
             ActSubcommand::Click { handle } => Self::Click { handle },
+            ActSubcommand::Drag {
+                handle,
+                target_handle,
+            } => Self::Drag {
+                handle,
+                target_handle,
+            },
             ActSubcommand::Fill { handle, text } => Self::Fill { handle, text },
             ActSubcommand::Clear { handle } => Self::Clear { handle },
             ActSubcommand::Check { handle } => Self::Check { handle },
@@ -2603,6 +2618,24 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_drag_subcommand_with_both_handles() {
+        let cli =
+            Cli::try_parse_from(["sahasra", "act", "h1", "drag", "@h1:e5", "@h1:e6"]).unwrap();
+        let Command::Act(args) = cli.command else {
+            panic!("expected act command");
+        };
+        assert_eq!(args.hand, "h1");
+        assert_eq!(
+            ActKind::from(args.action),
+            ActKind::Drag {
+                handle: "@h1:e5".to_owned(),
+                target_handle: "@h1:e6".to_owned(),
+            }
+        );
+        assert!(Cli::try_parse_from(["sahasra", "act", "h1", "drag", "@h1:e5"]).is_err());
     }
 
     #[test]
