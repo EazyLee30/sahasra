@@ -146,12 +146,16 @@ async fn real_chromium_drag_pointer_and_rejects_invalid_endpoints() -> TestResul
         (source.as_str(), "@h1:e999", "STALE_ELEMENT_REF"),
         (source.as_str(), frame.as_str(), "cross-frame"),
     ] {
-        let err = fixture.drag(from, to).await.unwrap_err();
+        let Err(err) = fixture.drag(from, to).await else {
+            panic!("drag from {from} to {to} unexpectedly succeeded");
+        };
         assert!(err.to_string().contains(error), "{err}");
     }
     for id in ["pointer-source", "pointer-target"] {
         eval_js_value(&fixture.driver, &format!("cover('{id}')")).await?;
-        let err = fixture.drag(&source, &target).await.unwrap_err();
+        let Err(err) = fixture.drag(&source, &target).await else {
+            panic!("drag unexpectedly succeeded with {id} covered");
+        };
         assert!(err.to_string().contains("pointer events"), "{err}");
         eval_js_value(
             &fixture.driver,
@@ -191,7 +195,9 @@ async fn real_chromium_drag_html5_drop_and_recovers_after_target_is_covered() ->
         "document.getElementById('html-target').dataset.coverOnDragover = 'true'",
     )
     .await?;
-    let err = fixture.drag(&source, &target).await.unwrap_err();
+    let Err(err) = fixture.drag(&source, &target).await else {
+        panic!("drag unexpectedly succeeded after the drop target was covered");
+    };
     assert!(err.to_string().contains("pointer events"), "{err}");
     let events = fixture.events().await?;
     assert!(events.contains(&json!(["dragstart", true])), "{events:?}");
