@@ -938,6 +938,7 @@ async fn ota_full_lifecycle_ed25519_sha256_busy_deferral_swap_rollback_and_hot_r
                 enclave: "default".to_owned(),
                 url: Some("https://shop.example/pay".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),

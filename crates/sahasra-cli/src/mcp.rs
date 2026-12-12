@@ -748,12 +748,19 @@ async fn call_hand_create(
     let name =
         parse_optional_trimmed_str(args, "name", None)?.unwrap_or_else(|| "hand-mcp".to_owned());
     let url = parse_optional_raw_str(args, "url", None)?;
+    let engine = parse_optional_trimmed_str(args, "driver", None)?
+        .map(|driver| {
+            serde_json::from_value(Value::String(driver))
+                .map_err(|err| invalid_arg_error(&format!("invalid `driver`: {err}"), None))
+        })
+        .transpose()?;
 
     let req = CreateHandRequest {
         name,
         enclave,
         url,
         engine_mode,
+        engine,
         interaction_mode,
     };
     let created = client
@@ -3663,9 +3670,10 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string" },
-                    "enclave": { "type": "string", "default": "default" },
-                    "engine": { "type": "string", "enum": ["full", "eco"], "default": "full" },
-                    "interaction": { "type": "string", "enum": ["headless", "observe"], "default": "headless" },
+                    "enclave": { "type": "string" },
+                    "engine": { "type": "string", "enum": ["full", "eco"] },
+                    "driver": { "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"] },
+                    "interaction": { "type": "string", "enum": ["headless", "observe"] },
                     "url": { "type": "string" }
                 },
                 "required": ["name"]

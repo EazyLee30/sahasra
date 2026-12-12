@@ -120,6 +120,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "enum": ["full", "eco"],
                     "description": "Alias for `engine`",
                 },
+                "driver": {
+                    "type": "string",
+                    "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"],
+                    "description": "Explicit browser driver",
+                },
                 "interaction": {
                     "type": "string",
                     "enum": ["headless", "observe"],
@@ -568,7 +573,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": (
                         "Optional target browser engine driver "
-                        "(chromium, obscura, moli, lightpanda, camoufox)"
+                        "(chromium, native_http_eco, obscura, moli, lightpanda, camoufox)"
                     ),
                 },
                 "target_engine": {
@@ -1823,14 +1828,16 @@ def _extract_hand_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
         raise _invalid_config(
             f"Invalid interaction mode `{interaction_mode}`; expected `headless` or `observe`"
         )
-    url = _opt_str(args, "url")
-    return {
+    params = {
         "name": name,
         "enclave": enclave,
         "engine_mode": engine_mode,
         "interaction_mode": interaction_mode,
-        "url": url,
+        "url": _opt_str(args, "url"),
     }
+    if driver := _opt_str(args, "driver"):
+        params["engine"] = driver
+    return params
 
 
 def _extract_hand_list_params(args: Mapping[str, Any]) -> dict[str, Any]:
@@ -2355,6 +2362,7 @@ def dispatch_tool_call(
                 url=params["url"],
                 engine_mode=params["engine_mode"],
                 interaction_mode=params["interaction_mode"],
+                **({"engine": params["engine"]} if "engine" in params else {}),
             ),
         )
 
@@ -2696,6 +2704,7 @@ async def async_dispatch_tool_call(
                 url=params["url"],
                 engine_mode=params["engine_mode"],
                 interaction_mode=params["interaction_mode"],
+                **({"engine": params["engine"]} if "engine" in params else {}),
             ),
         )
 

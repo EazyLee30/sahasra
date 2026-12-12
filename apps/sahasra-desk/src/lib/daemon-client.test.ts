@@ -2470,7 +2470,7 @@ describe('DaemonControlClient — Wave D getEngineMatrix', () => {
     ]);
 
     const nativeEco = matrix.entries.find((e) => e.engine_id === 'native_http_eco')!;
-    expect(nativeEco.engine).toBeNull();
+    expect(nativeEco.engine).toBe('native_http_eco');
     expect(nativeEco.engine_mode).toBe('eco');
     expect(nativeEco.built_in).toBe(true);
     expect(nativeEco.available).toBe(true);
@@ -2504,6 +2504,28 @@ describe('DaemonControlClient — Wave D getEngineMatrix', () => {
     expect(camoufox.engine_mode).toBe('full');
     expect(camoufox.supports_zero_restart_takeover).toBe(true);
     expect(camoufox.byob_agpl_external).toBe(false);
+  });
+
+  test('live-tauri keeps the native engine and surfaces unavailable explicit drivers', async () => {
+    const { client } = await connectClientToMockTauri(async (cmd, args) => {
+      if (cmd === 'create_hand' && args?.engine === 'native_http_eco') {
+        return {
+          daemon_connected: true,
+          ok: true,
+          data: { hand_id: 'h-native', engine_mode: 'eco', engine: 'native_http_eco' },
+        };
+      }
+      throw new Error('requested Eco engine obscura is unavailable');
+    });
+
+    const native = await client.createHand({ name: 'native', engine_mode: 'eco', engine: 'native_http_eco' });
+    expect(native.engine).toBe('native_http_eco');
+    await expect(
+      client.createHand({ name: 'external', engine_mode: 'eco', engine: 'obscura' })
+    ).rejects.toThrow('unavailable');
+    await expect(
+      client.migrateHand(native.hand_id, 'eco', undefined, { targetEngine: 'obscura' })
+    ).rejects.toThrow('unavailable');
   });
 
   test('live-tauri invokes get_engine_matrix and falls back to demo matrix when offline', async () => {

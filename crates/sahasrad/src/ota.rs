@@ -801,6 +801,7 @@ impl OtaManager {
                 enclave: hand_meta.enclave.clone(),
                 url: hand_meta.url.clone(),
                 engine_mode: hand_meta.engine_mode,
+                engine: None,
                 interaction_mode: hand_meta.interaction_mode,
             };
             match self.backend.create_hand(create_req).await {

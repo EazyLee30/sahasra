@@ -184,6 +184,7 @@ async fn create_hand_http(
         enclave: enclave.to_owned(),
         url: url.map(ToOwned::to_owned),
         engine_mode: sahasra_core::EngineMode::Full,
+        engine: None,
         interaction_mode: sahasra_core::InteractionMode::Headless,
     };
     let (status, env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
@@ -715,6 +716,7 @@ async fn assert_ws_events_rbac(router: Router, op_tok: &str, revoked_tok: &str) 
             enclave: "default".to_owned(),
             url: Some("https://example.com/ws-rbac".to_owned()),
             engine_mode: sahasra_core::EngineMode::Full,
+            engine: None,
             interaction_mode: sahasra_core::InteractionMode::Headless,
         },
         op_tok,

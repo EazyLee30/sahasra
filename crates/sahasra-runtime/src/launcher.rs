@@ -160,6 +160,7 @@ impl BrowserLaunchSpec {
                 self.remote_debugging_port.to_string(),
             ],
             BrowserEngine::Camoufox => self.build_args(),
+            BrowserEngine::NativeHttpEco => Vec::new(),
         }
     }
 }
@@ -386,6 +387,11 @@ impl ProcessLauncher for TokioProcessLauncher {
         &self,
         spec: &BrowserLaunchSpec,
     ) -> SahasraResult<Box<dyn ManagedBrowserProcess>> {
+        if spec.engine == BrowserEngine::NativeHttpEco {
+            return Err(SahasraError::InvalidConfig(
+                "native_http_eco is built in and has no executable to launch".to_owned(),
+            ));
+        }
         let args = spec.build_args_for_engine();
         let child = Command::new(&spec.binary)
             .args(&args)

@@ -1726,6 +1726,7 @@ impl AvailableEngines {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub const fn supports(&self, engine: BrowserEngine) -> bool {
         match engine {
+            BrowserEngine::NativeHttpEco => self.native_http_eco(),
             BrowserEngine::Obscura => self.obscura,
             BrowserEngine::Moli => self.moli,
             BrowserEngine::Lightpanda => self.lightpanda_byob,

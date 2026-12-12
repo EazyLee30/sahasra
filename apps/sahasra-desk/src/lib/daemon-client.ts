@@ -333,8 +333,10 @@ function normalizeResumeResponse(
   humanNote: string
 ): ResumeResult {
   const ack = isRecord(raw) ? raw : {};
+  const engine = normalizeBrowserEngineId(ack.engine);
   return {
     hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
+    ...(engine && { engine }),
     previous_state: normalizeHandState(ack.previous_state ?? 'Paused'),
     state: normalizeHandState(ack.state ?? 'Running'),
     url: typeof ack.url === 'string' && ack.url ? ack.url : 'about:blank',
@@ -602,6 +604,10 @@ function normalizeHandSummary(raw: unknown, fallbackIndex = 0): HandSummary | nu
         : new Date().toISOString(),
   };
 
+  const engine = normalizeBrowserEngineId(raw.engine);
+  if (engine) {
+    summary.engine = engine;
+  }
   if (typeof raw.agent_label === 'string') {
     summary.agent_label = raw.agent_label;
   }
@@ -2586,6 +2592,7 @@ function normalizeBrowserEngineId(raw: unknown): BrowserEngineId | null {
   const value = String(raw).trim().toLowerCase();
   if (
     value === 'chromium' ||
+    value === 'native_http_eco' ||
     value === 'obscura' ||
     value === 'moli' ||
     value === 'lightpanda' ||
@@ -5668,6 +5675,7 @@ export class DaemonControlClient {
             enclave,
             url,
             engineMode,
+            engine: req.engine,
             interactionMode,
           });
           if (isRecord(resp) && resp.daemon_connected !== false && resp.ok !== false) {
@@ -5676,7 +5684,13 @@ export class DaemonControlClient {
               created = normalizeHandSummary(inner);
             }
           }
-        } catch {
+          if (req.engine && !created) {
+            throw new Error(extractErrorMessage(resp, `Could not create Hand with driver ${req.engine}`));
+          }
+        } catch (err) {
+          if (req.engine) {
+            throw err;
+          }
           created = null;
         }
       } else if (this._connectionMode === 'live-http') {
@@ -5689,11 +5703,15 @@ export class DaemonControlClient {
               enclave,
               url,
               engine_mode: engineMode,
+              engine: req.engine,
               interaction_mode: interactionMode,
             }),
           });
           created = normalizeHandSummary(resp);
-        } catch {
+        } catch (err) {
+          if (req.engine) {
+            throw err;
+          }
           created = null;
         }
       }
@@ -6180,7 +6198,13 @@ export class DaemonControlClient {
               currentHand
             );
           }
-        } catch {
+          if (trimmedTargetEngine && !report) {
+            throw new Error(extractErrorMessage(resp, `Could not migrate Hand to driver ${trimmedTargetEngine}`));
+          }
+        } catch (err) {
+          if (trimmedTargetEngine) {
+            throw err;
+          }
           report = null;
         }
       } else if (this._connectionMode === 'live-http') {
@@ -6199,7 +6223,10 @@ export class DaemonControlClient {
             }
           );
           report = normalizeMigrationReport(resp, handId, targetMode, currentHand);
-        } catch {
+        } catch (err) {
+          if (trimmedTargetEngine) {
+            throw err;
+          }
           report = null;
         }
       }

@@ -182,14 +182,17 @@ pub fn format_hands_table(hands: &[HandSummary]) -> String {
         return "No hands found.".to_owned();
     }
     let mut out = String::from(
-        "ID     NAME             ENCLAVE      ENGINE        STATE        RSS      URL\n",
+        "ID     NAME             ENCLAVE      ENGINE                     STATE        RSS      URL\n",
     );
     for hand in hands {
-        let engine_col = format!("{}/{}", hand.engine_mode, hand.interaction_mode);
+        let engine_col = format!(
+            "{}/{} ({})",
+            hand.engine_mode, hand.interaction_mode, hand.engine
+        );
         let url_col = hand.url.as_deref().unwrap_or("about:blank");
         let _ = writeln!(
             out,
-            "{:<6} {:<16} {:<12} {:<13} {:<12} {:>4} MiB  {}",
+            "{:<6} {:<16} {:<12} {:<26} {:<12} {:>4} MiB  {}",
             hand.hand_id, hand.name, hand.enclave, engine_col, hand.state, hand.rss_mb, url_col
         );
     }
@@ -237,6 +240,9 @@ pub fn format_resume_response(resp: &ResumeHandResponse) -> String {
         resp.cookies_restored,
         resp.local_storage_restored,
     );
+    if let Some(engine) = resp.engine {
+        let _ = write!(out, "\n  engine      : {engine}");
+    }
     if let Some(note) = resp.human_note.as_deref().filter(|n| !n.is_empty()) {
         let _ = write!(out, "\n  note        : {note}");
     }
@@ -512,6 +518,9 @@ pub fn format_migrate_response(resp: &MigrateHandResponse) -> String {
     );
     if let Some(engine) = &resp.target_engine {
         let _ = write!(out, "\n  engine       : {engine}");
+    }
+    if let Some(from_engine) = resp.from_engine {
+        let _ = write!(out, "\n  from_engine  : {from_engine}");
     }
     let _ = write!(
         out,
@@ -1793,7 +1802,10 @@ mod tests {
             hand_id: "h1".to_owned(),
             from_mode: Some(EngineMode::Full),
             to_mode: EngineMode::Eco,
+            from_engine: Some(BrowserEngine::Chromium),
+            to_engine: Some(BrowserEngine::Obscura),
             target_engine: Some("obscura".to_owned()),
+            url_preserved: None,
             migrated_cookies: 7,
             migrated_storage_keys: 3,
             warnings: vec!["canvas state cleared".to_owned()],
@@ -1802,6 +1814,7 @@ mod tests {
         let rendered_mig = format_migrate_response(&migrate);
         assert!(rendered_mig.contains("migrated hand h1 (full -> eco)"));
         assert!(rendered_mig.contains("engine       : obscura"));
+        assert!(rendered_mig.contains("from_engine  : chromium"));
         assert!(rendered_mig.contains("cookies      : 7"));
         assert!(rendered_mig.contains("storage_keys : 3"));
         assert!(rendered_mig.contains("canvas state cleared"));

@@ -86,7 +86,7 @@ impl EcoDiscoveryEnv {
             BrowserEngine::Moli => self.moli_bin.as_deref(),
             BrowserEngine::Lightpanda => self.lightpanda_bin.as_deref(),
             BrowserEngine::Chromium => self.chromium_bin_env.as_deref(),
-            BrowserEngine::Camoufox => None,
+            BrowserEngine::Camoufox | BrowserEngine::NativeHttpEco => None,
         }
     }
 }
@@ -207,6 +207,12 @@ pub fn resolve_eco_engine_target_with(
         )));
     }
 
+    if enclave.engine.driver == BrowserEngine::NativeHttpEco {
+        return Err(SahasraError::InvalidConfig(
+            "native_http_eco is built in and has no executable to resolve".to_owned(),
+        ));
+    }
+
     let obscura = probe_eco_engine(
         BrowserEngine::Obscura,
         env.obscura_bin.as_deref(),
@@ -274,7 +280,7 @@ pub fn resolve_eco_engine_target_with(
         BrowserEngine::Chromium => chromium
             .map(|bin| (bin.path, bin.source))
             .ok_or_else(|| missing_eco_and_chromium_error(chromium_err.as_ref()))?,
-        BrowserEngine::Camoufox => {
+        BrowserEngine::Camoufox | BrowserEngine::NativeHttpEco => {
             return Err(missing_eco_and_chromium_error(chromium_err.as_ref()));
         }
     };
@@ -317,9 +323,9 @@ fn eco_engine_descriptor(
         BrowserEngine::Obscura => Ok((SAHASRA_OBSCURA_BIN_ENV, obscura_binary_names())),
         BrowserEngine::Moli => Ok((SAHASRA_MOLI_BIN_ENV, moli_binary_names())),
         BrowserEngine::Lightpanda => Ok((SAHASRA_LIGHTPANDA_BIN_ENV, lightpanda_binary_names())),
-        BrowserEngine::Chromium | BrowserEngine::Camoufox => {
+        BrowserEngine::Chromium | BrowserEngine::Camoufox | BrowserEngine::NativeHttpEco => {
             Err(SahasraError::InvalidConfig(format!(
-                "engine `{engine}` is not a lightweight Eco engine (expected obscura, moli, or lightpanda)"
+                "engine `{engine}` has no external Eco executable (expected obscura, moli, or lightpanda)"
             )))
         }
     }

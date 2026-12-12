@@ -21,7 +21,7 @@ export type HandKind = 'browser' | 'cli' | 'api' | 'mcp' | 'desktop';
 export type EngineMode = 'full' | 'eco';
 
 /** Pluggable browser engine implementation backing a `BrowserHand`. */
-export type BrowserEngine = 'chromium' | 'obscura' | 'moli' | 'lightpanda' | 'camoufox';
+export type BrowserEngine = 'chromium' | 'native_http_eco' | 'obscura' | 'moli' | 'lightpanda' | 'camoufox';
 
 /** Orthogonal execution dimension 2: human observation and control relationship. */
 export type InteractionMode = 'headless' | 'observe' | 'takeover';
@@ -249,6 +249,7 @@ export interface CreateHandRequest {
   enclave?: string;
   url?: string | null;
   engine_mode?: EngineMode;
+  engine?: BrowserEngine;
   interaction_mode?: InteractionMode;
 }
 
@@ -556,6 +557,7 @@ export interface HibernateHandResponse {
  */
 export interface ResumeHandResponse {
   hand_id: HandId;
+  engine?: BrowserEngine;
   previous_state: HandState;
   state: HandState;
   interaction_mode: InteractionMode;

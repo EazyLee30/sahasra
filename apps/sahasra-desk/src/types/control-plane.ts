@@ -112,6 +112,7 @@ export interface HandSummary {
   enclave: string;
   kind: HandKind;
   engine_mode: EngineMode;
+  engine?: BrowserEngineId;
   interaction_mode: InteractionMode;
   policy: EnclavePolicy;
   state: HandState;
@@ -278,6 +279,7 @@ export interface TakeoverResult {
 
 export interface ResumeResult {
   hand_id: string;
+  engine?: BrowserEngineId;
   previous_state: HandState;
   state: HandState;
   url: string;
@@ -404,6 +406,7 @@ export interface CreateHandRequestDto {
   enclave?: string;
   url?: string;
   engine_mode?: EngineMode;
+  engine?: BrowserEngineId;
   interaction_mode?: InteractionMode;
 }
 
@@ -660,6 +663,7 @@ export interface RamGovernorEnforceResponseDto {
 
 export type BrowserEngineId =
   | 'chromium'
+  | 'native_http_eco'
   | 'obscura'
   | 'moli'
   | 'lightpanda'

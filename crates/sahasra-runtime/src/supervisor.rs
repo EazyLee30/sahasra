@@ -539,7 +539,16 @@ impl RuntimeSupervisor {
             )));
         }
 
-        let requested_engine = resolve_browser_engine(req.engine_mode, &layout.config)?;
+        let requested_engine = match req.engine {
+            Some(engine) if engine.supports_mode(req.engine_mode) => engine,
+            Some(engine) => {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "engine `{engine}` does not support mode `{}`",
+                    req.engine_mode
+                )));
+            }
+            None => resolve_browser_engine(req.engine_mode, &layout.config)?,
+        };
         if req.interaction_mode == InteractionMode::Takeover
             && !requested_engine.supports_zero_restart_takeover()
         {
@@ -564,6 +573,28 @@ impl RuntimeSupervisor {
         enclave: &EnclaveConfig,
         requested_engine: BrowserEngine,
     ) -> SahasraResult<ResolvedLaunchTarget> {
+        if requested_engine == BrowserEngine::NativeHttpEco {
+            return Err(SahasraError::InvalidConfig(
+                "native_http_eco requires the daemon's built-in HTTP backend".to_owned(),
+            ));
+        }
+        if req.engine.is_some() {
+            if requested_engine == BrowserEngine::Lightpanda
+                && !self.eco_routing_policy.allow_byob_lightpanda
+            {
+                return Err(SahasraError::PolicyDenied(
+                    "the runtime policy disables BYOB Lightpanda".to_owned(),
+                ));
+            }
+            return Ok(ResolvedLaunchTarget {
+                requested_engine,
+                resolved_engine: requested_engine,
+                binary: self.resolve_browser_binary(requested_engine)?,
+                lite_profile_fallback: req.engine_mode == EngineMode::Eco
+                    && requested_engine == BrowserEngine::Chromium,
+                byob_agpl_external: requested_engine == BrowserEngine::Lightpanda,
+            });
+        }
         if let Some(override_path) = &self.browser_binary_override {
             return Ok(ResolvedLaunchTarget {
                 requested_engine,
@@ -1784,9 +1815,11 @@ impl RuntimeSupervisor {
                     )?;
                     Ok(discovered.path)
                 }
-                BrowserEngine::Camoufox => Err(SahasraError::BrowserNotFound(format!(
-                    "no browser executable configured for engine `{engine}`"
-                ))),
+                BrowserEngine::Camoufox | BrowserEngine::NativeHttpEco => {
+                    Err(SahasraError::BrowserNotFound(format!(
+                        "no browser executable configured for engine `{engine}`"
+                    )))
+                }
             };
         }
         match engine {
@@ -1798,9 +1831,11 @@ impl RuntimeSupervisor {
                 let discovered = discover_eco_binary(engine)?;
                 Ok(discovered.path)
             }
-            BrowserEngine::Camoufox => Err(SahasraError::BrowserNotFound(format!(
-                "no browser executable configured for engine `{engine}`"
-            ))),
+            BrowserEngine::Camoufox | BrowserEngine::NativeHttpEco => {
+                Err(SahasraError::BrowserNotFound(format!(
+                    "no browser executable configured for engine `{engine}`"
+                )))
+            }
         }
     }
 
@@ -2016,6 +2051,7 @@ fn build_hibernate_checkpoint(
 fn parse_browser_engine(raw: &str) -> Option<BrowserEngine> {
     match raw {
         "chromium" => Some(BrowserEngine::Chromium),
+        "native_http_eco" => Some(BrowserEngine::NativeHttpEco),
         "obscura" => Some(BrowserEngine::Obscura),
         "moli" => Some(BrowserEngine::Moli),
         "lightpanda" => Some(BrowserEngine::Lightpanda),

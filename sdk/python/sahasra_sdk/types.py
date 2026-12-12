@@ -28,7 +28,9 @@ HandId = str
 
 HandKind = Literal["browser", "cli", "api", "mcp", "desktop"]
 EngineMode = Literal["full", "eco"]
-BrowserEngine = Literal["chromium", "obscura", "moli", "lightpanda", "camoufox"]
+BrowserEngine = Literal[
+    "chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"
+]
 InteractionMode = Literal["headless", "observe", "takeover"]
 HandState = Literal[
     "created",
@@ -792,6 +794,7 @@ class CreateHandRequest:
     url: Optional[str] = None
     engine_mode: EngineMode = "full"
     interaction_mode: InteractionMode = "headless"
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CreateHandRequest:
@@ -804,6 +807,7 @@ class CreateHandRequest:
             url=m.get("url"),
             engine_mode=m.get("engine_mode", "full"),
             interaction_mode=m.get("interaction_mode", "headless"),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -813,6 +817,7 @@ class CreateHandRequest:
                 "enclave": self.enclave,
                 "url": self.url,
                 "engine_mode": self.engine_mode,
+                "engine": self.engine,
                 "interaction_mode": self.interaction_mode,
             }
         )
@@ -1276,6 +1281,7 @@ class ResumeResponse:
     restored_from_checkpoint: bool = False
     cookies_restored: int = 0
     local_storage_restored: int = 0
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ResumeResponse:
@@ -1294,10 +1300,11 @@ class ResumeResponse:
             restored_from_checkpoint=bool(m.get("restored_from_checkpoint", False)),
             cookies_restored=int(m.get("cookies_restored", 0)),
             local_storage_restored=int(m.get("local_storage_restored", 0)),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "hand_id": self.hand_id,
             "previous_state": self.previous_state,
             "state": self.state,
@@ -1310,6 +1317,9 @@ class ResumeResponse:
             "cookies_restored": self.cookies_restored,
             "local_storage_restored": self.local_storage_restored,
         }
+        if self.engine is not None:
+            data["engine"] = self.engine
+        return data
 
 
 @dataclass

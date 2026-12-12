@@ -727,6 +727,7 @@ async fn rest_audit_export_supports_jsonl_csv_filters_and_chain_verification() -
             enclave: enclave.to_owned(),
             url: None,
             engine_mode: EngineMode::Eco,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         };
         let (status, env, raw): (StatusCode, ApiEnvelope<HandSummary>, Value) =
