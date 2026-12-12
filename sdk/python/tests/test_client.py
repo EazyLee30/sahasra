@@ -3549,7 +3549,8 @@ class TestTransportResolutionErrorsAndDTOs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target, "/prefix/v1/hands?state=running&include_hibernated=false")
 
     def test_api_error_envelope_and_headers(self) -> None:
-        self.assertEqual(len(ERROR_CODES), 13)
+        self.assertEqual(len(ERROR_CODES), 14)
+        self.assertIn("NETWORK_REQUEST_NOT_FOUND", ERROR_CODES)
         self.assertEqual(fallback_error_code_for_status(400), "INVALID_CONFIG")
         self.assertEqual(fallback_error_code_for_status(401), "INVALID_LICENSE")
         self.assertEqual(fallback_error_code_for_status(402), "LICENSE_REQUIRED")

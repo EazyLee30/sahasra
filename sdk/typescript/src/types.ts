@@ -70,6 +70,7 @@ export const ERROR_CODES = [
   'INVALID_CONFIG',
   'ENCLAVE_NOT_FOUND',
   'HAND_NOT_FOUND',
+  'NETWORK_REQUEST_NOT_FOUND',
   'INVALID_STATE_TRANSITION',
   'RAM_BUDGET_EXCEEDED',
   'BROWSER_NOT_FOUND',
@@ -2277,6 +2278,22 @@ export interface NetworkLogResponse {
   hand_id: HandId;
   entries: NetworkEntry[];
   total_captured: number;
+}
+
+export type NetworkBody =
+  | { status: 'not_requested' }
+  | { status: 'text'; text: string; truncated: boolean }
+  | {
+      status: 'unavailable';
+      reason: 'capture_incomplete' | 'request_failed' | 'unsupported_response' | 'too_large' | 'not_retained';
+    };
+
+export interface NetworkDetailResponse {
+  hand_id: HandId;
+  entry: NetworkEntry;
+  request_headers: Record<string, string>;
+  response_headers: Record<string, string>;
+  body: NetworkBody;
 }
 
 /** Image encoding format accepted by `POST /v1/hands/{id}/screenshot`. */

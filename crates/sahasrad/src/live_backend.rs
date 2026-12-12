@@ -30,6 +30,7 @@ use futures_util::future::join_all;
 use sahasra_core::browser_dialogs::{
     BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
 };
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleLogResponse,
@@ -6480,6 +6481,14 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(self.resolve_browser_dialog_inner(hand_id.clone(), req))
     }
 
+    fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: NetworkDetailQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkDetailResponse>> {
+        Box::pin(self.network_detail_inner(hand_id.clone(), query))
+    }
+
     fn capture_screenshot(
         &self,
         hand_id: &HandId,
@@ -7675,6 +7684,8 @@ async fn run_live_screencast_forwarder(
 
     let _ = tokio::time::timeout(Duration::from_secs(2), driver.stop_screencast()).await;
 }
+
+mod network_detail;
 
 // -----------------------------------------------------------------------------
 // Launch, CDP /json/list HTTP/1.1 polling, Load Readiness, Cleanup & RSS Helpers

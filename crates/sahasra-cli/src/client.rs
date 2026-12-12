@@ -13,6 +13,7 @@ use hyper_util::rt::TokioIo;
 use sahasra_core::browser_dialogs::{
     BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
 };
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
@@ -2384,6 +2385,24 @@ impl DaemonClient {
         query: &NetworkQuery,
     ) -> Result<NetworkLogResponse, CliError> {
         let path = network_logs_path(hand_id, query)?;
+        self.get(&path).await
+    }
+
+    /// `GET /v1/hands/{id}/network/detail`
+    pub async fn network_detail(
+        &self,
+        hand_id: &str,
+        query: &NetworkDetailQuery,
+    ) -> Result<NetworkDetailResponse, CliError> {
+        let hand_id = encode_uri_component(validate_hand_path_segment(hand_id)?);
+        query
+            .validate()
+            .map_err(|err| CliError::usage("INVALID_CONFIG", err.to_string(), None))?;
+        let request_id = encode_uri_component(&query.request_id);
+        let path = format!(
+            "/v1/hands/{hand_id}/network/detail?request_id={request_id}&include_body={}",
+            query.include_body
+        );
         self.get(&path).await
     }
 

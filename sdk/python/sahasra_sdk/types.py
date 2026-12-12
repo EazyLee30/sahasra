@@ -5534,6 +5534,61 @@ class NetworkLogResponse:
 
 
 @dataclass
+class NetworkBody:
+    status: str
+    text: Optional[str] = field(default=None, repr=False)
+    truncated: Optional[bool] = None
+    reason: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkBody:
+        return cls(
+            status=data["status"],
+            text=data.get("text"),
+            truncated=data.get("truncated"),
+            reason=data.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status}
+        for key in ("text", "truncated", "reason"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
+
+
+@dataclass
+class NetworkDetailResponse:
+    """A retained request on the current browser target of a Hand."""
+
+    hand_id: HandId
+    entry: NetworkEntry
+    request_headers: dict[str, str]
+    response_headers: dict[str, str]
+    body: NetworkBody
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkDetailResponse:
+        return cls(
+            hand_id=data["hand_id"],
+            entry=NetworkEntry.from_dict(data["entry"]),
+            request_headers=dict(data["request_headers"]),
+            response_headers=dict(data["response_headers"]),
+            body=NetworkBody.from_dict(data["body"]),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "entry": self.entry.to_dict(),
+            "request_headers": dict(self.request_headers),
+            "response_headers": dict(self.response_headers),
+            "body": self.body.to_dict(),
+        }
+
+
+@dataclass
 class ScreenshotRequest:
     """Request DTO for ``POST /v1/hands/{id}/screenshot``."""
 
@@ -5873,6 +5928,8 @@ __all__ = [
     "BrowserDialogStatus",
     "PendingBrowserDialog",
     "NetworkEntry",
+    "NetworkBody",
+    "NetworkDetailResponse",
     "NetworkLogResponse",
     "ScreenshotFormat",
     "ScreenshotRequest",

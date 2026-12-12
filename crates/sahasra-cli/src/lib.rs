@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, NavigateAction,
     NavigateRequest, NetworkQuery, PdfExportRequest, SahasraError, SahasraPaths, ScreenshotRequest,
@@ -934,6 +935,18 @@ async fn execute_hand_network(
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     let valid_hand = validate_hand_path_segment(&args.hand)?.to_owned();
+    if let Some(request_id) = args.request_id {
+        let query = NetworkDetailQuery {
+            request_id,
+            include_body: args.include_body,
+        };
+        let resp = client.network_detail(&valid_hand, &query).await?;
+        return Ok(CommandOutcome::ok(output::format_success(
+            out_cfg,
+            &resp,
+            output::format_network_detail,
+        )));
+    }
     validate_optional_http_status(args.status_min, "`--status-min`")?;
     if args.limit == Some(0) {
         return Err(CliError::usage(

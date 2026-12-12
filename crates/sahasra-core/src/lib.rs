@@ -8,6 +8,7 @@ pub mod domain;
 pub mod error;
 pub mod ext;
 pub mod fleet;
+pub mod network_detail;
 pub mod protocol;
 pub mod rbac;
 

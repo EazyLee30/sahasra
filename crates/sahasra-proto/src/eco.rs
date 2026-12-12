@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery,
     EnclaveConfig, EngineMode, HandId, InteractionMode, MigrationPolicy, NetworkLogResponse,
@@ -32,7 +33,7 @@ use crate::cdp::{
 };
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    NetworkBodyAccess, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 
 /// Canonical headless launch flags for Lite Profile Chromium (`R-11` resilient Eco fallback).
@@ -391,6 +392,15 @@ impl BrowserDriver for LiteChromiumDriver {
         query: &NetworkQuery,
     ) -> SahasraResult<NetworkLogResponse> {
         self.inner.network_logs(hand_id, query).await
+    }
+
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.inner.network_detail(hand_id, query, access).await
     }
 
     async fn capture_pdf(
@@ -1439,6 +1449,16 @@ impl BrowserDriver for EcoCdpDriver {
         self.inner.network_logs(hand_id, query).await
     }
 
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.ensure_open()?;
+        self.inner.network_detail(hand_id, query, access).await
+    }
+
     async fn capture_pdf(
         &self,
         hand_id: &HandId,
@@ -1534,6 +1554,15 @@ macro_rules! impl_eco_driver_delegation {
                 query: &NetworkQuery,
             ) -> SahasraResult<NetworkLogResponse> {
                 self.0.network_logs(hand_id, query).await
+            }
+
+            async fn network_detail(
+                &self,
+                hand_id: &HandId,
+                query: &NetworkDetailQuery,
+                access: &dyn NetworkBodyAccess,
+            ) -> SahasraResult<NetworkDetailResponse> {
+                self.0.network_detail(hand_id, query, access).await
             }
 
             async fn capture_pdf(

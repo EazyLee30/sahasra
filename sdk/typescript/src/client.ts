@@ -57,6 +57,7 @@ import type {
   MultiCursorGroupSummary,
   NavigateRequest,
   NavigateResponse,
+  NetworkDetailResponse,
   NetworkLogResponse,
   ResolveBrowserDialog,
   NetworkQuery,
@@ -1476,6 +1477,22 @@ export class SahasraClient {
             }
           : undefined,
       },
+      options,
+    );
+  }
+
+  /** Retrieves a retained request from the current browser target of a Hand. */
+  async networkDetail(
+    handId: HandId,
+    requestId: string,
+    includeBody = false,
+    options?: CallSignalOrOptions,
+  ): Promise<NetworkDetailResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<NetworkDetailResponse>(
+      'GET',
+      `/v1/hands/${id}/network/detail`,
+      { query: { request_id: requestId, include_body: includeBody } },
       options,
     );
   }

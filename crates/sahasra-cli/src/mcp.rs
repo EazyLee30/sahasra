@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode,
     HandState, InteractionMode, NavigateAction, NavigateRequest, NetworkQuery, PdfExportRequest,
@@ -983,6 +984,14 @@ async fn call_hand_inspect(
         ));
     }
 
+    if kind != "network" && (args.get("request_id").is_some() || args.get("include_body").is_some())
+    {
+        return Err(invalid_arg_error(
+            "`request_id` and `include_body` require `kind=network`",
+            Some(hand_id),
+        ));
+    }
+
     match kind.as_str() {
         "console" => call_hand_inspect_console(hand_id, args, config, client).await,
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
@@ -1036,6 +1045,39 @@ async fn call_hand_inspect_network(
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<McpToolOutput, McpToolErrorPayload> {
+    if args.get("request_id").is_some() {
+        let request_id = required_str(args, "request_id", Some(hand_id))?.to_owned();
+        if ["status_min", "url_contains", "failed_only", "limit"]
+            .iter()
+            .any(|key| args.get(key).is_some_and(|value| !value.is_null()))
+        {
+            return Err(invalid_arg_error(
+                "`request_id` cannot be combined with network list filters",
+                Some(hand_id),
+            ));
+        }
+        let query = NetworkDetailQuery {
+            request_id,
+            include_body: parse_optional_bool(args, "include_body")?.unwrap_or(false),
+        };
+        query
+            .validate()
+            .map_err(|err| invalid_arg_error(&err.to_string(), Some(hand_id)))?;
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let resp = client
+            .network_detail(hand_id, &query)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(resp)
+            .map(McpToolOutput::Json)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
+    if args.get("include_body").is_some() {
+        return Err(invalid_arg_error(
+            "`include_body` requires `request_id`",
+            Some(hand_id),
+        ));
+    }
     let status_min = parse_optional_http_status(args, "status_min")?;
     let url_contains = parse_optional_trimmed_str(args, "url_contains", Some(hand_id))?;
     let failed_only = parse_optional_bool(args, "failed_only")?.unwrap_or(false);
@@ -3253,6 +3295,10 @@ fn cli_error_to_mcp(err: &CliError, hand_id: Option<&str>) -> McpToolErrorPayloa
                     "HAND_NOT_FOUND",
                     "Call `hand_list` to verify active Hand IDs.",
                 ),
+                ErrorCode::NetworkRequestNotFound => (
+                    "NETWORK_REQUEST_NOT_FOUND",
+                    "List network requests on the current Hand target to find a retained request ID.",
+                ),
                 ErrorCode::EnclaveNotFound => (
                     "ENCLAVE_NOT_FOUND",
                     "Verify the target Enclave name or use `default`.",
@@ -3422,12 +3468,14 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf", "dialog"] },
+                "kind": { "enum": ["console", "network", "screenshot", "pdf", "dialog"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
                 "failed_only": { "type": "boolean" },
                 "limit": { "type": "integer" },
+                "request_id": { "type": "string" },
+                "include_body": { "type": "boolean" },
                 "full_page": { "type": "boolean" },
                 "format": { "enum": ["png", "jpeg"] },
                 "quality": { "type": "integer" },

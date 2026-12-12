@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleEntry,
@@ -428,6 +429,18 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
         _req: sahasra_core::browser_dialogs::ResolveBrowserDialog,
     ) -> BoxFuture<'_, SahasraResult<sahasra_core::browser_dialogs::BrowserDialogResolution>> {
         Box::pin(async { Err(browser_dialog_unsupported()) })
+    }
+
+    fn network_detail(
+        &self,
+        _hand_id: &HandId,
+        _query: NetworkDetailQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkDetailResponse>> {
+        Box::pin(async {
+            Err(SahasraError::ProtocolError(
+                "network request detail requires a live browser target".to_owned(),
+            ))
+        })
     }
 
     fn capture_screenshot(

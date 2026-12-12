@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use async_trait::async_trait;
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery, HandId,
     NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse, SahasraError,
@@ -620,6 +621,15 @@ pub struct StorageSnapshot {
     pub local_storage: BTreeMap<String, String>,
 }
 
+/// Authorizes a captured response before its body is read from the browser.
+pub trait NetworkBodyAccess: Send + Sync {
+    fn authorize<'a>(
+        &'a self,
+        request_url: &'a str,
+        response_url: &'a str,
+    ) -> futures_util::future::BoxFuture<'a, SahasraResult<()>>;
+}
+
 /// Engine-agnostic async browser control protocol driver.
 #[async_trait]
 pub trait BrowserDriver: Send + Sync + fmt::Debug {
@@ -702,6 +712,18 @@ pub trait BrowserDriver: Send + Sync + fmt::Debug {
             entries: Vec::new(),
             total_captured: 0,
         })
+    }
+
+    /// Looks up a retained request on the current target and optionally reads its response.
+    async fn network_detail(
+        &self,
+        _hand_id: &HandId,
+        _query: &NetworkDetailQuery,
+        _access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        Err(SahasraError::ProtocolError(
+            "network request detail is unavailable for this driver".to_owned(),
+        ))
     }
 
     /// Exports the active page as a PDF document (`Page.printToPDF`).
