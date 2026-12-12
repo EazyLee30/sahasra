@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sahasra_core::{
-    ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
-    InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
-    SnapshotRequest, SwarmRunRequest, SwarmTaskSpec, TakeoverRequest,
+    ActKind, ActRequest, ActResponse, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode,
+    HandState, InteractionMode, NavigateAction, NavigateRequest, NetworkQuery, PdfExportRequest,
+    ScreenshotRequest, SnapshotMode, SnapshotRequest, SwarmRunRequest, SwarmTaskSpec,
+    TakeoverRequest,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -838,26 +839,17 @@ async fn call_hand_navigate(
             )
         })?,
     };
-    let act_kind = match action {
-        "goto" => {
-            let url = required_str(args, "url", Some(hand_id))?.to_owned();
-            ActKind::Navigate { url }
-        }
-        "back" => ActKind::Eval {
-            expression: "window.history.back()".to_owned(),
-        },
-        "forward" => ActKind::Eval {
-            expression: "window.history.forward()".to_owned(),
-        },
-        "reload" => ActKind::Eval {
-            expression: "window.location.reload()".to_owned(),
-        },
-        other => {
-            return Err(invalid_arg_error(
-                &format!("invalid `action` `{other}`; expected goto|back|forward|reload"),
+    let step = if action == "goto" {
+        McpHandAction::Act(ActKind::Navigate {
+            url: required_str(args, "url", Some(hand_id))?.to_owned(),
+        })
+    } else {
+        McpHandAction::History(parse_mcp_history(args, hand_id)?.ok_or_else(|| {
+            invalid_arg_error(
+                &format!("invalid `action` `{action}`; expected goto|back|forward|reload"),
                 Some(hand_id),
-            ));
-        }
+            )
+        })?)
     };
     let return_snapshot =
         parse_optional_bool_for(args, "return_snapshot", Some(hand_id))?.unwrap_or(false);
@@ -868,15 +860,7 @@ async fn call_hand_navigate(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let act_resp = client
-        .act_hand(
-            hand_id,
-            &ActRequest {
-                actions: vec![act_kind],
-            },
-        )
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let act_resp = step.execute(client, hand_id).await?;
 
     if return_snapshot {
         let snapshot = client
@@ -1193,13 +1177,114 @@ fn parse_screenshot_quality(
     }
 }
 
+enum McpHandAction {
+    Act(ActKind),
+    History(NavigateAction),
+}
+
+impl McpHandAction {
+    async fn execute(
+        self,
+        client: &DaemonClient,
+        hand_id: &str,
+    ) -> Result<ActResponse, McpToolErrorPayload> {
+        match self {
+            Self::History(action) => call_native_history(client, hand_id, action).await,
+            Self::Act(action) => client
+                .act_hand(
+                    hand_id,
+                    &ActRequest {
+                        actions: vec![action],
+                    },
+                )
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id))),
+        }
+    }
+}
+
+fn parse_mcp_history(
+    args: &Value,
+    hand_id: &str,
+) -> Result<Option<NavigateAction>, McpToolErrorPayload> {
+    let action = args.get("action").filter(|value| !value.is_null());
+    let kind = args.get("kind").filter(|value| !value.is_null());
+    let history = [action, kind]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value.as_str() {
+            Some("back") => Some(NavigateAction::Back),
+            Some("forward") => Some(NavigateAction::Forward),
+            Some("reload") => Some(NavigateAction::Reload),
+            _ => None,
+        });
+    let Some(history) = history else {
+        return Ok(None);
+    };
+    if let (Some(action), Some(kind)) = (action, kind)
+        && action != kind
+    {
+        return Err(invalid_arg_error(
+            "`action` and `kind` must agree for a history action",
+            Some(hand_id),
+        ));
+    }
+    if let Some(fields) = args.as_object() {
+        for (field, value) in fields {
+            if !value.is_null()
+                && !matches!(
+                    field.as_str(),
+                    "action"
+                        | "kind"
+                        | "hand_id"
+                        | "return_snapshot"
+                        | "return_diff"
+                        | "include_text"
+                        | "include_iframes"
+                        | "expected_rev"
+                )
+            {
+                return Err(invalid_arg_error(
+                    &format!(
+                        "history action `{}` does not accept `{field}`",
+                        history.as_str()
+                    ),
+                    Some(hand_id),
+                ));
+            }
+        }
+    }
+    Ok(Some(history))
+}
+
+async fn call_native_history(
+    client: &DaemonClient,
+    hand_id: &str,
+    action: NavigateAction,
+) -> Result<ActResponse, McpToolErrorPayload> {
+    let nav = client
+        .navigate_hand(hand_id, &NavigateRequest { action, url: None })
+        .await
+        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    Ok(ActResponse {
+        hand_id: nav.hand_id,
+        applied: 1,
+        url: nav.url,
+        snapshot_rev: nav.snapshot_rev,
+        eval_results: Vec::new(),
+    })
+}
+
 async fn call_hand_act(
     args: &Value,
     config: &McpConfig,
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
-    let act_kind = parse_mcp_action(args, Some(hand_id))?;
+    let step = match parse_mcp_history(args, hand_id)? {
+        Some(action) => McpHandAction::History(action),
+        None => McpHandAction::Act(parse_mcp_action(args, Some(hand_id))?),
+    };
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
     let include_text =
         parse_optional_bool_for(args, "include_text", Some(hand_id))?.unwrap_or(false);
@@ -1209,15 +1294,7 @@ async fn call_hand_act(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let resp = client
-        .act_hand(
-            hand_id,
-            &ActRequest {
-                actions: vec![act_kind],
-            },
-        )
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let resp = step.execute(client, hand_id).await?;
 
     if return_diff {
         let diff = client
@@ -1269,8 +1346,20 @@ async fn call_hand_batch(
     }
 
     let mut actions = Vec::with_capacity(steps_val.len());
+    let mut history = None;
     for step in steps_val {
-        actions.push(parse_mcp_action(step, Some(hand_id))?);
+        if let Some(action) = parse_mcp_history(step, hand_id)? {
+            // Keep multistep batches within one daemon request and its Hand operation lock.
+            if steps_val.len() != 1 {
+                return Err(invalid_arg_error(
+                    "a history action must be the only batch step; use `hand_act` or `hand_navigate` between batches",
+                    Some(hand_id),
+                ));
+            }
+            history = Some(action);
+        } else {
+            actions.push(parse_mcp_action(step, Some(hand_id))?);
+        }
     }
 
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
@@ -1282,10 +1371,14 @@ async fn call_hand_batch(
 
     ensure_hand_enclave_allowed(hand_id, config, client).await?;
 
-    let resp = client
-        .batch_hand(hand_id, &ActRequest { actions })
-        .await
-        .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+    let resp = if let Some(history) = history {
+        call_native_history(client, hand_id, history).await?
+    } else {
+        client
+            .batch_hand(hand_id, &ActRequest { actions })
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?
+    };
 
     if return_diff {
         let diff = client
@@ -3702,7 +3795,7 @@ fn hand_core_tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "properties": {
                     "hand_id": { "type": "string" },
-                    "action": { "type": "string", "enum": ["goto", "back", "forward", "reload"] },
+                    "action": { "enum": ["goto", "back", "forward", "reload"] },
                     "url": { "type": "string" },
                     "return_snapshot": { "type": "boolean" },
                     "include_text": { "type": "boolean", "default": false },
@@ -3754,7 +3847,6 @@ fn hand_act_tool_definition() -> Value {
             "properties": {
                 "hand_id": { "type": "string" },
                 "action": {
-                    "type": "string",
                     "enum": [
                         "click",
                         "type",
@@ -3770,7 +3862,10 @@ fn hand_act_tool_definition() -> Value {
                         "wait_for_url",
                         "wait_for_selector",
                         "eval",
-                        "navigate"
+                        "navigate",
+                        "back",
+                        "forward",
+                        "reload"
                     ]
                 },
                 "ref": { "type": "string" },
