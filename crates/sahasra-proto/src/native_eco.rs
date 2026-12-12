@@ -829,15 +829,7 @@ impl NativeHttpEcoDriver {
 #[async_trait]
 impl BrowserDriver for NativeHttpEcoDriver {
     fn capabilities(&self) -> DriverCapabilities {
-        DriverCapabilities {
-            engine: BrowserEngine::Obscura,
-            supports_js: false,
-            supports_screencast: false,
-            supports_input_dispatch: false,
-            supports_zero_restart_takeover: false,
-            supports_cookies_storage: true,
-            license: "Apache-2.0".to_owned(),
-        }
+        DriverCapabilities::for_engine(BrowserEngine::NativeHttpEco)
     }
 
     async fn navigate(&self, url: &str) -> SahasraResult<NavigationResult> {
@@ -5554,7 +5546,7 @@ mod tests {
         let driver = NativeHttpEcoDriver::new();
         assert_eq!(driver.memory_rss_mb(), Some(2));
         let caps = driver.capabilities();
-        assert_eq!(caps.engine, BrowserEngine::Obscura);
+        assert_eq!(caps.engine, BrowserEngine::NativeHttpEco);
         assert!(!caps.supports_js);
         assert!(!caps.supports_screencast);
         assert!(!caps.supports_input_dispatch);

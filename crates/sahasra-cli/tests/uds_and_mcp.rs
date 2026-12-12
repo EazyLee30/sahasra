@@ -405,7 +405,7 @@ fn handle_create_hand(state: &mut MockDaemonState, body: &str) -> (u16, String) 
         enclave: req.enclave,
         kind: HandKind::Browser,
         engine_mode: req.engine_mode,
-        engine: BrowserEngine::Chromium,
+        engine: req.engine.unwrap_or(BrowserEngine::Chromium),
         interaction_mode: req.interaction_mode,
         state: HandState::Running,
         url: req.url.or_else(|| Some("about:blank".to_owned())),
@@ -750,6 +750,7 @@ async fn daemon_client_hand_actions_and_lifecycle_over_real_uds() {
             enclave: "default".to_owned(),
             url: Some("https://example.com".to_owned()),
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await
@@ -1022,6 +1023,7 @@ async fn cli_execute_accepts_eco_engine_and_rejects_empty_name() {
     assert_eq!(reqs[0].target, "/v1/hands");
     let sent_body: Value = serde_json::from_str(&reqs[0].body).unwrap();
     assert_eq!(sent_body["engine_mode"], "eco");
+    assert_eq!(sent_body["engine"], "native_http_eco");
 }
 
 #[tokio::test]
@@ -1438,6 +1440,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
                     "name": "eco-mcp",
                     "enclave": "research",
                     "engine": "eco",
+                    "driver": "native_http_eco",
                     "url": "https://example.com"
                 }),
             ),
@@ -1467,6 +1470,7 @@ async fn mcp_bridge_accepts_eco_engine_in_hand_create_and_schema() {
     let created: HandSummary =
         serde_json::from_str(resps[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(created.name, "eco-mcp");
+    assert_eq!(created.engine, BrowserEngine::NativeHttpEco);
     assert_eq!(created.engine_mode, EngineMode::Eco);
 
     assert_eq!(resps[2]["result"]["isError"], true);

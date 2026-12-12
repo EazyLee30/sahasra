@@ -147,6 +147,8 @@ impl From<TakeoverWireResponse> for TakeoverHandResponse {
 pub struct ResumeHandResponse {
     pub hand_id: HandId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_state: Option<HandState>,
     pub state: HandState,
     pub interaction_mode: InteractionMode,
@@ -183,6 +185,7 @@ impl From<ResumeWireResponse> for ResumeHandResponse {
             ResumeWireResponse::Rich(resp) => *resp,
             ResumeWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.clone(),
+                engine: Some(hand.engine),
                 previous_state: None,
                 state: hand.state,
                 interaction_mode: hand.interaction_mode,
@@ -269,7 +272,13 @@ pub struct MigrateHandResponse {
     pub from_mode: Option<EngineMode>,
     pub to_mode: EngineMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_preserved: Option<bool>,
     #[serde(default)]
     pub migrated_cookies: usize,
     #[serde(default)]
@@ -292,12 +301,20 @@ enum MigrateWireResponse {
 impl From<MigrateWireResponse> for MigrateHandResponse {
     fn from(wire: MigrateWireResponse) -> Self {
         match wire {
-            MigrateWireResponse::Rich(resp) => *resp,
+            MigrateWireResponse::Rich(mut resp) => {
+                if let Some(engine) = resp.to_engine {
+                    resp.target_engine = Some(engine.as_str().to_owned());
+                }
+                *resp
+            }
             MigrateWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.as_str().to_owned(),
                 from_mode: None,
                 to_mode: hand.engine_mode,
+                from_engine: None,
+                to_engine: Some(hand.engine),
                 target_engine: Some(hand.engine.as_str().to_owned()),
+                url_preserved: None,
                 migrated_cookies: 0,
                 migrated_storage_keys: 0,
                 warnings: Vec::new(),
@@ -2845,6 +2862,21 @@ mod tests {
         assert_eq!(rich.warnings, vec!["webgl context dropped"]);
         assert!(rich.hand.is_none());
 
+        let live_wire: MigrateWireResponse = serde_json::from_value(serde_json::json!({
+            "hand_id": "h1",
+            "from_mode": "full",
+            "to_mode": "eco",
+            "from_engine": "chromium",
+            "to_engine": "native_http_eco",
+            "url_preserved": true,
+        }))
+        .unwrap();
+        let live = MigrateHandResponse::from(live_wire);
+        assert_eq!(live.from_engine, Some(BrowserEngine::Chromium));
+        assert_eq!(live.to_engine, Some(BrowserEngine::NativeHttpEco));
+        assert_eq!(live.target_engine.as_deref(), Some("native_http_eco"));
+        assert_eq!(live.url_preserved, Some(true));
+
         let now = Utc::now();
         let summary = HandSummary {
             hand_id: HandId::new("h2"),
@@ -3077,7 +3109,7 @@ mod tests {
             entries: vec![
                 EngineMatrixEntry {
                     engine_id: "native_http_eco".to_owned(),
-                    engine: None,
+                    engine: Some(BrowserEngine::NativeHttpEco),
                     engine_mode: EngineMode::Eco,
                     available: true,
                     built_in: true,

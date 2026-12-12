@@ -512,6 +512,7 @@ async fn python_script_hand_vault_cookie_bridge_handoff_and_captcha_halt() {
             enclave: "default".to_owned(),
             url: Some(format!("http://{addr}/py-checkout")),
             engine_mode: EngineMode::Eco,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await
@@ -1001,6 +1002,7 @@ async fn hot_upgrade_checkpoint_recovery_auto_ota_policy_and_script_hot_reload()
                 enclave: "default".to_owned(),
                 url: Some("http://127.0.0.1/live-session".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),

@@ -2946,6 +2946,7 @@ async fn ensure_watch_hand(
             enclave: entry.spec.enclave.clone(),
             url: Some(entry.spec.url.clone()),
             engine_mode,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await?;

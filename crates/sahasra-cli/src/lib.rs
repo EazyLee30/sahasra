@@ -2806,6 +2806,7 @@ pub fn build_create_hand_request(args: &HandCreateArgs) -> Result<CreateHandRequ
         enclave: args.enclave.clone(),
         url: args.url.clone(),
         engine_mode: EngineMode::from(args.engine),
+        engine: args.driver.map(Into::into),
         interaction_mode: args.interaction.into(),
     })
 }
@@ -3217,11 +3218,16 @@ mod tests {
             name: "eco-reader".to_owned(),
             enclave: "research".to_owned(),
             engine: crate::cli::CliEngineMode::Eco,
+            driver: Some(crate::cli::CliBrowserEngine::NativeHttpEco),
             interaction: crate::cli::CliInteractionMode::Headless,
             url: Some("https://example.com".to_owned()),
         })
         .unwrap();
         assert_eq!(create_req.engine_mode, EngineMode::Eco);
+        assert_eq!(
+            create_req.engine,
+            Some(sahasra_core::BrowserEngine::NativeHttpEco)
+        );
         assert_eq!(create_req.name, "eco-reader");
         assert_eq!(create_req.enclave, "research");
 

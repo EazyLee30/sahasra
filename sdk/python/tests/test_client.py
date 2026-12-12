@@ -206,6 +206,7 @@ def _sample_hand(
     state: str = "running",
     url: Optional[str] = "https://example.com",
     engine_mode: str = "full",
+    engine: Optional[str] = None,
     interaction_mode: str = "headless",
 ) -> dict[str, Any]:
     return {
@@ -214,7 +215,7 @@ def _sample_hand(
         "enclave": enclave,
         "kind": "browser",
         "engine_mode": engine_mode,
-        "engine": "chromium" if engine_mode == "full" else "obscura",
+        "engine": engine or ("chromium" if engine_mode == "full" else "obscura"),
         "interaction_mode": interaction_mode,
         "state": state,
         "url": url,
@@ -745,6 +746,7 @@ def _make_handler_class(
                             req.get("enclave", "default"),
                             url=req.get("url"),
                             engine_mode=req.get("engine_mode", "full"),
+                            engine=req.get("engine"),
                             interaction_mode=req.get("interaction_mode", "headless"),
                         ),
                         status=201,
@@ -2317,10 +2319,12 @@ class TestSyncClientAllRoutes(unittest.TestCase):
             url="https://example.com/start",
             engine_mode="eco",
             interaction_mode="observe",
+            engine="native_http_eco",
         )
         self.assertEqual(created.hand_id, "h-created")
         self.assertEqual(created.engine_mode, "eco")
-        self.assertEqual(created.engine, "obscura")
+        self.assertEqual(created.engine, "native_http_eco")
+        self.assertEqual(self.fixture.state.last_request()["body"]["engine"], "native_http_eco")
         created_from_dto = self.client.create_hand(
             CreateHandRequest(name="dto-hand", enclave="default", url="https://example.com")
         )

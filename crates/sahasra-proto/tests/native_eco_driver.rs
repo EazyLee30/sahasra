@@ -1632,7 +1632,7 @@ async fn native_eco_cold_start_capabilities_and_unsupported_controls() -> TestRe
     assert_eq!(driver.config(), &NativeHttpEcoConfig::default());
 
     let caps = driver.capabilities();
-    assert_eq!(caps.engine, BrowserEngine::Obscura);
+    assert_eq!(caps.engine, BrowserEngine::NativeHttpEco);
     assert_eq!(caps.license, "Apache-2.0");
     assert!(!caps.supports_js);
     assert!(!caps.supports_screencast);

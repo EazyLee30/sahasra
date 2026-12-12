@@ -35,6 +35,7 @@ import {
   type ConsoleEntry,
   type ConsoleLogResponse,
   type ConsoleQuery,
+  type CreateHandRequest,
   type CreateMultiCursorGroupRequest,
   type CreateScheduleRequest,
   type DaemonEvent,
@@ -1498,13 +1499,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
           return jsonEnvelope(listHandsWrapped ? { hands } : hands);
         }
         if (req.method === 'POST' && url.pathname === '/v1/hands') {
-          const payload = body as {
-            name: string;
-            enclave?: string;
-            url?: string | null;
-            engine_mode?: 'full' | 'eco';
-            interaction_mode?: 'headless' | 'observe' | 'takeover';
-          };
+          const payload = body as CreateHandRequest;
           return jsonEnvelope(
             makeHandSummary({
               hand_id: 'h3',
@@ -1512,6 +1507,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
               enclave: payload.enclave ?? 'default',
               url: payload.url ?? null,
               engine_mode: payload.engine_mode ?? 'full',
+              engine: payload.engine ?? 'chromium',
               interaction_mode: payload.interaction_mode ?? 'headless',
             }),
             201,
@@ -2422,11 +2418,13 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       name: 'docs-hand',
       enclave: 'research',
       url: 'https://docs.rs',
-      engine_mode: 'full',
+      engine_mode: 'eco',
+      engine: 'native_http_eco',
       interaction_mode: 'observe',
     });
     expect(created.hand_id).toBe('h3');
     expect(created.name).toBe('docs-hand');
+    expect(created.engine).toBe('native_http_eco');
     expect(created.enclave).toBe('research');
     expect(created.interaction_mode).toBe('observe');
     expect(recordedRequests[2]?.method).toBe('POST');
@@ -2436,7 +2434,8 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
       name: 'docs-hand',
       enclave: 'research',
       url: 'https://docs.rs',
-      engine_mode: 'full',
+      engine_mode: 'eco',
+      engine: 'native_http_eco',
       interaction_mode: 'observe',
     });
 

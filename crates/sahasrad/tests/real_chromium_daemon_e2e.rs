@@ -777,6 +777,7 @@ mod unix_e2e {
             enclave: "default".to_owned(),
             url: None,
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         };
         let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) = match send_uds_json(

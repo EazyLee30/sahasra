@@ -52,6 +52,15 @@ impl DriverCapabilities {
                 supports_cookies_storage: true,
                 license: "BSD-3-Clause".to_owned(),
             },
+            BrowserEngine::NativeHttpEco => Self {
+                engine,
+                supports_js: false,
+                supports_screencast: false,
+                supports_input_dispatch: false,
+                supports_zero_restart_takeover: false,
+                supports_cookies_storage: true,
+                license: "Apache-2.0".to_owned(),
+            },
             BrowserEngine::Obscura => Self {
                 engine,
                 supports_js: true,

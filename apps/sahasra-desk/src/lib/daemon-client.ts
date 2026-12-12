@@ -344,8 +344,10 @@ function normalizeResumeResponse(
     throw new Error('Daemon did not confirm resume');
   }
   const ack = raw;
+  const engine = normalizeBrowserEngineId(ack.engine);
   return {
     hand_id: typeof ack.hand_id === 'string' && ack.hand_id ? ack.hand_id : handId,
+    ...(engine && { engine }),
     previous_state: normalizeHandState(ack.previous_state ?? 'Paused'),
     state: 'Running',
     url: typeof ack.url === 'string' && ack.url ? ack.url : 'about:blank',
@@ -611,6 +613,10 @@ function normalizeHandSummary(raw: unknown): HandSummary | null {
         : new Date().toISOString(),
   };
 
+  const engine = normalizeBrowserEngineId(raw.engine);
+  if (engine) {
+    summary.engine = engine;
+  }
   if (typeof raw.agent_label === 'string') {
     summary.agent_label = raw.agent_label;
   }
@@ -2596,6 +2602,7 @@ function normalizeBrowserEngineId(raw: unknown): BrowserEngineId | null {
   const value = String(raw).trim().toLowerCase();
   if (
     value === 'chromium' ||
+    value === 'native_http_eco' ||
     value === 'obscura' ||
     value === 'moli' ||
     value === 'lightpanda' ||
@@ -5658,8 +5665,8 @@ export class DaemonControlClient {
     if (this._connectionMode !== 'demo-simulation') {
       const raw = await this.requestBrowserOperation('/v1/hands', {
         method: 'POST',
-        body: JSON.stringify({ name, enclave, url, engine_mode: engineMode, interaction_mode: interactionMode }),
-      }, 'create_hand', { name, enclave, url, engineMode, interactionMode });
+        body: JSON.stringify({ name, enclave, url, engine_mode: engineMode, engine: req.engine, interaction_mode: interactionMode }),
+      }, 'create_hand', { name, enclave, url, engineMode, engine: req.engine, interactionMode });
       if (!nonEmptyStringOrNull(raw.hand_id)) throw new Error('Daemon did not return the created Hand');
       const created = normalizeHandSummary(raw);
       if (!created) throw new Error('Invalid created Hand response');

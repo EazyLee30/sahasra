@@ -25,6 +25,7 @@ from .types import (
     CloudNodeHealth,
     CloudNodeSpec,
     ConsoleLogResponse,
+    BrowserEngine,
     CreateHandRequest,
     CreateMultiCursorGroupRequest,
     DaemonEvent,
@@ -987,6 +988,7 @@ class SahasraClient:
         url: Optional[str] = None,
         engine_mode: str = "full",
         interaction_mode: str = "headless",
+        engine: Optional[BrowserEngine] = None,
     ) -> HandSummary:
         """``POST /v1/hands`` — Creates and launches a new managed Hand."""
         if isinstance(name, CreateHandRequest):
@@ -1000,6 +1002,7 @@ class SahasraClient:
                 url=url,
                 engine_mode=engine_mode,
                 interaction_mode=interaction_mode,
+                engine=engine,
             ).to_dict()
 
         data = self._transport.request("POST", "/v1/hands", body=payload)
