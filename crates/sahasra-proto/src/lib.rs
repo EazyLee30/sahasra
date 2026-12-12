@@ -16,8 +16,8 @@ pub use axtree::{
 pub use cdp::{CdpClient, CdpEvent, ChromiumCdpDriver, discover_ws_debugger_url};
 pub use driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyEventKind, KeyInputEvent, MouseButton,
-    NavigationResult, PointerEventKind, PointerInputEvent, ScreencastConfig, ScreencastFrameData,
-    StorageSnapshot,
+    NavigationResult, NetworkBodyAccess, PointerEventKind, PointerInputEvent, ScreencastConfig,
+    ScreencastFrameData, StorageSnapshot,
 };
 pub use eco::{
     AvailableEngines, DEFAULT_LITE_BLOCKED_URL_PATTERNS, EcoCapabilityProbe, EcoCdpDriver,

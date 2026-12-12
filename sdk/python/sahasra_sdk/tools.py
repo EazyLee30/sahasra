@@ -1236,6 +1236,16 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "minimum": 1,
                     "description": "Maximum number of console/network entries to return",
                 },
+                "request_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 128,
+                    "description": "Inspect this retained request on the current Hand target",
+                },
+                "include_body": {
+                    "type": "boolean",
+                    "description": "With request_id, include a bounded text response body when available",
+                },
                 "full_page": {
                     "type": "boolean",
                     "description": "Capture full scrollable page when kind=screenshot",
@@ -2269,6 +2279,9 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
             "`hand_inspect` is strictly read-only and does not support `clear`"
         )
 
+    if kind != "network" and ("request_id" in args or "include_body" in args):
+        raise _invalid_config("`request_id` and `include_body` require `kind=network`")
+
     if kind == "console":
         return {
             "hand_id": hand_id,
@@ -2278,6 +2291,21 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     if kind == "network":
+        if "request_id" in args:
+            request_id = _require_str(args, "request_id")
+            if any(
+                args.get(key) is not None
+                for key in ("status_min", "url_contains", "failed_only", "limit")
+            ):
+                raise _invalid_config("`request_id` cannot be combined with network list filters")
+            return {
+                "hand_id": hand_id,
+                "kind": "network_detail",
+                "request_id": request_id,
+                "include_body": _opt_bool(args, "include_body") or False,
+            }
+        if "include_body" in args:
+            raise _invalid_config("`include_body` requires `request_id`")
         return {
             "hand_id": hand_id,
             "kind": "network",
@@ -2635,6 +2663,15 @@ def dispatch_tool_call(
                     clear=False,
                 ),
             )
+        if kind == "network_detail":
+            return _wrap_result(
+                name,
+                client.network_detail(
+                    params["hand_id"],
+                    params["request_id"],
+                    include_body=params["include_body"],
+                ),
+            )
         if kind == "network":
             return _wrap_result(
                 name,
@@ -2974,6 +3011,15 @@ async def async_dispatch_tool_call(
                     level=params["level"],
                     limit=params["limit"],
                     clear=False,
+                ),
+            )
+        if kind == "network_detail":
+            return _wrap_result(
+                name,
+                await client.network_detail(
+                    params["hand_id"],
+                    params["request_id"],
+                    include_body=params["include_body"],
                 ),
             )
         if kind == "network":

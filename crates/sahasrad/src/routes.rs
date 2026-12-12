@@ -7,11 +7,12 @@ use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::rejection::{BytesRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, Request, State};
-use axum::http::header::AUTHORIZATION;
-use axum::http::{HeaderMap, Method};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL};
+use axum::http::{HeaderMap, HeaderValue, Method, Uri};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
+use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActRequest, ActResponse, AuditRecord, CallerSource, CloudNodeSpec, ConsoleLogResponse,
     ConsoleQuery, CreateHandRequest, EnclaveConfig, FleetPlacementDecision, FleetSnapshot, HandId,
@@ -103,6 +104,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/hands/{id}/snapshot", post(snapshot_hand))
         .route("/v1/hands/{id}/console", get(hand_console_logs))
         .route("/v1/hands/{id}/network", get(hand_network_logs))
+        .route("/v1/hands/{id}/network/detail", get(hand_network_detail))
         .route("/v1/hands/{id}/screenshot", post(hand_capture_screenshot))
         .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
         .route("/v1/hands/{id}/act", post(act_hand))
@@ -790,6 +792,33 @@ async fn hand_network_logs(
     let hand_id = HandId::new(id);
     let response = state.backend().network_logs(&hand_id, filter).await?;
     ok_json(response)
+}
+
+async fn hand_network_detail(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    uri: Uri,
+) -> Result<Response, ApiError> {
+    if uri.query().is_none_or(|query| query.len() > 512) {
+        return Err(SahasraError::InvalidConfig(
+            "network detail requires a query of at most 512 bytes".to_owned(),
+        )
+        .into());
+    }
+    let Query(query) = Query::<NetworkDetailQuery>::try_from_uri(&uri).map_err(|_| {
+        SahasraError::InvalidConfig(
+            "network detail requires request_id and an optional include_body boolean".to_owned(),
+        )
+    })?;
+    let response = state
+        .backend()
+        .network_detail(&HandId::new(id), query)
+        .await?;
+    let mut response = ok_json(response)?.into_response();
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 async fn hand_capture_screenshot(

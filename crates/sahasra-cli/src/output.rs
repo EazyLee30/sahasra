@@ -3,6 +3,8 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use sahasra_core::network_detail::{NetworkBody, NetworkBodyUnavailable, NetworkDetailResponse};
+
 use sahasra_core::{
     ActResponse, ApiEnvelope, BrowserEngine, CloudNodeSpec, ConsoleLogResponse,
     FleetPlacementDecision, FleetSnapshot, HandSummary, HealthResponse, LicenseStatusResponse,
@@ -389,6 +391,64 @@ pub fn format_network_logs(resp: &NetworkLogResponse) -> String {
                     let _ = write!(out, " [FAILED: {err_text}]");
                 }
                 None => out.push_str(" [FAILED]"),
+            }
+        }
+    }
+    out
+}
+
+pub fn format_network_detail(resp: &NetworkDetailResponse) -> String {
+    let entry = &resp.entry;
+    let status = entry
+        .status
+        .map_or_else(|| "-".to_owned(), |code| code.to_string());
+    let mut out = format!(
+        "Network request {} on {}\n{} {} {}",
+        entry.request_id, resp.hand_id, status, entry.method, entry.url
+    );
+    if let Some(mime_type) = &entry.mime_type {
+        let _ = write!(out, "\nMIME type {mime_type}");
+    }
+    if let Some(duration_ms) = entry.duration_ms {
+        let _ = write!(out, "\nDuration {duration_ms}ms");
+    }
+    for (label, headers) in [
+        ("Request headers", &resp.request_headers),
+        ("Response headers", &resp.response_headers),
+    ] {
+        if !headers.is_empty() {
+            let _ = write!(out, "\n{label}");
+            for (name, value) in headers {
+                let _ = write!(out, "\n  {name}: {value}");
+            }
+        }
+    }
+    match &resp.body {
+        NetworkBody::NotRequested => out.push_str("\nResponse body not requested"),
+        NetworkBody::Unavailable { reason } => {
+            let description = match reason {
+                NetworkBodyUnavailable::CaptureIncomplete => "request is still in progress",
+                NetworkBodyUnavailable::RequestFailed => "request failed",
+                NetworkBodyUnavailable::UnsupportedResponse => {
+                    "response is missing or is not supported text"
+                }
+                NetworkBodyUnavailable::TooLarge => "response exceeded the capture limit",
+                NetworkBodyUnavailable::NotRetained => "browser did not retain the response",
+            };
+            let _ = write!(out, "\nResponse body unavailable ({description})");
+        }
+        NetworkBody::Text { text, truncated } => {
+            out.push_str(if *truncated {
+                "\nResponse body (truncated)\n"
+            } else {
+                "\nResponse body\n"
+            });
+            for ch in text.chars() {
+                if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    out.extend(ch.escape_default());
+                } else {
+                    out.push(ch);
+                }
             }
         }
     }

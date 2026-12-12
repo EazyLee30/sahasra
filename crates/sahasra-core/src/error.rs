@@ -15,6 +15,7 @@ pub enum ErrorCode {
     InvalidConfig,
     EnclaveNotFound,
     HandNotFound,
+    NetworkRequestNotFound,
     InvalidStateTransition,
     RamBudgetExceeded,
     BrowserNotFound,
@@ -34,6 +35,7 @@ impl ErrorCode {
             Self::InvalidConfig => "INVALID_CONFIG",
             Self::EnclaveNotFound => "ENCLAVE_NOT_FOUND",
             Self::HandNotFound => "HAND_NOT_FOUND",
+            Self::NetworkRequestNotFound => "NETWORK_REQUEST_NOT_FOUND",
             Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
             Self::RamBudgetExceeded => "RAM_BUDGET_EXCEEDED",
             Self::BrowserNotFound => "BROWSER_NOT_FOUND",
@@ -54,7 +56,7 @@ impl ErrorCode {
             Self::InvalidLicense => 401,
             Self::LicenseRequired => 402,
             Self::NetworkBlocked | Self::PolicyDenied => 403,
-            Self::EnclaveNotFound | Self::HandNotFound => 404,
+            Self::EnclaveNotFound | Self::HandNotFound | Self::NetworkRequestNotFound => 404,
             Self::InvalidStateTransition => 409,
             Self::RamBudgetExceeded => 429,
             Self::ProtocolError => 502,
@@ -67,7 +69,7 @@ impl ErrorCode {
     pub const fn exit_code(self) -> i32 {
         match self {
             Self::InvalidConfig | Self::InvalidLicense => 2,
-            Self::EnclaveNotFound | Self::HandNotFound => 4,
+            Self::EnclaveNotFound | Self::HandNotFound | Self::NetworkRequestNotFound => 4,
             Self::RamBudgetExceeded => 5,
             Self::PolicyDenied | Self::NetworkBlocked => 6,
             Self::BrowserNotFound | Self::ProtocolError => 7,
@@ -94,6 +96,9 @@ pub enum SahasraError {
 
     #[error("hand not found: {0}")]
     HandNotFound(String),
+
+    #[error("network request is not retained on the current Hand target")]
+    NetworkRequestNotFound,
 
     #[error("invalid hand state transition from `{from}` to `{to}`")]
     InvalidStateTransition { from: HandState, to: HandState },
@@ -146,6 +151,7 @@ impl SahasraError {
             Self::InvalidConfig(_) => ErrorCode::InvalidConfig,
             Self::EnclaveNotFound(_) => ErrorCode::EnclaveNotFound,
             Self::HandNotFound(_) => ErrorCode::HandNotFound,
+            Self::NetworkRequestNotFound => ErrorCode::NetworkRequestNotFound,
             Self::InvalidStateTransition { .. } => ErrorCode::InvalidStateTransition,
             Self::RamBudgetExceeded { .. } => ErrorCode::RamBudgetExceeded,
             Self::BrowserNotFound(_) => ErrorCode::BrowserNotFound,
