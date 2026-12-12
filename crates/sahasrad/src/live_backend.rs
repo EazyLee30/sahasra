@@ -11944,17 +11944,21 @@ while True:
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn external_eco_moli_migrates_to_and_from_full_chromium_with_storage_and_exit()
-    -> TestResult {
-        if std::process::Command::new("python3")
+    fn python_available_for_moli_fixture() -> bool {
+        std::process::Command::new("python3")
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_err_and(|_| true)
-        {
+            .is_ok()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_eco_moli_migrates_to_and_from_full_chromium_with_storage_and_exit()
+    -> TestResult {
+        if !python_available_for_moli_fixture() {
             return Ok(());
         }
 

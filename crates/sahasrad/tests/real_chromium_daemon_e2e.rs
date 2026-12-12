@@ -908,6 +908,7 @@ mod unix_e2e {
             &CreateHandRequest {
                 name: name.to_owned(),
                 engine_mode: mode,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
                 enclave: "default".to_owned(),
                 url: Some(url.to_owned()),
