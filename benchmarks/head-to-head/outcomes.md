@@ -10,6 +10,8 @@ bun run benchmarks/head-to-head/outcomes.ts --output /tmp/browser-outcomes.json
 
 Use `--sahasra-only` to check a locally built CLI and daemon. Point `SAHASRA_BIN` and `SAHASRAD_BIN` at those binaries. Build and report the exact commit alongside the JSON, especially when comparing unreleased builds that share a version string.
 
+[Results on the installed release and a source build](../results/v1.3.4/action-outcomes.md) include the observations recorded for every action.
+
 ## Method
 
 Each tool gets an isolated browser and the same Chrome executable. Every action starts with a fresh local page. A per-navigation URL keeps late events from a prior page out of the result. The page reports its own DOM state to the fixture server, which checks the starting state and waits for two fresh reports after the tool call completes. The suite does not send JavaScript evaluation commands to any tool. Tools resolve references from their own accessibility snapshots. Shift+Tab starts in an already focused input.

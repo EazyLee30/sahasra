@@ -522,6 +522,22 @@ describe('Benchmark Reporter (benchmarks/reporter.ts)', () => {
   });
 });
 
+// These two HTTP fixtures test daemon compatibility and gate routing. Their invented
+// timings must stay independent of OS scheduling. Scope the clock to each mock call.
+async function runMockDaemon(
+  options: Parameters<typeof runBenchmarks>[0],
+  elapsed: () => number,
+) {
+  const now = Object.getOwnPropertyDescriptor(performance, 'now');
+  Object.defineProperty(performance, 'now', { configurable: true, value: elapsed });
+  try {
+    return await runBenchmarks(options);
+  } finally {
+    if (now) Object.defineProperty(performance, 'now', now);
+    else Reflect.deleteProperty(performance, 'now');
+  }
+}
+
 describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', () => {
   test('parseCliArgs parses all supported flags, defaults, inline = syntax, and rejects invalid args', () => {
     expect(parseCliArgs([])).toEqual({
@@ -647,6 +663,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
   });
 
   test('end-to-end daemon mode integrates with SahasraClient against a live mock HTTP sahasrad', async () => {
+    let elapsed = 0;
     const daemonToken = 'daemon-bench-token-01';
     const activeHands = new Map<string, { url: string; rev: number; state: string }>();
     let handSeq = 0;
@@ -656,6 +673,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
+        elapsed += 1;
         const url = new URL(req.url);
         if (req.headers.get('authorization') === `Bearer ${daemonToken}`) {
           authSeenCount += 1;
@@ -843,14 +861,14 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     });
 
     try {
-      const report = await runBenchmarks({
+      const report = await runMockDaemon({
         mode: 'daemon',
         gates: 'all',
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         bearerToken: daemonToken,
         warmupRounds: 1,
         sampleRounds: 2,
-      });
+      }, () => elapsed);
 
       expect(report.mode).toBe('live-daemon');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
@@ -913,6 +931,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
   });
 
   test('end-to-end daemon mode runs all 7 gates BG-01..BG-07 against a Phase 4–6 mock with partial telemetry', async () => {
+    let elapsed = 0;
     const daemonToken = 'daemon-phase456-token-02';
     interface MockHandState {
       handId: string;
@@ -966,6 +985,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       hostname: '127.0.0.1',
       port: 0,
       async fetch(req) {
+        elapsed += 1;
         const url = new URL(req.url);
         if (req.headers.get('authorization') === `Bearer ${daemonToken}`) {
           authSeenCount += 1;
@@ -1011,11 +1031,10 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
           const engineMode: 'full' | 'eco' = body.engine_mode === 'eco' ? 'eco' : 'full';
           if (engineMode === 'full') {
             fullHandsCreated += 1;
-            // Realistic cold Chromium spawn delay so Eco vs Full speedup cleanly exceeds 3.5x.
-            await Bun.sleep(22);
+            elapsed += 22;
           } else {
             ecoHandsCreated += 1;
-            await Bun.sleep(1);
+            elapsed += 1;
           }
 
           handSeq += 1;
@@ -1474,14 +1493,14 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     });
 
     try {
-      const report = await runBenchmarks({
+      const report = await runMockDaemon({
         mode: 'daemon',
         gates: ['BG-01', 'BG-02', 'BG-03', 'BG-04', 'BG-05', 'BG-06', 'BG-07'],
         baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
         bearerToken: daemonToken,
         warmupRounds: 1,
         sampleRounds: 2,
-      });
+      }, () => elapsed);
 
       expect(report.mode).toBe('live-daemon');
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['live-daemon']);
@@ -1492,12 +1511,12 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.summary.passed).toBe(6);
       expect(report.summary.overallStatus).toBe('PASS');
 
-      // BG-01: Full + Eco real speedup ratio >= 3.5x
+      // BG-01 uses the fixture durations for the two engine modes.
       const bg01 = report.gates.find((g) => g.gateId === 'BG-01');
       expect(bg01?.status).toBe('PASS');
       expect(bg01?.metrics['chromium_cdp_ready_p95_ms']?.value).toBeGreaterThan(0);
       expect(bg01?.metrics['first_snapshot_p95_ms']?.value).toBeGreaterThan(0);
-      expect(bg01?.metrics['eco_speedup_ratio']?.value).toBeGreaterThanOrEqual(3.5);
+      expect(bg01?.metrics['eco_speedup_ratio']?.value).toBe(11.5);
 
       // BG-02: Full (160 MiB) vs Eco (32 MiB) -> 20% <= 35%
       const bg02 = report.gates.find((g) => g.gateId === 'BG-02');
