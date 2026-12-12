@@ -594,7 +594,7 @@ async fn verify_unsupported_eco_input(
             "unsupported native input",
         )?;
         assert!(
-            matches!(error, SahasraError::ProtocolError(ref message) if message.contains("Full Chromium")),
+            matches!(error, SahasraError::InvalidConfig(ref message) if message.contains("Full Chromium")),
             "{error:?}"
         );
     }
@@ -673,7 +673,7 @@ async fn verify_native_eco_actions(
             .await,
         "invalid native eco option",
     )?;
-    assert!(matches!(bad_opt, SahasraError::ProtocolError(_)));
+    assert!(matches!(bad_opt, SahasraError::TargetNotActionable(_)));
 
     assert!(
         driver
@@ -808,23 +808,23 @@ fn handle_self_heal_cdp_rpc(
         "Accessibility.getFullAXTree" => {
             let nodes = match st.phase {
                 0 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3", "4"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3", "4"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 100 },
                     { "nodeId": "3", "role": { "value": "combobox" }, "name": { "value": "Region" }, "backendDOMNodeId": 101 },
                     { "nodeId": "4", "role": { "value": "button" }, "name": { "value": "" }, "backendDOMNodeId": 102 }
                 ]),
                 1 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 200 },
                     { "nodeId": "3", "role": { "value": "combobox" }, "name": { "value": "Region" }, "backendDOMNodeId": 201 }
                 ]),
                 2 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 300 },
                     { "nodeId": "3", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 301 }
                 ]),
                 _ => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": [] }
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": [] }
                 ]),
             };
             (

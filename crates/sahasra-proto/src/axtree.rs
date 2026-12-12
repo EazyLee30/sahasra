@@ -461,6 +461,15 @@ impl SnapshotEngine {
         }
     }
 
+    /// Backend nodes still referenced by active handles, including handles retained by a partial capture.
+    pub(crate) fn active_backend_node_ids(&self) -> HashSet<i64> {
+        self.hands
+            .values()
+            .flat_map(|state| state.active_handles.values())
+            .filter_map(|entry| entry.backend_dom_node_id)
+            .collect()
+    }
+
     /// Resolves a short handle (`@h1:e3`) against its owning hand's active registry.
     ///
     /// Returns [`SahasraError::ProtocolError`] containing [`STALE_ELEMENT_REF_CODE`]
@@ -535,6 +544,7 @@ impl SnapshotEngine {
 
     /// Updates the cached `backend_dom_node_id` for an active handle after unambiguous
     /// DOM self-healing so subsequent actions reuse the newly mounted node directly.
+    /// Reject a replacement that already belongs to another live handle.
     pub fn update_handle_backend_dom_node_id(
         &mut self,
         hand_id: &HandId,
@@ -544,6 +554,15 @@ impl SnapshotEngine {
         let Some(state) = self.hands.get_mut(hand_id) else {
             return false;
         };
+        if let Some(owner) = state.dom_id_to_handle.get(&new_backend_dom_node_id)
+            && owner != handle
+            && state
+                .active_handles
+                .get(owner)
+                .is_some_and(|entry| entry.backend_dom_node_id == Some(new_backend_dom_node_id))
+        {
+            return false;
+        }
         let Some(entry) = state.active_handles.get_mut(handle) else {
             return false;
         };

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sahasra_core::{
-    ActKind, ActRequest, BrowserEngine, EnclaveConfig, HandId, InteractionMode, MigrationPolicy,
-    NetworkQuery, SahasraError, SnapshotMode, SnapshotNode, SnapshotRequest,
+    ActKind, ActRequest, BrowserEngine, EnclaveConfig, ErrorCode, HandId, InteractionMode,
+    MigrationPolicy, NetworkQuery, SahasraError, SnapshotMode, SnapshotNode, SnapshotRequest,
 };
 use sahasra_proto::{
     AvailableEngines, BrowserDriver, EcoPageSignals, EcoRoutingPolicy, KeyInputEvent, MouseButton,
@@ -1262,7 +1262,7 @@ async fn native_eco_disabled_and_inert_targets_never_report_success() -> TestRes
     };
     let result = act_form_control(&driver, &hand, read_only).await;
     assert!(
-        matches!(result, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+        matches!(result, Err(SahasraError::TargetNotActionable(ref message)) if message.contains("read-only"))
     );
     let after = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
     assert_eq!(after.rev, before.rev);
@@ -1330,11 +1330,16 @@ async fn native_eco_static_form_actions_reject_invalid_targets_and_handles() -> 
         ),
     ];
     for (action, reason) in actions {
-        let result = act_form_control(&driver, &hand, action).await;
-        assert!(
-            matches!(result, Err(SahasraError::ProtocolError(ref error)) if error.contains(reason)),
-            "{reason}: {result:?}"
-        );
+        let expected = if matches!(action, ActKind::Focus { .. } | ActKind::DoubleClick { .. }) {
+            ErrorCode::InvalidConfig
+        } else {
+            ErrorCode::TargetNotActionable
+        };
+        let Err(error) = act_form_control(&driver, &hand, action).await else {
+            panic!("expected failure mentioning {reason}");
+        };
+        assert_eq!(error.code(), expected);
+        assert!(error.to_string().contains(reason), "{error:?}");
     }
     let fill = fill("textbox", "Query", "good text")?;
     assert!(matches!(
@@ -1654,7 +1659,7 @@ async fn native_eco_resets_defaults_and_posts_plain_text_through_a_redirect() ->
         )
         .await;
     assert!(
-        matches!(blocked, Err(SahasraError::ProtocolError(ref message)) if message.contains("read-only"))
+        matches!(blocked, Err(SahasraError::TargetNotActionable(ref message)) if message.contains("read-only"))
     );
     assert_eq!(server.recorded_requests().await.len(), 1);
     let act = driver

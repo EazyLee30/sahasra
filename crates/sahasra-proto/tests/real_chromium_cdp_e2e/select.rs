@@ -82,5 +82,66 @@ pub(super) async fn verify_option_targeting(
             ]
         ])
     );
+    verify_composed_ancestors(driver, hand).await
+}
+
+// Snapshot while the controls are available. Inert and aria-disabled may
+// be applied later, outside the DOM tree containing the selected node.
+async fn verify_composed_ancestors(driver: &ChromiumCdpDriver, hand: &HandId) -> TestResult<()> {
+    let setup = r#"(() => {
+        const host = document.createElement('div');
+        const slotter = document.createElement('div');
+        document.body.append(host, slotter);
+        const options = '<option>keep</option><option>next</option>';
+        host.attachShadow({ mode: 'open' }).innerHTML =
+            '<select aria-label="Shadow menu">' + options + '</select>';
+        slotter.attachShadow({ mode: 'open' }).innerHTML = '<div><slot></slot></div>';
+        slotter.innerHTML = '<select aria-label="Slotted menu">' + options + '</select>';
+        const shadow = host.shadowRoot.querySelector('select');
+        const slotted = slotter.firstElementChild;
+        const wrapper = slotter.shadowRoot.firstElementChild;
+        const edits = [];
+        for (const el of [shadow, slotted]) {
+            for (const type of ['input', 'change']) {
+                el.addEventListener(type, () => edits.push(type));
+            }
+        }
+        window.selectTest = {
+            lock(value) {
+                host.inert = value;
+                wrapper.setAttribute('aria-disabled', String(value));
+                return true;
+            },
+            state() { return [shadow.value, slotted.value, edits]; }
+        };
+        return true;
+    })()"#;
+    eval_js_value(driver, setup).await?;
+    let snapshot = driver.snapshot(hand, &SnapshotRequest::default()).await?;
+    let select = |name| -> TestResult<ActKind> {
+        Ok(ActKind::Select {
+            handle: find_handle_by_role_and_name(&snapshot, "combobox", name)?,
+            value: "next".to_owned(),
+        })
+    };
+    let actions = [select("Shadow menu")?, select("Slotted menu")?];
+    eval_js_value(driver, "selectTest.lock(true)").await?;
+    for action in &actions {
+        let result = form_act(driver, hand, vec![action.clone()]).await;
+        assert!(
+            matches!(result, Err(SahasraError::TargetNotActionable(_))),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        eval_js_value(driver, "selectTest.state()").await?,
+        json!(["keep", "keep", []])
+    );
+    eval_js_value(driver, "selectTest.lock(false)").await?;
+    form_act(driver, hand, Vec::from(actions)).await?;
+    assert_eq!(
+        eval_js_value(driver, "selectTest.state()").await?,
+        json!(["next", "next", ["input", "change", "input", "change"]])
+    );
     Ok(())
 }
