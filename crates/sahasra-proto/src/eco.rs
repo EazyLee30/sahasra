@@ -1118,6 +1118,16 @@ impl EcoCdpDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "native form actions are not supported by the external Eco engine".to_owned(),
+                ));
+            }
             ActKind::Navigate { url } => {
                 self.navigate(url).await?;
             }

@@ -163,6 +163,118 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
   return { ok: true, value: this.value };
 }"#;
 
+// Prepare or inspect the resolved DOM object. CDP input performs the edits so
+// Chromium and page listeners see native events.
+const FORM_ACTION_JS: &str = r#"function(action, arg) {
+    const fail = error => ({error});
+    if (!this.isConnected || this.nodeType !== 1)
+        return fail("STALE_ELEMENT_REF: target is not a connected element");
+    const doc = this.ownerDocument;
+    const root = this.getRootNode();
+    const editable = this.isContentEditable && !this.parentElement?.isContentEditable;
+    const emptyEditable = () => !this.firstChild ||
+        (this.childNodes.length === 1 && this.firstChild.nodeName === "BR");
+    const value = () => editable ? (emptyEditable() ? "" : this.innerText) : this.value;
+    if (action === "value") return {value: value()};
+    if (action === "checked") return {value: this.checked};
+
+    if (this.matches(":disabled") || this.closest('[inert], [aria-disabled="true"]'))
+        return fail("target is disabled or inert");
+    if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
+        return fail("target is not visible");
+
+    if (action === "check" || action === "uncheck") {
+        if (this.localName !== "input" ||
+            (this.type !== "checkbox" && !(action === "check" && this.type === "radio")))
+            return fail(action === "check" ? "expected a native checkbox or radio button" : "expected a native checkbox");
+        return {value: this.checked};
+    }
+    if (action === "pointer") {
+        const rect = this.getBoundingClientRect();
+        const win = doc.defaultView;
+        const [x, y] = win === win.top
+            ? arg : [rect.left + rect.width / 2, rect.top + rect.height / 2];
+        if (win !== win.top) {
+            let child = win;
+            let frame;
+            while (child !== win.top) {
+                frame = child.frameElement;
+                if (!frame) return fail("native form pointer actions require same-origin frames");
+                child = child.parent;
+            }
+            if (child.document.elementFromPoint(...arg) !== frame)
+                return fail("target frame does not receive pointer events at the element's center");
+        }
+        let hit = doc.elementFromPoint(x, y);
+        while (hit) {
+            const shadow = hit.shadowRoot || (root.host === hit ? root : null);
+            const inner = shadow?.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        for (let el = hit; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+            if (el === this) return {value: true};
+        }
+        return fail("target does not receive pointer events at its center");
+    }
+
+    if (action === "edit") {
+        const singleLine = this.localName === "input" &&
+            ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
+        if (!editable && !singleLine && this.localName !== "textarea")
+            return fail("expected a text input, textarea or contenteditable host");
+        if (this.readOnly || this.getAttribute("aria-readonly") === "true")
+            return fail("target is read-only");
+        if (singleLine && arg.includes("\n"))
+            return fail("single-line text inputs cannot contain line breaks");
+    }
+    this.focus();
+    if (!this.isConnected || root.activeElement !== this)
+        return fail("target did not receive focus");
+    if (action === "focus" || (editable ? arg === "" && emptyEditable() : value() === arg))
+        return {value: false};
+
+    if (editable) {
+        const range = doc.createRange();
+        range.selectNodeContents(this);
+        const selection = root.getSelection();
+        selection.removeAllRanges();
+        selection.addRange(range);
+    } else {
+        this.select();
+    }
+    if (!this.isConnected || root.activeElement !== this)
+        return fail("target lost focus during selection");
+    return {value: true};
+}"#;
+
+enum FormAction<'a> {
+    Fill(&'a str),
+    Clear,
+    SetChecked(bool),
+    Focus,
+    DoubleClick,
+}
+
+impl FormAction<'_> {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Fill(_) => "fill",
+            Self::Clear => "clear",
+            Self::SetChecked(true) => "check",
+            Self::SetChecked(false) => "uncheck",
+            Self::Focus => "focus",
+            Self::DoubleClick => "double_click",
+        }
+    }
+}
+
+struct FormActionTarget {
+    backend_id: i64,
+    session_id: Option<String>,
+    remote_object: String,
+}
+
 /// Unsolicited CDP protocol event broadcast by [`CdpClient`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CdpEvent {
@@ -2271,6 +2383,223 @@ impl ChromiumCdpDriver {
         Ok(())
     }
 
+    async fn form_action_target(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+    ) -> SahasraResult<FormActionTarget> {
+        let resolved = self.resolve_hand_handle(hand_id, handle).await?;
+        let backend_id = resolved
+            .backend_dom_node_id
+            .ok_or_else(|| SahasraError::ProtocolError("target has no DOM element".to_owned()))?;
+        let (session_id, real_id) = self.resolve_backend_target(backend_id).await;
+        let node = self
+            .client
+            .call_in_session(
+                session_id.as_deref(),
+                "DOM.resolveNode",
+                json!({ "backendNodeId": real_id }),
+            )
+            .await
+            .map_err(|err| {
+                if is_stale_dom_node_error(&err) {
+                    SahasraError::ProtocolError(format!("{STALE_ELEMENT_REF_CODE}: {err}"))
+                } else {
+                    err
+                }
+            })?;
+        let object_id = node["object"]["objectId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| SahasraError::ProtocolError("target has no DOM object".to_owned()))?;
+        Ok(FormActionTarget {
+            backend_id,
+            session_id,
+            remote_object: object_id.to_owned(),
+        })
+    }
+
+    async fn call_form_target(
+        &self,
+        target: &FormActionTarget,
+        operation: &str,
+        argument: Value,
+    ) -> SahasraResult<Value> {
+        let result = self
+            .client
+            .call_in_session(
+                target.session_id.as_deref(),
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": target.remote_object,
+                    "functionDeclaration": FORM_ACTION_JS,
+                    "arguments": [{ "value": operation }, { "value": argument }],
+                    "returnByValue": true,
+                }),
+            )
+            .await?;
+        if let Some(exception) = result.get("exceptionDetails").filter(|v| !v.is_null()) {
+            return Err(SahasraError::ProtocolError(
+                extract_eval_exception_message(exception).to_owned(),
+            ));
+        }
+        let outcome = &result["result"]["value"];
+        if let Some(reason) = outcome["error"].as_str() {
+            return Err(SahasraError::ProtocolError(reason.to_owned()));
+        }
+        outcome.get("value").cloned().ok_or_else(|| {
+            SahasraError::ProtocolError("target returned no action result".to_owned())
+        })
+    }
+
+    async fn execute_form_action(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        action: FormAction<'_>,
+    ) -> SahasraResult<()> {
+        if !self.capabilities.supports_input_dispatch || !self.capabilities.supports_js {
+            return Err(SahasraError::ProtocolError(format!(
+                "native form actions are not supported by engine `{}`",
+                self.capabilities.engine
+            )));
+        }
+        let result = async {
+            let target = self.form_action_target(hand_id, handle).await?;
+            let result = self.apply_form_action(handle, &target, &action).await;
+            let _ = self
+                .client
+                .call_in_session(
+                    target.session_id.as_deref(),
+                    "Runtime.releaseObject",
+                    json!({ "objectId": target.remote_object }),
+                )
+                .await;
+            result
+        }
+        .await;
+        result.map_err(|err| match err {
+            SahasraError::ProtocolError(reason) => SahasraError::ProtocolError(format!(
+                "{} on handle `{handle}` failed: {reason}",
+                action.name()
+            )),
+            other => other,
+        })
+    }
+
+    async fn apply_form_action(
+        &self,
+        handle: &str,
+        target: &FormActionTarget,
+        action: &FormAction<'_>,
+    ) -> SahasraResult<()> {
+        match action {
+            FormAction::Fill(text) => self.replace_form_text(target, text).await,
+            FormAction::Clear => self.replace_form_text(target, "").await,
+            FormAction::Focus => {
+                self.call_form_target(target, "focus", Value::Null).await?;
+                Ok(())
+            }
+            FormAction::SetChecked(checked) => {
+                let desired = Value::Bool(*checked);
+                let before = self
+                    .call_form_target(target, action.name(), Value::Null)
+                    .await?;
+                if before == desired {
+                    return Ok(());
+                }
+                let (x, y) = self.form_pointer_center(handle, target).await?;
+                if self
+                    .call_form_target(target, action.name(), Value::Null)
+                    .await?
+                    == desired
+                {
+                    return Ok(());
+                }
+                self.dispatch_pointer_batch(&[
+                    PointerInputEvent::down(x, y, MouseButton::Left),
+                    PointerInputEvent::up(x, y, MouseButton::Left),
+                ])
+                .await?;
+                if self
+                    .call_form_target(target, "checked", Value::Null)
+                    .await?
+                    != desired
+                {
+                    return Err(SahasraError::ProtocolError(
+                        "target did not reach the requested checked state".to_owned(),
+                    ));
+                }
+                Ok(())
+            }
+            FormAction::DoubleClick => {
+                let (x, y) = self.form_pointer_center(handle, target).await?;
+                let down = PointerInputEvent::down(x, y, MouseButton::Left);
+                let up = PointerInputEvent::up(x, y, MouseButton::Left);
+                self.dispatch_pointer_batch(&[
+                    down.clone(),
+                    up.clone(),
+                    PointerInputEvent {
+                        click_count: 2,
+                        ..down
+                    },
+                    PointerInputEvent {
+                        click_count: 2,
+                        ..up
+                    },
+                ])
+                .await
+            }
+        }
+    }
+
+    async fn form_pointer_center(
+        &self,
+        handle: &str,
+        target: &FormActionTarget,
+    ) -> SahasraResult<(f64, f64)> {
+        let (x, y) = self
+            .get_box_model_center_for_backend_id(handle, target.backend_id, true)
+            .await?;
+        self.call_form_target(target, "pointer", json!([x, y]))
+            .await?;
+        self.dispatch_pointer_input(PointerInputEvent::move_to(x, y))
+            .await?;
+        // Moving the pointer can open a menu or otherwise cover the target.
+        self.call_form_target(target, "pointer", json!([x, y]))
+            .await?;
+        Ok((x, y))
+    }
+
+    async fn replace_form_text(&self, target: &FormActionTarget, text: &str) -> SahasraResult<()> {
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.call_form_target(target, "edit", json!(text)).await? == Value::Bool(false) {
+            return Ok(());
+        }
+        if text.is_empty() {
+            let events = [
+                KeyInputEvent::key_down("Backspace"),
+                KeyInputEvent::key_up("Backspace"),
+            ];
+            self.dispatch_key_batch(&events).await?;
+        } else {
+            self.client
+                .call("Input.insertText", json!({ "text": text }))
+                .await?;
+        }
+        if self
+            .call_form_target(target, "value", Value::Null)
+            .await?
+            .as_str()
+            != Some(text.as_str())
+        {
+            return Err(SahasraError::ProtocolError(
+                "target did not retain the requested text".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn execute_scroll_action(
         &self,
         hand_id: &HandId,
@@ -2677,6 +3006,10 @@ impl ChromiumCdpDriver {
             .resolve_handle_for_hand(hand_id, handle, None)
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one exhaustive arm per protocol action"
+    )]
     async fn execute_single_action(
         &self,
         hand_id: &HandId,
@@ -2701,6 +3034,30 @@ impl ChromiumCdpDriver {
             } => {
                 let resolved = self.resolve_hand_handle(hand_id, handle).await?;
                 self.execute_type_handle(hand_id, &resolved, text, *submit)
+                    .await?;
+            }
+            ActKind::Fill { handle, text } => {
+                self.execute_form_action(hand_id, handle, FormAction::Fill(text))
+                    .await?;
+            }
+            ActKind::Clear { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::Clear)
+                    .await?;
+            }
+            ActKind::Check { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::SetChecked(true))
+                    .await?;
+            }
+            ActKind::Uncheck { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::SetChecked(false))
+                    .await?;
+            }
+            ActKind::Focus { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::Focus)
+                    .await?;
+            }
+            ActKind::DoubleClick { handle } => {
+                self.execute_form_action(hand_id, handle, FormAction::DoubleClick)
                     .await?;
             }
             ActKind::Key { key } => {

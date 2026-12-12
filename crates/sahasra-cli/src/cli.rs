@@ -99,7 +99,7 @@ pub enum Command {
     /// Capture a compact AXTree snapshot or incremental Delta Diff from a Hand.
     Snapshot(SnapshotArgs),
 
-    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `hover`, `select`, `scroll`, `upload`, `wait`, `wait-text`, `wait-url`, `wait-selector`, `eval`).
+    /// Execute an atomic browser action on a Hand.
     Act(ActArgs),
 
     /// Read captured browser console logs from a Hand (alias for `sahasra hand console`).
@@ -607,6 +607,24 @@ pub enum ActSubcommand {
         submit: bool,
     },
 
+    /// Replace all text in an editable element.
+    Fill { handle: String, text: String },
+
+    /// Clear all text in an editable element.
+    Clear { handle: String },
+
+    /// Check a checkbox or radio button.
+    Check { handle: String },
+
+    /// Uncheck a checkbox.
+    Uncheck { handle: String },
+
+    /// Give an element keyboard focus.
+    Focus { handle: String },
+
+    /// Double-click an element.
+    DoubleClick { handle: String },
+
     /// Dispatch a keyboard key press (e.g. `Enter`, `Escape`, `Tab`).
     Key {
         /// Key name to dispatch.
@@ -706,6 +724,12 @@ impl From<ActSubcommand> for ActKind {
     fn from(value: ActSubcommand) -> Self {
         match value {
             ActSubcommand::Click { handle } => Self::Click { handle },
+            ActSubcommand::Fill { handle, text } => Self::Fill { handle, text },
+            ActSubcommand::Clear { handle } => Self::Clear { handle },
+            ActSubcommand::Check { handle } => Self::Check { handle },
+            ActSubcommand::Uncheck { handle } => Self::Uncheck { handle },
+            ActSubcommand::Focus { handle } => Self::Focus { handle },
+            ActSubcommand::DoubleClick { handle } => Self::DoubleClick { handle },
             ActSubcommand::Type {
                 handle,
                 text,
@@ -2496,6 +2520,36 @@ mod tests {
                 }
                 other => panic!("unexpected command: {other:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn parses_native_form_action_subcommands() {
+        let handle = || "@h1:e5".to_owned();
+        let cases = [
+            ("clear", ActKind::Clear { handle: handle() }),
+            ("check", ActKind::Check { handle: handle() }),
+            ("uncheck", ActKind::Uncheck { handle: handle() }),
+            ("focus", ActKind::Focus { handle: handle() }),
+            ("double-click", ActKind::DoubleClick { handle: handle() }),
+            (
+                "fill",
+                ActKind::Fill {
+                    handle: handle(),
+                    text: "".to_owned(),
+                },
+            ),
+        ];
+        for (subcommand, expected) in cases {
+            let mut argv = vec!["sahasra", "act", "h1", subcommand, "@h1:e5"];
+            if subcommand == "fill" {
+                argv.push("");
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Act(args) = cli.command else {
+                panic!("expected act command");
+            };
+            assert_eq!(ActKind::from(args.action), expected);
         }
     }
 

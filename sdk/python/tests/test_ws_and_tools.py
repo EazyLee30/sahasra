@@ -36,6 +36,12 @@ from sahasra_sdk import (
     ScreencastWireFrame,
     TakeoverRequestedEvent,
     WebSocketClient,
+    act_check,
+    act_clear,
+    act_double_click,
+    act_fill,
+    act_focus,
+    act_uncheck,
     async_dispatch_tool_call,
     async_record_script_tool,
     async_run_script_tool,
@@ -970,9 +976,24 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
 
     def test_shorthand_action_normalization(self) -> None:
         self.assertEqual(
-            normalize_action_step({"action": "fill", "ref": "@h1:e1", "value": "abc", "submit": True}),
+            normalize_action_step({"action": "type", "ref": "@h1:e1", "value": "abc", "submit": True}),
             {"kind": "type", "handle": "@h1:e1", "text": "abc", "submit": True},
         )
+        self.assertEqual(
+            normalize_action_step({"action": "fill", "ref": "@h1:e1", "value": ""}),
+            act_fill("@h1:e1", ""),
+        )
+        with self.assertRaises(SahasraApiError):
+            normalize_action_step({"action": "fill", "ref": "@h1:e1", "value": "abc", "submit": True})
+        for helper in (act_clear, act_check, act_uncheck, act_focus, act_double_click):
+            with self.subTest(helper=helper.__name__):
+                action = helper("@h1:e1")
+                self.assertEqual(action, {"kind": helper.__name__[4:], "handle": "@h1:e1"})
+                self.assertEqual(normalize_action_step(action), action)
+                self.assertEqual(
+                    normalize_action_step({"action": action["kind"], "ref": "@h1:e1"}),
+                    action,
+                )
         self.assertEqual(
             normalize_action_step({"action": "press", "key": "Enter"}),
             {"kind": "key", "key": "Enter"},
@@ -1062,7 +1083,6 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
                         "action": "fill",
                         "ref": "@h1:e1",
                         "value": "sahasra",
-                        "submit": True,
                         "return_diff": True,
                         "expected_rev": 4,
                     },
@@ -1233,7 +1253,7 @@ class TestAgentToolSchemasAndDispatch(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(act_out["result"]["applied"], 1)
             self.assertEqual(
                 self.fixture.state.last_request()["body"],
-                {"actions": [{"kind": "type", "handle": "@h1:e1", "text": "hi", "submit": False}]},
+                {"actions": [{"kind": "fill", "handle": "@h1:e1", "text": "hi"}]},
             )
 
             # read_only=True allows read-only tools and denies mutating tools with POLICY_DENIED (403)
