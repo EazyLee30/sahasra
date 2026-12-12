@@ -307,12 +307,17 @@ pub enum HandCommand {
     /// Read captured HTTP/Fetch/XHR network logs from a Hand.
     Network(HandNetworkArgs),
 
+    /// Enable, inspect, cancel, or save a controlled browser download.
+    Downloads(HandDownloadsArgs),
+
     /// Capture a PNG/JPEG screenshot from a Hand.
     Screenshot(HandScreenshotArgs),
 
     /// Export the current page of a Hand to PDF.
     Pdf(HandPdfArgs),
 }
+
+pub use crate::downloads::{HandDownloadsArgs, HandDownloadsCommand};
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]

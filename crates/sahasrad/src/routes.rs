@@ -69,6 +69,7 @@ use crate::ws::{events_ws_handler, hand_screencast_ws_handler};
 /// Builds the complete `/v1/*` HTTP + WebSocket control-plane [`Router`].
 pub fn build_router(state: AppState) -> Router {
     Router::new()
+        .merge(crate::downloads_routes::router())
         .route("/v1/health", get(health))
         .route("/v1/engines", get(engine_matrix))
         .route("/v1/license", get(license_status))
@@ -1449,7 +1450,7 @@ fn extract_query<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, ApiErr
     })
 }
 
-fn extract_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
+pub(crate) fn extract_body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, ApiError> {
     body.map_err(|err| {
         ApiError(SahasraError::InvalidConfig(format!(
             "failed to read request body: {err}"

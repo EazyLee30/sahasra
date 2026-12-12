@@ -59,6 +59,9 @@ fn event_matches_topics(event: &DaemonEvent, topics: &HashSet<String>) -> bool {
         return true;
     }
     let candidates: &[&str] = match event {
+        DaemonEvent::HandDownloadChanged { .. } => {
+            &["download", "downloads", "hand_download_changed"]
+        }
         DaemonEvent::HandStateChanged { .. } => &["hand", "hands", "hand_state_changed"],
         DaemonEvent::CursorMoved { .. } => &["cursor", "cursor_moved"],
         DaemonEvent::ScreencastFrame { .. } => &["screencast", "screencast_frame", "frame"],
@@ -78,6 +81,7 @@ fn event_matches_topics(event: &DaemonEvent, topics: &HashSet<String>) -> bool {
 fn event_matches_hand_ids(event: &DaemonEvent, hand_ids: &HashSet<String>) -> bool {
     match event {
         DaemonEvent::HandStateChanged { hand_id, .. }
+        | DaemonEvent::HandDownloadChanged { hand_id, .. }
         | DaemonEvent::CursorMoved { hand_id, .. }
         | DaemonEvent::ScreencastFrame { hand_id, .. }
         | DaemonEvent::TakeoverRequested { hand_id, .. } => hand_ids.contains(hand_id.as_str()),
@@ -438,6 +442,7 @@ async fn event_allowed_for_caller(
             true
         }
         DaemonEvent::HandStateChanged { hand_id, .. }
+        | DaemonEvent::HandDownloadChanged { hand_id, .. }
         | DaemonEvent::CursorMoved { hand_id, .. }
         | DaemonEvent::ScreencastFrame { hand_id, .. }
         | DaemonEvent::TakeoverRequested { hand_id, .. } => {

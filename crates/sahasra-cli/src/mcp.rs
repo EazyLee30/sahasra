@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use sahasra_core::downloads::BrowserDownloadCommand;
 use sahasra_core::{
     ActKind, ActRequest, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode, HandState,
     InteractionMode, NetworkQuery, PdfExportRequest, ScreenshotRequest, SnapshotMode,
@@ -996,9 +997,31 @@ async fn call_hand_inspect(
         "network" => call_hand_inspect_network(hand_id, args, config, client).await,
         "screenshot" => call_hand_inspect_screenshot(hand_id, args, config, client).await,
         "pdf" => call_hand_inspect_pdf(hand_id, args, config, client).await,
+        "downloads" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let result =
+                if let Some(id) = parse_optional_trimmed_str(args, "download_id", Some(hand_id))? {
+                    serde_json::to_value(
+                        client
+                            .browser_download_status(hand_id, &id)
+                            .await
+                            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
+                    )
+                } else {
+                    serde_json::to_value(
+                        client
+                            .browser_downloads(hand_id)
+                            .await
+                            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?,
+                    )
+                };
+            result
+                .map(McpToolOutput::Json)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, or `pdf`"
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, or `downloads`"
             ),
             Some(hand_id),
         )),
@@ -1199,6 +1222,24 @@ async fn call_hand_act(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let download = match args.get("action").and_then(Value::as_str) {
+        Some("download_enable") => Some(BrowserDownloadCommand::Enable {
+            url: required_str(args, "url", Some(hand_id))?.to_owned(),
+        }),
+        Some("download_cancel") => Some(BrowserDownloadCommand::Cancel {
+            download_id: required_str(args, "download_id", Some(hand_id))?.to_owned(),
+        }),
+        _ => None,
+    };
+    if let Some(command) = download {
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let result = client
+            .control_browser_download(hand_id, &command)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(result)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
     let act_kind = parse_mcp_action(args, Some(hand_id))?;
     let return_diff = parse_optional_bool_for(args, "return_diff", Some(hand_id))?.unwrap_or(false);
     let include_text =
@@ -3220,7 +3261,7 @@ pub fn tool_definitions_for_config(config: &McpConfig) -> Vec<Value> {
 fn wave_l_tool_definitions() -> Vec<Value> {
     vec![json!({
         "name": "hand_inspect",
-        "description": "Inspect console/net/img/pdf",
+        "description": "Inspect console/net/img/pdf/downloads",
         "annotations": {
             "readOnlyHint": true,
             "destructiveHint": false,
@@ -3231,7 +3272,8 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf"] },
+                "kind": { "type": "string", "enum": ["console", "network", "screenshot", "pdf", "downloads"] },
+                "download_id": { "type": "string" },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -3770,11 +3812,14 @@ fn hand_act_tool_definition() -> Value {
                         "wait_for_url",
                         "wait_for_selector",
                         "eval",
-                        "navigate"
+                        "navigate",
+                        "download_enable",
+                        "download_cancel"
                     ]
                 },
                 "ref": { "type": "string" },
                 "url": { "type": "string" },
+                "download_id": { "type": "string" },
                 "files": { "type": "array", "items": { "type": "string" } },
                 "text": { "type": "string" },
                 "value": { "type": "string" },
