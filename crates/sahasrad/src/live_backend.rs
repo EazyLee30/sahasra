@@ -9406,7 +9406,7 @@ fn distribute_shared_rss_mb(host_rss_mb: u64, sharing_hands: usize, slot: usize)
 ///
 /// On macOS, discovers each root's full descendant process tree via `ps -axo pid=,ppid=,rss=`
 /// and queries true shared-page-adjusted physical footprint (`phys_footprint`) in a single
-/// batched `footprint --noCategories -f bytes` invocation, falling back per root to `ps` RSS
+/// batched `footprint --noCategories -f bytes` invocation, falling back per PID to `ps` RSS
 /// and [`SysinfoMemorySampler`].
 ///
 /// On Linux, sums proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) across each
@@ -9446,17 +9446,13 @@ async fn sample_process_tree_rss_mb(
 
 #[cfg(unix)]
 async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u64>> {
-    let output = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,rss="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
+    let mut command = tokio::process::Command::new("ps");
+    command.args(["-axo", "pid=,ppid=,rss="]);
+    let (status, output) = run_memory_probe(&mut command, Duration::from_secs(2)).await?;
+    if !status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output);
     let (trees, ps_rss_kib_by_pid) = parse_ps_process_trees(&stdout, root_pids);
     if trees.is_empty() {
         return Some(HashMap::new());
@@ -9474,50 +9470,37 @@ async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u6
             }
         }
         if let Some(footprint_bytes) = sample_macos_footprint_bytes(&all_tree_pids).await {
-            let mut totals = HashMap::with_capacity(trees.len());
-            for (&root, tree) in &trees {
-                let mut total_bytes = 0_u64;
-                let mut matched_any = false;
-                for &pid in tree {
-                    if let Some(&bytes) = footprint_bytes.get(&pid) {
-                        total_bytes = total_bytes.saturating_add(bytes);
-                        matched_any = true;
-                    }
-                }
-                if matched_any {
-                    totals.insert(root, total_bytes.div_ceil(1024 * 1024));
-                } else {
-                    let fallback_kib: u64 = tree
-                        .iter()
-                        .filter_map(|pid| ps_rss_kib_by_pid.get(pid))
-                        .copied()
-                        .sum();
-                    totals.insert(root, fallback_kib.div_ceil(1024));
-                }
-            }
-            return Some(totals);
+            return Some(macos_process_tree_mib(
+                &trees,
+                &footprint_bytes,
+                &ps_rss_kib_by_pid,
+            ));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let mut totals = HashMap::with_capacity(trees.len());
-        for (&root, tree) in &trees {
-            let mut total_kib = 0_u64;
-            for &pid in tree {
-                let pss_kib = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
-                    .ok()
-                    .and_then(|text| parse_linux_smaps_rollup_pss_kib(&text))
-                    .or_else(|| ps_rss_kib_by_pid.get(&pid).copied())
-                    .unwrap_or(0);
-                total_kib = total_kib.saturating_add(pss_kib);
+        tokio::task::spawn_blocking(move || {
+            let mut totals = HashMap::with_capacity(trees.len());
+            for (root, tree) in trees {
+                let mut total_kib = 0_u64;
+                for pid in tree {
+                    let pss_kib = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                        .ok()
+                        .and_then(|text| parse_linux_smaps_rollup_pss_kib(&text))
+                        .or_else(|| ps_rss_kib_by_pid.get(&pid).copied())
+                        .unwrap_or(0);
+                    total_kib = total_kib.saturating_add(pss_kib);
+                }
+                totals.insert(root, total_kib.div_ceil(1024));
             }
-            totals.insert(root, total_kib.div_ceil(1024));
-        }
-        return Some(totals);
+            totals
+        })
+        .await
+        .ok()
     }
 
-    #[allow(unreachable_code)]
+    #[cfg(not(target_os = "linux"))]
     {
         let mut totals = HashMap::with_capacity(trees.len());
         for (&root, tree) in &trees {
@@ -9532,6 +9515,43 @@ async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u6
     }
 }
 
+#[cfg(unix)]
+async fn run_memory_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    collect_memory_probe_output(&mut child, timeout).await
+}
+
+#[cfg(unix)]
+async fn collect_memory_probe_output(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    let mut stdout = child.stdout.take()?;
+    let mut output = Vec::new();
+    if let Ok(Ok((status, _))) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))
+    })
+    .await
+    {
+        return Some((status, output));
+    }
+
+    // Keep ownership of the child on timeout so it can be terminated and reaped.
+    drop(stdout);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    None
+}
+
 #[cfg(target_os = "macos")]
 async fn sample_macos_footprint_bytes(pids: &[u32]) -> Option<HashMap<u32, u64>> {
     if pids.is_empty() {
@@ -9542,17 +9562,39 @@ async fn sample_macos_footprint_bytes(pids: &[u32]) -> Option<HashMap<u32, u64>>
     for &pid in pids {
         cmd.arg(pid.to_string());
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        cmd.stdin(Stdio::null()).stderr(Stdio::null()).output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A nonzero exit can accompany usable measurements for surviving PIDs.
+    let (_, output) = run_memory_probe(&mut cmd, Duration::from_secs(5)).await?;
+    let stdout = String::from_utf8_lossy(&output);
     let parsed = parse_macos_footprint_bytes(&stdout);
     (!parsed.is_empty()).then_some(parsed)
 }
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_process_tree_mib(
+    trees: &HashMap<u32, Vec<u32>>,
+    footprint_bytes: &HashMap<u32, u64>,
+    ps_rss_kib_by_pid: &HashMap<u32, u64>,
+) -> HashMap<u32, u64> {
+    trees
+        .iter()
+        .map(|(&root, members)| {
+            let total_bytes = members.iter().fold(0_u64, |total, pid| {
+                let bytes = footprint_bytes.get(pid).copied().unwrap_or_else(|| {
+                    ps_rss_kib_by_pid
+                        .get(pid)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_mul(1024)
+                });
+                total.saturating_add(bytes)
+            });
+            (root, total_bytes.div_ceil(1024 * 1024))
+        })
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod memory_probe_tests;
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_footprint_bytes(output: &str) -> HashMap<u32, u64> {
