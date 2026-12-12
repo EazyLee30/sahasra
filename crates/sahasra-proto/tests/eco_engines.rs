@@ -315,7 +315,7 @@ fn handle_mock_method(st: &mut MockEcoServerState, id: u64, method: &str, params
                 MockServerProfile::LiteChromium | MockServerProfile::LiteChromiumNoBlocking
             ) && params["functionDeclaration"]
                 .as_str()
-                .is_some_and(|script| script.starts_with("function(requireFocus)")) =>
+                .is_some_and(|script| script.starts_with("function(typeCheck)")) =>
         {
             json!({"id": id, "result": {"result": {"value": {"ready": true}}}})
         }
