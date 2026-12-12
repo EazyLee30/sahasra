@@ -174,7 +174,8 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target) {
 
 // The same probe runs before DOM.focus and again before dispatch because
 // focusing a field can redirect focus or change the field's editability.
-const TYPE_TARGET_JS: &str = r#"function(typeCheck) {
+const TYPE_TARGET_JS: &str = r#"async function(typeCheck) {
+    if (typeCheck === "focused") await Promise.resolve();
     if (!this.isConnected) return {detached: true};
     if (typeCheck !== "frame") {
         const editor = this.localName === "input"
@@ -2450,6 +2451,9 @@ impl ChromiumCdpDriver {
             .await?;
         let result = async {
             self.check_type_target(&target, "editable").await?;
+            // Chromium can set activeElement in a background page without
+            // delivering its focus events until input activates the page.
+            self.client.call("Page.bringToFront", json!({})).await?;
             self.client
                 .call_in_session(
                     target.session_id.as_deref(),
@@ -2511,6 +2515,7 @@ impl ChromiumCdpDriver {
                     "objectId": target.remote_object,
                     "functionDeclaration": TYPE_TARGET_JS,
                     "arguments": [{ "value": operation }],
+                    "awaitPromise": true,
                     "returnByValue": true,
                 }),
             )
@@ -5587,6 +5592,7 @@ mod tests {
             | "Runtime.enable"
             | "Network.enable"
             | "Runtime.releaseObject"
+            | "Page.bringToFront"
             | "DOM.focus"
             | "Page.stopScreencast" => json!({ "id": id, "result": {} }),
             "Page.navigate" => {
