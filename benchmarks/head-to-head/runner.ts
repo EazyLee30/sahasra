@@ -740,7 +740,8 @@ async function runB1SchemaTax(bins: DiscoveredBinaries, exact: boolean): Promise
   return rows;
 }
 
-async function runMeasuredRounds(
+export async function runMeasuredRounds(
+  variant: string,
   warmup: number,
   rounds: number,
   fn: (iteration: number) => Promise<number>,
@@ -748,9 +749,12 @@ async function runMeasuredRounds(
   const samples: number[] = [];
   const total = warmup + rounds;
   for (let i = 0; i < total; i += 1) {
-    const elapsed = round1(await fn(i));
-    if (i >= warmup) {
-      samples.push(elapsed);
+    try {
+      const elapsed = round1(await fn(i));
+      if (i >= warmup) samples.push(elapsed);
+    } catch (cause) {
+      const step = i < warmup ? `warmup ${i + 1}/${warmup}` : `sample ${i - warmup + 1}/${rounds}`;
+      throw new Error(`${variant} failed at ${step}. ${String(cause)}`, { cause });
     }
   }
   return samples;
@@ -766,7 +770,12 @@ export async function runTimedBlocks<T extends B2Row | B4Row>(
 ): Promise<T[]> {
   const rows: T[] = [];
   for (let block = 0; block < cfg.blocks; block++) {
-    const current = await run();
+    let current: T[];
+    try {
+      current = await run();
+    } catch (cause) {
+      throw new Error(`Timed block ${block + 1}/${cfg.blocks} failed. ${String(cause)}`, { cause });
+    }
     if (block && current.length !== rows.length) throw new Error('Contenders changed between blocks');
     for (const [i, row] of current.entries()) {
       const previous = rows[i];
@@ -829,7 +838,7 @@ async function runB2ColdStart(
     try {
       await mcp.initialize();
       const eco = await ecoSelection(mcp);
-      const ecoSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const ecoSamples = await runMeasuredRounds('Sahasra Eco', cfg.warmup, cfg.rounds, async (iter) => {
         const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
@@ -864,7 +873,7 @@ async function runB2ColdStart(
       });
 
       // 2. Sahasra Full (warm daemon -> cold Chromium Hand + first snapshot)
-      const fullWarmSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+      const fullWarmSamples = await runMeasuredRounds('Sahasra Full (warm daemon)', cfg.warmup, cfg.rounds, async (iter) => {
         const t0 = nowMs();
         const created = parseJsonObject(
           extractToolText(
@@ -902,7 +911,7 @@ async function runB2ColdStart(
     }
 
     // 3. Sahasra Full (cold daemon + cold MCP + cold Chromium Hand + first snapshot)
-    const fullColdAllSamples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const fullColdAllSamples = await runMeasuredRounds('Sahasra Full (cold daemon)', cfg.warmup, cfg.rounds, async (iter) => {
       const t0 = nowMs();
       const daemon = await SahasraTestDaemon.start(bins);
       const mcp = daemon.spawnMcp();
@@ -942,7 +951,7 @@ async function runB2ColdStart(
 
   // 4. Playwright MCP
   if (bins.playwrightMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Playwright MCP', cfg.warmup, cfg.rounds, async () => {
       const tmp = mkdtempSync(join(tmpdir(), 'pw-b2-'));
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn(
@@ -987,7 +996,7 @@ async function runB2ColdStart(
 
   // 5. Chrome DevTools MCP
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Chrome DevTools MCP (snapshot)', cfg.warmup, cfg.rounds, async () => {
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,
@@ -1023,7 +1032,7 @@ async function runB2ColdStart(
 
   // 6. Vercel agent-browser
   if (bins.agentBrowser) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async (iter) => {
+    const samples = await runMeasuredRounds('agent-browser', cfg.warmup, cfg.rounds, async (iter) => {
       const sess = `h2h_b2_${Date.now()}_${iter}`;
       const t0 = nowMs();
       try {
@@ -1048,7 +1057,7 @@ async function runB2ColdStart(
 
   // 7. DevTools capture (cold Chrome -> navigate + PNG)
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const samples = await runMeasuredRounds(cfg.warmup, cfg.rounds, async () => {
+    const samples = await runMeasuredRounds('Chrome DevTools MCP (PNG)', cfg.warmup, cfg.rounds, async () => {
       const t0 = nowMs();
       const mcp = McpStdioClient.spawn([
         bins.chromeDevtoolsMcp!,

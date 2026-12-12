@@ -1,4 +1,4 @@
-import { ecoSelection, runTimedBlocks } from '../head-to-head/runner.ts';
+import { ecoSelection, runMeasuredRounds, runTimedBlocks } from '../head-to-head/runner.ts';
 import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
 import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -3479,6 +3479,37 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => sessionPid(json, 'other')).toThrow();
     session.active = false;
     expect(() => sessionPid(JSON.stringify({ data: session }), 'ours')).toThrow();
+  });
+
+  test('an interrupted comparison identifies the block, variant and sample without retrying', async () => {
+    let calls = 0;
+    const fail = () => runMeasuredRounds('PNG', 1, 3, async i => {
+      calls++;
+      if (i === 2) throw new Error('deadline');
+      return 10;
+    });
+    await expect(runTimedBlocks({ blocks: 4, rounds: 3 }, async () => {
+      await fail();
+      return [];
+    })).rejects.toThrow(/block 1\/4.*PNG failed at sample 2\/3.*deadline/);
+    expect(calls).toBe(3);
+    await expect(runMeasuredRounds('PNG', 1, 3, async () => {
+      throw new Error('unavailable');
+    })).rejects.toThrow(/PNG failed at warmup 1\/1.*unavailable/);
+  });
+
+  test('MCP timeouts identify the tool and omit the call arguments', async () => {
+    const mcp = McpStdioClient.spawn(['bun', '-e', 'await Bun.sleep(60000)']);
+    try {
+      const error = await mcp.callTool('take_snapshot', { value: 'sensitive-example' }, 20)
+        .then(() => 'unexpected success', (reason: unknown) => String(reason));
+      expect(error).toContain('take_snapshot');
+      expect(error).toContain('timed out');
+      expect(error).not.toContain('sensitive-example');
+      expect(error).not.toContain('stderr=');
+    } finally {
+      await mcp.close();
+    }
   });
 
   test('MCP tool-level errors cannot count as successful samples', async () => {

@@ -181,9 +181,13 @@ export class McpStdioClient {
     return new Promise<T>((res, rej) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        // Identify the stalled operation without dumping URL or input arguments.
+        const tool = method === 'tools/call' && typeof params?.name === 'string'
+          ? ` (${params.name})` : '';
+        const diagnostic = method === 'tools/call' ? '' : ` stderr=${this.stderrText().slice(-400)}`;
         rej(
           new Error(
-            `MCP request "${method}" timed out after ${timeoutMs}ms. stderr=${this.stderrText().slice(-400)}`,
+            `MCP request "${method}"${tool} timed out after ${timeoutMs}ms.${diagnostic}`,
           ),
         );
       }, timeoutMs);
