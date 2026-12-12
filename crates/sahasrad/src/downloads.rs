@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use tokio::io::AsyncReadExt as _;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use url::{Host, Url};
+use url::Url;
 use uuid::Uuid;
 
 const MAX_ENTRIES: usize = 4;
@@ -23,27 +24,50 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 const RETENTION: Duration = Duration::from_secs(300);
 const CDP_TIMEOUT: Duration = Duration::from_secs(3);
 
-pub(crate) fn local_attachment_url(page_url: &str, download_url: &str) -> SahasraResult<Url> {
-    let page = Url::parse(page_url).ok();
-    let download = Url::parse(download_url).ok();
+fn attachment_address(raw: &str) -> Option<Url> {
+    let (_, rest) = raw.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw.bytes().any(|b| b.is_ascii_control())
+    {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
+        return None;
+    }
+    match url.scheme() {
+        "https" if url.host().is_some() => Some(url),
+        "http" => {
+            // The URL parser also accepts integer, hexadecimal and abbreviated IPv4
+            // spellings. Plain HTTP requires an actual IP address literal.
+            let host = if let Some(bracketed) = authority.strip_prefix('[') {
+                bracketed.split_once(']')?.0
+            } else {
+                authority.split(':').next()?
+            };
+            host.parse::<IpAddr>().ok()?.is_loopback().then_some(url)
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn attachment_url(page_url: &str, download_url: &str) -> SahasraResult<Url> {
+    let page = attachment_address(page_url);
+    let download = attachment_address(download_url);
     match (page, download) {
         (Some(page), Some(download))
-            if download.scheme() == "http"
-                && match download.host() {
-                    Some(Host::Ipv4(ip)) => ip.is_loopback(),
-                    Some(Host::Ipv6(ip)) => ip.is_loopback(),
-                    _ => false,
-                }
-                && page.origin() == download.origin()
-                && download.username().is_empty()
-                && download.password().is_none()
+            if page.origin() == download.origin()
                 && download.fragment().is_none()
                 && download.as_str().len() <= 2048 =>
         {
             Ok(download)
         }
         _ => Err(SahasraError::PolicyDenied(
-            "downloads require a same-origin HTTP URL on the current loopback page".to_owned(),
+            "downloads require a same-origin HTTPS URL or literal loopback HTTP without credentials"
+                .to_owned(),
         )),
     }
 }
@@ -269,8 +293,10 @@ impl CaptureCdp {
                 if let Some(entry) = state.entries.back_mut() {
                     entry.info.state = BrowserDownloadState::InProgress;
                     entry.info.total_bytes = active.approved_length;
-                    entry.info.suggested_name =
-                        params["suggestedFilename"].as_str().and_then(display_name);
+                    if active.url.query().is_none() {
+                        entry.info.suggested_name =
+                            params["suggestedFilename"].as_str().and_then(display_name);
+                    }
                     let info = entry.info.clone();
                     state.emit(info);
                 }
@@ -346,7 +372,13 @@ fn display_name(value: &str) -> Option<String> {
 }
 
 fn response_length(params: &Value) -> Result<u64, &'static str> {
-    if params["responseStatusCode"].as_u64() != Some(200) {
+    let status = params["responseStatusCode"].as_u64();
+    if params["redirectedRequestId"].is_string()
+        || status.is_some_and(|status| (300..400).contains(&status))
+    {
+        return Err("redirect_not_allowed");
+    }
+    if status != Some(200) {
         return Err("response_not_supported");
     }
     let headers = params["responseHeaders"]
@@ -461,7 +493,10 @@ impl HandDownloads {
             .map_err(|_| capture_error())?;
         let frame = &frame_tree["frameTree"]["frame"];
         let frame_id = frame["id"].as_str().ok_or_else(capture_error)?.to_owned();
-        local_attachment_url(frame["url"].as_str().unwrap_or_default(), url.as_str())?;
+        if frame["unreachableUrl"].is_string() {
+            return Err(capture_error());
+        }
+        attachment_url(frame["url"].as_str().unwrap_or_default(), url.as_str())?;
         state.purge().await;
         if state.entries.len() == MAX_ENTRIES {
             state.discard_front().await?;
@@ -674,5 +709,83 @@ async fn run_capture(
             () = stop.cancelled() => break,
             _ = tick.tick() => state.lock().await.purge().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{attachment_url, response_length};
+    use serde_json::json;
+
+    #[test]
+    fn attachment_urls_preserve_signatures_and_compare_effective_origins() {
+        let accepted = [
+            (
+                "https://files.example.test:443/page",
+                "https://files.example.test/export?signature=abc%2Fdef&part=1",
+            ),
+            (
+                "https://files.example.test:9443/page",
+                "https://files.example.test:9443/export",
+            ),
+            ("http://127.0.0.1:8000/page", "http://127.0.0.1:8000/export"),
+            ("http://[::1]:8000/page", "http://[::1]:8000/export"),
+        ];
+        for (page, attachment) in accepted {
+            assert_eq!(
+                attachment_url(page, attachment)
+                    .ok()
+                    .as_ref()
+                    .map(url::Url::as_str),
+                Some(attachment)
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_urls_reject_credentials_other_origins_and_nonliteral_http() {
+        let rejected = [
+            ("https://a.test:443/page", "https://a.test:8443/export"),
+            ("https://a.test/page", "https://b.test/export"),
+            ("https://a.test/page", "http://a.test/export"),
+            ("http://a.test/page", "http://a.test/export"),
+            ("http://localhost/page", "http://localhost/export"),
+            ("http://0x7f000001/page", "http://0x7f000001/export"),
+            ("http://127.0.0.1/page", "http://2130706433/export"),
+            ("https://alice:secret@a.test/page", "https://a.test/export"),
+            ("https://@a.test/page", "https://a.test/export"),
+            ("https://a.test/page", "https://alice:secret@a.test/export"),
+            ("https://a.test/page", "https://@a.test/export"),
+            ("https://a.test/page", "https:///@a.test/export"),
+            ("https://a.test/page", "https://a.test/export#secret"),
+            ("blob:https://a.test/page", "https://a.test/export"),
+        ];
+        for (page, attachment) in rejected {
+            let error = attachment_url(page, attachment)
+                .err()
+                .map(|error| error.to_string());
+            assert!(
+                error.is_some(),
+                "unexpected acceptance for {page} and {attachment}"
+            );
+            assert!(!error.as_deref().unwrap_or_default().contains("secret"));
+        }
+    }
+
+    #[test]
+    fn intercepted_attachment_rejects_redirect_responses_and_redirected_requests() {
+        let mut response = json!({
+            "responseStatusCode": 200,
+            "responseHeaders": [
+                { "name": "Content-Disposition", "value": "attachment" },
+                { "name": "Content-Length", "value": "5" },
+            ],
+        });
+        assert_eq!(response_length(&response), Ok(5));
+        response["responseStatusCode"] = json!(302);
+        assert_eq!(response_length(&response), Err("redirect_not_allowed"));
+        response["responseStatusCode"] = json!(200);
+        response["redirectedRequestId"] = json!("previous-hop");
+        assert_eq!(response_length(&response), Err("redirect_not_allowed"));
     }
 }
