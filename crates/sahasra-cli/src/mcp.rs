@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+use sahasra_core::downloads::BrowserDownloadCommand;
 use sahasra_core::network_detail::NetworkDetailQuery;
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, ConsoleQuery, CreateHandRequest, EngineMode, ErrorCode,
@@ -1010,9 +1011,19 @@ async fn call_hand_inspect(
                 .map(McpToolOutput::Json)
                 .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
         }
+        "downloads" => {
+            ensure_hand_enclave_allowed(hand_id, config, client).await?;
+            let result = client
+                .browser_downloads(hand_id)
+                .await
+                .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+            serde_json::to_value(result)
+                .map(McpToolOutput::Json)
+                .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)))
+        }
         other => Err(invalid_arg_error(
             &format!(
-                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, `dialog`, or `tabs`"
+                "invalid `kind` `{other}`; expected `console`, `network`, `screenshot`, `pdf`, `dialog`, `tabs`, or `downloads`"
             ),
             Some(hand_id),
         )),
@@ -1344,6 +1355,24 @@ async fn call_hand_act(
     client: &DaemonClient,
 ) -> Result<Value, McpToolErrorPayload> {
     let hand_id = required_str(args, "hand_id", None)?;
+    let download = match args.get("action").and_then(Value::as_str) {
+        Some("download_enable") => Some(BrowserDownloadCommand::Enable {
+            url: required_str(args, "url", Some(hand_id))?.to_owned(),
+        }),
+        Some("download_cancel") => Some(BrowserDownloadCommand::Cancel {
+            download_id: required_str(args, "ref", Some(hand_id))?.to_owned(),
+        }),
+        _ => None,
+    };
+    if let Some(command) = download {
+        ensure_hand_enclave_allowed(hand_id, config, client).await?;
+        let result = client
+            .control_browser_download(hand_id, &command)
+            .await
+            .map_err(|err| cli_error_to_mcp(&err, Some(hand_id)))?;
+        return serde_json::to_value(result)
+            .map_err(|err| internal_mcp_error(&err.to_string(), Some(hand_id)));
+    }
     if args["action"]
         .as_str()
         .is_some_and(|action| action.trim().eq_ignore_ascii_case("tab"))
@@ -3477,7 +3506,7 @@ fn wave_l_tool_definitions() -> Vec<Value> {
             "type": "object",
             "properties": {
                 "hand_id": { "type": "string" },
-                "kind": { "enum": ["console", "network", "screenshot", "pdf", "dialog", "tabs"] },
+                "kind": { "enum": ["console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads"] },
                 "level": { "type": "string" },
                 "status_min": { "type": "integer" },
                 "url_contains": { "type": "string" },
@@ -4028,7 +4057,9 @@ fn hand_act_tool_definition() -> Value {
                         "back",
                         "forward",
                         "reload",
-                        "tab"
+                        "tab",
+                        "download_enable",
+                        "download_cancel"
                     ]
                 },
                 "ref": { "type": "string" },

@@ -65,6 +65,14 @@ use crate::v02_controls::{
 /// Boxed `Send` future type used for dyn-compatible async methods on [`ControlPlaneBackend`].
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
+
+pub(crate) fn downloads_unsupported() -> SahasraError {
+    SahasraError::InvalidConfig("controlled downloads require a live Full Chromium Hand".to_owned())
+}
+
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_SNAPSHOT_HISTORY: usize = 64;
@@ -453,6 +461,37 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
                 "network request detail requires a live browser target".to_owned(),
             ))
         })
+    }
+
+    fn browser_downloads(
+        &self,
+        _hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadList>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn browser_download_status(
+        &self,
+        _hand_id: &HandId,
+        _id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn browser_download_content(
+        &self,
+        _hand_id: &HandId,
+        _id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadContent>> {
+        Box::pin(async { Err(downloads_unsupported()) })
+    }
+
+    fn control_browser_download(
+        &self,
+        _hand_id: &HandId,
+        _command: BrowserDownloadCommand,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(async { Err(downloads_unsupported()) })
     }
 
     fn capture_screenshot(

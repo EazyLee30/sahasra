@@ -3,6 +3,7 @@
 
 pub mod cli;
 pub mod client;
+mod downloads;
 pub mod enclave_clone;
 pub mod enclave_exec;
 pub mod error;
@@ -836,6 +837,7 @@ async fn execute_hand_command(
         HandCommand::Dialog { command } => execute_hand_dialog(command, client, out_cfg).await,
         HandCommand::Tabs { command } => tabs::execute(command, client, out_cfg).await,
         HandCommand::Network(args) => execute_hand_network(args, client, out_cfg).await,
+        HandCommand::Downloads(args) => downloads::execute(args, client, out_cfg).await,
         HandCommand::Screenshot(args) => execute_hand_screenshot(args, client, out_cfg).await,
         HandCommand::Pdf(args) => execute_hand_pdf(args, client, out_cfg).await,
     }

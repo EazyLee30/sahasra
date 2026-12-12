@@ -328,6 +328,9 @@ pub enum HandCommand {
     /// Read captured HTTP/Fetch/XHR network logs from a Hand.
     Network(HandNetworkArgs),
 
+    /// Enable, inspect, cancel, or save a controlled browser download.
+    Downloads(HandDownloadsArgs),
+
     /// Capture a PNG/JPEG screenshot from a Hand.
     Screenshot(HandScreenshotArgs),
 
@@ -335,6 +338,7 @@ pub enum HandCommand {
     Pdf(HandPdfArgs),
 }
 
+pub use crate::downloads::{HandDownloadsArgs, HandDownloadsCommand};
 pub use crate::tabs::HandTabsCommand;
 
 /// Target of a browser history command.

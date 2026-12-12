@@ -1943,7 +1943,15 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
     let inspect_props = &inspect_tool["inputSchema"]["properties"];
     assert_eq!(
         inspect_props["kind"]["enum"],
-        json!(["console", "network", "screenshot", "pdf", "dialog", "tabs"])
+        json!([
+            "console",
+            "network",
+            "screenshot",
+            "pdf",
+            "dialog",
+            "tabs",
+            "downloads"
+        ])
     );
     assert_eq!(inspect_props["landscape"]["type"], "boolean");
     assert_eq!(inspect_props["print_background"]["type"], "boolean");
@@ -1979,6 +1987,8 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         "back",
         "forward",
         "reload",
+        "download_enable",
+        "download_cancel",
     ] {
         assert!(
             act_enum.iter().any(|v| v.as_str() == Some(verb)),

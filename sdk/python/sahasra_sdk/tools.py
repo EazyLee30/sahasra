@@ -290,6 +290,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "wait_for_text",
                         "wait_for_url",
                         "wait_for_selector",
+                        "download_enable",
+                        "download_cancel",
                     ],
                     "description": "Atomic action verb",
                 },
@@ -1215,7 +1217,7 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_inspect",
         "description": (
             "Read-only DevTools inspection of a Hand (`console`, `network`, "
-            "`screenshot`, or `pdf`)."
+            "`screenshot`, `pdf`, or `downloads`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1226,8 +1228,8 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "kind": {
                     "type": "string",
-                    "enum": ["console", "network", "screenshot", "pdf"],
-                    "description": "Inspection kind (`console`, `network`, `screenshot`, or `pdf`)",
+                    "enum": ["console", "network", "screenshot", "pdf", "downloads"],
+                    "description": "Inspection kind",
                 },
                 "level": {
                     "type": "string",
@@ -1924,6 +1926,15 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _hand_act_download(args: Mapping[str, Any]) -> Optional[dict[str, str]]:
+    action = args.get("action")
+    if action == "download_enable":
+        return {"action": "enable", "url": _require_str(args, "url")}
+    if action == "download_cancel":
+        return {"action": "cancel", "download_id": _require_str(args, "ref")}
+    return None
+
+
 def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
     hand_id = _require_str(args, "hand_id")
     step = normalize_action_step(args)
@@ -2309,6 +2320,8 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
 
     if kind != "network" and ("request_id" in args or "include_body" in args):
         raise _invalid_config("`request_id` and `include_body` require `kind=network`")
+    if kind == "downloads":
+        return {"hand_id": hand_id, "kind": kind}
 
     if kind == "console":
         return {
@@ -2377,7 +2390,7 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     raise _invalid_config(
-        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, or `pdf`"
+        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, `pdf`, or `downloads`"
     )
 
 
@@ -2455,6 +2468,9 @@ def dispatch_tool_call(
         )
 
     if name == "hand_act":
+        download = _hand_act_download(args)
+        if download is not None:
+            return _wrap_result(name, client.control_browser_download(_require_str(args, "hand_id"), download))
         params = _extract_hand_act_params(args)
         act_resp = client.act(params["hand_id"], [params["step"]])
         serialized = _serialize_value(act_resp)
@@ -2682,6 +2698,8 @@ def dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "downloads":
+            return _wrap_result(name, client.browser_downloads(params["hand_id"]))
         if kind == "console":
             return _wrap_result(
                 name,
@@ -2806,6 +2824,9 @@ async def async_dispatch_tool_call(
         )
 
     if name == "hand_act":
+        download = _hand_act_download(args)
+        if download is not None:
+            return _wrap_result(name, await client.control_browser_download(_require_str(args, "hand_id"), download))
         params = _extract_hand_act_params(args)
         act_resp = await client.act(params["hand_id"], [params["step"]])
         serialized = _serialize_value(act_resp)
@@ -3033,6 +3054,8 @@ async def async_dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "downloads":
+            return _wrap_result(name, await client.browser_downloads(params["hand_id"]))
         if kind == "console":
             return _wrap_result(
                 name,

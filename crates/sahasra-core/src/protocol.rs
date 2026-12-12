@@ -569,6 +569,11 @@ pub struct SwarmRunStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    HandDownloadChanged {
+        hand_id: HandId,
+        download: crate::downloads::BrowserDownload,
+        timestamp: DateTime<Utc>,
+    },
     HandStateChanged {
         hand_id: HandId,
         from: HandState,
