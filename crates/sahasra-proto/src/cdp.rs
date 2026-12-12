@@ -149,11 +149,19 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
     return { ok: false, error: 'target element is not a <select> control' };
   }
   const blocked = reason => ({ ok: false, blocked: reason });
-  const disabled = el => el.disabled || el.matches?.(':disabled') ||
-    el.closest?.('[inert], [aria-disabled="true" i], optgroup[disabled]');
+  // closest() stops at a shadow root and skips assigned slots. Recheck the
+  // composed ancestors at dispatch time, even for a previously enabled menu.
+  const disabled = el => {
+    if (el.disabled || el.matches?.(':disabled')) return true;
+    for (let node = el; node; node = node.assignedSlot || node.parentElement || node.getRootNode?.().host) {
+      if (node === this && el !== this) break; // Already checked the menu.
+      if (node.matches?.('[inert], [aria-disabled="true" i], optgroup[disabled]')) return true;
+    }
+    return false;
+  };
   if (this.isConnected === false) return { ok: false, error: 'STALE_ELEMENT_REF: detached select' };
-  if (disabled(this) || this.matches?.('[aria-readonly="true" i]'))
-    return blocked('select is disabled, inert or read-only');
+  if (disabled(this)) return blocked('select is disabled or inert');
+  if (this.matches?.('[aria-readonly="true" i]')) return blocked('select is read-only');
   if (requireLayout && (!this.getClientRects().length ||
       this.ownerDocument.defaultView.getComputedStyle(this).visibility !== 'visible'))
     return blocked('select is not visible');
