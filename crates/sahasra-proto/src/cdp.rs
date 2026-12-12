@@ -145,10 +145,10 @@ const IFRAME_ELEMENT_CENTER_JS: &str = r"function(scrollIntoView) {
   return { x, y };
 }";
 pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
-  if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
-    return { ok: false, error: 'target element is not a <select> control' };
-  }
   const blocked = reason => ({ ok: false, blocked: reason });
+  if (!this || String(this.tagName || '').toLowerCase() !== 'select') {
+    return blocked('target element is not a <select> control');
+  }
   // closest() stops at a shadow root and skips assigned slots. Recheck the
   // composed ancestors at dispatch time, even for a previously enabled menu.
   const disabled = el => {
@@ -159,7 +159,7 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
     }
     return false;
   };
-  if (this.isConnected === false) return { ok: false, error: 'STALE_ELEMENT_REF: detached select' };
+  if (this.isConnected === false) return blocked('STALE_ELEMENT_REF: detached select');
   if (disabled(this)) return blocked('select is disabled or inert');
   if (this.matches?.('[aria-readonly="true" i]')) return blocked('select is read-only');
   if (requireLayout && (!this.getClientRects().length ||
@@ -178,7 +178,7 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
   const matched = match(options.filter(opt => !disabled(opt)));
   if (!matched) {
     if (match(options)) return blocked('matching option is disabled or inert');
-    return { ok: false, error: 'no <option> matched "' + text + '" among ' + options.length + ' options' };
+    return blocked('no <option> matched "' + text + '" among ' + options.length + ' options');
   }
 
   // Selecting by value can activate an earlier, disabled duplicate.
@@ -193,9 +193,9 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
 // The same probe runs before DOM.focus and again before dispatch because
 // focusing a field can redirect focus or change the field's editability.
 const TYPE_TARGET_JS: &str = r#"async function(typeCheck) {
-    if (typeCheck === "focused") await Promise.resolve();
+    if (typeCheck !== "editable") await Promise.resolve();
     if (!this.isConnected) return {detached: true};
-    if (typeCheck !== "frame") {
+    if (typeCheck !== "frame" && typeCheck !== "focus") {
         const editor = this.localName === "input"
             ? ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type)
             : this.localName === "textarea" ||
@@ -229,7 +229,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     const fail = error => ({error});
     const blocked = reason => ({blocked: reason});
     if (!this.isConnected || this.nodeType !== 1)
-        return fail("STALE_ELEMENT_REF: target is not a connected element");
+        return blocked("STALE_ELEMENT_REF: target is not a connected element");
     const doc = this.ownerDocument;
     const root = this.getRootNode();
     const editable = this.isContentEditable && !this.parentElement?.isContentEditable;
@@ -285,9 +285,12 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     };
     if (action === "frame_map") return mapFramePoint(arg, true);
     const pointerCheck = action === "pointer" || action === "frame_point";
-    if (this.closest("[inert]") || (!(pointerCheck && arg.allowDisabled) &&
-        (this.matches(":disabled") || this.closest('button:disabled, [aria-disabled="true" i]'))))
-        return blocked("target is disabled or inert");
+    const allowDisabled = pointerCheck && arg.allowDisabled;
+    if (!allowDisabled && this.matches(":disabled")) return blocked("target is disabled");
+    for (let el = this; el; el = el.assignedSlot || el.parentElement || el.getRootNode().host) {
+        if (el.matches("[inert]") || (!allowDisabled && el.matches('button:disabled, [aria-disabled="true" i]')))
+            return blocked("target is disabled or inert");
+    }
     if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
         return blocked("target is not visible");
 
@@ -322,7 +325,7 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
         if (!editable && !singleLine && this.localName !== "textarea")
             return fail("expected a text input, textarea or contenteditable host");
-        if (this.readOnly || this.getAttribute("aria-readonly") === "true")
+        if (this.readOnly || this.matches('[aria-readonly="true" i]'))
             return blocked("target is read-only");
         if (singleLine && arg.includes("\n"))
             return fail("single-line text inputs cannot contain line breaks");
@@ -2530,7 +2533,7 @@ impl ChromiumCdpDriver {
     ) -> SahasraResult<()> {
         let calls = build_insert_text_cdp_calls(text, submit);
         if calls.is_empty() {
-            return self.check_type_focus_path(target).await;
+            return self.check_focus_path(target, "focused").await;
         }
         let mut pending = calls.as_slice();
         while let Some(((method, params), remaining)) = pending.split_first() {
@@ -2540,7 +2543,7 @@ impl ChromiumCdpDriver {
             } else {
                 // The builder emits an Enter down/up pair for each newline and
                 // for submit. Recheck before the pair, including after input handlers.
-                self.check_type_focus_path(target).await?;
+                self.check_focus_path(target, "focused").await?;
                 self.client.call_pipelined(&pending[..2]).await?;
                 pending = &pending[2..];
             }
@@ -2554,7 +2557,7 @@ impl ChromiumCdpDriver {
         params: &Value,
     ) -> SahasraResult<()> {
         if self.insert_text_supported.load(Ordering::Relaxed) {
-            self.check_type_focus_path(target).await?;
+            self.check_focus_path(target, "focused").await?;
             match self.client.call("Input.insertText", params.clone()).await {
                 Ok(_) => return Ok(()),
                 Err(err) if is_cdp_method_unsupported_err(&err) => {
@@ -2567,7 +2570,7 @@ impl ChromiumCdpDriver {
             SahasraError::Internal("type input call is missing its text".to_owned())
         })?;
         for ch in text.chars() {
-            self.check_type_focus_path(target).await?;
+            self.check_focus_path(target, "focused").await?;
             let key = ch.to_string();
             let mut down = KeyInputEvent::key_down(&key);
             down.text = Some(key.clone());
@@ -2607,7 +2610,7 @@ impl ChromiumCdpDriver {
         Ok(target)
     }
 
-    async fn check_type_focus_path(&self, target: &FormActionTarget) -> SahasraResult<()> {
+    async fn check_focus_path(&self, target: &FormActionTarget, check: &str) -> SahasraResult<()> {
         let frame_id = self
             .iframe_backend_frames
             .lock()
@@ -2635,7 +2638,7 @@ impl ChromiumCdpDriver {
                 result?;
             }
         }
-        self.check_type_target(target, "focused").await
+        self.check_type_target(target, check).await
     }
 
     async fn check_type_target(
@@ -2905,8 +2908,10 @@ impl ChromiumCdpDriver {
             FormAction::Fill(text) => self.replace_form_text(target, text).await,
             FormAction::Clear => self.replace_form_text(target, "").await,
             FormAction::Focus => {
+                let _guard = self.keyboard_input.lock().await;
+                self.client.call("Page.bringToFront", json!({})).await?;
                 self.call_form_target(target, "focus", Value::Null).await?;
-                Ok(())
+                self.check_focus_path(target, "focus").await
             }
             FormAction::SetChecked(checked) => {
                 let desired = Value::Bool(*checked);
@@ -3193,13 +3198,21 @@ impl ChromiumCdpDriver {
 
     async fn replace_form_text(&self, target: &FormActionTarget, text: &str) -> SahasraResult<()> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        // A focus or selection listener may redirect keyboard input in a
+        // microtask. Keep the keyboard lock through preparation and recheck
+        // the whole focus path before Backspace or each insertion and Enter.
+        let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
+        self.ensure_keyboard_input()?;
+        self.client.call("Page.bringToFront", json!({})).await?;
         if self.call_form_target(target, "edit", json!(text)).await? == Value::Bool(false) {
-            return Ok(());
+            return self.check_focus_path(target, "focused").await;
         }
         if text.is_empty() {
-            self.dispatch_key_action("Backspace").await?;
+            self.check_focus_path(target, "focused").await?;
+            self.dispatch_key_events_locked(parse_key_action("Backspace")?, guard)
+                .await?;
         } else {
-            self.type_text(&text, false).await?;
+            self.type_into_target(target, &text, false).await?;
         }
         if self
             .call_form_target(target, "value", Value::Null)
@@ -3812,6 +3825,14 @@ impl ChromiumCdpDriver {
         let events = parse_key_action(key)?;
         let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
         self.ensure_keyboard_input()?;
+        self.dispatch_key_events_locked(events, guard).await
+    }
+
+    async fn dispatch_key_events_locked(
+        &self,
+        events: Vec<KeyInputEvent>,
+        guard: tokio::sync::OwnedMutexGuard<()>,
+    ) -> SahasraResult<()> {
         let mut calls = key_event_calls(&events);
         if let Some(index) = events.iter().position(|event| {
             event.kind == KeyEventKind::RawKeyDown

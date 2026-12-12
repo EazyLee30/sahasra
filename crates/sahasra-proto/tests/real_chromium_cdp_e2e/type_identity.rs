@@ -297,7 +297,8 @@ async fn stale_actions_never_rebind_across_frames_or_steal_another_live_handle()
     ] {
         let result = super::form_act(&fixture.driver, &fixture.hand, vec![action]).await;
         assert!(
-            result.is_err_and(|err| err.to_string().contains(STALE_ELEMENT_REF_CODE)),
+            result.is_err_and(|err| err.code() == ErrorCode::TargetNotActionable
+                && err.to_string().contains(STALE_ELEMENT_REF_CODE)),
             "a detached handle must stay in its original document and must not alias a live handle"
         );
         assert_eq!(
@@ -312,6 +313,85 @@ async fn stale_actions_never_rebind_across_frames_or_steal_another_live_handle()
             .eval("document.querySelector('#kept').value.includes('ok')")
             .await?,
         json!(true)
+    );
+    fixture.driver.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn form_edits_recheck_focus_and_disabled_shadow_hosts_before_input() -> TestResult {
+    let Some(fixture) = IdentityFixture::start().await? else {
+        return Ok(());
+    };
+    fixture.eval(r"
+        window.stray = [];
+        window.bait = document.querySelector('#other');
+        bait.oninput = () => stray.push('other input');
+        const move = () => { bait.focus(); bait.select(); };
+        document.body.insertAdjacentHTML('beforeend',
+            '<input id=delayed aria-label=Deferred value=original>' +
+            '<textarea id=multi aria-label=Multiline></textarea><div id=host></div>');
+        document.querySelector('#delayed').onfocus = () => queueMicrotask(move);
+        document.querySelector('#multi').oninput = move;
+        const host = document.querySelector('#host');
+        const shadow = host.attachShadow({mode:'open'});
+        shadow.innerHTML = '<button>Shadow submit</button><input aria-label=Shadow value=unchanged>';
+        shadow.querySelector('button').onclick = () => stray.push('click');
+        shadow.querySelector('input').oninput = () => stray.push('shadow input');
+        true
+    ").await?;
+    let snapshot = fixture
+        .driver
+        .snapshot(&fixture.hand, &SnapshotRequest::default())
+        .await?;
+    let text = |name| find_handle_by_role_and_name(&snapshot, "textbox", name);
+    let delayed = text("Deferred")?;
+    let multiline = text("Multiline")?;
+    let shadow = text("Shadow")?;
+    let button = find_handle_by_role_and_name(&snapshot, "button", "Shadow submit")?;
+    fixture
+        .eval("document.querySelector('#host').setAttribute('aria-disabled', 'true')")
+        .await?;
+    for action in [
+        ActKind::Focus {
+            handle: delayed.clone(),
+        },
+        ActKind::Fill {
+            handle: delayed.clone(),
+            text: "wrong".to_owned(),
+        },
+        ActKind::Clear { handle: delayed },
+        ActKind::Click { handle: button },
+        ActKind::Fill {
+            handle: shadow,
+            text: "wrong".to_owned(),
+        },
+        ActKind::Fill {
+            handle: multiline,
+            text: "first\nsecond".to_owned(),
+        },
+    ] {
+        let result = super::form_act(&fixture.driver, &fixture.hand, vec![action]).await;
+        assert!(
+            matches!(
+                result,
+                Err(sahasra_core::SahasraError::TargetNotActionable(_))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(
+            fixture
+                .eval("[stray, bait.value, document.querySelector('#delayed').value, enterTargets]")
+                .await?,
+            json!([[], "untouched", "original", []])
+        );
+    }
+    // The first line was accepted before its input handler moved focus.
+    assert_eq!(
+        fixture
+            .eval("document.querySelector('#multi').value")
+            .await?,
+        json!("first")
     );
     fixture.driver.close().await?;
     Ok(())
