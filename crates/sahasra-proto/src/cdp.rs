@@ -2523,18 +2523,15 @@ impl ChromiumCdpDriver {
                 .await
                 .insert(healed_id, frame);
         }
-        self.type_documents
-            .lock()
-            .await
-            .insert(healed_id, document_id);
-        if !self
-            .snapshots
-            .lock()
-            .await
-            .update_handle_backend_dom_node_id(hand_id, &resolved.handle, healed_id)
+        let mut snapshots = self.snapshots.lock().await;
+        let current = snapshots.resolve_handle_for_hand(hand_id, &resolved.handle, None)?;
+        if current.backend_dom_node_id != Some(backend_id)
+            || !snapshots.update_handle_backend_dom_node_id(hand_id, &resolved.handle, healed_id)
         {
             return Err(stale("handle expired while resolving its replacement"));
         }
+        self.update_type_documents(&snapshots, [(healed_id, document_id)])
+            .await;
         Ok(healed_id)
     }
 
@@ -3454,14 +3451,30 @@ impl ChromiumCdpDriver {
         next
     }
 
-    async fn remember_type_document(&self, ax_payload: &Value, nodes: &[RawAxNode]) {
+    fn remember_type_document(
+        observed: &mut HashMap<i64, i64>,
+        ax_payload: &Value,
+        nodes: &[RawAxNode],
+    ) {
         if let Some(document_id) = ax_document_id(ax_payload) {
-            self.type_documents.lock().await.extend(
+            observed.extend(
                 nodes
                     .iter()
+                    .filter(|node| !node.hidden && !node.ignored)
                     .filter_map(|node| node.backend_dom_node_id.map(|id| (id, document_id))),
             );
         }
+    }
+
+    async fn update_type_documents(
+        &self,
+        snapshots: &SnapshotEngine,
+        observed: impl IntoIterator<Item = (i64, i64)>,
+    ) {
+        let active = snapshots.active_backend_node_ids();
+        let mut documents = self.type_documents.lock().await;
+        documents.retain(|id, _| active.contains(id));
+        documents.extend(observed.into_iter().filter(|(id, _)| active.contains(id)));
     }
 
     async fn register_iframe_nodes(
@@ -3469,6 +3482,7 @@ impl ChromiumCdpDriver {
         frame_id: &str,
         session: Option<&str>,
         nodes: &mut [RawAxNode],
+        observed: &mut HashMap<i64, i64>,
     ) {
         let document_id = nodes
             .first()
@@ -3480,7 +3494,6 @@ impl ChromiumCdpDriver {
             None
         };
         let mut iframe_frames = self.iframe_backend_frames.lock().await;
-        let mut type_documents = self.type_documents.lock().await;
         for node in nodes {
             if !node.hidden
                 && !node.ignored
@@ -3498,7 +3511,7 @@ impl ChromiumCdpDriver {
                     },
                 );
                 if let Some(document_id) = document_id {
-                    type_documents.insert(stored_id, document_id);
+                    observed.insert(stored_id, document_id);
                 }
             }
         }
@@ -3511,6 +3524,7 @@ impl ChromiumCdpDriver {
         frame_tree_res: SahasraResult<Value>,
         allowed_frame_ids: Option<&HashSet<String>>,
         include_text: bool,
+        observed: &mut HashMap<i64, i64>,
     ) -> Vec<RawAxNode> {
         let frame_tree = match frame_tree_res {
             Ok(ft) => ft,
@@ -3550,7 +3564,7 @@ impl ChromiumCdpDriver {
             Vec::with_capacity(child_trees.len() + oopif_frames.len());
 
         for (frame_id, label, mut nodes) in child_trees {
-            self.register_iframe_nodes(&frame_id, None, &mut nodes)
+            self.register_iframe_nodes(&frame_id, None, &mut nodes, observed)
                 .await;
             merged_trees.push((label, nodes));
         }
@@ -3571,7 +3585,7 @@ impl ChromiumCdpDriver {
                 continue;
             };
             let mut nodes = parse_cdp_ax_tree(&payload);
-            self.register_iframe_nodes(&target_id, Some(&session_id), &mut nodes)
+            self.register_iframe_nodes(&target_id, Some(&session_id), &mut nodes, observed)
                 .await;
             merged_trees.push((label, nodes));
         }
@@ -3893,6 +3907,7 @@ impl BrowserDriver for ChromiumCdpDriver {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let mut observed_documents = HashMap::new();
 
         let (url, title, raw_nodes) = match (scoped_selector, req.include_iframes) {
             (Some(selector), false) => {
@@ -3906,7 +3921,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let nodes = self
                     .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
                     .await?;
-                self.remember_type_document(&ax_payload, &nodes).await;
+                Self::remember_type_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
             (None, false) => {
@@ -3916,7 +3931,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let ax_payload = ax_res?;
                 let nodes = parse_cdp_ax_tree(&ax_payload);
-                self.remember_type_document(&ax_payload, &nodes).await;
+                Self::remember_type_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
             (Some(selector), true) => {
@@ -3931,7 +3946,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 let (main_nodes, scoped_frame_ids) = self
                     .capture_scoped_ax_nodes_and_frame_ids(selector, &object_id, &ax_payload)
                     .await?;
-                self.remember_type_document(&ax_payload, &main_nodes).await;
+                Self::remember_type_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -3939,6 +3954,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                         frame_tree_res,
                         Some(&scoped_frame_ids),
                         req.include_text,
+                        &mut observed_documents,
                     )
                     .await;
                 (url, title, merged)
@@ -3951,7 +3967,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let ax_payload = ax_res?;
                 let main_nodes = parse_cdp_ax_tree(&ax_payload);
-                self.remember_type_document(&ax_payload, &main_nodes).await;
+                Self::remember_type_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
                         main_nodes,
@@ -3959,17 +3975,17 @@ impl BrowserDriver for ChromiumCdpDriver {
                         frame_tree_res,
                         None,
                         req.include_text,
+                        &mut observed_documents,
                     )
                     .await;
                 (url, title, merged)
             }
         };
 
-        let response = self
-            .snapshots
-            .lock()
-            .await
-            .capture(hand_id, &url, &title, &raw_nodes, req);
+        let mut snapshots = self.snapshots.lock().await;
+        let response = snapshots.capture(hand_id, &url, &title, &raw_nodes, req);
+        self.update_type_documents(&snapshots, observed_documents)
+            .await;
         Ok(response)
     }
 
@@ -7044,6 +7060,75 @@ mod tests {
         assert!(st.key_events[7].get("text").is_none());
         drop(st);
 
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn type_document_cache_tracks_active_handles_across_partial_and_full_captures() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(state).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let hand = HandId::new("h1");
+        let field = |id, label: &str| RawAxNode {
+            role: "textbox".to_owned(),
+            name: label.to_owned(),
+            value: None,
+            focusable: true,
+            hidden: false,
+            ignored: false,
+            backend_dom_node_id: Some(id),
+            bounds: None,
+        };
+        let mut snapshots = driver.snapshots.lock().await;
+        snapshots.capture(
+            &hand,
+            "about:blank",
+            "",
+            &[field(1, "First")],
+            &SnapshotRequest::default(),
+        );
+        driver
+            .update_type_documents(&snapshots, [(1, 100), (99, 100)])
+            .await;
+        assert_eq!(
+            *driver.type_documents.lock().await,
+            HashMap::from([(1, 100)])
+        );
+
+        snapshots.capture(
+            &hand,
+            "about:blank",
+            "",
+            &[field(2, "Second"), field(3, "Truncated")],
+            &SnapshotRequest {
+                max_nodes: Some(1),
+                ..SnapshotRequest::default()
+            },
+        );
+        driver
+            .update_type_documents(&snapshots, [(2, 100), (3, 100)])
+            .await;
+        assert_eq!(
+            *driver.type_documents.lock().await,
+            HashMap::from([(1, 100), (2, 100)])
+        );
+
+        for id in 3..20 {
+            snapshots.capture(
+                &hand,
+                "about:blank",
+                "",
+                &[field(id, "Replacement")],
+                &SnapshotRequest::default(),
+            );
+            driver.update_type_documents(&snapshots, [(id, 100)]).await;
+            assert_eq!(
+                *driver.type_documents.lock().await,
+                HashMap::from([(id, 100)])
+            );
+        }
+        drop(snapshots);
         driver.close().await.unwrap();
         server.abort();
     }

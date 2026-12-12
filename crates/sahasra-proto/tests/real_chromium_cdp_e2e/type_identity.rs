@@ -122,6 +122,19 @@ async fn type_heals_only_within_the_original_iframe_document() -> TestResult {
         document.querySelector('#decoy').setAttribute('aria-label', 'Selected editor');
         iframeSibling.contentDocument.querySelector('#editor').setAttribute('aria-label', 'Selected editor');
     ").await?;
+    for request in [
+        SnapshotRequest {
+            selector: Some("#other-form".to_owned()),
+            ..SnapshotRequest::default()
+        },
+        SnapshotRequest {
+            max_nodes: Some(1),
+            ..SnapshotRequest::default()
+        },
+    ] {
+        let partial = fixture.driver.snapshot(&fixture.hand, &request).await?;
+        assert!(partial.nodes.iter().all(|node| node.handle != handle));
+    }
     assert_eq!(fixture.type_on(&handle, "healed", false).await?.applied, 1);
     assert_eq!(
         fixture

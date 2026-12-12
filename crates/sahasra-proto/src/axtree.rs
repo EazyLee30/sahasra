@@ -461,6 +461,15 @@ impl SnapshotEngine {
         }
     }
 
+    /// Backend nodes still referenced by active handles, including handles retained by a partial capture.
+    pub(crate) fn active_backend_node_ids(&self) -> HashSet<i64> {
+        self.hands
+            .values()
+            .flat_map(|state| state.active_handles.values())
+            .filter_map(|entry| entry.backend_dom_node_id)
+            .collect()
+    }
+
     /// Resolves a short handle (`@h1:e3`) against its owning hand's active registry.
     ///
     /// Returns [`SahasraError::ProtocolError`] containing [`STALE_ELEMENT_REF_CODE`]
