@@ -15,6 +15,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { arch, cpus, platform, release, tmpdir, totalmem } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
+import { checkB5Page, comparisonProgress } from './progress.ts';
 import { startFixtureServer } from '../fixtures/server.ts';
 import { B5_STATIC_FILTERED_SPA_PATH } from '../fixtures/pages.ts';
 import {
@@ -1851,16 +1852,18 @@ async function measureB5Sahasra(
     };
     const verifyLive = async (expectedUrls: readonly string[]) => {
       for (const [index, url] of expectedUrls.entries()) {
-        const handId = ids[index];
-        const snapshot = parseJsonObject(extractToolText(await mcp.callTool('hand_snapshot', {
-          hand_id: handId, include_text: true,
-        })));
-        if (snapshot.hand_id !== handId || snapshot.url !== url) {
-          throw new Error(`Unexpected B5 snapshot identity for ${handId} at ${url}`);
-        }
-        const text = extractSahasraSnapshotText(snapshot);
-        if (storage) storage.observe(text, url);
-        else verifyB5Fixture(text, url);
+        await checkB5Page(`Sahasra ${engine}`, index, expectedUrls.length, async () => {
+          const handId = ids[index];
+          const snapshot = parseJsonObject(extractToolText(await mcp.callTool('hand_snapshot', {
+            hand_id: handId, include_text: true,
+          })));
+          if (snapshot.hand_id !== handId || snapshot.url !== url) {
+            throw new Error(`Unexpected B5 snapshot identity for ${handId} at ${url}`);
+          }
+          const text = extractSahasraSnapshotText(snapshot);
+          if (storage) storage.observe(text, url);
+          else verifyB5Fixture(text, url);
+        });
       }
       return verifyB5Hands(await list(), ids, expectedUrls);
     };
@@ -1917,7 +1920,7 @@ async function measureB5Sahasra(
   }
 }
 
-async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): Promise<B5Row[]> {
+export async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): Promise<B5Row[]> {
   const rows: B5Row[] = [];
   const fixtures = [
     `${baseUrl}/stress`,
@@ -1966,10 +1969,12 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
       const canNavigateNewTab = !!b5ToolProperty(tabsTool, 'url');
       const verifyTabs = async (urls: readonly string[]) => {
         const pages = matchB5Pages(playwrightB5Pages(await mcp.callTool('browser_tabs', { action: 'list' })), urls);
-        for (const page of pages) {
-          await mcp.callTool('browser_tabs', { action: 'select', index: page.id });
-          const snapshot = await mcp.callTool('browser_snapshot', {});
-          storage.observe(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
+        for (const [index, page] of pages.entries()) {
+          await checkB5Page('Playwright MCP', index, pages.length, async () => {
+            await mcp.callTool('browser_tabs', { action: 'select', index: page.id });
+            const snapshot = await mcp.callTool('browser_snapshot', {});
+            storage.observe(resolvePlaywrightSnapshotText(extractToolText(snapshot), tmp), page.url);
+          });
         }
         return pages;
       };
@@ -2030,9 +2035,11 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
       });
       const verifyPages = async (urls: readonly string[]) => {
         const pages = matchB5Pages(devtoolsB5Pages(await mcp.callTool('list_pages', {})), urls);
-        for (const page of pages) {
-          const snapshot = await mcp.callTool('take_snapshot', { pageId: page.id });
-          storage.observe(extractToolText(snapshot), page.url);
+        for (const [index, page] of pages.entries()) {
+          await checkB5Page('Chrome DevTools MCP', index, pages.length, async () => {
+            const snapshot = await mcp.callTool('take_snapshot', { pageId: page.id });
+            storage.observe(extractToolText(snapshot), page.url);
+          });
         }
         return pages;
       };
@@ -2077,7 +2084,7 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
     const prefix = `h2h_b5_${Date.now()}`;
     const sessions = fiveUrls.map((_, idx) => `${prefix}_${idx + 1}`);
     const openSession = (i: number) => runAgentBrowser(bins.agentBrowser!, sessions[i]!, ['open', fiveUrls[i]!]);
-    const verifySession = async (i: number) => {
+    const verifySession = (i: number, total: number) => checkB5Page('agent-browser', i, total, async () => {
       const session = sessions[i]!;
       const url = fiveUrls[i]!;
       const currentUrl = await runAgentBrowser(bins.agentBrowser!, session, ['get', 'url']);
@@ -2086,18 +2093,18 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
       storage.observe(snap.stdout, url);
       const info = await runAgentBrowser(bins.agentBrowser!, session, ['session', 'info', '--json']);
       return sessionPid(info.stdout, session);
-    };
+    });
     try {
       await openSession(0);
       await Bun.sleep(600);
-      const mem1 = measureProcessTreeRssMb([await verifySession(0)]);
+      const mem1 = measureProcessTreeRssMb([await verifySession(0, 1)]);
 
       for (let i = 1; i < fiveUrls.length; i += 1) {
         await openSession(i);
       }
       await Bun.sleep(800);
       const roots: number[] = [];
-      for (const i of sessions.keys()) roots.push(await verifySession(i));
+      for (const i of sessions.keys()) roots.push(await verifySession(i, sessions.length));
       const mem5 = measureProcessTreeRssMb(roots);
 
       rows.push({
@@ -2304,30 +2311,17 @@ async function main(): Promise<void> {
   try {
     if ([...cfg.suites].some(suite => suite !== 'B1')) viewport = await verifyViewports(bins, server.url);
     const metadata = collectMetadata(repoRoot, bins, cfg);
-    const b1SchemaTax = cfg.suites.has('B1')
-      ? (process.stderr.write('[h2h] Running B1: MCP Tool-Schema Context Tax...\n'),
-        await runB1SchemaTax(bins, cfg.exact))
-      : [];
-
-    const b2ColdStart = cfg.suites.has('B2')
-      ? (process.stderr.write('[h2h] Running B2: Cold Start + First Readable Snapshot...\n'),
-        await runTimedBlocks(cfg, () => runB2ColdStart(bins, server.url, cfg)))
-      : [];
-
-    const b3SnapshotTokens = cfg.suites.has('B3')
-      ? (process.stderr.write('[h2h] Running B3: Snapshot Payload & Token Efficiency...\n'),
-        await runB3SnapshotTokens(bins, server.url, cfg.exact))
-      : [];
-
-    const b4InteractionLatency = cfg.suites.has('B4')
-      ? (process.stderr.write('[h2h] Running B4: Multi-Step Interaction E2E Latency...\n'),
-        await runTimedBlocks(cfg, () => runB4InteractionLatency(bins, server.url, cfg)))
-      : [];
-
-    const b5MemoryFootprint = cfg.suites.has('B5')
-      ? (process.stderr.write('[h2h] Running B5: Real OS Process-Tree RSS Memory...\n'),
-        await runB5MemoryFootprint(bins, server.url))
-      : [];
+    const run = comparisonProgress(metadata, cfg.outputPrefix);
+    const b1SchemaTax = await run('B1', 'MCP Tool-Schema Context Tax',
+      () => runB1SchemaTax(bins, cfg.exact));
+    const b2ColdStart = await run('B2', 'Cold Start + First Readable Snapshot',
+      () => runTimedBlocks(cfg, () => runB2ColdStart(bins, server.url, cfg)));
+    const b3SnapshotTokens = await run('B3', 'Snapshot Payload & Token Efficiency',
+      () => runB3SnapshotTokens(bins, server.url, cfg.exact));
+    const b4InteractionLatency = await run('B4', 'Multi-Step Interaction E2E Latency',
+      () => runTimedBlocks(cfg, () => runB4InteractionLatency(bins, server.url, cfg)));
+    const b5MemoryFootprint = await run('B5', 'Real OS Process-Tree RSS Memory',
+      () => runB5MemoryFootprint(bins, server.url));
 
     const report: HeadToHeadReport = {
       schemaVersion: '1.1.0',

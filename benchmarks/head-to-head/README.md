@@ -17,6 +17,12 @@ Exact counts require `python3` with `tiktoken` and the `o200k_base` encoding ava
 
 Use `--suites B1,B3` to select suites. Without an output prefix the runner prints Markdown. Executables are resolved before the timers start. Use `SAHASRA_BIN`, `SAHASRAD_BIN`, `SAHASRA_CHROMIUM_BIN`, `PLAYWRIGHT_MCP_BIN`, `CHROME_DEVTOOLS_MCP_BIN`, `AGENT_BROWSER_BIN` and `CUA_DRIVER_BIN` to pin paths. Discovery can find an optimized local build, PATH executables or cached npm tools. Check the versions in each report.
 
+## Interrupted comparisons
+
+With `--output PATH`, a suite error returns a nonzero exit code and writes a diagnostic to a new `PATH.incomplete-*/partial.json` directory. Only fully completed suites are in `completed`. The diagnostic names the failed suite and, for a B5 page check, the adapter and page position. For example, page 1 of 1 means verification before the first RSS reading. Page 1 of 5 checks the same page again with four others open.
+
+The runner leaves any prior successful `PATH.json` and `PATH.md` untouched on a suite error. Check the exit code and the run timestamp before reading them. Errors before measurement, a killed process or an unwritable destination can leave no diagnostic. Use a fresh output prefix for a retry.
+
 ## How to read the results
 
 | Suite | What the runner measures |
