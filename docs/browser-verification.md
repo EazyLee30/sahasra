@@ -52,4 +52,4 @@ bun run benchmarks/run-local.ts --gate BG-08 --warmup 1 --rounds 7 \
   --format both --output "$results/bg08"
 ```
 
-The [comparison guide](../benchmarks/head-to-head/README.md) describes the required competitor binaries, workload and measurement limits. [Published 1.3.4 timings and memory samples](../benchmarks/results/v1.3.4/README.md) use release binaries. The 14 action cases above measure correctness only.
+The [candidate results](../benchmarks/results/browser-candidate/README.md) compare four tools on a Mac and include six pairs of runs against the installed release. The [comparison guide](../benchmarks/head-to-head/README.md) describes the required competitor binaries, workload and measurement limits. [Published 1.3.4 timings and memory samples](../benchmarks/results/v1.3.4/README.md) use release binaries. The 14 action cases above measure correctness only.

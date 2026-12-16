@@ -47,6 +47,7 @@ A preflight reads the CSS viewport from each renderer. The headless outer window
 
 ## Published runs
 
+- [Browser candidate on Apple M5](../results/browser-candidate/README.md) compares four tools and retains the interrupted and repeated runs from six installed-versus-candidate pairs.
 - [Browser integration on Apple M5](../results/browser-integration/README.md) includes 14 observed action outcomes per tool, timed samples, live page inventories and the local performance gates.
 
 - [Sahasra 1.3.4 on Apple M5](../results/v1.3.4/README.md) includes measured viewports, checked page changes, exact text counts and repeat timing under varying host load.
