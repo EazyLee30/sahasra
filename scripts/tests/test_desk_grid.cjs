@@ -46,16 +46,125 @@ async function stop(child) {
   try { child.kill('SIGTERM'); await done; } finally { clearTimeout(timeout); }
 }
 
+async function verifyPointerBounds(page, clicks, drags) {
+  const sent = [];
+  page.on('request', request => {
+    if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/input')) {
+      sent.push(request.postDataJSON());
+    }
+  });
+  await page.locator('article').filter({ hasText: 'tile-0' })
+    .getByRole('button', { name: 'Takeover', exact: true }).click();
+  // Force horizontal blank bars independently of host window decorations.
+  await page.addStyleTag({ content:
+    '.screencast-viewport {width:610px!important;height:250px!important;flex:none!important;}' });
+  await page.waitForFunction(() => {
+    const img = document.querySelector('img.screencast-frame-img');
+    return img?.complete && img.naturalWidth > 0;
+  });
+  const { x, y, left, top } = await page.locator('img.screencast-frame-img').evaluate(img => {
+    const rect = img.getBoundingClientRect();
+    const width = rect.height * img.naturalWidth / img.naturalHeight;
+    if (rect.width - width < 40) throw Error('Fixture needs visible side bars');
+    return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2,
+      left: rect.left, top: rect.top };
+  });
+
+  await page.mouse.click(left + 4, y);
+  await page.mouse.wheel(0, 50);
+  await delay(250);
+  assert.deepEqual(sent, [], 'Input reached the page through the side bar');
+
+  await page.mouse.click(x, y);
+  await waitFor(() => clicks.length === 1 && sent.some(e => e.event === 'up'),
+    'Center button did not receive a trusted click');
+  assert.deepEqual(clicks, [0]);
+  const buttons = () => sent.filter(e => e.event === 'down' || e.event === 'up');
+  assert.deepEqual(buttons().map(e => e.event), ['down', 'up']);
+
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  await page.mouse.move(left - 25, top + 2, { steps: 4 });
+  await page.mouse.up();
+  await waitFor(() => buttons().length === 4, 'Pointer stayed pressed after leaving the stage');
+  assert.deepEqual(buttons().slice(-2).map(e => e.event), ['down', 'up']);
+  assert(buttons()[3].x > buttons()[2].x * 1.9, 'Mouseup should clear the button away from the image');
+  await page.mouse.click(x, y);
+  await waitFor(() => clicks.length >= 2, 'Next click did not reach the page');
+  await delay(150);
+  assert.deepEqual(clicks, [0, 0], 'Unexpected click while releasing outside the stage');
+  assert.deepEqual(buttons().map(e => e.event), ['down', 'up', 'down', 'up', 'down', 'up']);
+  console.log('PASS takeover bars, trusted center click, off-stage release and subsequent click');
+
+  // Starting over text selected in Desk previously cancelled remote drags.
+  await page.mouse.move(x + 105, y);
+  await page.mouse.down();
+  await waitFor(() => drags.includes('start/0'), 'Missing remote pointerdown');
+  await page.mouse.move(x + 58, y + 10);
+  await waitFor(() => drags.includes('move/0'), 'Missing trusted movement with left button held');
+  await page.mouse.move(x - 26, y + 45);
+  await page.mouse.up();
+  await waitFor(() => drags.includes('end/0'), 'Missing remote drag release');
+  assert.deepEqual(buttons().slice(-2).map(e => e.event), ['down', 'up']);
+  assert.deepEqual(clicks, [0, 0]);
+  console.log('PASS trusted held-button movement and remote pointer release');
+
+  for (const interrupt of ['blur', 'pointercancel']) {
+    const before = buttons().length;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await waitFor(() => buttons().length === before + 1, 'Missing press before ' + interrupt);
+    await page.evaluate(name => window.dispatchEvent(new Event(name)), interrupt);
+    await waitFor(() => buttons().length === before + 2, 'Missing release after ' + interrupt);
+    await page.mouse.up();
+    await delay(150);
+    assert.equal(buttons().length, before + 2);
+    assert.equal(buttons().at(-1).event, 'up');
+    assert(buttons().at(-1).x > buttons()[0].x * 1.9);
+    assert.deepEqual(clicks, [0, 0]);
+  }
+  console.log('PASS focus loss and pointer cancellation each release exactly once');
+}
+
 async function run() {
+  const clicks = [], drags = [];
   const home = mkdtempSync('/tmp/desk-grid-');
   const server = http.createServer((req, res) => {
+    if (req.url.startsWith('/drag/')) {
+      drags.push(req.url.slice('/drag/'.length));
+      res.writeHead(204).end();
+      return;
+    }
+    if (req.url.startsWith('/click/')) {
+      clicks.push(Number(req.url.slice('/click/'.length)));
+      res.writeHead(204).end();
+      return;
+    }
     const index = Number(req.url.slice(1));
     if (!colors[index]) { res.writeHead(404).end(); return; }
     res.writeHead(200, { 'Content-Type': 'text/html', 'Cache-Control': 'no-store' });
     res.end(`<!doctype html><title>Tile ${index}</title>
       <style>body { background:rgb(${colors[index].join(',')}); color:white; font: bold 70px sans-serif }</style>
       Tile ${index} <output id="counter">0</output>
-      <script>setInterval(() => { counter.textContent = Number(counter.textContent) + 1 }, 250)</script>`);
+      <button aria-label="Fixture click" style="position:fixed;left:45%;top:45%;width:10%;height:10%;border:0;background:transparent"
+        onclick="if (event.isTrusted) fetch('/click/${index}', {cache:'no-store'})"></button>
+      <script>
+        setInterval(() => { counter.textContent = Number(counter.textContent) + 1 }, 250);
+        let dragging = false;
+        const record = kind => fetch('/drag/' + kind + '/${index}', { cache: 'no-store' });
+        window.addEventListener('pointerdown', e => {
+          dragging = e.isTrusted && e.buttons === 1 && e.clientX > innerWidth * .68;
+          if (dragging) record('start');
+        });
+        window.addEventListener('pointermove', e => {
+          if (dragging && e.isTrusted && e.buttons === 1 && e.clientX < innerWidth * .67) record('move');
+        });
+        window.addEventListener('pointerup', e => {
+          if (dragging && e.isTrusted && e.buttons === 0 &&
+              e.clientX > innerWidth * .2 && e.clientX < innerWidth * .6) record('end');
+          dragging = false;
+        });
+      </script>`);
   });
   const env = Object.fromEntries(Object.entries(process.env).filter(
     ([key]) => !/^(SAHASRA_|VITE_|TAURI_)/.test(key)));
@@ -246,6 +355,10 @@ async function run() {
     assert.equal(sockets.size, 0);
     assert.deepEqual(errors, []);
     console.log('PASS interrupted inventory clears previews and reconnect requires explicit opt-in');
+    await verifyPointerBounds(page, clicks, drags);
+    await button('Keep Frozen').click();
+    await waitFor(() => sockets.size === 0, 'Takeover stream still connected after dismissal');
+    assert.deepEqual(errors, []);
   } catch (error) {
     console.error('Recent grid events', JSON.stringify(events));
     if (page && process.env.GRID_SCREENSHOT) {
