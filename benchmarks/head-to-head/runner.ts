@@ -1493,34 +1493,46 @@ async function runB3SnapshotTokens(bins: DiscoveredBinaries, baseUrl: string, ex
   return rows;
 }
 
-async function runB4InteractionLatency(
+async function b4Step<T>(label: string, fn: () => T | Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (cause) {
+    throw new Error(`B4 ${label} failed. ${String(cause)}`, { cause });
+  }
+}
+
+export async function runB4InteractionLatency(
   bins: DiscoveredBinaries,
   baseUrl: string,
-  cfg: CliConfig,
+  cfg: Pick<CliConfig, 'warmup' | 'rounds'>,
 ): Promise<B4Row[]> {
   const rows: B4Row[] = [];
   const spaUrl = `${baseUrl}/spa`;
 
   // 1-3. Sahasra Full: 1-RTT batch, 2-RTT batch+text-diff, 3-RTT act+act+text-diff
   if (bins.sahasraCli && bins.sahasraDaemon && bins.chromePath) {
-    const daemon = await SahasraTestDaemon.start(bins);
-    const mcp = daemon.spawnMcp();
+    const { daemon, mcp } = await b4Step('Sahasra Full setup', async () => {
+      const daemon = await SahasraTestDaemon.start(bins);
+      const mcp = daemon.spawnMcp();
+      return { daemon, mcp };
+    });
     try {
-      await mcp.initialize();
-      const created = parseJsonObject(
-        extractToolText(
-          await mcp.callTool('hand_create', {
-            name: 'b4-full',
-            engine: 'full',
-            url: spaUrl,
-          }),
-        ),
-      );
-      const handId = String(created.hand_id ?? '');
+      const handId = await b4Step('Sahasra Full setup', async () => {
+        await mcp.initialize();
+        const created = parseJsonObject(
+          extractToolText(
+            await mcp.callTool('hand_create', {
+              name: 'b4-full',
+              engine: 'full',
+              url: spaUrl,
+            }),
+          ),
+        );
+        return String(created.hand_id ?? '');
+      });
 
       // 1-RTT hand_batch(return_diff=true, include_text=true) — verifies Live events: 1 directly in 1 call!
-      const batch1Samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
+      const batch1Samples = await runMeasuredRounds('B4 Sahasra Full 1-RTT batch', cfg.warmup, cfg.rounds, async () => {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
         const snapText = extractSahasraSnapshotText(
           parseJsonObject(
@@ -1543,16 +1555,14 @@ async function runB4InteractionLatency(
           return_diff: true,
           include_text: true,
         });
-        const elapsed = round1(nowMs() - t0);
+        const elapsed = nowMs() - t0;
         const resText = extractToolText(res);
         if (res.isError) {
           throw new Error(`hand_batch failed: ${resText}`);
         }
         verifyMutation(resText);
-        if (i >= cfg.warmup) {
-          batch1Samples.push(elapsed);
-        }
-      }
+        return elapsed;
+      });
       rows.push({
         contender: 'Sahasra `full` (`hand_batch` 1-RTT + text diff)',
         flow: 'hand_batch([fill, click], return_diff=true, include_text=true)',
@@ -1565,8 +1575,7 @@ async function runB4InteractionLatency(
       });
 
       // 2-RTT hand_batch + hand_snapshot(mode=diff, include_text=true)
-      const batch2Samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
+      const batch2Samples = await runMeasuredRounds('B4 Sahasra Full 2-RTT batch', cfg.warmup, cfg.rounds, async () => {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
         const snapText = extractSahasraSnapshotText(
           parseJsonObject(
@@ -1594,12 +1603,10 @@ async function runB4InteractionLatency(
             include_text: true,
           }),
         );
-        const elapsed = round1(nowMs() - t0);
+        const elapsed = nowMs() - t0;
         verifyMutation(diffText);
-        if (i >= cfg.warmup) {
-          batch2Samples.push(elapsed);
-        }
-      }
+        return elapsed;
+      });
       rows.push({
         contender: 'Sahasra `full` (2-RTT batch + text diff)',
         flow: 'hand_batch([fill, click]) + hand_snapshot(diff, include_text)',
@@ -1612,8 +1619,7 @@ async function runB4InteractionLatency(
       });
 
       // 3-RTT hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)
-      const act3Samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
+      const act3Samples = await runMeasuredRounds('B4 Sahasra Full 3-RTT step-by-step', cfg.warmup, cfg.rounds, async () => {
         await mcp.callTool('hand_navigate', { hand_id: handId, url: spaUrl });
         const snapText = extractSahasraSnapshotText(
           parseJsonObject(
@@ -1645,12 +1651,10 @@ async function runB4InteractionLatency(
             include_text: true,
           }),
         );
-        const elapsed = round1(nowMs() - t0);
+        const elapsed = nowMs() - t0;
         verifyMutation(diffText);
-        if (i >= cfg.warmup) {
-          act3Samples.push(elapsed);
-        }
-      }
+        return elapsed;
+      });
       rows.push({
         contender: 'Sahasra `full` (3-RTT step-by-step)',
         flow: 'hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)',
@@ -1662,7 +1666,7 @@ async function runB4InteractionLatency(
         note: 'Unbatched sequential MCP calls for apples-to-apples multi-RTT comparison',
       });
 
-      await mcp.callTool('hand_close', { hand_id: handId });
+      await b4Step('Sahasra Full hand_close', () => mcp.callTool('hand_close', { hand_id: handId }));
     } finally {
       await mcp.close();
       await daemon.stop();
@@ -1671,25 +1675,27 @@ async function runB4InteractionLatency(
 
   // 4. Playwright MCP (2-RTT browser_type + browser_click)
   if (bins.playwrightMcp && bins.chromePath) {
-    const tmp = mkdtempSync(join(tmpdir(), 'pw-b4-'));
-    const mcp = McpStdioClient.spawn(
-      [
-        bins.playwrightMcp,
-        '--headless',
-        '--isolated',
-        '--executable-path',
-        bins.chromePath,
-        '--viewport-size',
-        viewport,
-        '--output-dir',
-        tmp,
-      ],
-      { cwd: tmp },
-    );
+    const { tmp, mcp } = await b4Step('Playwright MCP setup', async () => {
+      const tmp = mkdtempSync(join(tmpdir(), 'pw-b4-'));
+      const mcp = McpStdioClient.spawn(
+        [
+          bins.playwrightMcp!,
+          '--headless',
+          '--isolated',
+          '--executable-path',
+          bins.chromePath!,
+          '--viewport-size',
+          viewport,
+          '--output-dir',
+          tmp,
+        ],
+        { cwd: tmp },
+      );
+      return { tmp, mcp };
+    });
     try {
-      await mcp.initialize();
-      const samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
+      await b4Step('Playwright MCP setup', () => mcp.initialize());
+      const samples = await runMeasuredRounds('B4 Playwright MCP', cfg.warmup, cfg.rounds, async () => {
         await mcp.callTool('browser_navigate', { url: spaUrl });
         const snap = resolvePlaywrightSnapshotText(
           extractToolText(await mcp.callTool('browser_snapshot', {})),
@@ -1703,13 +1709,11 @@ async function runB4InteractionLatency(
         await mcp.callTool('browser_type', { target: searchRef, text: 'eco' });
         const clickRes = await mcp.callTool('browser_click', { target: btnRef });
         const postSnap = resolvePlaywrightSnapshotText(extractToolText(clickRes), tmp);
-        const elapsed = round1(nowMs() - t0);
+        const elapsed = nowMs() - t0;
         verifyMutation(postSnap);
-        if (i >= cfg.warmup) {
-          samples.push(elapsed);
-        }
-      }
-      await mcp.callTool('browser_close', {});
+        return elapsed;
+      });
+      await b4Step('Playwright MCP browser_close', () => mcp.callTool('browser_close', {}));
       rows.push({
         contender: 'Playwright MCP (`@playwright/mcp`)',
         flow: 'browser_type + browser_click (auto snapshot)',
@@ -1728,21 +1732,24 @@ async function runB4InteractionLatency(
 
   // 5. Chrome DevTools MCP (2-RTT fill + click(includeSnapshot=true))
   if (bins.chromeDevtoolsMcp && bins.chromePath) {
-    const mcp = McpStdioClient.spawn([
-      bins.chromeDevtoolsMcp,
-      '--headless',
-      '--isolated',
-      '--executablePath',
-      bins.chromePath,
-      '--viewport',
-      viewport,
-    ]);
+    const mcp = await b4Step('Chrome DevTools MCP setup', async () => {
+      return McpStdioClient.spawn([
+        bins.chromeDevtoolsMcp!,
+        '--headless',
+        '--isolated',
+        '--executablePath',
+        bins.chromePath!,
+        '--viewport',
+        viewport,
+      ]);
+    });
     try {
-      await mcp.initialize();
-      const pg = await mcp.callTool('new_page', { url: spaUrl });
-      const pageId = parseChromeDevtoolsPageId(extractToolText(pg));
-      const samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
+      const pageId = await b4Step('Chrome DevTools MCP setup', async () => {
+        await mcp.initialize();
+        const pg = await mcp.callTool('new_page', { url: spaUrl });
+        return parseChromeDevtoolsPageId(extractToolText(pg));
+      });
+      const samples = await runMeasuredRounds('B4 Chrome DevTools MCP', cfg.warmup, cfg.rounds, async (i) => {
         if (i > 0) {
           await mcp.callTool('navigate_page', { pageId, url: spaUrl });
         }
@@ -1756,12 +1763,10 @@ async function runB4InteractionLatency(
         const clickText = extractToolText(
           await mcp.callTool('click', { pageId, uid: btnUid, includeSnapshot: true }),
         );
-        const elapsed = round1(nowMs() - t0);
+        const elapsed = nowMs() - t0;
         verifyMutation(clickText);
-        if (i >= cfg.warmup) {
-          samples.push(elapsed);
-        }
-      }
+        return elapsed;
+      });
       rows.push({
         contender: 'Chrome DevTools MCP (`chrome-devtools-mcp`)',
         flow: 'fill + click(includeSnapshot=true)',
@@ -1778,27 +1783,25 @@ async function runB4InteractionLatency(
   }
 
   // 6. Vercel agent-browser (3 CLI calls: fill + click + snapshot -c --delta)
-  if (bins.agentBrowser) {
+  const agentBrowser = bins.agentBrowser;
+  if (agentBrowser) {
     const sess = `h2h_b4_${Date.now()}`;
     try {
-      const samples: number[] = [];
-      for (let i = 0; i < cfg.warmup + cfg.rounds; i += 1) {
-        await runAgentBrowser(bins.agentBrowser, sess, ['open', spaUrl]);
-        const base = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
+      const samples = await runMeasuredRounds('B4 agent-browser', cfg.warmup, cfg.rounds, async () => {
+        await runAgentBrowser(agentBrowser, sess, ['open', spaUrl]);
+        const base = await runAgentBrowser(agentBrowser, sess, ['snapshot', '-c', '--delta']);
         verifyInitial(base.stdout);
         const searchRef = /searchbox "Filter hands" \[ref=([^\]]+)\]/.exec(base.stdout)?.[1] ?? '';
         const btnRef = /button "Increment Counter" \[ref=([^\]]+)\]/.exec(base.stdout)?.[1] ?? '';
 
         const t0 = nowMs();
-        await runAgentBrowser(bins.agentBrowser, sess, ['fill', `@${searchRef}`, 'eco']);
-        await runAgentBrowser(bins.agentBrowser, sess, ['click', `@${btnRef}`]);
-        const delta = await runAgentBrowser(bins.agentBrowser, sess, ['snapshot', '-c', '--delta']);
-        const elapsed = round1(nowMs() - t0);
+        await runAgentBrowser(agentBrowser, sess, ['fill', `@${searchRef}`, 'eco']);
+        await runAgentBrowser(agentBrowser, sess, ['click', `@${btnRef}`]);
+        const delta = await runAgentBrowser(agentBrowser, sess, ['snapshot', '-c', '--delta']);
+        const elapsed = nowMs() - t0;
         verifyMutation(delta.stdout);
-        if (i >= cfg.warmup) {
-          samples.push(elapsed);
-        }
-      }
+        return elapsed;
+      });
       rows.push({
         contender: 'Vercel `agent-browser`',
         flow: 'CLI fill + CLI click + CLI snapshot -c --delta',
@@ -1810,7 +1813,7 @@ async function runB4InteractionLatency(
         note: 'Includes 3 native CLI process spawns communicating with the warm session daemon',
       });
     } finally {
-      await runAgentBrowser(bins.agentBrowser, sess, ['close']);
+      await runAgentBrowser(agentBrowser, sess, ['close']);
     }
   }
 

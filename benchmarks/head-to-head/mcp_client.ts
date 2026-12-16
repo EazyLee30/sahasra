@@ -28,6 +28,7 @@ export interface McpToolCallResult {
 }
 
 interface PendingRequest {
+  operation: string;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
@@ -122,12 +123,11 @@ export class McpStdioClient {
     } catch {
       // Ignore stream close errors during teardown.
     } finally {
-      const err = new Error(
-        `MCP server process (pid=${this.proc.pid}) closed stdout prematurely. stderr=${this.stderrText().slice(-400)}`,
-      );
       for (const req of this.pending.values()) {
         clearTimeout(req.timer);
-        req.reject(err);
+        req.reject(new Error(
+          `MCP server process (pid=${this.proc.pid}) closed stdout prematurely while awaiting ${req.operation}.`,
+        ));
       }
       this.pending.clear();
     }
@@ -178,21 +178,22 @@ export class McpStdioClient {
       params: params ?? {},
     });
 
+    const tool = method === 'tools/call' && typeof params?.name === 'string'
+      ? ` (${params.name})` : '';
+    const operation = `MCP request "${method}"${tool}`;
     return new Promise<T>((res, rej) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        // Identify the stalled operation without dumping URL or input arguments.
-        const tool = method === 'tools/call' && typeof params?.name === 'string'
-          ? ` (${params.name})` : '';
         const diagnostic = method === 'tools/call' ? '' : ` stderr=${this.stderrText().slice(-400)}`;
         rej(
           new Error(
-            `MCP request "${method}"${tool} timed out after ${timeoutMs}ms.${diagnostic}`,
+            `${operation} timed out after ${timeoutMs}ms.${diagnostic}`,
           ),
         );
       }, timeoutMs);
 
       this.pending.set(id, {
+        operation,
         resolve: (val) => res(val as T),
         reject: rej,
         timer,
