@@ -1,10 +1,11 @@
 //! Share one process-tree measurement across the live Hands on that host.
 //! OS sampling can outlast a browser migration, hibernation or pool resize.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use sahasra_core::{HandId, HandSummary, SahasraResult};
+use sahasra_core::{HandId, HandState, HandSummary, InteractionMode, SahasraError, SahasraResult};
+use sahasra_runtime::EvictionCandidate;
 
 use super::{LiveChromiumBackend, LiveHandMeta, active_hands_and_ram, distribute_shared_rss_mb};
 
@@ -25,6 +26,68 @@ fn record_member(hosts: &mut HostMembers, meta: &LiveHandMeta, only_pid: Option<
             .entry(pid)
             .or_default()
             .push((meta.summary.hand_id.clone(), meta.runtime_id));
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Admission,
+    Governor,
+}
+
+#[derive(Default)]
+pub(super) struct Usage {
+    pub(super) active: usize,
+    pub(super) used_mb: u64,
+    pub(super) hibernated: usize,
+    pub(super) candidates: Vec<EvictionCandidate>,
+    eligible: BTreeMap<HandId, (u64, chrono::DateTime<chrono::Utc>)>,
+}
+
+fn in_takeover(meta: &LiveHandMeta) -> bool {
+    meta.summary.interaction_mode == InteractionMode::Takeover
+        || meta.takeover_token.is_some()
+        || (meta.summary.state == HandState::Paused && meta.agent_queue_frozen)
+}
+
+impl Usage {
+    const fn totals(&self) -> (usize, u64) {
+        (self.active, self.used_mb)
+    }
+
+    /// Recheck under the Hand's operation lock. An earlier selection is stale
+    /// after waking, migrating, human takeover, or intervening page activity.
+    pub(super) fn can_still_evict(&self, meta: &LiveHandMeta) -> bool {
+        !in_takeover(meta)
+            && matches!(meta.summary.state, HandState::Running | HandState::Paused)
+            && self.eligible.get(&meta.summary.hand_id)
+                == Some(&(meta.runtime_id, meta.summary.updated_at))
+    }
+
+    fn include(&mut self, meta: &LiveHandMeta, collect_candidates: bool) {
+        let summary = &meta.summary;
+        if summary.state.is_live() {
+            self.active += 1;
+            self.used_mb = self.used_mb.saturating_add(summary.rss_mb);
+        }
+        if collect_candidates {
+            self.hibernated += usize::from(summary.state == HandState::Hibernated);
+            let protected = in_takeover(meta);
+            if !protected && matches!(summary.state, HandState::Running | HandState::Paused) {
+                self.eligible.insert(
+                    summary.hand_id.clone(),
+                    (meta.runtime_id, summary.updated_at),
+                );
+            }
+            self.candidates.push(EvictionCandidate {
+                hand_id: summary.hand_id.clone(),
+                state: summary.state,
+                rss_mb: summary.rss_mb,
+                last_active_at: summary.updated_at,
+                pinned: false,
+                in_takeover: protected,
+            });
+        }
     }
 }
 
@@ -50,16 +113,57 @@ impl LiveChromiumBackend {
         Ok(summary)
     }
 
-    /// A single-Hand request restricts the OS probe to one PID, never to one
-    /// member of the PID. Metadata-only callers must not trigger a probe.
+    /// Informational reads can use cached values for a host in transition.
+    /// Never apply a lone Hand's PID measurement to just that Hand.
     pub(super) async fn refresh_entries_rss(&self, only_pid: Option<u32>) -> (usize, u64) {
-        // Older reads must not overwrite a newer reading for the same host.
-        // No store, runtime or Hand lock is held while waiting on OS tools.
         let _refresh = self.rss_refresh.lock().await;
         let before = self.rss_members(only_pid).await;
         let pids = before.keys().copied().collect::<Vec<_>>();
         let sampled = self.sample_rss_for_pids(&pids).await;
         self.apply_rss_sample(&before, &sampled).await
+    }
+
+    pub(super) async fn admission_usage(&self) -> SahasraResult<(usize, u64)> {
+        let snapshot = self.decision_snapshot(Decision::Admission).await?;
+        Ok(snapshot.totals())
+    }
+
+    pub(super) async fn collect_governor_snapshot(&self) -> SahasraResult<Usage> {
+        self.decision_snapshot(Decision::Governor).await
+    }
+
+    async fn decision_snapshot(&self, decision: Decision) -> SahasraResult<Usage> {
+        self.decision_snapshot_with(decision, |pids| async move {
+            self.sample_rss_for_pids(&pids).await
+        })
+        .await
+    }
+
+    async fn decision_snapshot_with<F, Fut>(
+        &self,
+        decision: Decision,
+        mut sample: F,
+    ) -> SahasraResult<Usage>
+    where
+        F: FnMut(Vec<u32>) -> Fut,
+        Fut: Future<Output = HashMap<u32, u64>>,
+    {
+        // Order refreshes without blocking lifecycle changes on an OS probe.
+        let _refresh = self.rss_refresh.lock().await;
+        let mut pending = BTreeSet::new();
+        for _ in 0..3 {
+            let before = self.rss_members(None).await;
+            let sampled = sample(before.keys().copied().collect()).await;
+            let usage = self
+                .publish_usage(&before, &sampled, Some(decision), &mut pending)
+                .await;
+            if pending.is_empty() {
+                return Ok(usage);
+            }
+        }
+        Err(SahasraError::ProtocolError(
+            "could not refresh memory for changing browser hosts, retry the request".to_owned(),
+        ))
     }
 
     async fn rss_members(&self, only_pid: Option<u32>) -> HostMembers {
@@ -76,11 +180,23 @@ impl LiveChromiumBackend {
         before: &HostMembers,
         sampled: &HashMap<u32, u64>,
     ) -> (usize, u64) {
-        let store = self.store.read().await;
         if sampled.is_empty() {
+            let store = self.store.read().await;
             return active_hands_and_ram(&store).await;
         }
+        self.publish_usage(before, sampled, None, &mut BTreeSet::new())
+            .await
+            .totals()
+    }
 
+    async fn publish_usage(
+        &self,
+        before: &HostMembers,
+        sampled: &HashMap<u32, u64>,
+        decision: Option<Decision>,
+        pending: &mut BTreeSet<u32>,
+    ) -> Usage {
+        let store = self.store.read().await;
         // Revalidate and publish the shares together, in the store's stable
         // Hand ID order. A concurrent create/close invalidates only its host.
         let mut current = HostMembers::new();
@@ -91,15 +207,24 @@ impl LiveChromiumBackend {
             locked.push(meta);
         }
 
+        if decision.is_some() {
+            // A previously invalidated host needs a fresh measurement even
+            // if the next attempt returns no data. Departed hosts cost zero.
+            pending.retain(|pid| {
+                current.contains_key(pid) && sampled.get(pid).is_none_or(|&v| v == 0)
+            });
+            for (pid, members) in &current {
+                if before.get(pid) != Some(members) {
+                    pending.insert(*pid);
+                }
+            }
+        }
         current.retain(|pid, members| before.get(pid) == Some(members));
         let mut slots = HashMap::new();
-        let mut active = 0;
-        let mut total = 0_u64;
+        let mut usage = Usage::default();
         for meta in &mut locked {
-            if !meta.summary.state.is_live() {
-                continue;
-            }
-            if let Some(pid) = meta.summary.pid
+            if meta.summary.state.is_live()
+                && let Some(pid) = meta.summary.pid
                 && let Some(&rss) = sampled.get(&pid)
                 && rss > 0
                 && let Some(members) = current.get(&pid)
@@ -108,10 +233,10 @@ impl LiveChromiumBackend {
                 meta.summary.rss_mb = distribute_shared_rss_mb(rss, members.len(), *slot);
                 *slot += 1;
             }
-            active += 1;
-            total = total.saturating_add(meta.summary.rss_mb);
+            // Candidates and their total must describe this same locked view.
+            usage.include(meta, decision == Some(Decision::Governor));
         }
-        (active, total)
+        usage
     }
 }
 
@@ -259,5 +384,154 @@ mod tests {
         }
         assert_eq!(backend.apply_rss_sample(&one, &sample).await, (0, 0));
         assert_eq!(a.meta.read().await.summary.rss_mb, 0);
+    }
+
+    #[tokio::test]
+    async fn admission_rechecks_a_pooled_host_when_another_hand_joins() -> TestResult {
+        let backend = LiveChromiumBackend::new(
+            GlobalConfig {
+                max_ram_mb: 512,
+                ..GlobalConfig::default()
+            },
+            "",
+        );
+        let first = add(&backend, "h1", 42).await;
+        let started = tokio::sync::Notify::new();
+        let joined = tokio::sync::Notify::new();
+        let mut probes = 0;
+        let measure = backend.decision_snapshot_with(Decision::Admission, |pids| {
+            let initial = probes == 0;
+            probes += 1;
+            let (started, joined) = (&started, &joined);
+            async move {
+                assert_eq!(pids, [42]);
+                if initial {
+                    started.notify_one();
+                    joined.notified().await;
+                }
+                HashMap::from([(42, if initial { 700 } else { 701 })])
+            }
+        });
+        let register = async {
+            started.notified().await;
+            let second = add(&backend, "h2", 42).await;
+            second.meta.write().await.summary.rss_mb = 80;
+            joined.notify_one();
+            second
+        };
+        let (usage, second) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(measure, register)
+        })
+        .await?;
+        let (count, mb) = usage?.totals();
+        assert_eq!(probes, 2);
+        assert_eq!((count, mb), (2, 701));
+        assert_eq!(first.meta.read().await.summary.rss_mb, 351);
+        assert_eq!(second.meta.read().await.summary.rss_mb, 350);
+        assert!(matches!(
+            backend.check_capacity_limits(count, mb, 160, true),
+            Err(SahasraError::RamBudgetExceeded {
+                used_mb: 701,
+                limit_mb: 512,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn governor_does_not_charge_a_replacement_for_a_departed_host() -> TestResult {
+        let backend = &LiveChromiumBackend::new(GlobalConfig::default(), "");
+        let old = add(backend, "h1", 42).await;
+        old.meta.write().await.summary.rss_mb = 4096;
+        let usage = backend
+            .decision_snapshot_with(Decision::Governor, |pids| async move {
+                if pids == [42] {
+                    backend.store.write().await.hands.clear();
+                    add(backend, "h2", 77).await;
+                    HashMap::from([(42, 4096)])
+                } else {
+                    assert_eq!(pids, [77]);
+                    HashMap::from([(77, 32)])
+                }
+            })
+            .await?;
+        assert_eq!(usage.totals(), (1, 32));
+        assert_eq!(usage.candidates.len(), 1);
+        assert_eq!(usage.candidates[0].hand_id, HandId::new("h2"));
+        assert_eq!(usage.candidates[0].rss_mb, 32);
+        // Another replacement after measurement must not enter this LRU set.
+        backend.store.write().await.hands.clear();
+        add(backend, "h3", 88).await;
+        let selected = sahasra_runtime::RamGovernor::select_lru_evictions(&usage.candidates, 1);
+        assert_eq!(selected, [HandId::new("h2")]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_human_takeover_invalidates_an_earlier_eviction_decision() -> TestResult {
+        let mut backend = LiveChromiumBackend::new(GlobalConfig::default(), "");
+        backend.probe_os_processes = false;
+        let entry = add(&backend, "h1", 42).await;
+        let decision = backend.collect_governor_snapshot().await?;
+        assert!(decision.can_still_evict(&*entry.meta.read().await));
+        let id = entry.hand_id.clone();
+        let _takeover = backend.apply_takeover_state(&entry).await?;
+        let result = backend
+            .hibernate_hand_inner(
+                id,
+                super::super::HibernateRequest { reason: None },
+                Some(&decision),
+            )
+            .await;
+        assert!(matches!(result, Err(SahasraError::TargetNotActionable(_))));
+        let meta = entry.meta.read().await;
+        assert_eq!(meta.summary.interaction_mode, InteractionMode::Takeover);
+        assert!(meta.takeover_token.is_some());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_eviction_ignores_recent_activity_and_reused_pids() -> TestResult {
+        let mut backend = LiveChromiumBackend::new(GlobalConfig::default(), "");
+        backend.probe_os_processes = false;
+        let entry = add(&backend, "h1", 42).await;
+        let decision = backend.collect_governor_snapshot().await?;
+        let mut meta = entry.meta.write().await;
+        let previous = meta.summary.updated_at;
+        meta.summary.updated_at += chrono::Duration::seconds(1);
+        assert!(!decision.can_still_evict(&meta));
+        meta.summary.updated_at = previous;
+        meta.runtime_id = next_runtime_id();
+        assert!(!decision.can_still_evict(&meta));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_lost_remeasurement_does_not_silently_restore_stale_admission_values() {
+        let backend = &LiveChromiumBackend::new(GlobalConfig::default(), "");
+        add(backend, "h1", 42).await;
+        let mut probes = 0;
+        let result = backend
+            .decision_snapshot_with(Decision::Admission, |_| {
+                probes += 1;
+                let initial = probes == 1;
+                async move {
+                    if initial {
+                        add(backend, "h2", 42).await;
+                        HashMap::from([(42, 4096)])
+                    } else {
+                        HashMap::new()
+                    }
+                }
+            })
+            .await;
+        assert_eq!(probes, 3);
+        assert!(matches!(result, Err(SahasraError::ProtocolError(_))));
+        // A stable cohort without a reading still uses its saved estimates.
+        let stable = backend
+            .decision_snapshot_with(Decision::Admission, |_| async { HashMap::new() })
+            .await;
+        assert_eq!(stable.map(|v| v.totals()).ok(), Some((2, 128)));
     }
 }

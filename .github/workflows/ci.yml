@@ -63,6 +63,8 @@ jobs:
           cargo build -p sahasra-cli -p sahasrad
           cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
           python3 crates/sahasrad/tests/browser_downloads_https.py target/debug/sahasra target/debug/sahasrad
+      - name: Check pooled memory shares and authenticated snapshot probes
+        run: python3 scripts/tests/test_pooled_usage.py --bin-dir target/debug
       - uses: oven-sh/setup-bun@v2
       - name: Verify browser action outcomes with the local build
         env:

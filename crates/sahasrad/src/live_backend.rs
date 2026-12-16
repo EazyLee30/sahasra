@@ -58,9 +58,9 @@ use sahasra_proto::{
 };
 use sahasra_runtime::{
     ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, DiscoverySource, EngineMatrixReport,
-    EvictionCandidate, ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher,
-    RamGovernor, SysinfoMemorySampler, TokioProcessLauncher, discover_chromium,
-    discover_eco_binary, discover_eco_binary_with,
+    ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher, RamGovernor,
+    SysinfoMemorySampler, TokioProcessLauncher, discover_chromium, discover_eco_binary,
+    discover_eco_binary_with,
 };
 use sahasra_swarm::{SemanticAction, SwarmSchedulerConfig};
 use sahasra_vault::{GENESIS_PREV_HASH, SessionCheckpoint, SignedAuditEntry, sign_audit_entry};
@@ -1887,7 +1887,7 @@ impl LiveChromiumBackend {
             &req_auth,
         )
         .await?;
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
+        let (active_hands, current_ram_mb) = self.admission_usage().await?;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -3857,7 +3857,7 @@ impl LiveChromiumBackend {
         }
 
         let estimated_ram_mb = estimated_ram_mb_for(engine_mode);
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
+        let (active_hands, current_ram_mb) = self.admission_usage().await?;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -4388,6 +4388,7 @@ impl LiveChromiumBackend {
         &self,
         hand_id: HandId,
         req: HibernateRequest,
+        governor: Option<&memory::Usage>,
     ) -> SahasraResult<HibernateResponse> {
         let req_auth = self.resolve_request_auth().await?;
         let auth = &req_auth.auth;
@@ -4406,6 +4407,13 @@ impl LiveChromiumBackend {
 
         let (previous_state, summary, storage) = {
             let _op_guard = entry.op_lock.lock().await;
+            if let Some(decision) = governor
+                && !decision.can_still_evict(&*entry.meta.read().await)
+            {
+                return Err(SahasraError::TargetNotActionable(
+                    "hand changed after the memory governor selected it".to_owned(),
+                ));
+            }
             self.hibernate_hand_locked(&entry, &hand_id, reason.as_deref())
                 .await?
         };
@@ -5333,7 +5341,7 @@ impl LiveChromiumBackend {
             .filter(|name| !name.is_empty())
             .unwrap_or(&cfg.default_enclave);
         req_auth.require_enclave(target_enclave)?;
-        let (_active_hands, current_ram_mb) = self.refresh_entries_rss(None).await;
+        let (_active_hands, current_ram_mb) = self.admission_usage().await?;
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
@@ -5879,48 +5887,18 @@ impl LiveChromiumBackend {
         })
     }
 
-    async fn collect_governor_snapshot(&self) -> (u64, usize, usize, Vec<EvictionCandidate>) {
-        let (active_hands, used_mb) = self.refresh_entries_rss(None).await;
-        let entries = self.snapshot_live_entries().await;
-
-        let mut hibernated_hands = 0usize;
-        let mut candidates = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let candidate = {
-                let meta = entry.meta.read().await;
-                if meta.summary.state == HandState::Hibernated {
-                    hibernated_hands += 1;
-                }
-                let in_takeover = meta.summary.interaction_mode == InteractionMode::Takeover
-                    || meta.takeover_token.is_some()
-                    || (meta.summary.state == HandState::Paused && meta.agent_queue_frozen);
-                EvictionCandidate {
-                    hand_id: meta.summary.hand_id.clone(),
-                    state: meta.summary.state,
-                    rss_mb: meta.summary.rss_mb,
-                    last_active_at: meta.summary.updated_at,
-                    pinned: false,
-                    in_takeover,
-                }
-            };
-            candidates.push(candidate);
-        }
-
-        (used_mb, active_hands, hibernated_hands, candidates)
-    }
-
     async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
         let _auth = self.auth_provider.authenticate(None).await?;
         let limit_mb = self.current_config_snapshot().max_ram_mb;
-        let (used_mb, active_hands, hibernated_hands, candidates) =
-            self.collect_governor_snapshot().await;
+        let snapshot = self.collect_governor_snapshot().await?;
+        let used_mb = snapshot.used_mb;
 
         let utilization_pct = compute_utilization_pct(used_mb, limit_mb);
         let overshoot_pct = compute_overshoot_pct(used_mb, limit_mb);
         let watermark = watermark_for_usage(used_mb, limit_mb);
         let recommended_evictions = if watermark == "critical" {
             let target_reclaim_mb = used_mb.saturating_sub(target_mb_below_warn(limit_mb));
-            RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb)
+            RamGovernor::select_lru_evictions(&snapshot.candidates, target_reclaim_mb)
                 .into_iter()
                 .map(|id| id.to_string())
                 .collect()
@@ -5934,8 +5912,8 @@ impl LiveChromiumBackend {
             limit_mb,
             utilization_pct,
             overshoot_pct,
-            active_hands,
-            hibernated_hands,
+            active_hands: snapshot.active,
+            hibernated_hands: snapshot.hibernated,
             recommended_evictions,
         })
     }
@@ -5949,8 +5927,8 @@ impl LiveChromiumBackend {
         let dry_run = req.dry_run.unwrap_or(false);
         let limit_mb = self.current_config_snapshot().max_ram_mb;
 
-        let (used_mb_before, _active_before, _hibernated_before, candidates) =
-            self.collect_governor_snapshot().await;
+        let snapshot = self.collect_governor_snapshot().await?;
+        let used_mb_before = snapshot.used_mb;
         let watermark_before = watermark_for_usage(used_mb_before, limit_mb);
 
         let target_reclaim_mb = if let Some(force_target) = req.force_target_mb {
@@ -5961,7 +5939,7 @@ impl LiveChromiumBackend {
             0
         };
 
-        let selected = RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb);
+        let selected = RamGovernor::select_lru_evictions(&snapshot.candidates, target_reclaim_mb);
 
         if dry_run {
             let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5987,6 +5965,7 @@ impl LiveChromiumBackend {
                     HibernateRequest {
                         reason: Some("ram governor lru auto-eviction".to_owned()),
                     },
+                    Some(&snapshot),
                 )
                 .await
             {
@@ -6560,7 +6539,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         req: HibernateRequest,
     ) -> BoxFuture<'_, SahasraResult<HibernateResponse>> {
         let hand_id = hand_id.clone();
-        Box::pin(self.hibernate_hand_inner(hand_id, req))
+        Box::pin(self.hibernate_hand_inner(hand_id, req, None))
     }
 
     fn migrate_hand(
