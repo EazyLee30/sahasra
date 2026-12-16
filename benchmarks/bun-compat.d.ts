@@ -141,6 +141,16 @@ interface Process {
 declare var process: Process;
 
 declare module 'bun:test' {
+  interface MethodSpy<R> {
+    mockReturnValue(value: R): this;
+    mockRestore(): void;
+  }
+
+  export function spyOn<T, K extends keyof T>(
+    object: T,
+    key: K,
+  ): T[K] extends (...args: never[]) => infer R ? MethodSpy<R> : never;
+
   export interface AsymmetricMatcher {
     asymmetricMatch?(other: unknown): boolean;
   }
