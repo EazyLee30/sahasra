@@ -843,6 +843,9 @@ pub struct LiveChromiumBackend {
     launcher: Arc<dyn ProcessLauncher>,
     memory_sampler: Arc<SysinfoMemorySampler>,
     rss_refresh: TokioMutex<()>,
+    // Order final capacity checks and publication across creates and wakes.
+    // Browser launch, restoration, OS sampling and cleanup stay outside.
+    launch_commit: TokioMutex<()>,
     probe_os_processes: bool,
     in_flight_creates: Arc<AtomicUsize>,
     next_takeover_seq: AtomicU64,
@@ -952,6 +955,7 @@ impl LiveChromiumBackend {
             launcher: Arc::new(TokioProcessLauncher::new()),
             memory_sampler: Arc::new(SysinfoMemorySampler::new()),
             rss_refresh: TokioMutex::new(()),
+            launch_commit: TokioMutex::new(()),
             probe_os_processes: true,
             in_flight_creates: Arc::new(AtomicUsize::new(0)),
             next_takeover_seq: AtomicU64::new(0),
@@ -2442,6 +2446,35 @@ impl LiveChromiumBackend {
         Ok(summary)
     }
 
+    async fn recheck_create(
+        &self,
+        store: &LiveStore,
+        req_auth: &RequestAuthContext,
+        registration: &LaunchedHandRegistration,
+    ) -> SahasraResult<(usize, u64)> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SahasraError::Internal(
+                "daemon shut down while hand was launching".to_owned(),
+            ));
+        }
+        let existing: Vec<_> = store.hands.values().cloned().collect();
+        Self::ensure_unique_hand_name(
+            &existing,
+            &registration.validated.name,
+            &registration.validated.enclave,
+            req_auth,
+        )
+        .await?;
+        let (active, used_mb) = active_hands_and_ram(store).await;
+        self.check_capacity_limits(
+            active,
+            used_mb,
+            registration.estimated_ram_mb,
+            registration.target == OverflowTarget::Local,
+        )?;
+        Ok((active, used_mb))
+    }
+
     async fn register_launched_hand(
         &self,
         req_auth: &RequestAuthContext,
@@ -2463,37 +2496,17 @@ impl LiveChromiumBackend {
                 )
             };
 
+        let commit = self.launch_commit.lock().await;
         let mut store = self.store.write().await;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            drop(store);
-            let err =
-                SahasraError::Internal("daemon shut down while hand was launching".to_owned());
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
-
-        let existing_values: Vec<Arc<LiveHandEntry>> = store.hands.values().cloned().collect();
-        if let Err(err) = Self::ensure_unique_hand_name(
-            &existing_values,
-            &reg_input.validated.name,
-            &reg_input.validated.enclave,
-            req_auth,
-        )
-        .await
-        {
-            drop(store);
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
-
-        let (active_hands, current_ram_mb) = active_hands_and_ram(&store).await;
-        if let Err(err) = self.check_capacity_limits(
-            active_hands,
-            current_ram_mb,
-            reg_input.estimated_ram_mb,
-            reg_input.target == OverflowTarget::Local,
-        ) {
-            drop(store);
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
+        let (active_hands, current_ram_mb) =
+            match self.recheck_create(&store, req_auth, &reg_input).await {
+                Ok(usage) => usage,
+                Err(err) => {
+                    drop(store);
+                    drop(commit);
+                    return Err(self.abort_launch(reg_input, spawn_guard, err).await);
+                }
+            };
 
         let takeover_token = (reg_input.validated.interaction_mode == InteractionMode::Takeover)
             .then(|| self.next_takeover_token());
@@ -4054,6 +4067,21 @@ impl LiveChromiumBackend {
         ))
     }
 
+    async fn recheck_wake(&self, entry: &LiveHandEntry, mode: EngineMode) -> SahasraResult<()> {
+        let store = self.store.read().await;
+        entry.ensure_open()?;
+        if self.shutting_down.load(Ordering::SeqCst)
+            || !store
+                .hands
+                .get(&entry.hand_id)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), entry))
+        {
+            return Err(SahasraError::HandNotFound(entry.hand_id.to_string()));
+        }
+        let (active, used_mb) = active_hands_and_ram(&store).await;
+        self.check_capacity_limits(active, used_mb, estimated_ram_mb_for(mode), true)
+    }
+
     async fn commit_woken_runtime(
         &self,
         entry: &LiveHandEntry,
@@ -4108,13 +4136,18 @@ impl LiveChromiumBackend {
                 summary.title = Some(title);
             }
         }
-        if let Err(err) = entry.ensure_open() {
+        // A parallel launch may have consumed the original headroom during
+        // restoration. Check before writing the vault or consuming the checkpoint.
+        let commit = self.launch_commit.lock().await;
+        if let Err(err) = self.recheck_wake(entry, summary.engine_mode).await {
+            drop(commit);
             runtime.cleanup(self.probe_os_processes).await;
             return Err(err);
         }
         if let Some(vault) = &self.vault
             && let Err(err) = vault.store().commit_hand_session(&summary, None).await
         {
+            drop(commit);
             runtime.cleanup(self.probe_os_processes).await;
             return Err(err);
         }
@@ -11335,6 +11368,68 @@ mod tests {
             "rejected launch must delete its isolated profile directory"
         );
 
+        backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_wakes_recheck_capacity_before_publishing() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(2, FULL_ENGINE_ESTIMATED_RAM_MB)?;
+        let backend = LiveChromiumBackend::in_memory_with_vault(cfg, "/tmp/live-wake-budget.sock")
+            .await?
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let h = backend.create_hand(create_req(name, None)).await?;
+            backend
+                .hibernate_hand(&h.hand_id, HibernateRequest { reason: None })
+                .await?;
+            ids.push(h.hand_id);
+        }
+
+        // Neither browser can finish launching until both restores have
+        // passed the initial budget check with an empty live roster.
+        let launcher = Arc::new(
+            MockCdpLauncher::new().with_launch_barrier(Arc::new(tokio::sync::Barrier::new(2))),
+        );
+        let backend = backend.with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>);
+        let (a, b) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                backend.resume(&ids[0], ResumeRequest::default()),
+                backend.resume(&ids[1], ResumeRequest::default())
+            )
+        })
+        .await?;
+        let (running, sleeping, error) = match (a, b) {
+            (Ok(_), Err(e)) => (&ids[0], &ids[1], e),
+            (Err(e), Ok(_)) => (&ids[1], &ids[0], e),
+            other => return Err(format!("expected one successful wake, got {other:?}").into()),
+        };
+        assert_eq!(error.code(), ErrorCode::RamBudgetExceeded);
+        assert_eq!(backend.health().await?.active_hands, 1);
+        assert_eq!(
+            backend.get_hand(sleeping).await?.state,
+            HandState::Hibernated
+        );
+        assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(launcher.terminate_count(), 1);
+        assert_eq!(
+            launcher
+                .profile_dirs()
+                .iter()
+                .filter(|d| d.exists())
+                .count(),
+            1
+        );
+
+        // Rejection must leave the persisted checkpoint available for retry.
+        backend.delete_hand(running).await?;
+        let backend = backend.with_launcher(Arc::new(MockCdpLauncher::new()));
+        let restored = backend.resume(sleeping, ResumeRequest::default()).await?;
+        assert_eq!(restored.state, HandState::Running);
+        assert!(restored.restored_from_checkpoint);
         backend.shutdown().await;
         Ok(())
     }

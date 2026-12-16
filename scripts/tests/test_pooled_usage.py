@@ -1,10 +1,12 @@
 """Verify shared Chrome memory accounting and credentialed routing on macOS or Linux.
 
 Run with python3 scripts/tests/test_pooled_usage.py --bin-dir target/release.
+Add --wake-race to test two concurrent restores under a one-Hand RAM budget instead.
 Only the temporary daemon uses the counting wrapper. It executes the real ps.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import json
 import os
@@ -123,21 +125,83 @@ def check(client, sock, url, trace):
                 client.delete_hand(hand.hand_id)
 
 
+def run_wake_race(client, sock, url, barrier, seen, armed):
+    ids = []
+    for name in ("a", "b"):
+        hand = client.create_hand(f"wake-{name}", url=url + name, engine="chromium")
+        ids.append(hand.hand_id)
+        assert client.snapshot(hand.hand_id).nodes
+        client.hibernate_hand(hand.hand_id)
+    assert client.health().active_hands == 0
+
+    def restore(hand_id):
+        connection = SahasraClient(socket_path=sock, timeout=45)
+        try:
+            return connection.resume(hand_id).state
+        except SahasraApiError as exc:
+            if exc.http_status != 429 or exc.code != "RAM_BUDGET_EXCEEDED":
+                raise
+            return exc.code
+
+    armed.set()
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(restore, ids))
+    finally:
+        armed.clear()
+    report = dict(requests=sorted(seen), results=results, active=client.health().active_hands)
+    print(json.dumps(report))
+    assert not barrier.broken and seen == {"/a", "/b"}, report
+    assert sorted(results) == ["RAM_BUDGET_EXCEEDED", "running"], report
+    assert report["active"] == 1
+    winner = ids[results.index("running")]
+    rejected = ids[results.index("RAM_BUDGET_EXCEEDED")]
+    assert client.get_hand(rejected).state == "hibernated"
+    client.delete_hand(winner)
+    assert client.resume(rejected).restored_from_checkpoint
+    assert client.snapshot(rejected).nodes
+    client.delete_hand(rejected)
+    print("The rejected Hand resumed from its checkpoint after capacity was released.")
+
+
 def main():
     if not __debug__:
         raise RuntimeError("run this check without Python optimization so assertions are enabled")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", required=True, type=Path)
-    binary = (parser.parse_args().bin_dir / "sahasrad").resolve(strict=True)
+    parser.add_argument("--wake-race", action="store_true")
+    args = parser.parse_args()
+    binary = (args.bin_dir / "sahasrad").resolve(strict=True)
+    armed = threading.Event()
+    seen = set()
+    lock = threading.Lock()
+    barrier = threading.Barrier(2, timeout=10)
+
+    class WakePage(Page):
+        def do_GET(self):
+            # Hold the first restore response until both requests have passed
+            # initial admission. Never count duplicate requests or favicons.
+            if self.path in ("/a", "/b") and armed.is_set():
+                with lock:
+                    first = self.path not in seen
+                    seen.add(self.path)
+                if first:
+                    with contextlib.suppress(threading.BrokenBarrierError):
+                        barrier.wait()
+            super().do_GET()
+
+    handler = WakePage if args.wake_race else Page
     with tempfile.TemporaryDirectory(dir="/tmp", prefix="sh-usage-") as tmp, \
-            ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+            ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         home = Path(tmp)
         sock = str(home / "d.sock")
         trace = home / "probes"
         env = daemon_environment(home, sock, trace)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        proc = subprocess.Popen([binary, "--driver", "chromium", "--socket", sock],
-                                env=env, stdout=subprocess.DEVNULL)
+        command = [binary, "--driver", "chromium", "--socket", sock]
+        if args.wake_race:
+            command.extend(["--ram-budget", "160", "--max-hands", "2"])
+        proc = subprocess.Popen(command, env=env, stdout=subprocess.DEVNULL)
         try:
             deadline = time.monotonic() + 20
             while not Path(sock).exists():
@@ -146,7 +210,11 @@ def main():
                 time.sleep(0.05)
             client = SahasraClient(socket_path=sock, timeout=30)
             assert client.health().pid == proc.pid
-            check(client, sock, f"http://127.0.0.1:{server.server_port}/", trace)
+            url = f"http://127.0.0.1:{server.server_port}/"
+            if args.wake_race:
+                run_wake_race(client, sock, url, barrier, seen, armed)
+            else:
+                check(client, sock, url, trace)
         finally:
             proc.terminate()
             try:
