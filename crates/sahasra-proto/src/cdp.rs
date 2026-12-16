@@ -1504,8 +1504,28 @@ async fn fetch_json_endpoint(url: &str) -> SahasraResult<Value> {
     })
 }
 
+#[derive(Default)]
+enum ScreencastState {
+    #[default]
+    Idle,
+    // A cancelled or interrupted protocol call can have reached Chrome.
+    // Disarm that producer before letting another viewer start one.
+    NeedsStop,
+    Streaming(ScreencastSession),
+}
+
 struct ScreencastSession {
+    config: ScreencastConfig,
+    // Keep the forwarding task as the only owner of the channel. If it
+    // exits, receivers must see Closed and switch to the fallback.
+    frames: broadcast::WeakSender<ScreencastFrameData>,
     forwarder: JoinHandle<()>,
+}
+
+impl Drop for ScreencastSession {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1528,7 +1548,7 @@ pub struct ChromiumCdpDriver {
     devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
     last_url: Mutex<String>,
     last_title: Mutex<String>,
-    screencast: Mutex<Option<ScreencastSession>>,
+    screencast: Mutex<ScreencastState>,
     keyboard_input: Arc<Mutex<()>>,
     browser_is_macos: OnceCell<bool>,
     insert_text_supported: AtomicBool,
@@ -1548,11 +1568,8 @@ impl fmt::Debug for ChromiumCdpDriver {
 impl Drop for ChromiumCdpDriver {
     fn drop(&mut self) {
         self.client.detach_devtools_store();
-        if let Ok(mut guard) = self.screencast.try_lock()
-            && let Some(session) = guard.take()
-        {
-            session.forwarder.abort();
-        }
+        // Dropping the session aborts its forwarding task.
+        *self.screencast.get_mut() = ScreencastState::Idle;
     }
 }
 
@@ -1596,7 +1613,7 @@ impl ChromiumCdpDriver {
             devtools_logs,
             last_url: Mutex::new("about:blank".to_owned()),
             last_title: Mutex::new(String::new()),
-            screencast: Mutex::new(None),
+            screencast: Mutex::new(ScreencastState::Idle),
             keyboard_input: Arc::new(Mutex::new(())),
             browser_is_macos: OnceCell::new(),
             insert_text_supported: AtomicBool::new(true),
@@ -4204,11 +4221,22 @@ impl BrowserDriver for ChromiumCdpDriver {
             )));
         }
 
-        if let Some(prev) = self.screencast.lock().await.take() {
-            prev.forwarder.abort();
+        // A target has one CDP screencast. Serialize the protocol calls too:
+        // a late stop from a departed viewer must not interrupt a newer start.
+        let mut active = self.screencast.lock().await;
+        self.ensure_open()?;
+        if let ScreencastState::Streaming(session) = &*active
+            && session.config == cfg
+            && let Some(frames) = session.frames.upgrade()
+        {
+            return Ok(frames.subscribe());
+        }
+        if !matches!(*active, ScreencastState::Idle) {
+            self.stop_cdp_screencast(&mut active).await?;
         }
 
         let (frame_tx, frame_rx) = broadcast::channel(SCREENCAST_BROADCAST_CAPACITY);
+        let frames = frame_tx.downgrade();
         let mut events_rx = self.client.subscribe_events();
         let format = if cfg.format.is_empty() {
             "jpeg".to_owned()
@@ -4233,9 +4261,11 @@ impl BrowserDriver for ChromiumCdpDriver {
 
                             if !ack_client.is_closed()
                                 && let Err(err) = ack_client
-                                    .call(
+                                    .call_uninterrupted(
+                                        None,
                                         "Page.screencastFrameAck",
                                         json!({ "sessionId": session_id }),
+                                        ack_client.default_timeout,
                                     )
                                     .await
                             {
@@ -4255,8 +4285,14 @@ impl BrowserDriver for ChromiumCdpDriver {
             }
         });
 
-        let start_res = self
-            .client
+        let session = ScreencastSession {
+            config: cfg,
+            frames,
+            forwarder,
+        };
+        let cfg = &session.config;
+        *active = ScreencastState::NeedsStop;
+        self.client
             .call(
                 "Page.startScreencast",
                 json!({
@@ -4267,25 +4303,15 @@ impl BrowserDriver for ChromiumCdpDriver {
                     "everyNthFrame": cfg.every_nth_frame.max(1),
                 }),
             )
-            .await;
+            .await?;
 
-        if let Err(err) = start_res {
-            forwarder.abort();
-            return Err(err);
-        }
-
-        *self.screencast.lock().await = Some(ScreencastSession { forwarder });
+        *active = ScreencastState::Streaming(session);
         Ok(frame_rx)
     }
 
     async fn stop_screencast(&self) -> SahasraResult<()> {
-        if let Some(session) = self.screencast.lock().await.take() {
-            session.forwarder.abort();
-        }
-        if !self.closed.load(Ordering::SeqCst) && !self.client.is_closed() {
-            self.client.call("Page.stopScreencast", json!({})).await?;
-        }
-        Ok(())
+        let mut active = self.screencast.lock().await;
+        self.stop_cdp_screencast(&mut active).await
     }
 
     async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
@@ -4502,15 +4528,50 @@ impl BrowserDriver for ChromiumCdpDriver {
 
     async fn close(&self) -> SahasraResult<()> {
         self.client.detach_devtools_store();
-        if let Some(session) = self.screencast.lock().await.take() {
-            session.forwarder.abort();
-        }
         self.closed.store(true, Ordering::SeqCst);
+        *self.screencast.lock().await = ScreencastState::Idle;
         self.client.close().await
     }
 }
 
 impl ChromiumCdpDriver {
+    /// Release one viewer. Only stop the current capture when nobody is
+    /// listening to it, including during a grid-to-focus handoff.
+    pub async fn release_screencast(
+        &self,
+        receiver: broadcast::Receiver<ScreencastFrameData>,
+    ) -> SahasraResult<()> {
+        drop(receiver);
+        let mut active = self.screencast.lock().await;
+        let ScreencastState::Streaming(session) = &*active else {
+            return Ok(());
+        };
+        if let Some(frames) = session.frames.upgrade()
+            && frames.receiver_count() != 0
+        {
+            return Ok(());
+        }
+        self.stop_cdp_screencast(&mut active).await
+    }
+
+    async fn stop_cdp_screencast(&self, active: &mut ScreencastState) -> SahasraResult<()> {
+        *active = ScreencastState::NeedsStop;
+        if !self.closed.load(Ordering::SeqCst) && !self.client.is_closed() {
+            // Stream cleanup never resolves, dismisses or interacts with a
+            // pending JavaScript dialog. Ordinary page calls remain blocked.
+            self.client
+                .call_uninterrupted(
+                    None,
+                    "Page.stopScreencast",
+                    json!({}),
+                    self.client.default_timeout.min(Duration::from_secs(2)),
+                )
+                .await?;
+        }
+        *active = ScreencastState::Idle;
+        Ok(())
+    }
+
     async fn fetch_viewport_dimensions(&self) -> Option<(u32, u32)> {
         let val = self
             .evaluate_js("({w:window.innerWidth||0,h:window.innerHeight||0})")
@@ -6079,6 +6140,124 @@ mod tests {
         });
 
         (ws_url, handle)
+    }
+
+    #[tokio::test]
+    async fn overlapping_grid_subscriptions_start_one_producer() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let (left, right) = tokio::join!(
+            driver.start_screencast(ScreencastConfig::grid_preset()),
+            driver.start_screencast(ScreencastConfig::grid_preset()),
+        );
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .recorded_methods
+                .iter()
+                .filter(|name| name.as_str() == "Page.startScreencast")
+                .count(),
+            1,
+        );
+        assert!(left.same_channel(&right));
+        driver.stop_screencast().await.unwrap();
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_superseded_grid_cannot_stop_focus_or_a_new_peer() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let grid = driver
+            .start_screencast(ScreencastConfig::grid_preset())
+            .await
+            .unwrap();
+        let focus = driver
+            .start_screencast(ScreencastConfig::focus_preset())
+            .await
+            .unwrap();
+        assert!(!grid.same_channel(&focus));
+        driver.release_screencast(grid).await.unwrap();
+        let peer = driver
+            .start_screencast(ScreencastConfig::focus_preset())
+            .await
+            .unwrap();
+        assert!(peer.same_channel(&focus));
+        let (first, last) = tokio::join!(
+            driver.release_screencast(focus),
+            driver.release_screencast(peer),
+        );
+        first.unwrap();
+        last.unwrap();
+        let commands: Vec<_> = state
+            .lock()
+            .await
+            .recorded_methods
+            .iter()
+            .filter(|name| {
+                matches!(
+                    name.as_str(),
+                    "Page.startScreencast" | "Page.stopScreencast"
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+            ]
+        );
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cancelled_screencast_start_is_disarmed_before_retry() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        {
+            // The mock already has the request queued but cannot send the
+            // reply until the guard drops. Disconnect the first caller.
+            let _block_response = state.lock().await;
+            let mut start = driver.start_screencast(ScreencastConfig::grid_preset());
+            assert!(futures_util::poll!(&mut start).is_pending());
+        }
+        let retry = driver
+            .start_screencast(ScreencastConfig::focus_preset())
+            .await
+            .unwrap();
+        let calls = state.lock().await.recorded_methods.clone();
+        let commands: Vec<_> = calls
+            .iter()
+            .filter(|name| {
+                matches!(
+                    name.as_str(),
+                    "Page.startScreencast" | "Page.stopScreencast"
+                )
+            })
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast"
+            ]
+        );
+        driver.release_screencast(retry).await.unwrap();
+        driver.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
