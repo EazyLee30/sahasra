@@ -37,7 +37,7 @@ import {
   countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage,
 } from './validation.ts';
 import {
-  b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
+  b5ContextNote, b5StorageNote, devtoolsStartupBlank, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
   playwrightB5Pages, verifyB5Fixture, verifyB5Hands, B5StorageProbe, type B5Hand, type B5StorageSample,
 } from './b5-validation.ts';
 
@@ -2037,7 +2037,14 @@ async function runB5MemoryFootprint(bins: DiscoveredBinaries, baseUrl: string): 
         return pages;
       };
 
+      const startupId = devtoolsStartupBlank(devtoolsB5Pages(await mcp.callTool('list_pages', {})));
       await openPage(fiveUrls[0]!, 0);
+      if (startupId !== undefined) {
+        const current = devtoolsB5Pages(await mcp.callTool('list_pages', {}));
+        const [blank] = matchB5Pages(current, ['about:blank', fiveUrls[0]!]);
+        if (blank?.id !== startupId) throw new Error('DevTools startup page changed');
+        await mcp.callTool('close_page', { pageId: startupId });
+      }
       await Bun.sleep(600);
       await verifyPages(fiveUrls.slice(0, 1));
       const mem1 = measureProcessTreeRssMb([mcp.pid]);
@@ -2262,10 +2269,7 @@ function formatMarkdownReport(report: HeadToHeadReport): string {
     for (const r of report.b5MemoryFootprint) {
       const fmtMem = (pt: MemoryPoint | null): string =>
         pt ? `${formatNum(pt.rssMb, 1)} MiB (${pt.processCount})` : 'N/A';
-      const storage = r.storageAtLoad;
-      const evidence = storage
-        ? ` Fresh at load on ${storage.filter(v => v.cookie === 'fresh').length}/5 pages for the cookie and ${storage.filter(v => v.localStorage === 'fresh').length}/5 for localStorage.`
-        : '';
+      const evidence = r.storageAtLoad ? ` ${b5StorageNote(r.storageAtLoad)}` : '';
       const rec =
         r.hibernationReclaimedPct !== null ? `${formatNum(r.hibernationReclaimedPct, 1)}%` : 'N/A';
       lines.push(
