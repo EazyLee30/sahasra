@@ -617,6 +617,11 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.summary.passed).toBe(8);
       expect(report.summary.overallStatus).toBe('PASS');
 
+      const bg05 = report.gates.find((g) => g.gateId === 'BG-05')!;
+      expect(bg05.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05.metrics['synthetic_grid6_loopback_cpu_pct']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+
       // Check real measured BG-04 fixture compression ratios
       const bg04 = report.gates.find((g) => g.gateId === 'BG-04');
       expect(bg04).toBeDefined();
@@ -2526,7 +2531,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     expect(withoutDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(18);
   });
 
-  test('BG-05 daemon probe samples sahasra-desk + sahasrad across 6 WS streams and cleans up under max_concurrent_hands caps', async () => {
+  test('BG-05 keeps PID-only measurements separate from rendering and counts matching streams', async () => {
     interface MockGridHand {
       handId: string;
       name: string;
@@ -2540,6 +2545,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     }
 
     let maxConcurrentHands = 8;
+    let partial = false;
     const activeHands = new Map<string, MockGridHand>();
     const openTimers = new Set<ReturnType<typeof setInterval>>();
     const streamSubscriptions: Array<{ handId: string; fps: string | null; quality: string | null }> =
@@ -2727,15 +2733,20 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
       },
       websocket: {
         open(ws) {
+          const gridIndex = streamSubscriptions.findIndex((s) => s.handId === ws.data.handId) - 1;
+          // Keep the focus stream and one grid feed valid. Mix wrong Hand,
+          // empty payload, invalid dimensions, silence and early closure.
+          if (partial && gridIndex === 4) return;
+          if (partial && gridIndex === 5) { ws.close(); return; }
           const emitFrame = () => {
             ws.data.seq += 1;
             ws.send(
               JSON.stringify({
-                hand_id: ws.data.handId,
+                hand_id: partial && gridIndex === 1 ? 'unrelated' : ws.data.handId,
                 seq: ws.data.seq,
                 format: 'jpeg',
-                data_base64: btoa(`grid-frame-${ws.data.seq}`),
-                width: 640,
+                data_base64: partial && gridIndex === 2 ? '' : btoa(`grid-frame-${ws.data.seq}`),
+                width: partial && gridIndex === 3 ? 0 : 640,
                 height: 360,
                 timestamp_ms: Date.now(),
                 fps_target: ws.data.fpsTarget,
@@ -2771,7 +2782,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     };
 
     try {
-      // Sub-case A: Full 6-hand concurrent stream probe with live sahasra-desk PID detected
+      // Discovery by process name does not establish which grid a window displays.
       const reportWithDesk = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-05'],
@@ -2787,15 +2798,14 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
       const bg05WithDesk = reportWithDesk.gates[0]!;
       expect(bg05WithDesk.status).toBe('PASS');
       expect(bg05WithDesk.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.value).toBe(16.4);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.unit).toBe('%');
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('pid=7777');
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('6/6');
-      expect(bg05WithDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe(
-        'PASS',
-      );
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05WithDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']).toMatchObject({ value: 16.4, unit: '%' });
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']?.note).toContain('pid=7777');
       expect(bg05WithDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(11.2);
+      expect(bg05WithDesk.metrics['grid6_streams_with_frames']?.value).toBe(6);
+      expect(bg05WithDesk.notes.some((n) => n.includes('6/6') && n.includes('rendering unverified'))).toBe(true);
       expect(activeHands.size).toBe(0);
 
       const gridStreams = streamSubscriptions.slice(1);
@@ -2806,7 +2816,28 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
         expect(s.quality).toBe('50');
       }
 
-      // Sub-case B: Daemon caps concurrent hands at 3 -> cleans up all 3 and honestly SKIPs grid6_desk_cpu_pct
+      // The explicit override can name an idle process or the daemon itself.
+      partial = true;
+      for (const deskPid of ['7777', '9999']) {
+        streamSubscriptions.length = 0;
+        const report = await runBenchmarks({
+          mode: 'daemon', gates: ['BG-05'], baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+          warmupRounds: 0, sampleRounds: 1,
+          grid6SampleWindowMs: 300, grid6SampleIntervalMs: 80,
+          processEnv: { SAHASRA_BENCH_DESK_PID: deskPid }, processCommandRunner: mockRunner,
+        });
+        const gate = report.gates[0]!;
+        expect(gate.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+        expect(gate.checks.find(c => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+        expect(gate.metrics['desk_candidate_cpu_pct']?.value).toBe(deskPid === '7777' ? 16.4 : undefined);
+        expect(gate.metrics['grid6_streams_with_frames']?.value).toBe(1);
+        expect(gate.metrics['grid6_daemon_stream_cpu_pct']?.note).toContain('1/6');
+        expect(gate.notes.some(n => n.includes('1/6') && n.includes('early close'))).toBe(true);
+        expect(activeHands.size).toBe(0);
+      }
+      partial = false;
+
+      // An edition cap must preserve the actual number of Hands.
       streamSubscriptions.length = 0;
       maxConcurrentHands = 3;
       const reportCapped = await runBenchmarks({
