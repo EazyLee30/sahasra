@@ -7545,6 +7545,81 @@ fn now_timestamp_ms() -> u64 {
     u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
+// Stream dimensions map input into the page's viewport. The configured
+// maximum controls the encoded preview and may be much smaller than the page.
+fn screencast_clip(metrics: &Value, cfg: &ScreencastConfig) -> Option<(u32, u32, Value)> {
+    let viewport = metrics
+        .get("cssVisualViewport")
+        .or_else(|| metrics.get("visualViewport"))?;
+    let width = u32::try_from(viewport.get("clientWidth")?.as_u64()?).ok()?;
+    let height = u32::try_from(viewport.get("clientHeight")?.as_u64()?).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (f64::from(cfg.max_width) / f64::from(width))
+        .min(f64::from(cfg.max_height) / f64::from(height))
+        .min(1.0);
+    let clip = json!({
+        "x": viewport.get("pageX")?.as_f64()?,
+        "y": viewport.get("pageY")?.as_f64()?,
+        "width": width,
+        "height": height,
+        "scale": scale,
+    });
+    Some((width, height, clip))
+}
+
+async fn capture_idle_viewport(
+    hand_id: &HandId,
+    driver: &ChromiumCdpDriver,
+    cfg: &ScreencastConfig,
+) -> Option<(u32, u32, String)> {
+    let geometry = driver
+        .client()
+        .call("Page.getLayoutMetrics", json!({}))
+        .await
+        .ok()
+        .and_then(|value| screencast_clip(&value, cfg));
+    let Some((width, height, clip)) = geometry else {
+        // Older endpoints can omit metrics. Use the original unscaled image
+        // dimensions instead of inventing coordinates from the request.
+        let shot = driver
+            .capture_screenshot(
+                hand_id,
+                &ScreenshotRequest {
+                    format: cfg.format.clone(),
+                    quality: Some(cfg.quality),
+                    ..ScreenshotRequest::default()
+                },
+            )
+            .await
+            .ok()?;
+        return (shot.width > 0 && shot.height > 0 && !shot.data_b64.is_empty()).then_some((
+            shot.width,
+            shot.height,
+            shot.data_b64,
+        ));
+    };
+    let mut params = json!({
+        "format": cfg.format,
+        "clip": clip,
+        "captureBeyondViewport": false,
+        "optimizeForSpeed": true,
+    });
+    if cfg.format != "png" {
+        params["quality"] = json!(cfg.quality);
+    }
+    let mut result = driver
+        .client()
+        .call("Page.captureScreenshot", params)
+        .await
+        .ok()?;
+    let Value::String(data) = result.get_mut("data")?.take() else {
+        return None;
+    };
+    (!data.is_empty()).then_some((width, height, data))
+}
+
 async fn capture_screencast_fallback_frame(
     hand_id: &HandId,
     driver: &ChromiumCdpDriver,
@@ -7553,39 +7628,22 @@ async fn capture_screencast_fallback_frame(
     fps_target: u8,
     seq: &mut u64,
 ) -> Option<ScreencastWireFrame> {
-    let params = if sanitized.format == "png" {
-        json!({ "format": "png", "optimizeForSpeed": true })
-    } else {
-        json!({
-            "format": sanitized.format,
-            "quality": sanitized.quality,
-            "optimizeForSpeed": true,
-        })
-    };
-
-    let screenshot_res = tokio::select! {
+    let (width, height, data_base64) = tokio::select! {
         biased;
         () = tx.closed() => return None,
-        res = driver.client().call_with_timeout(
-            "Page.captureScreenshot",
-            params,
+        res = tokio::time::timeout(
             Duration::from_secs(3),
-        ) => res,
+            capture_idle_viewport(hand_id, driver, sanitized),
+        ) => res.ok()??,
     };
-
-    let val = screenshot_res.ok()?;
-    let data = val
-        .get("data")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
     *seq = seq.saturating_add(1);
     Some(ScreencastWireFrame {
         hand_id: hand_id.to_string(),
         seq: *seq,
         format: sanitized.format.clone(),
-        data_base64: data.to_owned(),
-        width: sanitized.max_width,
-        height: sanitized.max_height,
+        data_base64,
+        width,
+        height,
         timestamp_ms: now_timestamp_ms(),
         fps_target,
     })
@@ -10083,6 +10141,37 @@ mod tests {
     use sahasra_core::ErrorCode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn idle_screencast_clip_keeps_scrolled_input_coordinates_and_preserves_aspect() -> TestResult {
+        let cfg = ScreencastConfig::grid_preset();
+        for (width, height, expected_scale) in
+            [(1280, 713, 0.5), (600, 1440, 0.25), (320, 180, 1.0)]
+        {
+            let layout = json!({
+                "cssVisualViewport": {
+                    "pageX": 33.5, "pageY": 125, "clientWidth": width, "clientHeight": height
+                }
+            });
+            let (w, h, clip) = screencast_clip(&layout, &cfg).ok_or("missing viewport clip")?;
+            assert_eq!((w, h), (width, height));
+            assert_eq!(
+                clip,
+                json!({
+                    "x": 33.5, "y": 125.0, "width": width, "height": height, "scale": expected_scale
+                })
+            );
+        }
+        for bad in [
+            json!({}),
+            json!({
+                "visualViewport": { "pageX": 0, "pageY": 0, "clientWidth": 0, "clientHeight": 720 }
+            }),
+        ] {
+            assert!(screencast_clip(&bad, &cfg).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn extract_live_page_ws_url_skips_devtools_and_non_page_targets() {

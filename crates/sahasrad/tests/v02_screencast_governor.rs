@@ -1086,6 +1086,10 @@ mod real_chrome_v02_e2e {
             max_height: 600,
             every_nth_frame: 3,
         };
+        let viewport = live
+            .capture_screenshot(hand_id, sahasra_core::ScreenshotRequest::default())
+            .await?;
+        assert!(viewport.width > 0 && viewport.height > 0);
         let mut rx = live.start_hand_screencast(hand_id.clone(), cfg).await?;
         let mut prev_seq = 0_u64;
         for _ in 0..2 {
@@ -1093,6 +1097,10 @@ mod real_chrome_v02_e2e {
                 .await?
                 .ok_or_else(|| fail("live Chromium screencast channel closed prematurely"))?;
             assert_eq!(frame.hand_id, hand_id.as_str());
+            assert_eq!(
+                (frame.width, frame.height),
+                (viewport.width, viewport.height)
+            );
             assert!(frame.seq > prev_seq);
             prev_seq = frame.seq;
             assert!(!frame.data_base64.is_empty());
@@ -1123,6 +1131,10 @@ mod real_chrome_v02_e2e {
             assert!(frame.seq > ws_prev_seq);
             ws_prev_seq = frame.seq;
             assert_eq!(frame.fps_target, 10);
+            assert_eq!(
+                (frame.width, frame.height),
+                (viewport.width, viewport.height)
+            );
             assert!(!frame.data_base64.is_empty());
             assert!(frame.data_base64.starts_with("/9j/"));
             assert!(frame.timestamp_ms > 0);
