@@ -2006,6 +2006,7 @@ impl LiveChromiumBackend {
             profile_dir.clone(),
             debug_port,
             *engine_mode,
+            ChromiumStartup::Pooled,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = match self.launcher.launch(&spec).await {
@@ -2373,6 +2374,7 @@ impl LiveChromiumBackend {
             profile_dir.clone(),
             debug_port,
             validated.engine_mode,
+            ChromiumStartup::Dedicated,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = Arc::from(self.launcher.launch(&spec).await?);
@@ -4053,6 +4055,7 @@ impl LiveChromiumBackend {
             profile_dir.clone(),
             debug_port,
             engine_mode,
+            ChromiumStartup::Dedicated,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = Arc::from(self.launcher.launch(&spec).await?);
@@ -8523,17 +8526,30 @@ fn is_builtin_chromium_launch_flag(flag: &str) -> bool {
     )
 }
 
+#[derive(Debug, Clone, Copy)]
+enum ChromiumStartup {
+    Pooled,
+    Dedicated,
+}
+
 fn build_chromium_launch_spec(
     hand_id: &HandId,
     binary: PathBuf,
     profile_dir: PathBuf,
     debug_port: u16,
     engine_mode: EngineMode,
+    startup: ChromiumStartup,
 ) -> BrowserLaunchSpec {
     let mut spec = BrowserLaunchSpec::new(hand_id.clone(), binary, profile_dir);
     spec.headless = true;
     spec.remote_debugging_port = debug_port;
+    // Dedicated launches attach to the first page. A pooled host attaches to
+    // the browser endpoint and creates its first page in an isolated context.
+    // Keep the blank URL for builds that ignore the optional switch.
     spec.initial_url = Some("about:blank".to_owned());
+    if matches!(startup, ChromiumStartup::Pooled) {
+        push_unique_arg(&mut spec.extra_args, "--no-startup-window");
+    }
     push_unique_arg(
         &mut spec.extra_args,
         &format!("--window-size={DEFAULT_VIEWPORT_WIDTH},{DEFAULT_VIEWPORT_HEIGHT}"),
@@ -10149,6 +10165,32 @@ mod tests {
     }
 
     #[test]
+    fn only_pooled_launches_defer_the_first_page_to_the_isolated_context() {
+        for mode in [EngineMode::Full, EngineMode::Eco] {
+            for (startup, expected) in [
+                (ChromiumStartup::Pooled, 1),
+                (ChromiumStartup::Dedicated, 0),
+            ] {
+                let args = build_chromium_launch_spec(
+                    &HandId::new("h1"),
+                    PathBuf::from("/usr/bin/chromium"),
+                    PathBuf::from("/tmp/profile"),
+                    9333,
+                    mode,
+                    startup,
+                )
+                .build_args_for_engine();
+                assert_eq!(
+                    args.iter().filter(|s| *s == "--no-startup-window").count(),
+                    expected
+                );
+                assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+                assert!(args.iter().any(|s| s == "--remote-debugging-port=9333"));
+            }
+        }
+    }
+
+    #[test]
     fn launch_spec_adds_lite_profile_flags_for_eco_mode_only() {
         let full_spec = build_chromium_launch_spec(
             &HandId::new("h1"),
@@ -10156,6 +10198,7 @@ mod tests {
             PathBuf::from("/tmp/p1"),
             9333,
             EngineMode::Full,
+            ChromiumStartup::Dedicated,
         );
         assert!(!full_spec.lite_profile);
         let full_args = full_spec.build_args_for_engine();
@@ -10196,6 +10239,7 @@ mod tests {
             PathBuf::from("/tmp/p2"),
             9334,
             EngineMode::Eco,
+            ChromiumStartup::Dedicated,
         );
         assert!(eco_spec.lite_profile);
         let eco_args = eco_spec.build_args_for_engine();
@@ -10233,6 +10277,7 @@ mod tests {
             PathBuf::from("/tmp/p-lean"),
             9335,
             EngineMode::Full,
+            ChromiumStartup::Dedicated,
         );
         let full_args = full_spec.build_args_for_engine();
         for flag in [
