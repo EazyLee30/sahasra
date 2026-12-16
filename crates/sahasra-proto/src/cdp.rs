@@ -1675,33 +1675,29 @@ impl ChromiumCdpDriver {
         }
     }
 
-    async fn fetch_url_and_title(&self) -> (String, String) {
-        match self.evaluate_js(URL_AND_TITLE_EXPR).await {
-            Ok(Value::Object(ref map))
-                if map.get("u").is_some_and(Value::is_string)
-                    && map.get("t").is_some_and(Value::is_string) =>
-            {
-                let resolved_url = map
-                    .get("u")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty());
-                let resolved_title = map.get("t").and_then(Value::as_str).unwrap_or_default();
+    /// Read URL and title in one evaluation and refresh both caches.
+    /// Return `None` if the endpoint does not return a usable pair.
+    pub async fn read_page_metadata(&self) -> SahasraResult<Option<(String, String)>> {
+        self.ensure_open()?;
+        let value = self.evaluate_js(URL_AND_TITLE_EXPR).await?;
+        let (Some(url), Some(title)) = (
+            value
+                .get("u")
+                .and_then(Value::as_str)
+                .filter(|u| !u.is_empty()),
+            value.get("t").and_then(Value::as_str),
+        ) else {
+            return Ok(None);
+        };
+        url.clone_into(&mut *self.last_url.lock().await);
+        title.clone_into(&mut *self.last_title.lock().await);
+        Ok(Some((url.to_owned(), title.to_owned())))
+    }
 
-                let url = if let Some(u) = resolved_url {
-                    let mut guard = self.last_url.lock().await;
-                    u.clone_into(&mut guard);
-                    u.to_owned()
-                } else {
-                    self.last_url.lock().await.clone()
-                };
-                let title = {
-                    let mut guard = self.last_title.lock().await;
-                    resolved_title.clone_into(&mut guard);
-                    resolved_title.to_owned()
-                };
-                (url, title)
-            }
-            Ok(_) => {
+    async fn fetch_url_and_title(&self) -> (String, String) {
+        match self.read_page_metadata().await {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
                 // Compatibility fallback for stub CDP endpoints that only recognize
                 // literal `window.location.href` / `document.title` expressions.
                 let (url_res, title_res) = tokio::join!(self.current_url(), self.title());
@@ -3686,6 +3682,20 @@ impl ChromiumCdpDriver {
             .lock()
             .await
             .resolve_handle_for_hand(hand_id, handle, None)
+    }
+
+    /// Execute one step of a daemon-managed batch, returning its snapshot revision.
+    /// The caller collects page metadata once after the final step.
+    pub async fn apply_action_step(
+        &self,
+        hand_id: &HandId,
+        action: &ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<u64> {
+        self.ensure_open()?;
+        self.execute_single_action(hand_id, action, eval_results)
+            .await?;
+        Ok(self.snapshots.lock().await.current_rev(hand_id))
     }
 
     #[allow(

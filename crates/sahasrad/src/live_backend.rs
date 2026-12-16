@@ -253,8 +253,40 @@ impl LiveHandDriver {
         self.as_browser_driver().capture_pdf(hand_id, req).await
     }
 
-    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
-        self.as_browser_driver().act(hand_id, req).await
+    async fn apply_action_step(
+        &self,
+        hand_id: &HandId,
+        action: ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<(usize, u64)> {
+        if let Self::Chromium(driver) = self {
+            let rev = driver
+                .apply_action_step(hand_id, &action, eval_results)
+                .await?;
+            return Ok((1, rev));
+        }
+        let req = ActRequest {
+            actions: vec![action],
+        };
+        let step = self.as_browser_driver().act(hand_id, &req).await?;
+        eval_results.extend(step.eval_results);
+        Ok((step.applied, step.snapshot_rev))
+    }
+
+    async fn action_metadata(&self) -> (String, String) {
+        if let Self::Chromium(driver) = self
+            && let Ok(Some(pair)) = driver.read_page_metadata().await
+        {
+            return pair;
+        }
+        // Keep independent fallbacks for other drivers and failed CDP evaluations.
+        let url = self
+            .current_url()
+            .await
+            .ok()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "about:blank".to_owned());
+        (url, self.title().await.unwrap_or_default())
     }
 
     async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
@@ -3513,13 +3545,7 @@ impl LiveChromiumBackend {
                 _ => batch.await?,
             };
 
-            let final_url = driver
-                .current_url()
-                .await
-                .ok()
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| "about:blank".to_owned());
-            let final_title = driver.title().await.unwrap_or_default();
+            let (final_url, final_title) = driver.action_metadata().await;
 
             let summary = {
                 let mut meta = entry.meta.write().await;
@@ -3643,21 +3669,17 @@ impl LiveChromiumBackend {
                 }
                 other => {
                     let sanitized = sanitize_act_action(other);
-                    let single_req = ActRequest {
-                        actions: vec![sanitized],
-                    };
-                    let step_res = tokio::select! {
+                    let (count, rev) = tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
                             return Err(SahasraError::HandNotFound(format!(
                                 "hand `{hand_id}` closed during action"
                             )));
                         }
-                        res = driver.act(hand_id, &single_req) => res?,
+                        res = driver.apply_action_step(hand_id, sanitized, &mut eval_results) => res?,
                     };
-                    applied += step_res.applied;
-                    last_snapshot_rev = step_res.snapshot_rev;
-                    eval_results.extend(step_res.eval_results);
+                    applied += count;
+                    last_snapshot_rev = rev;
                     if let Some(cursor) = cursor_event_for_action(hand_id, principal, idx, other) {
                         self.emit_event(cursor);
                     }
@@ -10432,6 +10454,8 @@ mod tests {
 
     #[derive(Debug)]
     struct MockCdpPageState {
+        metadata_reads: u64,
+        next_metadata: Option<Value>,
         history: Vec<(i64, String, String)>,
         current_index: usize,
         next_entry_id: i64,
@@ -10447,6 +10471,8 @@ mod tests {
     impl Default for MockCdpPageState {
         fn default() -> Self {
             Self {
+                metadata_reads: 0,
+                next_metadata: None,
                 history: vec![(1, "about:blank".to_owned(), "Blank".to_owned())],
                 current_index: 0,
                 next_entry_id: 2,
@@ -10482,8 +10508,28 @@ mod tests {
     }
 
     fn handle_mock_cdp_eval(state: &mut MockCdpPageState, id: u64, expr: &str) -> Value {
+        if expr == "window.metadataReads" {
+            return json!({ "id": id, "result": { "result": { "value": state.metadata_reads } } });
+        }
+        if expr == "window.updatePage()" {
+            let (_, url, title) = &mut state.history[state.current_index];
+            *url = "https://example.com/updated".to_owned();
+            *title = "Updated".to_owned();
+            return json!({ "id": id, "result": { "result": { "value": "updated" } } });
+        }
+        let combined = "({u:window.location.href,t:document.title})";
+        if expr == combined || matches!(expr, "window.location.href" | "document.title") {
+            state.metadata_reads += 1;
+        }
+        if expr == combined
+            && let Some(result) = state.next_metadata.take()
+        {
+            return json!({ "id": id, "result": result });
+        }
         let (url, title) = state.current();
-        if expr == "window.location.href" {
+        if expr == combined {
+            json!({ "id": id, "result": { "result": { "value": { "u": url, "t": title } } } })
+        } else if expr == "window.location.href" {
             json!({ "id": id, "result": { "result": { "value": url } } })
         } else if expr == "document.title" {
             json!({ "id": id, "result": { "result": { "value": title } } })
@@ -11499,6 +11545,94 @@ mod tests {
             )
             .await?;
         assert_eq!(act_ok.applied, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chromium_batch_reads_page_metadata_once_after_all_steps() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(2, 4096)?;
+        let backend = LiveChromiumBackend::new(cfg, "/tmp/live-batch-metadata.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let hand = backend
+            .create_hand(create_req("batch", Some("https://example.com/start")))
+            .await?;
+        let id = hand.hand_id;
+        let snapshot = backend.snapshot(&id, SnapshotRequest::default()).await?;
+        let reads = || ActKind::Eval {
+            expression: "window.metadataReads".to_owned(),
+        };
+        let response = backend
+            .act(
+                &id,
+                ActRequest {
+                    actions: vec![
+                        reads(),
+                        ActKind::Eval {
+                            expression: "window.updatePage()".to_owned(),
+                        },
+                        reads(),
+                    ],
+                },
+            )
+            .await?;
+        let summary = backend.get_hand(&id).await?;
+        let after = backend
+            .act(
+                &id,
+                ActRequest {
+                    actions: vec![reads()],
+                },
+            )
+            .await?;
+        backend.shutdown().await;
+        let before = response
+            .eval_results
+            .first()
+            .and_then(Value::as_u64)
+            .ok_or("missing read count")?;
+        assert_eq!(response.applied, 3);
+        assert_eq!(
+            response.eval_results,
+            vec![json!(before), json!("updated"), json!(before)]
+        );
+        assert_eq!(after.eval_results, vec![json!(before + 1)]);
+        assert_eq!(response.snapshot_rev, snapshot.rev);
+        assert_eq!(response.url, "https://example.com/updated");
+        assert_eq!(summary.url.as_deref(), Some(response.url.as_str()));
+        assert_eq!(summary.title.as_deref(), Some("Updated"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chromium_batch_retries_individual_reads_on_incomplete_metadata() -> TestResult {
+        let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
+        let port = allocate_ephemeral_port()?;
+        let server = spawn_mock_cdp_server(port, Arc::clone(&state)).await?;
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
+        let driver = LiveHandDriver::Chromium(Arc::new(ChromiumCdpDriver::connect(ws_url).await?));
+        for (i, reply) in [
+            json!({"result": {"value": "legacy"}}),
+            json!({"result": {"value": {"u": "", "t": "stale"}}}),
+            json!({"result": {"value": {"u": "about:blank"}}}),
+            json!({"exceptionDetails": {"text": "Execution context destroyed"}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let url = format!("https://example.com/next/{i}");
+            let title = format!("Next {i}");
+            let before = {
+                let mut page = state.lock().await;
+                page.history[0] = (1, url.clone(), title.clone());
+                page.next_metadata = Some(reply);
+                page.metadata_reads
+            };
+            assert_eq!(driver.action_metadata().await, (url, title));
+            assert_eq!(state.lock().await.metadata_reads, before + 3);
+        }
+        server.abort();
         Ok(())
     }
 
