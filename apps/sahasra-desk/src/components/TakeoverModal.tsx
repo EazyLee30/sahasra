@@ -126,29 +126,31 @@ function connectionModeLabel(mode: ConnectionMode): string {
   }
 }
 
-function mapClientPointToFrame(
+type FrameRect = Pick<DOMRect, 'left' | 'top' | 'width' | 'height'>;
+
+export function mapClientPointToFrame(
   clientX: number,
   clientY: number,
-  stageRect: DOMRect,
-  mediaRect: DOMRect | null,
+  stageRect: FrameRect,
+  mediaRect: FrameRect,
   frameWidth: number,
-  frameHeight: number
+  frameHeight: number,
+  frameAspect = frameWidth / frameHeight,
 ): MappedStagePoint | null {
-  const targetRect =
-    mediaRect && mediaRect.width > 0 && mediaRect.height > 0 ? mediaRect : stageRect;
+  const targetRect = mediaRect;
   if (
     stageRect.width <= 0 ||
     stageRect.height <= 0 ||
     targetRect.width <= 0 ||
     targetRect.height <= 0 ||
     frameWidth <= 0 ||
-    frameHeight <= 0
+    frameHeight <= 0 ||
+    !(frameAspect > 0 && Number.isFinite(frameAspect))
   ) {
     return null;
   }
 
   const containerAspect = targetRect.width / targetRect.height;
-  const frameAspect = frameWidth / frameHeight;
 
   let contentWidth = targetRect.width;
   let contentHeight = targetRect.height;
@@ -169,17 +171,25 @@ function mapClientPointToFrame(
   const contentTop = targetRect.top + offsetY;
   const relX = (clientX - contentLeft) / contentWidth;
   const relY = (clientY - contentTop) / contentHeight;
-  const clampedRelX = Math.max(0, Math.min(1, relX));
-  const clampedRelY = Math.max(0, Math.min(1, relY));
+  if (!(relX >= 0 && relX < 1 && relY >= 0 && relY < 1)) return null;
 
-  const x = Math.round(clampedRelX * frameWidth);
-  const y = Math.round(clampedRelY * frameHeight);
-  const visualClientX = contentLeft + clampedRelX * contentWidth;
-  const visualClientY = contentTop + clampedRelY * contentHeight;
-  const xPct = ((visualClientX - stageRect.left) / stageRect.width) * 100;
-  const yPct = ((visualClientY - stageRect.top) / stageRect.height) * 100;
+  const x = Math.min(frameWidth - 1, Math.round(relX * frameWidth));
+  const y = Math.min(frameHeight - 1, Math.round(relY * frameHeight));
+  const xPct = ((clientX - stageRect.left) / stageRect.width) * 100;
+  const yPct = ((clientY - stageRect.top) / stageRect.height) * 100;
 
   return { x, y, xPct, yPct };
+}
+
+function mapStagePoint(
+  clientX: number, clientY: number, stage: HTMLElement, image: HTMLImageElement | null,
+  frameWidth: number, frameHeight: number,
+): MappedStagePoint | null {
+  if (!image?.naturalWidth || !image.naturalHeight) return null;
+  return mapClientPointToFrame(
+    clientX, clientY, stage.getBoundingClientRect(), image.getBoundingClientRect(),
+    frameWidth, frameHeight, image.naturalWidth / image.naturalHeight,
+  );
 }
 
 function extractModifierBits(event: {
@@ -215,6 +225,17 @@ function mouseButtonFromEvent(buttonCode: number): 'left' | 'middle' | 'right' |
     default:
       return 'none';
   }
+}
+
+type StageButton = ReturnType<typeof mouseButtonFromEvent>;
+
+// A drag may enter the stage after starting elsewhere. Forward a held
+// button only if this viewport also saw its original press.
+export function heldStageButton(pressed: ReadonlySet<StageButton>, buttons: number): StageButton {
+  if ((buttons & 1) && pressed.has('left')) return 'left';
+  if ((buttons & 2) && pressed.has('right')) return 'right';
+  if ((buttons & 4) && pressed.has('middle')) return 'middle';
+  return 'none';
 }
 
 function formatKeyTelemetry(event: KeyboardEvent<HTMLDivElement>): string {
@@ -369,7 +390,7 @@ export function TakeoverModal({
   const activeHandIdRef = useRef(handId);
   activeHandIdRef.current = handId;
   const canSendInputRef = useRef(false);
-  canSendInputRef.current = !busy && (demo || latestFrame !== null);
+  canSendInputRef.current = !busy && (demo || latestFrame?.hand_id === handId);
   const inputQueueRef = useRef<Promise<void>>(Promise.resolve());
   const inputPendingRef = useRef(0);
   const frameDimensionsRef = useRef({ width: frameWidth, height: frameHeight });
@@ -493,7 +514,11 @@ export function TakeoverModal({
         return;
       }
 
-      if (!shouldLog && input.kind === 'pointer' && input.event === 'move' && inputPendingRef.current > 0) return;
+      if (!shouldLog && input.kind === 'pointer' && input.event === 'move') {
+        // Keep the first drag movement even while its press is in flight.
+        const maxPending = input.button === 'none' ? 0 : 1;
+        if (inputPendingRef.current > maxPending) return;
+      }
       inputPendingRef.current++;
       inputQueueRef.current = inputQueueRef.current.then(async () => {
           if (!mountedRef.current || activeHandIdRef.current !== targetHandId || !canSendInputRef.current) return;
@@ -535,6 +560,43 @@ export function TakeoverModal({
   const dispatchHandInputRef = useRef(dispatchHandInput);
   dispatchHandInputRef.current = dispatchHandInput;
 
+  // A native mouseup may land outside the image or the whole stage. Only
+  // release buttons actually pressed here, never turn a bar into an edge hit.
+  const pressedButtonsRef = useRef(new Set<StageButton>());
+  useEffect(() => {
+    if (!handId) return;
+    const pressed = pressedButtonsRef.current;
+    const release = (
+      button: StageButton, event?: globalThis.MouseEvent,
+    ) => {
+      if (!pressed.delete(button) || activeHandIdRef.current !== handId) return;
+      const el = viewportRef.current;
+      const { width, height } = frameDimensionsRef.current;
+      const hit = event && el && event.target instanceof Node && el.contains(event.target)
+        ? mapStagePoint(event.clientX, event.clientY, el, frameImgRef.current, width, height)
+        : null;
+      // A release beyond the page clears Chromium's held button without
+      // clicking the last in-bounds pixel or the original down target.
+      const { x, y } = hit ?? { x: width + 1, y: height + 1 };
+      dispatchHandInputRef.current(
+        { kind: 'pointer', event: 'up', x, y, button, click_count: Math.min(10, Math.max(1, event?.detail || 1)) },
+        `pointer up (${x}, ${y})`,
+        { logTelemetry: false },
+      );
+    };
+    const onUp = (event: globalThis.MouseEvent) => release(mouseButtonFromEvent(event.button), event);
+    const releaseAll = () => { for (const button of pressed) release(button); };
+    window.addEventListener('mouseup', onUp, true);
+    window.addEventListener('pointercancel', releaseAll, true);
+    window.addEventListener('blur', releaseAll);
+    return () => {
+      window.removeEventListener('mouseup', onUp, true);
+      window.removeEventListener('pointercancel', releaseAll, true);
+      window.removeEventListener('blur', releaseAll);
+      pressed.clear();
+    };
+  }, [handId]);
+
   // Non-passive native wheel listener so background page scroll is reliably prevented over the canvas
   useEffect(() => {
     if (!handId) {
@@ -555,13 +617,8 @@ export function TakeoverModal({
       lastWheelSentAtRef.current = now;
 
       const dims = frameDimensionsRef.current;
-      const mapped = mapClientPointToFrame(
-        event.clientX,
-        event.clientY,
-        el.getBoundingClientRect(),
-        frameImgRef.current?.getBoundingClientRect() ?? null,
-        dims.width,
-        dims.height
+      const mapped = mapStagePoint(
+        event.clientX, event.clientY, el, frameImgRef.current, dims.width, dims.height,
       );
       if (!mapped) {
         return;
@@ -640,13 +697,8 @@ export function TakeoverModal({
   };
 
   const handleStageMove = (event: MouseEvent<HTMLDivElement>) => {
-    const mapped = mapClientPointToFrame(
-      event.clientX,
-      event.clientY,
-      event.currentTarget.getBoundingClientRect(),
-      frameImgRef.current?.getBoundingClientRect() ?? null,
-      frameWidth,
-      frameHeight
+    const mapped = mapStagePoint(
+      event.clientX, event.clientY, event.currentTarget, frameImgRef.current, frameWidth, frameHeight,
     );
     if (!mapped) {
       return;
@@ -666,7 +718,7 @@ export function TakeoverModal({
         event: 'move',
         x: mapped.x,
         y: mapped.y,
-        button: 'none',
+        button: heldStageButton(pressedButtonsRef.current, event.buttons),
       },
       `pointer move (${mapped.x}, ${mapped.y})`,
       { logTelemetry: false }
@@ -674,22 +726,21 @@ export function TakeoverModal({
   };
 
   const handleStageMouseDown = (event: MouseEvent<HTMLDivElement>) => {
-    viewportRef.current?.focus({ preventScroll: true });
-
-    const mapped = mapClientPointToFrame(
-      event.clientX,
-      event.clientY,
-      event.currentTarget.getBoundingClientRect(),
-      frameImgRef.current?.getBoundingClientRect() ?? null,
-      frameWidth,
-      frameHeight
+    // Local text selection can turn the next remote drag into a native
+    // dragstart / pointercancel sequence with no matching mouseup.
+    event.preventDefault();
+    const mapped = mapStagePoint(
+      event.clientX, event.clientY, event.currentTarget, frameImgRef.current, frameWidth, frameHeight,
     );
     if (!mapped) {
       return;
     }
 
     const button = mouseButtonFromEvent(event.button);
-    const clickCount = Math.max(1, event.detail || 1);
+    if (button === 'none' || !canSendInputRef.current) return;
+    viewportRef.current?.focus({ preventScroll: true });
+    pressedButtonsRef.current.add(button);
+    const clickCount = Math.min(10, Math.max(1, event.detail || 1));
 
     setHumanCursor({ xPct: mapped.xPct, yPct: mapped.yPct });
 
@@ -711,36 +762,6 @@ export function TakeoverModal({
         click_count: clickCount,
       },
       label
-    );
-  };
-
-  const handleStageMouseUp = (event: MouseEvent<HTMLDivElement>) => {
-    const mapped = mapClientPointToFrame(
-      event.clientX,
-      event.clientY,
-      event.currentTarget.getBoundingClientRect(),
-      frameImgRef.current?.getBoundingClientRect() ?? null,
-      frameWidth,
-      frameHeight
-    );
-    if (!mapped) {
-      return;
-    }
-
-    const button = mouseButtonFromEvent(event.button);
-    const clickCount = Math.max(1, event.detail || 1);
-
-    dispatchHandInput(
-      {
-        kind: 'pointer',
-        event: 'up',
-        x: mapped.x,
-        y: mapped.y,
-        button,
-        click_count: clickCount,
-      },
-      `pointer up (${mapped.x}, ${mapped.y})`,
-      { logTelemetry: false }
     );
   };
 
@@ -996,7 +1017,7 @@ export function TakeoverModal({
                 onBlur={() => setViewportFocused(false)}
                 onMouseMove={handleStageMove}
                 onMouseDown={handleStageMouseDown}
-                onMouseUp={handleStageMouseUp}
+                onDragStart={(event) => event.preventDefault()}
                 onContextMenu={handleStageContextMenu}
                 onKeyDown={handleStageKeyDown}
                 onKeyUp={handleStageKeyUp}
