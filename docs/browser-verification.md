@@ -2,7 +2,7 @@
 
 Use the CLI and daemon built from the same checkout. The published 1.3.4 binaries predate the browser fixes in this branch. A development build can still print `1.3.4`, so save its commit with the results.
 
-## Check nine page effects
+## Check 14 page effects
 
 On macOS or Linux, install Rust, Bun and Chrome or Chromium. From the repository root, run the following in a shell. If your browser has a nonstandard path, set `SAHASRA_CHROMIUM_BIN` to its executable first.
 
@@ -15,11 +15,15 @@ git rev-parse HEAD > "$results/commit.txt"
 echo "$results"
 bun run benchmarks/head-to-head/outcomes.ts \
   --sahasra-only --require-pass --output "$results/actions.json"
+bun run benchmarks/head-to-head/outcomes.ts --targeting \
+  --sahasra-only --require-pass --output "$results/targets.json"
 ```
 
 If you use a custom Cargo target directory, point both variables at its debug binaries. The runner creates a temporary daemon home, socket and browser session. It serves pages on loopback, observes the resulting DOM and shuts down its daemon. No running Sahasra service or competitor tools are required for this check.
 
-For example, a successful fill must change `old` to exactly `NEW`. A click on a covered element must return an actionability error and leave both the target and overlay untouched. Inspect the JSON for each observed effect. The command exits with status 1 for a failed check. See the [nine cases](../benchmarks/head-to-head/outcomes.md) and [recorded results](../benchmarks/results/v1.3.4/action-outcomes.md).
+For example, a successful fill must change `old` to exactly `NEW`. A click on a covered element must return an actionability error and leave both the target and overlay untouched. Inspect the JSON for each observed effect. The command exits with status 1 for a failed check.
+
+The second outcome command checks covered hover, read-only fill, disabled menus and option groups, and duplicate option values. Selecting the enabled duplicate must deliver both input and change events. See the [14 cases](../benchmarks/head-to-head/outcomes.md) and [recorded observations](../benchmarks/results/browser-integration/README.md).
 
 ## Choose the right operation
 
@@ -48,4 +52,4 @@ bun run benchmarks/run-local.ts --gate BG-08 --warmup 1 --rounds 7 \
   --format both --output "$results/bg08"
 ```
 
-The [comparison guide](../benchmarks/head-to-head/README.md) describes the required competitor binaries, workload and measurement limits. [Published 1.3.4 timings and memory samples](../benchmarks/results/v1.3.4/README.md) use release binaries. The nine action cases above measure correctness only.
+The [candidate results](../benchmarks/results/browser-candidate/README.md) compare four tools on a Mac and include six pairs of runs against the installed release. The [comparison guide](../benchmarks/head-to-head/README.md) describes the required competitor binaries, workload and measurement limits. [Published 1.3.4 timings and memory samples](../benchmarks/results/v1.3.4/README.md) use release binaries. The 14 action cases above measure correctness only.

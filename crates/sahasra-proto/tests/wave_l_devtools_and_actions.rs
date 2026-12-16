@@ -549,6 +549,58 @@ async fn verify_native_selector_states(driver: &NativeHttpEcoDriver, hand: &Hand
     Ok(())
 }
 
+async fn verify_unsupported_eco_input(
+    driver: &NativeHttpEcoDriver,
+    hand: &HandId,
+    select_handle: &str,
+    submit_handle: &str,
+) -> TestResult {
+    for action in [
+        ActKind::Hover {
+            handle: submit_handle.to_owned(),
+        },
+        ActKind::Scroll {
+            handle: Some(submit_handle.to_owned()),
+            delta_x: 0,
+            delta_y: 120,
+        },
+        ActKind::Scroll {
+            handle: None,
+            delta_x: 0,
+            delta_y: 400,
+        },
+        ActKind::Key {
+            key: "Shift+Tab".to_owned(),
+        },
+        ActKind::Key {
+            key: "DoesNotExist".to_owned(),
+        },
+    ] {
+        let error = expect_err(
+            driver
+                .act(
+                    hand,
+                    &ActRequest {
+                        actions: vec![
+                            action,
+                            ActKind::Select {
+                                handle: select_handle.to_owned(),
+                                value: "free".to_owned(),
+                            },
+                        ],
+                    },
+                )
+                .await,
+            "unsupported native input",
+        )?;
+        assert!(
+            matches!(error, SahasraError::InvalidConfig(ref message) if message.contains("Full Chromium")),
+            "{error:?}"
+        );
+    }
+    Ok(())
+}
+
 async fn verify_native_eco_actions(
     driver: &NativeHttpEcoDriver,
     hand: &HandId,
@@ -560,19 +612,6 @@ async fn verify_native_eco_actions(
             hand,
             &ActRequest {
                 actions: vec![
-                    ActKind::Hover {
-                        handle: submit_handle.to_owned(),
-                    },
-                    ActKind::Scroll {
-                        handle: Some(submit_handle.to_owned()),
-                        delta_x: 0,
-                        delta_y: 120,
-                    },
-                    ActKind::Scroll {
-                        handle: None,
-                        delta_x: 0,
-                        delta_y: 400,
-                    },
                     ActKind::Select {
                         handle: select_handle.to_owned(),
                         value: "enterprise tier".to_owned(),
@@ -600,7 +639,9 @@ async fn verify_native_eco_actions(
             },
         )
         .await?;
-    assert_eq!(act.applied, 8);
+    assert_eq!(act.applied, 5);
+    // Each rejected batch must stop before it can change the selected tier.
+    verify_unsupported_eco_input(driver, hand, select_handle, submit_handle).await?;
 
     let after_select = driver
         .snapshot(
@@ -632,7 +673,7 @@ async fn verify_native_eco_actions(
             .await,
         "invalid native eco option",
     )?;
-    assert!(matches!(bad_opt, SahasraError::ProtocolError(_)));
+    assert!(matches!(bad_opt, SahasraError::TargetNotActionable(_)));
 
     assert!(
         driver
@@ -767,23 +808,23 @@ fn handle_self_heal_cdp_rpc(
         "Accessibility.getFullAXTree" => {
             let nodes = match st.phase {
                 0 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3", "4"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3", "4"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 100 },
                     { "nodeId": "3", "role": { "value": "combobox" }, "name": { "value": "Region" }, "backendDOMNodeId": 101 },
                     { "nodeId": "4", "role": { "value": "button" }, "name": { "value": "" }, "backendDOMNodeId": 102 }
                 ]),
                 1 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 200 },
                     { "nodeId": "3", "role": { "value": "combobox" }, "name": { "value": "Region" }, "backendDOMNodeId": 201 }
                 ]),
                 2 => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": ["2", "3"] },
                     { "nodeId": "2", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 300 },
                     { "nodeId": "3", "role": { "value": "button" }, "name": { "value": "Save Draft" }, "backendDOMNodeId": 301 }
                 ]),
                 _ => json!([
-                    { "nodeId": "1", "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": [] }
+                    { "nodeId": "1", "backendDOMNodeId": 1, "role": { "value": "RootWebArea" }, "name": { "value": "Heal" }, "childIds": [] }
                 ]),
             };
             (

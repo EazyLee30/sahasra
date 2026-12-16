@@ -17,10 +17,19 @@ import copy
 import dataclasses
 import json
 import math
-from typing import TYPE_CHECKING, Any, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union, get_args
+from unicodedata import category
 
 from .errors import SahasraApiError
-from .types import _SELECTOR_STATES, _normalize_protocol_pipeline
+from .types import (
+    ActResponse,
+    BrowserDialogAction,
+    BrowserEngine,
+    NavigateResponse,
+    TabRequest,
+    _SELECTOR_STATES,
+    _normalize_protocol_pipeline,
+)
 
 if TYPE_CHECKING:
     from .async_client import AsyncSahasraClient
@@ -122,7 +131,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "driver": {
                     "type": "string",
-                    "enum": ["chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"],
+                    "enum": list(get_args(BrowserEngine)),
                     "description": "Explicit browser driver",
                 },
                 "interaction": {
@@ -201,6 +210,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "default": False,
                     "description": "If true, also capture and return a fresh full AXTree snapshot",
                 },
+                "include_text": {"type": "boolean"},
+                "include_iframes": {"type": "boolean"},
             },
             "required": ["hand_id"],
         },
@@ -253,10 +264,10 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
     {
         "name": "hand_act",
         "description": (
-            "Execute a single atomic interaction on a compact element handle "
+            "Execute one browser interaction "
             "(click, drag, double_click, type, fill, clear, check, uncheck, focus, "
             "key, press, wait, eval, navigate, hover, select, "
-            "scroll, upload, wait_for_text, wait_for_url, wait_for_selector)."
+            "scroll, upload, waits, history, tab, or dialog)."
         ),
         "inputSchema": {
             "type": "object",
@@ -283,6 +294,11 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "eval",
                         "navigate",
                         "goto",
+                        "back",
+                        "forward",
+                        "reload",
+                        "tab",
+                        "dialog",
                         "hover",
                         "select",
                         "scroll",
@@ -297,7 +313,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "ref": {
                     "type": "string",
-                    "description": "Compact element handle such as @h1:e5",
+                    "description": "Element handle, tab ID for select/close, or pending dialog ID",
                 },
                 "handle": {
                     "type": "string",
@@ -310,11 +326,14 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "text": {
                     "type": "string",
-                    "description": "Text to type, fill, or wait for",
+                    "description": "Text to type, fill, wait for, or submit when accepting a prompt",
                 },
                 "value": {
                     "type": "string",
-                    "description": "Destination handle for `drag`, option for `select`, or alias for `text`",
+                    "description": (
+                        "Use open, select, or close for a tab and accept or dismiss for a dialog. "
+                        "Also used for drag, select, and typing."
+                    ),
                 },
                 "submit": {
                     "type": "boolean",
@@ -366,7 +385,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "url": {
                     "type": "string",
-                    "description": "Target URL for navigate/goto action",
+                    "description": "URL for navigate, opening a tab, or enabling a download",
                 },
                 "expected_rev": {
                     "type": "integer",
@@ -378,6 +397,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "default": False,
                     "description": "If true, follow up with an incremental AXTree diff",
                 },
+                "include_text": {"type": "boolean"},
+                "include_iframes": {"type": "boolean"},
             },
             "required": ["hand_id", "action"],
         },
@@ -386,7 +407,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_batch",
         "description": (
             "Execute a sequence of atomic actions locally in one round trip and "
-            "optionally return a Delta Diff."
+            "optionally return a Delta Diff. A native history action must be the only step."
         ),
         "inputSchema": {
             "type": "object",
@@ -405,6 +426,8 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "default": False,
                     "description": "If true, follow up with an incremental AXTree diff",
                 },
+                "include_text": {"type": "boolean"},
+                "include_iframes": {"type": "boolean"},
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -1217,7 +1240,7 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_inspect",
         "description": (
             "Read-only DevTools inspection of a Hand (`console`, `network`, "
-            "`screenshot`, `pdf`, or `downloads`)."
+            "`screenshot`, `pdf`, `dialog`, `tabs`, or `downloads`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1228,7 +1251,9 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 },
                 "kind": {
                     "type": "string",
-                    "enum": ["console", "network", "screenshot", "pdf", "downloads"],
+                    "enum": [
+                        "console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads",
+                    ],
                     "description": "Inspection kind",
                 },
                 "level": {
@@ -1454,6 +1479,34 @@ def _require_str(
     return value
 
 
+def _require_hand_id(args: Mapping[str, Any]) -> str:
+    raw = _require_str(args, "hand_id")
+    hand_id = raw.strip()
+    if (
+        hand_id == "."
+        or any(part in hand_id for part in ("..", "/", "\\"))
+        or any(category(ch) == "Cc" for ch in raw)
+    ):
+        raise _invalid_config("`hand_id` must be a single Hand ID or name")
+    return hand_id
+
+
+def _require_browser_ref(args: Mapping[str, Any], *, trim: bool = False) -> str:
+    raw = _require_str(args, "ref")
+    ref = raw.strip() if trim else raw
+    if any(ch.isspace() or category(ch) == "Cc" for ch in ref):
+        raise _invalid_config("`ref` must be an opaque ID from `hand_inspect`")
+    return ref
+
+
+def _reject_unexpected_args(
+    args: Mapping[str, Any], allowed: tuple[str, ...], operation: str
+) -> None:
+    for field, value in args.items():
+        if value is not None and field not in allowed:
+            raise _invalid_config(f"{operation} does not accept `{field}`")
+
+
 def _require_one_of_str(
     args: Mapping[str, Any],
     keys: tuple[str, ...],
@@ -1669,7 +1722,7 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         else:
             raise _invalid_config("`upload` `files` must be a list of file path strings")
         return {"kind": "upload", "handle": handle, "files": file_list}
-    if verb in ("wait_for_text", "wait-text"):
+    if verb in ("wait_for_text", "wait_text", "wait-text"):
         out = {
             "kind": "wait_for_text",
             "text": _require_str(step, "text"),
@@ -1681,16 +1734,16 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
-    if verb in ("wait_for_url", "wait-url"):
+    if verb in ("wait_for_url", "wait_url", "wait-url"):
         out = {
             "kind": "wait_for_url",
-            "pattern": _require_str(step, "pattern"),
+            "pattern": _require_one_of_str(step, ("pattern", "url")).strip(),
         }
         timeout_ms = _opt_int(step, "timeout_ms", minimum=0)
         if timeout_ms is not None:
             out["timeout_ms"] = timeout_ms
         return out
-    if verb in ("wait_for_selector", "wait-selector"):
+    if verb in ("wait_for_selector", "wait_selector", "wait-selector"):
         out = {
             "kind": "wait_for_selector",
             "selector": _require_str(step, "selector"),
@@ -1876,6 +1929,10 @@ def _extract_hand_create_params(args: Mapping[str, Any]) -> dict[str, Any]:
         "url": _opt_str(args, "url"),
     }
     if driver := _opt_str(args, "driver"):
+        driver = driver.strip()
+        if driver not in get_args(BrowserEngine):
+            supported = ", ".join(get_args(BrowserEngine))
+            raise _invalid_config(f"Invalid `driver`; expected one of {supported}")
         params["engine"] = driver
     return params
 
@@ -1891,22 +1948,58 @@ def _extract_hand_list_params(args: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_HistoryAction = Literal["back", "forward", "reload"]
+
+
+def _native_history_action(args: Mapping[str, Any]) -> Optional[_HistoryAction]:
+    action = args.get("action")
+    kind = args.get("kind")
+    verbs = get_args(_HistoryAction)
+    verb = action if action in verbs else kind
+    if verb not in verbs:
+        return None
+    if action is not None and kind is not None and action != kind:
+        raise _invalid_config("`action` and `kind` must agree for a history action")
+    _reject_unexpected_args(
+        args,
+        (
+            "action", "kind", "hand_id", "return_snapshot", "return_diff",
+            "include_text", "include_iframes", "expected_rev",
+        ),
+        f"History action `{verb}`",
+    )
+    return verb
+
+
+def _history_act_response(response: NavigateResponse) -> ActResponse:
+    return ActResponse(
+        hand_id=response.hand_id,
+        applied=1,
+        url=response.url,
+        snapshot_rev=response.snapshot_rev,
+    )
+
+
 def _extract_hand_navigate_params(args: Mapping[str, Any]) -> dict[str, Any]:
-    hand_id = _require_str(args, "hand_id")
+    hand_id = _require_hand_id(args)
     action = (_opt_str(args, "action") or "goto").strip().lower()
     if action not in ("goto", "back", "forward", "reload"):
         raise _invalid_config(
             f"Invalid navigate action `{action}`; expected goto, back, forward, or reload"
         )
-    url = _opt_str(args, "url")
-    if action == "goto" and url is None:
-        raise _invalid_config("`hand_navigate` with action=`goto` requires `url`")
+    if action == "goto":
+        url = _require_str(args, "url")
+    else:
+        _native_history_action(dict(args, action=action))
+        url = None
     return_snapshot = bool(_opt_bool(args, "return_snapshot", default=False))
     return {
         "hand_id": hand_id,
         "action": action,
         "url": url,
         "return_snapshot": return_snapshot,
+        "include_text": _opt_bool(args, "include_text"),
+        "include_iframes": _opt_bool(args, "include_iframes"),
     }
 
 
@@ -1942,34 +2035,73 @@ def _hand_act_download(args: Mapping[str, Any]) -> Optional[dict[str, str]]:
     return None
 
 
+def _tab_request(args: Mapping[str, Any]) -> TabRequest:
+    value = _require_str(args, "value").strip()
+    if value == "open":
+        _reject_unexpected_args(args, ("hand_id", "action", "value", "url"), "Tab open")
+        url = _opt_str(args, "url")
+        return {"action": "open", "url": url.strip()} if url else {"action": "open"}
+    if value == "select" or value == "close":
+        _reject_unexpected_args(args, ("hand_id", "action", "value", "ref"), f"Tab {value}")
+        return {"action": value, "tab_id": _require_browser_ref(args, trim=True)}
+    raise _invalid_config("Tab `value` must be `select`, `open`, or `close`")
+
+
+def _dialog_decision(
+    args: Mapping[str, Any],
+) -> tuple[str, BrowserDialogAction, Optional[str]]:
+    _reject_unexpected_args(
+        args, ("hand_id", "action", "value", "ref", "text"), "Dialog action"
+    )
+    value = _require_str(args, "value").strip()
+    if value != "accept" and value != "dismiss":
+        raise _invalid_config("Dialog `value` must be `accept` or `dismiss`")
+    dialog_id = _require_browser_ref(args)
+    text = _opt_str(args, "text", allow_empty=True)
+    if value == "dismiss" and text is not None:
+        raise _invalid_config("Dialog `text` is only valid when accepting a prompt")
+    return dialog_id, value, text
+
+
 def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
-    hand_id = _require_str(args, "hand_id")
-    step = normalize_action_step(args)
+    history = _native_history_action(args)
     return_diff = bool(_opt_bool(args, "return_diff", default=False))
     expected_rev = _opt_int(args, "expected_rev", minimum=0)
     return {
-        "hand_id": hand_id,
-        "step": step,
+        "step": normalize_action_step(args) if history is None else None,
+        "history": history,
         "return_diff": return_diff,
         "expected_rev": expected_rev,
+        "include_text": _opt_bool(args, "include_text"),
+        "include_iframes": _opt_bool(args, "include_iframes"),
     }
 
 
 def _extract_hand_batch_params(args: Mapping[str, Any]) -> dict[str, Any]:
-    hand_id = _require_str(args, "hand_id")
-    raw_steps = args.get("steps") if "steps" in args else args.get("actions")
+    hand_id = _require_hand_id(args)
+    raw_steps = args.get("steps") if args.get("steps") is not None else args.get("actions")
     if not isinstance(raw_steps, list) or len(raw_steps) == 0:
         raise _invalid_config(
             "`hand_batch` requires a non-empty `steps` or `actions` array"
         )
-    steps = [normalize_action_step(step) for step in raw_steps]
+    steps = []
+    history = None
+    for step in raw_steps:
+        history = _native_history_action(step) if isinstance(step, Mapping) else None
+        if history is None:
+            steps.append(normalize_action_step(step))
+        elif len(raw_steps) != 1:
+            raise _invalid_config("A history action must be the only batch step")
     return_diff = bool(_opt_bool(args, "return_diff", default=False))
     expected_rev = _opt_int(args, "expected_rev", minimum=0)
     return {
         "hand_id": hand_id,
         "steps": steps,
+        "history": history,
         "return_diff": return_diff,
         "expected_rev": expected_rev,
+        "include_text": _opt_bool(args, "include_text"),
+        "include_iframes": _opt_bool(args, "include_iframes"),
     }
 
 
@@ -2318,7 +2450,7 @@ def _extract_script_run_params(args: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
-    hand_id = _require_str(args, "hand_id")
+    hand_id = _require_hand_id(args)
     kind = _require_str(args, "kind").strip().lower()
     if _opt_bool(args, "clear") is True:
         raise _invalid_config(
@@ -2327,6 +2459,9 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
 
     if kind != "network" and ("request_id" in args or "include_body" in args):
         raise _invalid_config("`request_id` and `include_body` require `kind=network`")
+    if kind in ("dialog", "tabs"):
+        _reject_unexpected_args(args, ("hand_id", "kind", "clear"), f"Inspection kind `{kind}`")
+        return {"hand_id": hand_id, "kind": kind}
     if kind == "downloads":
         return {"hand_id": hand_id, "kind": kind}
 
@@ -2397,7 +2532,7 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     raise _invalid_config(
-        f"Invalid `kind` `{kind}`; expected `console`, `network`, `screenshot`, `pdf`, or `downloads`"
+        f"Invalid `kind` `{kind}`; expected console, network, screenshot, pdf, dialog, tabs, or downloads"
     )
 
 
@@ -2455,7 +2590,12 @@ def dispatch_tool_call(
         )
         serialized = _serialize_value(nav_resp)
         if params["return_snapshot"] and isinstance(serialized, dict):
-            snap = client.snapshot(params["hand_id"], mode="full")
+            snap = client.snapshot(
+                params["hand_id"],
+                mode="full",
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
+            )
             serialized["snapshot"] = _serialize_value(snap)
         return {"tool": name, "result": serialized}
 
@@ -2475,30 +2615,51 @@ def dispatch_tool_call(
         )
 
     if name == "hand_act":
+        hand_id = _require_hand_id(args)
         download = _hand_act_download(args)
         if download is not None:
-            return _wrap_result(name, client.control_browser_download(_require_str(args, "hand_id"), download))
+            return _wrap_result(name, client.control_browser_download(hand_id, download))
+        action = (_opt_str(args, "action") or "").strip().lower()
+        if action == "tab":
+            return _wrap_result(name, client.change_tab(hand_id, _tab_request(args)))
+        if action == "dialog":
+            dialog_id, decision, text = _dialog_decision(args)
+            return _wrap_result(
+                name, client.resolve_browser_dialog(hand_id, dialog_id, decision, text=text)
+            )
         params = _extract_hand_act_params(args)
-        act_resp = client.act(params["hand_id"], [params["step"]])
+        if params["history"] is None:
+            act_resp = client.act(hand_id, [params["step"]])
+        else:
+            act_resp = _history_act_response(client.navigate(hand_id, action=params["history"]))
         serialized = _serialize_value(act_resp)
         if params["return_diff"] and isinstance(serialized, dict):
             diff = client.snapshot(
-                params["hand_id"],
+                hand_id,
                 mode="diff",
                 since_rev=params["expected_rev"],
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
             )
             serialized["diff"] = _serialize_value(diff)
         return {"tool": name, "result": serialized}
 
     if name == "hand_batch":
         params = _extract_hand_batch_params(args)
-        batch_resp = client.batch(params["hand_id"], params["steps"])
+        if params["history"] is None:
+            batch_resp = client.batch(params["hand_id"], params["steps"])
+        else:
+            batch_resp = _history_act_response(
+                client.navigate(params["hand_id"], action=params["history"])
+            )
         serialized = _serialize_value(batch_resp)
         if params["return_diff"] and isinstance(serialized, dict):
             diff = client.snapshot(
                 params["hand_id"],
                 mode="diff",
                 since_rev=params["expected_rev"],
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
             )
             serialized["diff"] = _serialize_value(diff)
         return {"tool": name, "result": serialized}
@@ -2705,6 +2866,10 @@ def dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "tabs":
+            return _wrap_result(name, client.list_tabs(params["hand_id"]))
+        if kind == "dialog":
+            return _wrap_result(name, client.browser_dialog(params["hand_id"]))
         if kind == "downloads":
             return _wrap_result(name, client.browser_downloads(params["hand_id"]))
         if kind == "console":
@@ -2811,7 +2976,12 @@ async def async_dispatch_tool_call(
         )
         serialized = _serialize_value(nav_resp)
         if params["return_snapshot"] and isinstance(serialized, dict):
-            snap = await client.snapshot(params["hand_id"], mode="full")
+            snap = await client.snapshot(
+                params["hand_id"],
+                mode="full",
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
+            )
             serialized["snapshot"] = _serialize_value(snap)
         return {"tool": name, "result": serialized}
 
@@ -2831,30 +3001,51 @@ async def async_dispatch_tool_call(
         )
 
     if name == "hand_act":
+        hand_id = _require_hand_id(args)
         download = _hand_act_download(args)
         if download is not None:
-            return _wrap_result(name, await client.control_browser_download(_require_str(args, "hand_id"), download))
+            return _wrap_result(name, await client.control_browser_download(hand_id, download))
+        action = (_opt_str(args, "action") or "").strip().lower()
+        if action == "tab":
+            return _wrap_result(name, await client.change_tab(hand_id, _tab_request(args)))
+        if action == "dialog":
+            dialog_id, decision, text = _dialog_decision(args)
+            return _wrap_result(
+                name, await client.resolve_browser_dialog(hand_id, dialog_id, decision, text=text)
+            )
         params = _extract_hand_act_params(args)
-        act_resp = await client.act(params["hand_id"], [params["step"]])
+        if params["history"] is None:
+            act_resp = await client.act(hand_id, [params["step"]])
+        else:
+            act_resp = _history_act_response(await client.navigate(hand_id, action=params["history"]))
         serialized = _serialize_value(act_resp)
         if params["return_diff"] and isinstance(serialized, dict):
             diff = await client.snapshot(
-                params["hand_id"],
+                hand_id,
                 mode="diff",
                 since_rev=params["expected_rev"],
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
             )
             serialized["diff"] = _serialize_value(diff)
         return {"tool": name, "result": serialized}
 
     if name == "hand_batch":
         params = _extract_hand_batch_params(args)
-        batch_resp = await client.batch(params["hand_id"], params["steps"])
+        if params["history"] is None:
+            batch_resp = await client.batch(params["hand_id"], params["steps"])
+        else:
+            batch_resp = _history_act_response(
+                await client.navigate(params["hand_id"], action=params["history"])
+            )
         serialized = _serialize_value(batch_resp)
         if params["return_diff"] and isinstance(serialized, dict):
             diff = await client.snapshot(
                 params["hand_id"],
                 mode="diff",
                 since_rev=params["expected_rev"],
+                include_text=params["include_text"],
+                include_iframes=params["include_iframes"],
             )
             serialized["diff"] = _serialize_value(diff)
         return {"tool": name, "result": serialized}
@@ -3061,6 +3252,10 @@ async def async_dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "tabs":
+            return _wrap_result(name, await client.list_tabs(params["hand_id"]))
+        if kind == "dialog":
+            return _wrap_result(name, await client.browser_dialog(params["hand_id"]))
         if kind == "downloads":
             return _wrap_result(name, await client.browser_downloads(params["hand_id"]))
         if kind == "console":

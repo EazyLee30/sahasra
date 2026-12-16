@@ -918,11 +918,18 @@ impl EcoCdpDriver {
 
         match matches.as_slice() {
             [healed_id] => {
-                self.snapshots
+                if self
+                    .snapshots
                     .lock()
                     .await
-                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
-                Ok(*healed_id)
+                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id)
+                {
+                    Ok(*healed_id)
+                } else {
+                    Err(SahasraError::TargetNotActionable(format!(
+                        "{STALE_ELEMENT_REF_CODE}: handle expired or replacement belongs to another active handle"
+                    )))
+                }
             }
             [] => Err(SahasraError::ProtocolError(format!(
                 "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
@@ -2356,6 +2363,9 @@ fn build_js_scroll_script(
 
 fn check_js_action_outcome(result: &Value, action: &str, target: &str) -> SahasraResult<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        if let Some(reason) = result["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         let reason = result
             .get("error")
             .and_then(Value::as_str)

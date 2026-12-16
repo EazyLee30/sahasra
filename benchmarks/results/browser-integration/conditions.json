@@ -1,0 +1,2562 @@
+{
+  "sampling": "Raw elapsed seconds and one-minute system load average, sampled on entry, about every 10 seconds and on exit. Load refers to the system run queue. Each pair-* record points to a sample under repeats/. Empty competitor paths select Sahasra for the alternating runs. RESULT replaces the output prefix. Source identifies the product, runner identifies the benchmark code.",
+  "runs": [
+    {
+      "label": "actions-installed",
+      "start": "2026-12-16T13:24:13+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T13:25:23+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 69.4,
+        "load1mMedian": 73.16,
+        "load1mRange": [
+          55.23,
+          84.11
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          55.23
+        ],
+        [
+          10,
+          63.06
+        ],
+        [
+          20,
+          66.95
+        ],
+        [
+          30,
+          67.48
+        ],
+        [
+          40,
+          78.85
+        ],
+        [
+          50,
+          80.2
+        ],
+        [
+          60,
+          84.11
+        ],
+        [
+          69.4,
+          83.28
+        ]
+      ]
+    },
+    {
+      "label": "targets-installed",
+      "start": "2026-12-16T13:25:24+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--targeting",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T13:26:31+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 66.3,
+        "load1mMedian": 61.4,
+        "load1mRange": [
+          46.98,
+          83.28
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          83.28
+        ],
+        [
+          10,
+          76.5
+        ],
+        [
+          20,
+          69.76
+        ],
+        [
+          30,
+          63.94
+        ],
+        [
+          40,
+          58.86
+        ],
+        [
+          50,
+          56.86
+        ],
+        [
+          60.1,
+          50.46
+        ],
+        [
+          66.3,
+          46.98
+        ]
+      ]
+    },
+    {
+      "label": "actions-guard",
+      "start": "2026-12-16T13:31:57+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--sahasra-only",
+        "--require-pass",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T13:32:11+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 12.9,
+        "load1mMedian": 21.03,
+        "load1mRange": [
+          17.83,
+          21.03
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          17.83
+        ],
+        [
+          10,
+          21.03
+        ],
+        [
+          12.9,
+          21.03
+        ]
+      ]
+    },
+    {
+      "label": "targets-guard",
+      "start": "2026-12-16T13:32:11+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--sahasra-only",
+        "--targeting",
+        "--require-pass",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T13:32:17+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 6.3,
+        "load1mMedian": 20.23,
+        "load1mRange": [
+          19.42,
+          21.03
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          21.03
+        ],
+        [
+          6.3,
+          19.42
+        ]
+      ]
+    },
+    {
+      "label": "actions-candidate",
+      "start": "2026-12-16T14:05:59+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T14:06:59+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 59.4,
+        "load1mMedian": 45.48,
+        "load1mRange": [
+          39.89,
+          51.25
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          51.25
+        ],
+        [
+          10,
+          47.33
+        ],
+        [
+          20,
+          50.02
+        ],
+        [
+          30,
+          45.48
+        ],
+        [
+          40,
+          42.16
+        ],
+        [
+          50,
+          39.89
+        ],
+        [
+          59.4,
+          40.01
+        ]
+      ]
+    },
+    {
+      "label": "targets-candidate",
+      "start": "2026-12-16T14:06:59+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/outcomes.ts",
+        "--targeting",
+        "--output",
+        "RESULT.json"
+      ],
+      "end": "2026-12-16T14:08:15+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 76.1,
+        "load1mMedian": 36.8,
+        "load1mRange": [
+          31.64,
+          40.01
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          40.01
+        ],
+        [
+          10,
+          39.12
+        ],
+        [
+          20,
+          34.5
+        ],
+        [
+          30,
+          31.64
+        ],
+        [
+          40.1,
+          32.61
+        ],
+        [
+          50.1,
+          37.11
+        ],
+        [
+          60.1,
+          35.48
+        ],
+        [
+          70.1,
+          36.8
+        ],
+        [
+          76.1,
+          37.3
+        ]
+      ]
+    },
+    {
+      "label": "comparison-candidate",
+      "start": "2026-12-16T13:58:28+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "3",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "end": "2026-12-16T14:05:52+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 443.2,
+        "load1mMedian": 16.16,
+        "load1mRange": [
+          8.07,
+          55.25
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          15.67
+        ],
+        [
+          10,
+          19.02
+        ],
+        [
+          20,
+          16.94
+        ],
+        [
+          30,
+          15.62
+        ],
+        [
+          40,
+          16.14
+        ],
+        [
+          50,
+          14.86
+        ],
+        [
+          60.1,
+          13.55
+        ],
+        [
+          70.1,
+          12.15
+        ],
+        [
+          80.1,
+          11.4
+        ],
+        [
+          90.1,
+          10.47
+        ],
+        [
+          100.1,
+          11.26
+        ],
+        [
+          110.1,
+          11.83
+        ],
+        [
+          120.1,
+          18.34
+        ],
+        [
+          130.1,
+          16.13
+        ],
+        [
+          140.1,
+          17.12
+        ],
+        [
+          150.1,
+          15.4
+        ],
+        [
+          160.1,
+          16.19
+        ],
+        [
+          170.1,
+          17.43
+        ],
+        [
+          180.1,
+          15.9
+        ],
+        [
+          190.1,
+          16.23
+        ],
+        [
+          200.1,
+          19.24
+        ],
+        [
+          210.1,
+          16.96
+        ],
+        [
+          220.1,
+          16.96
+        ],
+        [
+          230.1,
+          16.09
+        ],
+        [
+          240.1,
+          14.6
+        ],
+        [
+          250.1,
+          12.97
+        ],
+        [
+          260.1,
+          11.36
+        ],
+        [
+          270.1,
+          10.21
+        ],
+        [
+          280.1,
+          9.74
+        ],
+        [
+          290.1,
+          8.62
+        ],
+        [
+          300.2,
+          8.07
+        ],
+        [
+          310.2,
+          8.18
+        ],
+        [
+          320.2,
+          12.62
+        ],
+        [
+          330.2,
+          17.37
+        ],
+        [
+          340.2,
+          16.76
+        ],
+        [
+          350.2,
+          20.22
+        ],
+        [
+          360.2,
+          22.45
+        ],
+        [
+          370.2,
+          25.94
+        ],
+        [
+          380.2,
+          31.43
+        ],
+        [
+          390.2,
+          33.36
+        ],
+        [
+          400.2,
+          33.58
+        ],
+        [
+          410.2,
+          34.47
+        ],
+        [
+          420.3,
+          41.92
+        ],
+        [
+          430.3,
+          48.37
+        ],
+        [
+          440.3,
+          55.25
+        ],
+        [
+          443.2,
+          55.25
+        ]
+      ]
+    },
+    {
+      "label": "comparison-installed",
+      "start": "2026-12-16T14:27:06+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "3",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "end": "2026-12-16T14:37:48+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 641.9,
+        "load1mMedian": 51.78,
+        "load1mRange": [
+          18.35,
+          80.41
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          21.45
+        ],
+        [
+          10,
+          19.39
+        ],
+        [
+          20,
+          19.32
+        ],
+        [
+          30,
+          20
+        ],
+        [
+          40,
+          18.35
+        ],
+        [
+          50,
+          28.48
+        ],
+        [
+          60,
+          40.45
+        ],
+        [
+          70,
+          54.01
+        ],
+        [
+          80,
+          59.86
+        ],
+        [
+          90,
+          65.73
+        ],
+        [
+          100,
+          65.99
+        ],
+        [
+          110,
+          70.29
+        ],
+        [
+          120.1,
+          72.02
+        ],
+        [
+          130.1,
+          79.88
+        ],
+        [
+          140.1,
+          80.41
+        ],
+        [
+          150.1,
+          75.94
+        ],
+        [
+          160.1,
+          75.2
+        ],
+        [
+          170.1,
+          76.95
+        ],
+        [
+          180.1,
+          76.86
+        ],
+        [
+          190.1,
+          76.15
+        ],
+        [
+          200.1,
+          71.47
+        ],
+        [
+          210.1,
+          64.22
+        ],
+        [
+          220.1,
+          60.87
+        ],
+        [
+          230.1,
+          57.3
+        ],
+        [
+          240.1,
+          53.26
+        ],
+        [
+          250.1,
+          47.47
+        ],
+        [
+          260.2,
+          44.21
+        ],
+        [
+          270.2,
+          41.76
+        ],
+        [
+          280.2,
+          36.26
+        ],
+        [
+          290.2,
+          31.75
+        ],
+        [
+          300.2,
+          29.28
+        ],
+        [
+          310.2,
+          26.97
+        ],
+        [
+          320.2,
+          24.67
+        ],
+        [
+          330.2,
+          28.07
+        ],
+        [
+          340.2,
+          25.36
+        ],
+        [
+          350.2,
+          23.01
+        ],
+        [
+          360.2,
+          20.72
+        ],
+        [
+          370.2,
+          19.32
+        ],
+        [
+          380.2,
+          23.65
+        ],
+        [
+          390.2,
+          26.23
+        ],
+        [
+          400.2,
+          25.23
+        ],
+        [
+          410.2,
+          26.02
+        ],
+        [
+          420.2,
+          28.5
+        ],
+        [
+          430.2,
+          38.26
+        ],
+        [
+          440.2,
+          46.11
+        ],
+        [
+          450.3,
+          50.51
+        ],
+        [
+          460.3,
+          65.65
+        ],
+        [
+          470.3,
+          71.16
+        ],
+        [
+          480.3,
+          73.69
+        ],
+        [
+          490.3,
+          71.32
+        ],
+        [
+          500.3,
+          73.71
+        ],
+        [
+          510.3,
+          71.42
+        ],
+        [
+          520.3,
+          63.25
+        ],
+        [
+          530.3,
+          54.97
+        ],
+        [
+          540.3,
+          51.74
+        ],
+        [
+          550.3,
+          65.57
+        ],
+        [
+          560.4,
+          67.66
+        ],
+        [
+          570.4,
+          63.09
+        ],
+        [
+          580.4,
+          59.12
+        ],
+        [
+          590.4,
+          51.81
+        ],
+        [
+          600.4,
+          61.65
+        ],
+        [
+          610.4,
+          56.32
+        ],
+        [
+          620.4,
+          50.3
+        ],
+        [
+          630.4,
+          44.75
+        ],
+        [
+          640.4,
+          39.46
+        ],
+        [
+          641.9,
+          39.46
+        ]
+      ]
+    },
+    {
+      "label": "live-gates",
+      "start": "2026-12-16T14:11:13+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "all",
+        "--warmup",
+        "1",
+        "--rounds",
+        "7",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "end": "2026-12-16T14:15:54+00:00",
+      "exitCode": 1,
+      "summary": {
+        "seconds": 280.8,
+        "load1mMedian": 118.41,
+        "load1mRange": [
+          94.88,
+          142.53
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          94.88
+        ],
+        [
+          10.1,
+          108.79
+        ],
+        [
+          20.1,
+          116.49
+        ],
+        [
+          30.1,
+          128.79
+        ],
+        [
+          40.1,
+          127.15
+        ],
+        [
+          50.1,
+          134.98
+        ],
+        [
+          60.1,
+          136.6
+        ],
+        [
+          70.1,
+          130.42
+        ],
+        [
+          80.1,
+          135.09
+        ],
+        [
+          90.1,
+          142.53
+        ],
+        [
+          100.1,
+          140.05
+        ],
+        [
+          110.1,
+          133.44
+        ],
+        [
+          120.1,
+          134.29
+        ],
+        [
+          130.2,
+          125.88
+        ],
+        [
+          140.2,
+          116.11
+        ],
+        [
+          150.2,
+          111.62
+        ],
+        [
+          160.2,
+          105.15
+        ],
+        [
+          170.2,
+          98.51
+        ],
+        [
+          180.2,
+          97.35
+        ],
+        [
+          190.2,
+          96.95
+        ],
+        [
+          200.2,
+          97.04
+        ],
+        [
+          210.2,
+          103.23
+        ],
+        [
+          220.2,
+          106.45
+        ],
+        [
+          230.2,
+          110.39
+        ],
+        [
+          240.3,
+          115.18
+        ],
+        [
+          250.3,
+          117.37
+        ],
+        [
+          260.3,
+          119.46
+        ],
+        [
+          270.3,
+          120.16
+        ],
+        [
+          280.3,
+          135.93
+        ],
+        [
+          280.8,
+          135.93
+        ]
+      ]
+    },
+    {
+      "label": "live-gates-repeat",
+      "start": "2026-12-16T14:37:48+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "all",
+        "--warmup",
+        "1",
+        "--rounds",
+        "7",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "end": "2026-12-16T14:42:18+00:00",
+      "exitCode": 1,
+      "summary": {
+        "seconds": 269.5,
+        "load1mMedian": 59.08,
+        "load1mRange": [
+          37.59,
+          85.63
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          39.46
+        ],
+        [
+          10,
+          37.59
+        ],
+        [
+          20,
+          52.61
+        ],
+        [
+          30,
+          78.22
+        ],
+        [
+          40,
+          82.54
+        ],
+        [
+          50.1,
+          84.82
+        ],
+        [
+          60.1,
+          85.63
+        ],
+        [
+          70.2,
+          82.79
+        ],
+        [
+          80.2,
+          74.81
+        ],
+        [
+          90.2,
+          68.67
+        ],
+        [
+          100.2,
+          59.89
+        ],
+        [
+          110.2,
+          56.18
+        ],
+        [
+          120.2,
+          58.27
+        ],
+        [
+          130.2,
+          51.63
+        ],
+        [
+          140.4,
+          50.72
+        ],
+        [
+          150.4,
+          49.55
+        ],
+        [
+          160.4,
+          54.81
+        ],
+        [
+          170.4,
+          63.55
+        ],
+        [
+          180.5,
+          60.2
+        ],
+        [
+          190.5,
+          55.55
+        ],
+        [
+          200.5,
+          52.84
+        ],
+        [
+          210.5,
+          48.99
+        ],
+        [
+          220.5,
+          52.29
+        ],
+        [
+          230.5,
+          56.91
+        ],
+        [
+          240.6,
+          63.42
+        ],
+        [
+          250.7,
+          64.93
+        ],
+        [
+          260.7,
+          64.67
+        ],
+        [
+          269.5,
+          62.41
+        ]
+      ]
+    },
+    {
+      "label": "live-gates-final",
+      "start": "2026-12-16T14:50:46+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "all",
+        "--warmup",
+        "1",
+        "--rounds",
+        "7",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 3558.47,
+        "Swapouts": 4273.61
+      },
+      "end": "2026-12-16T14:52:35+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 109.4,
+        "load1mMedian": 16.96,
+        "load1mRange": [
+          10.76,
+          22.16
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          10.76
+        ],
+        [
+          10,
+          12.25
+        ],
+        [
+          20,
+          12.96
+        ],
+        [
+          30,
+          20.62
+        ],
+        [
+          40,
+          20.65
+        ],
+        [
+          50,
+          18.39
+        ],
+        [
+          60,
+          17.11
+        ],
+        [
+          70,
+          16.81
+        ],
+        [
+          80.1,
+          16.57
+        ],
+        [
+          90.1,
+          15.86
+        ],
+        [
+          100.1,
+          20.55
+        ],
+        [
+          109.4,
+          22.16
+        ]
+      ]
+    },
+    {
+      "label": "startup-20",
+      "start": "2026-12-16T14:42:18+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "BG-01",
+        "--warmup",
+        "1",
+        "--rounds",
+        "20",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "end": "2026-12-16T14:43:27+00:00",
+      "exitCode": 1,
+      "summary": {
+        "seconds": 68.6,
+        "load1mMedian": 62.35,
+        "load1mRange": [
+          56.75,
+          67.04
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          62.41
+        ],
+        [
+          10,
+          56.75
+        ],
+        [
+          20,
+          57.3
+        ],
+        [
+          30,
+          64.82
+        ],
+        [
+          40,
+          67.04
+        ],
+        [
+          50.1,
+          66.62
+        ],
+        [
+          60.1,
+          62.3
+        ],
+        [
+          68.6,
+          57.44
+        ]
+      ]
+    },
+    {
+      "label": "startup-release-20",
+      "start": "2026-12-16T14:52:36+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "BG-01",
+        "--warmup",
+        "1",
+        "--rounds",
+        "20",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 560.44,
+        "Swapouts": 389.56
+      },
+      "end": "2026-12-16T14:53:08+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 32.2,
+        "load1mMedian": 19.21,
+        "load1mRange": [
+          17.88,
+          22.16
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          22.16
+        ],
+        [
+          10,
+          21.14
+        ],
+        [
+          20,
+          19.21
+        ],
+        [
+          30,
+          17.88
+        ],
+        [
+          32.2,
+          17.88
+        ]
+      ]
+    },
+    {
+      "label": "startup-candidate-20",
+      "start": "2026-12-16T14:53:08+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "bun",
+        "run",
+        "benchmarks/run-local.ts",
+        "--gate",
+        "BG-01",
+        "--warmup",
+        "1",
+        "--rounds",
+        "20",
+        "--format",
+        "both",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 652.7,
+        "Swapouts": 549.25
+      },
+      "end": "2026-12-16T14:53:45+00:00",
+      "exitCode": 1,
+      "summary": {
+        "seconds": 36,
+        "load1mMedian": 17.25,
+        "load1mRange": [
+          15.51,
+          17.88
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          17.88
+        ],
+        [
+          10,
+          17.25
+        ],
+        [
+          20,
+          15.51
+        ],
+        [
+          30,
+          16.25
+        ],
+        [
+          36,
+          17.67
+        ]
+      ]
+    },
+    {
+      "label": "pair-01-release",
+      "start": "2026-12-16T14:43:41+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 1264.86,
+        "Swapouts": 236.31
+      },
+      "end": "2026-12-16T14:44:12+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 29.7,
+        "load1mMedian": 43.44,
+        "load1mRange": [
+          38.35,
+          46.69
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          46.69
+        ],
+        [
+          10,
+          44.66
+        ],
+        [
+          20.1,
+          42.22
+        ],
+        [
+          29.7,
+          38.35
+        ]
+      ]
+    },
+    {
+      "label": "pair-01-guard",
+      "start": "2026-12-16T14:44:38+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 160.92,
+        "Swapouts": 0
+      },
+      "end": "2026-12-16T14:44:57+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 19.3,
+        "load1mMedian": 25.22,
+        "load1mRange": [
+          23.72,
+          26.97
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          26.97
+        ],
+        [
+          10,
+          25.22
+        ],
+        [
+          19.3,
+          23.72
+        ]
+      ]
+    },
+    {
+      "label": "pair-01-pool",
+      "start": "2026-12-16T14:44:58+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 50.39,
+        "Swapouts": 668.38
+      },
+      "end": "2026-12-16T14:45:18+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 20.4,
+        "load1mMedian": 20.11,
+        "load1mRange": [
+          19.05,
+          23.72
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          23.72
+        ],
+        [
+          10,
+          21.16
+        ],
+        [
+          20,
+          19.05
+        ],
+        [
+          20.4,
+          19.05
+        ]
+      ]
+    },
+    {
+      "label": "pair-02-guard",
+      "start": "2026-12-16T14:45:18+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 250.94,
+        "Swapouts": 1879.88
+      },
+      "end": "2026-12-16T14:45:44+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 25.3,
+        "load1mMedian": 19.68,
+        "load1mRange": [
+          17.81,
+          21.47
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          19.05
+        ],
+        [
+          10,
+          17.81
+        ],
+        [
+          20,
+          21.47
+        ],
+        [
+          25.3,
+          20.31
+        ]
+      ]
+    },
+    {
+      "label": "pair-02-release",
+      "start": "2026-12-16T14:45:44+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 112.67,
+        "Swapouts": 0
+      },
+      "end": "2026-12-16T14:46:03+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 18.9,
+        "load1mMedian": 20.31,
+        "load1mRange": [
+          19.95,
+          20.75
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          20.31
+        ],
+        [
+          10,
+          19.95
+        ],
+        [
+          18.9,
+          20.75
+        ]
+      ]
+    },
+    {
+      "label": "pair-02-pool",
+      "start": "2026-12-16T14:46:03+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 252.81,
+        "Swapouts": 0
+      },
+      "end": "2026-12-16T14:46:26+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 22.2,
+        "load1mMedian": 21.86,
+        "load1mRange": [
+          20.75,
+          23.92
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          20.75
+        ],
+        [
+          10,
+          23.92
+        ],
+        [
+          20,
+          22.64
+        ],
+        [
+          22.2,
+          21.07
+        ]
+      ]
+    },
+    {
+      "label": "pair-03-release",
+      "start": "2026-12-16T14:46:26+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 432.91,
+        "Swapouts": 196.88
+      },
+      "end": "2026-12-16T14:46:46+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 19.7,
+        "load1mMedian": 19.22,
+        "load1mRange": [
+          18.89,
+          21.07
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          21.07
+        ],
+        [
+          10,
+          19.22
+        ],
+        [
+          19.7,
+          18.89
+        ]
+      ]
+    },
+    {
+      "label": "pair-03-pool",
+      "start": "2026-12-16T14:46:46+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 458.03,
+        "Swapouts": 1812.88
+      },
+      "end": "2026-12-16T14:47:08+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 21.6,
+        "load1mMedian": 18.02,
+        "load1mRange": [
+          17.16,
+          19.27
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          18.89
+        ],
+        [
+          10,
+          19.27
+        ],
+        [
+          20,
+          17.16
+        ],
+        [
+          21.6,
+          17.16
+        ]
+      ]
+    },
+    {
+      "label": "pair-03-guard",
+      "start": "2026-12-16T14:47:08+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 1443.67,
+        "Swapouts": 1369.11
+      },
+      "end": "2026-12-16T14:47:25+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 17,
+        "load1mMedian": 15.61,
+        "load1mRange": [
+          15.02,
+          17.16
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          17.16
+        ],
+        [
+          10,
+          15.61
+        ],
+        [
+          17,
+          15.02
+        ]
+      ]
+    },
+    {
+      "label": "pair-04-pool",
+      "start": "2026-12-16T14:47:25+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 548.3,
+        "Swapouts": 160.34
+      },
+      "end": "2026-12-16T14:47:45+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 19.9,
+        "load1mMedian": 14.57,
+        "load1mRange": [
+          13.03,
+          15.02
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          15.02
+        ],
+        [
+          10,
+          14.57
+        ],
+        [
+          19.9,
+          13.03
+        ]
+      ]
+    },
+    {
+      "label": "pair-04-guard",
+      "start": "2026-12-16T14:47:46+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 293.2,
+        "Swapouts": 215.77
+      },
+      "end": "2026-12-16T14:48:08+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 21.8,
+        "load1mMedian": 15.27,
+        "load1mRange": [
+          13.03,
+          15.69
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          13.03
+        ],
+        [
+          10,
+          14.84
+        ],
+        [
+          20,
+          15.69
+        ],
+        [
+          21.8,
+          15.69
+        ]
+      ]
+    },
+    {
+      "label": "pair-04-release",
+      "start": "2026-12-16T14:48:08+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 363.45,
+        "Swapouts": 1610.69
+      },
+      "end": "2026-12-16T14:48:33+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 24.4,
+        "load1mMedian": 15.92,
+        "load1mRange": [
+          15.34,
+          17.74
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          15.69
+        ],
+        [
+          10,
+          17.74
+        ],
+        [
+          20,
+          16.15
+        ],
+        [
+          24.4,
+          15.34
+        ]
+      ]
+    },
+    {
+      "label": "pair-05-guard",
+      "start": "2026-12-16T14:48:33+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 998.27,
+        "Swapouts": 2668.88
+      },
+      "end": "2026-12-16T14:49:02+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 28.5,
+        "load1mMedian": 15.58,
+        "load1mRange": [
+          14.52,
+          15.96
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          15.34
+        ],
+        [
+          10,
+          14.52
+        ],
+        [
+          20,
+          15.82
+        ],
+        [
+          28.5,
+          15.96
+        ]
+      ]
+    },
+    {
+      "label": "pair-05-pool",
+      "start": "2026-12-16T14:49:03+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 611.34,
+        "Swapouts": 935.25
+      },
+      "end": "2026-12-16T14:49:27+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 23.7,
+        "load1mMedian": 15.39,
+        "load1mRange": [
+          14.75,
+          15.96
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          15.96
+        ],
+        [
+          10,
+          15.62
+        ],
+        [
+          20,
+          15.17
+        ],
+        [
+          23.7,
+          14.75
+        ]
+      ]
+    },
+    {
+      "label": "pair-05-release",
+      "start": "2026-12-16T14:49:28+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 249.69,
+        "Swapouts": 61.69
+      },
+      "end": "2026-12-16T14:49:46+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 18.4,
+        "load1mMedian": 13.32,
+        "load1mRange": [
+          11.81,
+          14.75
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          14.75
+        ],
+        [
+          10,
+          13.32
+        ],
+        [
+          18.4,
+          11.81
+        ]
+      ]
+    },
+    {
+      "label": "pair-06-pool",
+      "start": "2026-12-16T14:49:46+00:00",
+      "product": "pool",
+      "source": "ad6efba63716da43ceeb6fb125bfba5ae7fa17b2",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "1848b998aeba27aebab3a98b21288df2500dba83ad3ba3a15d27c7789669ce53",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 134.94,
+        "Swapouts": 287.38
+      },
+      "end": "2026-12-16T14:50:05+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 18,
+        "load1mMedian": 12.01,
+        "load1mRange": [
+          11.81,
+          12.09
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          11.81
+        ],
+        [
+          10,
+          12.01
+        ],
+        [
+          18,
+          12.09
+        ]
+      ]
+    },
+    {
+      "label": "pair-06-release",
+      "start": "2026-12-16T14:50:05+00:00",
+      "product": "release",
+      "source": "b5ce5b45ace665949705b5ae840d7dda7bf8f0ea",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "063227a4a2c4d917a1df0d84ece57e3dd8e0e7cf5d886b44eee9e664e04f8c06",
+      "daemonSha256": "1923af8a22e392f009b2fcbc227fa65eb66139f5f07aaee10c9dc5f56310d727",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 128.16,
+        "Swapouts": 0
+      },
+      "end": "2026-12-16T14:50:24+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 19.3,
+        "load1mMedian": 11.96,
+        "load1mRange": [
+          11.68,
+          12.65
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          11.68
+        ],
+        [
+          10,
+          12.65
+        ],
+        [
+          19.3,
+          11.96
+        ]
+      ]
+    },
+    {
+      "label": "pair-06-guard",
+      "start": "2026-12-16T14:50:24+00:00",
+      "product": "guard",
+      "source": "b13fb718abc74e43c63a73c7d88f62c7dc3a2ce6",
+      "runner": "477f2a8b59d254cf42742717ac7d659676e6aa4f",
+      "cliSha256": "d918b5226679b935ab3291494f874dc4412a101b82070d11450a0ebce6e9e918",
+      "daemonSha256": "09744bb1d05d3ba97b5c079c8bf5a058f9b8f149bb79f9c942ebfc429525bb78",
+      "chrome": "Google Chrome 159.0.8154.59",
+      "args": [
+        "env",
+        "PLAYWRIGHT_MCP_BIN=",
+        "CHROME_DEVTOOLS_MCP_BIN=",
+        "AGENT_BROWSER_BIN=",
+        "CUA_DRIVER_BIN=",
+        "bun",
+        "run",
+        "benchmarks/head-to-head/runner.ts",
+        "--suites",
+        "B4,B5",
+        "--warmup",
+        "1",
+        "--rounds",
+        "5",
+        "--blocks",
+        "1",
+        "--tokenizer",
+        "o200k_base",
+        "--output",
+        "RESULT"
+      ],
+      "systemSwapMiB": {
+        "Swapins": 171.77,
+        "Swapouts": 225.44
+      },
+      "end": "2026-12-16T14:50:46+00:00",
+      "exitCode": 0,
+      "summary": {
+        "seconds": 21,
+        "load1mMedian": 11.32,
+        "load1mRange": [
+          10.76,
+          11.96
+        ]
+      },
+      "elapsedSecondsAndLoad1m": [
+        [
+          0,
+          11.96
+        ],
+        [
+          10,
+          11.65
+        ],
+        [
+          20,
+          11
+        ],
+        [
+          21,
+          10.76
+        ]
+      ]
+    }
+  ]
+}

@@ -1,4 +1,4 @@
-import { runTimedBlocks } from '../head-to-head/runner.ts';
+import { ecoSelection, runMeasuredRounds, runTimedBlocks } from '../head-to-head/runner.ts';
 import { countHandHosts, countTokens, pngBytes, readViewport, sessionPid, verifyInitial, verifyMutation, verifyPage } from '../head-to-head/validation.ts';
 import { extractImageBytes, McpStdioClient } from '../head-to-head/mcp_client.ts';
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
@@ -26,6 +26,7 @@ import {
   evaluateMetricThreshold,
   GATE_LIST,
   isGateId,
+  type GateEvaluationResult,
   type MetricThreshold,
 } from '../gates.ts';
 import {
@@ -524,6 +525,16 @@ describe('Benchmark Reporter (benchmarks/reporter.ts)', () => {
   });
 });
 
+// Preserve the metric when the test's temporary JSON is removed. Use the
+// same hard-failure semantics as the CLI and report every warning separately.
+function harnessFindings(gates: readonly GateEvaluationResult[], status: 'FAIL' | 'WARN') {
+  return gates.flatMap(gate => gate.checks
+    .filter(check => check.status === status)
+    .map(({ metric, measured, comparator, target, warnTarget }) => ({
+      gate: gate.gateId, metric, measured, comparator, target, warnTarget,
+    })));
+}
+
 // These two HTTP fixtures test daemon compatibility and gate routing. Their invented
 // timings must stay independent of OS scheduling. Scope the clock to each mock call.
 async function runMockDaemon(
@@ -594,6 +605,23 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     expect(() => parseCliArgs(['--token'])).toThrow();
   });
 
+  test('BG-08 speedup distinguishes warnings from hard failures in the harness report', () => {
+    const metric = 'hybrid_vs_browser_speedup_ratio';
+    for (const [value, status] of [[9.94, 'FAIL'], [10, 'WARN'], [13.02, 'WARN'], [15, 'PASS']] as const) {
+      const gate = evaluateGate('BG-08', [
+        { metric, value, unit: 'x' },
+        { metric: 'hybrid_trigger_p95_ms', value: 4, unit: 'ms' },
+        { metric: 'human_payment_handoff_pct', value: 100, unit: '%' },
+      ]);
+      expect(gate.status).toBe(status);
+      const report = createBenchmarkReport({ mode: 'synthetic-harness', gates: [gate] });
+      expect(report.summary.overallStatus).toBe(status);
+      const finding = { gate: 'BG-08', metric, measured: value, comparator: 'gte', target: 10, warnTarget: 15 };
+      expect(harnessFindings([gate], 'FAIL')).toEqual(status === 'FAIL' ? [finding] : []);
+      expect(harnessFindings([gate], 'WARN')).toEqual(status === 'WARN' ? [finding] : []);
+    }
+  });
+
   test('end-to-end harness mode runs all 8 gates BG-01..BG-08 and writes JSON + Markdown reports', async () => {
     const outDir = mkdtempSync(join(tmpdir(), 'sahasra-bench-out-'));
     const outPrefix = join(outDir, 'harness-report');
@@ -603,7 +631,9 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         mode: 'harness',
         gates: 'all',
         warmupRounds: 1,
-        sampleRounds: 2,
+        // With 21 observations the R-7 median and P95 are observations
+        // 11 and 20. A single scheduling stall no longer dominates both.
+        sampleRounds: 21,
         outputPath: outPrefix,
         format: 'both',
       });
@@ -613,9 +643,22 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['synthetic-harness']);
       expect(report.gates).toHaveLength(8);
       expect(report.gates.map((g) => g.gateId)).toEqual([...ALL_GATE_IDS]);
-      expect(report.summary.failed).toBe(0);
-      expect(report.summary.passed).toBe(8);
-      expect(report.summary.overallStatus).toBe('PASS');
+      const warnings = harnessFindings(report.gates, 'WARN');
+      if (warnings.length) console.warn('Synthetic benchmark warnings', warnings);
+      expect(harnessFindings(report.gates, 'FAIL')).toEqual([]);
+      const skipped = report.gates.flatMap(g => g.checks
+        .filter(c => c.status === 'SKIP').map(c => [g.gateId, c.metric]));
+      expect(skipped).toEqual([['BG-05', 'grid6_desk_cpu_pct']]);
+      const warned = new Set(warnings.map(w => w.gate)).size;
+      expect(report.summary).toEqual({
+        total: 8, passed: 8 - warned, warned, failed: 0, skipped: 0,
+        overallStatus: warned ? 'WARN' : 'PASS',
+      });
+
+      const bg05 = report.gates.find((g) => g.gateId === 'BG-05')!;
+      expect(bg05.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05.metrics['synthetic_grid6_loopback_cpu_pct']?.value).toBeGreaterThanOrEqual(0);
+      expect(bg05.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
 
       // Check real measured BG-04 fixture compression ratios
       const bg04 = report.gates.find((g) => g.gateId === 'BG-04');
@@ -628,7 +671,9 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       // Check BG-08 HybridProtocol trigger latency, speedup & 2-step zero-browser Script Pipeline telemetry
       const bg08 = report.gates.find((g) => g.gateId === 'BG-08');
       expect(bg08).toBeDefined();
-      expect(bg08?.status).toBe('PASS');
+      expect(bg08?.status).toBe(warnings.some(w => w.gate === 'BG-08') ? 'WARN' : 'PASS');
+      expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.samples).toBe(21);
+      expect(bg08?.metrics['script_pipeline_latency_ms']?.samples).toBe(21);
       expect(bg08?.metrics['hybrid_trigger_p95_ms']?.value).toBeLessThanOrEqual(25);
       expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(10);
       expect(bg08?.metrics['human_payment_handoff_pct']?.value).toBe(100);
@@ -654,6 +699,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       const parsedJson = JSON.parse(readFileSync(jsonFile, 'utf8')) as typeof report;
       expect(parsedJson.mode).toBe('synthetic-harness');
       expect(parsedJson.gates).toHaveLength(8);
+      expect(parsedJson.summary).toEqual(report.summary);
 
       const mdContent = readFileSync(mdFile, 'utf8');
       expect(mdContent).toContain('> [!CAUTION]');
@@ -662,7 +708,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test('end-to-end daemon mode integrates with SahasraClient against a live mock HTTP sahasrad', async () => {
     let elapsed = 0;
@@ -2526,7 +2572,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     expect(withoutDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(18);
   });
 
-  test('BG-05 daemon probe samples sahasra-desk + sahasrad across 6 WS streams and cleans up under max_concurrent_hands caps', async () => {
+  test('BG-05 keeps PID-only measurements separate from rendering and counts matching streams', async () => {
     interface MockGridHand {
       handId: string;
       name: string;
@@ -2540,6 +2586,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     }
 
     let maxConcurrentHands = 8;
+    let partial = false;
     const activeHands = new Map<string, MockGridHand>();
     const openTimers = new Set<ReturnType<typeof setInterval>>();
     const streamSubscriptions: Array<{ handId: string; fps: string | null; quality: string | null }> =
@@ -2727,15 +2774,20 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
       },
       websocket: {
         open(ws) {
+          const gridIndex = streamSubscriptions.findIndex((s) => s.handId === ws.data.handId) - 1;
+          // Keep the focus stream and one grid feed valid. Mix wrong Hand,
+          // empty payload, invalid dimensions, silence and early closure.
+          if (partial && gridIndex === 4) return;
+          if (partial && gridIndex === 5) { ws.close(); return; }
           const emitFrame = () => {
             ws.data.seq += 1;
             ws.send(
               JSON.stringify({
-                hand_id: ws.data.handId,
+                hand_id: partial && gridIndex === 1 ? 'unrelated' : ws.data.handId,
                 seq: ws.data.seq,
                 format: 'jpeg',
-                data_base64: btoa(`grid-frame-${ws.data.seq}`),
-                width: 640,
+                data_base64: partial && gridIndex === 2 ? '' : btoa(`grid-frame-${ws.data.seq}`),
+                width: partial && gridIndex === 3 ? 0 : 640,
                 height: 360,
                 timestamp_ms: Date.now(),
                 fps_target: ws.data.fpsTarget,
@@ -2771,7 +2823,7 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
     };
 
     try {
-      // Sub-case A: Full 6-hand concurrent stream probe with live sahasra-desk PID detected
+      // Discovery by process name does not establish which grid a window displays.
       const reportWithDesk = await runBenchmarks({
         mode: 'daemon',
         gates: ['BG-05'],
@@ -2787,15 +2839,14 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
       const bg05WithDesk = reportWithDesk.gates[0]!;
       expect(bg05WithDesk.status).toBe('PASS');
       expect(bg05WithDesk.checks.filter((c) => c.status === 'FAIL')).toHaveLength(0);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.value).toBe(16.4);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.unit).toBe('%');
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('pid=7777');
-      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']?.note).toContain('6/6');
-      expect(bg05WithDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe(
-        'PASS',
-      );
+      expect(bg05WithDesk.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+      expect(bg05WithDesk.checks.find((c) => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']).toMatchObject({ value: 16.4, unit: '%' });
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']?.samples).toBeGreaterThanOrEqual(2);
+      expect(bg05WithDesk.metrics['desk_candidate_cpu_pct']?.note).toContain('pid=7777');
       expect(bg05WithDesk.metrics['grid6_daemon_stream_cpu_pct']?.value).toBe(11.2);
+      expect(bg05WithDesk.metrics['grid6_streams_with_frames']?.value).toBe(6);
+      expect(bg05WithDesk.notes.some((n) => n.includes('6/6') && n.includes('rendering unverified'))).toBe(true);
       expect(activeHands.size).toBe(0);
 
       const gridStreams = streamSubscriptions.slice(1);
@@ -2806,7 +2857,28 @@ describe('BG-05 Process CPU Sampling & 6-Hand Grid Probe', () => {
         expect(s.quality).toBe('50');
       }
 
-      // Sub-case B: Daemon caps concurrent hands at 3 -> cleans up all 3 and honestly SKIPs grid6_desk_cpu_pct
+      // The explicit override can name an idle process or the daemon itself.
+      partial = true;
+      for (const deskPid of ['7777', '9999']) {
+        streamSubscriptions.length = 0;
+        const report = await runBenchmarks({
+          mode: 'daemon', gates: ['BG-05'], baseUrl: `http://127.0.0.1:${mockDaemon.port}`,
+          warmupRounds: 0, sampleRounds: 1,
+          grid6SampleWindowMs: 300, grid6SampleIntervalMs: 80,
+          processEnv: { SAHASRA_BENCH_DESK_PID: deskPid }, processCommandRunner: mockRunner,
+        });
+        const gate = report.gates[0]!;
+        expect(gate.metrics['grid6_desk_cpu_pct']).toBeUndefined();
+        expect(gate.checks.find(c => c.metric === 'grid6_desk_cpu_pct')?.status).toBe('SKIP');
+        expect(gate.metrics['desk_candidate_cpu_pct']?.value).toBe(deskPid === '7777' ? 16.4 : undefined);
+        expect(gate.metrics['grid6_streams_with_frames']?.value).toBe(1);
+        expect(gate.metrics['grid6_daemon_stream_cpu_pct']?.note).toContain('1/6');
+        expect(gate.notes.some(n => n.includes('1/6') && n.includes('early close'))).toBe(true);
+        expect(activeHands.size).toBe(0);
+      }
+      partial = false;
+
+      // An edition cap must preserve the actual number of Hands.
       streamSubscriptions.length = 0;
       maxConcurrentHands = 3;
       const reportCapped = await runBenchmarks({
@@ -3418,14 +3490,36 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => countHandHosts(ids, live, live)).toThrow('distinct');
   });
 
+  test('only label native Eco on an explicit driver request and confirmation', async () => {
+    const mcp = (properties: Record<string, unknown>) => ({
+      async listTools() { return [{ name: 'hand_create', inputSchema: { properties } }]; },
+    });
+    const old = await ecoSelection(mcp({}));
+    expect(old.args).toEqual({ engine: 'eco' });
+    expect(old.label).toContain('unverified');
+    const created = { hand_id: 'h1', engine_mode: 'eco', engine: 'lightpanda' };
+    old.verify(created);
+    const current = await ecoSelection(mcp({ driver: { enum: ['native_http_eco', 'lightpanda'] } }));
+    expect(current.args).toEqual({ engine: 'eco', driver: 'native_http_eco' });
+    current.verify({ ...created, engine: 'native_http_eco' });
+    expect(() => current.verify(created)).toThrow('native HTTP Eco');
+    expect(() => current.verify({ ...created, engine_mode: 'full' })).toThrow('Eco Hand');
+    expect(() => old.verify({ ...created, hand_id: '' })).toThrow('Eco Hand');
+    await expect(ecoSelection(mcp({ driver: { enum: ['lightpanda'] } }))).rejects.toThrow('advertise');
+    await expect(ecoSelection({ async listTools() { return []; } })).rejects.toThrow('hand_create');
+  });
+
   test('requires the right page and both state changes in timed responses', () => {
     verifyPage('Search documentation', 'http://127.0.0.1/docs');
     expect(() => verifyPage('Sahasra', 'http://127.0.0.1/docs')).toThrow();
     verifyInitial('Showing 8 of 8 hands. Live events: 0');
-    verifyMutation('Showing 4 of 8 hands. Live events: 1');
+    verifyMutation('Showing 4 of 8 hands (filter=eco). Live events: 1');
+    expect(() => verifyMutation('Showing 4 of 8 hands. Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=full). Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=ecology). Live events: 1')).toThrow();
     expect(() => verifyInitial('Showing 4 of 8 hands. Live events: 1')).toThrow();
-    expect(() => verifyMutation('Showing 8 of 8 hands. Live events: 1')).toThrow();
-    expect(() => verifyMutation('Showing 4 of 8 hands. Live events: 10')).toThrow();
+    expect(() => verifyMutation('Showing 8 of 8 hands (filter=eco). Live events: 1')).toThrow();
+    expect(() => verifyMutation('Showing 4 of 8 hands (filter=eco). Live events: 10')).toThrow();
     expect(countTokens('Example text', false)).toBeGreaterThan(0);
   });
 
@@ -3436,6 +3530,15 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => readViewport('Viewport 0x0')).toThrow();
     expect(extractImageBytes(image)).toBe(68);
     expect(pngBytes(image, '1x1')).toBe(68);
+    const payload = atob(data);
+    const checkPng = (raw: string) => pngBytes({
+      content: [{ type: 'image', mimeType: 'image/png', data: btoa(raw) }],
+    }, '1x1');
+    expect(() => checkPng(payload.slice(0, 33))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, -12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 33) + payload.slice(-12))).toThrow('Incomplete PNG');
+    expect(() => checkPng(payload.slice(0, 41) + '\0' + payload.slice(42))).toThrow('Invalid PNG chunk IDAT');
+    expect(() => checkPng(payload + 'garbage')).toThrow('Incomplete PNG');
     expect(() => pngBytes(image, '1280x713')).toThrow();
     expect(() => pngBytes({ content: [] }, '1x1')).toThrow();
     expect(() => pngBytes({ content: [{ type: 'image', mimeType: 'image/png', data: 'QQ==' }] }, '1x1')).toThrow();
@@ -3448,6 +3551,37 @@ describe('Head-to-head live measurement guards', () => {
     expect(() => sessionPid(json, 'other')).toThrow();
     session.active = false;
     expect(() => sessionPid(JSON.stringify({ data: session }), 'ours')).toThrow();
+  });
+
+  test('an interrupted comparison identifies the block, variant and sample without retrying', async () => {
+    let calls = 0;
+    const fail = () => runMeasuredRounds('PNG', 1, 3, async i => {
+      calls++;
+      if (i === 2) throw new Error('deadline');
+      return 10;
+    });
+    await expect(runTimedBlocks({ blocks: 4, rounds: 3 }, async () => {
+      await fail();
+      return [];
+    })).rejects.toThrow(/block 1\/4.*PNG failed at sample 2\/3.*deadline/);
+    expect(calls).toBe(3);
+    await expect(runMeasuredRounds('PNG', 1, 3, async () => {
+      throw new Error('unavailable');
+    })).rejects.toThrow(/PNG failed at warmup 1\/1.*unavailable/);
+  });
+
+  test('MCP timeouts identify the tool and omit the call arguments', async () => {
+    const mcp = McpStdioClient.spawn(['bun', '-e', 'await Bun.sleep(60000)']);
+    try {
+      const error = await mcp.callTool('take_snapshot', { value: 'sensitive-example' }, 20)
+        .then(() => 'unexpected success', (reason: unknown) => String(reason));
+      expect(error).toContain('take_snapshot');
+      expect(error).toContain('timed out');
+      expect(error).not.toContain('sensitive-example');
+      expect(error).not.toContain('stderr=');
+    } finally {
+      await mcp.close();
+    }
   });
 
   test('MCP tool-level errors cannot count as successful samples', async () => {

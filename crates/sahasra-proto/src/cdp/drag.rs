@@ -56,14 +56,14 @@ impl ChromiumCdpDriver {
             }
         }
 
-        self.get_box_model_center_for_backend_id(handle, source.backend_id, true)
+        self.guarded_pointer_center(handle, source.backend_id, true)
             .await?;
         let end = self
-            .get_box_model_center_for_backend_id(target_handle, target.backend_id, true)
+            .guarded_pointer_center(target_handle, target.backend_id, true)
             .await?;
         // Scrolling the destination can move the source as well.
         let start = self
-            .get_box_model_center_for_backend_id(handle, source.backend_id, false)
+            .guarded_pointer_center(handle, source.backend_id, false)
             .await?;
         if (start.0 - end.0).hypot(start.1 - end.1) < 1.0 {
             return Err(SahasraError::ProtocolError(

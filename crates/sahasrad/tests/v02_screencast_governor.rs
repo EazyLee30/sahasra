@@ -1086,6 +1086,10 @@ mod real_chrome_v02_e2e {
             max_height: 600,
             every_nth_frame: 3,
         };
+        let viewport = live
+            .capture_screenshot(hand_id, sahasra_core::ScreenshotRequest::default())
+            .await?;
+        assert!(viewport.width > 0 && viewport.height > 0);
         let mut rx = live.start_hand_screencast(hand_id.clone(), cfg).await?;
         let mut prev_seq = 0_u64;
         for _ in 0..2 {
@@ -1093,6 +1097,10 @@ mod real_chrome_v02_e2e {
                 .await?
                 .ok_or_else(|| fail("live Chromium screencast channel closed prematurely"))?;
             assert_eq!(frame.hand_id, hand_id.as_str());
+            assert_eq!(
+                (frame.width, frame.height),
+                (viewport.width, viewport.height)
+            );
             assert!(frame.seq > prev_seq);
             prev_seq = frame.seq;
             assert!(!frame.data_base64.is_empty());
@@ -1103,14 +1111,18 @@ mod real_chrome_v02_e2e {
             );
             assert!(frame.timestamp_ms > 0);
         }
-        drop(rx);
-        // Brief pause allowing background forwarder to observe channel close & stop screencast
-        sleep(Duration::from_millis(50)).await;
-
-        // 2. Live WebSocket GET /v1/hands/{id}/stream against real Chromium
+        // 2. Switch profiles while the first receiver is still alive. A late
+        // disconnect must not tear down either WebSocket sharing the new capture.
         let ws_path =
             format!("/v1/hands/{hand_id}/stream?fps=10&quality=70&max_width=800&max_height=600");
         let mut ws = RawWsClient::connect(addr, &ws_path).await?;
+        let mut other = RawWsClient::connect(addr, &ws_path).await?;
+        let first = timeout(CHROME_OP_TIMEOUT, other.next_text_frame()).await??;
+        let frame: ScreencastWireFrame = serde_json::from_str(&first)?;
+        assert_eq!(frame.hand_id, hand_id.as_str());
+        assert!(frame.data_base64.starts_with("/9j/"));
+        drop(rx);
+        other.close().await;
         let mut ws_prev_seq = 0_u64;
         for _ in 0..2 {
             let text = timeout(CHROME_OP_TIMEOUT, ws.next_text_frame()).await??;
@@ -1119,6 +1131,10 @@ mod real_chrome_v02_e2e {
             assert!(frame.seq > ws_prev_seq);
             ws_prev_seq = frame.seq;
             assert_eq!(frame.fps_target, 10);
+            assert_eq!(
+                (frame.width, frame.height),
+                (viewport.width, viewport.height)
+            );
             assert!(!frame.data_base64.is_empty());
             assert!(frame.data_base64.starts_with("/9j/"));
             assert!(frame.timestamp_ms > 0);

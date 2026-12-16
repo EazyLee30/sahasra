@@ -36,6 +36,18 @@ use tokio::task::JoinHandle;
 #[path = "real_chromium_cdp_e2e/drag.rs"]
 mod drag;
 
+#[path = "real_chromium_cdp_e2e/frame_pointer_geometry.rs"]
+mod frame_pointer_geometry;
+#[path = "real_chromium_cdp_e2e/select.rs"]
+mod select;
+
+#[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
+mod hover_actionability;
+#[path = "real_chromium_cdp_e2e/type_identity.rs"]
+mod type_identity;
+#[path = "real_chromium_cdp_e2e/type_targets.rs"]
+mod type_targets;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
@@ -375,6 +387,11 @@ impl FixtureServerGuard {
                         "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
                         "/form-actions" => http_response("200 OK", "text/html; charset=utf-8", FORM_ACTIONS_HTML),
                         "/drag" => http_response("200 OK", "text/html; charset=utf-8", drag::HTML),
+                        "/frame-pointer-geometry" => http_response("200 OK", "text/html; charset=utf-8", frame_pointer_geometry::HTML),
+                        "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
+                        "/type-targets" => http_response("200 OK", "text/html; charset=utf-8", type_targets::HTML),
+                        "/type-target-frame" => http_response("200 OK", "text/html; charset=utf-8", type_targets::FRAME_HTML),
+                        "/type-identity" => http_response("200 OK", "text/html; charset=utf-8", type_identity::HTML),
                         "/favicon.ico" => {
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_owned()
@@ -925,6 +942,45 @@ async fn receive_screencast_frame(
     }
 }
 
+async fn check_disconnect_with_pending_dialog(
+    driver: &ChromiumCdpDriver,
+    focus: broadcast::Receiver<ScreencastFrameData>,
+) -> TestResult {
+    use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+
+    eval_js_value(driver, "setTimeout(() => alert('viewer left'), 100); true").await?;
+    let pending = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(dialog) = driver.pending_dialog()? {
+                return Ok::<_, TestError>(dialog);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(pending.message, "viewer left");
+    driver.release_screencast(focus).await?;
+    assert_eq!(driver.pending_dialog()?.as_ref(), Some(&pending));
+    driver
+        .resolve_dialog(&ResolveBrowserDialog {
+            dialog_id: pending.id,
+            action: BrowserDialogAction::Accept,
+            text: None,
+        })
+        .await?;
+    let mut next = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        !receive_screencast_frame(driver, &mut next)
+            .await?
+            .data_b64
+            .is_empty()
+    );
+    driver.release_screencast(next).await?;
+    Ok(())
+}
+
 async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<(u32, u32, usize)> {
     let mut frame_rx = driver
         .start_screencast(ScreencastConfig::grid_preset())
@@ -939,7 +995,25 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     assert!(frame.frame_id >= 1, "screencast frame_id must be >= 1");
     assert_eq!(frame.format, "jpeg");
     let frame_stats = (frame.width, frame.height, frame.data_b64.len());
-    driver.stop_screencast().await?;
+    let mut second = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        frame_rx.same_channel(&second),
+        "joining a live grid must keep its original producer"
+    );
+    let next = receive_screencast_frame(driver, &mut second).await?;
+    assert!(next.frame_id > frame.frame_id);
+    driver.release_screencast(frame_rx).await?;
+    let after_leave = receive_screencast_frame(driver, &mut second).await?;
+    assert!(after_leave.frame_id > next.frame_id);
+    let mut focus = driver
+        .start_screencast(ScreencastConfig::focus_preset())
+        .await?;
+    driver.release_screencast(second).await?;
+    let live = receive_screencast_frame(driver, &mut focus).await?;
+    assert!(!live.data_b64.is_empty());
+    check_disconnect_with_pending_dialog(driver, focus).await?;
 
     driver
         .dispatch_pointer_input(PointerInputEvent::move_to(16.0, 16.0))
@@ -1620,6 +1694,7 @@ async fn real_chromium_native_form_actions() -> TestResult {
     verify_blocked_form_pointer_targets(&driver, &hand, &snapshot).await?;
     verify_invalid_form_targets(&driver, &hand, &snapshot).await?;
     verify_form_input_types_and_frame(&driver, &hand).await?;
+    select::verify_option_targeting(&driver, &hand).await?;
     driver.close().await?;
     Ok(())
 }

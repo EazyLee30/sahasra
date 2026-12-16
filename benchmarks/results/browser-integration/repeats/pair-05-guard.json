@@ -1,0 +1,189 @@
+{
+  "schemaVersion": "1.1.0",
+  "ironRuleNotice": "Live local binaries and loopback fixtures. Results apply to the recorded host, versions and command options only. Text counts use tiktoken. Each contender runs sequentially. No LLM or desktop interaction was timed.",
+  "metadata": {
+    "timestamp": "2026-12-16T14:48:40.650Z",
+    "gitSha": "477f2a8b59d2",
+    "gitDirty": false,
+    "os": "darwin arm64 (27.0.0)",
+    "cpuModel": "Apple M5",
+    "cpuCores": 10,
+    "totalMemoryGb": 24,
+    "bunVersion": "1.3.11",
+    "viewport": "1280x713",
+    "suites": [
+      "B4",
+      "B5"
+    ],
+    "tokenizer": "o200k_base",
+    "tokenizerLabel": "tiktoken / o200k_base (encode_ordinary)",
+    "warmup": 1,
+    "rounds": 5,
+    "blocks": 1,
+    "versions": {
+      "chrome": "Google Chrome 159.0.8154.59",
+      "sahasra": "sahasra 1.3.4",
+      "sahasrad": "sahasrad 1.3.4",
+      "playwrightMcp": "not installed",
+      "chromeDevtoolsMcp": "not installed",
+      "agentBrowser": "not installed",
+      "cuaDriver": "not installed"
+    }
+  },
+  "b1SchemaTax": [],
+  "b2ColdStart": [],
+  "b3SnapshotTokens": [],
+  "b4InteractionLatency": [
+    {
+      "contender": "Sahasra `full` (`hand_batch` 1-RTT + text diff)",
+      "flow": "hand_batch([fill, click], return_diff=true, include_text=true)",
+      "roundTrips": 1,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 5,
+        "min": 47.4,
+        "max": 94.9,
+        "mean": 80.03999999999999,
+        "p50": 81.7,
+        "p95": 94.84,
+        "p99": 94.888,
+        "stddev": 17.33996539788935
+      },
+      "samplesMs": [
+        94.6,
+        94.9,
+        81.6,
+        47.4,
+        81.7
+      ],
+      "note": "Single MCP round-trip verifying `Live events: 1` directly inside the compact diff response"
+    },
+    {
+      "contender": "Sahasra `full` (2-RTT batch + text diff)",
+      "flow": "hand_batch([fill, click]) + hand_snapshot(diff, include_text)",
+      "roundTrips": 2,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 5,
+        "min": 57.5,
+        "max": 147.1,
+        "mean": 100.58,
+        "p50": 99.6,
+        "p95": 139.6,
+        "p99": 145.6,
+        "stddev": 29.10019931203221
+      },
+      "samplesMs": [
+        99.6,
+        57.5,
+        147.1,
+        89.1,
+        109.6
+      ],
+      "note": "Verifies `Live events: 1` directly inside the timed snapshot diff response"
+    },
+    {
+      "contender": "Sahasra `full` (3-RTT step-by-step)",
+      "flow": "hand_act(fill) + hand_act(click) + hand_snapshot(diff, include_text)",
+      "roundTrips": 3,
+      "status": "OK",
+      "verifiedMutation": true,
+      "summaryMs": {
+        "count": 5,
+        "min": 62.2,
+        "max": 91,
+        "mean": 76.84,
+        "p50": 79.4,
+        "p95": 90.24,
+        "p99": 90.848,
+        "stddev": 11.691638037503555
+      },
+      "samplesMs": [
+        91,
+        87.2,
+        79.4,
+        64.4,
+        62.2
+      ],
+      "note": "Unbatched sequential MCP calls for apples-to-apples multi-RTT comparison"
+    }
+  ],
+  "b5MemoryFootprint": [
+    {
+      "contender": "Sahasra `full` (Chromium Hands)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 492.3,
+        "processCount": 7,
+        "browserHostCount": 1
+      },
+      "fiveSessions": {
+        "rssMb": 951.7,
+        "processCount": 11,
+        "browserHostCount": 1
+      },
+      "postHibernateFive": {
+        "rssMb": 37,
+        "processCount": 2
+      },
+      "hibernationReclaimedPct": 96.1,
+      "storageAtLoad": [
+        {
+          "page": 1,
+          "cookie": "fresh",
+          "localStorage": "fresh"
+        },
+        {
+          "page": 2,
+          "cookie": "fresh",
+          "localStorage": "fresh"
+        },
+        {
+          "page": 3,
+          "cookie": "fresh",
+          "localStorage": "fresh"
+        },
+        {
+          "page": 4,
+          "cookie": "fresh",
+          "localStorage": "fresh"
+        },
+        {
+          "page": 5,
+          "cookie": "fresh",
+          "localStorage": "fresh"
+        }
+      ],
+      "note": "Five distinct live Hands verified on 1 daemon-owned Chromium host(s). All five reported hibernated before the final RSS sample."
+    },
+    {
+      "contender": "Sahasra `eco` (Native HTTP Eco)",
+      "status": "OK",
+      "oneSession": {
+        "rssMb": 32.3,
+        "processCount": 2
+      },
+      "fiveSessions": {
+        "rssMb": 34.3,
+        "processCount": 2
+      },
+      "postHibernateFive": {
+        "rssMb": 34.7,
+        "processCount": 2
+      },
+      "hibernationReclaimedPct": -1.2,
+      "note": "Five distinct live Hands verified. The fifth fixture serves the same filtered fleet HTML at a dedicated path."
+    },
+    {
+      "contender": "CUA Driver (`cua-driver`)",
+      "status": "SKIP",
+      "oneSession": null,
+      "fiveSessions": null,
+      "postHibernateFive": null,
+      "hibernationReclaimedPct": null,
+      "note": "Desktop control and peak desktop RSS are outside this browser-only comparison"
+    }
+  ]
+}

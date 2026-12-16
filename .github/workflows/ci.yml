@@ -63,12 +63,18 @@ jobs:
           cargo build -p sahasra-cli -p sahasrad
           cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
           python3 crates/sahasrad/tests/browser_downloads_https.py target/debug/sahasra target/debug/sahasrad
+      - name: Check shared memory, authenticated probes and concurrent restore budgets
+        run: |
+          python3 scripts/tests/test_pooled_usage.py --bin-dir target/debug
+          python3 scripts/tests/test_pooled_usage.py --bin-dir target/debug --wake-race
       - uses: oven-sh/setup-bun@v2
       - name: Verify browser action outcomes with the local build
         env:
           SAHASRA_BIN: ${{ github.workspace }}/target/debug/sahasra
           SAHASRAD_BIN: ${{ github.workspace }}/target/debug/sahasrad
-        run: bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+        run: |
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --targeting --require-pass
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
@@ -145,7 +151,7 @@ jobs:
           python3 -m compileall sdk/python/sahasra_sdk sdk/python/tests
           python3 -m unittest discover -s sdk/python/tests -v
       - name: Benchmark Gate harness smoke run (BG-01..BG-08)
-        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
+        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 21
       - name: MCP launcher (sahasra-mcp) tests
         run: node --test packages/sahasra-mcp/test/launcher.test.mjs
       - name: Packaging & release scripts verification

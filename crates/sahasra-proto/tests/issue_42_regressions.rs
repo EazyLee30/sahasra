@@ -923,7 +923,7 @@ async fn eco_upload_rejects_non_file_inputs_nonexistent_paths_and_directories() 
             .await,
         "upload on text input",
     )?;
-    assert!(matches!(wrong_el_err, SahasraError::ProtocolError(_)));
+    assert!(matches!(wrong_el_err, SahasraError::TargetNotActionable(_)));
     let after_wrong = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
     assert!(
         after_wrong

@@ -17,9 +17,15 @@ We tested the installed release against local HTTP fixtures on 2026-12-12. The C
 - **Memory** is one recursive RSS reading at each size. Full reported one verified Chrome host for five Hands. After hibernation the process tree used 23.2 MiB. Browser contexts, separate CLI daemon trees and different isolation settings cost different amounts. Shared memory can be counted repeatedly.
 - **Static Eco** took 4.7 ms to create a Hand and snapshot the docs page on a warm daemon. This path reads HTML without a JavaScript runtime. The Chromium rows above all use a full browser.
 
-The [full comparison](head-to-head.md) and [raw samples](head-to-head.json) also cover four different page shapes, compact snapshots and PNG sizes. The PNG row is Chrome DevTools capture only. The optional cua-driver check only lists tools. No vision model or desktop task was timed.
+The [full comparison](head-to-head.md) and [raw samples](head-to-head.json) also cover four different page shapes, compact snapshots and PNG sizes. The DevTools PNG row includes MCP startup, browser launch, navigation and capture. The original runner checked the PNG header and dimensions. The optional cua-driver check only lists tools. No vision model or desktop task was timed.
 
 For behavior on prefilled, covered and disabled controls, see the [separate action comparison](action-outcomes.md). It includes a source build and uses no performance timings.
+
+## What this run establishes
+
+This revision checked the counter and row count after the warm interaction. Other four-row filters could also satisfy the check. During the memory test it requested five page configurations and checked individual markers as the pages opened. That leaves the full roster and storage separation at sampling time unverified. The installed CLI selected its Eco driver automatically.
+
+The [later comparison](../browser-integration/README.md) verifies the exact filter, rechecks all five pages before the RSS sample and records two storage markers at page load. Compare tools within a single run because the checks and system load differ.
 
 ## How much did the timings change?
 
