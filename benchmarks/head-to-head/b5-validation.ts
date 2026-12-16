@@ -57,6 +57,13 @@ export class B5StorageProbe {
   }
 }
 
+export function b5StorageNote(samples: readonly B5StorageSample[]): string {
+  const counts = (key: 'cookie' | 'localStorage') =>
+    ['fresh', 'shared', 'repeated', 'unavailable'].map(marker =>
+      `${samples.filter(sample => sample[key] === marker).length} ${marker}`).join(', ');
+  return `At load, cookie had ${counts('cookie')}. localStorage had ${counts('localStorage')}.`;
+}
+
 interface PageEntry {
   id: number;
   url: string;
@@ -65,26 +72,40 @@ interface PageEntry {
 }
 
 export function playwrightB5Pages(response: McpToolCallResult): PageEntry[] {
-  return Array.from(extractToolText(response).matchAll(
-    /^- (\d+):(?: \(current\))? \[[^\r\n]*\]\(([^\s)]+)\)([^\r\n]*)$/gm,
-  ), ([, id, url = '', suffix = '']) => ({
-    id: Number(id),
-    url,
-    crashed: suffix.includes('[crashed]'),
-    isolatedContext: /\[isolatedContext: ([^\]]+)\]/.exec(suffix)?.[1],
-  }));
+  return extractToolText(response).split(/\r?\n/).map(line => line.trim())
+    .filter(line => /^- \d+:/.test(line)).map(line => {
+      const match = /^- (\d+):(?: \(current\))? \[.*\]\((\S+)\)(.*)$/.exec(line);
+      if (!match) throw new Error('Malformed B5 tab entry');
+      const suffix = match[3]!;
+      return {
+        id: Number(match[1]),
+        url: match[2]!,
+        crashed: suffix.includes('[crashed]'),
+        isolatedContext: /\[isolatedContext: ([^\]]+)\]/.exec(suffix)?.[1],
+      };
+    });
 }
 
 export function devtoolsB5Pages(response: McpToolCallResult): PageEntry[] {
   const structured = response.structuredContent as { pages?: PageEntry[] } | undefined;
   if (Array.isArray(structured?.pages)) return structured.pages;
-  return Array.from(extractToolText(response).matchAll(
-    /^(\d+): (?:[^\r\n]* \((https?:\/\/[^\s)]+)\)|(https?:\/\/\S+))([^\r\n]*)$/gm,
-  ), ([, id, titleUrl, bareUrl, suffix = '']) => ({
-    id: Number(id),
-    url: titleUrl ?? bareUrl ?? '',
-    isolatedContext: /\bisolatedContext=([^\s]+)/.exec(suffix)?.[1],
-  }));
+  return extractToolText(response).split(/\r?\n/).map(line => line.trim())
+    .filter(line => /^\d+:/.test(line)).map(line => {
+      const match = /^(\d+): (?:.* \((\S+)\)|(\S+))(.*)$/.exec(line);
+      if (!match) throw new Error('Malformed B5 page entry');
+      const suffix = match[4]!;
+      return {
+        id: Number(match[1]),
+        url: match[2] ?? match[3]!,
+        crashed: suffix.includes('[crashed]'),
+        isolatedContext: /\bisolatedContext=([^\s]+)/.exec(suffix)?.[1],
+      };
+    });
+}
+
+export function devtoolsStartupBlank(pages: readonly PageEntry[]): number | undefined {
+  if (!pages.length) return undefined;
+  return matchB5Pages(pages, ['about:blank'])[0]!.id;
 }
 
 export function matchB5Pages(pages: readonly PageEntry[], expectedUrls: readonly string[]): PageEntry[] {
@@ -99,6 +120,7 @@ export function matchB5Pages(pages: readonly PageEntry[], expectedUrls: readonly
   if (new Set(matched.map(page => page.id)).size !== expectedUrls.length) {
     throw new Error('Expected distinct B5 page IDs');
   }
+  if (pages.length !== matched.length) throw new Error('Unexpected extra B5 pages');
   return matched;
 }
 

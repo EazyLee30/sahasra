@@ -4,7 +4,7 @@ import {
 } from '../fixtures/pages.ts';
 import { startFixtureServer } from '../fixtures/server.ts';
 import {
-  B5StorageProbe, b5ContextNote, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
+  B5StorageProbe, b5ContextNote, b5StorageNote, devtoolsStartupBlank, b5ToolProperty, devtoolsB5Pages, matchB5Pages,
   playwrightB5Pages, verifyB5Fixture, verifyB5Hands,
 } from '../head-to-head/b5-validation.ts';
 
@@ -57,6 +57,10 @@ describe('B5 inventory and fixture validation', () => {
     probe.observe(marker(2, 'shared', 'fresh'), page(2));
     probe.observe(marker(4, 'repeated', 'unavailable'), page(4));
     probe.observe(marker(5), page(5));
+    expect(b5StorageNote(probe.results())).toBe(
+      'At load, cookie had 2 fresh, 1 shared, 1 repeated, 1 unavailable. ' +
+      'localStorage had 3 fresh, 1 shared, 0 repeated, 1 unavailable.',
+    );
     expect(probe.results()).toEqual([
       { page: 1, cookie: 'fresh', localStorage: 'fresh' },
       { page: 2, cookie: 'shared', localStorage: 'fresh' },
@@ -113,6 +117,9 @@ describe('B5 inventory and fixture validation', () => {
     const devtools = devtoolsB5Pages(response(
       `## Pages\n1: about:blank\n2: ${initial} isolatedContext=cd-ctx-0\n3: Fleet (Filtered) (${filtered}) [selected] isolatedContext=cd-ctx-1`,
     ));
+    expect(() => matchB5Pages(devtools, [initial, filtered])).toThrow('extra');
+    expect(devtoolsStartupBlank(devtools.slice(0, 1))).toBe(1);
+    devtools.shift();
     expect(matchB5Pages(devtools, [initial, filtered]).map(page => page.id)).toEqual([2, 3]);
     expect(b5ContextNote(devtools, true)).toContain('2 distinct context names across 2 of 2 pages');
     expect(devtoolsB5Pages({ structuredContent: { pages: [{ id: 3, url: filtered }] } }))
@@ -120,6 +127,30 @@ describe('B5 inventory and fixture validation', () => {
     expect(b5ToolProperty({ name: 'new_page', inputSchema: { properties: { isolatedContext: {} } } }, 'isolatedContext'))
       .toEqual({});
     expect(b5ToolProperty({ name: 'new_page', inputSchema: {} }, 'isolatedContext')).toBeUndefined();
+  });
+
+  test('only a sole live startup blank may be closed', () => {
+    const blank = { id: 0, url: 'about:blank' };
+    expect(devtoolsStartupBlank([])).toBeUndefined();
+    expect(devtoolsStartupBlank([blank])).toBe(0);
+    expect(() => devtoolsStartupBlank([{ ...blank, crashed: true }])).toThrow();
+    expect(() => devtoolsStartupBlank([{ id: 1, url: initial }])).toThrow();
+    expect(() => devtoolsStartupBlank([blank, { ...blank, id: 1 }])).toThrow();
+    expect(() => devtoolsStartupBlank([blank, { id: 1, url: initial }])).toThrow();
+  });
+
+  test('text inventories retain unexpected pages at either sample size', () => {
+    for (const expected of [[initial], urls]) {
+      for (const extra of ['about:blank', 'chrome://settings/', 'data:text/plain,(x)', origin, initial]) {
+        const all = [...expected, extra];
+        const tabs = all.map((url, id) => `- ${id}: [Tab](${url})`).join('\n');
+        const pages = all.map((url, id) => `${id}: Title (${url}) [selected]`).join('\n');
+        expect(() => matchB5Pages(playwrightB5Pages(response(tabs)), expected)).toThrow();
+        expect(() => matchB5Pages(devtoolsB5Pages(response(pages)), expected)).toThrow();
+      }
+    }
+    expect(() => playwrightB5Pages(response('- 1: [crashed]'))).toThrow();
+    expect(() => matchB5Pages(devtoolsB5Pages(response(`1: ${initial} [crashed]`)), [initial])).toThrow();
   });
 
   test('requires the live Hand roster before RSS and rejects a false hibernation report', () => {
