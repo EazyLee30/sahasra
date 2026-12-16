@@ -750,7 +750,7 @@ async fn create_hand(
 
 async fn get_hand(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<HandSummary> {
     let hand_id = HandId::new(id);
-    let hand = state.backend().get_hand(&hand_id).await?;
+    let hand = state.backend().get_hand_with_usage(&hand_id).await?;
     ok_json(hand)
 }
 

@@ -397,6 +397,52 @@ async fn form_edits_recheck_focus_and_disabled_shadow_hosts_before_input() -> Te
     Ok(())
 }
 
+async fn put_fixture_in_background(fixture: &IdentityFixture) -> TestResult {
+    // Creating a target can return before the new renderer is ready for
+    // activation. Establish and verify focus on both sides before counting
+    // events. None of the operations under test are retried.
+    let client = fixture.driver.client();
+    let page = client
+        .call(
+            "Target.createTarget",
+            json!({"url":"about:blank","background":true}),
+        )
+        .await?;
+    let attached = client
+        .call(
+            "Target.attachToTarget",
+            json!({"targetId":page["targetId"], "flatten":true}),
+        )
+        .await?;
+    let session = attached["sessionId"]
+        .as_str()
+        .ok_or("missing new tab session")?;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        client
+            .call_in_session(Some(session), "Page.bringToFront", json!({}))
+            .await?;
+        let peer = client
+            .call_in_session(
+                Some(session),
+                "Runtime.evaluate",
+                json!({"expression":"document.hasFocus()","returnByValue":true}),
+            )
+            .await?;
+        let original = fixture.eval("document.hasFocus()").await?;
+        if original == json!(false) && peer["result"]["value"] == json!(true) {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!(
+                "could not move focus to the second tab, original={original}, peer={peer}"
+            )
+            .into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 #[tokio::test]
 async fn rejected_form_edits_do_not_activate_a_background_page() -> TestResult {
     let Some(fixture) = IdentityFixture::start().await? else {
@@ -412,23 +458,7 @@ async fn rejected_form_edits_do_not_activate_a_background_page() -> TestResult {
     ",
         )
         .await?;
-    let client = fixture.driver.client();
-    let page = client
-        .call("Target.createTarget", json!({"url":"about:blank"}))
-        .await?;
-    client
-        .call(
-            "Target.activateTarget",
-            json!({"targetId":page["targetId"]}),
-        )
-        .await?;
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while fixture.eval("document.hasFocus()").await? != json!(false) {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        TestResult::Ok(())
-    })
-    .await??;
+    put_fixture_in_background(&fixture).await?;
     fixture
         .eval("window.activations = 0; window.addEventListener('focus', () => ++activations)")
         .await?;
