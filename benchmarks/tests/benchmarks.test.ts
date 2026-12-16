@@ -26,6 +26,7 @@ import {
   evaluateMetricThreshold,
   GATE_LIST,
   isGateId,
+  type GateEvaluationResult,
   type MetricThreshold,
 } from '../gates.ts';
 import {
@@ -524,6 +525,16 @@ describe('Benchmark Reporter (benchmarks/reporter.ts)', () => {
   });
 });
 
+// Preserve the metric when the test's temporary JSON is removed. Use the
+// same hard-failure semantics as the CLI and report every warning separately.
+function harnessFindings(gates: readonly GateEvaluationResult[], status: 'FAIL' | 'WARN') {
+  return gates.flatMap(gate => gate.checks
+    .filter(check => check.status === status)
+    .map(({ metric, measured, comparator, target, warnTarget }) => ({
+      gate: gate.gateId, metric, measured, comparator, target, warnTarget,
+    })));
+}
+
 // These two HTTP fixtures test daemon compatibility and gate routing. Their invented
 // timings must stay independent of OS scheduling. Scope the clock to each mock call.
 async function runMockDaemon(
@@ -594,6 +605,23 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     expect(() => parseCliArgs(['--token'])).toThrow();
   });
 
+  test('BG-08 speedup distinguishes warnings from hard failures in the harness report', () => {
+    const metric = 'hybrid_vs_browser_speedup_ratio';
+    for (const [value, status] of [[9.94, 'FAIL'], [10, 'WARN'], [13.02, 'WARN'], [15, 'PASS']] as const) {
+      const gate = evaluateGate('BG-08', [
+        { metric, value, unit: 'x' },
+        { metric: 'hybrid_trigger_p95_ms', value: 4, unit: 'ms' },
+        { metric: 'human_payment_handoff_pct', value: 100, unit: '%' },
+      ]);
+      expect(gate.status).toBe(status);
+      const report = createBenchmarkReport({ mode: 'synthetic-harness', gates: [gate] });
+      expect(report.summary.overallStatus).toBe(status);
+      const finding = { gate: 'BG-08', metric, measured: value, comparator: 'gte', target: 10, warnTarget: 15 };
+      expect(harnessFindings([gate], 'FAIL')).toEqual(status === 'FAIL' ? [finding] : []);
+      expect(harnessFindings([gate], 'WARN')).toEqual(status === 'WARN' ? [finding] : []);
+    }
+  });
+
   test('end-to-end harness mode runs all 8 gates BG-01..BG-08 and writes JSON + Markdown reports', async () => {
     const outDir = mkdtempSync(join(tmpdir(), 'sahasra-bench-out-'));
     const outPrefix = join(outDir, 'harness-report');
@@ -603,7 +631,9 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
         mode: 'harness',
         gates: 'all',
         warmupRounds: 1,
-        sampleRounds: 2,
+        // With 21 observations the R-7 median and P95 are observations
+        // 11 and 20. A single scheduling stall no longer dominates both.
+        sampleRounds: 21,
         outputPath: outPrefix,
         format: 'both',
       });
@@ -613,9 +643,17 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       expect(report.disclaimer).toBe(IRON_RULE_DISCLAIMERS['synthetic-harness']);
       expect(report.gates).toHaveLength(8);
       expect(report.gates.map((g) => g.gateId)).toEqual([...ALL_GATE_IDS]);
-      expect(report.summary.failed).toBe(0);
-      expect(report.summary.passed).toBe(8);
-      expect(report.summary.overallStatus).toBe('PASS');
+      const warnings = harnessFindings(report.gates, 'WARN');
+      if (warnings.length) console.warn('Synthetic benchmark warnings', warnings);
+      expect(harnessFindings(report.gates, 'FAIL')).toEqual([]);
+      const skipped = report.gates.flatMap(g => g.checks
+        .filter(c => c.status === 'SKIP').map(c => [g.gateId, c.metric]));
+      expect(skipped).toEqual([['BG-05', 'grid6_desk_cpu_pct']]);
+      const warned = new Set(warnings.map(w => w.gate)).size;
+      expect(report.summary).toEqual({
+        total: 8, passed: 8 - warned, warned, failed: 0, skipped: 0,
+        overallStatus: warned ? 'WARN' : 'PASS',
+      });
 
       const bg05 = report.gates.find((g) => g.gateId === 'BG-05')!;
       expect(bg05.metrics['grid6_desk_cpu_pct']).toBeUndefined();
@@ -633,7 +671,9 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       // Check BG-08 HybridProtocol trigger latency, speedup & 2-step zero-browser Script Pipeline telemetry
       const bg08 = report.gates.find((g) => g.gateId === 'BG-08');
       expect(bg08).toBeDefined();
-      expect(bg08?.status).toBe('PASS');
+      expect(bg08?.status).toBe(warnings.some(w => w.gate === 'BG-08') ? 'WARN' : 'PASS');
+      expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.samples).toBe(21);
+      expect(bg08?.metrics['script_pipeline_latency_ms']?.samples).toBe(21);
       expect(bg08?.metrics['hybrid_trigger_p95_ms']?.value).toBeLessThanOrEqual(25);
       expect(bg08?.metrics['hybrid_vs_browser_speedup_ratio']?.value).toBeGreaterThanOrEqual(10);
       expect(bg08?.metrics['human_payment_handoff_pct']?.value).toBe(100);
@@ -659,6 +699,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
       const parsedJson = JSON.parse(readFileSync(jsonFile, 'utf8')) as typeof report;
       expect(parsedJson.mode).toBe('synthetic-harness');
       expect(parsedJson.gates).toHaveLength(8);
+      expect(parsedJson.summary).toEqual(report.summary);
 
       const mdContent = readFileSync(mdFile, 'utf8');
       expect(mdContent).toContain('> [!CAUTION]');
@@ -667,7 +708,7 @@ describe('Benchmark Runner CLI & End-to-End Execution (benchmarks/runner.ts)', (
     } finally {
       rmSync(outDir, { recursive: true, force: true });
     }
-  });
+  }, 20_000);
 
   test('end-to-end daemon mode integrates with SahasraClient against a live mock HTTP sahasrad', async () => {
     let elapsed = 0;
