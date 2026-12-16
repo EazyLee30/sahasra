@@ -10,7 +10,7 @@ bun run benchmarks/head-to-head/outcomes.ts --output /tmp/browser-outcomes.json
 
 Use `--sahasra-only` to check a locally built CLI and daemon. Point `SAHASRA_BIN` and `SAHASRAD_BIN` at those binaries. Build and report the exact commit alongside the JSON, especially when comparing unreleased builds that share a version string.
 
-[Results on the installed release and a source build](../results/v1.3.4/action-outcomes.md) include the observations recorded for every action.
+The [14-case comparison](../results/browser-integration/README.md) includes the installed release, a source build and three other tools. The [original nine-case comparison](../results/v1.3.4/action-outcomes.md) used the earlier blocked-action criteria.
 
 For a regression check, add `--require-pass`. The runner writes all observations first, lists failed actions on stderr and exits with status 1 if any action failed. Without this flag, a completed comparison exits successfully even when some actions failed.
 

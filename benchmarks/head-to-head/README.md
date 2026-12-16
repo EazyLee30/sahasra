@@ -27,6 +27,8 @@ Use `--suites B1,B3` to select suites. Without an output prefix the runner print
 | B4 | Warm-page filter, click and observation with each tool's default waits. Every round must start at 0 events and 8 visible rows and end at 1 event and 4 rows with the exact filter value `eco`. Timing includes replies and any CLI process launches. |
 | B5 | One recursive RSS reading after one session, five concurrent sessions and supported hibernation. The runner checks the live page roster, expected URLs and page contents immediately before both active samples. It rechecks the hibernated Hand roster before sampling the daemon again. Shared pages can be counted repeatedly across MCP, daemon and browser processes. |
 
+B5 checks the exact Playwright and DevTools page lists before sampling, including the page count. It closes the initial DevTools blank page only after verifying its ID and the first loaded fixture. Extra pages invalidate the comparison.
+
 B5 keeps the stress page, docs page, unfiltered fleet, checkout and filtered fleet open together. The two fleet pages must contain the expected rows, including only hands 03 and 07 on the filtered page. Eco uses a dedicated path serving the filtered HTML. Full Hand browser PIDs must belong to the daemon's live process tree. Playwright and DevTools use named contexts where the tool allows the request. Visible context names describe the tool's report and cannot establish storage isolation. The agent-browser row includes the distinct session process roots reported by the CLI and their descendants.
 
 For each of the five browser pages, B5 reads a dedicated session cookie and localStorage key on the same loopback origin, writes the page number and reads both back. The JSON records the two results per page in `storageAtLoad`. A `fresh` result requires an absent key followed by successful readback. Pages that find another page's value report `shared`. A previous value from the same page gives `repeated`, and denied or unsuccessful writes give `unavailable`. The check runs before RSS sampling and only tests these two markers at load time. The static Eco workload has no script probe.
@@ -38,6 +40,8 @@ Only B2 and B4 use warmup and repeated samples. Tools run sequentially. Set `--b
 A preflight reads the CSS viewport from each renderer. The headless outer window may have different dimensions. If agent-browser differs, check `AGENT_BROWSER_ARGS` (default `--window-size=1280,800`). The runner aborts on a mismatch, a failed command or missing required content. Uninstalled tools appear in the version stamp and may be omitted from individual suites.
 
 ## Published runs
+
+- [Browser integration on Apple M5](../results/browser-integration/README.md) includes 14 observed action outcomes per tool, timed samples, live page inventories and the local performance gates.
 
 - [Sahasra 1.3.4 on Apple M5](../results/v1.3.4/README.md) includes measured viewports, checked page changes, exact text counts and repeat timing under varying host load.
 
