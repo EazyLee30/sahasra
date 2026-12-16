@@ -956,7 +956,25 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     assert!(frame.frame_id >= 1, "screencast frame_id must be >= 1");
     assert_eq!(frame.format, "jpeg");
     let frame_stats = (frame.width, frame.height, frame.data_b64.len());
-    driver.stop_screencast().await?;
+    let mut second = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        frame_rx.same_channel(&second),
+        "joining a live grid must keep its original producer"
+    );
+    let next = receive_screencast_frame(driver, &mut second).await?;
+    assert!(next.frame_id > frame.frame_id);
+    driver.release_screencast(frame_rx).await?;
+    let after_leave = receive_screencast_frame(driver, &mut second).await?;
+    assert!(after_leave.frame_id > next.frame_id);
+    let mut focus = driver
+        .start_screencast(ScreencastConfig::focus_preset())
+        .await?;
+    driver.release_screencast(second).await?;
+    let live = receive_screencast_frame(driver, &mut focus).await?;
+    assert!(!live.data_b64.is_empty());
+    driver.release_screencast(focus).await?;
 
     driver
         .dispatch_pointer_input(PointerInputEvent::move_to(16.0, 16.0))

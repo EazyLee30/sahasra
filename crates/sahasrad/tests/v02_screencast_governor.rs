@@ -1103,14 +1103,18 @@ mod real_chrome_v02_e2e {
             );
             assert!(frame.timestamp_ms > 0);
         }
-        drop(rx);
-        // Brief pause allowing background forwarder to observe channel close & stop screencast
-        sleep(Duration::from_millis(50)).await;
-
-        // 2. Live WebSocket GET /v1/hands/{id}/stream against real Chromium
+        // 2. Switch profiles while the first receiver is still alive. A late
+        // disconnect must not tear down either WebSocket sharing the new capture.
         let ws_path =
             format!("/v1/hands/{hand_id}/stream?fps=10&quality=70&max_width=800&max_height=600");
         let mut ws = RawWsClient::connect(addr, &ws_path).await?;
+        let mut other = RawWsClient::connect(addr, &ws_path).await?;
+        let first = timeout(CHROME_OP_TIMEOUT, other.next_text_frame()).await??;
+        let frame: ScreencastWireFrame = serde_json::from_str(&first)?;
+        assert_eq!(frame.hand_id, hand_id.as_str());
+        assert!(frame.data_base64.starts_with("/9j/"));
+        drop(rx);
+        other.close().await;
         let mut ws_prev_seq = 0_u64;
         for _ in 0..2 {
             let text = timeout(CHROME_OP_TIMEOUT, ws.next_text_frame()).await??;

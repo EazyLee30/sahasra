@@ -1505,7 +1505,17 @@ async fn fetch_json_endpoint(url: &str) -> SahasraResult<Value> {
 }
 
 struct ScreencastSession {
+    config: ScreencastConfig,
+    // Keep the forwarding task as the only owner of the channel. If it
+    // exits, receivers must see Closed and switch to the fallback.
+    frames: broadcast::WeakSender<ScreencastFrameData>,
     forwarder: JoinHandle<()>,
+}
+
+impl Drop for ScreencastSession {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -4204,11 +4214,22 @@ impl BrowserDriver for ChromiumCdpDriver {
             )));
         }
 
-        if let Some(prev) = self.screencast.lock().await.take() {
-            prev.forwarder.abort();
+        // A target has one CDP screencast. Serialize the protocol calls too:
+        // a late stop from a departed viewer must not interrupt a newer start.
+        let mut active = self.screencast.lock().await;
+        self.ensure_open()?;
+        if let Some(session) = active.as_ref()
+            && session.config == cfg
+            && let Some(frames) = session.frames.upgrade()
+        {
+            return Ok(frames.subscribe());
+        }
+        if active.take().is_some() {
+            self.stop_cdp_screencast().await?;
         }
 
         let (frame_tx, frame_rx) = broadcast::channel(SCREENCAST_BROADCAST_CAPACITY);
+        let frames = frame_tx.downgrade();
         let mut events_rx = self.client.subscribe_events();
         let format = if cfg.format.is_empty() {
             "jpeg".to_owned()
@@ -4255,8 +4276,13 @@ impl BrowserDriver for ChromiumCdpDriver {
             }
         });
 
-        let start_res = self
-            .client
+        let session = ScreencastSession {
+            config: cfg,
+            frames,
+            forwarder,
+        };
+        let cfg = &session.config;
+        self.client
             .call(
                 "Page.startScreencast",
                 json!({
@@ -4267,25 +4293,16 @@ impl BrowserDriver for ChromiumCdpDriver {
                     "everyNthFrame": cfg.every_nth_frame.max(1),
                 }),
             )
-            .await;
+            .await?;
 
-        if let Err(err) = start_res {
-            forwarder.abort();
-            return Err(err);
-        }
-
-        *self.screencast.lock().await = Some(ScreencastSession { forwarder });
+        *active = Some(session);
         Ok(frame_rx)
     }
 
     async fn stop_screencast(&self) -> SahasraResult<()> {
-        if let Some(session) = self.screencast.lock().await.take() {
-            session.forwarder.abort();
-        }
-        if !self.closed.load(Ordering::SeqCst) && !self.client.is_closed() {
-            self.client.call("Page.stopScreencast", json!({})).await?;
-        }
-        Ok(())
+        let mut active = self.screencast.lock().await;
+        active.take();
+        self.stop_cdp_screencast().await
     }
 
     async fn dispatch_pointer_input(&self, event: PointerInputEvent) -> SahasraResult<()> {
@@ -4502,15 +4519,40 @@ impl BrowserDriver for ChromiumCdpDriver {
 
     async fn close(&self) -> SahasraResult<()> {
         self.client.detach_devtools_store();
-        if let Some(session) = self.screencast.lock().await.take() {
-            session.forwarder.abort();
-        }
         self.closed.store(true, Ordering::SeqCst);
+        self.screencast.lock().await.take();
         self.client.close().await
     }
 }
 
 impl ChromiumCdpDriver {
+    /// Release one viewer. Only stop the current capture when nobody is
+    /// listening to it, including during a grid-to-focus handoff.
+    pub async fn release_screencast(
+        &self,
+        receiver: broadcast::Receiver<ScreencastFrameData>,
+    ) -> SahasraResult<()> {
+        drop(receiver);
+        let mut active = self.screencast.lock().await;
+        let Some(session) = active.as_ref() else {
+            return Ok(());
+        };
+        if let Some(frames) = session.frames.upgrade()
+            && frames.receiver_count() != 0
+        {
+            return Ok(());
+        }
+        active.take();
+        self.stop_cdp_screencast().await
+    }
+
+    async fn stop_cdp_screencast(&self) -> SahasraResult<()> {
+        if !self.closed.load(Ordering::SeqCst) && !self.client.is_closed() {
+            self.client.call("Page.stopScreencast", json!({})).await?;
+        }
+        Ok(())
+    }
+
     async fn fetch_viewport_dimensions(&self) -> Option<(u32, u32)> {
         let val = self
             .evaluate_js("({w:window.innerWidth||0,h:window.innerHeight||0})")
@@ -6079,6 +6121,84 @@ mod tests {
         });
 
         (ws_url, handle)
+    }
+
+    #[tokio::test]
+    async fn overlapping_grid_subscriptions_start_one_producer() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let (left, right) = tokio::join!(
+            driver.start_screencast(ScreencastConfig::grid_preset()),
+            driver.start_screencast(ScreencastConfig::grid_preset()),
+        );
+        let (left, right) = (left.unwrap(), right.unwrap());
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .recorded_methods
+                .iter()
+                .filter(|name| name.as_str() == "Page.startScreencast")
+                .count(),
+            1,
+        );
+        assert!(left.same_channel(&right));
+        driver.stop_screencast().await.unwrap();
+        driver.close().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn closing_superseded_grid_cannot_stop_focus_or_a_new_peer() {
+        let state = Arc::new(Mutex::new(MockCdpServerState::default()));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let grid = driver
+            .start_screencast(ScreencastConfig::grid_preset())
+            .await
+            .unwrap();
+        let focus = driver
+            .start_screencast(ScreencastConfig::focus_preset())
+            .await
+            .unwrap();
+        assert!(!grid.same_channel(&focus));
+        driver.release_screencast(grid).await.unwrap();
+        let peer = driver
+            .start_screencast(ScreencastConfig::focus_preset())
+            .await
+            .unwrap();
+        assert!(peer.same_channel(&focus));
+        let (first, last) = tokio::join!(
+            driver.release_screencast(focus),
+            driver.release_screencast(peer),
+        );
+        first.unwrap();
+        last.unwrap();
+        let commands: Vec<_> = state
+            .lock()
+            .await
+            .recorded_methods
+            .iter()
+            .filter(|name| {
+                matches!(
+                    name.as_str(),
+                    "Page.startScreencast" | "Page.stopScreencast"
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "Page.startScreencast",
+                "Page.stopScreencast",
+                "Page.startScreencast",
+                "Page.stopScreencast",
+            ]
+        );
+        driver.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]

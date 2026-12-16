@@ -7743,7 +7743,7 @@ async fn run_live_screencast_forwarder(
         }
     }
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), driver.stop_screencast()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver.release_screencast(cdp_rx)).await;
 }
 
 mod network_detail;
