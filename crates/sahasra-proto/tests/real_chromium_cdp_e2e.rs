@@ -942,6 +942,45 @@ async fn receive_screencast_frame(
     }
 }
 
+async fn check_disconnect_with_pending_dialog(
+    driver: &ChromiumCdpDriver,
+    focus: broadcast::Receiver<ScreencastFrameData>,
+) -> TestResult {
+    use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+
+    eval_js_value(driver, "setTimeout(() => alert('viewer left'), 100); true").await?;
+    let pending = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(dialog) = driver.pending_dialog()? {
+                return Ok::<_, TestError>(dialog);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(pending.message, "viewer left");
+    driver.release_screencast(focus).await?;
+    assert_eq!(driver.pending_dialog()?.as_ref(), Some(&pending));
+    driver
+        .resolve_dialog(&ResolveBrowserDialog {
+            dialog_id: pending.id,
+            action: BrowserDialogAction::Accept,
+            text: None,
+        })
+        .await?;
+    let mut next = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        !receive_screencast_frame(driver, &mut next)
+            .await?
+            .data_b64
+            .is_empty()
+    );
+    driver.release_screencast(next).await?;
+    Ok(())
+}
+
 async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<(u32, u32, usize)> {
     let mut frame_rx = driver
         .start_screencast(ScreencastConfig::grid_preset())
@@ -974,7 +1013,7 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     driver.release_screencast(second).await?;
     let live = receive_screencast_frame(driver, &mut focus).await?;
     assert!(!live.data_b64.is_empty());
-    driver.release_screencast(focus).await?;
+    check_disconnect_with_pending_dialog(driver, focus).await?;
 
     driver
         .dispatch_pointer_input(PointerInputEvent::move_to(16.0, 16.0))
