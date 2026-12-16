@@ -767,9 +767,10 @@ export function App() {
     (
       handId: string,
       opts: ScreencastSubscribeOptions,
-      onFrame: (frame: ScreencastWireFrameDto) => void
+      onFrame: (frame: ScreencastWireFrameDto) => void,
+      onError?: (message: string) => void
     ): (() => void) => {
-      return daemonClient.subscribeScreencast(handId, opts, onFrame);
+      return daemonClient.subscribeScreencast(handId, opts, onFrame, onError);
     },
     [daemonClient]
   );
@@ -1574,7 +1575,10 @@ export function App() {
               : 'Start sahasrad --listen-tcp 127.0.0.1:47821 for the local Desk proxy, then refresh.'}</p>
           </div>
         ) : <SwarmGrid
+          key={`${connectionMode}:${liveHealth?.pid ?? ''}`}
           demo={isDemo}
+          subscribePreview={isDemo || liveHealth?.driver !== 'chromium' ? undefined : handleSubscribeScreencast}
+          previewsPaused={focusedTakeoverHandId !== null || allPaused}
           onNewHand={() => { setHandError(null); setNewHandOpen(true); }}
           onInspectHand={showHandDetails}
           onRefresh={isDemo ? undefined : () => { void probeDaemon(true); }}
