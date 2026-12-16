@@ -141,6 +141,16 @@ interface Process {
 declare var process: Process;
 
 declare module 'bun:test' {
+  interface MethodSpy<R> {
+    mockReturnValue(value: R): this;
+    mockRestore(): void;
+  }
+
+  export function spyOn<T, K extends keyof T>(
+    object: T,
+    key: K,
+  ): T[K] extends (...args: never[]) => infer R ? MethodSpy<R> : never;
+
   export interface AsymmetricMatcher {
     asymmetricMatch?(other: unknown): boolean;
   }
@@ -184,6 +194,11 @@ declare module 'bun:test' {
   export function afterAll(fn: () => void | Promise<void>): void;
   export function beforeEach(fn: () => void | Promise<void>): void;
   export function afterEach(fn: () => void | Promise<void>): void;
+}
+
+declare module 'node:zlib' {
+  export function crc32(data: Uint8Array): number;
+  export function inflateSync(data: Uint8Array, options: { maxOutputLength: number }): Uint8Array;
 }
 
 declare module 'node:os' {

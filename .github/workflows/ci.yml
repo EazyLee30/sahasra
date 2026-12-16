@@ -72,7 +72,9 @@ jobs:
         env:
           SAHASRA_BIN: ${{ github.workspace }}/target/debug/sahasra
           SAHASRAD_BIN: ${{ github.workspace }}/target/debug/sahasrad
-        run: bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+        run: |
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --targeting --require-pass
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
@@ -149,7 +151,7 @@ jobs:
           python3 -m compileall sdk/python/sahasra_sdk sdk/python/tests
           python3 -m unittest discover -s sdk/python/tests -v
       - name: Benchmark Gate harness smoke run (BG-01..BG-08)
-        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
+        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 21
       - name: MCP launcher (sahasra-mcp) tests
         run: node --test packages/sahasra-mcp/test/launcher.test.mjs
       - name: Packaging & release scripts verification
