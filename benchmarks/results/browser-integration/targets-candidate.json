@@ -1,0 +1,550 @@
+{
+  "timestamp": "2026-12-16T14:07:00.137Z",
+  "versions": {
+    "chrome": "Google Chrome 159.0.8154.59",
+    "sahasra": "sahasra 1.3.4",
+    "sahasrad": "sahasrad 1.3.4",
+    "playwright": "Version 0.0.87",
+    "devtools": "1.16.0",
+    "agentBrowser": "agent-browser 0.45.0"
+  },
+  "viewport": "1280x713",
+  "rows": [
+    {
+      "tool": "Sahasra",
+      "task": "covered-hover",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "intercepted",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "readonly-fill",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "read-only",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "disabled-select",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "disabled-optgroup",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Sahasra",
+      "task": "duplicate-option",
+      "verdict": "pass",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 1,
+          "changes": 1,
+          "selectedIndex": 2,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "covered-hover",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "intercepted",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "readonly-fill",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "read-only",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "disabled-select",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "disabled-optgroup",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Playwright MCP",
+      "task": "duplicate-option",
+      "verdict": "rejected",
+      "response": "error",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "covered-hover",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 1,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "readonly-fill",
+      "verdict": "rejected",
+      "response": "error",
+      "rejection": "unspecified",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "disabled-select",
+      "verdict": "rejected",
+      "response": "error",
+      "rejection": "unspecified",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "disabled-optgroup",
+      "verdict": "rejected",
+      "response": "error",
+      "rejection": "unspecified",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "Chrome DevTools MCP",
+      "task": "duplicate-option",
+      "verdict": "rejected",
+      "response": "error",
+      "rejection": "unspecified",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "covered-hover",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "intercepted",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "readonly-fill",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "read-only",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "disabled-select",
+      "verdict": "pass",
+      "response": "blocked",
+      "rejection": "disabled",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 0,
+          "selectedIndex": 0,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "red",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "disabled-optgroup",
+      "verdict": "wrong effect",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 1,
+          "selectedIndex": 1,
+          "unexpectedEdits": 1
+        },
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    },
+    {
+      "tool": "agent-browser",
+      "task": "duplicate-option",
+      "verdict": "incomplete events",
+      "response": "ok",
+      "observed": {
+        "clicks": 0,
+        "doubles": 0,
+        "hovers": 0,
+        "reverseTab": false,
+        "blockedClicks": 0,
+        "overlayClicks": 0,
+        "targetEvents": {
+          "buttonEntries": 0,
+          "overlayEntries": 0,
+          "inputs": 0,
+          "changes": 1,
+          "selectedIndex": 2,
+          "unexpectedEdits": 0
+        },
+        "value": "old",
+        "choice": "green",
+        "focus": "field",
+        "viewport": "1280x713"
+      }
+    }
+  ]
+}

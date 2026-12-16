@@ -6,6 +6,8 @@
  */
 
 import {
+  B5_STATIC_FILTERED_SPA_PATH,
+  B5_STATIC_FILTERED_SPA_TITLE,
   FIXTURE_PAGES,
   getFixturePage,
   renderCheckoutStepHtml,
@@ -13,6 +15,7 @@ import {
 } from './pages.ts';
 
 export interface FixtureServerOptions {
+  enableB5StorageProbe?: boolean;
   port?: number;
   hostname?: string;
 }
@@ -37,6 +40,37 @@ const FIXTURE_ROUTES: readonly string[] = [
 ] as const;
 
 const SESSION_COOKIE_NAME = 'sahasra_bench_session';
+
+/** Instrument only B5 pages in the benchmark's temporary browser profiles.
+ * The marker key is unique to this server. Never put stored values in the DOM.
+ */
+function probeStorage(html: string, url: URL): string {
+  const slot = url.searchParams.get('b5probe');
+  if (!slot || !/^[1-5]$/.test(slot)) return html;
+  return html.replace('</body>', `<script>
+    (() => {
+      const key = 'sahasra_b5_' + location.port;
+      const slot = '${slot}';
+      function check(read, write) {
+        try {
+          const previous = read();
+          write(slot);
+          if (read() !== slot) return 'unavailable';
+          if (previous == null) return 'fresh';
+          return previous === slot ? 'repeated' : 'shared';
+        } catch { return 'unavailable'; }
+      }
+      const cookie = check(
+        () => document.cookie.split('; ').find(item => item.startsWith(key + '='))?.slice(key.length + 1),
+        value => { document.cookie = key + '=' + value + '; Path=/; SameSite=Strict'; }
+      );
+      const storage = check(() => localStorage.getItem(key), value => localStorage.setItem(key, value));
+      const marker = document.createElement('h2');
+      marker.textContent = 'B5 page ' + slot + ' cookie ' + cookie + ' storage ' + storage;
+      document.body.prepend(marker);
+    })();
+  </script></body>`);
+}
 
 function htmlResponse(html: string, status = 200): Response {
   return new Response(html, {
@@ -170,6 +204,7 @@ export function startFixtureServer(
           ? url.pathname.replace(/\/+$/, '')
           : url.pathname;
       const method = request.method.toUpperCase();
+      const page = (html: string) => htmlResponse(options?.enableB5StorageProbe ? probeStorage(html, url) : html);
 
       if (pathname === '/' && (method === 'GET' || method === 'HEAD')) {
         return htmlResponse(INDEX_HTML);
@@ -193,7 +228,7 @@ export function startFixtureServer(
       }
 
       if (pathname === '/docs' && (method === 'GET' || method === 'HEAD')) {
-        return htmlResponse(getFixturePage('static-docs').html);
+        return page(getFixturePage('static-docs').html);
       }
 
       if (pathname === '/spa' && (method === 'GET' || method === 'HEAD')) {
@@ -202,7 +237,11 @@ export function startFixtureServer(
           state !== null && state.length > 0
             ? renderSpaStateHtml(state)
             : getFixturePage('interactive-spa').html;
-        return htmlResponse(html);
+        return page(html);
+      }
+
+      if (pathname === B5_STATIC_FILTERED_SPA_PATH && (method === 'GET' || method === 'HEAD')) {
+        return htmlResponse(renderSpaStateHtml('filtered', B5_STATIC_FILTERED_SPA_TITLE));
       }
 
       if (pathname === '/checkout' && (method === 'GET' || method === 'HEAD')) {
@@ -211,11 +250,11 @@ export function startFixtureServer(
           step !== null && step.length > 0
             ? renderCheckoutStepHtml(step)
             : getFixturePage('auth-checkout').html;
-        return htmlResponse(html);
+        return page(html);
       }
 
       if (pathname === '/stress' && (method === 'GET' || method === 'HEAD')) {
-        return htmlResponse(getFixturePage('high-dom-stress').html);
+        return page(getFixturePage('high-dom-stress').html);
       }
 
       if (pathname === '/api/session' && (method === 'GET' || method === 'POST')) {
