@@ -398,14 +398,14 @@ async fn form_edits_recheck_focus_and_disabled_shadow_hosts_before_input() -> Te
 }
 
 async fn put_fixture_in_background(fixture: &IdentityFixture) -> TestResult {
-    // Creating a target can return before the new renderer is ready for
-    // activation. Establish and verify focus on both sides before counting
-    // events. None of the operations under test are retried.
+    // A blank tab can leave keyboard focus in Chrome's address bar on macOS.
+    // Load a second copy of the loopback form and establish a real keyboard
+    // recipient before counting events. Never retry the edits under test.
     let client = fixture.driver.client();
     let page = client
         .call(
             "Target.createTarget",
-            json!({"url":"about:blank","background":true}),
+            json!({"url":fixture.snapshot.url,"background":true}),
         )
         .await?;
     let attached = client
@@ -426,16 +426,30 @@ async fn put_fixture_in_background(fixture: &IdentityFixture) -> TestResult {
             .call_in_session(
                 Some(session),
                 "Runtime.evaluate",
-                json!({"expression":"document.hasFocus()","returnByValue":true}),
+                json!({
+                    "expression": r"(() => {
+                        const field = document.getElementById('other');
+                        if (!field || document.readyState !== 'complete') return false;
+                        field.focus();
+                        return document.hasFocus() && document.activeElement === field;
+                    })()",
+                    "returnByValue": true
+                }),
             )
-            .await?;
+            .await;
         let original = fixture.eval("document.hasFocus()").await?;
-        if original == json!(false) && peer["result"]["value"] == json!(true) {
+        // The initial navigation can replace the peer's execution context
+        // between attachment and the first probe.
+        if original == json!(false)
+            && peer
+                .as_ref()
+                .is_ok_and(|reply| reply["result"]["value"] == json!(true))
+        {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
             return Err(format!(
-                "could not move focus to the second tab, original={original}, peer={peer}"
+                "could not move focus to the second tab, original={original}, peer={peer:?}"
             )
             .into());
         }
