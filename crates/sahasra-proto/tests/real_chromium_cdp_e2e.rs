@@ -986,6 +986,11 @@ async fn check_disconnect_with_pending_dialog(
 }
 
 async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<(u32, u32, usize)> {
+    let viewport = eval_js_value(
+        driver,
+        "[Math.round(visualViewport.width), Math.round(visualViewport.height)]",
+    )
+    .await?;
     let mut frame_rx = driver
         .start_screencast(ScreencastConfig::grid_preset())
         .await?;
@@ -996,6 +1001,11 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     );
     assert!(frame.width > 0, "screencast frame width must be > 0");
     assert!(frame.height > 0, "screencast frame height must be > 0");
+    assert_eq!(
+        json!([frame.width, frame.height]),
+        viewport,
+        "downscaled grid frames must preserve takeover coordinates"
+    );
     assert!(frame.frame_id >= 1, "screencast frame_id must be >= 1");
     assert_eq!(frame.format, "jpeg");
     let frame_stats = (frame.width, frame.height, frame.data_b64.len());
@@ -1017,6 +1027,7 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     driver.release_screencast(second).await?;
     let live = receive_screencast_frame(driver, &mut focus).await?;
     assert!(!live.data_b64.is_empty());
+    assert_eq!(json!([live.width, live.height]), viewport);
     check_disconnect_with_pending_dialog(driver, focus).await?;
 
     driver

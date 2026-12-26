@@ -4468,6 +4468,7 @@ impl BrowserDriver for ChromiumCdpDriver {
 
         let forwarder = tokio::spawn(async move {
             let mut frame_seq: u64 = 0;
+            let mut viewport = ScreencastViewport::default();
             loop {
                 match events_rx.recv().await {
                     Ok(evt) if evt.method == "Page.screencastFrame" => {
@@ -4477,6 +4478,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                             frame_seq = frame_seq.saturating_add(1);
                             frame.frame_id = frame_seq;
                             let session_id = frame.session_id;
+                            viewport.apply(&ack_client, &mut frame).await;
                             let _ = frame_tx.send(frame);
 
                             if !ack_client.is_closed()
@@ -4496,8 +4498,17 @@ impl BrowserDriver for ChromiumCdpDriver {
                             }
                         }
                     }
+                    Ok(evt)
+                        if evt.session_id.is_none()
+                            && (evt.method == "Page.frameResized"
+                                || (evt.method == "Page.frameNavigated"
+                                    && evt.params["frame"]["parentId"].is_null())) =>
+                    {
+                        viewport = ScreencastViewport::default();
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        viewport = ScreencastViewport::default();
                         debug!("screencast event listener lagged by {skipped} events");
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -5035,6 +5046,51 @@ fn cookie_to_cdp_param(cookie: &CookieRecord) -> Value {
         obj.insert("expires".to_owned(), json!(expires));
     }
     Value::Object(obj)
+}
+
+// Some Chrome builds report the downscaled encoder surface in deviceWidth/Height.
+// Takeover input uses CSS pixels. Query once per shared producer and refresh on
+// geometry changes, including resizes that preserve the preview's aspect ratio.
+#[derive(Default)]
+struct ScreencastViewport {
+    source: Option<(u32, u32, u64)>,
+    dimensions: Option<(u32, u32)>,
+    retry_after: Option<Instant>,
+}
+
+impl ScreencastViewport {
+    async fn apply(&mut self, client: &CdpClient, frame: &mut ScreencastFrameData) {
+        let key = (frame.width, frame.height, frame.device_scale.to_bits());
+        if self.source != Some(key) || self.retry_after.is_some_and(|t| Instant::now() >= t) {
+            self.source = Some(key);
+            self.dimensions = client
+                .call_with_timeout(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Duration::from_millis(250),
+                )
+                .await
+                .ok()
+                .and_then(|metrics| {
+                    let viewport = metrics
+                        .get("cssVisualViewport")
+                        .or_else(|| metrics.get("visualViewport"))?;
+                    let width = f64_to_u32(viewport.get("clientWidth")?.as_f64()?);
+                    let height = f64_to_u32(viewport.get("clientHeight")?.as_f64()?);
+                    (width > 0 && height > 0).then_some((width, height))
+                });
+            // Older targets and pending dialogs may not provide layout metrics.
+            // Retain the protocol's own dimensions and avoid probing every frame.
+            self.retry_after = self
+                .dimensions
+                .is_none()
+                .then(|| Instant::now() + Duration::from_secs(1));
+        }
+        if let Some((width, height)) = self.dimensions {
+            frame.width = width;
+            frame.height = height;
+        }
+    }
 }
 
 fn parse_screencast_frame(params: &Value, format: &str) -> Option<ScreencastFrameData> {
@@ -6105,6 +6161,7 @@ mod tests {
         fail_shift_release_once: bool,
         user_agent: &'static str,
         screencast_acks: Vec<i64>,
+        layout_metrics: Value,
     }
 
     fn handle_mock_cdp_eval(st: &mut MockCdpServerState, id: u64, expr: &str) -> Value {
@@ -6271,6 +6328,9 @@ mod tests {
                 }
                 json!({ "id": id, "result": {} })
             }
+            "Page.getLayoutMetrics" if !st.layout_metrics.is_null() => {
+                json!({ "id": id, "result": st.layout_metrics })
+            }
             "Page.startScreencast" => {
                 extra_events.push(json!({
                     "method": "Page.screencastFrame",
@@ -6360,6 +6420,71 @@ mod tests {
         });
 
         (ws_url, handle)
+    }
+
+    #[tokio::test]
+    async fn screencast_uses_css_viewport_even_when_preview_size_stays_fixed() {
+        let state = Arc::new(Mutex::new(MockCdpServerState {
+            layout_metrics: json!({
+                "cssVisualViewport": {"clientWidth": 1280.0, "clientHeight": 720.0},
+                "visualViewport": {"clientWidth": 640, "clientHeight": 360}
+            }),
+            ..Default::default()
+        }));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let mut rx = driver
+            .start_screencast(ScreencastConfig::grid_preset())
+            .await
+            .unwrap();
+        let emit = |method: &str, params: Value| {
+            driver
+                .client()
+                .events_tx
+                .send(CdpEvent {
+                    method: method.to_owned(),
+                    params,
+                    session_id: None,
+                })
+                .unwrap();
+        };
+        for (seq, expected) in [(1, (1280, 720)), (2, (1280, 720)), (3, (1600, 900))] {
+            if seq == 3 {
+                state.lock().await.layout_metrics = json!({
+                    "cssVisualViewport": {"clientWidth": 1600, "clientHeight": 900}
+                });
+                emit("Page.frameResized", json!({}));
+            }
+            if seq > 1 {
+                emit(
+                    "Page.screencastFrame",
+                    json!({
+                        "data": "FAKEJPEGBASE64==", "sessionId": 42,
+                        "metadata": {"deviceWidth": 640, "deviceHeight": 360, "pageScaleFactor": 2}
+                    }),
+                );
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.frame_id, seq);
+            assert_eq!((frame.width, frame.height), expected);
+        }
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .recorded_methods
+                .iter()
+                .filter(|name| name.as_str() == "Page.getLayoutMetrics")
+                .count(),
+            2,
+            "stable frames should share one layout query"
+        );
+        driver.release_screencast(rx).await.unwrap();
+        driver.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
