@@ -446,6 +446,9 @@ fn build_chrome_args(
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
         "--disable-background-networking".to_owned(),
+        // Match managed Full headless Chromium. The parallel test processes
+        // overlap on macOS, which can otherwise suspend page focus and timers.
+        "--disable-backgrounding-occluded-windows".to_owned(),
         "--disable-component-extensions-with-background-pages".to_owned(),
         "--disable-default-apps".to_owned(),
         "--disable-sync".to_owned(),
@@ -1781,6 +1784,11 @@ fn chrome_launch_args_include_hygiene_and_linux_ci_sandbox_flags() {
     let dir = Path::new("/tmp/sahasra-test-profile");
     let mac_args = build_chrome_args(9222, dir, false, true);
     assert!(mac_args.iter().any(|a| a == "--headless=new"));
+    assert!(
+        mac_args
+            .iter()
+            .any(|a| a == "--disable-backgrounding-occluded-windows")
+    );
     assert!(
         mac_args
             .iter()
