@@ -192,9 +192,25 @@ async fn reads_original_field_and_rejects_rollback_or_detachment() -> TestResult
     let Some(f) = Fixture::start().await? else {
         return Ok(());
     };
-    f.eval(r#"field.oninput = () => setTimeout(() => { field.value = "rollback" },50); true"#)
+    f.eval("field.oninput = event => { window.edited = event.target; }; true")
         .await?;
     f.act(f.fill("private-value")).await?;
+    // Fill has verified the edit. Start the rollback timer on WaitForValue's
+    // first read so even a slow CDP round trip cannot preempt that sample.
+    f.eval(
+        r"
+        Object.defineProperty(edited, 'value', {
+            configurable: true,
+            get() {
+                delete this.value;
+                setTimeout(() => { this.value = 'rollback'; }, 50);
+                return this.value;
+            }
+        });
+        true
+        ",
+    )
+    .await?;
     let err = f
         .act(f.wait("private-value", 150, 325))
         .await

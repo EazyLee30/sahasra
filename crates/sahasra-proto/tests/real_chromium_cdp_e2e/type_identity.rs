@@ -6,9 +6,9 @@ use serde_json::Value;
 
 use super::{
     ActKind, ActRequest, BrowserDriver, ChromeProcessGuard, ChromeResolution, ChromiumCdpDriver,
-    FixtureServerGuard, HandId, SnapshotRequest, SnapshotResponse, TestResult, eval_js_value,
-    find_handle_by_role_and_name, json, poll_page_ws_debugger_url, resolve_chrome_for_test,
-    wait_for_page_load_complete,
+    FixtureFocus, FixtureServerGuard, HandId, SnapshotRequest, SnapshotResponse, TestResult,
+    eval_js_value, find_handle_by_role_and_name, json, poll_page_ws_debugger_url,
+    resolve_chrome_for_test, wait_for_page_load_complete,
 };
 
 pub(super) const HTML: &str = r#"<!doctype html>
@@ -54,11 +54,15 @@ struct IdentityFixture {
 
 impl IdentityFixture {
     async fn start() -> TestResult<Option<Self>> {
+        Self::start_with_focus(FixtureFocus::Shared).await
+    }
+
+    async fn start_with_focus(focus: FixtureFocus) -> TestResult<Option<Self>> {
         let ChromeResolution::Found(chrome_bin) = resolve_chrome_for_test()? else {
             eprintln!("SKIP real Chromium Type identity: no Chrome/Chromium binary found");
             return Ok(None);
         };
-        let server = FixtureServerGuard::start().await?;
+        let server = FixtureServerGuard::start_with_focus(focus).await?;
         let mut chrome = ChromeProcessGuard::spawn(&chrome_bin)?;
         let driver =
             ChromiumCdpDriver::connect(poll_page_ws_debugger_url(&mut chrome).await?).await?;
@@ -459,7 +463,7 @@ async fn put_fixture_in_background(fixture: &IdentityFixture) -> TestResult {
 
 #[tokio::test]
 async fn rejected_form_edits_do_not_activate_a_background_page() -> TestResult {
-    let Some(fixture) = IdentityFixture::start().await? else {
+    let Some(fixture) = IdentityFixture::start_with_focus(FixtureFocus::Exclusive).await? else {
         return Ok(());
     };
     let disabled = fixture.textbox("Input redirects focus")?;

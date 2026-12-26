@@ -355,14 +355,50 @@ fn create_isolated_user_data_dir() -> TestResult<PathBuf> {
     Ok(dir)
 }
 
+enum FixtureFocus {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Debug)]
+enum FixtureFocusGuard {
+    Shared {
+        _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+    },
+}
+
 #[derive(Debug)]
 struct FixtureServerGuard {
     base_url: String,
     task: JoinHandle<()>,
+    _focus: Option<FixtureFocusGuard>,
 }
 
 impl FixtureServerGuard {
     async fn start() -> TestResult<Self> {
+        Self::start_with_focus(FixtureFocus::Shared).await
+    }
+
+    async fn start_with_focus(focus: FixtureFocus) -> TestResult<Self> {
+        // On macOS even headless Chrome instances can steal keyboard focus.
+        // The server outlives Chrome, so the writer excludes other fixtures
+        // from before launch through browser shutdown.
+        let guard = if cfg!(target_os = "macos") {
+            static FIXTURES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+            Some(match focus {
+                FixtureFocus::Shared => FixtureFocusGuard::Shared {
+                    _guard: FIXTURES.read().await,
+                },
+                FixtureFocus::Exclusive => FixtureFocusGuard::Exclusive {
+                    _guard: FIXTURES.write().await,
+                },
+            })
+        } else {
+            None
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr: SocketAddr = listener.local_addr()?;
         let base_url = format!("http://{addr}/");
@@ -409,7 +445,11 @@ impl FixtureServerGuard {
             }
         });
 
-        Ok(Self { base_url, task })
+        Ok(Self {
+            base_url,
+            task,
+            _focus: guard,
+        })
     }
 
     fn base_url(&self) -> &str {
