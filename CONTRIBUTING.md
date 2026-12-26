@@ -71,7 +71,37 @@ Sahasra strictly enforces a clean **Apache-2.0 Open-Core** boundary (`ADR-008` a
 
 ## 4. Mandatory Local Verification Gates
 
-Run all applicable checks locally before opening or updating a pull request (these mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
+Run the merge checks from a clean commit before opening or updating a pull request.
+
+```bash
+scripts/verify-workspace.sh --ci
+scripts/verify-workspace.sh --ci --verify <printed-evidence-directory>
+```
+
+The runner uses the pinned Rust toolchain through rustup, cargo-deny, Bun, Node,
+Python 3.9+, Ruby, OpenSSL with Ed25519 support, the native Tauri build
+prerequisites and a local Chrome or Chromium.
+Set `SAHASRA_CHROMIUM_BIN` for a custom browser path. Linux also needs OpenSSL and
+NSS `certutil` for the temporary HTTPS fixture. macOS reports that check as
+inapplicable. Run both platforms for cross-platform coverage.
+
+The first step compares the commands with [CI](.github/workflows/ci.yml).
+Frozen dependencies, real browser tests, the dedicated ignored suites and
+three P0 trials are required. The eight synthetic gates must all pass. The
+loopback harness leaves native Desk CPU usage unmeasured. Only macOS-specific
+packaging checks can skip on Linux. On macOS the prebuilt Desk bundle is
+optional. To include it, run `bun install --frozen-lockfile` and then
+`bun run tauri build --ci --no-sign --bundles app -- --locked` from
+`apps/sahasra-desk` before starting the checks. The shorter verification modes
+remain available for development.
+
+Each run writes `report.json`, logs and browser reports to a new directory
+under `target/local-ci/`. Use `--ci --out <new-directory>` to keep them elsewhere
+outside the checkout. Keep raw logs private. `--verify` checks the plan, hashes
+and results against the current Git tree, so it also works after a squash
+with identical contents. It does not rerun the checks.
+
+Individual commands for diagnosing a failure include
 
 ```bash
 # 1. Formatting
@@ -90,7 +120,7 @@ cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
 # 6. Supply-chain, advisory, license, ban, and source audit
-cargo deny check advisories licenses bans sources --all-features
+cargo deny --all-features --locked check advisories licenses bans sources
 
 # 7. Control Deck frontend typecheck and production build
 cd apps/sahasra-desk && bun install --frozen-lockfile && bun run build
