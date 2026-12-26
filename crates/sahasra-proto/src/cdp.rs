@@ -17,10 +17,10 @@ use hyper_util::client::legacy::Client;
 use hyper_util::rt::TokioExecutor;
 use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
-    ActKind, ActRequest, ActResponse, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, HandId,
-    NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse,
-    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse, sha256_bytes,
+    ActKind, ActRequest, ActResponse, ClickButton, ClickModifier, ConsoleEntry, ConsoleLogResponse,
+    ConsoleQuery, HandId, NetworkEntry, NetworkLogResponse, NetworkQuery, PdfExportRequest,
+    PdfExportResponse, SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse, sha256_bytes,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -31,9 +31,9 @@ use tracing::instrument::WithSubscriber as _;
 use tracing::{debug, warn};
 
 use crate::axtree::{
-    RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine, canonical_ax_role,
-    canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids,
-    parse_cdp_ax_tree_scoped,
+    RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine, SnapshotSequence,
+    canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree,
+    parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
 };
 use crate::browser_dialogs::BrowserDialogs;
 use crate::driver::{
@@ -42,9 +42,14 @@ use crate::driver::{
     ScreencastConfig, ScreencastFrameData, StorageSnapshot, parse_key_action,
 };
 
+mod confirmation;
 mod drag;
+mod guard;
+mod hidden_upload;
 mod network_detail;
+mod timing;
 
+use confirmation::FillRule;
 use network_detail::{NetworkDetailStore, network_buffer_options};
 
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -61,6 +66,19 @@ pub(crate) const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
 pub(crate) const MIN_WAIT_TIMEOUT_MS: u64 = 50;
 pub(crate) const MAX_WAIT_TIMEOUT_MS: u64 = 30_000;
 const URL_AND_TITLE_EXPR: &str = "({u:window.location.href,t:document.title})";
+// This cheap hint is not an authorization check. Only a matching document in
+// an isolated CDP world may contribute upload-only handles.
+const SNAPSHOT_METADATA_EXPR: &str = r"({u:window.location.href,t:document.title,f:(()=>{
+  try {
+    const inputs = Document.prototype.querySelectorAll.call(document, 'input[type=file i]');
+    if (inputs.length > 32) return false;
+    for (const input of inputs) {
+      const style = getComputedStyle(input);
+      if (style.display === 'none' || style.visibility === 'hidden') return true;
+    }
+  } catch {}
+  return false;
+})()})";
 const IFRAME_LOCAL_ELEMENT_CENTER_JS: &str = r"function(scrollIntoView) {
   if (!this || typeof this.getBoundingClientRect !== 'function') {
     return null;
@@ -192,7 +210,7 @@ pub(crate) const SELECT_OPTION_JS: &str = r#"function(target, requireLayout) {
 
 // The same probe runs before DOM.focus and again before dispatch because
 // focusing a field can redirect focus or change the field's editability.
-const TYPE_TARGET_JS: &str = r#"async function(typeCheck) {
+const TYPE_TARGET_JS: &str = r#"async function(typeCheck, replacementLength) {
     if (typeCheck !== "editable") await Promise.resolve();
     if (!this.isConnected) return {detached: true};
     if (typeCheck !== "frame" && typeCheck !== "focus") {
@@ -208,6 +226,11 @@ const TYPE_TARGET_JS: &str = r#"async function(typeCheck) {
         }
         if (this.readOnly || this.matches('[aria-readonly="true" i]'))
             return {blocked: "target is read-only"};
+        // Selection handlers may queue further microtasks after the edit
+        // preparation probe. Recheck at the last native input boundary.
+        if (replacementLength != null && this.type !== "number" &&
+            this.maxLength >= 0 && replacementLength > this.maxLength)
+            return {blocked: "replacement text exceeds maxlength"};
         const doc = this.ownerDocument;
         if (!this.getClientRects().length || doc.defaultView.getComputedStyle(this).visibility !== "visible")
             return {blocked: "target is not visible"};
@@ -236,7 +259,6 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     const emptyEditable = () => !this.firstChild ||
         (this.childNodes.length === 1 && this.firstChild.nodeName === "BR");
     const value = () => editable ? (emptyEditable() ? "" : this.innerText) : this.value;
-    if (action === "value") return {value: value()};
     if (action === "checked") return {value: this.checked};
 
     // Map the viewport through the frame's content box. A bounding rectangle
@@ -320,6 +342,8 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
         return blocked("target does not receive pointer events at its center");
     }
 
+    const overLimit = () => !editable && this.type !== "number" &&
+        this.maxLength >= 0 && arg.text.length > this.maxLength;
     if (action === "edit" || action === "activated_edit") {
         const singleLine = this.localName === "input" &&
             ["text", "search", "tel", "url", "password", "email", "number"].includes(this.type);
@@ -327,15 +351,24 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
             return fail("expected a text input, textarea or contenteditable host");
         if (this.readOnly || this.matches('[aria-readonly="true" i]'))
             return blocked("target is read-only");
-        if (singleLine && arg.includes("\n"))
+        if (arg.digits && !(singleLine && ["text", "tel", "search"].includes(this.type)))
+            return blocked("digit normalization requires a text, tel or search input");
+        if (singleLine && arg.text.includes("\n"))
             return fail("single-line text inputs cannot contain line breaks");
+        // HTML measures maxlength in UTF-16 code units, as does JS .length.
+        // Reject before focus/selection can replace the previous value.
+        if (overLimit()) return action === "edit"
+            ? {tooLong: true} : blocked("replacement text exceeds maxlength");
         // Avoid blurring another page for a disabled or read-only target.
         if (action === "edit" && !doc.hasFocus()) return {value: "activate"};
     }
     this.focus();
     if (!this.isConnected || root.activeElement !== this)
         return blocked("target did not receive focus");
-    if (action === "focus" || (editable ? arg === "" && emptyEditable() : value() === arg))
+    if (action === "focus") return {value: false};
+    // A focus listener can update the input constraints.
+    if (overLimit()) return blocked("replacement text exceeds maxlength");
+    if (editable ? arg.text === "" && emptyEditable() : value() === arg.text)
         return {value: false};
 
     if (editable) {
@@ -347,13 +380,17 @@ const FORM_ACTION_JS: &str = r#"function(action, arg) {
     } else {
         this.select();
     }
-    if (!this.isConnected || root.activeElement !== this)
-        return blocked("target lost focus during selection");
-    return {value: true};
+    // Focus/selection listeners can also change maxlength in a microtask.
+    return Promise.resolve().then(() => {
+        if (!this.isConnected || root.activeElement !== this)
+            return blocked("target lost focus during selection");
+        if (overLimit()) return blocked("replacement text exceeds maxlength");
+        return {value: true};
+    });
 }"#;
 
 enum FormAction<'a> {
-    Fill(&'a str),
+    Fill(&'a str, FillRule),
     Clear,
     SetChecked(bool),
     Focus,
@@ -363,7 +400,7 @@ enum FormAction<'a> {
 impl FormAction<'_> {
     fn name(&self) -> &'static str {
         match self {
-            Self::Fill(_) => "fill",
+            Self::Fill(_, _) => "fill",
             Self::Clear => "clear",
             Self::SetChecked(true) => "check",
             Self::SetChecked(false) => "uncheck",
@@ -389,7 +426,11 @@ pub struct CdpEvent {
     pub session_id: Option<String>,
 }
 
-type PendingMap = HashMap<u64, oneshot::Sender<SahasraResult<Value>>>;
+type PendingResponse = (
+    oneshot::Sender<SahasraResult<Value>>,
+    Option<Box<timing::Timer>>,
+);
+type PendingMap = HashMap<u64, PendingResponse>;
 type DevToolsSinkSlot = Arc<StdMutex<Option<Arc<StdMutex<DevToolsLogStore>>>>>;
 
 /// Unregister responses even when a caller stops waiting because a dialog opened.
@@ -401,9 +442,15 @@ struct PendingCalls<'a> {
 impl Drop for PendingCalls<'_> {
     fn drop(&mut self) {
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        for id in self.ids {
-            pending.remove(id);
-        }
+        // A cancelled call may still own a diagnostic timer. Keep stderr I/O
+        // outside the shared pending-map lock. Completed calls allocate nothing.
+        let cancelled: Vec<_> = self
+            .ids
+            .iter()
+            .filter_map(|id| pending.remove(id))
+            .collect();
+        drop(pending);
+        drop(cancelled);
     }
 }
 
@@ -1031,7 +1078,7 @@ impl CdpClient {
                     "CDP client closed before dispatching `{method}`"
                 )));
             }
-            guard.insert(id, tx);
+            guard.insert(id, (tx, timing::start(method)));
         }
         let _cleanup = PendingCalls {
             pending: &self.pending,
@@ -1137,7 +1184,7 @@ impl CdpClient {
             }
             for (id, method, _) in &prepared {
                 let (tx, rx) = oneshot::channel();
-                guard.insert(*id, tx);
+                guard.insert(*id, (tx, timing::start(method)));
                 receivers.push((*method, rx));
             }
         }
@@ -1329,7 +1376,7 @@ fn handle_cdp_text_frame(
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&id);
-        if let Some(tx) = sender {
+        if let Some((tx, _timer)) = sender {
             let outcome = if let Some(err_obj) = parsed.get("error").filter(|v| !v.is_null()) {
                 let code = err_obj.get("code").and_then(Value::as_i64).unwrap_or(-1);
                 let message = err_obj
@@ -1384,8 +1431,8 @@ fn handle_cdp_text_frame(
 }
 
 fn fail_all_pending(pending: &StdMutex<PendingMap>, reason: &str) {
-    let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
-    for (_, tx) in guard.drain() {
+    let failed = std::mem::take(&mut *pending.lock().unwrap_or_else(PoisonError::into_inner));
+    for (tx, _timer) in failed.into_values() {
         let _ = tx.send(Err(SahasraError::ProtocolError(reason.to_owned())));
     }
 }
@@ -1541,8 +1588,10 @@ pub struct ChromiumCdpDriver {
     client: Arc<CdpClient>,
     capabilities: DriverCapabilities,
     snapshots: Mutex<SnapshotEngine>,
+    last_observation: Mutex<Option<guard::Observation>>,
     iframe_backend_frames: Mutex<HashMap<i64, IframeNodeTarget>>,
     handle_documents: Mutex<HashMap<i64, i64>>,
+    hidden_uploads: Mutex<HashMap<String, hidden_upload::Binding>>,
     oopif_sessions: Mutex<HashMap<String, String>>,
     oopif_frame_indices: Mutex<HashMap<String, i64>>,
     devtools_logs: Arc<StdMutex<DevToolsLogStore>>,
@@ -1608,6 +1657,8 @@ impl ChromiumCdpDriver {
             snapshots: Mutex::new(SnapshotEngine::new()),
             iframe_backend_frames: Mutex::new(HashMap::new()),
             handle_documents: Mutex::new(HashMap::new()),
+            last_observation: Mutex::new(None),
+            hidden_uploads: Mutex::new(HashMap::new()),
             oopif_sessions: Mutex::new(HashMap::new()),
             oopif_frame_indices: Mutex::new(HashMap::new()),
             devtools_logs,
@@ -1645,10 +1696,26 @@ impl ChromiumCdpDriver {
     /// fresh [`BrowserDriver::snapshot`] is captured.
     pub async fn invalidate_snapshots(&self) {
         self.snapshots.lock().await.invalidate_all();
+        self.last_observation.lock().await.take();
         self.iframe_backend_frames.lock().await.clear();
         self.handle_documents.lock().await.clear();
+        self.hidden_uploads.lock().await.clear();
         self.oopif_sessions.lock().await.clear();
         self.oopif_frame_indices.lock().await.clear();
+    }
+
+    /// Capture the counters before hibernating or migrating this Hand.
+    pub async fn snapshot_sequence(&self, hand: &HandId) -> SnapshotSequence {
+        self.snapshots.lock().await.sequence(hand)
+    }
+
+    /// Initialize a fresh replacement driver before exposing it to any callers.
+    pub async fn continue_snapshot_sequence(&self, hand: &HandId, sequence: SnapshotSequence) {
+        self.snapshots
+            .lock()
+            .await
+            .continue_sequence(hand, sequence);
+        self.last_observation.lock().await.take();
     }
 
     /// Continues the Hand's handle and revision sequences on a fresh page driver.
@@ -1658,6 +1725,7 @@ impl ChromiumCdpDriver {
         let mut snapshots = std::mem::take(&mut *previous.snapshots.lock().await);
         snapshots.invalidate_for_target_change();
         *destination = snapshots;
+        self.last_observation.lock().await.take();
     }
 
     async fn enable_core_domains(&self) {
@@ -1695,8 +1763,18 @@ impl ChromiumCdpDriver {
     /// Read URL and title in one evaluation and refresh both caches.
     /// Return `None` if the endpoint does not return a usable pair.
     pub async fn read_page_metadata(&self) -> SahasraResult<Option<(String, String)>> {
+        Ok(self
+            .read_metadata(URL_AND_TITLE_EXPR)
+            .await?
+            .map(|(u, t, _)| (u, t)))
+    }
+
+    async fn read_metadata(
+        &self,
+        expression: &str,
+    ) -> SahasraResult<Option<(String, String, bool)>> {
         self.ensure_open()?;
-        let value = self.evaluate_js(URL_AND_TITLE_EXPR).await?;
+        let value = self.evaluate_js(expression).await?;
         let (Some(url), Some(title)) = (
             value
                 .get("u")
@@ -1708,11 +1786,16 @@ impl ChromiumCdpDriver {
         };
         url.clone_into(&mut *self.last_url.lock().await);
         title.clone_into(&mut *self.last_title.lock().await);
-        Ok(Some((url.to_owned(), title.to_owned())))
+        Ok(Some((url.to_owned(), title.to_owned(), value["f"] == true)))
     }
 
     async fn fetch_url_and_title(&self) -> (String, String) {
-        match self.read_page_metadata().await {
+        let (url, title, _) = self.fetch_metadata(URL_AND_TITLE_EXPR).await;
+        (url, title)
+    }
+
+    async fn fetch_metadata(&self, expression: &str) -> (String, String, bool) {
+        match self.read_metadata(expression).await {
             Ok(Some(pair)) => pair,
             Ok(None) => {
                 // Compatibility fallback for stub CDP endpoints that only recognize
@@ -1726,12 +1809,12 @@ impl ChromiumCdpDriver {
                     Ok(t) => t,
                     Err(_) => self.last_title.lock().await.clone(),
                 };
-                (url, title)
+                (url, title, false)
             }
             Err(_) => {
                 let url = self.last_url.lock().await.clone();
                 let title = self.last_title.lock().await.clone();
-                (url, title)
+                (url, title, false)
             }
         }
     }
@@ -1950,6 +2033,9 @@ impl ChromiumCdpDriver {
                 resolved.handle
             ))
         };
+        if guard::strict_targets() {
+            return Err(stale("guarded actions require the original node"));
+        }
         let backend_id = resolved
             .backend_dom_node_id
             .ok_or_else(|| stale("original DOM node is unknown"))?;
@@ -2026,6 +2112,7 @@ impl ChromiumCdpDriver {
                 .await
                 .insert(healed_id, frame);
         }
+        self.last_observation.lock().await.take();
         self.update_handle_documents(&snapshots, [(healed_id, document_id)])
             .await;
         Ok(healed_id)
@@ -2535,7 +2622,7 @@ impl ChromiumCdpDriver {
         };
         // A focus handler may redirect focus or remove the element. Do not
         // heal or retry the dispatch after a focus attempt has succeeded.
-        let result = self.type_into_target(&target, text, submit).await;
+        let result = self.type_into_target(&target, text, submit, None).await;
         self.release_action_target(&target).await;
         result
     }
@@ -2545,20 +2632,25 @@ impl ChromiumCdpDriver {
         target: &FormActionTarget,
         text: &str,
         submit: bool,
+        replacement_length: Option<usize>,
     ) -> SahasraResult<()> {
         let calls = build_insert_text_cdp_calls(text, submit);
         if calls.is_empty() {
-            return self.check_focus_path(target, "focused").await;
+            return self
+                .check_focus_path(target, "focused", replacement_length)
+                .await;
         }
         let mut pending = calls.as_slice();
         while let Some(((method, params), remaining)) = pending.split_first() {
             if *method == "Input.insertText" {
-                self.insert_type_run(target, params).await?;
+                self.insert_type_run(target, params, replacement_length)
+                    .await?;
                 pending = remaining;
             } else {
                 // The builder emits an Enter down/up pair for each newline and
                 // for submit. Recheck before the pair, including after input handlers.
-                self.check_focus_path(target, "focused").await?;
+                self.check_focus_path(target, "focused", replacement_length)
+                    .await?;
                 self.client.call_pipelined(&pending[..2]).await?;
                 pending = &pending[2..];
             }
@@ -2570,9 +2662,11 @@ impl ChromiumCdpDriver {
         &self,
         target: &FormActionTarget,
         params: &Value,
+        replacement_length: Option<usize>,
     ) -> SahasraResult<()> {
         if self.insert_text_supported.load(Ordering::Relaxed) {
-            self.check_focus_path(target, "focused").await?;
+            self.check_focus_path(target, "focused", replacement_length)
+                .await?;
             match self.client.call("Input.insertText", params.clone()).await {
                 Ok(_) => return Ok(()),
                 Err(err) if is_cdp_method_unsupported_err(&err) => {
@@ -2585,7 +2679,8 @@ impl ChromiumCdpDriver {
             SahasraError::Internal("type input call is missing its text".to_owned())
         })?;
         for ch in text.chars() {
-            self.check_focus_path(target, "focused").await?;
+            self.check_focus_path(target, "focused", replacement_length)
+                .await?;
             let key = ch.to_string();
             let mut down = KeyInputEvent::key_down(&key);
             down.text = Some(key.clone());
@@ -2605,7 +2700,7 @@ impl ChromiumCdpDriver {
             .resolve_action_target(backend_id, session_id, real_id)
             .await?;
         let result = async {
-            self.check_type_target(&target, "editable").await?;
+            self.check_type_target(&target, "editable", None).await?;
             // Chromium can set activeElement in a background page without
             // delivering its focus events until input activates the page.
             self.client.call("Page.bringToFront", json!({})).await?;
@@ -2625,7 +2720,12 @@ impl ChromiumCdpDriver {
         Ok(target)
     }
 
-    async fn check_focus_path(&self, target: &FormActionTarget, check: &str) -> SahasraResult<()> {
+    async fn check_focus_path(
+        &self,
+        target: &FormActionTarget,
+        check: &str,
+        replacement_length: Option<usize>,
+    ) -> SahasraResult<()> {
         let frame_id = self
             .iframe_backend_frames
             .lock()
@@ -2648,18 +2748,20 @@ impl ChromiumCdpDriver {
                 let owner = self
                     .resolve_action_target(backend_id, session, backend_id)
                     .await?;
-                let result = self.check_type_target(&owner, "frame").await;
+                let result = self.check_type_target(&owner, "frame", None).await;
                 self.release_action_target(&owner).await;
                 result?;
             }
         }
-        self.check_type_target(target, check).await
+        self.check_type_target(target, check, replacement_length)
+            .await
     }
 
     async fn check_type_target(
         &self,
         target: &FormActionTarget,
         operation: &str,
+        replacement_length: Option<usize>,
     ) -> SahasraResult<()> {
         let result = self
             .client
@@ -2669,7 +2771,7 @@ impl ChromiumCdpDriver {
                 json!({
                     "objectId": target.remote_object,
                     "functionDeclaration": TYPE_TARGET_JS,
-                    "arguments": [{ "value": operation }],
+                    "arguments": [{ "value": operation }, { "value": replacement_length }],
                     "awaitPromise": true,
                     "returnByValue": true,
                 }),
@@ -2864,6 +2966,7 @@ impl ChromiumCdpDriver {
                     "objectId": target.remote_object,
                     "functionDeclaration": FORM_ACTION_JS,
                     "arguments": [{ "value": operation }, { "value": argument }],
+                    "awaitPromise": matches!(operation, "edit" | "activated_edit"),
                     "returnByValue": true,
                 }),
             )
@@ -2874,6 +2977,9 @@ impl ChromiumCdpDriver {
             ));
         }
         let outcome = &result["result"]["value"];
+        if operation == "edit" && outcome["tooLong"] == true {
+            return Err(SahasraError::InputTooLong);
+        }
         if let Some(reason) = outcome["blocked"].as_str() {
             return Err(SahasraError::TargetNotActionable(reason.to_owned()));
         }
@@ -2920,13 +3026,13 @@ impl ChromiumCdpDriver {
         action: &FormAction<'_>,
     ) -> SahasraResult<()> {
         match action {
-            FormAction::Fill(text) => self.replace_form_text(target, text).await,
-            FormAction::Clear => self.replace_form_text(target, "").await,
+            FormAction::Fill(text, rule) => self.replace_form_text(target, text, *rule).await,
+            FormAction::Clear => self.replace_form_text(target, "", FillRule::Exact).await,
             FormAction::Focus => {
                 let _guard = self.keyboard_input.lock().await;
                 self.call_form_target(target, "focus", Value::Null).await?;
                 self.client.call("Page.bringToFront", json!({})).await?;
-                self.check_focus_path(target, "focus").await
+                self.check_focus_path(target, "focus", None).await
             }
             FormAction::SetChecked(checked) => {
                 let desired = Value::Bool(*checked);
@@ -3153,16 +3259,35 @@ impl ChromiumCdpDriver {
     }
 
     /// Never retry a button press, including after a navigation or a timeout.
-    async fn execute_click_handle(&self, hand_id: &HandId, handle: &str) -> SahasraResult<()> {
+    async fn execute_click_handle(
+        &self,
+        hand_id: &HandId,
+        handle: &str,
+        button: ClickButton,
+        modifiers: &[ClickModifier],
+    ) -> SahasraResult<()> {
+        let button = match button {
+            ClickButton::Left => MouseButton::Left,
+            ClickButton::Middle => MouseButton::Middle,
+            ClickButton::Right => MouseButton::Right,
+        };
+        let modifiers = modifiers.iter().fold(0, |mask, m| mask | m.bit());
         let (target, center) = self
             .resolve_pointer_action_target(hand_id, handle, "click")
             .await?;
         let result = async {
-            self.move_to_action_target(&target, center).await?;
+            self.move_to_action_target_with_modifiers(&target, center, modifiers)
+                .await?;
             let (x, y) = center;
             self.dispatch_pointer_batch(&[
-                PointerInputEvent::down(x, y, MouseButton::Left),
-                PointerInputEvent::up(x, y, MouseButton::Left),
+                PointerInputEvent {
+                    modifiers,
+                    ..PointerInputEvent::down(x, y, button)
+                },
+                PointerInputEvent {
+                    modifiers,
+                    ..PointerInputEvent::up(x, y, button)
+                },
             ])
             .await
         }
@@ -3192,9 +3317,22 @@ impl ChromiumCdpDriver {
         target: &FormActionTarget,
         point: (f64, f64),
     ) -> SahasraResult<()> {
+        self.move_to_action_target_with_modifiers(target, point, 0)
+            .await
+    }
+
+    async fn move_to_action_target_with_modifiers(
+        &self,
+        target: &FormActionTarget,
+        point: (f64, f64),
+        modifiers: u8,
+    ) -> SahasraResult<()> {
         self.check_pointer_path(target, point).await?;
-        self.dispatch_pointer_input(PointerInputEvent::move_to(point.0, point.1))
-            .await?;
+        self.dispatch_pointer_input(PointerInputEvent {
+            modifiers,
+            ..PointerInputEvent::move_to(point.0, point.1)
+        })
+        .await?;
         // A hover handler can replace or cover the target before mouse-down.
         self.check_pointer_path(target, point).await
     }
@@ -3211,40 +3349,39 @@ impl ChromiumCdpDriver {
         Ok((x, y))
     }
 
-    async fn replace_form_text(&self, target: &FormActionTarget, text: &str) -> SahasraResult<()> {
+    async fn replace_form_text(
+        &self,
+        target: &FormActionTarget,
+        text: &str,
+        rule: FillRule,
+    ) -> SahasraResult<()> {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         // A focus or selection listener may redirect keyboard input in a
         // microtask. Keep the keyboard lock through preparation and recheck
         // the whole focus path before Backspace or each insertion and Enter.
         let guard = Arc::clone(&self.keyboard_input).lock_owned().await;
         self.ensure_keyboard_input()?;
-        let mut prepared = self.call_form_target(target, "edit", json!(text)).await?;
+        let input = json!({"text": text, "digits": rule == FillRule::Digits});
+        let mut prepared = self.call_form_target(target, "edit", input.clone()).await?;
         if prepared == "activate" {
             self.client.call("Page.bringToFront", json!({})).await?;
             // A visibility handler can change the control. Revalidate it.
             prepared = self
-                .call_form_target(target, "activated_edit", json!(text))
+                .call_form_target(target, "activated_edit", input)
                 .await?;
         }
         if prepared == Value::Bool(false) {
-            return self.check_focus_path(target, "focused").await;
-        }
-        if text.is_empty() {
-            self.check_focus_path(target, "focused").await?;
+            self.check_focus_path(target, "focused", None).await?;
+        } else if text.is_empty() {
+            self.check_focus_path(target, "focused", None).await?;
             self.dispatch_key_events_locked(parse_key_action("Backspace")?, guard)
                 .await?;
         } else {
-            self.type_into_target(target, &text, false).await?;
+            self.type_into_target(target, &text, false, Some(text.encode_utf16().count()))
+                .await?;
         }
-        if self
-            .call_form_target(target, "value", Value::Null)
-            .await?
-            .as_str()
-            != Some(text.as_str())
-        {
-            return Err(SahasraError::ProtocolError(
-                "target did not retain the requested text".to_owned(),
-            ));
+        if !self.form_value_matches(target, &text, rule).await? {
+            return Err(SahasraError::ValueMismatch);
         }
         Ok(())
     }
@@ -3257,11 +3394,7 @@ impl ChromiumCdpDriver {
         delta_y: i32,
     ) -> SahasraResult<()> {
         if let Some(h) = handle {
-            let resolved = self
-                .snapshots
-                .lock()
-                .await
-                .resolve_handle_for_hand(hand_id, h, None)?;
+            let resolved = self.resolve_hand_handle(hand_id, h).await?;
             let mut active_backend_id = resolved.backend_dom_node_id;
 
             if let Some(backend_id) = active_backend_id {
@@ -3539,6 +3672,43 @@ impl ChromiumCdpDriver {
         next
     }
 
+    async fn commit_snapshot(
+        &self,
+        hand_id: &HandId,
+        req: &SnapshotRequest,
+        document_id: Option<i64>,
+        page: (&str, &str, &[RawAxNode]),
+    ) -> (
+        tokio::sync::MutexGuard<'_, SnapshotEngine>,
+        SnapshotResponse,
+    ) {
+        let (url, title, raw_nodes) = page;
+        let mut snapshots = self.snapshots.lock().await;
+        let mut previous = self.last_observation.lock().await;
+        if previous.is_some_and(|obs| Some(obs.document_id) != document_id) {
+            snapshots.invalidate_hand(hand_id);
+        }
+        let response = snapshots.capture(hand_id, url, title, raw_nodes, req);
+        *previous = guard::Observation::new(document_id, req, response.rev);
+        drop(previous);
+        (snapshots, response)
+    }
+
+    async fn unscoped_nodes(
+        &self,
+        ax: &Value,
+        url: &str,
+        has_files: bool,
+    ) -> (Vec<RawAxNode>, Vec<hidden_upload::Binding>) {
+        let mut nodes = parse_cdp_ax_tree(ax);
+        let uploads = if has_files {
+            self.append_hidden_uploads(ax, url, &mut nodes).await
+        } else {
+            Vec::new()
+        };
+        (nodes, uploads)
+    }
+
     fn remember_handle_document(
         observed: &mut HashMap<i64, i64>,
         ax_payload: &Value,
@@ -3695,10 +3865,17 @@ impl ChromiumCdpDriver {
         hand_id: &HandId,
         handle: &str,
     ) -> SahasraResult<ResolvedElement> {
-        self.snapshots
+        let resolved = self
+            .snapshots
             .lock()
             .await
-            .resolve_handle_for_hand(hand_id, handle, None)
+            .resolve_handle_for_hand(hand_id, handle, None)?;
+        if resolved.node.role == "upload" {
+            return Err(SahasraError::TargetNotActionable(
+                "hidden file handle supports only upload".to_owned(),
+            ));
+        }
+        Ok(resolved)
     }
 
     /// Execute one step of a daemon-managed batch, returning its snapshot revision.
@@ -3710,6 +3887,9 @@ impl ChromiumCdpDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<u64> {
         self.ensure_open()?;
+        action
+            .validate_options()
+            .map_err(|e| SahasraError::TargetNotActionable(e.to_owned()))?;
         self.execute_single_action(hand_id, action, eval_results)
             .await?;
         Ok(self.snapshots.lock().await.current_rev(hand_id))
@@ -3729,7 +3909,18 @@ impl ChromiumCdpDriver {
             ActKind::Navigate { url } => {
                 self.navigate_raw(url).await?;
             }
-            ActKind::Click { handle } => self.execute_click_handle(hand_id, handle).await?,
+            ActKind::Click { handle } => {
+                self.execute_click_handle(hand_id, handle, ClickButton::Left, &[])
+                    .await?;
+            }
+            ActKind::PointerClick {
+                handle,
+                button,
+                modifiers,
+            } => {
+                self.execute_click_handle(hand_id, handle, *button, modifiers)
+                    .await?;
+            }
             ActKind::Drag {
                 handle,
                 target_handle,
@@ -3747,7 +3938,11 @@ impl ChromiumCdpDriver {
                     .await?;
             }
             ActKind::Fill { handle, text } => {
-                self.execute_form_action(hand_id, handle, FormAction::Fill(text))
+                self.execute_form_action(hand_id, handle, FormAction::Fill(text, FillRule::Exact))
+                    .await?;
+            }
+            ActKind::FillDigits { handle, text } => {
+                self.execute_form_action(hand_id, handle, FormAction::Fill(text, FillRule::Digits))
                     .await?;
             }
             ActKind::Clear { handle } => {
@@ -3803,6 +3998,15 @@ impl ChromiumCdpDriver {
             } => {
                 self.wait_for_text(text, *absent, *timeout_ms).await?;
             }
+            ActKind::WaitForValue {
+                handle,
+                text,
+                stable_ms,
+                timeout_ms,
+            } => {
+                self.wait_for_value(hand_id, handle, text, *stable_ms, *timeout_ms)
+                    .await?;
+            }
             ActKind::WaitForUrl {
                 pattern,
                 timeout_ms,
@@ -3818,10 +4022,7 @@ impl ChromiumCdpDriver {
                     .await?;
             }
             ActKind::Upload { handle, files } => {
-                let canonical_paths = validate_and_canonicalize_upload_files(files)?;
-                let resolved = self.resolve_hand_handle(hand_id, handle).await?;
-                self.execute_upload_handle(hand_id, &resolved, &canonical_paths)
-                    .await?;
+                self.upload_from_snapshot(hand_id, handle, files).await?;
             }
         }
         Ok(())
@@ -4027,6 +4228,8 @@ impl BrowserDriver for ChromiumCdpDriver {
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let mut observed_documents = HashMap::new();
+        let mut upload_bindings = Vec::new();
+        let document_id;
 
         let (url, title, raw_nodes) = match (scoped_selector, req.include_iframes) {
             (Some(selector), false) => {
@@ -4037,6 +4240,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let object_id = obj_res?;
                 let ax_payload = ax_res?;
+                document_id = ax_document_id(&ax_payload);
                 let nodes = self
                     .capture_scoped_ax_nodes(selector, &object_id, &ax_payload)
                     .await?;
@@ -4044,12 +4248,14 @@ impl BrowserDriver for ChromiumCdpDriver {
                 (url, title, nodes)
             }
             (None, false) => {
-                let ((url, title), ax_res) = tokio::join!(
-                    self.fetch_url_and_title(),
+                let ((url, title, has_files), ax_res) = tokio::join!(
+                    self.fetch_metadata(SNAPSHOT_METADATA_EXPR),
                     self.client.call("Accessibility.getFullAXTree", json!({})),
                 );
                 let ax_payload = ax_res?;
-                let nodes = parse_cdp_ax_tree(&ax_payload);
+                document_id = ax_document_id(&ax_payload);
+                let (nodes, bindings) = self.unscoped_nodes(&ax_payload, &url, has_files).await;
+                upload_bindings = bindings;
                 Self::remember_handle_document(&mut observed_documents, &ax_payload, &nodes);
                 (url, title, nodes)
             }
@@ -4062,6 +4268,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                 );
                 let object_id = obj_res?;
                 let ax_payload = ax_res?;
+                document_id = ax_document_id(&ax_payload);
                 let (main_nodes, scoped_frame_ids) = self
                     .capture_scoped_ax_nodes_and_frame_ids(selector, &object_id, &ax_payload)
                     .await?;
@@ -4079,13 +4286,16 @@ impl BrowserDriver for ChromiumCdpDriver {
                 (url, title, merged)
             }
             (None, true) => {
-                let ((url, title), ax_res, frame_tree_res) = tokio::join!(
-                    self.fetch_url_and_title(),
+                let ((url, title, has_files), ax_res, frame_tree_res) = tokio::join!(
+                    self.fetch_metadata(SNAPSHOT_METADATA_EXPR),
                     self.client.call("Accessibility.getFullAXTree", json!({})),
                     self.client.call("Page.getFrameTree", json!({})),
                 );
                 let ax_payload = ax_res?;
-                let main_nodes = parse_cdp_ax_tree(&ax_payload);
+                document_id = ax_document_id(&ax_payload);
+                let (main_nodes, bindings) =
+                    self.unscoped_nodes(&ax_payload, &url, has_files).await;
+                upload_bindings = bindings;
                 Self::remember_handle_document(&mut observed_documents, &ax_payload, &main_nodes);
                 let merged = self
                     .merge_child_frame_trees(
@@ -4101,15 +4311,25 @@ impl BrowserDriver for ChromiumCdpDriver {
             }
         };
 
-        let mut snapshots = self.snapshots.lock().await;
-        let response = snapshots.capture(hand_id, &url, &title, &raw_nodes, req);
+        let (snapshots, response) = self
+            .commit_snapshot(hand_id, req, document_id, (&url, &title, &raw_nodes))
+            .await;
         self.update_handle_documents(&snapshots, observed_documents)
+            .await;
+        self.remember_hidden_uploads(&snapshots, &response, upload_bindings)
             .await;
         Ok(response)
     }
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
         self.ensure_open()?;
+        // Direct BrowserDriver users do not necessarily go through the daemon.
+        // Check the entire request before any earlier action can change the page.
+        for action in &req.actions {
+            action
+                .validate_options()
+                .map_err(|e| SahasraError::TargetNotActionable(e.to_owned()))?;
+        }
         let mut applied = 0usize;
         let mut eval_results = Vec::new();
 
@@ -4248,6 +4468,7 @@ impl BrowserDriver for ChromiumCdpDriver {
 
         let forwarder = tokio::spawn(async move {
             let mut frame_seq: u64 = 0;
+            let mut viewport = ScreencastViewport::default();
             loop {
                 match events_rx.recv().await {
                     Ok(evt) if evt.method == "Page.screencastFrame" => {
@@ -4257,6 +4478,7 @@ impl BrowserDriver for ChromiumCdpDriver {
                             frame_seq = frame_seq.saturating_add(1);
                             frame.frame_id = frame_seq;
                             let session_id = frame.session_id;
+                            viewport.apply(&ack_client, &mut frame).await;
                             let _ = frame_tx.send(frame);
 
                             if !ack_client.is_closed()
@@ -4276,8 +4498,17 @@ impl BrowserDriver for ChromiumCdpDriver {
                             }
                         }
                     }
+                    Ok(evt)
+                        if evt.session_id.is_none()
+                            && (evt.method == "Page.frameResized"
+                                || (evt.method == "Page.frameNavigated"
+                                    && evt.params["frame"]["parentId"].is_null())) =>
+                    {
+                        viewport = ScreencastViewport::default();
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        viewport = ScreencastViewport::default();
                         debug!("screencast event listener lagged by {skipped} events");
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -4815,6 +5046,51 @@ fn cookie_to_cdp_param(cookie: &CookieRecord) -> Value {
         obj.insert("expires".to_owned(), json!(expires));
     }
     Value::Object(obj)
+}
+
+// Some Chrome builds report the downscaled encoder surface in deviceWidth/Height.
+// Takeover input uses CSS pixels. Query once per shared producer and refresh on
+// geometry changes, including resizes that preserve the preview's aspect ratio.
+#[derive(Default)]
+struct ScreencastViewport {
+    source: Option<(u32, u32, u64)>,
+    dimensions: Option<(u32, u32)>,
+    retry_after: Option<Instant>,
+}
+
+impl ScreencastViewport {
+    async fn apply(&mut self, client: &CdpClient, frame: &mut ScreencastFrameData) {
+        let key = (frame.width, frame.height, frame.device_scale.to_bits());
+        if self.source != Some(key) || self.retry_after.is_some_and(|t| Instant::now() >= t) {
+            self.source = Some(key);
+            self.dimensions = client
+                .call_with_timeout(
+                    "Page.getLayoutMetrics",
+                    json!({}),
+                    Duration::from_millis(250),
+                )
+                .await
+                .ok()
+                .and_then(|metrics| {
+                    let viewport = metrics
+                        .get("cssVisualViewport")
+                        .or_else(|| metrics.get("visualViewport"))?;
+                    let width = f64_to_u32(viewport.get("clientWidth")?.as_f64()?);
+                    let height = f64_to_u32(viewport.get("clientHeight")?.as_f64()?);
+                    (width > 0 && height > 0).then_some((width, height))
+                });
+            // Older targets and pending dialogs may not provide layout metrics.
+            // Retain the protocol's own dimensions and avoid probing every frame.
+            self.retry_after = self
+                .dimensions
+                .is_none()
+                .then(|| Instant::now() + Duration::from_secs(1));
+        }
+        if let Some((width, height)) = self.dimensions {
+            frame.width = width;
+            frame.height = height;
+        }
+    }
 }
 
 fn parse_screencast_frame(params: &Value, format: &str) -> Option<ScreencastFrameData> {
@@ -5885,11 +6161,12 @@ mod tests {
         fail_shift_release_once: bool,
         user_agent: &'static str,
         screencast_acks: Vec<i64>,
+        layout_metrics: Value,
     }
 
     fn handle_mock_cdp_eval(st: &mut MockCdpServerState, id: u64, expr: &str) -> Value {
         st.eval_expressions.push(expr.to_owned());
-        if expr == URL_AND_TITLE_EXPR {
+        if matches!(expr, URL_AND_TITLE_EXPR | SNAPSHOT_METADATA_EXPR) {
             json!({ "id": id, "result": { "result": { "value": { "u": st.url, "t": st.title } } } })
         } else if expr == "window.location.href" {
             json!({ "id": id, "result": { "result": { "value": st.url } } })
@@ -6051,6 +6328,9 @@ mod tests {
                 }
                 json!({ "id": id, "result": {} })
             }
+            "Page.getLayoutMetrics" if !st.layout_metrics.is_null() => {
+                json!({ "id": id, "result": st.layout_metrics })
+            }
             "Page.startScreencast" => {
                 extra_events.push(json!({
                     "method": "Page.screencastFrame",
@@ -6140,6 +6420,71 @@ mod tests {
         });
 
         (ws_url, handle)
+    }
+
+    #[tokio::test]
+    async fn screencast_uses_css_viewport_even_when_preview_size_stays_fixed() {
+        let state = Arc::new(Mutex::new(MockCdpServerState {
+            layout_metrics: json!({
+                "cssVisualViewport": {"clientWidth": 1280.0, "clientHeight": 720.0},
+                "visualViewport": {"clientWidth": 640, "clientHeight": 360}
+            }),
+            ..Default::default()
+        }));
+        let (ws_url, server) = spawn_mock_cdp_server(Arc::clone(&state)).await;
+        let driver = ChromiumCdpDriver::connect(&ws_url).await.unwrap();
+        let mut rx = driver
+            .start_screencast(ScreencastConfig::grid_preset())
+            .await
+            .unwrap();
+        let emit = |method: &str, params: Value| {
+            driver
+                .client()
+                .events_tx
+                .send(CdpEvent {
+                    method: method.to_owned(),
+                    params,
+                    session_id: None,
+                })
+                .unwrap();
+        };
+        for (seq, expected) in [(1, (1280, 720)), (2, (1280, 720)), (3, (1600, 900))] {
+            if seq == 3 {
+                state.lock().await.layout_metrics = json!({
+                    "cssVisualViewport": {"clientWidth": 1600, "clientHeight": 900}
+                });
+                emit("Page.frameResized", json!({}));
+            }
+            if seq > 1 {
+                emit(
+                    "Page.screencastFrame",
+                    json!({
+                        "data": "FAKEJPEGBASE64==", "sessionId": 42,
+                        "metadata": {"deviceWidth": 640, "deviceHeight": 360, "pageScaleFactor": 2}
+                    }),
+                );
+            }
+            let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(frame.frame_id, seq);
+            assert_eq!((frame.width, frame.height), expected);
+        }
+        assert_eq!(
+            state
+                .lock()
+                .await
+                .recorded_methods
+                .iter()
+                .filter(|name| name.as_str() == "Page.getLayoutMetrics")
+                .count(),
+            2,
+            "stable frames should share one layout query"
+        );
+        driver.release_screencast(rx).await.unwrap();
+        driver.close().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
@@ -6940,7 +7285,7 @@ mod tests {
                         "result": { "exceptionDetails": { "text": "Eval temporarily unavailable" } }
                     });
                 }
-                if expr == URL_AND_TITLE_EXPR {
+                if matches!(expr, URL_AND_TITLE_EXPR | SNAPSHOT_METADATA_EXPR) {
                     if st.legacy_stub_mode {
                         json!({ "id": id, "result": { "result": { "value": "ok" } } })
                     } else {
@@ -7135,7 +7480,10 @@ mod tests {
         );
         assert_eq!(
             state.lock().await.eval_expressions,
-            vec![URL_AND_TITLE_EXPR.to_owned(), URL_AND_TITLE_EXPR.to_owned()]
+            vec![
+                URL_AND_TITLE_EXPR.to_owned(),
+                SNAPSHOT_METADATA_EXPR.to_owned()
+            ]
         );
 
         // 3. Eval failure falls back to cached last_url/last_title without failing snapshot.
@@ -7355,6 +7703,8 @@ mod tests {
             role: "textbox".to_owned(),
             name: label.to_owned(),
             value: None,
+            states: crate::axtree::AxStates::default(),
+            table: crate::axtree::TableLayout::default(),
             focusable: true,
             hidden: false,
             ignored: false,

@@ -40,6 +40,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Mutex, Notify, oneshot};
 
+#[path = "support/execution_cli.rs"]
+mod execution_cli;
 #[path = "support/network_detail_cli.rs"]
 mod network_detail_cli;
 
@@ -90,6 +92,7 @@ struct MockDaemonState {
     next_hand_seq: u64,
     next_swarm_seq: u64,
     hands: HashMap<String, HandSummary>,
+    operations: HashMap<(String, String), sahasra_core::ExecutionProgress>,
     swarms: HashMap<String, SwarmRunStatus>,
     requests: Vec<RecordedRequest>,
     forced_error: Option<SahasraError>,
@@ -102,6 +105,7 @@ impl MockDaemonState {
             next_hand_seq: 1,
             next_swarm_seq: 1,
             hands: HashMap::new(),
+            operations: HashMap::new(),
             swarms: HashMap::new(),
             requests: Vec::new(),
             forced_error: None,
@@ -507,6 +511,14 @@ fn handle_hand_subroute(
             )
         }
         ("POST", "snapshot") => handle_mock_snapshot(hand, body),
+        ("POST", "execute") => execution_cli::mock_execute(hand, &mut state.operations, body),
+        ("GET", sub) if sub.starts_with("operations/") => state
+            .operations
+            .get(&(hand_id.to_owned(), sub["operations/".len()..].to_owned()))
+            .map_or_else(
+                || err_json(&SahasraError::OperationNotFound),
+                |progress| ok_json(200, progress),
+            ),
         ("POST", "act" | "batch") => {
             let req: ActRequest = serde_json::from_str(body).unwrap();
             for action in &req.actions {
@@ -557,7 +569,11 @@ fn handle_hand_subroute(
 
 fn handle_mock_snapshot(hand: &HandSummary, body: &str) -> (u16, String) {
     let req: SnapshotRequest = serde_json::from_str(body).unwrap();
-    let snap = SnapshotResponse {
+    ok_json(200, &mock_snapshot(hand, &req))
+}
+
+fn mock_snapshot(hand: &HandSummary, req: &SnapshotRequest) -> SnapshotResponse {
+    SnapshotResponse {
         hand_id: hand.hand_id.clone(),
         rev: hand.snapshot_rev,
         url: hand.url.clone().unwrap_or_default(),
@@ -570,6 +586,7 @@ fn handle_mock_snapshot(hand: &HandSummary, body: &str) -> (u16, String) {
             name: "Submit".to_owned(),
             value: None,
             focusable: true,
+            states: sahasra_core::AxStates::default(),
         }],
         removed_handles: if req.mode == SnapshotMode::Diff {
             vec![format!("@{}:e0", hand.hand_id)]
@@ -577,8 +594,7 @@ fn handle_mock_snapshot(hand: &HandSummary, body: &str) -> (u16, String) {
             Vec::new()
         },
         text: format!("@{}:e1 button \"Submit\"", hand.hand_id),
-    };
-    ok_json(200, &snap)
+    }
 }
 
 fn handle_mock_console(hand_id: &HandId, query: &str) -> (u16, String) {
@@ -1768,27 +1784,31 @@ async fn mcp_navigate_act_and_batch_propagate_include_text() {
     }
 
     let recorded = server.state.lock().await;
+    // Native navigations keep their follow-up snapshots. Four writes and
+    // their observations each occupy one request under the daemon Hand lock.
     let snap_reqs: Vec<SnapshotRequest> = recorded
         .requests
         .iter()
         .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/snapshot")
-        .map(|r| serde_json::from_str::<SnapshotRequest>(&r.body).unwrap())
+        .map(|r| serde_json::from_str(&r.body).unwrap())
         .collect();
-    assert_eq!(snap_reqs.len(), 6);
+    let writes: Vec<sahasra_core::ExecuteRequest> = recorded
+        .requests
+        .iter()
+        .filter(|r| r.method == "POST" && r.target == "/v1/hands/h1/execute")
+        .map(|r| serde_json::from_str(&r.body).unwrap())
+        .collect();
+    assert_eq!(snap_reqs.len(), 2);
+    assert!(snap_reqs.iter().all(|r| r.mode == SnapshotMode::Full));
     assert_eq!(
         snap_reqs.iter().map(|r| r.include_text).collect::<Vec<_>>(),
-        vec![true, false, true, false, true, false]
+        vec![true, false]
     );
+    assert_eq!(writes.len(), 4);
+    assert!(writes.iter().all(|r| r.return_diff));
     assert_eq!(
-        snap_reqs.iter().map(|r| r.mode).collect::<Vec<_>>(),
-        vec![
-            SnapshotMode::Full,
-            SnapshotMode::Full,
-            SnapshotMode::Diff,
-            SnapshotMode::Diff,
-            SnapshotMode::Diff,
-            SnapshotMode::Diff,
-        ]
+        writes.iter().map(|r| r.include_text).collect::<Vec<_>>(),
+        vec![true, false, true, false]
     );
 }
 
@@ -1843,9 +1863,21 @@ async fn mcp_profile_core_lists_10_tools_and_rejects_non_core_calls() {
         );
     }
 
-    // Only the 2 core tool calls reached the mock daemon (snapshot + hibernate)
+    // A single read-only roster check pins the cold Hand. No non-core tool
+    // may reach the daemon.
     let recorded = server.state.lock().await;
-    assert_eq!(recorded.requests.len(), 2);
+    assert_eq!(
+        recorded
+            .requests
+            .iter()
+            .map(|r| (r.method.as_str(), r.target.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            ("GET", "/v1/hands?refresh_usage=false"),
+            ("POST", "/v1/hands/h1/snapshot"),
+            ("POST", "/v1/hands/h1/hibernate"),
+        ],
+    );
 
     // Verify `sahasra mcp --profile core print-config` propagates `--profile core`
     let print_cfg_cli = Cli::try_parse_from([
@@ -1952,7 +1984,8 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
             "pdf",
             "dialog",
             "tabs",
-            "downloads"
+            "downloads",
+            "operation"
         ])
     );
     assert_eq!(inspect_props["landscape"]["type"], "boolean");
@@ -1985,6 +2018,7 @@ fn assert_wave_l_mcp_schema_contracts(full: &[Value]) {
         "scroll",
         "upload",
         "wait_for_text",
+        "wait_for_value",
         "wait_for_url",
         "wait_for_selector",
         "back",

@@ -23,6 +23,12 @@ from unicodedata import category
 from .errors import SahasraApiError
 from .types import (
     ActResponse,
+    ExecuteRequest,
+    ExecuteResponse,
+    act_fill,
+    act_pointer_click,
+    act_wait_for_value,
+    _validate_operation_id,
     BrowserDialogAction,
     BrowserEngine,
     NavigateResponse,
@@ -99,6 +105,18 @@ ALL_READ_ONLY_TOOL_NAMES: tuple[str, ...] = (
 )
 
 _ALL_READ_ONLY_SET: frozenset[str] = frozenset(ALL_READ_ONLY_TOOL_NAMES)
+
+_EXECUTION_FIELDS = {
+    "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$",
+                     "description": "One attempt. Read the record using hand_inspect kind=operation."},
+    "if_rev": {"type": "integer", "minimum": 1, "description": "Require this page revision before writing"},
+    "dispatch_before_unix_ms": {"type": "integer", "minimum": 0, "description": "UTC cutoff for starting the first step"},
+    "if_tab_id": {"type": "string", "minLength": 1},
+    "if_url": {"type": "string", "minLength": 1},
+    "expect_text": {"type": "string", "minLength": 1, "description": "Newly visible receipt text"},
+    "expect_timeout_ms": {"type": "integer", "minimum": 50, "maximum": 30000},
+}
+_CALL_FIELDS = (*_EXECUTION_FIELDS, "expected_rev", "return_diff", "include_text", "include_iframes")
 
 _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
     {
@@ -306,11 +324,20 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                         "wait_for_text",
                         "wait_for_url",
                         "wait_for_selector",
+                        "wait_for_value",
                         "download_enable",
                         "download_cancel",
                     ],
                     "description": "Atomic action verb",
                 },
+                "button": {"enum": ["left", "middle", "right"], "description": "For click only"},
+                "modifiers": {
+                    "type": "array", "uniqueItems": True,
+                    "items": {"enum": ["Alt", "Ctrl", "Meta", "Shift"]},
+                    "description": "For primary click only",
+                },
+                "normalization": {"enum": ["exact", "digits"], "description": "For fill. Defaults to exact"},
+                "stable_ms": {"type": "integer", "minimum": 0, "description": "Stability window for wait_for_value"},
                 "ref": {
                     "type": "string",
                     "description": "Element handle, tab ID for select/close, or pending dialog ID",
@@ -387,6 +414,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "URL for navigate, opening a tab, or enabling a download",
                 },
+                **_EXECUTION_FIELDS,
                 "expected_rev": {
                     "type": "integer",
                     "minimum": 0,
@@ -395,7 +423,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "return_diff": {
                     "type": "boolean",
                     "default": False,
-                    "description": "If true, follow up with an incremental AXTree diff",
+                    "description": "Return the incremental AXTree diff with the action result",
                 },
                 "include_text": {"type": "boolean"},
                 "include_iframes": {"type": "boolean"},
@@ -416,6 +444,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                     "type": "string",
                     "description": "Target Hand ID or name",
                 },
+                **_EXECUTION_FIELDS,
                 "expected_rev": {
                     "type": "integer",
                     "minimum": 0,
@@ -424,7 +453,7 @@ _CANONICAL_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "return_diff": {
                     "type": "boolean",
                     "default": False,
-                    "description": "If true, follow up with an incremental AXTree diff",
+                    "description": "Return the incremental AXTree diff with the action result",
                 },
                 "include_text": {"type": "boolean"},
                 "include_iframes": {"type": "boolean"},
@@ -1240,7 +1269,7 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
         "name": "hand_inspect",
         "description": (
             "Read-only DevTools inspection of a Hand (`console`, `network`, "
-            "`screenshot`, `pdf`, `dialog`, `tabs`, or `downloads`)."
+            "`screenshot`, `pdf`, `dialog`, `tabs`, `downloads`, or `operation`)."
         ),
         "inputSchema": {
             "type": "object",
@@ -1252,10 +1281,11 @@ _EXTENDED_TOOL_DESCRIPTORS: tuple[dict[str, Any], ...] = (
                 "kind": {
                     "type": "string",
                     "enum": [
-                        "console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads",
+                        "console", "network", "screenshot", "pdf", "dialog", "tabs", "downloads", "operation",
                     ],
                     "description": "Inspection kind",
                 },
+                "operation_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,96}$"},
                 "level": {
                     "type": "string",
                     "description": "Optional console log level filter (`log`, `info`, `warn`, `error`, `debug`)",
@@ -1462,7 +1492,18 @@ def _validate_tool_call(
                 f"Use a read-only tool ({allowed_ro}) or disable read_only mode."
             ),
         )
-    return _parse_arguments(name, arguments)
+    args = _parse_arguments(name, arguments)
+    guards = args.keys() & _EXECUTION_FIELDS.keys()
+    if guards:
+        if any(args[key] is None for key in guards):
+            raise _invalid_config("Execution parameters cannot be null")
+        if name == "hand_inspect" and guards == {"operation_id"} and args.get("kind") == "operation":
+            return args
+        if name not in ("hand_act", "hand_batch"):
+            raise _invalid_config("Execution parameters require hand_act or hand_batch")
+        if name == "hand_act" and args.get("action") in ("tab", "dialog", "download_enable", "download_cancel"):
+            raise _invalid_config("This action does not support execution guards")
+    return args
 
 
 def _require_str(
@@ -1606,6 +1647,29 @@ def _opt_finite_number(args: Mapping[str, Any], key: str) -> Optional[float]:
     return numeric
 
 
+# Validate before translating. Otherwise a newer option can silently disappear
+# and an older daemon could perform a different action from the one requested.
+_STEP_FIELDS = {
+    "navigate": ("url",), "goto": ("url",),
+    "click": ("ref", "handle", "button", "modifiers"),
+    "pointer_click": ("ref", "handle", "button", "modifiers"),
+    "drag": ("ref", "handle", "target_ref", "target_handle", "value"),
+    "type": ("ref", "handle", "text", "value", "submit"),
+    "fill": ("ref", "handle", "text", "value", "submit", "normalization"),
+    "fill_digits": ("ref", "handle", "text", "value"),
+    "wait_for_value": ("ref", "handle", "text", "value", "timeout_ms", "stable_ms"),
+    "key": ("key",), "press": ("key",),
+    "wait": ("ms", "timeout_ms"), "wait_ms": ("ms", "timeout_ms"),
+    "eval": ("expression",), "select": ("ref", "handle", "value"),
+    "scroll": ("ref", "handle", "delta_x", "delta_y"),
+    "upload": ("ref", "handle", "files", "file", "path"),
+    **{k: ("ref", "handle") for k in ("clear", "check", "uncheck", "focus", "double_click", "hover")},
+    **{k: ("text", "absent", "timeout_ms") for k in ("wait_for_text", "wait_text", "wait-text")},
+    **{k: ("pattern", "url", "timeout_ms") for k in ("wait_for_url", "wait_url", "wait-url")},
+    **{k: ("selector", "state", "timeout_ms") for k in ("wait_for_selector", "wait_selector", "wait-selector")},
+}
+
+
 def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
     """Normalize an MCP/agent shorthand action or native ``ActKind`` into wire ``ActKind``."""
     if not isinstance(step, Mapping):
@@ -1617,13 +1681,64 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "Action step requires a non-empty string `action` or `kind`"
         )
     verb = raw_verb.strip().lower()
+    if step.get("kind") is not None and step.get("action") is not None:
+        raise _invalid_config("Use only one of `action` or `kind`")
+    for group in (
+        ("ref", "handle"), ("value", "text", "target_ref", "target_handle"),
+        ("url", "pattern"), ("file", "files", "path"), ("ms", "timeout_ms"),
+        ("dx", "delta_x"), ("dy", "delta_y"),
+    ):
+        if sum(step.get(key) is not None for key in group) > 1:
+            raise _invalid_config(f"Use only one argument from {group}")
+    if step.get("kind") is not None and (
+        (verb == "click" and ("button" in step or "modifiers" in step)) or "normalization" in step
+    ):
+        raise _invalid_config("Use pointer_click and fill_digits on the REST wire")
+    if verb.startswith("wait") and verb not in ("wait", "wait_ms"):
+        aliases = (("ms", "timeout_ms"),)
+    elif verb == "scroll":
+        aliases = (("dx", "delta_x"), ("dy", "delta_y"))
+    elif verb == "select":
+        aliases = (("text", "value"),)
+    else:
+        aliases = ()
+    for key, wire in aliases:
+        if key in step:
+            step = dict(step)
+            value = step.pop(key)
+            if value is not None:
+                step[wire] = value
+    if verb in _STEP_FIELDS:
+        unknown = set(step) - {"kind", "action", *_STEP_FIELDS[verb]}
+        if unknown:
+            raise _invalid_config(f"Action `{verb}` does not accept `{next(iter(unknown))}`")
+    if verb in ("click", "pointer_click"):
+        handle = _require_one_of_str(step, ("ref", "handle"))
+        if verb == "click" and "button" not in step and "modifiers" not in step:
+            return {"kind": "click", "handle": handle}
+        if "modifiers" in step and not isinstance(step["modifiers"], list):
+            raise _invalid_config("modifiers must be an array")
+        try:
+            return act_pointer_click(handle, button=step.get("button", "left"), modifiers=step.get("modifiers"))
+        except ValueError as exc:
+            raise _invalid_config(str(exc)) from exc
+    if verb == "wait_for_value":
+        try:
+            return act_wait_for_value(
+                _require_one_of_str(step, ("ref", "handle")),
+                _require_one_of_str(step, ("text", "value"), allow_empty=True),
+                stable_ms=_opt_int(step, "stable_ms", minimum=0),
+                timeout_ms=_opt_int(step, "timeout_ms", minimum=50, maximum=30000),
+            )
+        except ValueError as exc:
+            raise _invalid_config(str(exc)) from exc
 
     if verb in ("navigate", "goto"):
         return {
             "kind": "navigate",
             "url": _require_str(step, "url"),
         }
-    if verb in ("click", "clear", "check", "uncheck", "focus", "double_click"):
+    if verb in ("clear", "check", "uncheck", "focus", "double_click"):
         return {
             "kind": verb,
             "handle": _require_one_of_str(step, ("ref", "handle")),
@@ -1635,14 +1750,18 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
             "handle": _require_one_of_str(step, ("ref", "handle")),
             "target_handle": _require_one_of_str(step, destination_keys),
         }
-    if verb in ("type", "fill"):
+    if verb in ("type", "fill", "fill_digits"):
         handle = _require_one_of_str(step, ("ref", "handle"))
         text = _require_one_of_str(step, ("text", "value"), allow_empty=True)
         submit = _opt_bool(step, "submit", default=False)
-        if verb == "fill":
+        if verb in ("fill", "fill_digits"):
             if submit:
                 raise _invalid_config("`submit` is available on `type` only")
-            return {"kind": "fill", "handle": handle, "text": text}
+            normalization = "digits" if verb == "fill_digits" else step.get("normalization", "exact")
+            try:
+                return act_fill(handle, text, normalization=normalization)
+            except ValueError as exc:
+                raise _invalid_config(str(exc)) from exc
         return {
             "kind": "type",
             "handle": handle,
@@ -1761,7 +1880,7 @@ def normalize_action_step(step: Mapping[str, Any]) -> dict[str, Any]:
         f"Unsupported action `{raw_verb}`; expected click, double_click, type, fill, "
         "clear, check, uncheck, focus, key, "
         "press, wait, wait_ms, eval, navigate, hover, select, scroll, upload, "
-        "wait_for_text, wait_for_url, or wait_for_selector"
+        "wait_for_text, wait_for_url, wait_for_selector, or wait_for_value"
     )
 
 
@@ -1772,6 +1891,8 @@ def _normalize_swarm_tasks(raw_tasks: Any) -> list[dict[str, Any]]:
     for index, item in enumerate(raw_tasks):
         if not isinstance(item, Mapping):
             raise _invalid_config(f"Swarm task at index {index} must be an object")
+        if item.keys() & _EXECUTION_FIELDS.keys():
+            raise _invalid_config("Swarm tasks do not support single-Hand execution parameters")
         task_id = _opt_str(item, "id") or f"t{index + 1}"
         url = _require_str(item, "url")
         task: dict[str, Any] = {
@@ -1807,6 +1928,8 @@ def _normalize_dag_nodes(raw_nodes: Any) -> list[dict[str, Any]]:
     for index, item in enumerate(raw_nodes):
         if not isinstance(item, Mapping):
             raise _invalid_config(f"DAG node at index {index} must be an object")
+        if item.keys() & _EXECUTION_FIELDS.keys():
+            raise _invalid_config("DAG nodes do not support single-Hand execution parameters")
         node = copy.deepcopy(dict(item))
         if "actions" in node and node["actions"] is not None:
             if not isinstance(node["actions"], list):
@@ -1982,6 +2105,10 @@ def _history_act_response(response: NavigateResponse) -> ActResponse:
 
 def _extract_hand_navigate_params(args: Mapping[str, Any]) -> dict[str, Any]:
     hand_id = _require_hand_id(args)
+    _reject_unexpected_args(
+        args, ("hand_id", "action", "url", "return_snapshot", "include_text", "include_iframes"),
+        "hand_navigate",
+    )
     action = (_opt_str(args, "action") or "goto").strip().lower()
     if action not in ("goto", "back", "forward", "reload"):
         raise _invalid_config(
@@ -2029,8 +2156,10 @@ def _extract_hand_snapshot_params(args: Mapping[str, Any]) -> dict[str, Any]:
 def _hand_act_download(args: Mapping[str, Any]) -> Optional[dict[str, str]]:
     action = args.get("action")
     if action == "download_enable":
+        _reject_unexpected_args(args, ("hand_id", "action", "url"), "Enable download")
         return {"action": "enable", "url": _require_str(args, "url")}
     if action == "download_cancel":
+        _reject_unexpected_args(args, ("hand_id", "action", "ref"), "Cancel download")
         return {"action": "cancel", "download_id": _require_str(args, "ref")}
     return None
 
@@ -2063,12 +2192,35 @@ def _dialog_decision(
     return dialog_id, value, text
 
 
+def _guarded_execution(args: Mapping[str, Any], steps: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
+    guarded = bool(args.keys() & _EXECUTION_FIELDS.keys())
+    if not guarded and (not steps or not args.get("return_diff")):
+        return None
+    if not steps:
+        raise _invalid_config("History actions cannot execute with guards")
+    options = {key: args[key] for key in _CALL_FIELDS if args.get(key) is not None}
+    if options.get("return_diff"):
+        # Preserve the Python tool's full snapshot-shaped diff from a single Hand lock.
+        options["return_snapshot"] = True
+    return ExecuteRequest.from_dict({"actions": steps, **options}).to_dict()
+
+
+def _execution_result(name: str, response: ExecuteResponse) -> dict[str, Any]:
+    result = response.to_dict()
+    if "snapshot" in result:
+        result["diff"] = result.pop("snapshot")
+    return {"tool": name, "result": result}
+
+
 def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
     history = _native_history_action(args)
     return_diff = bool(_opt_bool(args, "return_diff", default=False))
     expected_rev = _opt_int(args, "expected_rev", minimum=0)
+    step_args = {k: v for k, v in args.items() if k not in (*_CALL_FIELDS, "hand_id")}
+    step = normalize_action_step(step_args) if history is None else None
     return {
-        "step": normalize_action_step(args) if history is None else None,
+        "step": step,
+        "execute": _guarded_execution(args, [step] if step is not None else []),
         "history": history,
         "return_diff": return_diff,
         "expected_rev": expected_rev,
@@ -2079,6 +2231,9 @@ def _extract_hand_act_params(args: Mapping[str, Any]) -> dict[str, Any]:
 
 def _extract_hand_batch_params(args: Mapping[str, Any]) -> dict[str, Any]:
     hand_id = _require_hand_id(args)
+    _reject_unexpected_args(args, ("steps", "actions", "hand_id", *_CALL_FIELDS), "hand_batch")
+    if args.get("steps") is not None and args.get("actions") is not None:
+        raise _invalid_config("Specify only one of steps or actions")
     raw_steps = args.get("steps") if args.get("steps") is not None else args.get("actions")
     if not isinstance(raw_steps, list) or len(raw_steps) == 0:
         raise _invalid_config(
@@ -2087,6 +2242,8 @@ def _extract_hand_batch_params(args: Mapping[str, Any]) -> dict[str, Any]:
     steps = []
     history = None
     for step in raw_steps:
+        if isinstance(step, Mapping) and set(step).intersection(("hand_id", *_CALL_FIELDS)):
+            raise _invalid_config("Hand IDs and execution options belong on the enclosing batch")
         history = _native_history_action(step) if isinstance(step, Mapping) else None
         if history is None:
             steps.append(normalize_action_step(step))
@@ -2097,6 +2254,7 @@ def _extract_hand_batch_params(args: Mapping[str, Any]) -> dict[str, Any]:
     return {
         "hand_id": hand_id,
         "steps": steps,
+        "execute": _guarded_execution(args, steps),
         "history": history,
         "return_diff": return_diff,
         "expected_rev": expected_rev,
@@ -2457,6 +2615,12 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
             "`hand_inspect` is strictly read-only and does not support `clear`"
         )
 
+    if kind == "operation":
+        _reject_unexpected_args(args, ("hand_id", "kind", "operation_id", "clear"), "Operation inspection")
+        operation_id = _require_str(args, "operation_id")
+        _validate_operation_id(operation_id)
+        return {"hand_id": hand_id, "kind": kind, "operation_id": operation_id}
+
     if kind != "network" and ("request_id" in args or "include_body" in args):
         raise _invalid_config("`request_id` and `include_body` require `kind=network`")
     if kind in ("dialog", "tabs"):
@@ -2532,7 +2696,7 @@ def _extract_hand_inspect_params(args: Mapping[str, Any]) -> dict[str, Any]:
         }
 
     raise _invalid_config(
-        f"Invalid `kind` `{kind}`; expected console, network, screenshot, pdf, dialog, tabs, or downloads"
+        f"Invalid `kind` `{kind}`; expected console, network, screenshot, pdf, dialog, tabs, downloads, or operation"
     )
 
 
@@ -2628,6 +2792,8 @@ def dispatch_tool_call(
                 name, client.resolve_browser_dialog(hand_id, dialog_id, decision, text=text)
             )
         params = _extract_hand_act_params(args)
+        if params["execute"] is not None:
+            return _execution_result(name, client.execute(hand_id, params["execute"]))
         if params["history"] is None:
             act_resp = client.act(hand_id, [params["step"]])
         else:
@@ -2646,6 +2812,8 @@ def dispatch_tool_call(
 
     if name == "hand_batch":
         params = _extract_hand_batch_params(args)
+        if params["execute"] is not None:
+            return _execution_result(name, client.execute(params["hand_id"], params["execute"]))
         if params["history"] is None:
             batch_resp = client.batch(params["hand_id"], params["steps"])
         else:
@@ -2866,6 +3034,8 @@ def dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "operation":
+            return _wrap_result(name, client.get_operation(params["hand_id"], params["operation_id"]))
         if kind == "tabs":
             return _wrap_result(name, client.list_tabs(params["hand_id"]))
         if kind == "dialog":
@@ -3014,6 +3184,8 @@ async def async_dispatch_tool_call(
                 name, await client.resolve_browser_dialog(hand_id, dialog_id, decision, text=text)
             )
         params = _extract_hand_act_params(args)
+        if params["execute"] is not None:
+            return _execution_result(name, await client.execute(hand_id, params["execute"]))
         if params["history"] is None:
             act_resp = await client.act(hand_id, [params["step"]])
         else:
@@ -3032,6 +3204,8 @@ async def async_dispatch_tool_call(
 
     if name == "hand_batch":
         params = _extract_hand_batch_params(args)
+        if params["execute"] is not None:
+            return _execution_result(name, await client.execute(params["hand_id"], params["execute"]))
         if params["history"] is None:
             batch_resp = await client.batch(params["hand_id"], params["steps"])
         else:
@@ -3252,6 +3426,8 @@ async def async_dispatch_tool_call(
     if name == "hand_inspect":
         params = _extract_hand_inspect_params(args)
         kind = params["kind"]
+        if kind == "operation":
+            return _wrap_result(name, await client.get_operation(params["hand_id"], params["operation_id"]))
         if kind == "tabs":
             return _wrap_result(name, await client.list_tabs(params["hand_id"]))
         if kind == "dialog":

@@ -1,4 +1,5 @@
 import { apiErrorFromResponse, extractRequestId, SahasraApiError } from './errors.ts';
+import { checkActions, checkExecution, checkOperationId, checkProgress, executionHandId } from './execution.ts';
 import {
   subscribeEvents,
   subscribeScreencast,
@@ -37,6 +38,9 @@ import type {
   EnclaveIsolationReport,
   EnclaveProxyStatus,
   EngineMatrixReport,
+  ExecuteRequest,
+  ExecuteResponse,
+  ExecutionProgress,
   ExportAuditQuery,
   FleetPlacementDecision,
   FleetSnapshot,
@@ -633,6 +637,7 @@ export class SahasraClient {
     req: ActRequest,
     options?: CallSignalOrOptions,
   ): Promise<ActResponse> {
+    checkActions(req);
     const id = encodePathSegment(handId, 'handId');
     return this.request<ActResponse>('POST', `/v1/hands/${id}/act`, { body: req }, options);
   }
@@ -643,8 +648,45 @@ export class SahasraClient {
     req: ActRequest,
     options?: CallSignalOrOptions,
   ): Promise<ActResponse> {
+    checkActions(req);
     const id = encodePathSegment(handId, 'handId');
     return this.request<ActResponse>('POST', `/v1/hands/${id}/batch`, { body: req }, options);
+  }
+
+  /** Execute once. Query the operation ID after an ambiguous outcome before any further write. */
+  async execute(
+    handId: HandId,
+    req: ExecuteRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ExecuteResponse> {
+    checkExecution(req);
+    const id = executionHandId(handId);
+    const result = await this.request<ExecuteResponse>(
+      'POST', `/v1/hands/${id}/execute`, { body: req }, options,
+    );
+    checkProgress(result.execution, req.operation_id);
+    if ((req.return_diff && typeof result.diff !== 'string') || (req.return_snapshot && !result.snapshot)) {
+      throw new SahasraApiError({
+        code: 'PROTOCOL_ERROR', httpStatus: 502, message: 'Missing requested execution diff or snapshot',
+        execution: result.execution,
+      });
+    }
+    return result;
+  }
+
+  /** Read recorded progress without replaying any action. */
+  async getOperation(
+    handId: HandId,
+    operationId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<ExecutionProgress> {
+    checkOperationId(operationId);
+    const id = executionHandId(handId);
+    const progress = await this.request<ExecutionProgress>(
+      'GET', `/v1/hands/${id}/operations/${operationId}`, undefined, options,
+    );
+    checkProgress(progress, operationId);
+    return progress;
   }
 
   /** `POST /v1/hands/{id}/takeover` — Triggers Zero-restart Takeover, freezing the agent queue. */
@@ -1647,8 +1689,11 @@ export class SahasraClient {
       reqOptions.signal,
     );
 
+    const executeOnce = method === 'POST' && path.endsWith('/execute');
+    const browserWrite = method === 'POST' && /^\/v1\/hands\/[^/]+\/(execute|act|batch)$/.test(path);
     const init: BunRequestInit = {
       method,
+      ...(browserWrite ? { redirect: 'error' as const } : {}),
       headers,
       ...(hasBody ? { body: JSON.stringify(payload.body) } : {}),
       ...(signal ? { signal } : {}),
@@ -1664,7 +1709,7 @@ export class SahasraClient {
           code: 'PROTOCOL_ERROR',
           message: `Sahasra API request ${method} ${path} timed out after ${effectiveTimeout}ms`,
           httpStatus: 504,
-          retryable: true,
+          retryable: !executeOnce,
           cause: err,
         });
       }
@@ -1675,7 +1720,7 @@ export class SahasraClient {
         code: 'PROTOCOL_ERROR',
         message: `Sahasra API transport error on ${method} ${path}: ${err instanceof Error ? err.message : String(err)}`,
         httpStatus: 0,
-        retryable: true,
+        retryable: !executeOnce,
         hint: this.socketPath
           ? `Verify sahasrad is running and listening on Unix socket "${this.socketPath}".`
           : `Verify sahasrad is reachable at "${this.baseUrl}".`,
@@ -1701,7 +1746,7 @@ export class SahasraClient {
     const envelope = jsonValid && isApiEnvelope(parsed) ? parsed : null;
 
     if (!response.ok) {
-      throw apiErrorFromResponse(response, envelope, rawText);
+      throw apiErrorFromResponse(response, envelope, rawText, !executeOnce);
     }
 
     if (!envelope) {
@@ -1716,7 +1761,7 @@ export class SahasraClient {
     }
 
     if (!envelope.ok) {
-      throw apiErrorFromResponse(response, envelope, rawText);
+      throw apiErrorFromResponse(response, envelope, rawText, !executeOnce);
     }
 
     if (envelope.data === null || envelope.data === undefined) {

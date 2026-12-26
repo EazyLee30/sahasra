@@ -7,6 +7,7 @@ mod downloads;
 pub mod enclave_clone;
 pub mod enclave_exec;
 pub mod error;
+mod hand_execution;
 pub mod license;
 pub mod mcp;
 pub mod output;
@@ -685,10 +686,7 @@ async fn execute_hand_operation(
         }
         Command::Act(args) => {
             let mut action = ActKind::from(args.action);
-            if let ActKind::Upload { files, .. } = &mut action {
-                let original = std::mem::take(files);
-                *files = resolve_upload_paths(original)?;
-            }
+            hand_execution::prepare_action(&mut action)?;
             let req = ActRequest {
                 actions: vec![action],
             };
@@ -759,6 +757,10 @@ async fn execute_hand_command(
     out_cfg: OutputConfig,
 ) -> Result<CommandOutcome, CliError> {
     match cmd {
+        HandCommand::Execute(args) => hand_execution::execute(args, client, out_cfg).await,
+        HandCommand::Operation { hand, operation_id } => {
+            hand_execution::inspect(&hand, &operation_id, client, out_cfg).await
+        }
         HandCommand::Back(args) => {
             execute_hand_history(&args.hand, NavigateAction::Back, client, out_cfg).await
         }

@@ -1,3 +1,4 @@
+import './execution.ts';
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2337,7 +2338,7 @@ describe('Sahasra TypeScript SDK — HTTP + WebSocket Control Plane', () => {
   });
 
   test('constants mirror all Rust core ErrorCode, CommercialFeature, and DaemonEvent enums', () => {
-    expect(ERROR_CODES).toHaveLength(15);
+    expect(ERROR_CODES).toHaveLength(20);
     expect(ERROR_CODES).toContain('TARGET_NOT_ACTIONABLE');
     expect(ERROR_CODES).toContain('NETWORK_REQUEST_NOT_FOUND');
     expect(ERROR_CODES).toContain('RAM_BUDGET_EXCEEDED');

@@ -23,6 +23,7 @@ use sahasra_core::{
     PdfExportRequest, PdfExportResponse, RbacPermission, SahasraError, ScreenshotRequest,
     ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, TakeoverRequest,
 };
+use sahasra_core::{ExecuteRequest, ExecuteResponse, ExecutionProgress};
 use sahasra_runtime::{
     ApiResponseResult, DesktopActionResult, EngineMatrixReport, McpToolCallResult,
 };
@@ -170,6 +171,11 @@ fn browser_hand_routes() -> Router<AppState> {
         .route("/v1/hands/{id}/pdf", post(hand_capture_pdf))
         .route("/v1/hands/{id}/act", post(act_hand))
         .route("/v1/hands/{id}/batch", post(act_hand))
+        .route("/v1/hands/{id}/execute", post(execute_hand))
+        .route(
+            "/v1/hands/{id}/operations/{operation}",
+            get(operation_progress),
+        )
         .route("/v1/hands/{id}/takeover", post(takeover_hand))
         .route("/v1/hands/{id}/resume", post(resume_hand))
         .route("/v1/hands/{id}/hibernate", post(hibernate_hand))
@@ -184,11 +190,16 @@ fn browser_hand_routes() -> Router<AppState> {
 const MAX_AUTH_BODY_INSPECT_BYTES: usize = 4 * 1024 * 1024;
 const CALLER_SOURCE_HEADER: &str = "x-sahasra-caller";
 
-async fn rbac_auth_middleware(
-    State(state): State<AppState>,
-    mut req: Request,
-    next: Next,
-) -> Response {
+async fn rbac_auth_middleware(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    // Apply the same resolution rule to RBAC lookup and execution. This header
+    // may only narrow the set of possible targets, never grant permissions.
+    let exact = req.headers().contains_key("x-sahasra-exact-hand");
+    crate::backend::EXACT_HAND_ONLY
+        .scope(exact, authorize_and_run(state, req, next))
+        .await
+}
+
+async fn authorize_and_run(state: AppState, mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
 
@@ -881,16 +892,50 @@ async fn hand_capture_pdf(
     ok_json(response)
 }
 
+// A malformed action can contain user-entered text. Serde diagnostics can
+// quote the offending value, so return a location without the input itself.
+fn parse_browser_actions<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(bytes).map_err(|error| {
+        ApiError(SahasraError::InvalidConfig(format!(
+            "invalid browser action JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )))
+    })
+}
+
 async fn act_hand(
     State(state): State<AppState>,
     Path(id): Path<String>,
     body: Result<Bytes, BytesRejection>,
 ) -> ApiResult<ActResponse> {
     let bytes = extract_body(body)?;
-    let req: ActRequest = parse_json_body(&bytes)?;
+    let req: ActRequest = parse_browser_actions(&bytes)?;
     let hand_id = HandId::new(id);
     let response = state.backend().act(&hand_id, req).await?;
     ok_json(response)
+}
+
+async fn execute_hand(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult<ExecuteResponse> {
+    let req: ExecuteRequest = parse_browser_actions(&extract_body(body)?)?;
+    let result = state.backend().execute(&HandId::new(id), req).await?;
+    ok_json(result)
+}
+
+async fn operation_progress(
+    State(state): State<AppState>,
+    Path((id, operation)): Path<(String, String)>,
+) -> ApiResult<ExecutionProgress> {
+    ok_json(
+        state
+            .backend()
+            .operation_progress(&HandId::new(id), operation)
+            .await?,
+    )
 }
 
 async fn takeover_hand(

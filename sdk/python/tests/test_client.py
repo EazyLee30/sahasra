@@ -967,7 +967,7 @@ def _make_handler_class(
                             }
                         )
                         return
-                    if sub in ("act", "batch"):
+                    if sub in ("act", "batch", "execute"):
                         actions = req.get("actions", [])
                         eval_results = [
                             f"eval:{step.get('expression')}"
@@ -980,6 +980,19 @@ def _make_handler_class(
                             "url": "https://example.org/done",
                             "snapshot_rev": 5 if sub == "act" else 6,
                         }
+                        if sub == "execute":
+                            resp_payload["execution"] = {
+                                "outcome": "dispatched", "completed_steps": len(actions),
+                            }
+                            if req.get("operation_id"):
+                                resp_payload["execution"]["operation_id"] = req["operation_id"]
+                            if req.get("return_diff"):
+                                resp_payload["diff"] = "Changed"
+                            if req.get("return_snapshot"):
+                                resp_payload["snapshot"] = {
+                                    "hand_id": hand_id, "rev": 6, "url": resp_payload["url"],
+                                    "title": "Done", "mode": "diff", "changed": True, "text": "Changed",
+                                }
                         if eval_results:
                             resp_payload["eval_results"] = eval_results
                         self._send_ok(resp_payload)
@@ -3549,7 +3562,7 @@ class TestTransportResolutionErrorsAndDTOs(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target, "/prefix/v1/hands?state=running&include_hibernated=false")
 
     def test_api_error_envelope_and_headers(self) -> None:
-        self.assertEqual(len(ERROR_CODES), 15)
+        self.assertEqual(len(ERROR_CODES), 20)
         self.assertIn("TARGET_NOT_ACTIONABLE", ERROR_CODES)
         self.assertIn("NETWORK_REQUEST_NOT_FOUND", ERROR_CODES)
         self.assertEqual(fallback_error_code_for_status(400), "INVALID_CONFIG")

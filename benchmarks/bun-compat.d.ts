@@ -95,6 +95,12 @@ interface BunSpawnOptions {
 
 declare namespace Bun {
   const version: string;
+  function build(options: {
+    entrypoints: string[];
+    target: 'browser';
+    format: 'iife';
+    define: Record<string, string>;
+  }): Promise<{ success: boolean; logs: unknown[]; outputs: Blob[] }>;
   function serve<T = unknown>(options: BunServeTcpOptions<T> | BunServeUnixOptions<T>): BunServer;
   function spawn(options: BunSpawnOptions): BunSubprocess;
   function file(path: string | URL): BunFile;

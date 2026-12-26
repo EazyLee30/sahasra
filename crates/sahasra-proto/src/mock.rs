@@ -171,6 +171,13 @@ impl MockDriverState {
         eval_results: &mut Vec<serde_json::Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::PointerClick { .. }
+            | ActKind::FillDigits { .. }
+            | ActKind::WaitForValue { .. } => {
+                return Err(SahasraError::TargetNotActionable(
+                    "this action requires a Full Chromium Hand".to_owned(),
+                ));
+            }
             ActKind::Drag { .. } => {
                 return Err(SahasraError::ProtocolError(
                     "drag is not supported by the mock browser engine".to_owned(),
