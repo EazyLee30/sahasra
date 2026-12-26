@@ -84,7 +84,7 @@ jobs:
           bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --targeting --require-pass
           TRIALS=1 bun run benchmarks/head-to-head/browser-p0.ts
           bun run benchmarks/head-to-head/browser-scheduling.ts
-          python3 -B scripts/tests/test_browser_sdks.py --bin-dir target/debug
+          SAHASRA_CHROMIUM_NO_SANDBOX=1 python3 -B scripts/tests/test_browser_sdks.py --bin-dir target/debug
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)

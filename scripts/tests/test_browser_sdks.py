@@ -212,8 +212,10 @@ def main():
         sock = str(Path(home) / "d.sock")
         env = dict(HOME=home, TMPDIR=home, SAHASRA_HOME=home, SAHASRA_SOCKET=sock,
                    PATH=os.environ.get("PATH", os.defpath), LANG="en_US.UTF-8", RUST_LOG="warn")
-        if "SAHASRA_CHROMIUM_BIN" in os.environ:
-            env["SAHASRA_CHROMIUM_BIN"] = os.environ["SAHASRA_CHROMIUM_BIN"]
+        # Keep the daemon isolated while honoring the Linux runner's Chromium settings.
+        for key in ("SAHASRA_CHROMIUM_BIN", "SAHASRA_CHROMIUM_NO_SANDBOX"):
+            if key in os.environ:
+                env[key] = os.environ[key]
         with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as site, subprocess.Popen(
             [daemon_bin, "--driver", "chromium", "--socket", sock], cwd=home, env=env,
             stdin=subprocess.DEVNULL, start_new_session=True,
