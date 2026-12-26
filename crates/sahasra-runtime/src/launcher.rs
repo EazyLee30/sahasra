@@ -65,8 +65,10 @@ impl BrowserLaunchSpec {
     }
 
     /// Builds the ordered Chromium CLI argument list from this launch specification.
+    /// Set `SAHASRA_CHROMIUM_ALLOW_OCCLUSION=1` to restore Chromium's default
+    /// scheduling for occluded windows of managed Full headless processes.
     pub fn build_args(&self) -> Vec<String> {
-        let mut args = Vec::with_capacity(self.extra_args.len() + 7);
+        let mut args = Vec::with_capacity(self.extra_args.len() + 8);
         args.push(format!("--user-data-dir={}", self.user_data_dir.display()));
         args.push(format!(
             "--remote-debugging-port={}",
@@ -77,6 +79,17 @@ impl BrowserLaunchSpec {
         args.push("--disable-background-networking".to_owned());
         if self.headless {
             args.push("--headless=new".to_owned());
+            if self.engine == BrowserEngine::Chromium && !self.lite_profile {
+                const OPT_OUT: &str = "SAHASRA_CHROMIUM_ALLOW_OCCLUSION";
+                const FLAG: &str = "--disable-backgrounding-occluded-windows";
+                let allow_occlusion = self.env.get(OPT_OUT).map_or_else(
+                    || std::env::var(OPT_OUT).as_deref() == Ok("1"),
+                    |value| value == "1",
+                );
+                if !allow_occlusion && !self.extra_args.iter().any(|arg| arg == FLAG) {
+                    args.push(FLAG.to_owned());
+                }
+            }
         }
         args.extend_from_slice(&self.extra_args);
         if let Some(url) = &self.initial_url {
@@ -160,6 +173,7 @@ impl BrowserLaunchSpec {
                 self.remote_debugging_port.to_string(),
             ],
             BrowserEngine::Camoufox => self.build_args(),
+            BrowserEngine::NativeHttpEco => Vec::new(),
         }
     }
 }
@@ -386,6 +400,11 @@ impl ProcessLauncher for TokioProcessLauncher {
         &self,
         spec: &BrowserLaunchSpec,
     ) -> SahasraResult<Box<dyn ManagedBrowserProcess>> {
+        if spec.engine == BrowserEngine::NativeHttpEco {
+            return Err(SahasraError::InvalidConfig(
+                "native_http_eco is built in and has no executable to launch".to_owned(),
+            ));
+        }
         let args = spec.build_args_for_engine();
         let child = Command::new(&spec.binary)
             .args(&args)
@@ -773,6 +792,8 @@ mod tests {
         assert!(!spec.lite_profile);
 
         spec.remote_debugging_port = 9333;
+        spec.env
+            .insert("SAHASRA_CHROMIUM_ALLOW_OCCLUSION".into(), "0".into());
         spec.extra_args.push("--window-size=1280,800".to_owned());
         spec.initial_url = Some("https://example.com".to_owned());
 
@@ -785,6 +806,7 @@ mod tests {
                 "--no-default-browser-check",
                 "--disable-background-networking",
                 "--headless=new",
+                "--disable-backgrounding-occluded-windows",
                 "--window-size=1280,800",
                 "https://example.com",
             ]
@@ -794,10 +816,46 @@ mod tests {
         spec.initial_url = Some("   ".to_owned());
         let headed_args = spec.build_args();
         assert!(!headed_args.iter().any(|arg| arg == "--headless=new"));
+        assert!(
+            !headed_args
+                .iter()
+                .any(|arg| arg == "--disable-backgrounding-occluded-windows")
+        );
         assert_eq!(
             headed_args.last().map(String::as_str),
             Some("--window-size=1280,800")
         );
+    }
+
+    #[test]
+    fn occlusion_override_only_applies_to_managed_full_headless_chromium() {
+        let mut spec = BrowserLaunchSpec::new(
+            HandId::new("h1"),
+            PathBuf::from("/usr/bin/browser"),
+            PathBuf::from("/tmp/profile"),
+        );
+        for (engine, lite, headless, opt_out, expected) in [
+            (BrowserEngine::Chromium, false, true, "0", 1),
+            (BrowserEngine::Chromium, false, true, "1", 0),
+            (BrowserEngine::Chromium, true, true, "0", 0),
+            (BrowserEngine::Chromium, false, false, "0", 0),
+            (BrowserEngine::Camoufox, false, true, "0", 0),
+            (BrowserEngine::Lightpanda, false, true, "0", 0),
+        ] {
+            spec.engine = engine;
+            spec.lite_profile = lite;
+            spec.headless = headless;
+            spec.env
+                .insert("SAHASRA_CHROMIUM_ALLOW_OCCLUSION".into(), opt_out.into());
+            let args = spec.build_args_for_engine();
+            assert_eq!(
+                args.iter()
+                    .filter(|s| *s == "--disable-backgrounding-occluded-windows")
+                    .count(),
+                expected
+            );
+            assert!(!args.iter().any(|s| s == "--disable-frame-rate-limit"));
+        }
     }
 
     #[test]
@@ -814,9 +872,11 @@ mod tests {
         // Full Chromium matches build_args() identically.
         assert_eq!(base.build_args_for_engine(), base.build_args());
 
-        // Lite Profile Chromium emits LITE_CHROMIUM_PROFILE_FLAGS while build_args() stays unchanged.
+        // Lite Profile omits Full-only scheduling and emits LITE_CHROMIUM_PROFILE_FLAGS.
         let lite = base.clone().with_engine(BrowserEngine::Chromium, true);
-        assert_eq!(lite.build_args(), base.build_args());
+        let mut lite_base = base.build_args();
+        lite_base.retain(|arg| arg != "--disable-backgrounding-occluded-windows");
+        assert_eq!(lite.build_args(), lite_base);
         let lite_args = lite.build_args_for_engine();
         let mut expected_lite = vec![
             "--user-data-dir=/tmp/sahasra/enclaves/eco/profile".to_owned(),

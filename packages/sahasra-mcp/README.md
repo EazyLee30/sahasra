@@ -21,10 +21,16 @@ Or omit `--profile core` to expose all 25 Sahasra MCP tools (`--profile full`, d
 
 ## How Binary Resolution Works
 
-1. Uses `SAHASRA_BIN` if set.
-2. Uses an existing `sahasra` on `PATH` (or local `target/release/sahasra` inside a repo checkout).
-3. Uses a previously verified cached binary in `~/.cache/sahasra-mcp/v<version>/`.
-4. Otherwise downloads the platform archive **and** `checksums-sha256.txt` from the official GitHub Release (`EazyLee30/sahasra`), verifies the SHA-256 digest **fail-closed**, extracts `sahasra` + `sahasrad`, and executes `sahasra mcp` with pure `stdio` JSON-RPC 2.0 framing.
+1. Uses the executable specified by `SAHASRA_BIN`. Relative paths resolve from the working directory. A missing or non-executable override stops the launcher with an error.
+2. Uses the first executable `sahasra` (`sahasra.exe` on Windows) found in an absolute directory on `PATH`.
+3. Uses a SHA-256-verified cached binary for the package's Sahasra version and platform. Set `SAHASRA_MCP_CACHE_DIR` to override the cache location.
+4. Downloads the platform archive and `checksums-sha256.txt` from the official GitHub release (`EazyLee30/sahasra`), verifies the archive's SHA-256 digest before extraction, and caches `sahasra` and `sahasrad`.
+
+The launcher runs `sahasra mcp` over `stdio` with JSON-RPC 2.0 framing. To use a Cargo build deliberately, set `SAHASRA_BIN` from your Sahasra checkout, for example:
+
+```bash
+SAHASRA_BIN=./target/debug/sahasra node packages/sahasra-mcp/bin/sahasra-mcp.mjs
+```
 
 ## Publishing
 

@@ -123,6 +123,22 @@ export function isDaemonEvent(value: unknown): value is DaemonEvent {
   }
 
   switch (value['type']) {
+    case 'hand_download_changed': {
+      const download = value['download'];
+      return (
+        typeof value['hand_id'] === 'string' &&
+        typeof value['timestamp'] === 'string' &&
+        isRecord(download) &&
+        typeof download['download_id'] === 'string' &&
+        (download['state'] === 'armed' || download['state'] === 'in_progress' ||
+          download['state'] === 'completed' || download['state'] === 'canceled') &&
+        typeof download['received_bytes'] === 'number' &&
+        (download['total_bytes'] === null || typeof download['total_bytes'] === 'number') &&
+        isOptionalString(download['suggested_name']) &&
+        isOptionalString(download['reason'])
+      );
+    }
+
     case 'hand_state_changed':
       return (
         typeof value['hand_id'] === 'string' &&

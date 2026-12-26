@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type {
   ConnectionMode,
   DaemonConnectionState,
@@ -32,6 +33,7 @@ export interface HeaderBarProps {
   dataSourceMode: DataSourceMode;
   daemonConfig: DaemonClientConfig;
   liveError: string | null;
+  controlsBusy?: boolean;
   governorStatus?: RamGovernorStatusDto | null;
   onGridLayoutChange: (layout: GridLayout) => void;
   onDataSourceModeChange: (mode: DataSourceMode) => void;
@@ -84,6 +86,7 @@ export function HeaderBar({
   dataSourceMode,
   daemonConfig,
   liveError,
+  controlsBusy = false,
   governorStatus = null,
   onGridLayoutChange,
   onDataSourceModeChange,
@@ -101,6 +104,10 @@ export function HeaderBar({
   onOpenUpdatesTab,
   onOpenGovernor,
 }: HeaderBarProps) {
+  const [connectionDraft, setConnectionDraft] = useState(daemonConfig);
+  const connectionChanged = connectionDraft.baseUrl.trim() !== daemonConfig.baseUrl ||
+    connectionDraft.bearerToken !== daemonConfig.bearerToken;
+  const controlsAvailable = dataSourceMode === 'demo' || connectionState === 'online';
   const usedMb = governorStatus ? governorStatus.used_mb : health.ram_budget.used_mb;
   const limitMb = governorStatus ? governorStatus.limit_mb : health.ram_budget.limit_mb;
   const ramPct = governorStatus
@@ -138,21 +145,21 @@ export function HeaderBar({
       };
     }
 
-    if (connectionMode === 'live-tauri') {
+    if (connectionState === 'online' && connectionMode === 'live-tauri') {
       return {
         pillClass: 'status-pill--online',
         dotClass: 'status-dot--jade',
         label: `LIVE · TAURI IPC · ${health.latency_ms.toFixed(1)}ms`,
-        transport: 'UDS / TCP',
+        transport: health.driver === 'simulated' ? 'SIMULATED DAEMON' : 'UDS / TCP',
       };
     }
 
-    if (connectionMode === 'live-http') {
+    if (connectionState === 'online' && connectionMode === 'live-http') {
       return {
         pillClass: 'status-pill--online',
         dotClass: 'status-dot--jade',
         label: `LIVE · HTTP · ${health.latency_ms.toFixed(1)}ms`,
-        transport: 'LOOPBACK',
+        transport: health.driver === 'simulated' ? 'SIMULATED DAEMON' : 'LOOPBACK',
       };
     }
 
@@ -169,8 +176,8 @@ export function HeaderBar({
       return {
         pillClass: 'status-pill--fallback',
         dotClass: 'status-dot--amber',
-        label: 'DEMO · SIM',
-        transport: 'OFFLINE FALLBACK',
+        label: 'LIVE · UNAVAILABLE',
+        transport: isTauri ? 'TAURI IPC' : 'HTTP',
       };
     }
 
@@ -221,11 +228,12 @@ export function HeaderBar({
           )}
         </div>
 
-        <div className="header-telemetry">
+        {controlsAvailable && <div className="header-telemetry">
           <div className="telemetry-group" aria-label="Active hands telemetry">
             <span className="telemetry-label">Hands</span>
             <span className="counter-chip">
-              <strong>{String(activeTotal).padStart(2, '0')}</strong>/{health.max_hands}
+              <strong>{String(activeTotal).padStart(2, '0')}</strong>
+              {dataSourceMode === 'demo' ? `/${health.max_hands}` : ''}
             </span>
             <span className="counter-divider">·</span>
             <span className="counter-chip counter-chip--run">{runningCount} Run</span>
@@ -290,9 +298,10 @@ export function HeaderBar({
               />
             </div>
           </div>
-        </div>
+        </div>}
 
         <div className="header-controls">
+          {controlsAvailable && <>
           <button
             type="button"
             className="btn btn--gold btn--xs header-action-btn"
@@ -439,12 +448,14 @@ export function HeaderBar({
               </button>
             ))}
           </div>
+          </>}
 
           <div className="segmented" role="group" aria-label="Data source mode">
             <button
               type="button"
               className={`segmented-btn ${dataSourceMode === 'demo' ? 'segmented-btn--active' : ''}`}
               onClick={() => onDataSourceModeChange('demo')}
+              disabled={controlsBusy}
               aria-pressed={dataSourceMode === 'demo'}
             >
               Demo
@@ -455,6 +466,7 @@ export function HeaderBar({
                 dataSourceMode === 'live' ? 'segmented-btn--live-active' : ''
               }`}
               onClick={() => onDataSourceModeChange('live')}
+              disabled={controlsBusy}
               aria-pressed={dataSourceMode === 'live'}
             >
               Live
@@ -465,63 +477,56 @@ export function HeaderBar({
 
       {dataSourceMode === 'live' && (
         <div className="live-config-bar">
-          <div className="live-config-fields">
+          <form className="live-config-fields" onSubmit={(event) => {
+            event.preventDefault();
+            if (controlsBusy) return;
+            if (!isTauri && connectionChanged) {
+              onDaemonConfigChange({ ...connectionDraft, baseUrl: connectionDraft.baseUrl.trim() });
+            } else {
+              onRetryLive();
+            }
+          }}>
             {isTauri ? (
               <span className="live-config-label">
                 Native Tauri UDS Bridge → <code>{health.socket_path}</code>
               </span>
             ) : (
               <>
-                <span className="live-config-label">Debug HTTP Loopback:</span>
+                <span className="live-config-label">Daemon HTTP</span>
                 <input
-                  type="text"
+                  type="url"
+                  required
                   className="compact-input"
-                  value={daemonConfig.baseUrl}
+                  value={connectionDraft.baseUrl}
                   onChange={(e) =>
-                    onDaemonConfigChange({ ...daemonConfig, baseUrl: e.target.value })
+                    setConnectionDraft({ ...connectionDraft, baseUrl: e.target.value })
                   }
-                  placeholder="http://127.0.0.1:47821"
-                  aria-label="Daemon loopback base URL"
+                  aria-label="Daemon HTTP base URL"
                 />
                 <input
                   type="password"
                   className="compact-input compact-input--token"
-                  value={daemonConfig.bearerToken}
+                  value={connectionDraft.bearerToken}
                   onChange={(e) =>
-                    onDaemonConfigChange({ ...daemonConfig, bearerToken: e.target.value })
+                    setConnectionDraft({ ...connectionDraft, bearerToken: e.target.value })
                   }
                   placeholder="Optional Bearer token"
                   aria-label="Daemon bearer token"
                 />
               </>
             )}
-            <button type="button" className="btn btn--jade btn--xs" onClick={onRetryLive}>
-              Probe /v1/health
+            <button type="submit" className="btn btn--jade btn--xs" disabled={controlsBusy}>
+              {!isTauri && connectionChanged ? 'Apply Connection' : 'Refresh Connection'}
             </button>
-          </div>
+          </form>
 
           {liveError ? (
             <div className="live-config-fields">
-              <span className="live-fallback-note" role="status">
-                {/authentication|rbac|401|403/i.test(liveError)
-                  ? `Authentication / RBAC error — ${liveError}`
-                  : `Daemon offline — running interactive DEMO · SIM fallback (${liveError})`}
-              </span>
-              <button
-                type="button"
-                className="btn btn--xs"
-                onClick={() => onDataSourceModeChange('demo')}
-              >
-                Stay in Demo
-              </button>
+              <span className="live-fallback-note" role="alert">{liveError}</span>
             </div>
           ) : (
             <span className="live-config-label">
-              {connectionMode === 'live-tauri'
-                ? 'Connected via local Tauri UDS IPC (zero public TCP exposure).'
-                : connectionMode === 'live-http'
-                  ? 'Connected via local loopback HTTP + WebSocket event stream.'
-                  : 'Probing local sahasrad control plane…'}
+              {connectionState === 'online' ? `sahasrad v${health.daemon_version}` : 'Connecting to sahasrad…'}
             </span>
           )}
         </div>

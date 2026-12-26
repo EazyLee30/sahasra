@@ -95,6 +95,12 @@ interface BunSpawnOptions {
 
 declare namespace Bun {
   const version: string;
+  function build(options: {
+    entrypoints: string[];
+    target: 'browser';
+    format: 'iife';
+    define: Record<string, string>;
+  }): Promise<{ success: boolean; logs: unknown[]; outputs: Blob[] }>;
   function serve<T = unknown>(options: BunServeTcpOptions<T> | BunServeUnixOptions<T>): BunServer;
   function spawn(options: BunSpawnOptions): BunSubprocess;
   function file(path: string | URL): BunFile;
@@ -124,6 +130,7 @@ interface ProcessWritableStream {
 }
 
 interface Process {
+  exitCode?: number;
   readonly argv: string[];
   readonly env: Record<string, string | undefined>;
   readonly platform: string;
@@ -140,6 +147,16 @@ interface Process {
 declare var process: Process;
 
 declare module 'bun:test' {
+  interface MethodSpy<R> {
+    mockReturnValue(value: R): this;
+    mockRestore(): void;
+  }
+
+  export function spyOn<T, K extends keyof T>(
+    object: T,
+    key: K,
+  ): T[K] extends (...args: never[]) => infer R ? MethodSpy<R> : never;
+
   export interface AsymmetricMatcher {
     asymmetricMatch?(other: unknown): boolean;
   }
@@ -185,6 +202,11 @@ declare module 'bun:test' {
   export function afterEach(fn: () => void | Promise<void>): void;
 }
 
+declare module 'node:zlib' {
+  export function crc32(data: Uint8Array): number;
+  export function inflateSync(data: Uint8Array, options: { maxOutputLength: number }): Uint8Array;
+}
+
 declare module 'node:os' {
   export interface CpuInfo {
     model: string;
@@ -202,6 +224,7 @@ declare module 'node:os' {
 
 declare module 'node:child_process' {
   export interface ExecFileSyncOptions {
+    input?: string;
     cwd?: string;
     encoding?: 'utf8' | 'utf-8';
     timeout?: number;
@@ -238,4 +261,16 @@ declare module 'node:path' {
   export function extname(path: string): string;
   export function join(...paths: string[]): string;
   export function resolve(...paths: string[]): string;
+}
+
+declare module 'node:net' {
+  interface ProbeSocket {
+    setTimeout(ms: number, callback: () => void): void;
+    on(event: 'data', callback: (chunk: Uint8Array) => void): void;
+    on(event: 'error', callback: (error: Error) => void): void;
+    on(event: 'close', callback: () => void): void;
+    write(data: string): void;
+    destroy(): void;
+  }
+  export function createConnection(port: number, hostname: string, onConnect: () => void): ProbeSocket;
 }

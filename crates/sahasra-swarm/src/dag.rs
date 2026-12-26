@@ -1098,6 +1098,25 @@ fn expand_action_tokens(
         ActKind::Eval { expression } => ActKind::Eval {
             expression: expand_upstream_tokens(expression, upstream),
         },
+        ActKind::FillDigits { handle, text } => ActKind::FillDigits {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+        },
+        ActKind::WaitForValue {
+            handle,
+            text,
+            stable_ms,
+            timeout_ms,
+        } => ActKind::WaitForValue {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+            stable_ms: *stable_ms,
+            timeout_ms: *timeout_ms,
+        },
+        ActKind::Fill { handle, text } => ActKind::Fill {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+        },
         ActKind::Select { handle, value } => ActKind::Select {
             handle: handle.clone(),
             value: expand_upstream_tokens(value, upstream),
@@ -1120,8 +1139,10 @@ fn expand_action_tokens(
         },
         ActKind::WaitForSelector {
             selector,
+            state,
             timeout_ms,
         } => ActKind::WaitForSelector {
+            state: *state,
             selector: expand_upstream_tokens(selector, upstream),
             timeout_ms: *timeout_ms,
         },
@@ -1133,6 +1154,13 @@ fn expand_action_tokens(
                 .collect(),
         },
         ActKind::Click { .. }
+        | ActKind::PointerClick { .. }
+        | ActKind::Drag { .. }
+        | ActKind::Clear { .. }
+        | ActKind::Check { .. }
+        | ActKind::Uncheck { .. }
+        | ActKind::Focus { .. }
+        | ActKind::DoubleClick { .. }
         | ActKind::Hover { .. }
         | ActKind::Scroll { .. }
         | ActKind::Key { .. }

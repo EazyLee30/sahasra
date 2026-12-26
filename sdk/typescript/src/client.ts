@@ -1,4 +1,5 @@
 import { apiErrorFromResponse, extractRequestId, SahasraApiError } from './errors.ts';
+import { checkActions, checkExecution, checkOperationId, checkProgress, executionHandId } from './execution.ts';
 import {
   subscribeEvents,
   subscribeScreencast,
@@ -16,6 +17,12 @@ import type {
   AuditRecord,
   BroadcastMultiCursorRequest,
   BroadcastReceipt,
+  BrowserDialogResolution,
+  BrowserDialogStatus,
+  BrowserDownload,
+  BrowserDownloadCommand,
+  BrowserDownloadContent,
+  BrowserDownloadList,
   CallMcpHandRequest,
   CloudNodeSpec,
   ConsoleLogResponse,
@@ -31,11 +38,15 @@ import type {
   EnclaveIsolationReport,
   EnclaveProxyStatus,
   EngineMatrixReport,
+  ExecuteRequest,
+  ExecuteResponse,
+  ExecutionProgress,
   ExportAuditQuery,
   FleetPlacementDecision,
   FleetSnapshot,
   HandId,
   HandSummary,
+  HandTabs,
   HealthResponse,
   HibernateHandRequest,
   HibernateHandResponse,
@@ -55,7 +66,9 @@ import type {
   MultiCursorGroupSummary,
   NavigateRequest,
   NavigateResponse,
+  NetworkDetailResponse,
   NetworkLogResponse,
+  ResolveBrowserDialog,
   NetworkQuery,
   CancelScheduleResponse,
   CompleteScheduleRequest,
@@ -98,6 +111,7 @@ import type {
   ShutdownDaemonResponse,
   SnapshotRequest,
   SnapshotResponse,
+  TabRequest,
   StartDagRunRequest,
   StartEnclaveProxyRequest,
   StartScriptRecordingRequest,
@@ -554,6 +568,22 @@ export class SahasraClient {
     return this.request<HandSummary>('GET', `/v1/hands/${id}`, undefined, options);
   }
 
+  /** Lists page tabs and popups in the Hand's Chromium context. */
+  async listTabs(handId: HandId, options?: CallSignalOrOptions): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('GET', `/v1/hands/${id}/tabs`, undefined, options);
+  }
+
+  /** Selects, opens, or closes a page tab owned by the Hand. */
+  async changeTab(
+    handId: HandId,
+    req: TabRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<HandTabs> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<HandTabs>('POST', `/v1/hands/${id}/tabs`, { body: req }, options);
+  }
+
   /** `DELETE /v1/hands/{id}` — Closes a Hand and terminates its backing process. */
   async deleteHand(
     handId: HandId,
@@ -607,6 +637,7 @@ export class SahasraClient {
     req: ActRequest,
     options?: CallSignalOrOptions,
   ): Promise<ActResponse> {
+    checkActions(req);
     const id = encodePathSegment(handId, 'handId');
     return this.request<ActResponse>('POST', `/v1/hands/${id}/act`, { body: req }, options);
   }
@@ -617,8 +648,45 @@ export class SahasraClient {
     req: ActRequest,
     options?: CallSignalOrOptions,
   ): Promise<ActResponse> {
+    checkActions(req);
     const id = encodePathSegment(handId, 'handId');
     return this.request<ActResponse>('POST', `/v1/hands/${id}/batch`, { body: req }, options);
+  }
+
+  /** Execute once. Query the operation ID after an ambiguous outcome before any further write. */
+  async execute(
+    handId: HandId,
+    req: ExecuteRequest,
+    options?: CallSignalOrOptions,
+  ): Promise<ExecuteResponse> {
+    checkExecution(req);
+    const id = executionHandId(handId);
+    const result = await this.request<ExecuteResponse>(
+      'POST', `/v1/hands/${id}/execute`, { body: req }, options,
+    );
+    checkProgress(result.execution, req.operation_id);
+    if ((req.return_diff && typeof result.diff !== 'string') || (req.return_snapshot && !result.snapshot)) {
+      throw new SahasraApiError({
+        code: 'PROTOCOL_ERROR', httpStatus: 502, message: 'Missing requested execution diff or snapshot',
+        execution: result.execution,
+      });
+    }
+    return result;
+  }
+
+  /** Read recorded progress without replaying any action. */
+  async getOperation(
+    handId: HandId,
+    operationId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<ExecutionProgress> {
+    checkOperationId(operationId);
+    const id = executionHandId(handId);
+    const progress = await this.request<ExecutionProgress>(
+      'GET', `/v1/hands/${id}/operations/${operationId}`, undefined, options,
+    );
+    checkProgress(progress, operationId);
+    return progress;
   }
 
   /** `POST /v1/hands/{id}/takeover` — Triggers Zero-restart Takeover, freezing the agent queue. */
@@ -1413,6 +1481,22 @@ export class SahasraClient {
     );
   }
 
+  /** Reads a Hand's pending JavaScript dialog even if the page script is blocked. */
+  async browserDialog(handId: HandId, options?: CallSignalOrOptions): Promise<BrowserDialogStatus> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogStatus>('GET', `/v1/hands/${id}/dialog`, undefined, options);
+  }
+
+  /** Explicitly accepts or dismisses the dialog identified by the request. */
+  async resolveBrowserDialog(
+    handId: HandId,
+    request: ResolveBrowserDialog,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDialogResolution> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<BrowserDialogResolution>('POST', `/v1/hands/${id}/dialog`, { body: request }, options);
+  }
+
   /** `GET /v1/hands/{id}/console` — Retrieves captured browser console log entries for a Hand. */
   async consoleLogs(
     handId: HandId,
@@ -1461,6 +1545,22 @@ export class SahasraClient {
     );
   }
 
+  /** Retrieves a retained request from the current browser target of a Hand. */
+  async networkDetail(
+    handId: HandId,
+    requestId: string,
+    includeBody = false,
+    options?: CallSignalOrOptions,
+  ): Promise<NetworkDetailResponse> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request<NetworkDetailResponse>(
+      'GET',
+      `/v1/hands/${id}/network/detail`,
+      { query: { request_id: requestId, include_body: includeBody } },
+      options,
+    );
+  }
+
   /** `POST /v1/hands/{id}/screenshot` — Captures a viewport, full-page, or selector-scoped screenshot of a Hand. */
   async captureScreenshot(
     handId: HandId,
@@ -1474,6 +1574,47 @@ export class SahasraClient {
       { body: req ?? {} },
       options,
     );
+  }
+
+  /** List the Hand's download metadata. */
+  async browserDownloads(
+    handId: HandId,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadList> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('GET', `/v1/hands/${id}/downloads`, undefined, options);
+  }
+
+  /** Read status for a single download. */
+  async browserDownloadStatus(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}`, undefined, options);
+  }
+
+  /** Enable or cancel a controlled download. */
+  async controlBrowserDownload(
+    handId: HandId,
+    body: BrowserDownloadCommand,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownload> {
+    const id = encodePathSegment(handId, 'handId');
+    return this.request('POST', `/v1/hands/${id}/downloads`, { body }, options);
+  }
+
+  /** Read completed bytes in a base64 envelope. */
+  async browserDownloadContent(
+    handId: HandId,
+    downloadId: string,
+    options?: CallSignalOrOptions,
+  ): Promise<BrowserDownloadContent> {
+    const id = encodePathSegment(handId, 'handId');
+    const download = encodePathSegment(downloadId, 'downloadId');
+    return this.request('GET', `/v1/hands/${id}/downloads/${download}/content`, undefined, options);
   }
 
   /** Alias for {@link captureScreenshot} (`POST /v1/hands/{id}/screenshot`). */
@@ -1548,8 +1689,11 @@ export class SahasraClient {
       reqOptions.signal,
     );
 
+    const executeOnce = method === 'POST' && path.endsWith('/execute');
+    const browserWrite = method === 'POST' && /^\/v1\/hands\/[^/]+\/(execute|act|batch)$/.test(path);
     const init: BunRequestInit = {
       method,
+      ...(browserWrite ? { redirect: 'error' as const } : {}),
       headers,
       ...(hasBody ? { body: JSON.stringify(payload.body) } : {}),
       ...(signal ? { signal } : {}),
@@ -1565,7 +1709,7 @@ export class SahasraClient {
           code: 'PROTOCOL_ERROR',
           message: `Sahasra API request ${method} ${path} timed out after ${effectiveTimeout}ms`,
           httpStatus: 504,
-          retryable: true,
+          retryable: !executeOnce,
           cause: err,
         });
       }
@@ -1576,7 +1720,7 @@ export class SahasraClient {
         code: 'PROTOCOL_ERROR',
         message: `Sahasra API transport error on ${method} ${path}: ${err instanceof Error ? err.message : String(err)}`,
         httpStatus: 0,
-        retryable: true,
+        retryable: !executeOnce,
         hint: this.socketPath
           ? `Verify sahasrad is running and listening on Unix socket "${this.socketPath}".`
           : `Verify sahasrad is reachable at "${this.baseUrl}".`,
@@ -1602,7 +1746,7 @@ export class SahasraClient {
     const envelope = jsonValid && isApiEnvelope(parsed) ? parsed : null;
 
     if (!response.ok) {
-      throw apiErrorFromResponse(response, envelope, rawText);
+      throw apiErrorFromResponse(response, envelope, rawText, !executeOnce);
     }
 
     if (!envelope) {
@@ -1617,7 +1761,7 @@ export class SahasraClient {
     }
 
     if (!envelope.ok) {
-      throw apiErrorFromResponse(response, envelope, rawText);
+      throw apiErrorFromResponse(response, envelope, rawText, !executeOnce);
     }
 
     if (envelope.data === null || envelope.data === undefined) {

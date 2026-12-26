@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::commercial::Edition;
 use crate::config::SwarmTaskSpec;
-use crate::domain::{EngineMode, HandId, HandState, InteractionMode};
+use crate::domain::{BrowserEngine, EngineMode, HandId, HandState, InteractionMode};
 use crate::error::{ErrorCode, SahasraError};
 use crate::ext::AuditRecord;
 
@@ -13,9 +13,51 @@ fn default_enclave_name() -> String {
     "default".to_owned()
 }
 
+/// Navigation action executed by `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NavigateAction {
+    #[default]
+    Goto,
+    Back,
+    Forward,
+    Reload,
+}
+
+impl NavigateAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Goto => "goto",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::Reload => "reload",
+        }
+    }
+}
+
+/// Request DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NavigateRequest {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub action: NavigateAction,
+}
+
+/// Response DTO for `POST /v1/hands/{id}/navigate`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NavigateResponse {
+    pub hand_id: HandId,
+    pub url: String,
+    pub title: String,
+    pub snapshot_rev: u64,
+}
+
 /// Structured error payload nested inside [`ApiEnvelope`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApiErrorBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Box<crate::ExecutionProgress>>,
     pub code: ErrorCode,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -27,6 +69,10 @@ impl From<&SahasraError> for ApiErrorBody {
     fn from(err: &SahasraError) -> Self {
         Self {
             code: err.code(),
+            execution: match err {
+                SahasraError::ExecutionFailed { progress, .. } => Some(progress.clone()),
+                _ => None,
+            },
             message: err.to_string(),
             hint: err.hint(),
             retryable: err.is_retryable(),
@@ -89,6 +135,9 @@ pub struct CreateHandRequest {
     pub url: Option<String>,
     #[serde(default)]
     pub engine_mode: EngineMode,
+    /// Explicit driver selection. When absent, the daemon selects a driver for the mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
     #[serde(default)]
     pub interaction_mode: InteractionMode,
 }
@@ -136,6 +185,60 @@ pub struct SnapshotRequest {
     pub include_iframes: bool,
 }
 
+/// A missing property and an explicit false state have different meanings in AX.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AxStates {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checked: Option<CheckedState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readonly: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "serde_json::Value", into = "serde_json::Value")]
+pub enum CheckedState {
+    False,
+    True,
+    Mixed,
+}
+
+impl AxStates {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if takes &T
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl From<CheckedState> for serde_json::Value {
+    fn from(state: CheckedState) -> Self {
+        match state {
+            CheckedState::True => Self::Bool(true),
+            CheckedState::False => Self::Bool(false),
+            CheckedState::Mixed => Self::String("mixed".into()),
+        }
+    }
+}
+
+impl TryFrom<serde_json::Value> for CheckedState {
+    type Error = &'static str;
+
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value {
+            serde_json::Value::Bool(true) => Ok(Self::True),
+            serde_json::Value::Bool(false) => Ok(Self::False),
+            serde_json::Value::String(s) if s == "mixed" => Ok(Self::Mixed),
+            _ => Err("checked must be a boolean or mixed"),
+        }
+    }
+}
+
 /// Single interactive or semantically significant node inside a compact snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotNode {
@@ -146,6 +249,8 @@ pub struct SnapshotNode {
     pub value: Option<String>,
     #[serde(default)]
     pub focusable: bool,
+    #[serde(default, skip_serializing_if = "AxStates::is_empty")]
+    pub states: AxStates,
 }
 
 /// Response DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`.
@@ -162,9 +267,81 @@ pub struct SnapshotResponse {
     pub text: String,
 }
 
+/// Completion condition for a selector wait. The default preserves the original wire format.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectorState {
+    /// At least one matching element exists, regardless of visibility.
+    #[default]
+    Attached,
+    /// No matching element exists.
+    Detached,
+    /// At least one matching element has a visible, nonempty layout box.
+    Visible,
+    /// No match has a visible, nonempty layout box. This includes absence.
+    Hidden,
+}
+
+impl SelectorState {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // serde skip_serializing_if takes &T
+    fn is_attached(&self) -> bool {
+        matches!(self, Self::Attached)
+    }
+}
+
+impl std::str::FromStr for SelectorState {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "attached" => Ok(Self::Attached),
+            "detached" => Ok(Self::Detached),
+            "visible" => Ok(Self::Visible),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err("selector state must be attached, detached, visible or hidden"),
+        }
+    }
+}
+
+/// Button for a trusted pointer action. A separate wire variant prevents older
+/// daemons from silently downgrading a right click to a primary click.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickButton {
+    #[default]
+    Left,
+    Middle,
+    Right,
+}
+
+/// Modifier set attached to the pointer events, without changing the user's keyboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClickModifier {
+    #[serde(alias = "alt")]
+    Alt,
+    #[serde(alias = "Control", alias = "ctrl", alias = "control")]
+    Ctrl,
+    #[serde(alias = "meta")]
+    Meta,
+    #[serde(alias = "shift")]
+    Shift,
+}
+
+impl ClickModifier {
+    /// CDP Input domain bit mask.
+    pub const fn bit(self) -> u8 {
+        match self {
+            Self::Alt => 1,
+            Self::Ctrl => 2,
+            Self::Meta => 4,
+            Self::Shift => 8,
+        }
+    }
+}
+
 /// Atomic browser action step used in `hand_act`, `hand_batch`, and Swarm manifests.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActKind {
     Navigate {
         url: String,
@@ -172,11 +349,62 @@ pub enum ActKind {
     Click {
         handle: String,
     },
+    PointerClick {
+        handle: String,
+        #[serde(default)]
+        button: ClickButton,
+        #[serde(default)]
+        modifiers: Vec<ClickModifier>,
+    },
+    /// Drags from one snapshot element to another with the left mouse button.
+    Drag {
+        handle: String,
+        target_handle: String,
+    },
     Type {
         handle: String,
         text: String,
         #[serde(default)]
         submit: bool,
+    },
+    /// Replaces the contents of an editable text control.
+    Fill {
+        handle: String,
+        text: String,
+    },
+    /// Explicitly allow a phone formatter to add separators to ASCII digits.
+    FillDigits {
+        handle: String,
+        text: String,
+    },
+    /// Verify a value on the original control, optionally across a stability window.
+    WaitForValue {
+        handle: String,
+        text: String,
+        #[serde(default)]
+        stable_ms: u64,
+        #[serde(default = "default_wait_timeout_ms")]
+        timeout_ms: u64,
+    },
+    /// Removes all contents of an editable text control.
+    Clear {
+        handle: String,
+    },
+    /// Checks a native checkbox or radio button if it is unchecked.
+    Check {
+        handle: String,
+    },
+    /// Unchecks a native checkbox if it is checked.
+    Uncheck {
+        handle: String,
+    },
+    /// Moves keyboard focus to a focusable element.
+    Focus {
+        handle: String,
+    },
+    /// Dispatches a left-button double click on an element.
+    DoubleClick {
+        handle: String,
     },
     Key {
         key: String,
@@ -219,9 +447,11 @@ pub enum ActKind {
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
-    /// Waits until a DOM element matching CSS `selector` exists.
+    /// Waits for a CSS selector to reach the requested state.
     WaitForSelector {
         selector: String,
+        #[serde(default, skip_serializing_if = "SelectorState::is_attached")]
+        state: SelectorState,
         #[serde(default = "default_wait_timeout_ms")]
         timeout_ms: u64,
     },
@@ -230,6 +460,51 @@ pub enum ActKind {
         handle: String,
         files: Vec<String>,
     },
+}
+
+impl ActKind {
+    /// Validate options for the whole batch before any earlier step can have side effects.
+    pub fn validate_options(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Click { handle }
+            | Self::Type { handle, .. }
+            | Self::PointerClick { handle, .. }
+            | Self::FillDigits { handle, .. }
+            | Self::WaitForValue { handle, .. }
+                if handle.trim().is_empty() =>
+            {
+                Err("an element handle is required")
+            }
+            Self::PointerClick {
+                button, modifiers, ..
+            } => {
+                if *button != ClickButton::Left && !modifiers.is_empty() {
+                    return Err("only primary clicks support modifiers");
+                }
+                let mut mask = 0;
+                for modifier in modifiers {
+                    if mask & modifier.bit() != 0 {
+                        return Err("duplicate click modifier");
+                    }
+                    mask |= modifier.bit();
+                }
+                Ok(())
+            }
+            Self::FillDigits { text, .. }
+                if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Err("digit normalization requires non-empty ASCII digits")
+            }
+            Self::WaitForValue {
+                stable_ms,
+                timeout_ms,
+                ..
+            } if !(50..=30_000).contains(timeout_ms) || stable_ms >= timeout_ms => {
+                Err("wait_for_value requires 50..=30000 ms timeout and a shorter stability window")
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Single browser console message or uncaught exception captured on a Hand.
@@ -385,6 +660,7 @@ pub struct PdfExportResponse {
 
 /// Request DTO for `POST /v1/hands/{id}/act` and `POST /v1/hands/{id}/batch`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ActRequest {
     pub actions: Vec<ActKind>,
 }
@@ -463,6 +739,11 @@ pub struct SwarmRunStatus {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonEvent {
+    HandDownloadChanged {
+        hand_id: HandId,
+        download: crate::downloads::BrowserDownload,
+        timestamp: DateTime<Utc>,
+    },
     HandStateChanged {
         hand_id: HandId,
         from: HandState,
@@ -518,6 +799,29 @@ pub enum DaemonEvent {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selector_state_preserves_legacy_requests_and_rejects_unknown_states() {
+        let old = serde_json::json!({"kind":"wait_for_selector","selector":"#ok","timeout_ms":250});
+        let action: ActKind = serde_json::from_value(old.clone()).unwrap();
+        assert!(matches!(
+            action,
+            ActKind::WaitForSelector {
+                state: SelectorState::Attached,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(action).unwrap(), old);
+        for state in ["visible", "detached", "hidden"] {
+            let mut request = old.clone();
+            request["state"] = serde_json::json!(state);
+            let action: ActKind = serde_json::from_value(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(action).unwrap(), request);
+        }
+        let mut invalid = old;
+        invalid["state"] = serde_json::json!("gone");
+        assert!(serde_json::from_value::<ActKind>(invalid).is_err());
+    }
 
     #[test]
     fn api_envelope_ok_and_err_roundtrip() {
@@ -589,6 +893,7 @@ mod tests {
                 name: "Submit".to_owned(),
                 value: None,
                 focusable: true,
+                states: AxStates::default(),
             }],
             removed_handles: vec!["@h1:e0".to_owned()],
             text: "+ @h1:e1 button \"Submit\"".to_owned(),

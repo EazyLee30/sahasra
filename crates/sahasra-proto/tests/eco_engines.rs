@@ -269,7 +269,13 @@ fn handle_mock_input_method(
 fn handle_mock_method(st: &mut MockEcoServerState, id: u64, method: &str, params: &Value) -> Value {
     st.recorded_methods.push(method.to_owned());
     match method {
-        "Page.enable" | "DOM.enable" | "Runtime.enable" | "Network.enable" | "DOM.focus" => {
+        "Page.enable"
+        | "DOM.enable"
+        | "Runtime.enable"
+        | "Network.enable"
+        | "DOM.focus"
+        | "Page.bringToFront"
+        | "Runtime.releaseObject" => {
             json!({ "id": id, "result": {} })
         }
         "Accessibility.enable" => {
@@ -303,6 +309,23 @@ fn handle_mock_method(st: &mut MockEcoServerState, id: u64, method: &str, params
                 .unwrap_or_default();
             handle_mock_eval(st, id, expr)
         }
+        "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+        "Runtime.callFunctionOn"
+            if matches!(
+                st.profile,
+                MockServerProfile::LiteChromium | MockServerProfile::LiteChromiumNoBlocking
+            ) && params["functionDeclaration"]
+                .as_str()
+                .is_some_and(|script| {
+                    script.starts_with("async function(typeCheck, replacementLength)")
+                }) =>
+        {
+            json!({"id": id, "result": {"result": {"value": {"ready": true}}}})
+        }
+        "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
+            "id": id, "result": { "result": { "value": {"value": true} } }
+        }),
+
         "DOM.getBoxModel" => json!({
             "id": id,
             "result": {

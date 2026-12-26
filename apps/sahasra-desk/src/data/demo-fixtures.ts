@@ -1610,7 +1610,7 @@ export const DEMO_ENGINE_MATRIX: EngineMatrixReportDto = {
   entries: [
     {
       engine_id: 'native_http_eco',
-      engine: null,
+      engine: 'native_http_eco',
       engine_mode: 'eco',
       available: true,
       built_in: true,

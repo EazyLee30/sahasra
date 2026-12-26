@@ -59,10 +59,7 @@ if (metaFlag === 'version') {
 
 let binaryPath = null;
 try {
-  binaryPath = await ensureSahasraBinary({
-    version: binaryVersion,
-    packageRoot,
-  });
+  binaryPath = await ensureSahasraBinary({ version: binaryVersion });
   const args = buildSahasraMcpArgs(userArgs);
   spawnSahasra(binaryPath, args);
 } catch (err) {

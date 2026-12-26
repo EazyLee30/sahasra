@@ -270,6 +270,7 @@ async fn exercise_hand_create_and_network_nav(socket_path: &Path) -> TestResult 
         enclave: "strict-enclave".to_owned(),
         url: None,
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -800,6 +801,7 @@ async fn e2e_fail_closed_proxy_enclave_blocks_navigation_and_audits() -> TestRes
         enclave: "proxy-fail-closed".to_owned(),
         url: None,
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -1178,6 +1180,7 @@ async fn e2e_real_daemon_binary_cli_and_mcp_stdio_roundtrip() -> TestResult {
         enclave: "strict".to_owned(),
         url: None,
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, create_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -1471,6 +1474,7 @@ async fn exercise_supervisor_lifecycle(
                 enclave: "corp-ops".to_owned(),
                 url: Some("https://portal.example.com/orders".to_owned()),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             },
         )

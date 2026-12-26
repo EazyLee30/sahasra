@@ -15,10 +15,17 @@ pub enum ErrorCode {
     InvalidConfig,
     EnclaveNotFound,
     HandNotFound,
+    NetworkRequestNotFound,
     InvalidStateTransition,
     RamBudgetExceeded,
     BrowserNotFound,
     ProtocolError,
+    TargetNotActionable,
+    ValueMismatch,
+    ConfirmationFailed,
+    PreconditionFailed,
+    OperationConflict,
+    OperationNotFound,
     VaultError,
     NetworkBlocked,
     PolicyDenied,
@@ -34,10 +41,17 @@ impl ErrorCode {
             Self::InvalidConfig => "INVALID_CONFIG",
             Self::EnclaveNotFound => "ENCLAVE_NOT_FOUND",
             Self::HandNotFound => "HAND_NOT_FOUND",
+            Self::NetworkRequestNotFound => "NETWORK_REQUEST_NOT_FOUND",
             Self::InvalidStateTransition => "INVALID_STATE_TRANSITION",
             Self::RamBudgetExceeded => "RAM_BUDGET_EXCEEDED",
             Self::BrowserNotFound => "BROWSER_NOT_FOUND",
             Self::ProtocolError => "PROTOCOL_ERROR",
+            Self::TargetNotActionable => "TARGET_NOT_ACTIONABLE",
+            Self::ValueMismatch => "VALUE_MISMATCH",
+            Self::ConfirmationFailed => "CONFIRMATION_FAILED",
+            Self::PreconditionFailed => "PRECONDITION_FAILED",
+            Self::OperationConflict => "OPERATION_CONFLICT",
+            Self::OperationNotFound => "OPERATION_NOT_FOUND",
             Self::VaultError => "VAULT_ERROR",
             Self::NetworkBlocked => "NETWORK_BLOCKED",
             Self::PolicyDenied => "POLICY_DENIED",
@@ -54,8 +68,16 @@ impl ErrorCode {
             Self::InvalidLicense => 401,
             Self::LicenseRequired => 402,
             Self::NetworkBlocked | Self::PolicyDenied => 403,
-            Self::EnclaveNotFound | Self::HandNotFound => 404,
-            Self::InvalidStateTransition => 409,
+            Self::EnclaveNotFound
+            | Self::HandNotFound
+            | Self::NetworkRequestNotFound
+            | Self::OperationNotFound => 404,
+            Self::InvalidStateTransition
+            | Self::TargetNotActionable
+            | Self::ValueMismatch
+            | Self::ConfirmationFailed
+            | Self::OperationConflict => 409,
+            Self::PreconditionFailed => 412,
             Self::RamBudgetExceeded => 429,
             Self::ProtocolError => 502,
             Self::BrowserNotFound => 503,
@@ -67,10 +89,19 @@ impl ErrorCode {
     pub const fn exit_code(self) -> i32 {
         match self {
             Self::InvalidConfig | Self::InvalidLicense => 2,
-            Self::EnclaveNotFound | Self::HandNotFound => 4,
+            Self::EnclaveNotFound
+            | Self::HandNotFound
+            | Self::NetworkRequestNotFound
+            | Self::OperationNotFound => 4,
             Self::RamBudgetExceeded => 5,
             Self::PolicyDenied | Self::NetworkBlocked => 6,
-            Self::BrowserNotFound | Self::ProtocolError => 7,
+            Self::BrowserNotFound
+            | Self::ProtocolError
+            | Self::TargetNotActionable
+            | Self::ValueMismatch
+            | Self::ConfirmationFailed
+            | Self::PreconditionFailed
+            | Self::OperationConflict => 7,
             Self::LicenseRequired => 8,
             Self::InvalidStateTransition | Self::VaultError | Self::Internal => 1,
         }
@@ -86,6 +117,12 @@ impl fmt::Display for ErrorCode {
 /// Unified domain, configuration, protocol, policy, and licensing error type.
 #[derive(Debug, Error)]
 pub enum SahasraError {
+    #[error("{source}")]
+    ExecutionFailed {
+        source: Box<Self>,
+        progress: Box<crate::ExecutionProgress>,
+    },
+
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
@@ -94,6 +131,9 @@ pub enum SahasraError {
 
     #[error("hand not found: {0}")]
     HandNotFound(String),
+
+    #[error("network request is not retained on the current Hand target")]
+    NetworkRequestNotFound,
 
     #[error("invalid hand state transition from `{from}` to `{to}`")]
     InvalidStateTransition { from: HandState, to: HandState },
@@ -112,6 +152,28 @@ pub enum SahasraError {
 
     #[error("protocol error: {0}")]
     ProtocolError(String),
+
+    #[error("target is not actionable: {0}")]
+    TargetNotActionable(String),
+
+    /// The initial limit check runs before focus, selection or editing.
+    #[error("target is not actionable: replacement text exceeds maxlength")]
+    InputTooLong,
+
+    #[error("target did not retain the requested text after input")]
+    ValueMismatch,
+
+    #[error("the requested browser state was not confirmed")]
+    ConfirmationFailed,
+
+    #[error("browser action precondition failed: {0}")]
+    PreconditionFailed(String),
+
+    #[error("operation ID already used; inspect its outcome before taking any further action")]
+    OperationConflict,
+
+    #[error("no operation record was found for this Hand and principal")]
+    OperationNotFound,
 
     #[error("vault error: {0}")]
     VaultError(String),
@@ -143,13 +205,21 @@ impl SahasraError {
     /// Returns the stable machine-readable [`ErrorCode`] for this error.
     pub const fn code(&self) -> ErrorCode {
         match self {
+            Self::ExecutionFailed { source, .. } => source.code(),
             Self::InvalidConfig(_) => ErrorCode::InvalidConfig,
             Self::EnclaveNotFound(_) => ErrorCode::EnclaveNotFound,
             Self::HandNotFound(_) => ErrorCode::HandNotFound,
+            Self::NetworkRequestNotFound => ErrorCode::NetworkRequestNotFound,
             Self::InvalidStateTransition { .. } => ErrorCode::InvalidStateTransition,
             Self::RamBudgetExceeded { .. } => ErrorCode::RamBudgetExceeded,
             Self::BrowserNotFound(_) => ErrorCode::BrowserNotFound,
             Self::ProtocolError(_) => ErrorCode::ProtocolError,
+            Self::TargetNotActionable(_) | Self::InputTooLong => ErrorCode::TargetNotActionable,
+            Self::ValueMismatch => ErrorCode::ValueMismatch,
+            Self::ConfirmationFailed => ErrorCode::ConfirmationFailed,
+            Self::PreconditionFailed(_) => ErrorCode::PreconditionFailed,
+            Self::OperationConflict => ErrorCode::OperationConflict,
+            Self::OperationNotFound => ErrorCode::OperationNotFound,
             Self::VaultError(_) => ErrorCode::VaultError,
             Self::NetworkBlocked(_) => ErrorCode::NetworkBlocked,
             Self::PolicyDenied(_) => ErrorCode::PolicyDenied,
@@ -175,6 +245,13 @@ impl SahasraError {
     /// Returns an actionable user/agent recovery hint when available.
     pub fn hint(&self) -> Option<String> {
         match self {
+            Self::ExecutionFailed { source, progress } => {
+                if progress.outcome == crate::ExecutionOutcome::NotStarted {
+                    source.hint()
+                } else {
+                    Some("Do not replay. Inspect the operation and read the current page to reconcile the completed steps.".into())
+                }
+            }
             Self::RamBudgetExceeded { .. } => Some(
                 "Hibernate an idle hand with `sahasra hand hibernate <id>` or raise `max_ram_mb`."
                     .to_owned(),
@@ -182,6 +259,15 @@ impl SahasraError {
             Self::BrowserNotFound(_) => Some(
                 "Install Chromium/Chrome or configure `chromium_bin` / `SAHASRA_CHROMIUM_BIN`."
                     .to_owned(),
+            ),
+            Self::TargetNotActionable(_) | Self::InputTooLong => Some(
+                "Inspect the page with hand_snapshot and resolve the blocked control before trying again.".to_owned(),
+            ),
+            Self::ValueMismatch | Self::ConfirmationFailed | Self::OperationConflict => Some(
+                "Do not repeat the write. Check the operation and read back the saved state.".to_owned(),
+            ),
+            Self::PreconditionFailed(_) => Some(
+                "Refresh the snapshot and verify the current page and target before acting.".to_owned(),
             ),
             Self::LicenseRequired { hint, .. } => Some(hint.clone()),
             Self::InvalidLicense(_) => {
@@ -287,6 +373,15 @@ mod tests {
             assert_eq!(err.http_status(), expected_status);
             assert!(!err.to_string().is_empty());
         }
+    }
+
+    #[test]
+    fn blocked_target_is_distinct_from_a_retryable_engine_error() {
+        let err = SahasraError::TargetNotActionable("target is disabled".into());
+        assert_eq!(err.code().as_str(), "TARGET_NOT_ACTIONABLE");
+        assert_eq!(err.http_status(), 409);
+        assert!(!err.is_retryable());
+        assert!(err.hint().is_some());
     }
 
     #[test]

@@ -7,6 +7,8 @@
 
 pub mod backend;
 pub mod cli;
+mod downloads;
+mod downloads_routes;
 pub mod error;
 pub mod integrations;
 pub mod live_backend;

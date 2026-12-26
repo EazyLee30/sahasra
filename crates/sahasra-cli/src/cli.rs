@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sahasra_core::{
-    ActKind, BrowserEngine, CloudNodeHealth, Edition, EngineMode, InteractionMode, OverflowMode,
-    RbacRole,
+    ActKind, BrowserEngine, ClickButton, ClickModifier, CloudNodeHealth, Edition, EngineMode,
+    InteractionMode, OverflowMode, RbacRole,
 };
 
 use crate::client::{
@@ -99,7 +99,7 @@ pub enum Command {
     /// Capture a compact AXTree snapshot or incremental Delta Diff from a Hand.
     Snapshot(SnapshotArgs),
 
-    /// Execute an atomic browser action on a Hand (`click`, `type`, `key`, `hover`, `select`, `scroll`, `upload`, `wait`, `wait-text`, `wait-url`, `wait-selector`, `eval`).
+    /// Execute an atomic browser action on a Hand.
     Act(ActArgs),
 
     /// Read captured browser console logs from a Hand (alias for `sahasra hand console`).
@@ -277,11 +277,37 @@ pub enum HandCommand {
     /// List managed Hands with optional state and Enclave filters.
     List(HandListArgs),
 
+    /// List, select, open, or close page tabs within a Chromium Hand.
+    Tabs {
+        #[command(subcommand)]
+        command: HandTabsCommand,
+    },
+
     /// Inspect full metadata and runtime metrics for a single Hand.
     Inspect {
         /// Hand ID (e.g. `h1`) or unique Hand name.
         hand: String,
     },
+
+    /// Execute one guarded action sequence and optionally return its snapshot diff.
+    Execute(HandExecuteArgs),
+
+    /// Read a recorded execution outcome without dispatching any browser actions.
+    Operation {
+        /// Hand ID or unique Hand name.
+        hand: String,
+        /// Caller-generated operation_id from the original execute request.
+        operation_id: String,
+    },
+
+    /// Go back one entry in a Hand's browser history.
+    Back(HandHistoryArgs),
+
+    /// Go forward one entry in a Hand's browser history.
+    Forward(HandHistoryArgs),
+
+    /// Reload the current page of a Hand.
+    Reload(HandHistoryArgs),
 
     /// Save a Session Resume checkpoint and terminate the Hand's browser process.
     Hibernate {
@@ -304,14 +330,81 @@ pub enum HandCommand {
     /// Read captured browser console logs from a Hand.
     Console(HandConsoleArgs),
 
+    /// Inspect or explicitly resolve a JavaScript dialog.
+    Dialog {
+        #[command(subcommand)]
+        command: HandDialogCommand,
+    },
+
     /// Read captured HTTP/Fetch/XHR network logs from a Hand.
     Network(HandNetworkArgs),
+
+    /// Enable, inspect, cancel, or save a controlled browser download.
+    Downloads(HandDownloadsArgs),
 
     /// Capture a PNG/JPEG screenshot from a Hand.
     Screenshot(HandScreenshotArgs),
 
     /// Export the current page of a Hand to PDF.
     Pdf(HandPdfArgs),
+}
+
+pub use crate::downloads::{HandDownloadsArgs, HandDownloadsCommand};
+pub use crate::tabs::HandTabsCommand;
+
+/// Arguments for `sahasra hand execute`. Use stdin for private field values.
+#[derive(Args, Clone)]
+pub struct HandExecuteArgs {
+    /// Hand ID or unique Hand name.
+    pub hand: String,
+    /// ExecuteRequest JSON with an actions array. Use - for stdin.
+    /// Use if_rev for a guard and expected_rev only with return_diff.
+    /// Supply operation_id to query progress later with hand operation.
+    #[arg(long, value_name = "JSON|-")]
+    pub request: String,
+}
+
+impl fmt::Debug for HandExecuteArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandExecuteArgs")
+            .field("hand", &self.hand)
+            .field("request", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Target of a browser history command.
+#[derive(Args, Debug, Clone)]
+pub struct HandHistoryArgs {
+    /// Hand ID (e.g. `h1`) or unique Hand name.
+    pub hand: String,
+}
+
+/// Subcommands under `sahasra hand dialog`.
+#[derive(Subcommand, Clone)]
+pub enum HandDialogCommand {
+    /// Read the pending dialog and its ID.
+    Status { hand: String },
+    /// Accept the observed dialog.
+    Accept {
+        hand: String,
+        dialog_id: String,
+        /// Enter text in a prompt. Omit to use the default.
+        #[arg(long)]
+        text: Option<String>,
+    },
+    /// Dismiss the observed dialog.
+    Dismiss { hand: String, dialog_id: String },
+}
+
+impl std::fmt::Debug for HandDialogCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status { .. } => f.write_str("Status"),
+            Self::Accept { .. } => f.write_str("Accept"),
+            Self::Dismiss { .. } => f.write_str("Dismiss"),
+        }
+    }
 }
 
 /// Image format accepted by `sahasra hand screenshot` and `sahasra screenshot`.
@@ -358,6 +451,14 @@ pub struct HandConsoleArgs {
 pub struct HandNetworkArgs {
     /// Hand ID (e.g. `h1`) or unique Hand name.
     pub hand: String,
+
+    /// Inspect a retained request ID from this Hand and its current browser target.
+    #[arg(long, value_name = "ID", conflicts_with_all = ["status_min", "url_contains", "failed_only", "limit", "clear"])]
+    pub request_id: Option<String>,
+
+    /// Include a bounded text response body when available.
+    #[arg(long, requires = "request_id")]
+    pub include_body: bool,
 
     /// Include only responses with HTTP status greater than or equal to this code (e.g. `400`).
     #[arg(long, value_name = "CODE")]
@@ -448,7 +549,7 @@ pub struct HandMigrateArgs {
     #[arg(long, value_enum, value_name = "MODE")]
     pub to: CliEngineMode,
 
-    /// Optional target browser engine driver (`chromium`, `obscura`, `moli`, `lightpanda`, `camoufox`).
+    /// Optional target browser engine driver (`chromium`, `native_http_eco`, `obscura`, `moli`, `lightpanda`, `camoufox`).
     #[arg(long, value_name = "ENGINE")]
     pub engine: Option<String>,
 
@@ -509,6 +610,10 @@ pub struct HandCreateArgs {
     /// Browser engine mode (`full` Chromium CDP or `eco` built-in Rust HTTP / external Eco CDP engine).
     #[arg(long, value_enum, default_value_t = CliEngineMode::Full)]
     pub engine: CliEngineMode,
+
+    /// Explicit browser driver. The daemon selects a driver when omitted.
+    #[arg(long, value_enum)]
+    pub driver: Option<CliBrowserEngine>,
 
     /// Initial observation / interaction mode.
     #[arg(long, value_enum, default_value_t = CliInteractionMode::Headless)]
@@ -577,7 +682,7 @@ pub struct SnapshotArgs {
 }
 
 /// Arguments for `sahasra act`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct ActArgs {
     /// Target Hand ID or name.
     pub hand: String,
@@ -587,6 +692,34 @@ pub struct ActArgs {
     pub action: ActSubcommand,
 }
 
+impl fmt::Debug for ActArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActArgs")
+            .field("hand", &self.hand)
+            .field("action", &"<redacted>")
+            .finish()
+    }
+}
+
+fn parse_click_button(raw: &str) -> Result<ClickButton, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "left" => Ok(ClickButton::Left),
+        "middle" => Ok(ClickButton::Middle),
+        "right" => Ok(ClickButton::Right),
+        _ => Err("button must be left, middle or right"),
+    }
+}
+
+fn parse_click_modifier(raw: &str) -> Result<ClickModifier, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "alt" => Ok(ClickModifier::Alt),
+        "ctrl" | "control" => Ok(ClickModifier::Ctrl),
+        "meta" => Ok(ClickModifier::Meta),
+        "shift" => Ok(ClickModifier::Shift),
+        _ => Err("modifier must be alt, ctrl, meta or shift"),
+    }
+}
+
 /// Atomic browser action subcommands under `sahasra act <HAND>`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ActSubcommand {
@@ -594,6 +727,20 @@ pub enum ActSubcommand {
     Click {
         /// Compact element handle from `sahasra snapshot`.
         handle: String,
+        /// Mouse button (left, middle or right).
+        #[arg(long, value_parser = parse_click_button)]
+        button: Option<ClickButton>,
+        /// Comma-separated left-click modifiers (alt, ctrl, meta, shift).
+        #[arg(long, value_delimiter = ',', value_parser = parse_click_modifier)]
+        modifiers: Vec<ClickModifier>,
+    },
+
+    /// Drag a source snapshot handle onto a destination snapshot handle.
+    Drag {
+        /// Source element handle.
+        handle: String,
+        /// Destination element handle.
+        target_handle: String,
     },
 
     /// Type text into an input element handle.
@@ -606,6 +753,30 @@ pub enum ActSubcommand {
         #[arg(long)]
         submit: bool,
     },
+
+    /// Replace all text in an editable element.
+    Fill {
+        handle: String,
+        text: String,
+        /// Accept phone separators only when all supplied ASCII digits match.
+        #[arg(long)]
+        digits: bool,
+    },
+
+    /// Clear all text in an editable element.
+    Clear { handle: String },
+
+    /// Check a checkbox or radio button.
+    Check { handle: String },
+
+    /// Uncheck a checkbox.
+    Uncheck { handle: String },
+
+    /// Give an element keyboard focus.
+    Focus { handle: String },
+
+    /// Double-click an element.
+    DoubleClick { handle: String },
 
     /// Dispatch a keyboard key press (e.g. `Enter`, `Escape`, `Tab`).
     Key {
@@ -674,6 +845,18 @@ pub enum ActSubcommand {
         timeout_ms: u64,
     },
 
+    /// Verify the exact value of the original editable control without writing.
+    WaitValue {
+        handle: String,
+        text: String,
+        /// Require the observed value to stay equal across this time window.
+        #[arg(long, default_value_t = 0, value_name = "MS")]
+        stable_ms: u64,
+        /// Maximum wait duration in milliseconds (50..=30000).
+        #[arg(long, default_value_t = 5_000, value_name = "MS")]
+        timeout_ms: u64,
+    },
+
     /// Wait until the current page URL contains a substring pattern.
     WaitUrl {
         /// URL substring pattern to match.
@@ -683,10 +866,13 @@ pub enum ActSubcommand {
         timeout_ms: u64,
     },
 
-    /// Wait until a DOM element matching a CSS selector exists.
+    /// Wait until a CSS selector reaches the requested state.
     WaitSelector {
         /// CSS selector to wait for.
         selector: String,
+        /// Required state (attached, detached, visible or hidden).
+        #[arg(long, default_value = "attached")]
+        state: sahasra_core::SelectorState,
         /// Maximum wait duration in milliseconds.
         #[arg(long, default_value_t = 5_000, value_name = "MS")]
         timeout_ms: u64,
@@ -702,10 +888,53 @@ pub enum ActSubcommand {
     },
 }
 
+fn click_action(
+    handle: String,
+    button: Option<ClickButton>,
+    modifiers: Vec<ClickModifier>,
+) -> ActKind {
+    if button.is_none() && modifiers.is_empty() {
+        ActKind::Click { handle }
+    } else {
+        ActKind::PointerClick {
+            handle,
+            button: button.unwrap_or_default(),
+            modifiers,
+        }
+    }
+}
+
 impl From<ActSubcommand> for ActKind {
     fn from(value: ActSubcommand) -> Self {
         match value {
-            ActSubcommand::Click { handle } => Self::Click { handle },
+            ActSubcommand::Click {
+                handle,
+                button,
+                modifiers,
+            } => click_action(handle, button, modifiers),
+            ActSubcommand::Drag {
+                handle,
+                target_handle,
+            } => Self::Drag {
+                handle,
+                target_handle,
+            },
+            ActSubcommand::Fill {
+                handle,
+                text,
+                digits,
+            } => {
+                if digits {
+                    Self::FillDigits { handle, text }
+                } else {
+                    Self::Fill { handle, text }
+                }
+            }
+            ActSubcommand::Clear { handle } => Self::Clear { handle },
+            ActSubcommand::Check { handle } => Self::Check { handle },
+            ActSubcommand::Uncheck { handle } => Self::Uncheck { handle },
+            ActSubcommand::Focus { handle } => Self::Focus { handle },
+            ActSubcommand::DoubleClick { handle } => Self::DoubleClick { handle },
             ActSubcommand::Type {
                 handle,
                 text,
@@ -717,6 +946,17 @@ impl From<ActSubcommand> for ActKind {
             },
             ActSubcommand::Key { key } => Self::Key { key },
             ActSubcommand::Wait { ms } => Self::WaitMs { ms },
+            ActSubcommand::WaitValue {
+                handle,
+                text,
+                stable_ms,
+                timeout_ms,
+            } => Self::WaitForValue {
+                handle,
+                text,
+                stable_ms,
+                timeout_ms,
+            },
             ActSubcommand::Eval { expression } => Self::Eval { expression },
             ActSubcommand::Hover { handle } => Self::Hover { handle },
             ActSubcommand::Select { handle, value } => Self::Select { handle, value },
@@ -750,9 +990,11 @@ impl From<ActSubcommand> for ActKind {
             },
             ActSubcommand::WaitSelector {
                 selector,
+                state,
                 timeout_ms,
             } => Self::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             },
             ActSubcommand::Upload { handle, files } => Self::Upload { handle, files },
@@ -1390,12 +1632,15 @@ pub enum DesktopCommand {
     },
 }
 
-/// Browser engine driver identifier accepted by `sahasra fleet add`.
+/// Browser engine driver identifier accepted by `sahasra hand create` and `sahasra fleet add`.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CliBrowserEngine {
     /// Full Chromium engine controlled via CDP.
     #[default]
     Chromium,
+    /// Built-in native HTTP/HTML Eco engine without JavaScript.
+    #[value(name = "native_http_eco")]
+    NativeHttpEco,
     /// Lightweight Rust-based Obscura headless engine.
     Obscura,
     /// Lightweight Rust structure-first Moli headless engine.
@@ -1410,6 +1655,7 @@ impl From<CliBrowserEngine> for BrowserEngine {
     fn from(value: CliBrowserEngine) -> Self {
         match value {
             CliBrowserEngine::Chromium => Self::Chromium,
+            CliBrowserEngine::NativeHttpEco => Self::NativeHttpEco,
             CliBrowserEngine::Obscura => Self::Obscura,
             CliBrowserEngine::Moli => Self::Moli,
             CliBrowserEngine::Lightpanda => Self::Lightpanda,
@@ -2500,6 +2746,54 @@ mod tests {
     }
 
     #[test]
+    fn parses_drag_subcommand_with_both_handles() {
+        let cli =
+            Cli::try_parse_from(["sahasra", "act", "h1", "drag", "@h1:e5", "@h1:e6"]).unwrap();
+        let Command::Act(args) = cli.command else {
+            panic!("expected act command");
+        };
+        assert_eq!(args.hand, "h1");
+        assert_eq!(
+            ActKind::from(args.action),
+            ActKind::Drag {
+                handle: "@h1:e5".to_owned(),
+                target_handle: "@h1:e6".to_owned(),
+            }
+        );
+        assert!(Cli::try_parse_from(["sahasra", "act", "h1", "drag", "@h1:e5"]).is_err());
+    }
+
+    #[test]
+    fn parses_native_form_action_subcommands() {
+        let handle = || "@h1:e5".to_owned();
+        let cases = [
+            ("clear", ActKind::Clear { handle: handle() }),
+            ("check", ActKind::Check { handle: handle() }),
+            ("uncheck", ActKind::Uncheck { handle: handle() }),
+            ("focus", ActKind::Focus { handle: handle() }),
+            ("double-click", ActKind::DoubleClick { handle: handle() }),
+            (
+                "fill",
+                ActKind::Fill {
+                    handle: handle(),
+                    text: String::new(),
+                },
+            ),
+        ];
+        for (subcommand, expected) in cases {
+            let mut argv = vec!["sahasra", "act", "h1", subcommand, "@h1:e5"];
+            if subcommand == "fill" {
+                argv.push("");
+            }
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Command::Act(parsed) = cli.command else {
+                panic!("expected act command");
+            };
+            assert_eq!(ActKind::from(parsed.action), expected);
+        }
+    }
+
+    #[test]
     fn parses_wave_l_rich_act_subcommands_into_act_kind() {
         let cases: &[(&[&str], ActKind)] = &[
             (
@@ -2581,13 +2875,6 @@ mod tests {
                     timeout_ms: 3_000,
                 },
             ),
-            (
-                &["sahasra", "act", "h1", "wait-selector", "form.checkout"],
-                ActKind::WaitForSelector {
-                    selector: "form.checkout".to_owned(),
-                    timeout_ms: 5_000,
-                },
-            ),
         ];
 
         for (argv, expected) in cases {
@@ -2600,6 +2887,34 @@ mod tests {
                 other => panic!("unexpected command: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn parses_selector_wait_states() {
+        use sahasra_core::SelectorState;
+
+        let command = ["sahasra", "act", "h1", "wait-selector", "#spinner"];
+        for (extra, state) in [
+            (&[][..], SelectorState::Attached),
+            (&["--state", "hidden"][..], SelectorState::Hidden),
+            (&["--state", "detached"][..], SelectorState::Detached),
+            (&["--state", "visible"][..], SelectorState::Visible),
+        ] {
+            let cli =
+                Cli::try_parse_from(command.into_iter().chain(extra.iter().copied())).unwrap();
+            let Command::Act(args) = cli.command else {
+                panic!("expected act")
+            };
+            assert_eq!(
+                ActKind::from(args.action),
+                ActKind::WaitForSelector {
+                    state,
+                    selector: "#spinner".to_owned(),
+                    timeout_ms: 5_000,
+                }
+            );
+        }
+        assert!(Cli::try_parse_from(command.into_iter().chain(["--state", "gone"])).is_err());
     }
 
     #[test]

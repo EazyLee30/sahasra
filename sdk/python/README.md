@@ -122,6 +122,32 @@ asyncio.run(main())
 
 ---
 
+## Guarded browser actions
+
+Use a live Chromium Hand and a recent full snapshot. Keep the canonical Hand ID and a fresh operation ID for each attempt. Both the sync and async clients expose `execute` and `get_operation`.
+
+```python
+from uuid import uuid4
+from sahasra_sdk import ExecuteRequest, act_fill, act_wait_for_value
+
+operation_id = uuid4().hex
+result = client.execute(hand_id, ExecuteRequest(
+    actions=[
+        act_fill(handle, "1234", normalization="digits"),
+        act_wait_for_value(handle, "12 34", stable_ms=100, timeout_ms=2000),
+    ],
+    operation_id=operation_id, if_rev=snapshot.rev,
+    return_diff=True, expected_rev=snapshot.rev, return_snapshot=True,
+))
+print(result.execution.outcome, result.diff)
+```
+
+Use `if_rev`, `if_url` or `if_tab_id` for preconditions. `expected_rev` only selects the baseline for the diff. `act_fill` requires exact text by default. Use `normalization="digits"` for a field that reformats ASCII digits. A right click uses `act_click(handle, button="right")`. Only primary clicks accept `modifiers`.
+
+After an interrupted write, inspect `client.get_operation(hand_id, operation_id)` and the current page before deciding what to do. A failed step can have side effects. An API error may carry `exc.execution`. A confirmed predicate describes the observed UI. The server must support `/execute` for guarded writes and combined action diffs. The SDK never falls back to a second write.
+
+The Python tool adapter preserves the structured `diff` dictionary for ordinary `hand_act` and `hand_batch` calls with `return_diff=True`. The lower-level `execute` API returns diff text and can additionally return the complete snapshot when both `return_snapshot` and `return_diff` are true. Read an existing attempt with `hand_inspect`, setting `kind="operation"` and `operation_id`.
+
 ## Phase 4–7 & v0.2 Control-Plane Workflows
 
 ```python
@@ -378,8 +404,8 @@ read_only_all = get_mcp_tool_descriptors(read_only=True, include_extended=True) 
 | `hand_list` | Canonical MCP | **Yes** | `list_hands(...)` |
 | `hand_navigate` | Canonical MCP | No | `navigate(...)` |
 | `hand_snapshot` | Canonical MCP | **Yes** | `snapshot(...)` |
-| `hand_act` | Canonical MCP | No | `act(...)` (normalizes `fill`→`type`, `press`→`key`, `wait`→`wait_ms`) |
-| `hand_batch` | Canonical MCP | No | `batch(...)` |
+| `hand_act` | Canonical MCP | No | `act(...)` or `execute(...)` for guards and diffs |
+| `hand_batch` | Canonical MCP | No | `batch(...)` or `execute(...)` for guards and diffs |
 | `swarm_run` | Canonical MCP | No | `start_swarm_run(...)` |
 | `swarm_status` | Canonical MCP | **Yes** | `get_swarm_run(...)` |
 | `hand_request_takeover` | Canonical MCP | No | `takeover(...)` |
@@ -424,6 +450,8 @@ All methods below are available on both `SahasraClient` (sync) and `AsyncSahasra
 | `snapshot(hand_id, mode=..., since_rev=..., max_nodes=..., include_text=..., selector=...)` | `POST /v1/hands/{id}/snapshot` | `SnapshotResponse` |
 | `act(hand_id, actions)` | `POST /v1/hands/{id}/act` | `ActResponse` |
 | `batch(hand_id, actions)` | `POST /v1/hands/{id}/batch` | `ActResponse` |
+| `execute(hand_id, request)` | `POST /v1/hands/{id}/execute` | `ExecuteResponse` |
+| `get_operation(hand_id, operation_id)` | `GET /v1/hands/{id}/operations/{operation_id}` | `ExecutionProgress` |
 | `console_logs(hand_id, level=..., limit=..., clear=...)` | `GET /v1/hands/{id}/console` | `ConsoleLogResponse` |
 | `network_logs(hand_id, status_min=..., url_contains=..., failed_only=..., limit=..., clear=...)` | `GET /v1/hands/{id}/network` | `NetworkLogResponse` |
 | `capture_screenshot(hand_id, full_page=..., format=..., quality=..., selector=...)` / `screenshot(...)` | `POST /v1/hands/{id}/screenshot` | `ScreenshotResponse` |
@@ -482,8 +510,7 @@ with SahasraClient() as client:
         print(err.details)     # optional structured details
 ```
 
-Canonical Sahasra `ERROR_CODES`:
-`INVALID_CONFIG`, `ENCLAVE_NOT_FOUND`, `HAND_NOT_FOUND`, `INVALID_STATE_TRANSITION`, `RAM_BUDGET_EXCEEDED`, `BROWSER_NOT_FOUND`, `PROTOCOL_ERROR`, `VAULT_ERROR`, `NETWORK_BLOCKED`, `POLICY_DENIED`, `LICENSE_REQUIRED`, `INVALID_LICENSE`, `INTERNAL`.
+The exported `ERROR_CODES` tuple lists the wire codes. For guarded writes, inspect `err.execution` for the completed prefix, the failed step and the evidence. The daemon reports `PRECONDITION_FAILED` before dispatch, `VALUE_MISMATCH` on a field mismatch and `CONFIRMATION_FAILED` when expected evidence never appears. An existing operation ID yields `OPERATION_CONFLICT`. An unknown record yields `OPERATION_NOT_FOUND`.
 
 ---
 
@@ -500,4 +527,10 @@ PYTHONPATH=sdk/python python3 -m unittest discover -s sdk/python/tests -v
 
 # Verify quickstart example offline schema export
 python3 sdk/python/examples/quickstart.py --print-schemas
+```
+
+For a live browser check, use Python 3.10+, Bun, Chrome and a prebuilt release daemon on a host with Unix sockets. This runs all three client paths against an isolated temporary profile and a loopback fixture.
+
+```sh
+python3 -B scripts/tests/test_browser_sdks.py --bin-dir target/release
 ```

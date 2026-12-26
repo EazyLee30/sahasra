@@ -1,4 +1,4 @@
-import type { ApiEnvelope, ErrorCode } from './types.ts';
+import type { ApiEnvelope, ErrorCode, ExecutionProgress } from './types.ts';
 
 /** Constructor options for {@link SahasraApiError}. */
 export interface SahasraApiErrorOptions {
@@ -8,6 +8,7 @@ export interface SahasraApiErrorOptions {
   retryable?: boolean;
   hint?: string | null;
   details?: unknown;
+  execution?: ExecutionProgress;
   requestId?: string | null;
   cause?: unknown;
 }
@@ -21,6 +22,7 @@ export class SahasraApiError extends Error {
   readonly code: ErrorCode | string;
   override readonly message: string;
   readonly details?: unknown;
+  readonly execution?: ExecutionProgress;
   readonly httpStatus: number;
   readonly requestId?: string;
   readonly hint?: string;
@@ -34,6 +36,9 @@ export class SahasraApiError extends Error {
     this.httpStatus = options.httpStatus;
     this.retryable = options.retryable ?? false;
 
+    if (options.execution !== undefined) {
+      this.execution = options.execution;
+    }
     if (options.details !== undefined) {
       this.details = options.details;
     }
@@ -101,6 +106,7 @@ export function apiErrorFromResponse(
   response: Response,
   envelope?: ApiEnvelope<unknown> | null,
   rawBody?: string,
+  allowRetry = true,
 ): SahasraApiError {
   const bodyError = envelope?.error ?? null;
   const requestId = extractRequestId(envelope, response.headers);
@@ -127,9 +133,10 @@ export function apiErrorFromResponse(
     code,
     message,
     httpStatus: response.status,
-    retryable,
+    retryable: allowRetry && retryable && (!bodyError?.execution || bodyError.execution.outcome === 'not_started'),
     hint: bodyError?.hint,
     details: bodyError?.details,
+    execution: bodyError?.execution,
     requestId,
   });
 }

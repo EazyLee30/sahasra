@@ -6,7 +6,7 @@
 
 pub mod uds_client;
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -16,6 +16,7 @@ use crate::uds_client::{EXPORT_TIMEOUT, UdsClient, UdsError, resolve_bearer_toke
 const DEFAULT_MAX_HANDS: u32 = 12;
 const DEFAULT_RAM_LIMIT_MB: u64 = 4096;
 const MAX_AUDIT_LIMIT: usize = 1000;
+const BROWSER_OPERATION_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Global RAM budget summary returned inside [`DaemonHealthDto`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -111,6 +112,8 @@ pub struct TakeoverAckDto {
 pub struct ResumeAckDto {
     pub daemon_connected: bool,
     pub hand_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
     pub previous_state: String,
     pub state: String,
     pub url: String,
@@ -394,7 +397,7 @@ fn list_hands_with_client(client: &UdsClient) -> Result<HandsListDto, String> {
         Ok(Value::Object(mut obj)) => {
             let hands = match obj.remove("hands") {
                 Some(Value::Array(items)) => items,
-                _ => Vec::new(),
+                _ => return Err("unexpected Hand list from GET /v1/hands".to_owned()),
             };
             Ok(HandsListDto {
                 daemon_connected: true,
@@ -402,11 +405,6 @@ fn list_hands_with_client(client: &UdsClient) -> Result<HandsListDto, String> {
                 error_message: None,
             })
         }
-        Ok(Value::Null) => Ok(HandsListDto {
-            daemon_connected: true,
-            hands: Vec::new(),
-            error_message: None,
-        }),
         Ok(_) => Err("unexpected non-array payload from GET /v1/hands".to_owned()),
         Err(err) if is_unreachable(&err) => Ok(HandsListDto {
             daemon_connected: false,
@@ -423,6 +421,7 @@ fn create_hand_with_client(
     enclave: Option<String>,
     url: Option<String>,
     engine_mode: Option<String>,
+    engine: Option<String>,
     interaction_mode: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
     let trimmed_name = name.trim();
@@ -452,6 +451,9 @@ fn create_hand_with_client(
             "engine_mode".to_owned(),
             Value::String(clean_engine.to_owned()),
         );
+    }
+    if let Some(driver) = engine.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        body.insert("engine".to_owned(), Value::String(driver.to_owned()));
     }
     if let Some(clean_interaction) = interaction_mode
         .as_deref()
@@ -505,6 +507,25 @@ fn delete_hand_with_client(
     }
 }
 
+fn get_hand_with_client(client: &UdsClient, hand_id: &str) -> Result<BridgeResponseDto, String> {
+    let hand_id = validate_hand_id(hand_id)?;
+    map_bridge_result(client.get_json::<Value>(&format!("/v1/hands/{hand_id}")))
+}
+
+fn hand_page_operation(
+    client: &UdsClient,
+    hand_id: &str,
+    operation: &str,
+    payload: Value,
+) -> Result<BridgeResponseDto, String> {
+    let hand_id = validate_hand_id(hand_id)?;
+    if !payload.is_object() {
+        return Err("Hand page payload must be a JSON object".to_owned());
+    }
+    let path = format!("/v1/hands/{hand_id}/{operation}");
+    map_bridge_result(client.post_json::<Value, Value>(&path, &payload))
+}
+
 fn takeover_hand_with_client(
     client: &UdsClient,
     hand_id: String,
@@ -527,15 +548,15 @@ fn takeover_hand_with_client(
             pause_reason: value_as_nonempty_str(raw.get("pause_reason"))
                 .unwrap_or_else(|| "Takeover".to_owned()),
             takeover_token: value_as_nonempty_str(raw.get("takeover_token"))
-                .unwrap_or_else(|| format!("tk_uds_{valid_id}")),
+                .ok_or_else(|| "daemon response is missing the takeover token".to_owned())?,
             agent_queue_frozen: raw
                 .get("agent_queue_frozen")
                 .and_then(Value::as_bool)
-                .unwrap_or(true),
+                .unwrap_or(false),
             zero_restart: raw
                 .get("zero_restart")
                 .and_then(Value::as_bool)
-                .unwrap_or(true),
+                .unwrap_or(false),
             error_message: None,
         }),
         Err(err) if is_unreachable(&err) => Ok(TakeoverAckDto {
@@ -576,6 +597,7 @@ fn resume_hand_with_client(
         Ok(raw) => Ok(ResumeAckDto {
             daemon_connected: true,
             hand_id: value_as_nonempty_str(raw.get("hand_id")).unwrap_or(valid_id),
+            engine: value_as_nonempty_str(raw.get("engine")),
             previous_state: value_as_nonempty_str(raw.get("previous_state"))
                 .unwrap_or_else(|| "Paused".to_owned()),
             state: value_as_nonempty_str(raw.get("state")).unwrap_or_else(|| "Running".to_owned()),
@@ -591,6 +613,7 @@ fn resume_hand_with_client(
         Err(err) if is_unreachable(&err) => Ok(ResumeAckDto {
             daemon_connected: false,
             hand_id: valid_id,
+            engine: None,
             previous_state: "Paused".to_owned(),
             state: "Running".to_owned(),
             url: "about:blank".to_owned(),
@@ -1666,67 +1689,104 @@ fn list_hands() -> Result<HandsListDto, String> {
     list_hands_with_client(&UdsClient::from_env())
 }
 
+async fn browser_operation<T: Send + 'static>(
+    operation: impl FnOnce(UdsClient) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        operation(UdsClient::from_env().with_timeout_duration(BROWSER_OPERATION_TIMEOUT))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
 #[tauri::command]
-fn create_hand(
+async fn create_hand(
     name: String,
     enclave: Option<String>,
     url: Option<String>,
     engine_mode: Option<String>,
+    engine: Option<String>,
     interaction_mode: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
-    create_hand_with_client(
-        &UdsClient::from_env(),
-        name,
-        enclave,
-        url,
-        engine_mode,
-        interaction_mode,
-    )
+    browser_operation(move |client| {
+        create_hand_with_client(
+            &client,
+            name,
+            enclave,
+            url,
+            engine_mode,
+            engine,
+            interaction_mode,
+        )
+    })
+    .await
 }
 
 #[tauri::command]
-fn delete_hand(hand_id: String) -> Result<BridgeResponseDto, String> {
-    delete_hand_with_client(&UdsClient::from_env(), hand_id)
+async fn delete_hand(hand_id: String) -> Result<BridgeResponseDto, String> {
+    browser_operation(move |client| delete_hand_with_client(&client, hand_id)).await
 }
 
 #[tauri::command]
-fn takeover_hand(hand_id: String, reason: Option<String>) -> Result<TakeoverAckDto, String> {
-    takeover_hand_with_client(&UdsClient::from_env(), hand_id, reason)
+fn get_hand(hand_id: String) -> Result<BridgeResponseDto, String> {
+    get_hand_with_client(&UdsClient::from_env(), &hand_id)
 }
 
 #[tauri::command]
-fn resume_hand(
+async fn navigate_hand(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
+    browser_operation(move |client| hand_page_operation(&client, &hand_id, "navigate", payload))
+        .await
+}
+
+#[tauri::command]
+async fn snapshot_hand(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
+    browser_operation(move |client| hand_page_operation(&client, &hand_id, "snapshot", payload))
+        .await
+}
+
+#[tauri::command]
+async fn takeover_hand(hand_id: String, reason: Option<String>) -> Result<TakeoverAckDto, String> {
+    browser_operation(move |client| takeover_hand_with_client(&client, hand_id, reason)).await
+}
+
+#[tauri::command]
+async fn resume_hand(
     hand_id: String,
     human_note: Option<String>,
     snapshot: Option<bool>,
 ) -> Result<ResumeAckDto, String> {
-    resume_hand_with_client(&UdsClient::from_env(), hand_id, human_note, snapshot)
+    browser_operation(move |client| resume_hand_with_client(&client, hand_id, human_note, snapshot))
+        .await
 }
 
 #[tauri::command]
-fn send_hand_input(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
-    send_hand_input_with_client(&UdsClient::from_env(), hand_id, payload)
+async fn send_hand_input(hand_id: String, payload: Value) -> Result<BridgeResponseDto, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        send_hand_input_with_client(&UdsClient::from_env(), hand_id, payload)
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
-fn hibernate_hand(hand_id: String, reason: Option<String>) -> Result<BridgeResponseDto, String> {
-    hibernate_hand_with_client(&UdsClient::from_env(), hand_id, reason)
+async fn hibernate_hand(
+    hand_id: String,
+    reason: Option<String>,
+) -> Result<BridgeResponseDto, String> {
+    browser_operation(move |client| hibernate_hand_with_client(&client, hand_id, reason)).await
 }
 
 #[tauri::command]
-fn migrate_hand(
+async fn migrate_hand(
     hand_id: String,
     target_mode: String,
     target_engine: Option<String>,
     reason: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
-    migrate_hand_with_client(
-        &UdsClient::from_env(),
-        hand_id,
-        target_mode,
-        target_engine,
-        reason,
-    )
+    browser_operation(move |client| {
+        migrate_hand_with_client(&client, hand_id, target_mode, target_engine, reason)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -2031,18 +2091,22 @@ fn get_hand_network_logs(
 }
 
 #[tauri::command]
-fn capture_hand_screenshot(
+async fn capture_hand_screenshot(
     endpoint: Option<String>,
     hand_id: String,
     payload: Option<Value>,
     bearer_token: Option<String>,
 ) -> Result<BridgeResponseDto, String> {
-    capture_hand_screenshot_with_client(
-        &uds_client_for_endpoint_and_token(endpoint, bearer_token)
-            .with_timeout_duration(EXPORT_TIMEOUT),
-        hand_id,
-        payload,
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        capture_hand_screenshot_with_client(
+            &uds_client_for_endpoint_and_token(endpoint, bearer_token)
+                .with_timeout_duration(EXPORT_TIMEOUT),
+            hand_id,
+            payload,
+        )
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 #[tauri::command]
@@ -2066,7 +2130,10 @@ pub fn run() {
         daemon_health,
         list_hands,
         create_hand,
+        get_hand,
         delete_hand,
+        navigate_hand,
+        snapshot_hand,
         takeover_hand,
         resume_hand,
         send_hand_input,
@@ -2295,7 +2362,8 @@ mod tests {
             "worker-1".to_owned(),
             Some("research".to_owned()),
             Some("https://example.com".to_owned()),
-            Some("full".to_owned()),
+            Some("eco".to_owned()),
+            Some("native_http_eco".to_owned()),
             Some("observe".to_owned()),
         )
         .unwrap();
@@ -2305,7 +2373,8 @@ mod tests {
         assert_eq!(parsed_body["name"], "worker-1");
         assert_eq!(parsed_body["enclave"], "research");
         assert_eq!(parsed_body["url"], "https://example.com");
-        assert_eq!(parsed_body["engine_mode"], "full");
+        assert_eq!(parsed_body["engine_mode"], "eco");
+        assert_eq!(parsed_body["engine"], "native_http_eco");
         assert_eq!(parsed_body["interaction_mode"], "observe");
         assert!(res.daemon_connected);
         assert!(res.ok);
@@ -2388,6 +2457,58 @@ mod tests {
         assert!(res.daemon_connected);
         assert_eq!(res.snapshot_rev, 14);
         assert_eq!(res.human_note.as_deref(), Some("2FA done"));
+    }
+
+    #[test]
+    fn browser_page_operations_forward_paths_payloads_and_errors() {
+        let socket = TestSocket::new("gethand");
+        let server = serve_once(
+            &socket,
+            "200 OK",
+            r#"{"ok":true,"data":{"hand_id":"h7","state":"running","pid":7},"error":null}"#,
+        );
+        let response = get_hand_with_client(&socket.client(), "h7").unwrap();
+        assert_eq!(server.join().unwrap().0, "GET /v1/hands/h7 HTTP/1.1");
+        assert_eq!(response.data.unwrap()["pid"], 7);
+
+        let socket = TestSocket::new("nav");
+        let server = serve_once(
+            &socket,
+            "200 OK",
+            r#"{"ok":true,"data":{"url":"about:blank","title":"","snapshot_rev":1}}"#,
+        );
+        let payload = json!({"action": "reload"});
+        let response =
+            hand_page_operation(&socket.client(), "h7", "navigate", payload.clone()).unwrap();
+        let (line, body) = server.join().unwrap();
+        assert_eq!(line, "POST /v1/hands/h7/navigate HTTP/1.1");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), payload);
+        assert_eq!(response.data.unwrap()["url"], "about:blank");
+
+        let socket = TestSocket::new("axs");
+        let server = serve_once(
+            &socket,
+            "403 Forbidden",
+            r#"{"ok":false,"data":null,"error":{"code":"POLICY_DENIED","message":"cannot inspect Hand","retryable":false}}"#,
+        );
+        let error =
+            hand_page_operation(&socket.client(), "h7", "snapshot", json!({"mode": "full"}))
+                .unwrap_err();
+        assert_eq!(
+            server.join().unwrap().0,
+            "POST /v1/hands/h7/snapshot HTTP/1.1"
+        );
+        assert!(error.contains("HTTP 403"));
+        assert!(error.contains("cannot inspect Hand"));
+
+        let missing = TestSocket::new("pageoff").client();
+        assert!(
+            !get_hand_with_client(&missing, "h7")
+                .unwrap()
+                .daemon_connected
+        );
+        assert!(hand_page_operation(&missing, "../h7", "snapshot", json!({})).is_err());
+        assert!(hand_page_operation(&missing, "h7", "snapshot", Value::Null).is_err());
     }
 
     #[test]
@@ -5365,12 +5486,12 @@ mod wave_e_tests {
             "200 OK",
             r#"{"ok":true,"data":{"hand_id":"h7","format":"png","mime_type":"image/png","width":1280,"height":720,"byte_len":10,"data_b64":"c2NyZWVuc2hvdA=="},"error":null}"#,
         );
-        let shot_res = capture_hand_screenshot(
+        let shot_res = tauri::async_runtime::block_on(capture_hand_screenshot(
             Some(c_shot.socket_path_display()),
             "h7".to_owned(),
             Some(shot_payload.clone()),
             Some("shs_wave_m_shot".to_owned()),
-        )
+        ))
         .unwrap();
         let captured = h_shot.join().unwrap();
         assert_eq!(captured.req_line, "POST /v1/hands/h7/screenshot HTTP/1.1");

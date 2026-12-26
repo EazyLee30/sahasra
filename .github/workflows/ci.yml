@@ -49,6 +49,42 @@ jobs:
         run: cargo check --workspace --all-targets
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Browser network detail localhost fixture
+        env:
+          SAHASRA_E2E_CHROME_REQUIRED: "1"
+          SAHASRA_CHROMIUM_NO_SANDBOX: "1"
+        run: cargo test -p sahasrad --test browser_network_detail -- --nocapture
+      - name: Chromium tab and pooled-context regression
+        run: SAHASRA_E2E_CHROME_REQUIRED=1 cargo test -p sahasrad --lib real_chromium_tab_management -- --nocapture
+      - name: Controlled browser downloads with real Chrome
+        env:
+          SAHASRA_DOWNLOAD_TEST_CLI: ${{ github.workspace }}/target/debug/sahasra
+        run: |
+          cargo build -p sahasra-cli -p sahasrad
+          cargo test -p sahasrad --test browser_downloads_chromium -- --ignored --nocapture
+          python3 crates/sahasrad/tests/browser_downloads_https.py target/debug/sahasra target/debug/sahasrad
+      - name: Check shared memory, authenticated probes and concurrent restore budgets
+        run: |
+          python3 scripts/tests/test_pooled_usage.py --bin-dir target/debug
+          python3 scripts/tests/test_pooled_usage.py --bin-dir target/debug --wake-race
+      - name: Verify journal recovery under disconnect, shutdown and process loss
+        env:
+          SAHASRA_E2E_CHROME_REQUIRED: "1"
+        run: cargo test -p sahasrad --test browser_operation_recovery -- --ignored --test-threads=1
+      - uses: oven-sh/setup-bun@v2
+      - name: Install pinned React fixture dependencies
+        working-directory: apps/sahasra-desk
+        run: bun install --frozen-lockfile
+      - name: Verify browser action outcomes with the local build
+        env:
+          SAHASRA_BIN: ${{ github.workspace }}/target/debug/sahasra
+          SAHASRAD_BIN: ${{ github.workspace }}/target/debug/sahasrad
+        run: |
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --require-pass
+          bun run benchmarks/head-to-head/outcomes.ts --sahasra-only --targeting --require-pass
+          TRIALS=1 bun run benchmarks/head-to-head/browser-p0.ts
+          bun run benchmarks/head-to-head/browser-scheduling.ts
+          SAHASRA_CHROMIUM_NO_SANDBOX=1 python3 -B scripts/tests/test_browser_sdks.py --bin-dir target/debug
       - name: Unit & integration tests
         run: cargo test --workspace
       - name: W2 Benchmark Gate (AXTree Compression & Delta Diff)
@@ -119,13 +155,13 @@ jobs:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
       - name: TypeScript SDK & Benchmark Gate unit tests
-        run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests/benchmarks.test.ts
+        run: bun test sdk/typescript/tests/client.test.ts benchmarks/tests benchmarks/head-to-head/browser-concurrency/metrics.test.ts
       - name: Python SDK unit tests
         run: |
           python3 -m compileall sdk/python/sahasra_sdk sdk/python/tests
           python3 -m unittest discover -s sdk/python/tests -v
       - name: Benchmark Gate harness smoke run (BG-01..BG-08)
-        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 2
+        run: bun run benchmarks/runner.ts --mode harness --gate all --warmup 1 --rounds 21
       - name: MCP launcher (sahasra-mcp) tests
         run: node --test packages/sahasra-mcp/test/launcher.test.mjs
       - name: Packaging & release scripts verification

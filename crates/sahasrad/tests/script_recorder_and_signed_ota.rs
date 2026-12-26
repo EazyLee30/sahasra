@@ -473,6 +473,7 @@ async fn live_http_tcp_record_save_vault_cookies_and_zero_browser_replay() {
                 enclave: "default".to_owned(),
                 url: Some(format!("http://{shop_addr}/")),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),
@@ -902,6 +903,7 @@ async fn real_chrome_cdp_script_recorder_and_zero_browser_millisecond_replay_e2e
                 enclave: "default".to_owned(),
                 url: Some(format!("http://{shop_addr}/")),
                 engine_mode: EngineMode::Full,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),

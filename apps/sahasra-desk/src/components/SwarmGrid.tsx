@@ -1,4 +1,11 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import {
+  GRID_PREVIEW_LIMIT,
+  GridPreview,
+  previewSlots,
+  useVisibleWindow,
+  type PreviewSubscription,
+} from './GridPreview';
 import type {
   CursorColorToken,
   Edition,
@@ -11,6 +18,9 @@ import { editionRank } from '../data/demo-fixtures';
 export type HandFilter = 'all' | 'takeover' | 'running' | 'hibernated';
 
 export interface SwarmGridProps {
+  demo: boolean;
+  subscribePreview?: PreviewSubscription;
+  previewsPaused?: boolean;
   hands: HandSummary[];
   visibleHands: HandSummary[];
   gridLayout: GridLayout;
@@ -24,6 +34,9 @@ export interface SwarmGridProps {
   multiCursorOpen: boolean;
   multiCursorGroup: MultiCursorGroupDto;
   multiCursorBar?: ReactNode;
+  onNewHand: () => void;
+  onInspectHand: (handId: string) => void;
+  onRefresh?: () => void;
   onFilterChange: (filter: HandFilter) => void;
   onPageChange: (page: number) => void;
   onSelectHand: (handId: string) => void;
@@ -34,7 +47,6 @@ export interface SwarmGridProps {
   onMigrateHand: (handId: string, targetMode: 'eco' | 'full') => void;
   onTogglePauseAll: () => void;
   onToggleMultiCursor: () => void;
-  onOpenSwarmLauncher: () => void;
   onOpenCommercialDrawer: () => void;
 }
 
@@ -45,7 +57,7 @@ function formatHostPath(url: string): string {
   try {
     const parsed = new URL(url);
     const path = parsed.pathname === '/' ? '' : parsed.pathname;
-    return `${parsed.host}${path}`;
+    return parsed.host ? `${parsed.host}${path}` : url;
   } catch {
     return url;
   }
@@ -132,6 +144,9 @@ function VirtualCursor({
 }
 
 export function SwarmGrid({
+  demo,
+  subscribePreview,
+  previewsPaused = false,
   hands,
   visibleHands,
   gridLayout,
@@ -145,6 +160,9 @@ export function SwarmGrid({
   multiCursorOpen,
   multiCursorGroup,
   multiCursorBar,
+  onNewHand,
+  onInspectHand,
+  onRefresh,
   onFilterChange,
   onPageChange,
   onSelectHand,
@@ -155,9 +173,12 @@ export function SwarmGrid({
   onMigrateHand,
   onTogglePauseAll,
   onToggleMultiCursor,
-  onOpenSwarmLauncher,
   onOpenCommercialDrawer,
 }: SwarmGridProps) {
+  const [previewsEnabled, setPreviewsEnabled] = useState(false);
+  const windowVisible = useVisibleWindow();
+  const slots = previewSlots(visibleHands);
+  const showPreviews = !demo && previewsEnabled && windowVisible && !previewsPaused;
   const takeoverTotal = hands.filter(
     (h) => h.state === 'Paused' && (h.pause_reason === 'Takeover' || h.pause_reason === 'Approval')
   ).length;
@@ -210,6 +231,27 @@ export function SwarmGrid({
         </div>
 
         <div className="toolbar-right">
+          {!demo && subscribePreview && (
+            <button
+              type="button"
+              className={`btn${previewsEnabled ? ' btn--jade' : ''}`}
+              aria-pressed={previewsEnabled}
+              disabled={!previewsEnabled && slots.size === 0}
+              onClick={() => setPreviewsEnabled(on => !on)}
+              title={`Show up to ${GRID_PREVIEW_LIMIT} running Chromium sessions on this page`}
+            >
+              Live previews{previewsEnabled ? (showPreviews ? ` · ${slots.size}` : ' · Paused') : ''}
+            </button>
+          )}
+          <button type="button" className="btn btn--jade" disabled={busyHandId !== null} onClick={onNewHand}>
+            + New Hand
+          </button>
+          {onRefresh && (
+            <button type="button" className="btn" disabled={busyHandId !== null} onClick={onRefresh}>
+              Refresh Hands
+            </button>
+          )}
+          {demo && (
           <button
             type="button"
             className={`tier-preview-chip ${
@@ -230,6 +272,7 @@ export function SwarmGrid({
               </span>
             )}
           </button>
+          )}
 
           <button
             type="button"
@@ -267,13 +310,13 @@ export function SwarmGrid({
             </div>
           )}
 
-          <button
+          {demo && <button
             type="button"
             className={`btn ${allPaused ? 'btn--jade' : 'btn--danger'}`}
             onClick={onTogglePauseAll}
           >
             {allPaused ? 'Resume All' : 'Pause All'}
-          </button>
+          </button>}
         </div>
       </section>
 
@@ -281,12 +324,8 @@ export function SwarmGrid({
 
       {visibleHands.length === 0 ? (
         <div className="empty-grid-state">
-          <h3 className="empty-grid-title">No Hands match the current filter</h3>
-          <p className="empty-grid-desc">
-            Switch back to All Hands, launch a parallel Swarm Run, or create a Hand via{' '}
-            <code>sahasra hand create --name research</code>.
-          </p>
-          <div className="card-actions">
+          <h3 className="empty-grid-title">{hands.length ? 'No Hands match this filter' : 'No Hands yet'}</h3>
+          {hands.length ? (
             <button
               type="button"
               className="btn btn--gold"
@@ -294,14 +333,7 @@ export function SwarmGrid({
             >
               Show All Hands
             </button>
-            <button
-              type="button"
-              className="btn btn--jade"
-              onClick={onOpenSwarmLauncher}
-            >
-              + Launch Swarm Run
-            </button>
-          </div>
+          ) : <p className="empty-grid-desc">Create a browser Hand to open a page.</p>}
         </div>
       ) : (
         <section
@@ -315,6 +347,7 @@ export function SwarmGrid({
               (hand.pause_reason === 'Takeover' || hand.pause_reason === 'Approval');
             const isHibernated = hand.state === 'Hibernated';
             const isCli = hand.engine_mode === 'cli';
+            const canTakeover = hand.kind === 'browser' && (hand.state === 'Running' || isTakeover);
             const isSelected = selectedHandId === hand.hand_id;
             const isSyncLeader =
               showSyncMarkers && multiCursorGroup.leader_hand_id === hand.hand_id;
@@ -365,15 +398,26 @@ export function SwarmGrid({
                     {formatHostPath(hand.url)}
                   </span>
                   <span className="hand-meta-right">
-                    <span className={`policy-badge policy-badge--${hand.policy}`}>
-                      {hand.enclave} · {policyShortLabel(hand.policy)}
+                    <span className="policy-badge">
+                      {hand.enclave}{demo ? ` · ${policyShortLabel(hand.policy)}` : ''}
                     </span>
                     <span>{isHibernated ? '0 MB' : `${hand.rss_mb} MB`}</span>
                   </span>
                 </div>
 
                 <div className="hand-viewport">
-                  {isCli ? (
+                  {showPreviews && subscribePreview && slots.get(hand.hand_id) === index ? (
+                    <GridPreview
+                      key={JSON.stringify([hand.uuid, hand.enclave, hand.chromium_pid, hand.url])}
+                      hand={hand}
+                      subscribe={subscribePreview}
+                    />
+                  ) : !demo ? (
+                    <div className="hand-live-summary">
+                      <strong>{hand.title}</strong>
+                      <span>{hand.state}{hand.chromium_pid ? ` · PID ${hand.chromium_pid}` : ''}</span>
+                    </div>
+                  ) : isCli ? (
                     <div className="cli-viewport">
                       {(hand.cli_command ?? [
                         '$ sahasra exec',
@@ -439,18 +483,22 @@ export function SwarmGrid({
                 <div className="hand-card-footer">
                   <span className={`action-chip action-chip--${actionChipTone(hand)}`}>
                     {isTakeover
-                      ? 'Esc to hand back'
+                      ? 'Agent paused'
                       : hand.last_action ?? `rev #${hand.snapshot_rev}`}
                   </span>
 
                   <div className="card-actions">
-                    {!isHibernated && !isCli && hand.state !== 'Closed' && (
+                    <button type="button" className="btn btn--xs" disabled={busyHandId !== null}
+                      onClick={(event) => { event.stopPropagation(); onInspectHand(hand.hand_id); }}>
+                      Inspect
+                    </button>
+                    {hand.state === 'Running' && !isCli && (
                       <>
                         {hand.engine_mode === 'full' || hand.engine_mode === 'eco' ? (
                           <button
                             type="button"
                             className="btn btn--xs card-quick-btn card-quick-btn--migrate"
-                            disabled={busyHandId === hand.hand_id}
+                            disabled={busyHandId !== null}
                             title={
                               hand.engine_mode === 'full'
                                 ? 'Migrate Hand to Eco engine (~68 MiB)'
@@ -470,14 +518,14 @@ export function SwarmGrid({
                         <button
                           type="button"
                           className="btn btn--xs card-quick-btn card-quick-btn--hib"
-                          disabled={busyHandId === hand.hand_id}
+                          disabled={busyHandId !== null}
                           title="Hibernate Hand to 0 MiB checkpoint"
                           onClick={(e) => {
                             e.stopPropagation();
                             onHibernateHand(hand.hand_id);
                           }}
                         >
-                          Hib
+                          Hibernate
                         </button>
                       </>
                     )}
@@ -485,6 +533,7 @@ export function SwarmGrid({
                       <button
                         type="button"
                         className="btn btn--jade btn--xs"
+                        disabled={busyHandId !== null}
                         onClick={(e) => {
                           e.stopPropagation();
                           onWakeHand(hand.hand_id);
@@ -497,6 +546,7 @@ export function SwarmGrid({
                         <button
                           type="button"
                           className="btn btn--gold btn--xs"
+                          disabled={busyHandId !== null}
                           onClick={(e) => {
                             e.stopPropagation();
                             onTakeover(hand.hand_id);
@@ -507,6 +557,7 @@ export function SwarmGrid({
                         <button
                           type="button"
                           className="btn btn--xs"
+                          disabled={busyHandId !== null}
                           onClick={(e) => {
                             e.stopPropagation();
                             onResume(hand.hand_id, '', true);
@@ -515,18 +566,19 @@ export function SwarmGrid({
                           Resume
                         </button>
                       </>
-                    ) : (
+                    ) : canTakeover ? (
                       <button
                         type="button"
                         className="btn btn--xs"
+                        disabled={busyHandId !== null}
                         onClick={(e) => {
                           e.stopPropagation();
                           onTakeover(hand.hand_id);
                         }}
                       >
-                        {isCli ? 'Inspect' : 'Takeover'}
+                        Takeover
                       </button>
-                    )}
+                    ) : null}
                   </div>
                 </div>
               </article>

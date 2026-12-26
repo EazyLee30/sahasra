@@ -112,6 +112,7 @@ export interface HandSummary {
   enclave: string;
   kind: HandKind;
   engine_mode: EngineMode;
+  engine?: BrowserEngineId;
   interaction_mode: InteractionMode;
   policy: EnclavePolicy;
   state: HandState;
@@ -278,6 +279,7 @@ export interface TakeoverResult {
 
 export interface ResumeResult {
   hand_id: string;
+  engine?: BrowserEngineId;
   previous_state: HandState;
   state: HandState;
   url: string;
@@ -404,7 +406,22 @@ export interface CreateHandRequestDto {
   enclave?: string;
   url?: string;
   engine_mode?: EngineMode;
+  engine?: BrowserEngineId;
   interaction_mode?: InteractionMode;
+}
+
+export type HandNavigationRequest =
+  | { action: 'goto'; url: string }
+  | { action: 'back' | 'forward' | 'reload' };
+
+export interface HandPageDetails {
+  url: string;
+  title: string;
+  snapshot_rev: number;
+}
+
+export interface HandSnapshot extends HandPageDetails {
+  text: string;
 }
 
 export interface HibernateResultDto {
@@ -551,7 +568,7 @@ export interface ScreencastWireFrameDto {
   timestamp_ms: number;
   fps_target: number;
   measured_fps: number;
-  source: 'ws' | 'demo';
+  source: 'ws' | 'screenshot' | 'demo';
   byte_length?: number;
   device_scale?: number;
 }
@@ -660,6 +677,7 @@ export interface RamGovernorEnforceResponseDto {
 
 export type BrowserEngineId =
   | 'chromium'
+  | 'native_http_eco'
   | 'obscura'
   | 'moli'
   | 'lightpanda'
@@ -1064,6 +1082,7 @@ export interface ScheduleTaskSummaryDto {
   clock_offset_ms: number | null;
   probe_rtt_ms: number | null;
   trigger_dispatch_latency_ms: number | null;
+  trigger_dispatch_latency_us?: number | null;
   checkout_url: string | null;
   order_id: string | null;
   persisted: boolean;

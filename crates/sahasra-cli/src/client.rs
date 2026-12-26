@@ -4,26 +4,36 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
 use hyper::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HOST, HeaderName, HeaderValue};
 use hyper::{Method, Request, StatusCode};
 use hyper_util::rt::TokioIo;
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, BrowserEngine, CloudNodeHealth,
     CloudNodeSpec, CommercialFeature, ConsoleLogResponse, ConsoleQuery, CreateHandRequest, Edition,
     EnclaveConfig, EnclavePolicyMode, EngineMode, ErrorCode, FleetPlacementDecision, FleetSnapshot,
     HandId, HandState, HandSummary, HealthResponse, InteractionMode, IsolationLevel,
-    LicenseStatusResponse, NetworkLogResponse, NetworkQuery, OverflowMode, PdfExportRequest,
-    PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest, ScreenshotResponse,
-    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    LicenseStatusResponse, NavigateRequest, NavigateResponse, NetworkLogResponse, NetworkQuery,
+    OverflowMode, PdfExportRequest, PdfExportResponse, RbacRole, RoutingMode, ScreenshotRequest,
+    ScreenshotResponse, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
+    TakeoverRequest,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::sync::{Notify, watch};
 
 use crate::error::CliError;
 
@@ -146,6 +156,8 @@ impl From<TakeoverWireResponse> for TakeoverHandResponse {
 pub struct ResumeHandResponse {
     pub hand_id: HandId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_state: Option<HandState>,
     pub state: HandState,
     pub interaction_mode: InteractionMode,
@@ -182,6 +194,7 @@ impl From<ResumeWireResponse> for ResumeHandResponse {
             ResumeWireResponse::Rich(resp) => *resp,
             ResumeWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.clone(),
+                engine: Some(hand.engine),
                 previous_state: None,
                 state: hand.state,
                 interaction_mode: hand.interaction_mode,
@@ -268,7 +281,13 @@ pub struct MigrateHandResponse {
     pub from_mode: Option<EngineMode>,
     pub to_mode: EngineMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_engine: Option<BrowserEngine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url_preserved: Option<bool>,
     #[serde(default)]
     pub migrated_cookies: usize,
     #[serde(default)]
@@ -291,12 +310,20 @@ enum MigrateWireResponse {
 impl From<MigrateWireResponse> for MigrateHandResponse {
     fn from(wire: MigrateWireResponse) -> Self {
         match wire {
-            MigrateWireResponse::Rich(resp) => *resp,
+            MigrateWireResponse::Rich(mut resp) => {
+                if let Some(engine) = resp.to_engine {
+                    resp.target_engine = Some(engine.as_str().to_owned());
+                }
+                *resp
+            }
             MigrateWireResponse::Summary(hand) => Self {
                 hand_id: hand.hand_id.as_str().to_owned(),
                 from_mode: None,
                 to_mode: hand.engine_mode,
+                from_engine: None,
+                to_engine: Some(hand.engine),
                 target_engine: Some(hand.engine.as_str().to_owned()),
+                url_preserved: None,
                 migrated_cookies: 0,
                 migrated_storage_keys: 0,
                 warnings: Vec::new(),
@@ -1080,6 +1107,8 @@ pub struct ScheduleTaskSummaryDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trigger_dispatch_latency_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_dispatch_latency_us: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order_id: Option<String>,
@@ -1727,12 +1756,43 @@ pub struct FleetPlanRequest {
     pub preferred_region: Option<String>,
 }
 
+/// A cold MCP call must validate all its arguments before even a read-only
+/// roster probe is sent. Only the first real HTTP request starts that probe.
+#[derive(Clone, Debug, Default)]
+enum HandBinding {
+    #[default]
+    ByIdOrName,
+    Exact,
+    Pending {
+        ready: Arc<Notify>,
+        verdict: watch::Receiver<Option<bool>>,
+    },
+}
+
+impl HandBinding {
+    async fn is_exact(&self) -> Result<bool, CliError> {
+        match self {
+            Self::ByIdOrName => Ok(false),
+            Self::Exact => Ok(true),
+            Self::Pending { ready, verdict } => {
+                ready.notify_one();
+                let mut rx = verdict.clone();
+                let decision = rx.wait_for(Option::is_some).await.map_err(|_| {
+                    CliError::Runtime("Hand resolution interrupted before dispatch".to_owned())
+                })?;
+                Ok(*decision == Some(true))
+            }
+        }
+    }
+}
+
 /// Async HTTP/1.1 client talking to `sahasrad` over a local Unix Domain Socket.
 #[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     client_name: Option<String>,
     caller_source: Option<String>,
+    hand_binding: HandBinding,
     bearer_token: Option<String>,
 }
 
@@ -1742,6 +1802,7 @@ impl fmt::Debug for DaemonClient {
             .field("socket_path", &self.socket_path)
             .field("client_name", &self.client_name)
             .field("caller_source", &self.caller_source)
+            .field("hand_binding", &self.hand_binding)
             .field(
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
@@ -1757,8 +1818,25 @@ impl DaemonClient {
             socket_path: socket_path.into(),
             client_name: None,
             caller_source: None,
+            hand_binding: HandBinding::ByIdOrName,
             bearer_token: None,
         }
+    }
+
+    /// A scheduled, already resolved ID may not fall back to a name when another
+    /// client closes it. An unpinned standalone request still accepts a name.
+    pub(crate) fn with_exact_hand(mut self) -> Self {
+        self.hand_binding = HandBinding::Exact;
+        self
+    }
+
+    pub(crate) fn with_pending_hand(
+        mut self,
+        ready: Arc<Notify>,
+        verdict: watch::Receiver<Option<bool>>,
+    ) -> Self {
+        self.hand_binding = HandBinding::Pending { ready, verdict };
+        self
     }
 
     /// Returns a cloned client tagged with an optional `X-Sahasra-Client` attribution label.
@@ -1828,6 +1906,12 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// Resolve current IDs with the usual visibility filter and no process
+    /// accounting. A full RSS scan can outlast the actions awaiting the roster.
+    pub(crate) async fn scheduling_roster(&self) -> Result<Vec<HandSummary>, CliError> {
+        self.get("/v1/hands?refresh_usage=false").await
+    }
+
     /// `POST /v1/hands`
     pub async fn create_hand(&self, req: &CreateHandRequest) -> Result<HandSummary, CliError> {
         self.post("/v1/hands", req).await
@@ -1840,12 +1924,41 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// `GET /v1/hands/{id}/tabs`
+    pub async fn list_tabs(&self, hand: &str) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.get(&path).await
+    }
+
+    /// `POST /v1/hands/{id}/tabs`
+    pub async fn change_tab(
+        &self,
+        hand: &str,
+        request: &sahasra_core::tabs::TabRequest,
+    ) -> Result<sahasra_core::tabs::HandTabs, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/tabs", encode_uri_component(valid_hand));
+        self.post(&path, request).await
+    }
+
     /// `DELETE /v1/hands/{id}`
     pub async fn delete_hand(&self, hand: &str) -> Result<HandSummary, CliError> {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}", encode_uri_component(valid_hand));
         self.request::<(), HandSummary>(Method::DELETE, &path, None)
             .await
+    }
+
+    /// `POST /v1/hands/{id}/navigate`
+    pub async fn navigate_hand(
+        &self,
+        hand: &str,
+        req: &NavigateRequest,
+    ) -> Result<NavigateResponse, CliError> {
+        let valid_hand = validate_hand_path_segment(hand)?;
+        let path = format!("/v1/hands/{}/navigate", encode_uri_component(valid_hand));
+        self.post(&path, req).await
     }
 
     /// `POST /v1/hands/{id}/snapshot`
@@ -1864,6 +1977,57 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}/act", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// An old daemon must reject this route rather than silently ignoring guards.
+    pub async fn execute_hand(
+        &self,
+        hand: &str,
+        req: &sahasra_core::ExecuteRequest,
+    ) -> Result<sahasra_core::ExecuteResponse, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        req.validate()?;
+        self.post(
+            &format!("/v1/hands/{}/execute", encode_uri_component(hand)),
+            req,
+        )
+        .await
+    }
+
+    /// Inspect a prior execution without issuing another browser command.
+    pub async fn operation_progress(
+        &self,
+        hand: &str,
+        operation: &str,
+    ) -> Result<sahasra_core::ExecutionProgress, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        sahasra_core::validate_operation_id(operation)?;
+        self.get(&format!(
+            "/v1/hands/{}/operations/{operation}",
+            encode_uri_component(hand)
+        ))
+        .await
+    }
+
+    /// `GET /v1/hands/{id}/dialog`
+    pub async fn browser_dialog(&self, hand: &str) -> Result<BrowserDialogStatus, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.get(&format!("/v1/hands/{}/dialog", encode_uri_component(hand)))
+            .await
+    }
+
+    /// `POST /v1/hands/{id}/dialog`
+    pub async fn resolve_browser_dialog(
+        &self,
+        hand: &str,
+        req: &ResolveBrowserDialog,
+    ) -> Result<BrowserDialogResolution, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        self.post(
+            &format!("/v1/hands/{}/dialog", encode_uri_component(hand)),
+            req,
+        )
+        .await
     }
 
     /// `POST /v1/hands/{id}/batch`
@@ -2334,6 +2498,24 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// `GET /v1/hands/{id}/network/detail`
+    pub async fn network_detail(
+        &self,
+        hand_id: &str,
+        query: &NetworkDetailQuery,
+    ) -> Result<NetworkDetailResponse, CliError> {
+        let hand_id = encode_uri_component(validate_hand_path_segment(hand_id)?);
+        query
+            .validate()
+            .map_err(|err| CliError::usage("INVALID_CONFIG", err.to_string(), None))?;
+        let request_id = encode_uri_component(&query.request_id);
+        let path = format!(
+            "/v1/hands/{hand_id}/network/detail?request_id={request_id}&include_body={}",
+            query.include_body
+        );
+        self.get(&path).await
+    }
+
     /// `POST /v1/hands/{id}/screenshot`
     pub async fn capture_screenshot(
         &self,
@@ -2343,6 +2525,39 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand_id)?;
         let path = format!("/v1/hands/{}/screenshot", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// Read the metadata for the Hand's retained downloads.
+    pub async fn browser_downloads(&self, hand: &str) -> Result<BrowserDownloadList, CliError> {
+        self.get(&downloads_path(hand)?).await
+    }
+
+    /// Read one download's status.
+    pub async fn browser_download_status(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownload, CliError> {
+        self.get(&download_path(hand, id)?).await
+    }
+
+    /// Retrieve the exact bytes of a completed download in a base64 envelope.
+    pub async fn browser_download_content(
+        &self,
+        hand: &str,
+        id: &str,
+    ) -> Result<BrowserDownloadContent, CliError> {
+        self.get(&format!("{}/content", download_path(hand, id)?))
+            .await
+    }
+
+    /// Enable or cancel a controlled download.
+    pub async fn control_browser_download(
+        &self,
+        hand: &str,
+        command: &BrowserDownloadCommand,
+    ) -> Result<BrowserDownload, CliError> {
+        self.post(&downloads_path(hand)?, command).await
     }
 
     /// `POST /v1/hands/{id}/pdf`
@@ -2389,6 +2604,9 @@ impl DaemonClient {
 
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
+        }
+        if self.hand_binding.is_exact().await? {
+            builder = builder.header("x-sahasra-exact-hand", "1");
         }
         if let Some(client_name) = &self.client_name
             && let Ok(val) = HeaderValue::from_str(client_name)
@@ -2588,6 +2806,7 @@ fn decode_envelope_response<Resp: DeserializeOwned>(
             format!("resource or endpoint not found (HTTP {status}): {trimmed}")
         };
         return Err(CliError::Server(ApiErrorBody {
+            execution: None,
             code: ErrorCode::HandNotFound,
             message,
             hint: None,
@@ -2774,6 +2993,27 @@ pub(crate) fn validate_hand_path_segment(hand_id: &str) -> Result<&str, CliError
     )
 }
 
+fn downloads_path(hand: &str) -> Result<String, CliError> {
+    Ok(format!(
+        "/v1/hands/{}/downloads",
+        encode_uri_component(validate_hand_path_segment(hand)?)
+    ))
+}
+
+fn download_path(hand: &str, id: &str) -> Result<String, CliError> {
+    let id = validate_path_segment(
+        id,
+        "download identifier",
+        None,
+        "Use the ID returned when enabling the download.",
+    )?;
+    Ok(format!(
+        "{}/{}",
+        downloads_path(hand)?,
+        encode_uri_component(id)
+    ))
+}
+
 /// Validates an RBAC token identifier used inside `/v1/rbac/tokens/{id}` URL path segments.
 ///
 /// Rejects empty identifiers, path separators (`/` and `\`), traversal segments (`.` and `..`),
@@ -2832,6 +3072,21 @@ mod tests {
         assert_eq!(rich.migrated_storage_keys, 5);
         assert_eq!(rich.warnings, vec!["webgl context dropped"]);
         assert!(rich.hand.is_none());
+
+        let live_wire: MigrateWireResponse = serde_json::from_value(serde_json::json!({
+            "hand_id": "h1",
+            "from_mode": "full",
+            "to_mode": "eco",
+            "from_engine": "chromium",
+            "to_engine": "native_http_eco",
+            "url_preserved": true,
+        }))
+        .unwrap();
+        let live = MigrateHandResponse::from(live_wire);
+        assert_eq!(live.from_engine, Some(BrowserEngine::Chromium));
+        assert_eq!(live.to_engine, Some(BrowserEngine::NativeHttpEco));
+        assert_eq!(live.target_engine.as_deref(), Some("native_http_eco"));
+        assert_eq!(live.url_preserved, Some(true));
 
         let now = Utc::now();
         let summary = HandSummary {
@@ -3065,7 +3320,7 @@ mod tests {
             entries: vec![
                 EngineMatrixEntry {
                     engine_id: "native_http_eco".to_owned(),
-                    engine: None,
+                    engine: Some(BrowserEngine::NativeHttpEco),
                     engine_mode: EngineMode::Eco,
                     available: true,
                     built_in: true,
@@ -3656,6 +3911,7 @@ mod tests {
         .unwrap();
         assert!(legacy_summary.execution_profile.is_none());
         assert!(legacy_summary.clock_offset_ms.is_none());
+        assert!(legacy_summary.trigger_dispatch_latency_us.is_none());
         assert!(legacy_summary.persisted.is_none());
 
         let turbo_summary = ScheduleTaskSummaryDto {
@@ -3676,6 +3932,7 @@ mod tests {
             clock_offset_ms: Some(-42),
             probe_rtt_ms: Some(18),
             trigger_dispatch_latency_ms: Some(9),
+            trigger_dispatch_latency_us: Some(9_321),
             checkout_url: Some("https://shop.example/checkout/ord-99".to_owned()),
             order_id: Some("ord-99".to_owned()),
             persisted: Some(true),

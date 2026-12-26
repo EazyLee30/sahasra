@@ -512,6 +512,7 @@ async fn python_script_hand_vault_cookie_bridge_handoff_and_captcha_halt() {
             enclave: "default".to_owned(),
             url: Some(format!("http://{addr}/py-checkout")),
             engine_mode: EngineMode::Eco,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         })
         .await
@@ -833,7 +834,13 @@ async fn script_pipeline_schedule_runs_zero_browser_until_handoff() {
         waiting.checkout_url.as_deref(),
         Some(format!("http://{addr}/pay?id=ORD-SCH-42").as_str())
     );
-    assert!(waiting.trigger_dispatch_latency_ms.is_some());
+    let dispatch_us = waiting
+        .trigger_dispatch_latency_us
+        .expect("script execution measured in microseconds");
+    assert_eq!(
+        waiting.trigger_dispatch_latency_ms,
+        Some(dispatch_us / 1000)
+    );
     assert!(waiting.takeover_token.is_some());
 
     let hand_id = waiting.hand_id.expect("handoff Hand materialized");
@@ -1001,6 +1008,7 @@ async fn hot_upgrade_checkpoint_recovery_auto_ota_policy_and_script_hot_reload()
                 enclave: "default".to_owned(),
                 url: Some("http://127.0.0.1/live-session".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .unwrap(),

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, BrowserEngine, ConsoleLogResponse, ConsoleQuery,
     EnclaveConfig, EngineMode, HandId, InteractionMode, MigrationPolicy, NetworkLogResponse,
@@ -20,8 +21,8 @@ use tracing::debug;
 
 use crate::axtree::{
     BoundingBox, RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine,
-    canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree,
-    parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
+    SnapshotSequence, canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes,
+    parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
 };
 use crate::cdp::{
     CdpClient, ChromiumCdpDriver, MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, SELECT_OPTION_JS,
@@ -32,7 +33,7 @@ use crate::cdp::{
 };
 use crate::driver::{
     BrowserDriver, DriverCapabilities, KeyInputEvent, MouseButton, NavigationResult,
-    PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
+    NetworkBodyAccess, PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 
 /// Canonical headless launch flags for Lite Profile Chromium (`R-11` resilient Eco fallback).
@@ -335,6 +336,15 @@ impl BrowserDriver for LiteChromiumDriver {
     }
 
     async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
+        if req
+            .actions
+            .iter()
+            .any(|action| matches!(action, ActKind::Drag { .. }))
+        {
+            return Err(SahasraError::ProtocolError(
+                "drag is not supported by the Lite Chromium Eco engine".to_owned(),
+            ));
+        }
         self.inner.act(hand_id, req).await
     }
 
@@ -391,6 +401,15 @@ impl BrowserDriver for LiteChromiumDriver {
         query: &NetworkQuery,
     ) -> SahasraResult<NetworkLogResponse> {
         self.inner.network_logs(hand_id, query).await
+    }
+
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.inner.network_detail(hand_id, query, access).await
     }
 
     async fn capture_pdf(
@@ -480,6 +499,19 @@ impl fmt::Debug for EcoCdpDriver {
 }
 
 impl EcoCdpDriver {
+    /// Capture the counters before hibernating or migrating this Hand.
+    pub async fn snapshot_sequence(&self, hand: &HandId) -> SnapshotSequence {
+        self.snapshots.lock().await.sequence(hand)
+    }
+
+    /// Initialize a fresh replacement driver before exposing it to any callers.
+    pub async fn continue_snapshot_sequence(&self, hand: &HandId, sequence: SnapshotSequence) {
+        self.snapshots
+            .lock()
+            .await
+            .continue_sequence(hand, sequence);
+    }
+
     /// Connects to a CDP WebSocket URL with `capabilities` and enables core domains best-effort.
     pub async fn connect(
         ws_url: impl Into<String>,
@@ -899,11 +931,18 @@ impl EcoCdpDriver {
 
         match matches.as_slice() {
             [healed_id] => {
-                self.snapshots
+                if self
+                    .snapshots
                     .lock()
                     .await
-                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id);
-                Ok(*healed_id)
+                    .update_handle_backend_dom_node_id(hand_id, &resolved.handle, *healed_id)
+                {
+                    Ok(*healed_id)
+                } else {
+                    Err(SahasraError::TargetNotActionable(format!(
+                        "{STALE_ELEMENT_REF_CODE}: handle expired or replacement belongs to another active handle"
+                    )))
+                }
             }
             [] => Err(SahasraError::ProtocolError(format!(
                 "{STALE_ELEMENT_REF_CODE}: handle `{}` (role=`{}`, name=`{}`) is detached and no live matching element was found",
@@ -1073,9 +1112,14 @@ impl EcoCdpDriver {
         }
     }
 
-    async fn wait_for_selector(&self, selector: &str, timeout_ms: u64) -> SahasraResult<()> {
+    async fn wait_for_selector(
+        &self,
+        selector: &str,
+        state: sahasra_core::SelectorState,
+        timeout_ms: u64,
+    ) -> SahasraResult<()> {
         let encoded_sel = serialize_js_literal(&selector, "wait selector")?;
-        let expr = format!("Boolean(document.querySelector({encoded_sel}))");
+        let expr = crate::cdp::selector_wait_expression(&encoded_sel, state);
         let timeout =
             Duration::from_millis(timeout_ms.clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS));
         let deadline = tokio::time::Instant::now() + timeout;
@@ -1093,7 +1137,7 @@ impl EcoCdpDriver {
             let now = tokio::time::Instant::now();
             if now >= deadline {
                 return Err(SahasraError::ProtocolError(format!(
-                    "WaitForSelector timed out after {}ms waiting for selector `{selector}`",
+                    "WaitForSelector timed out after {}ms waiting for selector `{selector}` to be {state:?}",
                     timeout.as_millis()
                 )));
             }
@@ -1118,6 +1162,28 @@ impl EcoCdpDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::PointerClick { .. }
+            | ActKind::FillDigits { .. }
+            | ActKind::WaitForValue { .. } => {
+                return Err(SahasraError::TargetNotActionable(
+                    "this action requires a Full Chromium Hand".to_owned(),
+                ));
+            }
+            ActKind::Drag { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "drag is not supported by the external Eco engine".to_owned(),
+                ));
+            }
+            ActKind::Fill { .. }
+            | ActKind::Clear { .. }
+            | ActKind::Check { .. }
+            | ActKind::Uncheck { .. }
+            | ActKind::Focus { .. }
+            | ActKind::DoubleClick { .. } => {
+                return Err(SahasraError::ProtocolError(
+                    "native form actions are not supported by the external Eco engine".to_owned(),
+                ));
+            }
             ActKind::Navigate { url } => {
                 self.navigate(url).await?;
             }
@@ -1176,9 +1242,11 @@ impl EcoCdpDriver {
             }
             ActKind::WaitForSelector {
                 selector,
+                state,
                 timeout_ms,
             } => {
-                self.wait_for_selector(selector, *timeout_ms).await?;
+                self.wait_for_selector(selector, *state, *timeout_ms)
+                    .await?;
             }
             ActKind::Upload { handle, files } => {
                 let canonical_paths = validate_and_canonicalize_upload_files(files)?;
@@ -1422,6 +1490,16 @@ impl BrowserDriver for EcoCdpDriver {
         self.inner.network_logs(hand_id, query).await
     }
 
+    async fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: &NetworkDetailQuery,
+        access: &dyn NetworkBodyAccess,
+    ) -> SahasraResult<NetworkDetailResponse> {
+        self.ensure_open()?;
+        self.inner.network_detail(hand_id, query, access).await
+    }
+
     async fn capture_pdf(
         &self,
         hand_id: &HandId,
@@ -1517,6 +1595,15 @@ macro_rules! impl_eco_driver_delegation {
                 query: &NetworkQuery,
             ) -> SahasraResult<NetworkLogResponse> {
                 self.0.network_logs(hand_id, query).await
+            }
+
+            async fn network_detail(
+                &self,
+                hand_id: &HandId,
+                query: &NetworkDetailQuery,
+                access: &dyn NetworkBodyAccess,
+            ) -> SahasraResult<NetworkDetailResponse> {
+                self.0.network_detail(hand_id, query, access).await
             }
 
             async fn capture_pdf(
@@ -1726,6 +1813,7 @@ impl AvailableEngines {
     #[allow(clippy::trivially_copy_pass_by_ref)]
     pub const fn supports(&self, engine: BrowserEngine) -> bool {
         match engine {
+            BrowserEngine::NativeHttpEco => self.native_http_eco(),
             BrowserEngine::Obscura => self.obscura,
             BrowserEngine::Moli => self.moli,
             BrowserEngine::Lightpanda => self.lightpanda_byob,
@@ -2150,6 +2238,8 @@ fn parse_dom_fallback_nodes(value: &Value) -> SahasraResult<Vec<RawAxNode>> {
             role,
             name,
             value: val,
+            states: crate::axtree::AxStates::default(),
+            table: crate::axtree::TableLayout::default(),
             focusable,
             hidden,
             ignored,
@@ -2295,6 +2385,9 @@ fn build_js_scroll_script(
 
 fn check_js_action_outcome(result: &Value, action: &str, target: &str) -> SahasraResult<()> {
     if result.get("ok").and_then(Value::as_bool) == Some(false) {
+        if let Some(reason) = result["blocked"].as_str() {
+            return Err(SahasraError::TargetNotActionable(reason.to_owned()));
+        }
         let reason = result
             .get("error")
             .and_then(Value::as_str)

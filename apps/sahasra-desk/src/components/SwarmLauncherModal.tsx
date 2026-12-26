@@ -89,19 +89,20 @@ export function SwarmLauncherModal({
   onClose,
   onLaunch,
 }: SwarmLauncherModalProps) {
+  const demo = connectionMode === 'demo-simulation';
   const maxConcurrency = Math.max(1, editionMaxSwarmConcurrency(edition));
   const nextTaskIdRef = useRef(4);
 
-  const [swarmName, setSwarmName] = useState('pricing-scan');
-  const [enclave, setEnclave] = useState<string>('research');
+  const [swarmName, setSwarmName] = useState(demo ? 'pricing-scan' : '');
+  const [enclave, setEnclave] = useState<string>(demo ? 'research' : 'default');
   const [concurrency, setConcurrency] = useState<number>(() => Math.min(4, maxConcurrency));
   const [engineMode, setEngineMode] = useState<'full' | 'eco'>('full');
   const [tasks, setTasks] = useState<SwarmTaskDraft[]>(() =>
-    PRICING_SCAN_PRESET.map((preset, index) => ({
+    demo ? PRICING_SCAN_PRESET.map((preset, index) => ({
       id: `task-${index + 1}`,
       url: preset.url,
       goal: preset.goal,
-    }))
+    })) : [{ id: 'task-1', url: '', goal: '' }]
   );
   const [launching, setLaunching] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -322,7 +323,7 @@ export function SwarmLauncherModal({
               </div>
             </div>
 
-            <div className="swarm-field-block">
+            {demo && <div className="swarm-field-block">
               <div className="swarm-field-top">
                 <span className="swarm-field-label">Browser Engine Mode</span>
                 <span className={`engine-badge engine-badge--${engineMode}`}>
@@ -358,7 +359,7 @@ export function SwarmLauncherModal({
                   ? 'MVP production engine: isolated full Chromium CDP contexts with AXTree snapshots and zero-restart human takeover.'
                   : 'Phase 5 preview: lightweight Eco engine is simulated in Control Deck preview; MVP live daemons run Full Chromium CDP.'}
               </p>
-            </div>
+            </div>}
 
             <div className="swarm-tasks-section">
               <div className="swarm-tasks-header">
@@ -528,9 +529,9 @@ export function SwarmLauncherModal({
                 <span className="swarm-stat-chip swarm-stat-chip--failed">
                   Failed {activeRun.failed}
                 </span>
-                <span className={`engine-badge engine-badge--${activeRun.engine_mode}`}>
+                {demo && <span className={`engine-badge engine-badge--${activeRun.engine_mode}`}>
                   {activeRun.engine_mode.toUpperCase()}
-                </span>
+                </span>}
                 <span className="policy-badge">
                   {activeRun.enclave} · ×{activeRun.concurrency}
                 </span>

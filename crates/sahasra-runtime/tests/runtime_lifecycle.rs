@@ -284,6 +284,7 @@ fn make_request(name: &str, enclave: &str, url: Option<&str>) -> CreateHandReque
         enclave: enclave.to_owned(),
         url: url.map(str::to_owned),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     }
 }
@@ -614,6 +615,7 @@ async fn eco_engine_denies_takeover_but_allows_approval_pause() -> TestResult {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             },
         )

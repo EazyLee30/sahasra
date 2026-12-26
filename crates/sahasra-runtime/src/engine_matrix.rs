@@ -23,7 +23,7 @@ use crate::discovery::{DiscoverySource, discover_chromium_with};
 use crate::eco_engine::{EcoDiscoveryEnv, discover_eco_binary_with};
 
 /// Canonical engine identifier for the built-in Rust native HTTP/API Eco engine.
-pub const NATIVE_HTTP_ECO_ENGINE_ID: &str = "native_http_eco";
+pub const NATIVE_HTTP_ECO_ENGINE_ID: &str = BrowserEngine::NativeHttpEco.as_str();
 
 /// Capability, provenance, and licensing metadata for a single execution engine.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -31,7 +31,7 @@ pub const NATIVE_HTTP_ECO_ENGINE_ID: &str = "native_http_eco";
 pub struct EngineMatrixEntry {
     /// Canonical stable identifier for this engine (e.g. `"native_http_eco"`, `"chromium"`).
     pub engine_id: String,
-    /// Strongly typed [`BrowserEngine`] when backed by a browser engine, or `None` for built-in HTTP Eco.
+    /// Strongly typed [`BrowserEngine`]. Older reports can omit the built-in engine identity.
     pub engine: Option<BrowserEngine>,
     /// Execution resource class (`EngineMode::Full` or `EngineMode::Eco`).
     pub engine_mode: EngineMode,
@@ -177,7 +177,7 @@ pub fn probe_engine_matrix(chromium_bin_config: Option<&str>) -> EngineMatrixRep
 fn native_http_eco_entry() -> EngineMatrixEntry {
     EngineMatrixEntry {
         engine_id: NATIVE_HTTP_ECO_ENGINE_ID.to_owned(),
-        engine: None,
+        engine: Some(BrowserEngine::NativeHttpEco),
         engine_mode: EngineMode::Eco,
         available: true,
         built_in: true,
@@ -187,7 +187,7 @@ fn native_http_eco_entry() -> EngineMatrixEntry {
         license: "Apache-2.0".to_owned(),
         supports_zero_restart_takeover: false,
         cold_start_class: "<5ms / ~2 MiB RSS".to_owned(),
-        notes: "Built-in Rust native HTTP/API Eco execution surface; always available with zero external browser dependencies.".to_owned(),
+        notes: "Built-in Rust HTTP/HTML engine without JavaScript or visual takeover. Supports process environment HTTP(S) proxies. Enclave-managed upstream proxies are unsupported.".to_owned(),
     }
 }
 
@@ -377,7 +377,7 @@ mod tests {
         let native = report
             .entry(NATIVE_HTTP_ECO_ENGINE_ID)
             .ok_or("missing native_http_eco entry")?;
-        assert_eq!(native.engine, None);
+        assert_eq!(native.engine, Some(BrowserEngine::NativeHttpEco));
         assert_eq!(native.engine_mode, EngineMode::Eco);
         assert!(native.available);
         assert!(native.built_in);

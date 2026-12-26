@@ -7,13 +7,18 @@
 //!
 //! # Process RSS Measurement
 //!
-//! On Unix platforms, `HandSummary.rss_mb` and `HealthResponse.total_rss_mb` measure the
-//! **full Chromium process-tree resident set size (RSS)** in MiB — summing the root browser
-//! process plus all descendant renderer, GPU, network, and utility subprocesses discovered
-//! via `ps -axo pid=,ppid=,rss=` and converting KiB to MiB with ceiling division
-//! (`total_kib.div_ceil(1024)`). If `ps` is unavailable or returns no entry for a tracked
-//! PID, sampling falls back to [`SysinfoMemorySampler`] (root process RSS in MiB). On
-//! non-Unix platforms, RSS is sampled directly via [`SysinfoMemorySampler`].
+//! Each live Hand gets its share of the host process tree. The list, health and RAM
+//! governor refresh whole hosts. Inspecting one Hand refreshes all of its siblings
+//! on that PID. Internal metadata lookups use the last recorded share.
+//! macOS uses physical footprint and Linux uses proportional set size where
+//! available, with process RSS and then the root process sampler as fallbacks.
+
+mod chromium_pool;
+mod execution;
+mod memory;
+mod tabs;
+#[cfg(all(test, unix))]
+mod tabs_tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -27,6 +32,13 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use futures_util::future::join_all;
+use sahasra_core::browser_dialogs::{
+    BrowserDialogResolution, BrowserDialogStatus, ResolveBrowserDialog,
+};
+use sahasra_core::downloads::{
+    BrowserDownload, BrowserDownloadCommand, BrowserDownloadContent, BrowserDownloadList,
+};
+use sahasra_core::network_detail::{NetworkDetailQuery, NetworkDetailResponse};
 use sahasra_core::{
     ActKind, ActRequest, ActResponse, AuditRecord, AuditSink, AuthContext, AuthProvider,
     BrowserEngine, CallerSource, CloudNodeSpec, CommercialFeature, ConsoleLogResponse,
@@ -36,9 +48,12 @@ use sahasra_core::{
     LocalOnlyOverflowScheduler, LocalUidAuthProvider, NetworkLogResponse, NetworkQuery,
     NoopAuditSink, OverflowMode, OverflowScheduler, OverflowTarget, PdfExportRequest,
     PdfExportResponse, PlacementRequest, PolicyAction, PolicyEnforcementHook, RbacPermission,
-    SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse, SnapshotRequest,
-    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
+    RoutingMode, SahasraError, SahasraResult, ScreenshotRequest, ScreenshotResponse,
+    SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest,
+    validate_enclave_name,
 };
+use sahasra_core::{ExecuteRequest, ExecuteResponse, ExecutionProgress};
+use sahasra_proto::axtree::SnapshotSequence;
 use sahasra_proto::{
     BrowserDriver, CdpClient, CdpEvent, ChromiumCdpDriver, CookieRecord,
     DEFAULT_LITE_BLOCKED_URL_PATTERNS, DriverCapabilities, EcoCdpDriver, KeyInputEvent,
@@ -46,10 +61,10 @@ use sahasra_proto::{
     PointerInputEvent, ScreencastConfig, ScreencastFrameData, StorageSnapshot,
 };
 use sahasra_runtime::{
-    ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, EngineMatrixReport,
-    EvictionCandidate, ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher,
-    RamGovernor, SysinfoMemorySampler, TokioProcessLauncher, discover_chromium,
-    discover_eco_binary, discover_eco_binary_with,
+    ApiResponseResult, BrowserLaunchSpec, DesktopActionResult, DiscoverySource, EngineMatrixReport,
+    ManagedBrowserProcess, McpToolCallResult, MemorySampler, ProcessLauncher, RamGovernor,
+    SysinfoMemorySampler, TokioProcessLauncher, discover_chromium, discover_eco_binary,
+    discover_eco_binary_with,
 };
 use sahasra_swarm::{SemanticAction, SwarmSchedulerConfig};
 use sahasra_vault::{GENESIS_PREV_HASH, SessionCheckpoint, SignedAuditEntry, sign_audit_entry};
@@ -60,10 +75,10 @@ use tokio::sync::{Mutex as TokioMutex, RwLock, broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::backend::{
-    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, MAX_WAIT_ACTION_MS,
-    MultiCursorGroupWithEnclaves, NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest,
-    ResumeResponse, SwarmRunStatusResponse, TakeoverResponse, collect_swarm_enclaves,
-    current_request_auth, enforce_policy_or_deny, filter_audit_records, validate_hand_name,
+    AuditQuery, BoxFuture, ControlPlaneBackend, HandListFilter, MultiCursorGroupWithEnclaves,
+    NavigateAction, NavigateRequest, NavigateResponse, ResumeRequest, ResumeResponse,
+    SwarmRunStatusResponse, TakeoverResponse, collect_swarm_enclaves, current_request_auth,
+    enforce_policy_or_deny, filter_audit_records, validate_act_actions, validate_hand_name,
 };
 use crate::integrations::{NetPolicyGuard, SwarmRunnerBridge, VaultPersistence};
 use crate::phase7_control::{
@@ -90,6 +105,11 @@ use crate::v02_controls::{
     compute_utilization_pct, every_nth_frame_to_fps, sanitize_screencast_config,
     target_mb_below_warn, watermark_for_usage,
 };
+
+#[path = "browser_dialogs.rs"]
+mod browser_dialogs;
+#[path = "live_downloads.rs"]
+mod live_downloads;
 
 const DEFAULT_EVENT_CHANNEL_CAPACITY: usize = 256;
 const DEFAULT_AUDIT_CAPACITY: usize = 1024;
@@ -158,12 +178,13 @@ struct CleanupEntry {
 
 #[derive(Debug, Clone)]
 struct LiveHandMeta {
+    runtime_id: u64,
     summary: HandSummary,
     agent_queue_frozen: bool,
     previous_interaction_mode: InteractionMode,
     takeover_token: Option<String>,
     human_note: Option<String>,
-    hibernated_checkpoint: Option<StorageSnapshot>,
+    hibernated_checkpoint: Option<(StorageSnapshot, SnapshotSequence)>,
 }
 
 #[derive(Clone)]
@@ -176,6 +197,33 @@ enum LiveHandDriver {
 }
 
 impl LiveHandDriver {
+    async fn snapshot_sequence(&self, hand: &HandId, last_rev: u64) -> SnapshotSequence {
+        let mut sequence = match self {
+            Self::Chromium(driver) => driver.snapshot_sequence(hand).await,
+            Self::NativeEco(driver) => driver.snapshot_sequence(hand).await,
+            Self::ExternalEco(driver) => driver.snapshot_sequence(hand).await,
+            #[cfg(test)]
+            Self::Stub(_) => SnapshotSequence {
+                rev: last_rev,
+                next_elem_seq: 1,
+            },
+        };
+        // An internal guard probe can advance the engine before a client has
+        // received an updated summary. Neither counter may move backwards.
+        sequence.rev = sequence.rev.max(last_rev);
+        sequence
+    }
+
+    async fn continue_snapshot_sequence(&self, hand: &HandId, sequence: SnapshotSequence) {
+        match self {
+            Self::Chromium(driver) => driver.continue_snapshot_sequence(hand, sequence).await,
+            Self::NativeEco(driver) => driver.continue_snapshot_sequence(hand, sequence).await,
+            Self::ExternalEco(driver) => driver.continue_snapshot_sequence(hand, sequence).await,
+            #[cfg(test)]
+            Self::Stub(_) => {}
+        }
+    }
+
     fn as_browser_driver(&self) -> &dyn BrowserDriver {
         match self {
             Self::Chromium(driver) => driver.as_ref(),
@@ -236,8 +284,40 @@ impl LiveHandDriver {
         self.as_browser_driver().capture_pdf(hand_id, req).await
     }
 
-    async fn act(&self, hand_id: &HandId, req: &ActRequest) -> SahasraResult<ActResponse> {
-        self.as_browser_driver().act(hand_id, req).await
+    async fn apply_action_step(
+        &self,
+        hand_id: &HandId,
+        action: ActKind,
+        eval_results: &mut Vec<Value>,
+    ) -> SahasraResult<(usize, u64)> {
+        if let Self::Chromium(driver) = self {
+            let rev = driver
+                .apply_action_step(hand_id, &action, eval_results)
+                .await?;
+            return Ok((1, rev));
+        }
+        let req = ActRequest {
+            actions: vec![action],
+        };
+        let step = self.as_browser_driver().act(hand_id, &req).await?;
+        eval_results.extend(step.eval_results);
+        Ok((step.applied, step.snapshot_rev))
+    }
+
+    async fn action_metadata(&self) -> (String, String) {
+        if let Self::Chromium(driver) = self
+            && let Ok(Some(pair)) = driver.read_page_metadata().await
+        {
+            return pair;
+        }
+        // Keep independent fallbacks for other drivers and failed CDP evaluations.
+        let url = self
+            .current_url()
+            .await
+            .ok()
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| "about:blank".to_owned());
+        (url, self.title().await.unwrap_or_default())
     }
 
     async fn export_storage(&self) -> SahasraResult<StorageSnapshot> {
@@ -258,7 +338,7 @@ impl LiveHandDriver {
     }
 }
 
-type ChromiumHostPool = Arc<TokioMutex<HashMap<(String, EngineMode), Arc<SharedChromiumHost>>>>;
+type ChromiumHostPool = Arc<chromium_pool::ChromiumPool>;
 
 struct SharedChromiumHost {
     host_key: (String, EngineMode),
@@ -274,24 +354,6 @@ impl SharedChromiumHost {
     async fn is_alive(&self) -> bool {
         !self.browser_cdp.is_closed()
             && self.process.try_check_exit().await.ok().flatten().is_none()
-    }
-
-    fn decrement_active_hands(&self) -> usize {
-        let mut current = self.active_hands.load(Ordering::SeqCst);
-        loop {
-            if current == 0 {
-                return 0;
-            }
-            match self.active_hands.compare_exchange(
-                current,
-                current - 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return current - 1,
-                Err(actual) => current = actual,
-            }
-        }
     }
 
     async fn shutdown_host(&self, probe_os_processes: bool) {
@@ -327,8 +389,11 @@ impl SharedChromiumHost {
 enum LiveBrowserRuntime {
     Chromium {
         profile_dir: PathBuf,
+        debug_port: u16,
         driver: Arc<ChromiumCdpDriver>,
         process: Arc<dyn ManagedBrowserProcess>,
+        tabs: tabs::ChromiumTabs,
+        downloads: Option<crate::downloads::HandDownloads>,
     },
     PooledChromium {
         pool: ChromiumHostPool,
@@ -336,6 +401,8 @@ enum LiveBrowserRuntime {
         browser_context_id: String,
         target_id: String,
         driver: Arc<ChromiumCdpDriver>,
+        tabs: tabs::ChromiumTabs,
+        downloads: Option<crate::downloads::HandDownloads>,
     },
     NativeEco {
         driver: Arc<NativeHttpEcoDriver>,
@@ -354,6 +421,22 @@ enum LiveBrowserRuntime {
 }
 
 impl LiveBrowserRuntime {
+    fn chromium(
+        profile_dir: PathBuf,
+        debug_port: u16,
+        driver: Arc<ChromiumCdpDriver>,
+        process: Arc<dyn ManagedBrowserProcess>,
+    ) -> Self {
+        Self::Chromium {
+            profile_dir,
+            debug_port,
+            tabs: tabs::ChromiumTabs::dedicated(debug_port, &driver),
+            driver,
+            process,
+            downloads: None,
+        }
+    }
+
     fn driver(&self) -> LiveHandDriver {
         match self {
             Self::Chromium { driver, .. } | Self::PooledChromium { driver, .. } => {
@@ -389,7 +472,7 @@ impl LiveBrowserRuntime {
     const fn engine(&self) -> BrowserEngine {
         match self {
             Self::Chromium { .. } | Self::PooledChromium { .. } => BrowserEngine::Chromium,
-            Self::NativeEco { .. } => BrowserEngine::Obscura,
+            Self::NativeEco { .. } => BrowserEngine::NativeHttpEco,
             Self::ExternalEco { engine, .. } => *engine,
             #[cfg(test)]
             Self::Stub { .. } => BrowserEngine::Chromium,
@@ -428,7 +511,12 @@ impl LiveBrowserRuntime {
                 profile_dir,
                 driver,
                 process,
+                downloads,
+                ..
             } => {
+                if let Some(downloads) = downloads {
+                    downloads.shutdown().await;
+                }
                 cleanup_unregistered_hand(&driver, &process, &profile_dir, probe_os_processes)
                     .await;
             }
@@ -438,7 +526,12 @@ impl LiveBrowserRuntime {
                 browser_context_id,
                 target_id,
                 driver,
+                downloads,
+                ..
             } => {
+                if let Some(downloads) = downloads {
+                    downloads.shutdown().await;
+                }
                 if let Err(err) = driver.close().await {
                     tracing::debug!(error = %err, "ignoring CDP page close error during pooled hand teardown");
                 }
@@ -503,7 +596,7 @@ impl fmt::Debug for LiveBrowserRuntime {
                 .finish_non_exhaustive(),
             Self::NativeEco { .. } => f
                 .debug_struct("LiveBrowserRuntime::NativeEco")
-                .field("engine", &BrowserEngine::Obscura)
+                .field("engine", &BrowserEngine::NativeHttpEco)
                 .finish_non_exhaustive(),
             Self::ExternalEco {
                 engine,
@@ -533,8 +626,25 @@ struct LiveHandEntry {
 }
 
 impl LiveHandEntry {
+    fn ensure_open(&self) -> SahasraResult<()> {
+        if self.cancel.is_cancelled() {
+            return Err(SahasraError::HandNotFound(self.hand_id.to_string()));
+        }
+        Ok(())
+    }
+
     async fn current_driver(&self) -> SahasraResult<LiveHandDriver> {
         let guard = self.runtime.read().await;
+        if let Some(
+            LiveBrowserRuntime::Chromium { driver, .. }
+            | LiveBrowserRuntime::PooledChromium { driver, .. },
+        ) = guard.as_ref()
+            && driver.client().is_closed()
+        {
+            return Err(SahasraError::ProtocolError(
+                "active Chromium page disconnected; list and select an available tab, or open a new one".to_owned(),
+            ));
+        }
         guard
             .as_ref()
             .map(LiveBrowserRuntime::driver)
@@ -542,11 +652,6 @@ impl LiveHandEntry {
                 from: HandState::Hibernated,
                 to: HandState::Running,
             })
-    }
-
-    async fn current_pid(&self) -> Option<u32> {
-        let guard = self.runtime.read().await;
-        guard.as_ref().and_then(LiveBrowserRuntime::pid)
     }
 }
 
@@ -576,11 +681,24 @@ struct LiveStore {
     enclave_cookies: BTreeMap<String, Vec<CookieRecord>>,
 }
 
+enum LiveBrowserTarget {
+    Chromium,
+    NativeEco,
+    ExternalEco(BrowserEngine, PathBuf),
+}
+
+const EXTERNAL_ECO_ENGINES: [BrowserEngine; 3] = [
+    BrowserEngine::Obscura,
+    BrowserEngine::Moli,
+    BrowserEngine::Lightpanda,
+];
+
 struct ValidatedCreateHand {
     name: String,
     enclave: String,
     url: Option<String>,
     engine_mode: EngineMode,
+    engine: Option<BrowserEngine>,
     interaction_mode: InteractionMode,
 }
 
@@ -785,6 +903,10 @@ pub struct LiveChromiumBackend {
     audit_capacity: usize,
     launcher: Arc<dyn ProcessLauncher>,
     memory_sampler: Arc<SysinfoMemorySampler>,
+    rss_refresh: TokioMutex<()>,
+    // Order final capacity checks and publication across creates and wakes.
+    // Browser launch, restoration, OS sampling and cleanup stay outside.
+    launch_commit: TokioMutex<()>,
     probe_os_processes: bool,
     in_flight_creates: Arc<AtomicUsize>,
     next_takeover_seq: AtomicU64,
@@ -893,13 +1015,15 @@ impl LiveChromiumBackend {
             audit_capacity: DEFAULT_AUDIT_CAPACITY,
             launcher: Arc::new(TokioProcessLauncher::new()),
             memory_sampler: Arc::new(SysinfoMemorySampler::new()),
+            rss_refresh: TokioMutex::new(()),
+            launch_commit: TokioMutex::new(()),
             probe_os_processes: true,
             in_flight_creates: Arc::new(AtomicUsize::new(0)),
             next_takeover_seq: AtomicU64::new(0),
             shutting_down: AtomicBool::new(false),
             store: Arc::new(RwLock::new(LiveStore::default())),
             recordings: TokioMutex::new(HashMap::new()),
-            chromium_pool: Arc::new(TokioMutex::new(HashMap::new())),
+            chromium_pool: ChromiumHostPool::default(),
             cleanup_registry: Arc::new(StdMutex::new(BTreeMap::new())),
             vault: None,
             vault_owns_audit_sink: false,
@@ -932,10 +1056,53 @@ impl LiveChromiumBackend {
             vault_parent.map_or_else(default_temp_enclaves_dir, |parent| parent.join("enclaves"));
         let mut backend =
             Self::init_with_vault(config, socket_path.into(), enclaves_dir, vault).await?;
+        backend.rehydrate_hibernated_hands().await?;
         if let Some(parent) = vault_parent {
             backend = backend.with_dag_checkpoint_dir(parent.join("dag_checkpoints"));
         }
         Ok(backend)
+    }
+
+    async fn rehydrate_hibernated_hands(&self) -> SahasraResult<()> {
+        let Some(vault) = &self.vault else {
+            return Ok(());
+        };
+        let hands = vault.store().list_hands(None, None).await?;
+        let mut store = self.store.write().await;
+        for mut summary in hands {
+            let hand_id = summary.hand_id.clone();
+            if let Some(seq) = hand_id
+                .as_str()
+                .strip_prefix('h')
+                .and_then(|s| s.parse().ok())
+            {
+                store.next_hand_seq = store.next_hand_seq.max(seq);
+            }
+            if summary.state != HandState::Hibernated || summary.kind != HandKind::Browser {
+                continue;
+            }
+            summary.pid = None;
+            summary.rss_mb = 0;
+            store.hands.insert(
+                hand_id.clone(),
+                Arc::new(LiveHandEntry {
+                    hand_id,
+                    runtime: RwLock::new(None),
+                    op_lock: TokioMutex::new(()),
+                    cancel: CancellationToken::new(),
+                    meta: RwLock::new(LiveHandMeta {
+                        runtime_id: memory::next_runtime_id(),
+                        previous_interaction_mode: summary.interaction_mode,
+                        summary,
+                        agent_queue_frozen: false,
+                        takeover_token: None,
+                        human_note: None,
+                        hibernated_checkpoint: None,
+                    }),
+                }),
+            );
+        }
+        Ok(())
     }
 
     /// Opens an in-memory SQLite vault, ensures `config.default_enclave` is persisted and
@@ -1229,39 +1396,27 @@ impl LiveChromiumBackend {
                 .collect()
         };
 
-        let mut closed_hands = 0usize;
-        let now = Utc::now();
-        let mut closed_events = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let mut meta = entry.meta.write().await;
-            let previous_state = meta.summary.state;
-            if !previous_state.is_terminal() {
-                closed_hands += 1;
-                meta.summary.state = HandState::Closed;
-                meta.summary.rss_mb = 0;
-                meta.summary.pid = None;
-                meta.summary.updated_at = now;
-                meta.agent_queue_frozen = false;
-                meta.takeover_token = None;
-                meta.hibernated_checkpoint = None;
-                closed_events.push((previous_state, meta.summary.clone()));
-            }
-        }
-
-        let cleanup_registry = Arc::clone(&self.cleanup_registry);
-        let probe_os_processes = self.probe_os_processes;
         for entry in &entries {
             entry.cancel.cancel();
         }
-        join_all(entries.into_iter().map(|entry| {
-            terminate_live_hand(entry, Arc::clone(&cleanup_registry), probe_os_processes)
+        let closed_events = join_all(entries.into_iter().map(|entry| async move {
+            let _op_guard = entry.op_lock.lock().await;
+            let previous_state = entry.meta.read().await.summary.state;
+            terminate_live_hand(
+                Arc::clone(&entry),
+                Arc::clone(&self.cleanup_registry),
+                self.probe_os_processes,
+            )
+            .await;
+            if previous_state.is_terminal() || previous_state == HandState::Hibernated {
+                return None;
+            }
+            Some(close_live_hand_meta(&entry).await)
         }))
         .await;
+        let probe_os_processes = self.probe_os_processes;
 
-        let remaining_hosts: Vec<Arc<SharedChromiumHost>> = {
-            let mut pool = self.chromium_pool.lock().await;
-            pool.drain().map(|(_, host)| host).collect()
-        };
+        let remaining_hosts = self.chromium_pool.drain().await;
         for host in remaining_hosts {
             host.shutdown_host(probe_os_processes).await;
         }
@@ -1286,7 +1441,9 @@ impl LiveChromiumBackend {
             }
         }
 
-        for (previous_state, summary) in closed_events {
+        let mut closed_hands = 0;
+        for (previous_state, summary) in closed_events.into_iter().flatten() {
+            closed_hands += 1;
             self.emit_event(DaemonEvent::HandStateChanged {
                 hand_id: summary.hand_id.clone(),
                 from: previous_state,
@@ -1298,7 +1455,7 @@ impl LiveChromiumBackend {
                 timestamp: summary.updated_at,
             });
             if let Some(vault) = &self.vault
-                && let Err(err) = vault.persist_hand(&summary).await
+                && let Err(err) = vault.store().commit_hand_session(&summary, None).await
             {
                 tracing::warn!(
                     hand_id = %summary.hand_id,
@@ -1405,9 +1562,17 @@ impl LiveChromiumBackend {
         metadata: Value,
     ) -> SahasraResult<()> {
         if let Some(vault) = &self.vault {
-            vault.persist_hand(summary).await?;
+            let checkpoint = SessionCheckpoint::new(
+                summary.hand_id.clone(),
+                &summary.enclave,
+                effective_url,
+                json!([]),
+                json!({}),
+                metadata,
+            );
             vault
-                .save_hand_checkpoint(&summary.hand_id, &summary.enclave, effective_url, metadata)
+                .store()
+                .commit_hand_session(summary, Some(&checkpoint))
                 .await?;
         }
         Ok(())
@@ -1494,61 +1659,7 @@ impl LiveChromiumBackend {
     ) -> SahasraResult<()> {
         let mut active_url = current_url;
         for action in actions {
-            let policy_action = match action {
-                ActKind::Navigate { url } => {
-                    let trimmed = url.trim().to_owned();
-                    active_url = Some(trimmed.clone());
-                    PolicyAction::Navigate { url: trimmed }
-                }
-                ActKind::Click { .. } => PolicyAction::ExecuteAction {
-                    action_name: "click".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Type { .. } => PolicyAction::ExecuteAction {
-                    action_name: "type".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Key { .. } => PolicyAction::ExecuteAction {
-                    action_name: "key".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitMs { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_ms".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Eval { .. } => PolicyAction::ExecuteAction {
-                    action_name: "eval".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Hover { .. } => PolicyAction::ExecuteAction {
-                    action_name: "hover".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Select { .. } => PolicyAction::ExecuteAction {
-                    action_name: "select".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Scroll { .. } => PolicyAction::ExecuteAction {
-                    action_name: "scroll".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForText { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_text".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForUrl { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_url".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_selector".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Upload { .. } => PolicyAction::ExecuteAction {
-                    action_name: "upload".to_owned(),
-                    url: active_url.clone(),
-                },
-            };
+            let policy_action = crate::backend::policy_for_action(action, &mut active_url);
             enforce_policy_or_deny(
                 &*self.policy_hook,
                 &req_auth.auth,
@@ -1583,7 +1694,7 @@ impl LiveChromiumBackend {
         };
 
         let needle = hand_id.as_str().trim();
-        if needle.is_empty() {
+        if needle.is_empty() || crate::backend::requires_exact_hand() {
             return Err(SahasraError::HandNotFound(hand_id.to_string()));
         }
 
@@ -1600,53 +1711,6 @@ impl LiveChromiumBackend {
             }
         }
         matched.ok_or_else(|| SahasraError::HandNotFound(hand_id.to_string()))
-    }
-
-    async fn refresh_entries_rss(&self, entries: &[Arc<LiveHandEntry>]) -> (usize, u64) {
-        if entries.is_empty() {
-            return (0, 0);
-        }
-
-        let mut pid_counts: HashMap<u32, usize> = HashMap::new();
-        let mut unique_pids = Vec::with_capacity(entries.len());
-        let mut entry_pids: Vec<Option<u32>> = Vec::with_capacity(entries.len());
-        for entry in entries {
-            let live_pid = entry.current_pid().await;
-            entry_pids.push(live_pid);
-            if let Some(pid) = live_pid {
-                let count = pid_counts.entry(pid).or_insert(0);
-                if *count == 0 {
-                    unique_pids.push(pid);
-                }
-                *count += 1;
-            }
-        }
-        let sampled = self.sample_rss_for_pids(&unique_pids).await;
-
-        let mut seen_per_pid: HashMap<u32, usize> = HashMap::new();
-        let mut active_hands = 0usize;
-        let mut total_rss_mb = 0_u64;
-        for (entry, live_pid) in entries.iter().zip(entry_pids) {
-            let mut meta = entry.meta.write().await;
-            if meta.summary.state.is_live() {
-                if let Some(pid) = live_pid
-                    && let Some(&host_rss_mb) = sampled.get(&pid)
-                    && host_rss_mb > 0
-                {
-                    let total_sharing = pid_counts.get(&pid).copied().unwrap_or(1).max(1);
-                    let slot = seen_per_pid.entry(pid).or_insert(0);
-                    let share = distribute_shared_rss_mb(host_rss_mb, total_sharing, *slot);
-                    *slot += 1;
-                    meta.summary.rss_mb = share;
-                }
-                active_hands += 1;
-                total_rss_mb = total_rss_mb.saturating_add(meta.summary.rss_mb);
-            } else {
-                meta.summary.rss_mb = 0;
-                meta.summary.pid = None;
-            }
-        }
-        (active_hands, total_rss_mb)
     }
 
     fn allocate_profile_dir(&self, enclave: &str, hand_id: &HandId) -> PathBuf {
@@ -1718,11 +1782,9 @@ impl LiveChromiumBackend {
         reason: Option<&str>,
     ) -> SahasraResult<()> {
         if let Some(vault) = &self.vault {
-            vault.persist_hand(&outcome.summary).await?;
-            save_storage_checkpoint_to_vault(
+            persist_hand_storage(
                 vault,
-                hand_id,
-                &outcome.summary.enclave,
+                &outcome.summary,
                 &outcome.storage,
                 json!({
                     "event": "migrate",
@@ -1805,7 +1867,7 @@ impl LiveChromiumBackend {
             &req_auth,
         )
         .await?;
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
+        let (active_hands, current_ram_mb) = self.admission_usage().await?;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -1858,10 +1920,9 @@ impl LiveChromiumBackend {
 
     async fn launch_shared_chromium_host(
         &self,
-        enclave: &str,
-        engine_mode: EngineMode,
+        host_key: &(String, EngineMode),
     ) -> SahasraResult<Arc<SharedChromiumHost>> {
-        let host_key = (enclave.to_owned(), engine_mode);
+        let (enclave, engine_mode) = host_key;
         let chromium_bin = self.current_config_snapshot().chromium_bin;
         let discovered = discover_chromium(chromium_bin.as_deref())?;
         let pool_hand_id = HandId::new(format!(
@@ -1872,6 +1933,7 @@ impl LiveChromiumBackend {
             }
         ));
         let profile_dir = self.allocate_profile_dir(enclave, &pool_hand_id);
+        let debug_port = allocate_ephemeral_port()?;
         tokio::fs::create_dir_all(&profile_dir)
             .await
             .map_err(|err| {
@@ -1881,13 +1943,13 @@ impl LiveChromiumBackend {
                 ))
             })?;
 
-        let debug_port = allocate_ephemeral_port()?;
         let spec = build_chromium_launch_spec(
             &pool_hand_id,
             discovered.path,
             profile_dir.clone(),
             debug_port,
-            engine_mode,
+            *engine_mode,
+            ChromiumStartup::Pooled,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = match self.launcher.launch(&spec).await {
@@ -1899,20 +1961,12 @@ impl LiveChromiumBackend {
         };
         let pid = process.pid();
 
-        let browser_ws_url =
-            match poll_browser_ws_url(debug_port, process.as_ref(), CDP_DISCOVERY_TIMEOUT).await {
-                Ok(ws_url) => ws_url,
-                Err(err) => {
-                    let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
-                    if self.probe_os_processes {
-                        sweep_profile_helper_processes(&profile_dir).await;
-                    }
-                    let _ = tokio::fs::remove_dir_all(&profile_dir).await;
-                    return Err(err);
-                }
-            };
-
-        let browser_cdp = match CdpClient::connect(&browser_ws_url).await {
+        let connect = async {
+            let url =
+                poll_browser_ws_url(debug_port, process.as_ref(), CDP_DISCOVERY_TIMEOUT).await?;
+            CdpClient::connect(url).await
+        };
+        let browser_cdp = match connect.await {
             Ok(client) => Arc::new(client),
             Err(err) => {
                 let _ = process.terminate(GRACE_SHUTDOWN_TIMEOUT).await;
@@ -1925,7 +1979,7 @@ impl LiveChromiumBackend {
         };
 
         Ok(Arc::new(SharedChromiumHost {
-            host_key,
+            host_key: host_key.clone(),
             pid,
             debug_port,
             profile_dir,
@@ -1935,48 +1989,58 @@ impl LiveChromiumBackend {
         }))
     }
 
-    async fn evict_unhealthy_pooled_host(
+    async fn rollback_pooled_context(
         &self,
-        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
-        host_key: &(String, EngineMode),
+        cached: &mut Option<Arc<SharedChromiumHost>>,
         host: &Arc<SharedChromiumHost>,
-        freshly_launched: bool,
+        browser_context_id: Option<&str>,
     ) {
-        if freshly_launched || !host.is_alive().await {
-            if pool
-                .get(host_key)
-                .is_some_and(|existing| Arc::ptr_eq(existing, host))
-            {
-                pool.remove(host_key);
-            }
-            if host.active_hands.load(Ordering::SeqCst) == 0 {
-                host.shutdown_host(self.probe_os_processes).await;
-            }
+        // Retry on a fresh host even when the broken context allocator still
+        // responds to liveness checks. Existing Hands retain the old process.
+        let should_shutdown = chromium_pool::evict_if_current(cached, host)
+            && host.active_hands.load(Ordering::SeqCst) == 0;
+
+        if let Some(browser_context_id) = browser_context_id
+            && !host.browser_cdp.is_closed()
+        {
+            let _ = host
+                .browser_cdp
+                .call_with_timeout(
+                    "Target.disposeBrowserContext",
+                    json!({ "browserContextId": browser_context_id }),
+                    BROWSER_CLOSE_RPC_TIMEOUT,
+                )
+                .await;
+        }
+        if should_shutdown {
+            host.shutdown_host(self.probe_os_processes).await;
         }
     }
 
     async fn acquire_or_launch_pooled_host(
         &self,
-        pool: &mut HashMap<(String, EngineMode), Arc<SharedChromiumHost>>,
+        cached: &mut Option<Arc<SharedChromiumHost>>,
         host_key: &(String, EngineMode),
-        enclave: &str,
-        engine_mode: EngineMode,
     ) -> SahasraResult<(Arc<SharedChromiumHost>, bool)> {
-        if let Some(host) = pool.get(host_key).cloned() {
+        // This check must run inside the slot lock so drain() either sees the
+        // in-flight launch or prevents it from starting after shutdown.
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SahasraError::Internal(
+                "daemon is shutting down; cannot acquire Chromium host".to_owned(),
+            ));
+        }
+        if let Some(host) = cached.clone() {
             if host.is_alive().await {
                 return Ok((host, false));
             }
-            if let Some(stale) = pool.remove(host_key)
-                && stale.active_hands.load(Ordering::SeqCst) == 0
-            {
-                stale.shutdown_host(self.probe_os_processes).await;
+            *cached = None;
+            if host.active_hands.load(Ordering::SeqCst) == 0 {
+                host.shutdown_host(self.probe_os_processes).await;
             }
         }
-        let launched = self
-            .launch_shared_chromium_host(enclave, engine_mode)
-            .await?;
-        pool.insert(host_key.clone(), Arc::clone(&launched));
-        Ok((launched, true))
+        let host = self.launch_shared_chromium_host(host_key).await?;
+        *cached = Some(Arc::clone(&host));
+        Ok((host, true))
     }
 
     async fn allocate_pooled_context_and_target(
@@ -1985,11 +2049,12 @@ impl LiveChromiumBackend {
         engine_mode: EngineMode,
     ) -> SahasraResult<(Arc<SharedChromiumHost>, String, String, bool)> {
         let host_key = (enclave.to_owned(), engine_mode);
-        let mut pool = self.chromium_pool.lock().await;
+        let slot = self.chromium_pool.slot(&host_key);
 
         for attempt in 0..2_u8 {
+            let mut cached = slot.lock().await;
             let (host, freshly_launched) = self
-                .acquire_or_launch_pooled_host(&mut pool, &host_key, enclave, engine_mode)
+                .acquire_or_launch_pooled_host(&mut cached, &host_key)
                 .await?;
 
             let create_ctx = host
@@ -2004,8 +2069,7 @@ impl LiveChromiumBackend {
                 .and_then(|val| val["browserContextId"].as_str().map(ToOwned::to_owned))
                 .filter(|id| !id.is_empty())
             else {
-                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
-                    .await;
+                self.rollback_pooled_context(&mut cached, &host, None).await;
                 if !freshly_launched && attempt == 0 {
                     tracing::warn!(
                         enclave = %enclave,
@@ -2020,6 +2084,8 @@ impl LiveChromiumBackend {
                 ));
             };
 
+            // Window bounds apply to a new Chromium window. This window still
+            // belongs to the shared host and the newly allocated Hand context.
             let create_target = host
                 .browser_cdp
                 .call(
@@ -2027,27 +2093,19 @@ impl LiveChromiumBackend {
                     json!({
                         "url": "about:blank",
                         "browserContextId": browser_context_id,
+                        "newWindow": true,
                         "width": DEFAULT_VIEWPORT_WIDTH,
                         "height": DEFAULT_VIEWPORT_HEIGHT,
                     }),
                 )
                 .await;
             let Some(target_id) = create_target
+                .as_ref()
                 .ok()
                 .and_then(|val| val["targetId"].as_str().map(ToOwned::to_owned))
                 .filter(|id| !id.is_empty())
             else {
-                if !host.browser_cdp.is_closed() {
-                    let _ = host
-                        .browser_cdp
-                        .call_with_timeout(
-                            "Target.disposeBrowserContext",
-                            json!({ "browserContextId": browser_context_id }),
-                            BROWSER_CLOSE_RPC_TIMEOUT,
-                        )
-                        .await;
-                }
-                self.evict_unhealthy_pooled_host(&mut pool, &host_key, &host, freshly_launched)
+                self.rollback_pooled_context(&mut cached, &host, Some(&browser_context_id))
                     .await;
                 if !freshly_launched && attempt == 0 {
                     tracing::warn!(
@@ -2057,12 +2115,15 @@ impl LiveChromiumBackend {
                     );
                     continue;
                 }
-                return Err(SahasraError::ProtocolError(
-                    "Chromium host did not return targetId from Target.createTarget".to_owned(),
-                ));
+                return Err(create_target.err().unwrap_or_else(|| {
+                    SahasraError::ProtocolError(
+                        "Chromium host did not return targetId from Target.createTarget".to_owned(),
+                    )
+                }));
             };
 
             host.active_hands.fetch_add(1, Ordering::SeqCst);
+            drop(cached);
             if freshly_launched {
                 let browser_cdp = Arc::clone(&host.browser_cdp);
                 let keep_target_id = target_id.clone();
@@ -2123,10 +2184,12 @@ impl LiveChromiumBackend {
 
             return Ok(LiveBrowserRuntime::PooledChromium {
                 pool: Arc::clone(&self.chromium_pool),
+                tabs: tabs::ChromiumTabs::pooled(&host, &browser_context_id, &target_id),
                 host,
                 browser_context_id,
                 target_id,
                 driver,
+                downloads: None,
             });
         }
 
@@ -2188,25 +2251,29 @@ impl LiveChromiumBackend {
         validated: &ValidatedCreateHand,
         spawn_guard: &mut InFlightSpawnGuard,
     ) -> SahasraResult<(LiveBrowserRuntime, Option<String>, Option<String>, u64)> {
-        if validated.engine_mode == EngineMode::Eco {
-            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
-            let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
-                .then_some(enclave_cfg.engine.driver);
-            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, false) {
+        let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
+        let url = validated.url.as_deref();
+        match self.resolve_live_browser_target(
+            validated.engine_mode,
+            validated.engine,
+            &enclave_cfg,
+            url,
+        )? {
+            LiveBrowserTarget::Chromium => {}
+            LiveBrowserTarget::NativeEco => {
+                return launch_initial_native_eco(url, &enclave_cfg).await;
+            }
+            LiveBrowserTarget::ExternalEco(engine, binary) => {
                 return self
                     .launch_initial_external_eco(hand_id, validated, engine, binary, spawn_guard)
                     .await;
             }
         }
 
-        if should_use_native_eco(validated.engine_mode, validated.url.as_deref(), None) {
-            let enclave_cfg = self.net_guard.resolve_enclave(&validated.enclave).await;
-            return launch_initial_native_eco(validated.url.as_deref(), &enclave_cfg).await;
-        }
-
         if self.probe_os_processes {
             match self.try_launch_pooled_initial_runtime(validated).await {
                 Ok(launched) => return Ok(launched),
+                Err(err) if self.shutting_down.load(Ordering::SeqCst) => return Err(err),
                 Err(err) => {
                     tracing::debug!(
                         enclave = %validated.enclave,
@@ -2247,6 +2314,7 @@ impl LiveChromiumBackend {
             profile_dir.clone(),
             debug_port,
             validated.engine_mode,
+            ChromiumStartup::Dedicated,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = Arc::from(self.launcher.launch(&spec).await?);
@@ -2284,11 +2352,7 @@ impl LiveChromiumBackend {
         let rss_mb = estimated_ram_mb_for(validated.engine_mode).max(1);
 
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                driver,
-                process,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             summary_url,
             summary_title,
             rss_mb,
@@ -2306,7 +2370,10 @@ impl LiveChromiumBackend {
 
         let hand_id = {
             let mut store = self.store.write().await;
-            store.next_hand_seq = store.next_hand_seq.saturating_add(1);
+            store.next_hand_seq = store
+                .next_hand_seq
+                .checked_add(1)
+                .ok_or_else(|| SahasraError::Internal("hand ID sequence exhausted".to_owned()))?;
             HandId::new(format!("h{}", store.next_hand_seq))
         };
 
@@ -2353,6 +2420,35 @@ impl LiveChromiumBackend {
         Ok(summary)
     }
 
+    async fn recheck_create(
+        &self,
+        store: &LiveStore,
+        req_auth: &RequestAuthContext,
+        registration: &LaunchedHandRegistration,
+    ) -> SahasraResult<(usize, u64)> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err(SahasraError::Internal(
+                "daemon shut down while hand was launching".to_owned(),
+            ));
+        }
+        let existing: Vec<_> = store.hands.values().cloned().collect();
+        Self::ensure_unique_hand_name(
+            &existing,
+            &registration.validated.name,
+            &registration.validated.enclave,
+            req_auth,
+        )
+        .await?;
+        let (active, used_mb) = active_hands_and_ram(store).await;
+        self.check_capacity_limits(
+            active,
+            used_mb,
+            registration.estimated_ram_mb,
+            registration.target == OverflowTarget::Local,
+        )?;
+        Ok((active, used_mb))
+    }
+
     async fn register_launched_hand(
         &self,
         req_auth: &RequestAuthContext,
@@ -2374,37 +2470,17 @@ impl LiveChromiumBackend {
                 )
             };
 
+        let commit = self.launch_commit.lock().await;
         let mut store = self.store.write().await;
-        if self.shutting_down.load(Ordering::SeqCst) {
-            drop(store);
-            let err =
-                SahasraError::Internal("daemon shut down while hand was launching".to_owned());
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
-
-        let existing_values: Vec<Arc<LiveHandEntry>> = store.hands.values().cloned().collect();
-        if let Err(err) = Self::ensure_unique_hand_name(
-            &existing_values,
-            &reg_input.validated.name,
-            &reg_input.validated.enclave,
-            req_auth,
-        )
-        .await
-        {
-            drop(store);
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
-
-        let (active_hands, current_ram_mb) = active_hands_and_ram(&store).await;
-        if let Err(err) = self.check_capacity_limits(
-            active_hands,
-            current_ram_mb,
-            reg_input.estimated_ram_mb,
-            reg_input.target == OverflowTarget::Local,
-        ) {
-            drop(store);
-            return Err(self.abort_launch(reg_input, spawn_guard, err).await);
-        }
+        let (active_hands, current_ram_mb) =
+            match self.recheck_create(&store, req_auth, &reg_input).await {
+                Ok(usage) => usage,
+                Err(err) => {
+                    drop(store);
+                    drop(commit);
+                    return Err(self.abort_launch(reg_input, spawn_guard, err).await);
+                }
+            };
 
         let takeover_token = (reg_input.validated.interaction_mode == InteractionMode::Takeover)
             .then(|| self.next_takeover_token());
@@ -2433,6 +2509,7 @@ impl LiveChromiumBackend {
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: summary.clone(),
                 agent_queue_frozen,
                 previous_interaction_mode,
@@ -2521,6 +2598,7 @@ impl LiveChromiumBackend {
             json!({
                 "name": summary.name,
                 "engine_mode": summary.engine_mode,
+                "engine": summary.engine,
                 "interaction_mode": summary.interaction_mode,
                 "pid": pid,
                 "rss_mb": summary.rss_mb,
@@ -2534,7 +2612,8 @@ impl LiveChromiumBackend {
             enclave = %summary.enclave,
             pid,
             rss_mb = summary.rss_mb,
-            "created live Chromium hand"
+            engine = %summary.engine,
+            "created live browser hand"
         );
         Ok(())
     }
@@ -2589,10 +2668,10 @@ impl LiveChromiumBackend {
         let entry = self.get_hand_entry(&hand_id).await?;
         let hand_id = entry.hand_id.clone();
 
-        let (enclave_name, current_url) = {
+        let enclave_name = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
-            (meta.summary.enclave.clone(), meta.summary.url.clone())
+            meta.summary.enclave.clone()
         };
 
         if let Some(ref url) = goto_url {
@@ -2605,21 +2684,10 @@ impl LiveChromiumBackend {
                 .await?;
             self.enforce_network_url(&enclave_name, url, Some(hand_id.clone()), &auth.principal)
                 .await?;
-        } else {
-            let _ = self
-                .check_enclave_access(
-                    &req_auth,
-                    &enclave_name,
-                    Some(&PolicyAction::ExecuteAction {
-                        action_name: format!("navigate:{}", navigate_action_label(req.action)),
-                        url: current_url,
-                    }),
-                )
-                .await?;
         }
 
         let (nav_outcome, deferred_net_audit) = self
-            .perform_locked_navigation(&entry, &enclave_name, &auth.principal, req.action, goto_url)
+            .perform_locked_navigation(&entry, &enclave_name, &req_auth, req.action, goto_url)
             .await;
 
         if let Some(net_audit) = deferred_net_audit {
@@ -2678,7 +2746,7 @@ impl LiveChromiumBackend {
         &self,
         entry: &LiveHandEntry,
         enclave_name: &str,
-        principal: &str,
+        auth: &RequestAuthContext,
         action: NavigateAction,
         goto_url: Option<String>,
     ) -> (
@@ -2695,21 +2763,34 @@ impl LiveChromiumBackend {
                 None,
             );
         }
-        let previous_url = {
+        let current_url = {
             let meta = entry.meta.read().await;
             if let Err(err) = require_running_state(meta.summary.state) {
                 return (Err(err), None);
             }
-            meta.summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned())
+            meta.summary.url.clone()
         };
+
+        if goto_url.is_none()
+            && let Err(err) = self
+                .check_enclave_access(
+                    auth,
+                    enclave_name,
+                    Some(&PolicyAction::ExecuteAction {
+                        action_name: format!("navigate:{}", navigate_action_label(action)),
+                        url: current_url.clone(),
+                    }),
+                )
+                .await
+        {
+            return (Err(err), None);
+        }
 
         let driver = match entry.current_driver().await {
             Ok(driver) => driver,
             Err(err) => return (Err(err), None),
         };
+        let previous_url = current_url.unwrap_or_else(|| "about:blank".to_owned());
 
         let BrowserNavOutcome { result, net_audit } = tokio::select! {
             biased;
@@ -2726,7 +2807,7 @@ impl LiveChromiumBackend {
                 &entry.hand_id,
                 &driver,
                 enclave_name,
-                principal,
+                &auth.auth.principal,
                 action,
                 goto_url.as_deref(),
                 &previous_url,
@@ -3118,7 +3199,6 @@ impl LiveChromiumBackend {
         let req_auth = self.resolve_request_auth().await?;
         req.selector = normalize_optional_selector(req.selector.as_deref(), "snapshot")?;
         let entry = self.get_hand_entry(&hand_id).await?;
-        let canonical_id = entry.hand_id.clone();
         let enclave_name = {
             let meta = entry.meta.read().await;
             require_running_state(meta.summary.state)?;
@@ -3129,6 +3209,14 @@ impl LiveChromiumBackend {
             .await?;
 
         let _op_guard = entry.op_lock.lock().await;
+        Self::snapshot_locked(&entry, &req).await
+    }
+
+    async fn snapshot_locked(
+        entry: &LiveHandEntry,
+        req: &SnapshotRequest,
+    ) -> SahasraResult<SnapshotResponse> {
+        let canonical_id = entry.hand_id.clone();
         if entry.cancel.is_cancelled() {
             return Err(SahasraError::HandNotFound(format!(
                 "hand `{canonical_id}` closed during snapshot"
@@ -3147,7 +3235,7 @@ impl LiveChromiumBackend {
                     "hand `{canonical_id}` closed during snapshot"
                 )));
             }
-            res = driver.snapshot(&canonical_id, &req) => res?,
+            res = driver.snapshot(&canonical_id, req) => res?,
         };
         {
             let mut meta = entry.meta.write().await;
@@ -3354,108 +3442,9 @@ impl LiveChromiumBackend {
     }
 
     async fn act_inner(&self, hand_id: HandId, req: ActRequest) -> SahasraResult<ActResponse> {
-        let req_auth = self.resolve_request_auth().await?;
-        let auth = &req_auth.auth;
-        let entry = self.get_hand_entry(&hand_id).await?;
-        let canonical_id = entry.hand_id.clone();
-
-        let (enclave_name, current_url) = {
-            let meta = entry.meta.read().await;
-            require_running_state(meta.summary.state)?;
-            (meta.summary.enclave.clone(), meta.summary.url.clone())
-        };
-        req_auth.require_enclave(&enclave_name)?;
-
-        if req.actions.is_empty() {
-            return Err(SahasraError::InvalidConfig(
-                "act request must contain at least one action".to_owned(),
-            ));
-        }
-        validate_act_actions(&req.actions)?;
-
-        let enclave_cfg = self.net_guard.resolve_enclave(&enclave_name).await;
-        self.enforce_action_policies(&req_auth, &enclave_cfg, current_url, &req.actions)
-            .await?;
-        self.enforce_act_network_urls(&enclave_name, &canonical_id, &auth.principal, &req.actions)
-            .await?;
-
-        let (applied, last_snapshot_rev, eval_results, final_url, summary) = {
-            let _op_guard = entry.op_lock.lock().await;
-            if entry.cancel.is_cancelled() {
-                return Err(SahasraError::HandNotFound(format!(
-                    "hand `{canonical_id}` closed during act"
-                )));
-            }
-            let initial_rev = {
-                let meta = entry.meta.read().await;
-                require_running_state(meta.summary.state)?;
-                meta.summary.snapshot_rev
-            };
-            let driver = entry.current_driver().await?;
-
-            let (applied, last_snapshot_rev, eval_results) = self
-                .execute_act_batch(
-                    &driver,
-                    &canonical_id,
-                    &auth.principal,
-                    &req.actions,
-                    initial_rev,
-                    &entry.cancel,
-                )
-                .await?;
-
-            let final_url = driver
-                .current_url()
-                .await
-                .ok()
-                .filter(|u| !u.is_empty())
-                .unwrap_or_else(|| "about:blank".to_owned());
-            let final_title = driver.title().await.unwrap_or_default();
-
-            let summary = {
-                let mut meta = entry.meta.write().await;
-                meta.summary.url = Some(final_url.clone());
-                meta.summary.title = Some(final_title);
-                meta.summary.snapshot_rev = last_snapshot_rev;
-                meta.summary.updated_at = Utc::now();
-                meta.summary.clone()
-            };
-            (applied, last_snapshot_rev, eval_results, final_url, summary)
-        };
-
-        self.persist_hand_and_checkpoint(
-            &summary,
-            &final_url,
-            json!({
-                "event": "act",
-                "applied": applied,
-                "state": summary.state,
-                "snapshot_rev": last_snapshot_rev,
-            }),
-        )
-        .await?;
-
-        self.record_audit(AuditRecord::new(
-            &enclave_name,
-            Some(canonical_id.clone()),
-            &auth.principal,
-            "hand.act",
-            "ok",
-            json!({
-                "applied": applied,
-                "url": final_url,
-                "snapshot_rev": last_snapshot_rev,
-            }),
-        ))
-        .await?;
-
-        Ok(ActResponse {
-            hand_id: canonical_id,
-            applied,
-            url: final_url,
-            snapshot_rev: last_snapshot_rev,
-            eval_results,
-        })
+        self.execute_inner(hand_id, req.into())
+            .await
+            .map(|response| response.act)
     }
 
     async fn execute_act_batch(
@@ -3464,11 +3453,11 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         principal: &str,
         actions: &[ActKind],
-        initial_rev: u64,
+        attempt: &mut execution::Attempt<'_>,
         cancel: &CancellationToken,
     ) -> SahasraResult<(usize, u64, Vec<Value>)> {
         let mut applied = 0usize;
-        let mut last_snapshot_rev = initial_rev;
+        let mut last_snapshot_rev = attempt.initial_rev;
         let mut eval_results = Vec::new();
 
         for (idx, action) in actions.iter().enumerate() {
@@ -3477,6 +3466,7 @@ impl LiveChromiumBackend {
                     "hand `{hand_id}` closed during act"
                 )));
             }
+            attempt.begin_step(idx + 1);
             match action {
                 ActKind::Navigate { url } => {
                     let trimmed = url.trim();
@@ -3534,26 +3524,23 @@ impl LiveChromiumBackend {
                 }
                 other => {
                     let sanitized = sanitize_act_action(other);
-                    let single_req = ActRequest {
-                        actions: vec![sanitized],
-                    };
-                    let step_res = tokio::select! {
+                    let (count, rev) = tokio::select! {
                         biased;
                         () = cancel.cancelled() => {
                             return Err(SahasraError::HandNotFound(format!(
                                 "hand `{hand_id}` closed during action"
                             )));
                         }
-                        res = driver.act(hand_id, &single_req) => res?,
+                        res = driver.apply_action_step(hand_id, sanitized, &mut eval_results) => res?,
                     };
-                    applied += step_res.applied;
-                    last_snapshot_rev = step_res.snapshot_rev;
-                    eval_results.extend(step_res.eval_results);
+                    applied += count;
+                    last_snapshot_rev = rev;
                     if let Some(cursor) = cursor_event_for_action(hand_id, principal, idx, other) {
                         self.emit_event(cursor);
                     }
                 }
             }
+            attempt.finish_step(applied).await?;
         }
 
         Ok((applied, last_snapshot_rev, eval_results))
@@ -3587,12 +3574,14 @@ impl LiveChromiumBackend {
             .url
             .clone()
             .unwrap_or_else(|| "about:blank".to_owned());
-        Ok((
-            previous_state,
-            takeover_token,
-            meta.summary.clone(),
-            eff_url,
-        ))
+        let summary = meta.summary.clone();
+        drop(meta);
+        if let Some(runtime) = entry.runtime.read().await.as_ref()
+            && let Ok(Some(downloads)) = runtime.downloads()
+        {
+            downloads.cancel_active("hand_paused").await;
+        }
+        Ok((previous_state, takeover_token, summary, eff_url))
     }
 
     async fn takeover_inner(
@@ -3630,6 +3619,7 @@ impl LiveChromiumBackend {
 
         let (previous_state, takeover_token, summary, effective_url) = {
             let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             self.apply_takeover_state(&entry).await?
         };
 
@@ -3758,8 +3748,7 @@ impl LiveChromiumBackend {
         }
 
         let estimated_ram_mb = estimated_ram_mb_for(engine_mode);
-        let existing_entries = self.snapshot_live_entries().await;
-        let (active_hands, current_ram_mb) = self.refresh_entries_rss(&existing_entries).await;
+        let (active_hands, current_ram_mb) = self.admission_usage().await?;
         let in_flight = self.in_flight_creates.load(Ordering::SeqCst);
         self.check_capacity_limits(
             active_hands.saturating_add(in_flight),
@@ -3790,24 +3779,26 @@ impl LiveChromiumBackend {
 
     async fn load_hibernated_storage(
         &self,
-        hand_id: &HandId,
-        fallback_url: &str,
-        in_memory_fallback: Option<StorageSnapshot>,
-    ) -> SahasraResult<StorageSnapshot> {
-        if let Some(vault) = &self.vault
-            && let Some(ckpt) = vault.load_hand_checkpoint(hand_id).await?
-        {
-            let mut decoded = decode_checkpoint_storage(&ckpt);
-            if decoded.url.trim().is_empty() {
-                fallback_url.clone_into(&mut decoded.url);
+        meta: &LiveHandMeta,
+    ) -> SahasraResult<(StorageSnapshot, SnapshotSequence)> {
+        let hand_id = &meta.summary.hand_id;
+        if let Some(vault) = &self.vault {
+            let checkpoint = vault.load_hand_checkpoint(hand_id).await?.ok_or_else(|| {
+                SahasraError::VaultError(format!("missing session checkpoint for hand `{hand_id}`"))
+            })?;
+            if checkpoint.enclave != meta.summary.enclave {
+                return Err(SahasraError::VaultError(format!(
+                    "session checkpoint enclave does not match hand `{hand_id}`"
+                )));
             }
-            return Ok(decoded);
+            let sequence = checkpoint_sequence(&checkpoint.metadata, meta.summary.snapshot_rev)?;
+            return Ok((decode_checkpoint_storage(&checkpoint)?, sequence));
         }
-        Ok(in_memory_fallback.unwrap_or_else(|| StorageSnapshot {
-            url: fallback_url.to_owned(),
-            cookies: Vec::new(),
-            local_storage: BTreeMap::new(),
-        }))
+        meta.hibernated_checkpoint.clone().ok_or_else(|| {
+            SahasraError::Internal(format!(
+                "missing in-memory session checkpoint for hand `{hand_id}`"
+            ))
+        })
     }
 
     async fn try_spawn_pooled_with_storage(
@@ -3860,18 +3851,24 @@ impl LiveChromiumBackend {
         storage: &StorageSnapshot,
         guard: &mut G,
     ) -> SahasraResult<(LiveBrowserRuntime, RestoredStorageCounts, u64)> {
-        if engine_mode == EngineMode::Eco && target_engine != Some(BrowserEngine::Chromium) {
-            let (preferred, strict) = if let Some(explicit) =
-                target_engine.filter(|e| e.engine_mode() == EngineMode::Eco)
-            {
-                (Some(explicit), true)
-            } else {
-                let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
-                let preferred = (enclave_cfg.engine.driver.engine_mode() == EngineMode::Eco)
-                    .then_some(enclave_cfg.engine.driver);
-                (preferred, false)
-            };
-            if let Some((engine, binary)) = self.resolve_external_eco_binary(preferred, strict) {
+        let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
+        match self.resolve_live_browser_target(
+            engine_mode,
+            target_engine,
+            &enclave_cfg,
+            Some(&storage.url),
+        )? {
+            LiveBrowserTarget::Chromium => {}
+            LiveBrowserTarget::NativeEco => {
+                let driver = Arc::new(build_native_eco_driver_for_enclave(&enclave_cfg));
+                let restored = restore_storage_to_native_eco(&driver, storage).await?;
+                let rss_mb = driver
+                    .memory_rss_mb()
+                    .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
+                    .max(1);
+                return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
+            }
+            LiveBrowserTarget::ExternalEco(engine, binary) => {
                 return self
                     .spawn_external_eco_with_storage(
                         hand_id, enclave, engine, binary, storage, guard,
@@ -3880,23 +3877,13 @@ impl LiveChromiumBackend {
             }
         }
 
-        if should_use_native_eco(engine_mode, Some(&storage.url), target_engine) {
-            let enclave_cfg = self.net_guard.resolve_enclave(enclave).await;
-            let driver = Arc::new(build_native_eco_driver_for_enclave(&enclave_cfg));
-            let restored = restore_storage_to_native_eco(&driver, storage).await?;
-            let rss_mb = driver
-                .memory_rss_mb()
-                .unwrap_or(ECO_ENGINE_ESTIMATED_RAM_MB)
-                .max(1);
-            return Ok((LiveBrowserRuntime::NativeEco { driver }, restored, rss_mb));
-        }
-
         if self.probe_os_processes {
             match self
                 .try_spawn_pooled_with_storage(enclave, engine_mode, storage)
                 .await
             {
                 Ok(spawned) => return Ok(spawned),
+                Err(err) if self.shutting_down.load(Ordering::SeqCst) => return Err(err),
                 Err(err) => {
                     tracing::debug!(
                         enclave = %enclave,
@@ -3927,6 +3914,7 @@ impl LiveChromiumBackend {
             profile_dir.clone(),
             debug_port,
             engine_mode,
+            ChromiumStartup::Dedicated,
         );
 
         let process: Arc<dyn ManagedBrowserProcess> = Arc::from(self.launcher.launch(&spec).await?);
@@ -3957,14 +3945,25 @@ impl LiveChromiumBackend {
         let sampled = self.sample_rss_for_pids(&[pid]).await;
         let rss_mb = sampled.get(&pid).copied().unwrap_or(0).max(1);
         Ok((
-            LiveBrowserRuntime::Chromium {
-                profile_dir,
-                driver,
-                process,
-            },
+            LiveBrowserRuntime::chromium(profile_dir, debug_port, driver, process),
             restored,
             rss_mb,
         ))
+    }
+
+    async fn recheck_wake(&self, entry: &LiveHandEntry, mode: EngineMode) -> SahasraResult<()> {
+        let store = self.store.read().await;
+        entry.ensure_open()?;
+        if self.shutting_down.load(Ordering::SeqCst)
+            || !store
+                .hands
+                .get(&entry.hand_id)
+                .is_some_and(|current| std::ptr::eq(current.as_ref(), entry))
+        {
+            return Err(SahasraError::HandNotFound(entry.hand_id.to_string()));
+        }
+        let (active, used_mb) = active_hands_and_ram(&store).await;
+        self.check_capacity_limits(active, used_mb, estimated_ram_mb_for(mode), true)
     }
 
     async fn commit_woken_runtime(
@@ -3976,6 +3975,17 @@ impl LiveChromiumBackend {
         req: &ResumeRequest,
         refreshed_snapshot: Option<SnapshotResponse>,
     ) -> SahasraResult<HandSummary> {
+        let (mut summary, restored_mode) = {
+            let meta = entry.meta.read().await;
+            let mut summary = meta.summary.clone();
+            let starting = summary.state.transition_to(HandState::Starting)?;
+            summary.state = starting.transition_to(HandState::Running)?;
+            let restored_mode = match meta.previous_interaction_mode {
+                InteractionMode::Takeover => InteractionMode::Headless,
+                other => other,
+            };
+            (summary, restored_mode)
+        };
         let pid = runtime.pid();
         let engine = runtime.engine();
         let cleanup_entry = runtime.cleanup_entry();
@@ -3987,58 +3997,60 @@ impl LiveChromiumBackend {
             .filter(|u| !u.is_empty());
         let resolved_title = live_driver.title().await.ok();
 
-        {
-            let mut rt_guard = entry.runtime.write().await;
-            *rt_guard = Some(runtime);
-        }
-        {
-            let mut reg = self
-                .cleanup_registry
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(cleanup) = cleanup_entry {
-                reg.insert(hand_id.clone(), cleanup);
-            } else {
-                reg.remove(hand_id);
+        summary.engine = engine;
+        summary.interaction_mode = restored_mode;
+        summary.pid = pid;
+        summary.rss_mb = rss_mb;
+        summary.updated_at = Utc::now();
+
+        if let Some(snap) = refreshed_snapshot {
+            summary.snapshot_rev = snap.rev;
+            if !snap.url.is_empty() {
+                summary.url = Some(snap.url);
+            }
+            summary.title = Some(snap.title);
+        } else {
+            summary.snapshot_rev = 0;
+            if let Some(url) = resolved_url
+                && (url != "about:blank" || summary.url.is_some())
+            {
+                summary.url = Some(url);
+            }
+            if let Some(title) = resolved_title {
+                summary.title = Some(title);
             }
         }
+        // A parallel launch may have consumed the original headroom during
+        // restoration. Check before writing the vault or consuming the checkpoint.
+        let commit = self.launch_commit.lock().await;
+        if let Err(err) = self.recheck_wake(entry, summary.engine_mode).await {
+            drop(commit);
+            runtime.cleanup(self.probe_os_processes).await;
+            return Err(err);
+        }
+        if let Some(vault) = &self.vault
+            && let Err(err) = vault.store().commit_hand_session(&summary, None).await
+        {
+            drop(commit);
+            runtime.cleanup(self.probe_os_processes).await;
+            return Err(err);
+        }
 
+        *entry.runtime.write().await = Some(runtime);
+        if let Some(cleanup) = cleanup_entry {
+            self.cleanup_registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(hand_id.clone(), cleanup);
+        }
         let mut meta = entry.meta.write().await;
-        let starting = meta.summary.state.transition_to(HandState::Starting)?;
-        let running = starting.transition_to(HandState::Running)?;
-        let restored_mode = match meta.previous_interaction_mode {
-            InteractionMode::Takeover => InteractionMode::Headless,
-            other => other,
-        };
-
-        meta.summary.state = running;
-        meta.summary.engine = engine;
-        meta.summary.interaction_mode = restored_mode;
-        meta.summary.pid = pid;
-        meta.summary.rss_mb = rss_mb;
+        meta.runtime_id = memory::next_runtime_id();
+        meta.summary = summary.clone();
         meta.agent_queue_frozen = false;
         meta.takeover_token = None;
         meta.human_note.clone_from(&req.human_note);
         meta.hibernated_checkpoint = None;
-        meta.summary.updated_at = Utc::now();
-
-        if let Some(snap) = refreshed_snapshot {
-            meta.summary.snapshot_rev = snap.rev;
-            if !snap.url.is_empty() {
-                meta.summary.url = Some(snap.url);
-            }
-            meta.summary.title = Some(snap.title);
-        } else {
-            if let Some(url) = resolved_url
-                && (url != "about:blank" || meta.summary.url.is_some())
-            {
-                meta.summary.url = Some(url);
-            }
-            if let Some(title) = resolved_title {
-                meta.summary.title = Some(title);
-            }
-        }
-        Ok(meta.summary.clone())
+        Ok(summary)
     }
 
     async fn resume_hibernated_locked(
@@ -4046,50 +4058,51 @@ impl LiveChromiumBackend {
         entry: &LiveHandEntry,
         hand_id: &HandId,
         req: &ResumeRequest,
-    ) -> SahasraResult<(HandSummary, StorageSnapshot, RestoredStorageCounts)> {
-        let (enclave_name, engine_mode, previous_engine, fallback_url, mem_checkpoint) = {
-            let meta = entry.meta.read().await;
-            let starting = meta.summary.state.transition_to(HandState::Starting)?;
-            let _ = starting.transition_to(HandState::Running)?;
-            (
-                meta.summary.enclave.clone(),
-                meta.summary.engine_mode,
-                meta.summary.engine,
-                meta.summary
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| "about:blank".to_owned()),
-                meta.hibernated_checkpoint.clone(),
-            )
-        };
+        principal: &str,
+    ) -> SahasraResult<(HandSummary, RestoredStorageCounts)> {
+        let meta = entry.meta.read().await.clone();
+        let enclave_name = &meta.summary.enclave;
+        let engine_mode = meta.summary.engine_mode;
+        let previous_engine = meta.summary.engine;
 
         let mut spawn_guard = self.admit_hibernated_wake(engine_mode).await?;
-        let storage = self
-            .load_hibernated_storage(hand_id, &fallback_url, mem_checkpoint)
-            .await?;
-
-        let resume_target_engine = (engine_mode == EngineMode::Eco
-            && previous_engine.engine_mode() == EngineMode::Eco)
-            .then_some(previous_engine);
+        let (mut storage, sequence) = self.load_hibernated_storage(&meta).await?;
+        if NetPolicyGuard::parse_url_host_port(&storage.url).is_some() {
+            self.enforce_network_url(enclave_name, &storage.url, Some(hand_id.clone()), principal)
+                .await?;
+        }
+        let now = std::time::UNIX_EPOCH
+            .elapsed()
+            .unwrap_or_default()
+            .as_secs_f64();
+        storage
+            .cookies
+            .retain(|cookie| cookie.expires.is_none_or(|expires| expires > now));
 
         let (runtime, restored, rss_mb) = match self
             .spawn_runtime_with_storage(
                 hand_id,
-                &enclave_name,
+                enclave_name,
                 engine_mode,
-                resume_target_engine,
+                Some(previous_engine),
                 &storage,
                 &mut spawn_guard,
             )
             .await
         {
             Ok(ok) => ok,
-            Err(err) => {
-                spawn_guard.disarm();
-                return Err(err);
-            }
+            Err(err) => return Err(err),
         };
 
+        if let Err(err) = validate_session_restore(previous_engine, &runtime, &storage, &restored) {
+            runtime.cleanup(self.probe_os_processes).await;
+            spawn_guard.disarm();
+            return Err(err);
+        }
+        runtime
+            .driver()
+            .continue_snapshot_sequence(hand_id, sequence)
+            .await;
         let refreshed_snapshot = if req.snapshot {
             match runtime
                 .driver()
@@ -4107,38 +4120,11 @@ impl LiveChromiumBackend {
             None
         };
 
-        let summary = self
+        let result = self
             .commit_woken_runtime(entry, hand_id, runtime, rss_mb, req, refreshed_snapshot)
-            .await?;
+            .await;
         spawn_guard.disarm();
-
-        Ok((summary, storage, restored))
-    }
-
-    async fn persist_resumed_hand_checkpoint(
-        &self,
-        summary: &HandSummary,
-        restored_storage: Option<&StorageSnapshot>,
-        effective_url: &str,
-        metadata: Value,
-    ) -> SahasraResult<()> {
-        if let Some(storage) = restored_storage {
-            if let Some(vault) = &self.vault {
-                vault.persist_hand(summary).await?;
-                save_storage_checkpoint_to_vault(
-                    vault,
-                    &summary.hand_id,
-                    &summary.enclave,
-                    storage,
-                    metadata,
-                )
-                .await?;
-            }
-        } else {
-            self.persist_hand_and_checkpoint(summary, effective_url, metadata)
-                .await?;
-        }
-        Ok(())
+        Ok((result?, restored))
     }
 
     async fn resume_inner(
@@ -4155,21 +4141,34 @@ impl LiveChromiumBackend {
             .check_enclave_access(&req_auth, &enclave_name, None)
             .await?;
 
-        let (previous_state, summary, restored_storage, restored_from_checkpoint, restored_counts) = {
+        let (previous_state, summary, restored_from_checkpoint, restored_counts) = {
             let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             let current_state = entry.meta.read().await.summary.state;
             if current_state == HandState::Hibernated {
-                let (summary, storage, counts) = self
-                    .resume_hibernated_locked(&entry, &hand_id, &req)
+                let (summary, counts) = self
+                    .resume_hibernated_locked(&entry, &hand_id, &req, &auth.principal)
                     .await?;
-                (HandState::Hibernated, summary, Some(storage), true, counts)
+                (HandState::Hibernated, summary, true, counts)
             } else {
-                let (prev, summary, _eff_url) =
+                let (prev, summary, effective_url) =
                     Self::apply_paused_resume(&entry, &hand_id, &req).await?;
+                self.persist_hand_and_checkpoint(
+                    &summary,
+                    &effective_url,
+                    json!({
+                        "event": "resume",
+                        "driver": summary.engine,
+                        "previous_state": prev,
+                        "state": summary.state,
+                        "human_note": req.human_note,
+                        "snapshot_rev": summary.snapshot_rev,
+                    }),
+                )
+                .await?;
                 (
                     prev,
                     summary,
-                    None,
                     false,
                     RestoredStorageCounts {
                         url_preserved: true,
@@ -4180,11 +4179,9 @@ impl LiveChromiumBackend {
             }
         };
 
-        let enclave_name = summary.enclave.clone();
         let interaction_mode = summary.interaction_mode;
         let url = summary.url.clone();
         let snapshot_rev = summary.snapshot_rev;
-        let effective_url = url.clone().unwrap_or_else(|| "about:blank".to_owned());
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -4200,31 +4197,15 @@ impl LiveChromiumBackend {
             timestamp: summary.updated_at,
         });
 
-        self.persist_resumed_hand_checkpoint(
-            &summary,
-            restored_storage.as_ref(),
-            &effective_url,
-            json!({
-                "event": "resume",
-                "previous_state": previous_state,
-                "state": summary.state,
-                "restored_from_checkpoint": restored_from_checkpoint,
-                "cookies_restored": restored_counts.cookies_restored,
-                "local_storage_restored": restored_counts.local_storage_restored,
-                "human_note": req.human_note,
-                "snapshot_rev": snapshot_rev,
-            }),
-        )
-        .await?;
-
         self.record_audit(AuditRecord::new(
-            &enclave_name,
+            &summary.enclave,
             Some(hand_id.clone()),
             &auth.principal,
             "hand.resume",
             "ok",
             json!({
                 "previous_state": previous_state,
+                "engine": summary.engine,
                 "interaction_mode": interaction_mode,
                 "snapshot_rev": snapshot_rev,
                 "restored_from_checkpoint": restored_from_checkpoint,
@@ -4237,6 +4218,7 @@ impl LiveChromiumBackend {
 
         Ok(ResumeResponse {
             hand_id,
+            engine: Some(summary.engine),
             previous_state,
             state: HandState::Running,
             interaction_mode,
@@ -4256,53 +4238,57 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         reason: Option<&str>,
     ) -> SahasraResult<(HandState, HandSummary, StorageSnapshot)> {
-        let (previous_state, enclave_name, fallback_url, snapshot_rev) = {
+        let (mut summary, previous_interaction_mode) = {
             let meta = entry.meta.read().await;
-            let from = meta.summary.state;
-            let _ = from.transition_to(HandState::Hibernated)?;
-            let url = meta
-                .summary
-                .url
-                .clone()
-                .unwrap_or_else(|| "about:blank".to_owned());
-            (
-                from,
-                meta.summary.enclave.clone(),
-                url,
-                meta.summary.snapshot_rev,
-            )
+            (meta.summary.clone(), meta.previous_interaction_mode)
         };
+        let previous_state = summary.state;
+        summary.state = previous_state.transition_to(HandState::Hibernated)?;
+        summary.pid = None;
+        summary.rss_mb = 0;
+        if summary.interaction_mode == InteractionMode::Takeover {
+            summary.interaction_mode = previous_interaction_mode;
+        }
 
-        let driver_opt = {
-            let guard = entry.runtime.read().await;
-            guard.as_ref().map(LiveBrowserRuntime::driver)
-        };
-        let storage = export_storage_best_effort(hand_id, driver_opt.as_ref(), &fallback_url).await;
+        entry.ensure_open()?;
+        let driver = entry.current_driver().await?;
+        let storage = capture_session_storage(&driver).await?;
+        let sequence = driver
+            .snapshot_sequence(hand_id, summary.snapshot_rev)
+            .await;
+        summary.snapshot_rev = sequence.rev;
+        if storage.url.is_empty() {
+            return Err(SahasraError::ProtocolError(
+                "browser returned an empty URL while capturing the session checkpoint".to_owned(),
+            ));
+        }
+        if storage.url != "about:blank" || summary.url.is_some() {
+            summary.url = Some(storage.url.clone());
+        }
+        summary.title = driver.title().await.ok().or(summary.title);
+        summary.updated_at = Utc::now();
 
         if let Some(vault) = &self.vault {
-            save_storage_checkpoint_to_vault(
+            persist_hand_storage(
                 vault,
-                hand_id,
-                &enclave_name,
+                &summary,
                 &storage,
                 json!({
                     "event": "hibernate",
+                    "driver": summary.engine,
                     "previous_state": previous_state,
                     "state": HandState::Hibernated,
                     "reason": reason,
                     "cookies_saved": storage.cookies.len(),
                     "local_storage_keys": storage.local_storage.len(),
-                    "snapshot_rev": snapshot_rev,
+                    "snapshot_rev": summary.snapshot_rev,
+                    "next_elem_seq": sequence.next_elem_seq,
                 }),
             )
             .await?;
         }
 
-        let runtime = {
-            let mut guard = entry.runtime.write().await;
-            guard.take()
-        };
-        if let Some(rt) = runtime {
+        if let Some(rt) = entry.runtime.write().await.take() {
             rt.cleanup(self.probe_os_processes).await;
         }
         {
@@ -4313,21 +4299,13 @@ impl LiveChromiumBackend {
             reg.remove(hand_id);
         }
 
-        let summary = {
+        {
             let mut meta = entry.meta.write().await;
-            let next_state = meta.summary.state.transition_to(HandState::Hibernated)?;
-            meta.summary.state = next_state;
-            meta.summary.pid = None;
-            meta.summary.rss_mb = 0;
-            if !storage.url.is_empty() && storage.url != "about:blank" {
-                meta.summary.url = Some(storage.url.clone());
-            }
+            meta.summary = summary.clone();
             meta.agent_queue_frozen = false;
             meta.takeover_token = None;
-            meta.hibernated_checkpoint = Some(storage.clone());
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
-        };
+            meta.hibernated_checkpoint = Some((storage.clone(), sequence));
+        }
 
         Ok((previous_state, summary, storage))
     }
@@ -4336,6 +4314,7 @@ impl LiveChromiumBackend {
         &self,
         hand_id: HandId,
         req: HibernateRequest,
+        governor: Option<&memory::Usage>,
     ) -> SahasraResult<HibernateResponse> {
         let req_auth = self.resolve_request_auth().await?;
         let auth = &req_auth.auth;
@@ -4354,16 +4333,19 @@ impl LiveChromiumBackend {
 
         let (previous_state, summary, storage) = {
             let _op_guard = entry.op_lock.lock().await;
+            if let Some(decision) = governor
+                && !decision.can_still_evict(&*entry.meta.read().await)
+            {
+                return Err(SahasraError::TargetNotActionable(
+                    "hand changed after the memory governor selected it".to_owned(),
+                ));
+            }
             self.hibernate_hand_locked(&entry, &hand_id, reason.as_deref())
                 .await?
         };
 
         let cookies_saved = storage.cookies.len();
         let local_storage_keys = storage.local_storage.len();
-
-        if let Some(vault) = &self.vault {
-            vault.persist_hand(&summary).await?;
-        }
 
         self.emit_event(DaemonEvent::HandStateChanged {
             hand_id: hand_id.clone(),
@@ -4446,6 +4428,7 @@ impl LiveChromiumBackend {
             let mut meta = entry.meta.write().await;
             meta.summary.engine_mode = to_mode;
             meta.summary.engine = new_engine;
+            meta.runtime_id = memory::next_runtime_id();
             meta.summary.pid = new_pid;
             meta.summary.rss_mb = new_rss_mb;
             if let Some(url) = new_url
@@ -4480,6 +4463,7 @@ impl LiveChromiumBackend {
         hand_id: &HandId,
         req: &MigrateRequest,
     ) -> SahasraResult<LiveMigrationOutcome> {
+        entry.ensure_open()?;
         let (current_state, enclave_name, from_mode, from_engine, current_url) = {
             let meta = entry.meta.read().await;
             (
@@ -4550,6 +4534,12 @@ impl LiveChromiumBackend {
             }
         };
 
+        let last_rev = entry.meta.read().await.summary.snapshot_rev;
+        let sequence = old_driver.snapshot_sequence(hand_id, last_rev).await;
+        new_runtime
+            .driver()
+            .continue_snapshot_sequence(hand_id, sequence)
+            .await;
         let summary = self
             .commit_migrated_runtime(entry, hand_id, to_mode, new_runtime, new_rss_mb)
             .await;
@@ -4661,7 +4651,7 @@ impl LiveChromiumBackend {
             .check_enclave_access(&req_auth, &enclave_name, None)
             .await?;
 
-        let (entry, previous_state) = {
+        let entry = {
             let mut store = self.store.write().await;
             let entry = store
                 .hands
@@ -4671,7 +4661,7 @@ impl LiveChromiumBackend {
             let from = entry.meta.read().await.summary.state;
             let _ = from.transition_to(HandState::Closed)?;
             store.hands.remove(&canonical_id);
-            (entry, from)
+            entry
         };
 
         // Cancel any in-flight wait/navigation immediately so `delete_hand` does not block
@@ -4682,7 +4672,7 @@ impl LiveChromiumBackend {
             session.abort();
         }
 
-        let closed_summary = {
+        let (previous_state, closed_summary) = {
             let _op_guard = entry.op_lock.lock().await;
             terminate_live_hand(
                 Arc::clone(&entry),
@@ -4691,12 +4681,7 @@ impl LiveChromiumBackend {
             )
             .await;
 
-            let mut meta = entry.meta.write().await;
-            meta.summary.state = HandState::Closed;
-            meta.summary.rss_mb = 0;
-            meta.summary.pid = None;
-            meta.summary.updated_at = Utc::now();
-            meta.summary.clone()
+            close_live_hand_meta(&entry).await
         };
 
         self.emit_event(DaemonEvent::HandStateChanged {
@@ -4711,7 +4696,10 @@ impl LiveChromiumBackend {
         });
 
         if let Some(vault) = &self.vault {
-            vault.persist_hand(&closed_summary).await?;
+            vault
+                .store()
+                .commit_hand_session(&closed_summary, None)
+                .await?;
         }
 
         self.record_audit(AuditRecord::new(
@@ -5285,8 +5273,7 @@ impl LiveChromiumBackend {
             .filter(|name| !name.is_empty())
             .unwrap_or(&cfg.default_enclave);
         req_auth.require_enclave(target_enclave)?;
-        let entries = self.snapshot_live_entries().await;
-        let (_active_hands, current_ram_mb) = self.refresh_entries_rss(&entries).await;
+        let (_active_hands, current_ram_mb) = self.admission_usage().await?;
         let gate = self.phase7.license().current_gate();
         self.phase7.fleet().plan_placement(
             &gate,
@@ -5832,48 +5819,18 @@ impl LiveChromiumBackend {
         })
     }
 
-    async fn collect_governor_snapshot(&self) -> (u64, usize, usize, Vec<EvictionCandidate>) {
-        let entries = self.snapshot_live_entries().await;
-        let (active_hands, used_mb) = self.refresh_entries_rss(&entries).await;
-
-        let mut hibernated_hands = 0usize;
-        let mut candidates = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let candidate = {
-                let meta = entry.meta.read().await;
-                if meta.summary.state == HandState::Hibernated {
-                    hibernated_hands += 1;
-                }
-                let in_takeover = meta.summary.interaction_mode == InteractionMode::Takeover
-                    || meta.takeover_token.is_some()
-                    || (meta.summary.state == HandState::Paused && meta.agent_queue_frozen);
-                EvictionCandidate {
-                    hand_id: meta.summary.hand_id.clone(),
-                    state: meta.summary.state,
-                    rss_mb: meta.summary.rss_mb,
-                    last_active_at: meta.summary.updated_at,
-                    pinned: false,
-                    in_takeover,
-                }
-            };
-            candidates.push(candidate);
-        }
-
-        (used_mb, active_hands, hibernated_hands, candidates)
-    }
-
     async fn governor_status_inner(&self) -> SahasraResult<RamGovernorStatus> {
         let _auth = self.auth_provider.authenticate(None).await?;
         let limit_mb = self.current_config_snapshot().max_ram_mb;
-        let (used_mb, active_hands, hibernated_hands, candidates) =
-            self.collect_governor_snapshot().await;
+        let snapshot = self.collect_governor_snapshot().await?;
+        let used_mb = snapshot.used_mb;
 
         let utilization_pct = compute_utilization_pct(used_mb, limit_mb);
         let overshoot_pct = compute_overshoot_pct(used_mb, limit_mb);
         let watermark = watermark_for_usage(used_mb, limit_mb);
         let recommended_evictions = if watermark == "critical" {
             let target_reclaim_mb = used_mb.saturating_sub(target_mb_below_warn(limit_mb));
-            RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb)
+            RamGovernor::select_lru_evictions(&snapshot.candidates, target_reclaim_mb)
                 .into_iter()
                 .map(|id| id.to_string())
                 .collect()
@@ -5887,8 +5844,8 @@ impl LiveChromiumBackend {
             limit_mb,
             utilization_pct,
             overshoot_pct,
-            active_hands,
-            hibernated_hands,
+            active_hands: snapshot.active,
+            hibernated_hands: snapshot.hibernated,
             recommended_evictions,
         })
     }
@@ -5902,8 +5859,8 @@ impl LiveChromiumBackend {
         let dry_run = req.dry_run.unwrap_or(false);
         let limit_mb = self.current_config_snapshot().max_ram_mb;
 
-        let (used_mb_before, _active_before, _hibernated_before, candidates) =
-            self.collect_governor_snapshot().await;
+        let snapshot = self.collect_governor_snapshot().await?;
+        let used_mb_before = snapshot.used_mb;
         let watermark_before = watermark_for_usage(used_mb_before, limit_mb);
 
         let target_reclaim_mb = if let Some(force_target) = req.force_target_mb {
@@ -5914,7 +5871,7 @@ impl LiveChromiumBackend {
             0
         };
 
-        let selected = RamGovernor::select_lru_evictions(&candidates, target_reclaim_mb);
+        let selected = RamGovernor::select_lru_evictions(&snapshot.candidates, target_reclaim_mb);
 
         if dry_run {
             let enforcement_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -5940,6 +5897,7 @@ impl LiveChromiumBackend {
                     HibernateRequest {
                         reason: Some("ram governor lru auto-eviction".to_owned()),
                     },
+                    Some(&snapshot),
                 )
                 .await
             {
@@ -5957,8 +5915,7 @@ impl LiveChromiumBackend {
             }
         }
 
-        let entries_after = self.snapshot_live_entries().await;
-        let (active_hands_after, used_mb_after) = self.refresh_entries_rss(&entries_after).await;
+        let (active_hands_after, used_mb_after) = self.refresh_entries_rss(None).await;
         let watermark_after = watermark_for_usage(used_mb_after, limit_mb);
         let overshoot_pct = compute_overshoot_pct(used_mb_after, limit_mb);
 
@@ -6025,55 +5982,63 @@ impl LiveChromiumBackend {
 
     fn resolve_external_eco_binary(
         &self,
-        preferred: Option<BrowserEngine>,
-        strict_preferred: bool,
+        engine: BrowserEngine,
     ) -> Option<(BrowserEngine, PathBuf)> {
-        const CANDIDATES: [BrowserEngine; 3] = [
-            BrowserEngine::Moli,
-            BrowserEngine::Obscura,
-            BrowserEngine::Lightpanda,
-        ];
-
         if self.is_external_eco_disabled() {
             return None;
         }
-        if let Some(eng) = preferred
-            && eng.engine_mode() != EngineMode::Eco
-        {
-            return None;
-        }
+        self.probe_external_eco_override(engine)
+            .or_else(|| self.probe_external_eco_env_or_path(engine))
+    }
 
-        if let Some(eng) = preferred {
-            if let Some(found) = self
-                .probe_external_eco_override(eng)
-                .or_else(|| self.probe_external_eco_env_or_path(eng))
+    fn resolve_live_browser_target(
+        &self,
+        mode: EngineMode,
+        explicit: Option<BrowserEngine>,
+        enclave: &EnclaveConfig,
+        url: Option<&str>,
+    ) -> SahasraResult<LiveBrowserTarget> {
+        let requested = explicit.or_else(|| {
+            (mode == EngineMode::Eco && enclave.engine.driver.engine_mode() == EngineMode::Eco)
+                .then_some(enclave.engine.driver)
+        });
+        if let Some(engine) = requested {
+            if !engine.supports_mode(mode) {
+                return Err(SahasraError::InvalidConfig(format!(
+                    "engine `{engine}` does not support mode `{mode}`"
+                )));
+            }
+            match engine {
+                BrowserEngine::Chromium => return Ok(LiveBrowserTarget::Chromium),
+                BrowserEngine::NativeHttpEco => return native_eco_target(enclave, url),
+                BrowserEngine::Camoufox => {
+                    return Err(SahasraError::BrowserNotFound(
+                        "camoufox is unsupported by the live daemon".to_owned(),
+                    ));
+                }
+                engine => {
+                    let (_, binary) =
+                        self.resolve_external_eco_binary(engine).ok_or_else(|| {
+                            SahasraError::BrowserNotFound(format!(
+                                "requested Eco engine `{engine}` is unavailable"
+                            ))
+                        })?;
+                    return Ok(LiveBrowserTarget::ExternalEco(engine, binary));
+                }
+            }
+        }
+        if mode == EngineMode::Eco {
+            if let Some((engine, binary)) = EXTERNAL_ECO_ENGINES
+                .into_iter()
+                .find_map(|engine| self.resolve_external_eco_binary(engine))
             {
-                return Some(found);
+                return Ok(LiveBrowserTarget::ExternalEco(engine, binary));
             }
-            if strict_preferred {
-                return None;
-            }
-        }
-
-        for engine in CANDIDATES {
-            if preferred == Some(engine) {
-                continue;
-            }
-            if let Some(found) = self.probe_external_eco_override(engine) {
-                return Some(found);
+            if is_native_eco_compatible_url(url) {
+                return native_eco_target(enclave, url);
             }
         }
-
-        for engine in CANDIDATES {
-            if preferred == Some(engine) {
-                continue;
-            }
-            if let Some(found) = self.probe_external_eco_env_or_path(engine) {
-                return Some(found);
-            }
-        }
-
-        None
+        Ok(LiveBrowserTarget::Chromium)
     }
 
     async fn sample_external_eco_rss_mb(&self, pid: u32) -> u64 {
@@ -6261,8 +6226,7 @@ impl LiveChromiumBackend {
 impl ControlPlaneBackend for LiveChromiumBackend {
     fn health(&self) -> BoxFuture<'_, SahasraResult<HealthResponse>> {
         Box::pin(async move {
-            let entries = self.snapshot_live_entries().await;
-            let (active_hands, total_rss_mb) = self.refresh_entries_rss(&entries).await;
+            let (active_hands, total_rss_mb) = self.refresh_entries_rss(None).await;
 
             let max_ram_mb = self.current_config_snapshot().max_ram_mb;
             Ok(HealthResponse {
@@ -6310,8 +6274,10 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(async move {
             let req_auth = self.resolve_request_auth().await?;
             let include_hibernated = filter.include_hibernated.unwrap_or(true);
+            if filter.refresh_usage.unwrap_or(true) {
+                let _ = self.refresh_entries_rss(None).await;
+            }
             let entries = self.snapshot_live_entries().await;
-            let _ = self.refresh_entries_rss(&entries).await;
 
             let mut hands = Vec::with_capacity(entries.len());
             for entry in entries {
@@ -6349,16 +6315,12 @@ impl ControlPlaneBackend for LiveChromiumBackend {
 
     fn get_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
         let hand_id = hand_id.clone();
-        Box::pin(async move {
-            let req_auth = self.resolve_request_auth().await?;
-            let entry = self.get_hand_entry(&hand_id).await?;
-            let _ = self.refresh_entries_rss(std::slice::from_ref(&entry)).await;
-            let summary = entry.meta.read().await.summary.clone();
-            let _ = self
-                .check_enclave_access(&req_auth, &summary.enclave, None)
-                .await?;
-            Ok(summary)
-        })
+        Box::pin(async move { self.hand_summary(&hand_id, false).await })
+    }
+
+    fn get_hand_with_usage(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move { self.hand_summary(&hand_id, true).await })
     }
 
     fn delete_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
@@ -6373,6 +6335,14 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<NavigateResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.navigate_inner(hand_id, req))
+    }
+
+    fn hand_tabs(
+        &self,
+        hand_id: &HandId,
+        request: Option<sahasra_core::tabs::TabRequest>,
+    ) -> BoxFuture<'_, SahasraResult<sahasra_core::tabs::HandTabs>> {
+        Box::pin(self.hand_tabs_inner(hand_id.clone(), request))
     }
 
     fn snapshot(
@@ -6402,6 +6372,29 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(self.network_logs_inner(hand_id, query))
     }
 
+    fn browser_dialog(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDialogStatus>> {
+        Box::pin(self.browser_dialog_inner(hand_id.clone()))
+    }
+
+    fn resolve_browser_dialog(
+        &self,
+        hand_id: &HandId,
+        req: ResolveBrowserDialog,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDialogResolution>> {
+        Box::pin(self.resolve_browser_dialog_inner(hand_id.clone(), req))
+    }
+
+    fn network_detail(
+        &self,
+        hand_id: &HandId,
+        query: NetworkDetailQuery,
+    ) -> BoxFuture<'_, SahasraResult<NetworkDetailResponse>> {
+        Box::pin(self.network_detail_inner(hand_id.clone(), query))
+    }
+
     fn capture_screenshot(
         &self,
         hand_id: &HandId,
@@ -6409,6 +6402,37 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     ) -> BoxFuture<'_, SahasraResult<ScreenshotResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.capture_screenshot_inner(hand_id, req))
+    }
+
+    fn browser_downloads(
+        &self,
+        hand_id: &HandId,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadList>> {
+        Box::pin(self.downloads_list_inner(hand_id.clone()))
+    }
+
+    fn browser_download_status(
+        &self,
+        hand_id: &HandId,
+        id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(self.download_status_inner(hand_id.clone(), id))
+    }
+
+    fn browser_download_content(
+        &self,
+        hand_id: &HandId,
+        id: String,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownloadContent>> {
+        Box::pin(self.download_content_inner(hand_id.clone(), id))
+    }
+
+    fn control_browser_download(
+        &self,
+        hand_id: &HandId,
+        command: BrowserDownloadCommand,
+    ) -> BoxFuture<'_, SahasraResult<BrowserDownload>> {
+        Box::pin(self.download_control_inner(hand_id.clone(), command))
     }
 
     fn capture_pdf(
@@ -6423,6 +6447,22 @@ impl ControlPlaneBackend for LiveChromiumBackend {
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>> {
         let hand_id = hand_id.clone();
         Box::pin(self.act_inner(hand_id, req))
+    }
+
+    fn execute(
+        &self,
+        hand_id: &HandId,
+        req: ExecuteRequest,
+    ) -> BoxFuture<'_, SahasraResult<ExecuteResponse>> {
+        Box::pin(self.execute_inner(hand_id.clone(), req))
+    }
+
+    fn operation_progress(
+        &self,
+        hand_id: &HandId,
+        id: String,
+    ) -> BoxFuture<'_, SahasraResult<ExecutionProgress>> {
+        Box::pin(self.operation_progress_inner(hand_id.clone(), id))
     }
 
     fn takeover(
@@ -6449,7 +6489,7 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         req: HibernateRequest,
     ) -> BoxFuture<'_, SahasraResult<HibernateResponse>> {
         let hand_id = hand_id.clone();
-        Box::pin(self.hibernate_hand_inner(hand_id, req))
+        Box::pin(self.hibernate_hand_inner(hand_id, req, None))
     }
 
     fn migrate_hand(
@@ -6662,7 +6702,35 @@ impl ControlPlaneBackend for LiveChromiumBackend {
         Box::pin(async move {
             let _auth = self.auth_provider.authenticate(None).await?;
             let chromium_bin = self.current_config_snapshot().chromium_bin;
-            Ok(self.phase7.engine_matrix(chromium_bin.as_deref()))
+            let mut report = self.phase7.engine_matrix(chromium_bin.as_deref());
+            for entry in &mut report.entries {
+                let Some(engine) = entry.engine.filter(|e| EXTERNAL_ECO_ENGINES.contains(e)) else {
+                    continue;
+                };
+                if self.is_external_eco_disabled() || !self.probe_os_processes {
+                    entry.available = false;
+                    entry.binary_path = None;
+                    entry.discovery_source = None;
+                }
+                if !self.is_external_eco_disabled()
+                    && let Some((_, path)) = self.probe_external_eco_override(engine)
+                {
+                    entry.available = true;
+                    entry.binary_path = Some(path);
+                    entry.discovery_source = Some(DiscoverySource::ConfigOverride);
+                }
+            }
+            let default_eco_engine = EXTERNAL_ECO_ENGINES
+                .into_iter()
+                .find(|engine| {
+                    report
+                        .entry(engine.as_str())
+                        .is_some_and(|entry| entry.available)
+                })
+                .unwrap_or(BrowserEngine::NativeHttpEco)
+                .as_str();
+            default_eco_engine.clone_into(&mut report.default_eco_engine);
+            Ok(report)
         })
     }
 
@@ -6998,8 +7066,15 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             if cookies.is_empty() {
                 return Ok(0);
             }
-            let runtime = entry.runtime.read().await;
-            let injected = match runtime.as_ref().map(LiveBrowserRuntime::driver) {
+            let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
+            let driver = entry
+                .runtime
+                .read()
+                .await
+                .as_ref()
+                .map(LiveBrowserRuntime::driver);
+            let injected = match driver {
                 Some(LiveHandDriver::Chromium(driver)) => {
                     restore_cookies_to_driver(driver.as_ref(), &cookies).await
                 }
@@ -7032,11 +7107,30 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                     }
                 }
                 None => {
-                    let mut meta = entry.meta.write().await;
-                    if let Some(cp) = meta.hibernated_checkpoint.as_mut() {
-                        cp.cookies.extend(cookies.clone());
+                    let meta = entry.meta.read().await.clone();
+                    let (mut storage, sequence) = self.load_hibernated_storage(&meta).await?;
+                    let mut summary = meta.summary;
+                    summary.updated_at = Utc::now();
+                    let count = cookies.len();
+                    merge_cookies(&mut storage.cookies, cookies);
+                    if let Some(vault) = &self.vault {
+                        persist_hand_storage(
+                            vault,
+                            &summary,
+                            &storage,
+                            json!({
+                                "event": "hibernate",
+                                "cookies_saved": storage.cookies.len(),
+                                "snapshot_rev": sequence.rev,
+                                "next_elem_seq": sequence.next_elem_seq,
+                            }),
+                        )
+                        .await?;
                     }
-                    cookies.len()
+                    let mut meta = entry.meta.write().await;
+                    meta.summary.updated_at = summary.updated_at;
+                    meta.hibernated_checkpoint = Some((storage, sequence));
+                    return Ok(count);
                 }
             };
             entry.meta.write().await.summary.updated_at = Utc::now();
@@ -7066,6 +7160,8 @@ impl ControlPlaneBackend for LiveChromiumBackend {
             let _ = self
                 .check_enclave_access(&req_auth, &enclave_name, None)
                 .await?;
+            let _op_guard = entry.op_lock.lock().await;
+            entry.ensure_open()?;
             let runtime = entry.runtime.read().await;
             if let Some(rt) = runtime.as_ref() {
                 let driver = rt.driver();
@@ -7076,9 +7172,10 @@ impl ControlPlaneBackend for LiveChromiumBackend {
                 }
             }
             drop(runtime);
-            let meta = entry.meta.read().await;
-            if let Some(cp) = &meta.hibernated_checkpoint {
-                return Ok(cp.cookies.clone());
+            let meta = entry.meta.read().await.clone();
+            if meta.summary.state == HandState::Hibernated {
+                let (storage, _) = self.load_hibernated_storage(&meta).await?;
+                return Ok(storage.cookies);
             }
             Ok(Vec::new())
         })
@@ -7346,6 +7443,81 @@ fn now_timestamp_ms() -> u64 {
     u64::try_from(Utc::now().timestamp_millis()).unwrap_or(0)
 }
 
+// Stream dimensions map input into the page's viewport. The configured
+// maximum controls the encoded preview and may be much smaller than the page.
+fn screencast_clip(metrics: &Value, cfg: &ScreencastConfig) -> Option<(u32, u32, Value)> {
+    let viewport = metrics
+        .get("cssVisualViewport")
+        .or_else(|| metrics.get("visualViewport"))?;
+    let width = u32::try_from(viewport.get("clientWidth")?.as_u64()?).ok()?;
+    let height = u32::try_from(viewport.get("clientHeight")?.as_u64()?).ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let scale = (f64::from(cfg.max_width) / f64::from(width))
+        .min(f64::from(cfg.max_height) / f64::from(height))
+        .min(1.0);
+    let clip = json!({
+        "x": viewport.get("pageX")?.as_f64()?,
+        "y": viewport.get("pageY")?.as_f64()?,
+        "width": width,
+        "height": height,
+        "scale": scale,
+    });
+    Some((width, height, clip))
+}
+
+async fn capture_idle_viewport(
+    hand_id: &HandId,
+    driver: &ChromiumCdpDriver,
+    cfg: &ScreencastConfig,
+) -> Option<(u32, u32, String)> {
+    let geometry = driver
+        .client()
+        .call("Page.getLayoutMetrics", json!({}))
+        .await
+        .ok()
+        .and_then(|value| screencast_clip(&value, cfg));
+    let Some((width, height, clip)) = geometry else {
+        // Older endpoints can omit metrics. Use the original unscaled image
+        // dimensions instead of inventing coordinates from the request.
+        let shot = driver
+            .capture_screenshot(
+                hand_id,
+                &ScreenshotRequest {
+                    format: cfg.format.clone(),
+                    quality: Some(cfg.quality),
+                    ..ScreenshotRequest::default()
+                },
+            )
+            .await
+            .ok()?;
+        return (shot.width > 0 && shot.height > 0 && !shot.data_b64.is_empty()).then_some((
+            shot.width,
+            shot.height,
+            shot.data_b64,
+        ));
+    };
+    let mut params = json!({
+        "format": cfg.format,
+        "clip": clip,
+        "captureBeyondViewport": false,
+        "optimizeForSpeed": true,
+    });
+    if cfg.format != "png" {
+        params["quality"] = json!(cfg.quality);
+    }
+    let mut result = driver
+        .client()
+        .call("Page.captureScreenshot", params)
+        .await
+        .ok()?;
+    let Value::String(data) = result.get_mut("data")?.take() else {
+        return None;
+    };
+    (!data.is_empty()).then_some((width, height, data))
+}
+
 async fn capture_screencast_fallback_frame(
     hand_id: &HandId,
     driver: &ChromiumCdpDriver,
@@ -7354,39 +7526,22 @@ async fn capture_screencast_fallback_frame(
     fps_target: u8,
     seq: &mut u64,
 ) -> Option<ScreencastWireFrame> {
-    let params = if sanitized.format == "png" {
-        json!({ "format": "png", "optimizeForSpeed": true })
-    } else {
-        json!({
-            "format": sanitized.format,
-            "quality": sanitized.quality,
-            "optimizeForSpeed": true,
-        })
-    };
-
-    let screenshot_res = tokio::select! {
+    let (width, height, data_base64) = tokio::select! {
         biased;
         () = tx.closed() => return None,
-        res = driver.client().call_with_timeout(
-            "Page.captureScreenshot",
-            params,
+        res = tokio::time::timeout(
             Duration::from_secs(3),
-        ) => res,
+            capture_idle_viewport(hand_id, driver, sanitized),
+        ) => res.ok()??,
     };
-
-    let val = screenshot_res.ok()?;
-    let data = val
-        .get("data")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())?;
     *seq = seq.saturating_add(1);
     Some(ScreencastWireFrame {
         hand_id: hand_id.to_string(),
         seq: *seq,
         format: sanitized.format.clone(),
-        data_base64: data.to_owned(),
-        width: sanitized.max_width,
-        height: sanitized.max_height,
+        data_base64,
+        width,
+        height,
         timestamp_ms: now_timestamp_ms(),
         fps_target,
     })
@@ -7544,8 +7699,10 @@ async fn run_live_screencast_forwarder(
         }
     }
 
-    let _ = tokio::time::timeout(Duration::from_secs(2), driver.stop_screencast()).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), driver.release_screencast(cdp_rx)).await;
 }
+
+mod network_detail;
 
 // -----------------------------------------------------------------------------
 // Launch, CDP /json/list HTTP/1.1 polling, Load Readiness, Cleanup & RSS Helpers
@@ -7583,19 +7740,28 @@ fn is_native_eco_compatible_url(url: Option<&str>) -> bool {
         return true;
     };
     raw.eq_ignore_ascii_case("about:blank")
-        || (raw.len() >= 5 && raw[..5].eq_ignore_ascii_case("data:"))
-        || (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://"))
-        || (raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://"))
+        || ["data:", "http://", "https://"].iter().any(|prefix| {
+            raw.get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+        })
 }
 
-fn should_use_native_eco(
-    engine_mode: EngineMode,
+fn native_eco_target(
+    enclave: &EnclaveConfig,
     url: Option<&str>,
-    target_engine: Option<BrowserEngine>,
-) -> bool {
-    engine_mode == EngineMode::Eco
-        && target_engine != Some(BrowserEngine::Chromium)
-        && is_native_eco_compatible_url(url)
+) -> SahasraResult<LiveBrowserTarget> {
+    if enclave.network.routing_mode == RoutingMode::Proxy {
+        return Err(SahasraError::InvalidConfig(format!(
+            "native_http_eco does not support the managed upstream proxy for enclave `{}`",
+            enclave.enclave.name
+        )));
+    }
+    if !is_native_eco_compatible_url(url) {
+        return Err(SahasraError::InvalidConfig(
+            "native_http_eco requires an HTTP(S), data, or about:blank URL".to_owned(),
+        ));
+    }
+    Ok(LiveBrowserTarget::NativeEco)
 }
 
 async fn restore_storage_to_native_eco(
@@ -7657,6 +7823,80 @@ async fn export_storage_best_effort(
     storage
 }
 
+async fn capture_session_storage(driver: &LiveHandDriver) -> SahasraResult<StorageSnapshot> {
+    let LiveHandDriver::Chromium(cdp) = driver else {
+        return driver.export_storage().await;
+    };
+    let cdp = cdp.client();
+    // The page target's cookie jar includes cookies scoped to paths other than
+    // the current URL and is isolated to this Hand's browser context.
+    let cookies = cdp.call("Network.getAllCookies", json!({})).await?;
+    let cookies = decode_session_cookies(cookies)?;
+    // Storage's named properties can hide keys such as __proto__. Read the
+    // Storage API directly, with the document URL from the same evaluation.
+    let result = cdp
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": r"(() => {
+                    const entries = [];
+                    if (location.origin !== 'null' || location.protocol === 'file:') {
+                        const storage = window.localStorage;
+                        for (let i = 0; i < storage.length; i++) {
+                            const key = storage.key(i);
+                            entries.push([key, storage.getItem(key)]);
+                        }
+                    }
+                    return [location.href, entries];
+                })()",
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    let (url, entries): (String, Vec<(String, String)>) =
+        serde_json::from_value(result["result"]["value"].clone()).map_err(|_| {
+            SahasraError::ProtocolError("failed to capture browser localStorage".to_owned())
+        })?;
+    Ok(StorageSnapshot {
+        url,
+        cookies,
+        local_storage: entries.into_iter().collect(),
+    })
+}
+
+fn decode_session_cookies(mut response: Value) -> SahasraResult<Vec<CookieRecord>> {
+    #[derive(serde::Deserialize)]
+    struct ChromiumCookie {
+        #[serde(flatten)]
+        record: CookieRecord,
+        #[serde(rename = "httpOnly", default)]
+        http_only: bool,
+        #[serde(rename = "sameSite")]
+        same_site: Option<String>,
+        #[serde(rename = "partitionKey")]
+        partition_key: Option<Value>,
+        #[serde(rename = "partitionKeyOpaque", default)]
+        partition_key_opaque: bool,
+    }
+    let cookies: Vec<ChromiumCookie> = serde_json::from_value(response["cookies"].take())
+        .map_err(|_| SahasraError::ProtocolError("failed to capture browser cookies".to_owned()))?;
+    cookies
+        .into_iter()
+        .map(|entry| {
+            if entry.partition_key.is_some() || entry.partition_key_opaque {
+                return Err(SahasraError::ProtocolError(
+                    "session checkpoints do not support partitioned browser cookies".to_owned(),
+                ));
+            }
+            let mut cookie = entry.record;
+            cookie.http_only = entry.http_only;
+            cookie.same_site = entry.same_site;
+            cookie.expires = cookie.expires.filter(|expiry| *expiry > 0.0);
+            Ok(cookie)
+        })
+        .collect()
+}
+
 async fn restore_cookies_to_driver(driver: &dyn BrowserDriver, cookies: &[CookieRecord]) -> usize {
     if cookies.is_empty() {
         return 0;
@@ -7714,32 +7954,148 @@ async fn restore_storage_to_driver(
 
     let target_url = storage.url.trim();
     let has_target_url = !target_url.is_empty() && !target_url.eq_ignore_ascii_case("about:blank");
-    let url_preserved = if has_target_url {
+    let preload = if !storage.local_storage.is_empty()
+        && NetPolicyGuard::parse_url_host_port(target_url).is_some()
+    {
+        Some(register_local_storage_preload(driver.client(), storage).await?)
+    } else {
+        None
+    };
+    let navigation = async {
+        if !has_target_url {
+            return Ok(true);
+        }
         let mut events = driver.client().subscribe_events();
         driver.navigate(target_url).await?;
         let ready =
             wait_for_page_ready(driver, &mut events, Some("about:blank"), Some(target_url)).await?;
-        if ready.url.is_empty() {
-            driver
-                .current_url()
-                .await
-                .ok()
-                .is_some_and(|actual| urls_roughly_match(&actual, target_url))
+        Ok::<_, SahasraError>(urls_roughly_match(&ready.url, target_url))
+    }
+    .await;
+    let removal = if let Some(ref identifier) = preload {
+        driver
+            .client()
+            .call(
+                "Page.removeScriptToEvaluateOnNewDocument",
+                json!({ "identifier": identifier }),
+            )
+            .await
+            .map(|_| ())
+    } else {
+        Ok(())
+    };
+    let url_preserved = navigation?;
+    removal?;
+    let local_storage_restored = if preload.is_some() {
+        if url_preserved && local_storage_preload_applied(driver.client()).await? {
+            storage.local_storage.len()
         } else {
-            urls_roughly_match(&ready.url, target_url)
+            0
         }
     } else {
-        true
+        restore_local_storage_to_driver(
+            driver,
+            &storage.local_storage,
+            has_target_url && url_preserved,
+        )
+        .await
     };
-
-    let local_storage_restored =
-        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
 
     Ok(RestoredStorageCounts {
         url_preserved,
         cookies_restored,
         local_storage_restored,
     })
+}
+
+const SESSION_RESTORE_WORLD: &str = "sahasra-session-restore";
+
+async fn register_local_storage_preload(
+    client: &CdpClient,
+    storage: &StorageSnapshot,
+) -> SahasraResult<String> {
+    let entries = serde_json::to_string(&storage.local_storage)
+        .map_err(|_| SahasraError::Internal("failed to encode session localStorage".to_owned()))?;
+    let target = json!(storage.url);
+    let encoded = json!(entries);
+    // Run in the top frame's isolated world before page scripts, and only for
+    // the checkpoint origin. A redirect must not receive another site's keys.
+    let source = format!(
+        r"(() => {{
+            if (window !== window.top || location.origin !== new URL({target}).origin) return;
+            for (const [key, value] of Object.entries(JSON.parse({encoded}))) {{
+                localStorage.setItem(key, value);
+            }}
+            globalThis.localStorageRestored = true;
+        }})()"
+    );
+    let result = client
+        .call(
+            "Page.addScriptToEvaluateOnNewDocument",
+            json!({ "source": source, "worldName": SESSION_RESTORE_WORLD }),
+        )
+        .await?;
+    result["identifier"]
+        .as_str()
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| {
+            SahasraError::ProtocolError("missing localStorage preload identifier".to_owned())
+        })
+}
+
+async fn local_storage_preload_applied(client: &CdpClient) -> SahasraResult<bool> {
+    let frames = client.call("Page.getFrameTree", json!({})).await?;
+    let frame_id = frames["frameTree"]["frame"]["id"].as_str().ok_or_else(|| {
+        SahasraError::ProtocolError("missing session restore frame ID".to_owned())
+    })?;
+    let world = client
+        .call(
+            "Page.createIsolatedWorld",
+            json!({ "frameId": frame_id, "worldName": SESSION_RESTORE_WORLD }),
+        )
+        .await?;
+    let context_id = world["executionContextId"].as_u64().ok_or_else(|| {
+        SahasraError::ProtocolError("missing session restore execution context".to_owned())
+    })?;
+    let result = client
+        .call(
+            "Runtime.evaluate",
+            json!({
+                "expression": "globalThis.localStorageRestored === true",
+                "contextId": context_id,
+                "returnByValue": true,
+            }),
+        )
+        .await?;
+    Ok(result["result"]["value"].as_bool() == Some(true))
+}
+
+fn validate_session_restore(
+    engine: BrowserEngine,
+    runtime: &LiveBrowserRuntime,
+    storage: &StorageSnapshot,
+    restored: &RestoredStorageCounts,
+) -> SahasraResult<()> {
+    if runtime.engine() != engine {
+        return Err(SahasraError::ProtocolError(format!(
+            "session requires `{engine}` but started `{}`",
+            runtime.engine()
+        )));
+    }
+    if !restored.url_preserved
+        || restored.cookies_restored != storage.cookies.len()
+        || restored.local_storage_restored != storage.local_storage.len()
+    {
+        return Err(SahasraError::ProtocolError(format!(
+            "incomplete session restore (URL matched: {}, cookies: {}/{}, localStorage: {}/{})",
+            restored.url_preserved,
+            restored.cookies_restored,
+            storage.cookies.len(),
+            restored.local_storage_restored,
+            storage.local_storage.len(),
+        )));
+    }
+    Ok(())
 }
 
 async fn restore_storage_to_external_eco(
@@ -7761,8 +8117,12 @@ async fn restore_storage_to_external_eco(
         true
     };
 
-    let local_storage_restored =
-        restore_local_storage_to_driver(driver, &storage.local_storage, has_target_url).await;
+    let local_storage_restored = restore_local_storage_to_driver(
+        driver,
+        &storage.local_storage,
+        has_target_url && url_preserved,
+    )
+    .await;
 
     Ok(RestoredStorageCounts {
         url_preserved,
@@ -7966,10 +8326,9 @@ async fn cleanup_external_eco_runtime(
     }
 }
 
-async fn save_storage_checkpoint_to_vault(
+async fn persist_hand_storage(
     vault: &VaultPersistence,
-    hand_id: &HandId,
-    enclave: &str,
+    summary: &HandSummary,
     storage: &StorageSnapshot,
     metadata: Value,
 ) -> SahasraResult<()> {
@@ -7982,27 +8341,63 @@ async fn save_storage_checkpoint_to_vault(
         ))
     })?;
     let checkpoint = SessionCheckpoint::new(
-        hand_id.clone(),
-        enclave,
+        summary.hand_id.clone(),
+        &summary.enclave,
         &storage.url,
         cookies_json,
         local_storage_json,
         metadata,
     );
-    vault.store().save_checkpoint(&checkpoint).await
+    vault
+        .store()
+        .commit_hand_session(summary, Some(&checkpoint))
+        .await
 }
 
-fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> StorageSnapshot {
-    let cookies =
-        serde_json::from_value::<Vec<CookieRecord>>(checkpoint.cookies.clone()).unwrap_or_default();
-    let local_storage =
-        serde_json::from_value::<BTreeMap<String, String>>(checkpoint.local_storage.clone())
-            .unwrap_or_default();
-    StorageSnapshot {
+fn checkpoint_sequence(metadata: &Value, last_rev: u64) -> SahasraResult<SnapshotSequence> {
+    // Legacy checkpoints did not persist the element counter. Reserve the
+    // low 32 bits for those old bindings and start a new, JS-safe range.
+    const LEGACY_COUNTER_FLOOR: u64 = 1 << 32;
+    let invalid =
+        || SahasraError::VaultError("invalid snapshot counters in session checkpoint".into());
+    let rev = match metadata.get("snapshot_rev") {
+        Some(value) => value.as_u64().ok_or_else(invalid)?.max(last_rev),
+        None => last_rev,
+    };
+    let (rev, next_elem_seq) = match metadata.get("next_elem_seq") {
+        Some(value) => (rev, value.as_u64().ok_or_else(invalid)?),
+        None => (rev.max(LEGACY_COUNTER_FLOOR), LEGACY_COUNTER_FLOOR),
+    };
+    if next_elem_seq == 0 || next_elem_seq == u64::MAX || rev == u64::MAX {
+        return Err(invalid());
+    }
+    Ok(SnapshotSequence { rev, next_elem_seq })
+}
+
+fn decode_checkpoint_storage(checkpoint: &SessionCheckpoint) -> SahasraResult<StorageSnapshot> {
+    let cookies = serde_json::from_value(checkpoint.cookies.clone()).map_err(|_| {
+        SahasraError::VaultError(format!(
+            "invalid cookies in checkpoint for hand `{}`",
+            checkpoint.hand_id
+        ))
+    })?;
+    let local_storage = serde_json::from_value(checkpoint.local_storage.clone()).map_err(|_| {
+        SahasraError::VaultError(format!(
+            "invalid localStorage in checkpoint for hand `{}`",
+            checkpoint.hand_id
+        ))
+    })?;
+    if checkpoint.url.trim().is_empty() {
+        return Err(SahasraError::VaultError(format!(
+            "empty URL in checkpoint for hand `{}`",
+            checkpoint.hand_id,
+        )));
+    }
+    Ok(StorageSnapshot {
         url: checkpoint.url.clone(),
         cookies,
         local_storage,
-    }
+    })
 }
 
 async fn active_hands_and_ram(store: &LiveStore) -> (usize, u64) {
@@ -8102,9 +8497,16 @@ fn is_builtin_chromium_launch_flag(flag: &str) -> bool {
         flag,
         "--headless=new"
             | "--disable-background-networking"
+            | "--disable-backgrounding-occluded-windows"
             | "--no-first-run"
             | "--no-default-browser-check"
     )
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ChromiumStartup {
+    Pooled,
+    Dedicated,
 }
 
 fn build_chromium_launch_spec(
@@ -8113,11 +8515,18 @@ fn build_chromium_launch_spec(
     profile_dir: PathBuf,
     debug_port: u16,
     engine_mode: EngineMode,
+    startup: ChromiumStartup,
 ) -> BrowserLaunchSpec {
     let mut spec = BrowserLaunchSpec::new(hand_id.clone(), binary, profile_dir);
     spec.headless = true;
     spec.remote_debugging_port = debug_port;
+    // Dedicated launches attach to the first page. A pooled host attaches to
+    // the browser endpoint and creates its first page in an isolated context.
+    // Keep the blank URL for builds that ignore the optional switch.
     spec.initial_url = Some("about:blank".to_owned());
+    if matches!(startup, ChromiumStartup::Pooled) {
+        push_unique_arg(&mut spec.extra_args, "--no-startup-window");
+    }
     push_unique_arg(
         &mut spec.extra_args,
         &format!("--window-size={DEFAULT_VIEWPORT_WIDTH},{DEFAULT_VIEWPORT_HEIGHT}"),
@@ -8205,6 +8614,19 @@ async fn terminate_live_hand(
     reg.remove(&entry.hand_id);
 }
 
+async fn close_live_hand_meta(entry: &LiveHandEntry) -> (HandState, HandSummary) {
+    let mut meta = entry.meta.write().await;
+    let previous_state = meta.summary.state;
+    meta.summary.state = HandState::Closed;
+    meta.summary.pid = None;
+    meta.summary.rss_mb = 0;
+    meta.summary.updated_at = Utc::now();
+    meta.agent_queue_frozen = false;
+    meta.takeover_token = None;
+    meta.hibernated_checkpoint = None;
+    (previous_state, meta.summary.clone())
+}
+
 async fn close_unused_default_targets(browser_cdp: &CdpClient, keep_target_id: &str) {
     let Ok(val) = browser_cdp
         .call_with_timeout("Target.getTargets", json!({}), BROWSER_CLOSE_RPC_TIMEOUT)
@@ -8272,6 +8694,12 @@ async fn release_pooled_browser_context(
     target_id: &str,
     probe_os_processes: bool,
 ) {
+    let slot = pool.slot(&host.host_key);
+    let mut cached = slot.lock().await;
+    let active = host.active_hands.load(Ordering::SeqCst);
+    if active == 0 {
+        return;
+    }
     let alive = host.is_alive().await;
     if alive {
         let _ = host
@@ -8292,21 +8720,16 @@ async fn release_pooled_browser_context(
             .await;
     }
 
-    let remaining = host.decrement_active_hands();
     let dead_after_close = !alive || !host.is_alive().await;
 
-    let should_shutdown = {
-        let mut guard = pool.lock().await;
-        let is_current = guard
-            .get(&host.host_key)
-            .is_some_and(|existing| Arc::ptr_eq(existing, host));
-        if is_current && (remaining == 0 || dead_after_close) {
-            guard.remove(&host.host_key);
-        }
-        remaining == 0
-    };
-
-    if should_shutdown {
+    // Context admission and the last decrement hold the same per-key lock.
+    // A previously evicted host still belongs to its remaining Hands.
+    let remaining = active - 1;
+    host.active_hands.store(remaining, Ordering::SeqCst);
+    if remaining == 0 || dead_after_close {
+        chromium_pool::evict_if_current(&mut cached, host);
+    }
+    if remaining == 0 {
         host.shutdown_host(probe_os_processes).await;
     }
 }
@@ -8782,6 +9205,23 @@ async fn wait_for_page_ready(
     previous_url: Option<&str>,
     expected_url: Option<&str>,
 ) -> SahasraResult<PageReadyMetadata> {
+    driver
+        .client()
+        .while_no_dialog(wait_for_page_ready_inner(
+            driver,
+            events,
+            previous_url,
+            expected_url,
+        ))
+        .await
+}
+
+async fn wait_for_page_ready_inner(
+    driver: &ChromiumCdpDriver,
+    events: &mut broadcast::Receiver<CdpEvent>,
+    previous_url: Option<&str>,
+    expected_url: Option<&str>,
+) -> SahasraResult<PageReadyMetadata> {
     let started = Instant::now();
     let deadline = started + PAGE_LOAD_TIMEOUT;
     let same_doc_fragment = is_same_document_fragment(previous_url, expected_url);
@@ -8914,14 +9354,14 @@ fn distribute_shared_rss_mb(host_rss_mb: u64, sharing_hands: usize, slot: usize)
     let base = host_rss_mb / divisor;
     let remainder = host_rss_mb % divisor;
     let extra = u64::from(slot_u64 < remainder);
-    base.saturating_add(extra).max(1)
+    base.saturating_add(extra)
 }
 
 /// Samples resident memory (MiB) for each requested root PID.
 ///
 /// On macOS, discovers each root's full descendant process tree via `ps -axo pid=,ppid=,rss=`
 /// and queries true shared-page-adjusted physical footprint (`phys_footprint`) in a single
-/// batched `footprint --noCategories -f bytes` invocation, falling back per root to `ps` RSS
+/// batched `footprint --noCategories -f bytes` invocation, falling back per PID to `ps` RSS
 /// and [`SysinfoMemorySampler`].
 ///
 /// On Linux, sums proportional set size (`Pss:` from `/proc/<pid>/smaps_rollup`) across each
@@ -8961,17 +9401,13 @@ async fn sample_process_tree_rss_mb(
 
 #[cfg(unix)]
 async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u64>> {
-    let output = tokio::process::Command::new("ps")
-        .args(["-axo", "pid=,ppid=,rss="])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
-    if !output.status.success() {
+    let mut command = tokio::process::Command::new("ps");
+    command.args(["-axo", "pid=,ppid=,rss="]);
+    let (status, output) = run_memory_probe(&mut command, Duration::from_secs(2)).await?;
+    if !status.success() {
         return None;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = String::from_utf8_lossy(&output);
     let (trees, ps_rss_kib_by_pid) = parse_ps_process_trees(&stdout, root_pids);
     if trees.is_empty() {
         return Some(HashMap::new());
@@ -8989,50 +9425,37 @@ async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u6
             }
         }
         if let Some(footprint_bytes) = sample_macos_footprint_bytes(&all_tree_pids).await {
-            let mut totals = HashMap::with_capacity(trees.len());
-            for (&root, tree) in &trees {
-                let mut total_bytes = 0_u64;
-                let mut matched_any = false;
-                for &pid in tree {
-                    if let Some(&bytes) = footprint_bytes.get(&pid) {
-                        total_bytes = total_bytes.saturating_add(bytes);
-                        matched_any = true;
-                    }
-                }
-                if matched_any {
-                    totals.insert(root, total_bytes.div_ceil(1024 * 1024));
-                } else {
-                    let fallback_kib: u64 = tree
-                        .iter()
-                        .filter_map(|pid| ps_rss_kib_by_pid.get(pid))
-                        .copied()
-                        .sum();
-                    totals.insert(root, fallback_kib.div_ceil(1024));
-                }
-            }
-            return Some(totals);
+            return Some(macos_process_tree_mib(
+                &trees,
+                &footprint_bytes,
+                &ps_rss_kib_by_pid,
+            ));
         }
     }
 
     #[cfg(target_os = "linux")]
     {
-        let mut totals = HashMap::with_capacity(trees.len());
-        for (&root, tree) in &trees {
-            let mut total_kib = 0_u64;
-            for &pid in tree {
-                let pss_kib = std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
-                    .ok()
-                    .and_then(|text| parse_linux_smaps_rollup_pss_kib(&text))
-                    .or_else(|| ps_rss_kib_by_pid.get(&pid).copied())
-                    .unwrap_or(0);
-                total_kib = total_kib.saturating_add(pss_kib);
+        tokio::task::spawn_blocking(move || {
+            let mut totals = HashMap::with_capacity(trees.len());
+            for (root, tree) in trees {
+                let mut total_kib = 0_u64;
+                for pid in tree {
+                    let pss_kib = fs::read_to_string(format!("/proc/{pid}/smaps_rollup"))
+                        .ok()
+                        .and_then(|text| parse_linux_smaps_rollup_pss_kib(&text))
+                        .or_else(|| ps_rss_kib_by_pid.get(&pid).copied())
+                        .unwrap_or(0);
+                    total_kib = total_kib.saturating_add(pss_kib);
+                }
+                totals.insert(root, total_kib.div_ceil(1024));
             }
-            totals.insert(root, total_kib.div_ceil(1024));
-        }
-        return Some(totals);
+            totals
+        })
+        .await
+        .ok()
     }
 
-    #[allow(unreachable_code)]
+    #[cfg(not(target_os = "linux"))]
     {
         let mut totals = HashMap::with_capacity(trees.len());
         for (&root, tree) in &trees {
@@ -9047,6 +9470,43 @@ async fn sample_unix_ps_tree_rss_mb(root_pids: &[u32]) -> Option<HashMap<u32, u6
     }
 }
 
+#[cfg(unix)]
+async fn run_memory_probe(
+    command: &mut tokio::process::Command,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .ok()?;
+    collect_memory_probe_output(&mut child, timeout).await
+}
+
+#[cfg(unix)]
+async fn collect_memory_probe_output(
+    child: &mut tokio::process::Child,
+    timeout: Duration,
+) -> Option<(std::process::ExitStatus, Vec<u8>)> {
+    let mut stdout = child.stdout.take()?;
+    let mut output = Vec::new();
+    if let Ok(Ok((status, _))) = tokio::time::timeout(timeout, async {
+        tokio::try_join!(child.wait(), stdout.read_to_end(&mut output))
+    })
+    .await
+    {
+        return Some((status, output));
+    }
+
+    // Keep ownership of the child on timeout so it can be terminated and reaped.
+    drop(stdout);
+    let _ = child.start_kill();
+    let _ = tokio::time::timeout(Duration::from_millis(250), child.wait()).await;
+    None
+}
+
 #[cfg(target_os = "macos")]
 async fn sample_macos_footprint_bytes(pids: &[u32]) -> Option<HashMap<u32, u64>> {
     if pids.is_empty() {
@@ -9057,17 +9517,39 @@ async fn sample_macos_footprint_bytes(pids: &[u32]) -> Option<HashMap<u32, u64>>
     for &pid in pids {
         cmd.arg(pid.to_string());
     }
-    let output = tokio::time::timeout(
-        Duration::from_secs(5),
-        cmd.stdin(Stdio::null()).stderr(Stdio::null()).output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    // A nonzero exit can accompany usable measurements for surviving PIDs.
+    let (_, output) = run_memory_probe(&mut cmd, Duration::from_secs(5)).await?;
+    let stdout = String::from_utf8_lossy(&output);
     let parsed = parse_macos_footprint_bytes(&stdout);
     (!parsed.is_empty()).then_some(parsed)
 }
+
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn macos_process_tree_mib(
+    trees: &HashMap<u32, Vec<u32>>,
+    footprint_bytes: &HashMap<u32, u64>,
+    ps_rss_kib_by_pid: &HashMap<u32, u64>,
+) -> HashMap<u32, u64> {
+    trees
+        .iter()
+        .map(|(&root, members)| {
+            let total_bytes = members.iter().fold(0_u64, |total, pid| {
+                let bytes = footprint_bytes.get(pid).copied().unwrap_or_else(|| {
+                    ps_rss_kib_by_pid
+                        .get(pid)
+                        .copied()
+                        .unwrap_or(0)
+                        .saturating_mul(1024)
+                });
+                total.saturating_add(bytes)
+            });
+            (root, total_bytes.div_ceil(1024 * 1024))
+        })
+        .collect()
+}
+
+#[cfg(all(test, unix))]
+mod memory_probe_tests;
 
 #[cfg(any(target_os = "macos", test))]
 fn parse_macos_footprint_bytes(output: &str) -> HashMap<u32, u64> {
@@ -9217,6 +9699,7 @@ fn validate_create_hand_request(req: CreateHandRequest) -> SahasraResult<Validat
         enclave: req.enclave,
         url,
         engine_mode: req.engine_mode,
+        engine: req.engine,
         interaction_mode: req.interaction_mode,
     })
 }
@@ -9233,88 +9716,6 @@ fn resolve_goto_url(req: &NavigateRequest) -> SahasraResult<Option<String>> {
         }
         NavigateAction::Back | NavigateAction::Forward | NavigateAction::Reload => Ok(None),
     }
-}
-
-fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
-    for action in actions {
-        match action {
-            ActKind::Navigate { url } if url.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "navigate action requires a non-empty url".to_owned(),
-                ));
-            }
-            ActKind::WaitMs { ms } if *ms > MAX_WAIT_ACTION_MS => {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "wait_ms duration ({ms} ms) exceeds maximum allowed ({MAX_WAIT_ACTION_MS} ms)"
-                )));
-            }
-            ActKind::Key { key } if key.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "key action requires a non-empty key name".to_owned(),
-                ));
-            }
-            ActKind::Eval { expression } if expression.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "eval action requires a non-empty expression".to_owned(),
-                ));
-            }
-            ActKind::Hover { handle } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "hover action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Select { handle, .. } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "select action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Select { value, .. } if value.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "select action requires a non-empty value".to_owned(),
-                ));
-            }
-            ActKind::Scroll {
-                handle: Some(handle),
-                ..
-            } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "scroll action handle must not be empty when provided".to_owned(),
-                ));
-            }
-            ActKind::WaitForText { text, .. } if text.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_text action requires non-empty text".to_owned(),
-                ));
-            }
-            ActKind::WaitForUrl { pattern, .. } if pattern.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_url action requires a non-empty pattern".to_owned(),
-                ));
-            }
-            ActKind::WaitForSelector { selector, .. } if selector.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_selector action requires a non-empty selector".to_owned(),
-                ));
-            }
-            ActKind::Upload { handle, .. } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Upload { files, .. } if files.is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action requires at least one file path".to_owned(),
-                ));
-            }
-            ActKind::Upload { files, .. } if files.iter().any(|path| path.trim().is_empty()) => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action file paths must not be empty".to_owned(),
-                ));
-            }
-            _ => {}
-        }
-    }
-    Ok(())
 }
 
 fn sanitize_act_action(action: &ActKind) -> ActKind {
@@ -9337,8 +9738,10 @@ fn sanitize_act_action(action: &ActKind) -> ActKind {
         },
         ActKind::WaitForSelector {
             selector,
+            state,
             timeout_ms,
         } => ActKind::WaitForSelector {
+            state: *state,
             selector: selector.clone(),
             timeout_ms: (*timeout_ms).min(MAX_WAIT_CONDITION_MS),
         },
@@ -9449,9 +9852,28 @@ fn cursor_event_for_action(
     action: &ActKind,
 ) -> Option<DaemonEvent> {
     let (target_handle, label) = match action {
-        ActKind::Click { handle } => (Some(handle.clone()), Some(format!("click:{handle}"))),
+        ActKind::PointerClick { handle, .. } | ActKind::Click { handle } => {
+            (Some(handle.clone()), Some(format!("click:{handle}")))
+        }
+        ActKind::Drag {
+            handle,
+            target_handle,
+        } => (
+            Some(target_handle.clone()),
+            Some(format!("drag:{handle}->{target_handle}")),
+        ),
         ActKind::Hover { handle } => (Some(handle.clone()), Some(format!("hover:{handle}"))),
         ActKind::Type { handle, .. } => (Some(handle.clone()), Some(format!("type:{handle}"))),
+        ActKind::FillDigits { handle, .. } | ActKind::Fill { handle, .. } => {
+            (Some(handle.clone()), Some(format!("fill:{handle}")))
+        }
+        ActKind::Clear { handle } => (Some(handle.clone()), Some(format!("clear:{handle}"))),
+        ActKind::Check { handle } => (Some(handle.clone()), Some(format!("check:{handle}"))),
+        ActKind::Uncheck { handle } => (Some(handle.clone()), Some(format!("uncheck:{handle}"))),
+        ActKind::Focus { handle } => (Some(handle.clone()), Some(format!("focus:{handle}"))),
+        ActKind::DoubleClick { handle } => {
+            (Some(handle.clone()), Some(format!("double_click:{handle}")))
+        }
         ActKind::Select { handle, .. } => (Some(handle.clone()), Some(format!("select:{handle}"))),
         ActKind::Upload { handle, .. } => (Some(handle.clone()), Some(format!("upload:{handle}"))),
         ActKind::Scroll { handle, .. } => (handle.clone(), Some("scroll".to_owned())),
@@ -9460,6 +9882,7 @@ fn cursor_event_for_action(
         | ActKind::WaitMs { .. }
         | ActKind::Eval { .. }
         | ActKind::WaitForText { .. }
+        | ActKind::WaitForValue { .. }
         | ActKind::WaitForUrl { .. }
         | ActKind::WaitForSelector { .. } => return None,
     };
@@ -9524,6 +9947,52 @@ mod tests {
     use sahasra_core::ErrorCode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn checkpoint_sequence_preserves_both_counters_and_accepts_legacy_sessions() -> TestResult {
+        let saved = json!({"snapshot_rev": 7, "next_elem_seq": 43});
+        let seq = checkpoint_sequence(&saved, 6)?;
+        assert_eq!(seq.rev, 7);
+        assert_eq!(seq.next_elem_seq, 43);
+        assert_eq!(checkpoint_sequence(&saved, 8)?.rev, 8);
+        let legacy = checkpoint_sequence(&json!({"event": "hibernate"}), 5)?;
+        assert!(legacy.rev > 5);
+        assert!(legacy.next_elem_seq > u64::from(u32::MAX));
+        assert!(checkpoint_sequence(&json!({"next_elem_seq": 0}), 4).is_err());
+        assert!(checkpoint_sequence(&json!({"snapshot_rev": -1}), 4).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn idle_screencast_clip_keeps_scrolled_input_coordinates_and_preserves_aspect() -> TestResult {
+        let cfg = ScreencastConfig::grid_preset();
+        for (width, height, expected_scale) in
+            [(1280, 713, 0.5), (600, 1440, 0.25), (320, 180, 1.0)]
+        {
+            let layout = json!({
+                "cssVisualViewport": {
+                    "pageX": 33.5, "pageY": 125, "clientWidth": width, "clientHeight": height
+                }
+            });
+            let (w, h, clip) = screencast_clip(&layout, &cfg).ok_or("missing viewport clip")?;
+            assert_eq!((w, h), (width, height));
+            assert_eq!(
+                clip,
+                json!({
+                    "x": 33.5, "y": 125.0, "width": width, "height": height, "scale": expected_scale
+                })
+            );
+        }
+        for bad in [
+            json!({}),
+            json!({
+                "visualViewport": { "pageX": 0, "pageY": 0, "clientWidth": 0, "clientHeight": 720 }
+            }),
+        ] {
+            assert!(screencast_clip(&bad, &cfg).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn extract_live_page_ws_url_skips_devtools_and_non_page_targets() {
@@ -9606,6 +10075,41 @@ mod tests {
     }
 
     #[test]
+    fn only_pooled_launches_defer_the_first_page_to_the_isolated_context() {
+        for mode in [EngineMode::Full, EngineMode::Eco] {
+            for (startup, expected) in [
+                (ChromiumStartup::Pooled, 1),
+                (ChromiumStartup::Dedicated, 0),
+            ] {
+                let mut spec = build_chromium_launch_spec(
+                    &HandId::new("h1"),
+                    PathBuf::from("/usr/bin/chromium"),
+                    PathBuf::from("/tmp/profile"),
+                    9333,
+                    mode,
+                    startup,
+                );
+                spec.env
+                    .insert("SAHASRA_CHROMIUM_ALLOW_OCCLUSION".into(), "0".into());
+                let args = spec.build_args_for_engine();
+                assert_eq!(
+                    args.iter()
+                        .filter(|s| *s == "--disable-backgrounding-occluded-windows")
+                        .count(),
+                    usize::from(mode == EngineMode::Full)
+                );
+                assert!(!args.iter().any(|s| s == "--disable-frame-rate-limit"));
+                assert_eq!(
+                    args.iter().filter(|s| *s == "--no-startup-window").count(),
+                    expected
+                );
+                assert_eq!(args.last().map(String::as_str), Some("about:blank"));
+                assert!(args.iter().any(|s| s == "--remote-debugging-port=9333"));
+            }
+        }
+    }
+
+    #[test]
     fn launch_spec_adds_lite_profile_flags_for_eco_mode_only() {
         let full_spec = build_chromium_launch_spec(
             &HandId::new("h1"),
@@ -9613,6 +10117,7 @@ mod tests {
             PathBuf::from("/tmp/p1"),
             9333,
             EngineMode::Full,
+            ChromiumStartup::Dedicated,
         );
         assert!(!full_spec.lite_profile);
         let full_args = full_spec.build_args_for_engine();
@@ -9653,6 +10158,7 @@ mod tests {
             PathBuf::from("/tmp/p2"),
             9334,
             EngineMode::Eco,
+            ChromiumStartup::Dedicated,
         );
         assert!(eco_spec.lite_profile);
         let eco_args = eco_spec.build_args_for_engine();
@@ -9690,6 +10196,7 @@ mod tests {
             PathBuf::from("/tmp/p-lean"),
             9335,
             EngineMode::Full,
+            ChromiumStartup::Dedicated,
         );
         let full_args = full_spec.build_args_for_engine();
         for flag in [
@@ -9827,6 +10334,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Takeover,
             })
             .await
@@ -9878,7 +10386,40 @@ mod tests {
     static MOCK_PID_COUNTER: AtomicU64 = AtomicU64::new(900_000_000);
 
     #[derive(Debug)]
+    struct MockLocalStoragePreload {
+        origin: (String, String, u16),
+        entries: BTreeMap<String, String>,
+    }
+
+    impl MockLocalStoragePreload {
+        fn from_source(source: &str) -> Option<Self> {
+            let (_, target) = source.split_once("new URL(")?;
+            let target: String = serde_json::Deserializer::from_str(target)
+                .into_iter()
+                .next()?
+                .ok()?;
+            let (_, entries) = source.split_once("JSON.parse(")?;
+            let entries: String = serde_json::Deserializer::from_str(entries)
+                .into_iter()
+                .next()?
+                .ok()?;
+            Some(Self {
+                origin: Self::origin(&target)?,
+                entries: serde_json::from_str(&entries).ok()?,
+            })
+        }
+
+        fn origin(url: &str) -> Option<(String, String, u16)> {
+            let (scheme, _) = url.split_once("://")?;
+            let (host, port) = NetPolicyGuard::parse_url_host_port(url)?;
+            Some((scheme.to_ascii_lowercase(), host, port))
+        }
+    }
+
+    #[derive(Debug)]
     struct MockCdpPageState {
+        metadata_reads: u64,
+        next_metadata: Option<Value>,
         history: Vec<(i64, String, String)>,
         current_index: usize,
         next_entry_id: i64,
@@ -9886,12 +10427,16 @@ mod tests {
         click_count: usize,
         cookies: Vec<Value>,
         local_storage: BTreeMap<String, String>,
+        local_storage_preload: Option<MockLocalStoragePreload>,
+        local_storage_preloaded: bool,
         blocked_urls: Vec<String>,
     }
 
     impl Default for MockCdpPageState {
         fn default() -> Self {
             Self {
+                metadata_reads: 0,
+                next_metadata: None,
                 history: vec![(1, "about:blank".to_owned(), "Blank".to_owned())],
                 current_index: 0,
                 next_entry_id: 2,
@@ -9899,6 +10444,8 @@ mod tests {
                 click_count: 0,
                 cookies: Vec::new(),
                 local_storage: BTreeMap::new(),
+                local_storage_preload: None,
+                local_storage_preloaded: false,
                 blocked_urls: Vec::new(),
             }
         }
@@ -9912,11 +10459,47 @@ mod tests {
                     (url.as_str(), title.as_str())
                 })
         }
+
+        fn apply_local_storage_preload(&mut self, url: &str) {
+            self.local_storage_preloaded = false;
+            if let Some(preload) = &self.local_storage_preload
+                && MockLocalStoragePreload::origin(url).as_ref() == Some(&preload.origin)
+            {
+                self.local_storage.extend(preload.entries.clone());
+                self.local_storage_preloaded = true;
+            }
+        }
     }
 
     fn handle_mock_cdp_eval(state: &mut MockCdpPageState, id: u64, expr: &str) -> Value {
+        if expr == "window.metadataReads" {
+            return json!({ "id": id, "result": { "result": { "value": state.metadata_reads } } });
+        }
+        if expr == "window.updatePage()" {
+            let (_, url, title) = &mut state.history[state.current_index];
+            *url = "https://example.com/updated".to_owned();
+            *title = "Updated".to_owned();
+            return json!({ "id": id, "result": { "result": { "value": "updated" } } });
+        }
+        let combined = "({u:window.location.href,t:document.title})";
+        // Snapshot metadata piggybacks a file-input hint on the URL/title read.
+        let expr = if expr.starts_with("({u:window.location.href,t:document.title,f:") {
+            combined
+        } else {
+            expr
+        };
+        if expr == combined || matches!(expr, "window.location.href" | "document.title") {
+            state.metadata_reads += 1;
+        }
+        if expr == combined
+            && let Some(result) = state.next_metadata.take()
+        {
+            return json!({ "id": id, "result": result });
+        }
         let (url, title) = state.current();
-        if expr == "window.location.href" {
+        if expr == combined {
+            json!({ "id": id, "result": { "result": { "value": { "u": url, "t": title } } } })
+        } else if expr == "window.location.href" {
             json!({ "id": id, "result": { "result": { "value": url } } })
         } else if expr == "document.title" {
             json!({ "id": id, "result": { "result": { "value": title } } })
@@ -9926,6 +10509,9 @@ mod tests {
         } else if expr.contains("Object.entries(window.localStorage)") {
             let payload = serde_json::to_string(&state.local_storage).unwrap_or_default();
             json!({ "id": id, "result": { "result": { "value": payload } } })
+        } else if expr.contains("storage.key(i)") {
+            let entries: Vec<_> = state.local_storage.iter().collect();
+            json!({ "id": id, "result": { "result": { "value": [url, entries] } } })
         } else if let Some(rest) = expr.strip_prefix("(() => { const entries = ")
             && let Some((json_part, _)) = rest.split_once("; for (")
         {
@@ -9982,7 +10568,7 @@ mod tests {
                 }
                 Some(json!({ "id": id, "result": {} }))
             }
-            "Network.getCookies" => {
+            "Network.getCookies" | "Network.getAllCookies" => {
                 Some(json!({ "id": id, "result": { "cookies": state.cookies } }))
             }
             "Network.setCookies" => {
@@ -9995,14 +10581,76 @@ mod tests {
         }
     }
 
+    fn handle_mock_cdp_preload(
+        state: &mut MockCdpPageState,
+        id: u64,
+        method: &str,
+        params: &Value,
+    ) -> Option<Value> {
+        const PRELOAD_ID: &str = "mock-storage-preload";
+        const CONTEXT_ID: u64 = 42;
+        let result = match method {
+            "Page.addScriptToEvaluateOnNewDocument" => {
+                let Some(preload) = params["source"]
+                    .as_str()
+                    .and_then(MockLocalStoragePreload::from_source)
+                    .filter(|_| {
+                        params["worldName"] == SESSION_RESTORE_WORLD
+                            && state.local_storage_preload.is_none()
+                    })
+                else {
+                    return Some(json!({
+                        "id": id,
+                        "error": { "code": -32602, "message": "invalid localStorage preload registration" },
+                    }));
+                };
+                state.local_storage_preload = Some(preload);
+                json!({ "identifier": PRELOAD_ID })
+            }
+            "Page.removeScriptToEvaluateOnNewDocument"
+                if params["identifier"] == PRELOAD_ID && state.local_storage_preload.is_some() =>
+            {
+                state.local_storage_preload = None;
+                json!({})
+            }
+            "Page.getFrameTree" => json!({ "frameTree": { "frame": { "id": "F1" } } }),
+            "Page.createIsolatedWorld"
+                if params["frameId"] == "F1" && params["worldName"] == SESSION_RESTORE_WORLD =>
+            {
+                json!({ "executionContextId": CONTEXT_ID })
+            }
+            "Runtime.evaluate"
+                if params["contextId"].as_u64() == Some(CONTEXT_ID)
+                    && params["expression"] == "globalThis.localStorageRestored === true" =>
+            {
+                json!({ "result": { "type": "boolean", "value": state.local_storage_preloaded } })
+            }
+            _ => return None,
+        };
+        Some(json!({ "id": id, "result": result }))
+    }
+
+    fn handle_mock_cdp_pool(id: u64, method: &str) -> Option<Value> {
+        let result = match method {
+            "Target.createBrowserContext" => json!({"browserContextId": format!("ctx-{id}")}),
+            "Target.createTarget" => json!({"targetId": format!("page-{id}")}),
+            "Target.closeTarget" | "Target.disposeBrowserContext" => json!({}),
+            _ => return None,
+        };
+        Some(json!({"id": id, "result": result}))
+    }
+
     fn handle_mock_cdp_rpc(
         state: &mut MockCdpPageState,
         id: u64,
         method: &str,
         params: &Value,
     ) -> (Value, Vec<Value>) {
-        if let Some(network_resp) = handle_mock_cdp_network(state, id, method, params) {
-            return (network_resp, Vec::new());
+        if let Some(response) = handle_mock_cdp_network(state, id, method, params)
+            .or_else(|| handle_mock_cdp_preload(state, id, method, params))
+            .or_else(|| handle_mock_cdp_pool(id, method))
+        {
+            return (response, Vec::new());
         }
         let mut events = Vec::new();
         let response = match method {
@@ -10011,6 +10659,7 @@ mod tests {
             | "Accessibility.enable"
             | "Runtime.enable"
             | "Network.enable"
+            | "Runtime.releaseObject"
             | "DOM.focus"
             | "Browser.close"
             | "Input.dispatchKeyEvent" => json!({ "id": id, "result": {} }),
@@ -10020,6 +10669,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("about:blank")
                     .to_owned();
+                state.apply_local_storage_preload(&url);
                 let title = format!("Title for {url}");
                 state.history.truncate(state.current_index + 1);
                 let entry_id = state.next_entry_id;
@@ -10068,6 +10718,11 @@ mod tests {
                 handle_mock_cdp_eval(state, id, expr)
             }
             "Accessibility.getFullAXTree" => mock_ax_tree_payload(state, id),
+            "DOM.resolveNode" => json!({"id": id, "result": {"object": {"objectId": "node"}}}),
+            "Runtime.callFunctionOn" if params["arguments"][0]["value"] == "pointer" => json!({
+                "id": id, "result": { "result": { "value": {"value": true} } }
+            }),
+
             "DOM.getBoxModel" => json!({
                 "id": id,
                 "result": {
@@ -10176,6 +10831,14 @@ mod tests {
 
         let router = axum::Router::new()
             .route(
+                "/json/version",
+                axum::routing::get(move || async move {
+                    axum::Json(json!({
+                        "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/mock")
+                    }))
+                }),
+            )
+            .route(
                 "/json/list",
                 axum::routing::get({
                     move || {
@@ -10210,7 +10873,15 @@ mod tests {
         cdp_endpoint: String,
         terminated: Arc<AtomicBool>,
         terminate_count: Arc<AtomicUsize>,
+        second_exit_check: Option<Arc<MockExitCheckGate>>,
         server_handle: StdMutex<Option<tokio::task::JoinHandle<()>>>,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockExitCheckGate {
+        checks: AtomicUsize,
+        entered: tokio::sync::Notify,
+        resume: tokio::sync::Notify,
     }
 
     impl Drop for MockManagedProcess {
@@ -10250,6 +10921,12 @@ mod tests {
             Self: 'async_trait,
         {
             Box::pin(async move {
+                if let Some(gate) = &self.second_exit_check
+                    && gate.checks.fetch_add(1, Ordering::SeqCst) == 1
+                {
+                    gate.entered.notify_one();
+                    gate.resume.notified().await;
+                }
                 if self.terminated.load(Ordering::SeqCst) {
                     Ok(Some(sahasra_runtime::ProcessExitStatus {
                         code: Some(0),
@@ -10402,6 +11079,7 @@ mod tests {
                     cdp_endpoint: format!("http://127.0.0.1:{port}"),
                     terminated: Arc::new(AtomicBool::new(false)),
                     terminate_count: Arc::clone(&self.terminate_count),
+                    second_exit_check: None,
                     server_handle: StdMutex::new(Some(server_handle)),
                 };
                 Ok(Box::new(proc_handle) as Box<dyn ManagedBrowserProcess>)
@@ -10459,6 +11137,7 @@ mod tests {
             enclave: "default".to_owned(),
             url: url.map(ToOwned::to_owned),
             engine_mode: EngineMode::Full,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         }
     }
@@ -10728,6 +11407,68 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn concurrent_wakes_recheck_capacity_before_publishing() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(2, FULL_ENGINE_ESTIMATED_RAM_MB)?;
+        let backend = LiveChromiumBackend::in_memory_with_vault(cfg, "/tmp/live-wake-budget.sock")
+            .await?
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let mut ids = Vec::new();
+        for name in ["first", "second"] {
+            let h = backend.create_hand(create_req(name, None)).await?;
+            backend
+                .hibernate_hand(&h.hand_id, HibernateRequest { reason: None })
+                .await?;
+            ids.push(h.hand_id);
+        }
+
+        // Neither browser can finish launching until both restores have
+        // passed the initial budget check with an empty live roster.
+        let launcher = Arc::new(
+            MockCdpLauncher::new().with_launch_barrier(Arc::new(tokio::sync::Barrier::new(2))),
+        );
+        let backend = backend.with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>);
+        let (a, b) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                backend.resume(&ids[0], ResumeRequest::default()),
+                backend.resume(&ids[1], ResumeRequest::default())
+            )
+        })
+        .await?;
+        let (running, sleeping, error) = match (a, b) {
+            (Ok(_), Err(e)) => (&ids[0], &ids[1], e),
+            (Err(e), Ok(_)) => (&ids[1], &ids[0], e),
+            other => return Err(format!("expected one successful wake, got {other:?}").into()),
+        };
+        assert_eq!(error.code(), ErrorCode::RamBudgetExceeded);
+        assert_eq!(backend.health().await?.active_hands, 1);
+        assert_eq!(
+            backend.get_hand(sleeping).await?.state,
+            HandState::Hibernated
+        );
+        assert_eq!(backend.in_flight_creates.load(Ordering::SeqCst), 0);
+        assert_eq!(launcher.terminate_count(), 1);
+        assert_eq!(
+            launcher
+                .profile_dirs()
+                .iter()
+                .filter(|d| d.exists())
+                .count(),
+            1
+        );
+
+        // Rejection must leave the persisted checkpoint available for retry.
+        backend.delete_hand(running).await?;
+        let backend = backend.with_launcher(Arc::new(MockCdpLauncher::new()));
+        let restored = backend.resume(sleeping, ResumeRequest::default()).await?;
+        assert_eq!(restored.state, HandState::Running);
+        assert!(restored.restored_from_checkpoint);
+        backend.shutdown().await;
+        Ok(())
+    }
+
     async fn assert_navigation_invalidates_handle(
         backend: &LiveChromiumBackend,
         hand_id: &HandId,
@@ -10793,6 +11534,94 @@ mod tests {
             )
             .await?;
         assert_eq!(act_ok.applied, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chromium_batch_reads_page_metadata_once_after_all_steps() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let cfg = test_config_with_stub_chromium(2, 4096)?;
+        let backend = LiveChromiumBackend::new(cfg, "/tmp/live-batch-metadata.sock")
+            .with_enclaves_dir(tmp.path().join("enclaves"))
+            .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let hand = backend
+            .create_hand(create_req("batch", Some("https://example.com/start")))
+            .await?;
+        let id = hand.hand_id;
+        let snapshot = backend.snapshot(&id, SnapshotRequest::default()).await?;
+        let reads = || ActKind::Eval {
+            expression: "window.metadataReads".to_owned(),
+        };
+        let response = backend
+            .act(
+                &id,
+                ActRequest {
+                    actions: vec![
+                        reads(),
+                        ActKind::Eval {
+                            expression: "window.updatePage()".to_owned(),
+                        },
+                        reads(),
+                    ],
+                },
+            )
+            .await?;
+        let summary = backend.get_hand(&id).await?;
+        let after = backend
+            .act(
+                &id,
+                ActRequest {
+                    actions: vec![reads()],
+                },
+            )
+            .await?;
+        backend.shutdown().await;
+        let before = response
+            .eval_results
+            .first()
+            .and_then(Value::as_u64)
+            .ok_or("missing read count")?;
+        assert_eq!(response.applied, 3);
+        assert_eq!(
+            response.eval_results,
+            vec![json!(before), json!("updated"), json!(before)]
+        );
+        assert_eq!(after.eval_results, vec![json!(before + 1)]);
+        assert_eq!(response.snapshot_rev, snapshot.rev);
+        assert_eq!(response.url, "https://example.com/updated");
+        assert_eq!(summary.url.as_deref(), Some(response.url.as_str()));
+        assert_eq!(summary.title.as_deref(), Some("Updated"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn chromium_batch_retries_individual_reads_on_incomplete_metadata() -> TestResult {
+        let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
+        let port = allocate_ephemeral_port()?;
+        let server = spawn_mock_cdp_server(port, Arc::clone(&state)).await?;
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
+        let driver = LiveHandDriver::Chromium(Arc::new(ChromiumCdpDriver::connect(ws_url).await?));
+        for (i, reply) in [
+            json!({"result": {"value": "legacy"}}),
+            json!({"result": {"value": {"u": "", "t": "stale"}}}),
+            json!({"result": {"value": {"u": "about:blank"}}}),
+            json!({"exceptionDetails": {"text": "Execution context destroyed"}}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let url = format!("https://example.com/next/{i}");
+            let title = format!("Next {i}");
+            let before = {
+                let mut page = state.lock().await;
+                page.history[0] = (1, url.clone(), title.clone());
+                page.next_metadata = Some(reply);
+                page.metadata_reads
+            };
+            assert_eq!(driver.action_metadata().await, (url, title));
+            assert_eq!(state.lock().await.metadata_reads, before + 3);
+        }
+        server.abort();
         Ok(())
     }
 
@@ -10942,6 +11771,7 @@ mod tests {
                 enclave: "default".to_owned(),
                 url: Some("data:text/html,<title>Session</title><h1>Session</h1>".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -11062,11 +11892,13 @@ Shared_Clean:     140000 kB
         assert_eq!(distribute_shared_rss_mb(192, 1, 0), 192);
     }
 
-    #[tokio::test]
-    async fn dead_pooled_chromium_host_evicts_cleanly_without_refcount_leak()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let temp = tempfile::tempdir()?;
-        let profile_dir = temp.path().join("pooled-profile");
+    async fn mock_pooled_host(
+        profile_dir: PathBuf,
+        pid: u32,
+        active_hands: usize,
+        second_exit_check: Option<Arc<MockExitCheckGate>>,
+    ) -> Result<(Arc<SharedChromiumHost>, Arc<MockManagedProcess>), Box<dyn std::error::Error>>
+    {
         std::fs::create_dir_all(&profile_dir)?;
 
         let state = Arc::new(TokioMutex::new(MockCdpPageState::default()));
@@ -11075,53 +11907,258 @@ Shared_Clean:     140000 kB
         let ws_url = format!("ws://127.0.0.1:{port}/devtools/page/mock");
         let browser_cdp = Arc::new(CdpClient::connect(&ws_url).await?);
 
-        let terminated = Arc::new(AtomicBool::new(false));
-        let terminate_count = Arc::new(AtomicUsize::new(0));
-        let process: Arc<dyn ManagedBrowserProcess> = Arc::new(MockManagedProcess {
-            pid: 99_001,
+        let process = Arc::new(MockManagedProcess {
+            pid,
             cdp_endpoint: ws_url,
-            terminated: Arc::clone(&terminated),
-            terminate_count: Arc::clone(&terminate_count),
+            terminated: Arc::new(AtomicBool::new(false)),
+            terminate_count: Arc::new(AtomicUsize::new(0)),
+            second_exit_check,
             server_handle: StdMutex::new(Some(server_handle)),
         });
 
-        let host_key = ("default".to_owned(), EngineMode::Full);
         let host = Arc::new(SharedChromiumHost {
-            host_key: host_key.clone(),
-            pid: 99_001,
+            host_key: ("default".to_owned(), EngineMode::Full),
+            pid,
             debug_port: port,
-            profile_dir: profile_dir.clone(),
+            profile_dir,
             browser_cdp,
-            process,
-            active_hands: AtomicUsize::new(2),
+            process: Arc::clone(&process) as Arc<dyn ManagedBrowserProcess>,
+            active_hands: AtomicUsize::new(active_hands),
         });
+        Ok((host, process))
+    }
 
-        let pool: ChromiumHostPool = Arc::new(TokioMutex::new(HashMap::new()));
-        pool.lock()
-            .await
-            .insert(host_key.clone(), Arc::clone(&host));
+    #[tokio::test]
+    async fn pooled_launches_overlap_across_keys_and_coalesce_per_key() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        // Progress requires all three distinct launches to be in flight. The
+        // fourth request shares a key and must not attempt another launch.
+        let launcher = Arc::new(
+            MockCdpLauncher::new().with_launch_barrier(Arc::new(tokio::sync::Barrier::new(3))),
+        );
+        let backend = LiveChromiumBackend::new(
+            test_config_with_stub_chromium(8, 4096)?,
+            "/tmp/pool-launch-test.sock",
+        )
+        .with_enclaves_dir(temp.path().join("enclaves"))
+        .with_launcher(Arc::clone(&launcher) as Arc<dyn ProcessLauncher>);
+        let allocate =
+            |enclave, mode| Box::pin(backend.allocate_pooled_context_and_target(enclave, mode));
+        let (a, b, c, d) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(
+                allocate("a", EngineMode::Full),
+                allocate("a", EngineMode::Full),
+                allocate("b", EngineMode::Full),
+                allocate("a", EngineMode::Eco),
+            )
+        })
+        .await??;
+        assert_eq!(launcher.launch_count(), 3);
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        assert_ne!(a.1, b.1);
+        assert_ne!(a.2, b.2);
+        assert_ne!(a.3, b.3);
+        assert_eq!(a.0.active_hands.load(Ordering::SeqCst), 2);
+        assert!(!Arc::ptr_eq(&a.0, &c.0));
+        assert!(!Arc::ptr_eq(&a.0, &d.0));
+        let pool = &backend.chromium_pool;
+        tokio::join!(
+            release_pooled_browser_context(pool, &a.0, &a.1, &a.2, false),
+            release_pooled_browser_context(pool, &b.0, &b.1, &b.2, false),
+            release_pooled_browser_context(pool, &c.0, &c.1, &c.2, false),
+            release_pooled_browser_context(pool, &d.0, &d.1, &d.2, false),
+        );
+        assert_eq!(launcher.terminate_count(), 3);
+        assert!(launcher.profile_dirs().iter().all(|dir| !dir.exists()));
+        assert!(pool.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pooled_rollback_retires_bad_host_without_killing_existing_hands() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(
+            test_config_with_stub_chromium(8, 4096)?,
+            "/tmp/pool-rollback-test.sock",
+        )
+        .with_enclaves_dir(temp.path().join("enclaves"))
+        .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let pool = &backend.chromium_pool;
+        let (old, process) = mock_pooled_host(temp.path().join("old"), 99_001, 1, None).await?;
+        {
+            let slot = pool.slot(&old.host_key);
+            let mut cached = slot.lock().await;
+            *cached = Some(Arc::clone(&old));
+            backend
+                .rollback_pooled_context(&mut cached, &old, Some("bad"))
+                .await;
+            assert!(cached.is_none());
+            assert_eq!(process.terminate_count.load(Ordering::SeqCst), 0);
+        }
+        assert!(pool.is_empty());
+        let (new, new_process) = mock_pooled_host(temp.path().join("new"), 99_002, 0, None).await?;
+        *pool.slot(&new.host_key).lock().await = Some(Arc::clone(&new));
+        release_pooled_browser_context(pool, &old, "old", "old", false).await;
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        {
+            let slot = pool.slot(&new.host_key);
+            let mut cached = slot.lock().await;
+            assert!(cached.as_ref().is_some_and(|host| Arc::ptr_eq(host, &new)));
+            backend
+                .rollback_pooled_context(&mut cached, &new, None)
+                .await;
+        }
+        assert_eq!(new_process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!old.profile_dir.exists() && !new.profile_dir.exists());
+        assert!(pool.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pooled_shutdown_waits_for_inflight_slot_and_ignores_late_release() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let backend = LiveChromiumBackend::new(
+            test_config_with_stub_chromium(8, 4096)?,
+            "/tmp/pool-shutdown-test.sock",
+        )
+        .with_enclaves_dir(temp.path().join("enclaves"))
+        .with_launcher(Arc::new(MockCdpLauncher::new()));
+        let pool = &backend.chromium_pool;
+        let (host, process) =
+            mock_pooled_host(temp.path().join("inflight"), 99_001, 1, None).await?;
+        let slot = pool.slot(&host.host_key);
+        let mut cached = slot.lock().await;
+        let shutdown = backend.shutdown();
+        tokio::pin!(shutdown);
+        assert!(futures_util::poll!(&mut shutdown).is_pending());
+        assert!(backend.shutting_down.load(Ordering::SeqCst));
+        *cached = Some(Arc::clone(&host));
+        drop(cached);
+        drop(slot);
+        tokio::time::timeout(Duration::from_secs(5), shutdown).await?;
+        release_pooled_browser_context(pool, &host, "ctx", "target", false).await;
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!host.profile_dir.exists());
+        assert!(
+            backend
+                .allocate_pooled_context_and_target("default", EngineMode::Full)
+                .await
+                .is_err()
+        );
+        assert!(pool.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pooled_last_release_keeps_host_acquired_under_slot_lock() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let gate = Arc::new(MockExitCheckGate::default());
+        let (host, process) = mock_pooled_host(
+            temp.path().join("pooled-profile"),
+            99_001,
+            1,
+            Some(Arc::clone(&gate)),
+        )
+        .await?;
+        let pool = ChromiumHostPool::default();
+        let slot = pool.slot(&host.host_key);
+        let mut acquisition = slot.lock().await;
+        *acquisition = Some(Arc::clone(&host));
+
+        let release = release_pooled_browser_context(&pool, &host, "ctx-1", "tgt-1", false);
+        tokio::pin!(release);
+        // The acquisition commits its reference before the blocked release can
+        // decide whether this was the last Hand on the host.
+        assert!(futures_util::poll!(&mut release).is_pending());
+        let reused = acquisition.as_ref().ok_or("missing pool host")?;
+        assert_eq!(reused.active_hands.fetch_add(1, Ordering::SeqCst), 1);
+        drop(acquisition);
+        tokio::select! {
+            () = gate.entered.notified() => {}
+            () = &mut release => return Err("release skipped its post-close liveness check".into()),
+            () = tokio::time::sleep(Duration::from_secs(5)) => {
+                return Err("release did not reach its post-close liveness check".into());
+            }
+        }
+
+        // A second acquisition of this key waits, but unrelated keys proceed.
+        let contender = pool.slot(&host.host_key);
+        assert!(futures_util::poll!(Box::pin(contender.lock())).is_pending());
+        drop(contender);
+        for key in [
+            ("other".to_owned(), EngineMode::Full),
+            ("default".to_owned(), EngineMode::Eco),
+        ] {
+            let other = pool.slot(&key);
+            assert!(futures_util::poll!(Box::pin(other.lock())).is_ready());
+        }
+        gate.resume.notify_one();
+        release.await;
+
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 1);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 0);
+        assert!(host.is_alive().await);
+        assert!(host.profile_dir.exists());
+        assert!(
+            slot.lock()
+                .await
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &host))
+        );
+        drop(slot);
+
+        release_pooled_browser_context(&pool, &host, "ctx-2", "tgt-2", false).await;
+        assert!(pool.is_empty());
+        assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!host.profile_dir.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dead_pooled_chromium_host_evicts_cleanly_without_refcount_leak() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let (host, process) =
+            mock_pooled_host(temp.path().join("pooled-profile"), 99_001, 2, None).await?;
+        let host_key = &host.host_key;
+        let pool = ChromiumHostPool::default();
+        *pool.slot(host_key).lock().await = Some(Arc::clone(&host));
 
         // Simulate unexpected Chromium host process crash while 2 Hands hold contexts.
-        terminated.store(true, Ordering::SeqCst);
+        process.terminated.store(true, Ordering::SeqCst);
         assert!(!host.is_alive().await);
 
         // First Hand releases: dead host must be immediately evicted from pool so no new Hand
         // acquires it, while refcount cleanly drops 2 -> 1 without underflow.
         release_pooled_browser_context(&pool, &host, "ctx-1", "tgt-1", false).await;
-        assert!(pool.lock().await.get(&host_key).is_none());
+        assert!(pool.is_empty());
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 1);
+
+        let (replacement, _) =
+            mock_pooled_host(temp.path().join("replacement-profile"), 99_002, 1, None).await?;
+        *pool.slot(host_key).lock().await = Some(Arc::clone(&replacement));
 
         // Second (last) Hand releases: even though host was already evicted from pool earlier,
         // active_hands drops 1 -> 0 and shutdown_host MUST run to terminate & remove profile_dir.
         release_pooled_browser_context(&pool, &host, "ctx-2", "tgt-2", false).await;
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
-        assert!(terminate_count.load(Ordering::SeqCst) >= 1);
-        assert!(!profile_dir.exists());
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
+        assert!(!host.profile_dir.exists());
+        assert!(
+            pool.slot(host_key)
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, &replacement))
+        );
 
-        // Extra defensive release at refcount == 0 must not underflow active_hands.
+        // An extra release must neither underflow nor take ownership of shutdown again.
         release_pooled_browser_context(&pool, &host, "ctx-extra", "tgt-extra", false).await;
         assert_eq!(host.active_hands.load(Ordering::SeqCst), 0);
+        assert_eq!(process.terminate_count.load(Ordering::SeqCst), 1);
 
+        release_pooled_browser_context(&pool, &replacement, "ctx-new", "tgt-new", false).await;
         Ok(())
     }
 
@@ -11312,17 +12349,21 @@ while True:
     }
 
     #[cfg(unix)]
-    #[tokio::test]
-    async fn external_eco_moli_migrates_to_and_from_full_chromium_with_storage_and_exit()
-    -> TestResult {
-        if std::process::Command::new("python3")
+    fn python_available_for_moli_fixture() -> bool {
+        std::process::Command::new("python3")
             .arg("--version")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .is_err_and(|_| true)
-        {
+            .is_ok()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn external_eco_moli_migrates_to_and_from_full_chromium_with_storage_and_exit()
+    -> TestResult {
+        if !python_available_for_moli_fixture() {
             return Ok(());
         }
 
@@ -11347,6 +12388,7 @@ while True:
                 enclave: "eco-moli".to_owned(),
                 url: Some("https://example.com/start".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -11408,6 +12450,17 @@ while True:
             exported_cookies
                 .iter()
                 .any(|c| c.name == "auth" && c.value == "v1")
+        );
+        let storage = backend
+            .get_hand_entry(&hand_id)
+            .await?
+            .current_driver()
+            .await?
+            .export_storage()
+            .await?;
+        assert_eq!(
+            storage.local_storage.get("k1").map(String::as_str),
+            Some("v1")
         );
 
         backend.shutdown().await;
@@ -11766,7 +12819,7 @@ while True:
                 &hand_id,
                 "local-user",
                 &actions,
-                1,
+                &mut execution::Attempt::new(1, None, None),
                 &batch_cancel,
             )
             .await?;
@@ -11788,6 +12841,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
                     name: "eval-hand".to_owned(),
@@ -12017,7 +13071,12 @@ while True:
             'life0: 'async_trait,
             Self: 'async_trait,
         {
-            Box::pin(async { Ok(StorageSnapshot::default()) })
+            Box::pin(async {
+                Ok(StorageSnapshot {
+                    url: self.current_url().await?,
+                    ..StorageSnapshot::default()
+                })
+            })
         }
 
         fn import_storage<'life0, 'life1, 'async_trait>(
@@ -12270,6 +13329,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: hand_id.clone(),
                     name: name.to_owned(),
@@ -12448,6 +13508,7 @@ while True:
                             timeout_ms: 120_000,
                         },
                         ActKind::WaitForSelector {
+                            state: sahasra_core::SelectorState::Visible,
                             selector: "#done".to_owned(),
                             timeout_ms: 60_000,
                         },
@@ -12482,6 +13543,7 @@ while True:
         assert_eq!(
             recorded[5],
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Visible,
                 selector: "#done".to_owned(),
                 timeout_ms: MAX_WAIT_CONDITION_MS,
             }
@@ -12524,6 +13586,7 @@ while True:
                 timeout_ms: 500,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: "\t".to_owned(),
                 timeout_ms: 500,
             },
@@ -12970,6 +14033,7 @@ while True:
             .await?;
         assert_eq!(hib.hand_id, hand_id);
         assert_eq!(hib.state, HandState::Hibernated);
+        assert_eq!(hib.url.as_deref(), Some("https://example.com/devtools"));
 
         // Delete (close) by name must resolve cleanly and return canonical hand_id.
         let deleted = backend.delete_hand(&by_name).await?;
@@ -13074,6 +14138,7 @@ while True:
             op_lock: TokioMutex::new(()),
             cancel: CancellationToken::new(),
             meta: RwLock::new(LiveHandMeta {
+                runtime_id: memory::next_runtime_id(),
                 summary: HandSummary {
                     hand_id: h2.clone(),
                     name: "slow-text-hand".to_owned(),

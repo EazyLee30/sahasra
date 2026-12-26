@@ -33,6 +33,25 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 
+#[path = "real_chromium_cdp_e2e/drag.rs"]
+mod drag;
+
+#[path = "real_chromium_cdp_e2e/frame_pointer_geometry.rs"]
+mod frame_pointer_geometry;
+#[path = "real_chromium_cdp_e2e/select.rs"]
+mod select;
+
+#[path = "real_chromium_cdp_e2e/hidden_upload.rs"]
+mod hidden_upload;
+#[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
+mod hover_actionability;
+#[path = "real_chromium_cdp_e2e/input_confirmation.rs"]
+mod input_confirmation;
+#[path = "real_chromium_cdp_e2e/type_identity.rs"]
+mod type_identity;
+#[path = "real_chromium_cdp_e2e/type_targets.rs"]
+mod type_targets;
+
 type TestError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult<T = ()> = Result<T, TestError>;
 
@@ -133,6 +152,55 @@ const SECONDARY_HTML: &str = r#"<!doctype html>
 </body>
 </html>
 "#;
+
+const FORM_ACTIONS_HTML: &str = r##"<!doctype html>
+<meta charset="utf-8">
+<title>Form Actions Fixture</title>
+<style>label, button { display: block; margin: 8px; }</style>
+<label>Existing<input id="existing" value="old"></label>
+<label>Controlled<input id="controlled" value="initial"></label>
+<label>Notes<textarea id="notes">old line</textarea></label>
+<label>Email<input id="mail" type="email" value="old@example.test"></label>
+<label>Quantity<input id="quantity" type="number" value="123"></label>
+<div id="editable" contenteditable role="textbox" aria-label="Rich text">old <b>rich</b> text</div>
+<label>Read only<input id="readonly" value="unchanged" readonly></label>
+<label>Disabled<input id="disabled" value="unchanged" disabled></label>
+<label>Opt in<input id="opt-in" type="checkbox"></label>
+<label>Canceled<input id="canceled" type="checkbox"></label>
+<label>Radio<input id="radio" type="radio"></label>
+<button id="apply-btn"><span>Double target</span></button>
+<h1>Not focusable</h1>
+<iframe id="form-frame" title="Form frame" srcdoc="<label>Frame opt in<input type=checkbox></label>"></iframe>
+<script>
+    window.events = [];
+    for (const type of ["beforeinput", "input", "change", "focus", "click", "dblclick"]) {
+        document.addEventListener(type, e => {
+            if (e.target.closest("#apply-btn") && ["click", "dblclick"].includes(type)) {
+                events.push(["button", type, e.detail, e.isTrusted]);
+            } else if (e.target.id) {
+                events.push([e.target.id, type, e.isTrusted]);
+            }
+        }, true);
+    }
+    // Model a controlled input with a value tracker, as used by React. A
+    // direct assignment updates the tracker and does not update app state.
+    const controlled = document.querySelector("#controlled");
+    const value = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
+    let tracked = controlled.value;
+    window.model = tracked;
+    Object.defineProperty(controlled, "value", {
+        get() { return value.get.call(this); },
+        set(next) { tracked = String(next); value.set.call(this, next); },
+    });
+    controlled.addEventListener("input", () => {
+        if (controlled.value !== tracked) {
+            window.model = controlled.value;
+            controlled.value = window.model;
+        }
+    });
+    document.querySelector("#canceled").addEventListener("click", e => e.preventDefault());
+</script>
+"##;
 
 #[derive(Debug, PartialEq, Eq)]
 enum ChromeResolution {
@@ -287,14 +355,50 @@ fn create_isolated_user_data_dir() -> TestResult<PathBuf> {
     Ok(dir)
 }
 
+enum FixtureFocus {
+    Shared,
+    Exclusive,
+}
+
+#[derive(Debug)]
+enum FixtureFocusGuard {
+    Shared {
+        _guard: tokio::sync::RwLockReadGuard<'static, ()>,
+    },
+    Exclusive {
+        _guard: tokio::sync::RwLockWriteGuard<'static, ()>,
+    },
+}
+
 #[derive(Debug)]
 struct FixtureServerGuard {
     base_url: String,
     task: JoinHandle<()>,
+    _focus: Option<FixtureFocusGuard>,
 }
 
 impl FixtureServerGuard {
     async fn start() -> TestResult<Self> {
+        Self::start_with_focus(FixtureFocus::Shared).await
+    }
+
+    async fn start_with_focus(focus: FixtureFocus) -> TestResult<Self> {
+        // On macOS even headless Chrome instances can steal keyboard focus.
+        // The server outlives Chrome, so the writer excludes other fixtures
+        // from before launch through browser shutdown.
+        let guard = if cfg!(target_os = "macos") {
+            static FIXTURES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+            Some(match focus {
+                FixtureFocus::Shared => FixtureFocusGuard::Shared {
+                    _guard: FIXTURES.read().await,
+                },
+                FixtureFocus::Exclusive => FixtureFocusGuard::Exclusive {
+                    _guard: FIXTURES.write().await,
+                },
+            })
+        } else {
+            None
+        };
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let addr: SocketAddr = listener.local_addr()?;
         let base_url = format!("http://{addr}/");
@@ -321,6 +425,13 @@ impl FixtureServerGuard {
                     let response = match path {
                         "/" | "/index.html" => http_response("200 OK", "text/html; charset=utf-8", FIXTURE_HTML),
                         "/secondary" => http_response("200 OK", "text/html; charset=utf-8", SECONDARY_HTML),
+                        "/form-actions" => http_response("200 OK", "text/html; charset=utf-8", FORM_ACTIONS_HTML),
+                        "/drag" => http_response("200 OK", "text/html; charset=utf-8", drag::HTML),
+                        "/frame-pointer-geometry" => http_response("200 OK", "text/html; charset=utf-8", frame_pointer_geometry::HTML),
+                        "/hover-actionability" => http_response("200 OK", "text/html; charset=utf-8", hover_actionability::HTML),
+                        "/type-targets" => http_response("200 OK", "text/html; charset=utf-8", type_targets::HTML),
+                        "/type-target-frame" => http_response("200 OK", "text/html; charset=utf-8", type_targets::FRAME_HTML),
+                        "/type-identity" => http_response("200 OK", "text/html; charset=utf-8", type_identity::HTML),
                         "/favicon.ico" => {
                             "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                                 .to_owned()
@@ -334,7 +445,11 @@ impl FixtureServerGuard {
             }
         });
 
-        Ok(Self { base_url, task })
+        Ok(Self {
+            base_url,
+            task,
+            _focus: guard,
+        })
     }
 
     fn base_url(&self) -> &str {
@@ -371,6 +486,9 @@ fn build_chrome_args(
         "--no-first-run".to_owned(),
         "--no-default-browser-check".to_owned(),
         "--disable-background-networking".to_owned(),
+        // Match managed Full headless Chromium. The parallel test processes
+        // overlap on macOS, which can otherwise suspend page focus and timers.
+        "--disable-backgrounding-occluded-windows".to_owned(),
         "--disable-component-extensions-with-background-pages".to_owned(),
         "--disable-default-apps".to_owned(),
         "--disable-sync".to_owned(),
@@ -871,7 +989,51 @@ async fn receive_screencast_frame(
     }
 }
 
+async fn check_disconnect_with_pending_dialog(
+    driver: &ChromiumCdpDriver,
+    focus: broadcast::Receiver<ScreencastFrameData>,
+) -> TestResult {
+    use sahasra_core::browser_dialogs::{BrowserDialogAction, ResolveBrowserDialog};
+
+    eval_js_value(driver, "setTimeout(() => alert('viewer left'), 100); true").await?;
+    let pending = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            if let Some(dialog) = driver.pending_dialog()? {
+                return Ok::<_, TestError>(dialog);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await??;
+    assert_eq!(pending.message, "viewer left");
+    driver.release_screencast(focus).await?;
+    assert_eq!(driver.pending_dialog()?.as_ref(), Some(&pending));
+    driver
+        .resolve_dialog(&ResolveBrowserDialog {
+            dialog_id: pending.id,
+            action: BrowserDialogAction::Accept,
+            text: None,
+        })
+        .await?;
+    let mut next = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        !receive_screencast_frame(driver, &mut next)
+            .await?
+            .data_b64
+            .is_empty()
+    );
+    driver.release_screencast(next).await?;
+    Ok(())
+}
+
 async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<(u32, u32, usize)> {
+    let viewport = eval_js_value(
+        driver,
+        "[Math.round(visualViewport.width), Math.round(visualViewport.height)]",
+    )
+    .await?;
     let mut frame_rx = driver
         .start_screencast(ScreencastConfig::grid_preset())
         .await?;
@@ -882,10 +1044,34 @@ async fn verify_screencast_and_inputs(driver: &ChromiumCdpDriver) -> TestResult<
     );
     assert!(frame.width > 0, "screencast frame width must be > 0");
     assert!(frame.height > 0, "screencast frame height must be > 0");
+    assert_eq!(
+        json!([frame.width, frame.height]),
+        viewport,
+        "downscaled grid frames must preserve takeover coordinates"
+    );
     assert!(frame.frame_id >= 1, "screencast frame_id must be >= 1");
     assert_eq!(frame.format, "jpeg");
     let frame_stats = (frame.width, frame.height, frame.data_b64.len());
-    driver.stop_screencast().await?;
+    let mut second = driver
+        .start_screencast(ScreencastConfig::grid_preset())
+        .await?;
+    assert!(
+        frame_rx.same_channel(&second),
+        "joining a live grid must keep its original producer"
+    );
+    let next = receive_screencast_frame(driver, &mut second).await?;
+    assert!(next.frame_id > frame.frame_id);
+    driver.release_screencast(frame_rx).await?;
+    let after_leave = receive_screencast_frame(driver, &mut second).await?;
+    assert!(after_leave.frame_id > next.frame_id);
+    let mut focus = driver
+        .start_screencast(ScreencastConfig::focus_preset())
+        .await?;
+    driver.release_screencast(second).await?;
+    let live = receive_screencast_frame(driver, &mut focus).await?;
+    assert!(!live.data_b64.is_empty());
+    assert_eq!(json!([live.width, live.height]), viewport);
+    check_disconnect_with_pending_dialog(driver, focus).await?;
 
     driver
         .dispatch_pointer_input(PointerInputEvent::move_to(16.0, 16.0))
@@ -1124,6 +1310,453 @@ async fn real_chromium_cdp_e2e_full_lifecycle() -> TestResult {
     Ok(())
 }
 
+async fn form_act(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    actions: Vec<ActKind>,
+) -> sahasra_core::SahasraResult<()> {
+    let count = actions.len();
+    let result = driver.act(hand, &ActRequest { actions }).await?;
+    assert_eq!(result.applied, count);
+    Ok(())
+}
+
+async fn verify_form_text_actions(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let existing = find_handle_by_role_and_name(snapshot, "textbox", "Existing")?;
+    let controlled = find_handle_by_role_and_name(snapshot, "textbox", "Controlled")?;
+    let notes = find_handle_by_role_and_name(snapshot, "textbox", "Notes")?;
+    let editable = find_handle_by_role_and_name(snapshot, "textbox", "Rich text")?;
+    let button = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
+
+    let actions = vec![
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: "new café".to_owned(),
+        },
+        ActKind::Focus { handle: button },
+    ];
+    form_act(driver, hand, actions).await?;
+    assert_eq!(
+        eval_js_value(driver, "[existing.value, document.activeElement.id]").await?,
+        json!(["new café", "apply-btn"]),
+    );
+    assert_eq!(
+        eval_js_value(driver, "events.splice(0)").await?,
+        json!([
+            ["existing", "focus", true],
+            ["existing", "beforeinput", true],
+            ["existing", "input", true],
+            ["existing", "change", true],
+            ["apply-btn", "focus", true],
+        ]),
+    );
+    let actions = vec![
+        ActKind::Fill {
+            handle: controlled.clone(),
+            text: "model updated".to_owned(),
+        },
+        ActKind::Fill {
+            handle: notes,
+            text: "one\r\ntwo".to_owned(),
+        },
+        ActKind::Fill {
+            handle: editable.clone(),
+            text: "new rich\ntext".to_owned(),
+        },
+    ];
+    form_act(driver, hand, actions).await?;
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "[controlled.value, model, notes.value, editable.innerText]"
+        )
+        .await?,
+        json!([
+            "model updated",
+            "model updated",
+            "one\ntwo",
+            "new rich\ntext"
+        ]),
+    );
+    let actions = vec![
+        ActKind::Clear {
+            handle: controlled.clone(),
+        },
+        ActKind::Clear { handle: controlled },
+        ActKind::Clear { handle: editable },
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: String::new(),
+        },
+        ActKind::Fill {
+            handle: existing.clone(),
+            text: "base".to_owned(),
+        },
+        ActKind::Type {
+            handle: existing,
+            text: "+suffix".to_owned(),
+            submit: false,
+        },
+    ];
+    form_act(driver, hand, actions).await?;
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "[controlled.value, model, editable.textContent, existing.value]"
+        )
+        .await?,
+        json!(["", "", "", "base+suffix"]),
+    );
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "events.filter(e => e[0] === 'controlled' && e[1] === 'input')"
+        )
+        .await?,
+        json!([["controlled", "input", true], ["controlled", "input", true]]),
+    );
+    Ok(())
+}
+
+async fn verify_native_click_targeting(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let target = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
+    let click = ActKind::Click { handle: target };
+    eval_js_value(
+        driver,
+        r"
+      window.hits = [];
+      window.button = document.getElementById('apply-btn');
+      window.showCover = () => {
+        const overlay = document.createElement('div');
+        overlay.id = 'test-cover';
+        overlay.style.cssText = 'position:fixed;inset:0;z-index:9000';
+        overlay.onclick = () => hits.push('overlay');
+        document.body.append(overlay);
+      };
+      button.onclick = () => hits.push('target');
+      showCover()
+    ",
+    )
+    .await?;
+    assert!(
+        form_act(driver, hand, vec![click.clone()])
+            .await
+            .is_err_and(|err| matches!(err, sahasra_core::SahasraError::TargetNotActionable(_))),
+        "covered target must fail before dispatch"
+    );
+    assert_eq!(eval_js_value(driver, "hits").await?, json!([]));
+    eval_js_value(
+        driver,
+        "document.getElementById('test-cover').remove(); button.disabled = true",
+    )
+    .await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    eval_js_value(
+        driver,
+        "button.disabled = false; button.style.visibility = 'hidden'",
+    )
+    .await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    eval_js_value(driver, "button.style.visibility = ''; button.addEventListener('mousemove', showCover, {once:true})").await?;
+    assert!(form_act(driver, hand, vec![click.clone()]).await.is_err());
+    assert_eq!(eval_js_value(driver, "hits").await?, json!([]));
+    // The center hits the button's child span. It should bubble to the button.
+    eval_js_value(driver, "document.getElementById('test-cover').remove()").await?;
+    form_act(driver, hand, vec![click]).await?;
+    assert_eq!(eval_js_value(driver, "hits").await?, json!(["target"]));
+    Ok(())
+}
+
+async fn verify_form_pointer_actions(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let checkbox = find_handle_by_role_and_name(snapshot, "checkbox", "Opt in")?;
+    let radio = find_handle_by_role_and_name(snapshot, "radio", "Radio")?;
+    let button = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
+    eval_js_value(driver, "events.length = 0").await?;
+    form_act(
+        driver,
+        hand,
+        vec![
+            ActKind::Uncheck {
+                handle: checkbox.clone(),
+            },
+            ActKind::Check {
+                handle: checkbox.clone(),
+            },
+            ActKind::Check {
+                handle: checkbox.clone(),
+            },
+            ActKind::Uncheck {
+                handle: checkbox.clone(),
+            },
+            ActKind::Uncheck { handle: checkbox },
+            ActKind::Check { handle: radio },
+            ActKind::DoubleClick { handle: button },
+        ],
+    )
+    .await?;
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "[document.getElementById('opt-in').checked, radio.checked]"
+        )
+        .await?,
+        json!([false, true]),
+    );
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "events.filter(e => e[0] === 'opt-in' && e[1] !== 'focus')"
+        )
+        .await?,
+        json!([
+            ["opt-in", "click", true],
+            ["opt-in", "input", true],
+            ["opt-in", "change", true],
+            ["opt-in", "click", true],
+            ["opt-in", "input", true],
+            ["opt-in", "change", true],
+        ]),
+    );
+    assert_eq!(
+        eval_js_value(driver, "events.filter(e => e[0] === 'button')").await?,
+        json!([
+            ["button", "click", 1, true],
+            ["button", "click", 2, true],
+            ["button", "dblclick", 2, true]
+        ]),
+    );
+    Ok(())
+}
+
+async fn verify_form_input_types_and_frame(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+) -> TestResult<()> {
+    let snapshot = driver
+        .snapshot(
+            hand,
+            &SnapshotRequest {
+                include_iframes: true,
+                ..SnapshotRequest::default()
+            },
+        )
+        .await?;
+    let mail = find_handle_by_role_and_name(&snapshot, "textbox", "Email")?;
+    let quantity = find_handle_by_role_and_name(&snapshot, "spinbutton", "Quantity")?;
+    let frame_checkbox = find_handle_by_role_and_name(&snapshot, "checkbox", "Frame opt in")?;
+    form_act(
+        driver,
+        hand,
+        vec![
+            ActKind::Fill {
+                handle: mail,
+                text: "new@example.test".to_owned(),
+            },
+            ActKind::Fill {
+                handle: quantity.clone(),
+                text: "45.5".to_owned(),
+            },
+            ActKind::Check {
+                handle: frame_checkbox.clone(),
+            },
+        ],
+    )
+    .await?;
+    assert_eq!(
+        eval_js_value(driver, "[mail.value, quantity.value, document.getElementById('form-frame').contentDocument.querySelector('input').checked]").await?,
+        json!(["new@example.test", "45.5", true]),
+    );
+    form_act(driver, hand, vec![ActKind::Clear { handle: quantity }]).await?;
+    assert_eq!(eval_js_value(driver, "quantity.value").await?, json!(""));
+
+    eval_js_value(
+        driver,
+        r#"document.body.insertAdjacentHTML("beforeend",
+        '<div style="position:fixed;inset:0;z-index:10"></div>')"#,
+    )
+    .await?;
+    assert!(
+        form_act(
+            driver,
+            hand,
+            vec![ActKind::Uncheck {
+                handle: frame_checkbox
+            }]
+        )
+        .await
+        .is_err_and(|err| err
+            .to_string()
+            .contains("target frame does not receive pointer events"))
+    );
+    Ok(())
+}
+
+async fn verify_invalid_form_targets(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let readonly = find_handle_by_role_and_name(snapshot, "textbox", "Read only")?;
+    let disabled = find_handle_by_role_and_name(snapshot, "textbox", "Disabled")?;
+    let heading = find_handle_by_role_and_name(snapshot, "heading", "Not focusable")?;
+    let existing = find_handle_by_role_and_name(snapshot, "textbox", "Existing")?;
+    let radio = find_handle_by_role_and_name(snapshot, "radio", "Radio")?;
+    let canceled = find_handle_by_role_and_name(snapshot, "checkbox", "Canceled")?;
+    for (action, reason) in [
+        (ActKind::Clear { handle: readonly }, "read-only"),
+        (ActKind::Focus { handle: disabled }, "disabled"),
+        (ActKind::Focus { handle: heading }, "did not receive focus"),
+        (
+            ActKind::Check {
+                handle: existing.clone(),
+            },
+            "expected a native checkbox",
+        ),
+        (
+            ActKind::Uncheck { handle: radio },
+            "expected a native checkbox",
+        ),
+        (
+            ActKind::Fill {
+                handle: existing.clone(),
+                text: "two\nlines".to_owned(),
+            },
+            "single-line",
+        ),
+    ] {
+        let Err(err) = form_act(driver, hand, vec![action.clone()]).await else {
+            return Err(format!("unexpected success for {action:?}").into());
+        };
+        assert!(err.to_string().contains(reason), "{action:?}: {err}");
+    }
+    assert!(
+        form_act(driver, hand, vec![ActKind::Check { handle: canceled }])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        eval_js_value(driver, "canceled.checked").await?,
+        json!(false)
+    );
+    assert_eq!(
+        eval_js_value(driver, "[existing.value, readonly.value, disabled.value]").await?,
+        json!(["base+suffix", "unchanged", "unchanged"])
+    );
+
+    eval_js_value(driver, "window.detachedInput = existing; existing.remove()").await?;
+    assert!(
+        form_act(driver, hand, vec![ActKind::Clear { handle: existing }])
+            .await
+            .is_err_and(|err| err.to_string().contains("STALE_ELEMENT_REF"))
+    );
+    Ok(())
+}
+
+async fn verify_blocked_form_pointer_targets(
+    driver: &ChromiumCdpDriver,
+    hand: &HandId,
+    snapshot: &SnapshotResponse,
+) -> TestResult<()> {
+    let button = find_handle_by_role_and_name(snapshot, "button", "Double target")?;
+    let checkbox = find_handle_by_role_and_name(snapshot, "checkbox", "Opt in")?;
+    eval_js_value(
+        driver,
+        r#"events.length = 0;
+        document.body.insertAdjacentHTML("beforeend",
+        '<div id="overlay" style="position:fixed;inset:0;z-index:10"></div>');"#,
+    )
+    .await?;
+    for action in [
+        ActKind::DoubleClick {
+            handle: button.clone(),
+        },
+        ActKind::Check { handle: checkbox },
+    ] {
+        assert!(
+            form_act(driver, hand, vec![action])
+                .await
+                .is_err_and(|err| err.to_string().contains("does not receive pointer events"))
+        );
+    }
+    eval_js_value(
+        driver,
+        "overlay.remove(); document.getElementById('apply-btn').disabled = true",
+    )
+    .await?;
+    assert!(
+        form_act(
+            driver,
+            hand,
+            vec![ActKind::DoubleClick {
+                handle: button.clone()
+            }]
+        )
+        .await
+        .is_err_and(|err| err.to_string().contains("disabled"))
+    );
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "events.filter(e => e[1] === 'click' || e[1] === 'dblclick')"
+        )
+        .await?,
+        json!([]),
+    );
+    eval_js_value(
+        driver,
+        "document.getElementById('apply-btn').disabled = false",
+    )
+    .await?;
+    form_act(driver, hand, vec![ActKind::DoubleClick { handle: button }]).await?;
+    assert_eq!(
+        eval_js_value(
+            driver,
+            "events.filter(e => e[0] === 'button' && e[1] === 'dblclick')"
+        )
+        .await?,
+        json!([["button", "dblclick", 2, true]]),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_chromium_native_form_actions() -> TestResult {
+    let ChromeResolution::Found(chrome_bin) = resolve_chrome_for_test()? else {
+        eprintln!("SKIP real_chromium_native_form_actions: no Chrome/Chromium binary found");
+        return Ok(());
+    };
+    let server = FixtureServerGuard::start().await?;
+    let mut chrome = ChromeProcessGuard::spawn(&chrome_bin)?;
+    let driver = ChromiumCdpDriver::connect(poll_page_ws_debugger_url(&mut chrome).await?).await?;
+    let fixture_url = format!("{}form-actions", server.base_url());
+    driver.navigate(&fixture_url).await?;
+    wait_for_page_load_complete(&driver, &fixture_url).await?;
+    let hand = HandId::new("h1");
+    let snapshot = driver.snapshot(&hand, &SnapshotRequest::default()).await?;
+
+    verify_form_text_actions(&driver, &hand, &snapshot).await?;
+    verify_native_click_targeting(&driver, &hand, &snapshot).await?;
+    verify_form_pointer_actions(&driver, &hand, &snapshot).await?;
+    verify_blocked_form_pointer_targets(&driver, &hand, &snapshot).await?;
+    verify_invalid_form_targets(&driver, &hand, &snapshot).await?;
+    verify_form_input_types_and_frame(&driver, &hand).await?;
+    select::verify_option_targeting(&driver, &hand).await?;
+    driver.close().await?;
+    Ok(())
+}
+
 #[test]
 fn target_filter_selects_only_non_devtools_page_targets() {
     let targets = vec![
@@ -1191,6 +1824,11 @@ fn chrome_launch_args_include_hygiene_and_linux_ci_sandbox_flags() {
     let dir = Path::new("/tmp/sahasra-test-profile");
     let mac_args = build_chrome_args(9222, dir, false, true);
     assert!(mac_args.iter().any(|a| a == "--headless=new"));
+    assert!(
+        mac_args
+            .iter()
+            .any(|a| a == "--disable-backgrounding-occluded-windows")
+    );
     assert!(
         mac_args
             .iter()

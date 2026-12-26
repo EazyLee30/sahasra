@@ -270,6 +270,37 @@ test('detectLauncherMetaFlag detects only standalone top-level help/version flag
   assert.equal(detectLauncherMetaFlag(['--client-name', '--', '-V']), 'version');
 });
 
+test('resolveLocalBinary honors an explicit build and skips non-executable PATH files', {
+  skip: process.platform === 'win32',
+}, (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'sahasra-mcp-path-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const nonExec = join(tmp, 'blocked', 'sahasra');
+  const installed = join(tmp, 'bin', 'sahasra');
+  const explicit = join(tmp, 'target', 'debug', 'sahasra');
+  for (const file of [nonExec, installed, explicit]) {
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, '#!/bin/sh\nexit 0\n');
+    chmodSync(file, file === nonExec ? 0o644 : 0o755);
+  }
+
+  const env = { PATH: [dirname(nonExec), dirname(installed)].join(delimiter) };
+  const opts = { cwd: tmp, env };
+  assert.equal(resolveLocalBinary(opts), installed);
+  assert.equal(
+    resolveLocalBinary({ ...opts, env: { ...env, SAHASRA_BIN: join('target', 'debug', 'sahasra') } }),
+    explicit,
+  );
+  assert.equal(
+    resolveLocalBinary({ cwd: tmp, env: { PATH: ['./target/debug', '.', ''].join(delimiter) } }),
+    null,
+  );
+  assert.throws(
+    () => resolveLocalBinary({ ...opts, env: { ...env, SAHASRA_BIN: nonExec } }),
+    /SAHASRA_BIN is not executable/,
+  );
+});
+
 function buildTarGzFixture(tmpDir, archiveName, binaryContent, daemonContent = '#!/bin/sh\necho daemon\n') {
   const srcDir = join(tmpDir, 'src');
   const archivePath = join(tmpDir, archiveName);
@@ -323,6 +354,7 @@ test('ensureSahasraBinary persists sha256 sidecars, reuses valid cache, and self
         version: '1.3.3',
         platform: 'linux',
         arch: 'x64',
+        env: { SAHASRA_BIN: join(tmp, 'unused-local-override') },
         cacheRoot: cacheDir,
         releaseBaseUrl: 'https://releases.test/v1.3.3',
         fetchImpl: mockFetch,
@@ -545,28 +577,28 @@ test('spawnSahasra reports binaryPath on both synchronous throw (ENOEXEC) and as
   assert.match(asyncStderr, /\[sahasra-mcp\] Failed to spawn \/tmp\/noexec\/sahasra: .*EACCES/);
 });
 
-test('bin/sahasra-mcp.mjs reports binaryPath on EACCES/ENOENT/ENOEXEC spawn errors with empty stdout', () => {
+test('bin/sahasra-mcp.mjs reports invalid explicit binaries and spawn errors with empty stdout', () => {
   if (process.platform === 'win32') {
     return;
   }
   const tmp = mkdtempSync(join(tmpdir(), 'sahasra-mcp-spawn-err-'));
   try {
-    // EACCES: non-executable explicit SAHASRA_BIN (cross-platform on macOS + Linux)
+    // Reject a non-executable explicit SAHASRA_BIN during resolution.
     const nonExecBin = join(tmp, 'sahasra-chmod-644');
     writeFileSync(nonExecBin, '#!/bin/sh\necho nope\n');
     chmodSync(nonExecBin, 0o644);
 
-    const eaccesRes = spawnSync(process.execPath, [binEntrypoint], {
+    const nonExecRes = spawnSync(process.execPath, [binEntrypoint], {
       encoding: 'utf8',
       env: { ...process.env, SAHASRA_BIN: nonExecBin },
     });
-    assert.equal(eaccesRes.status, 1);
-    assert.equal(eaccesRes.stdout, '');
+    assert.equal(nonExecRes.status, 1);
+    assert.equal(nonExecRes.stdout, '');
     assert.ok(
-      eaccesRes.stderr.includes(nonExecBin),
-      `expected stderr to include binaryPath ${nonExecBin}, got: ${eaccesRes.stderr}`,
+      nonExecRes.stderr.includes(nonExecBin),
+      `expected stderr to include binaryPath ${nonExecBin}, got: ${nonExecRes.stderr}`,
     );
-    assert.match(eaccesRes.stderr, /Failed to spawn/);
+    assert.match(nonExecRes.stderr, /SAHASRA_BIN is not executable/);
 
     // ENOENT: executable with nonexistent interpreter shebang (cross-platform on macOS + Linux;
     // unlike raw ENOEXEC, glibc execvp() on Linux does NOT fall back to /bin/sh on ENOENT).
@@ -613,7 +645,7 @@ test('bin/sahasra-mcp.mjs reports binaryPath on EACCES/ENOENT/ENOEXEC spawn erro
   }
 });
 
-test('bin/sahasra-mcp.mjs end-to-end corrupt cache self-healing keeps stdout pure JSON-RPC', async () => {
+test('bin/sahasra-mcp.mjs ignores Cargo builds, prefers PATH, and heals corrupt cache', async () => {
   if (process.platform === 'win32') {
     return;
   }
@@ -624,14 +656,25 @@ test('bin/sahasra-mcp.mjs end-to-end corrupt cache self-healing keeps stdout pur
     const binaryVersion = pkg.sahasraVersion || pkg.version;
     const asset = resolvePlatformAsset(binaryVersion, process.platform, process.arch);
 
-    // Isolate a copy of packages/sahasra-mcp outside the Cargo checkout so resolveLocalBinary
-    // never short-circuits to repo target/{release,debug}/sahasra even when compiled locally.
-    const isolatedPkg = join(tmp, 'pkg');
+    const project = join(tmp, 'project');
+    const packageParent = join(tmp, 'npm-project');
+    const isolatedPkg = join(packageParent, 'node_modules', 'sahasra-mcp');
     mkdirSync(isolatedPkg, { recursive: true });
     cpSync(join(pkgRoot, 'package.json'), join(isolatedPkg, 'package.json'));
     cpSync(join(pkgRoot, 'bin'), join(isolatedPkg, 'bin'), { recursive: true });
     cpSync(join(pkgRoot, 'lib'), join(isolatedPkg, 'lib'), { recursive: true });
     const isolatedBinEntrypoint = join(isolatedPkg, 'bin', 'sahasra-mcp.mjs');
+
+    for (const root of [project, packageParent]) {
+      for (const profile of ['debug', 'release']) {
+        const unrelatedBuild = join(root, 'target', profile, asset.binaryName);
+        mkdirSync(dirname(unrelatedBuild), { recursive: true });
+        writeFileSync(unrelatedBuild, '#!/bin/sh\necho unrelated-build\n', { mode: 0o755 });
+      }
+    }
+    const installedDir = join(tmp, 'bin');
+    mkdirSync(installedDir);
+    writeFileSync(join(installedDir, asset.binaryName), '#!/bin/sh\necho installed\n', { mode: 0o755 });
 
     const stubContent = [
       `#!${process.execPath}`,
@@ -673,14 +716,14 @@ test('bin/sahasra-mcp.mjs end-to-end corrupt cache self-healing keeps stdout pur
       .filter((dir) => dir && !existsSync(join(dir, asset.binaryName)))
       .join(delimiter);
 
-    const runLauncher = (extraArgs) =>
+    const runLauncher = (extraArgs, path = cleanPath) =>
       new Promise((resolveRun, rejectRun) => {
         const child = spawn(process.execPath, [isolatedBinEntrypoint, ...extraArgs], {
-          cwd: tmp,
+          cwd: project,
           stdio: ['ignore', 'pipe', 'pipe'],
           env: {
             ...process.env,
-            PATH: cleanPath,
+            PATH: path,
             SAHASRA_BIN: '',
             SAHASRA_MCP_CACHE_DIR: cacheDir,
             SAHASRA_RELEASE_BASE_URL: baseUrl,
@@ -701,6 +744,10 @@ test('bin/sahasra-mcp.mjs end-to-end corrupt cache self-healing keeps stdout pur
     // Pre-seed a corrupt 0-byte cached binary, then verify self-healing & pure JSON-RPC stdout.
     mkdirSync(dirname(cachedBin), { recursive: true });
     writeFileSync(cachedBin, '');
+    const installed = await runLauncher([], installedDir);
+    assert.deepEqual(installed, { code: 0, stdout: 'installed\n', stderr: '' });
+    assert.equal(downloadHits, 0);
+
     const first = await runLauncher(['--profile', 'core']);
     assert.equal(first.code, 0, `stderr=${first.stderr}`);
     assert.equal(downloadHits, 1);
@@ -708,6 +755,10 @@ test('bin/sahasra-mcp.mjs end-to-end corrupt cache self-healing keeps stdout pur
     const firstFrame = JSON.parse(first.stdout.trim());
     assert.equal(firstFrame.jsonrpc, '2.0');
     assert.deepEqual(firstFrame.result.argv, ['mcp', '--profile', 'core']);
+
+    const warm = await runLauncher(['--profile', 'core']);
+    assert.deepEqual(warm, { code: 0, stdout: first.stdout, stderr: '' });
+    assert.equal(downloadHits, 1);
 
     // Corrupt with chmod 644 and verify self-healing again with pure JSON-RPC stdout.
     chmodSync(cachedBin, 0o644);
@@ -756,12 +807,12 @@ test('server.json and package.json versions & mcpName stay strictly aligned', ()
   assert.equal(npmPkg.transport.type, 'stdio');
 });
 
-async function runStdioRpc(extraArgs) {
+async function runStdioRpc(extraArgs, home) {
   return new Promise((resolvePromise, rejectPromise) => {
     const child = spawn(process.execPath, [binEntrypoint, ...extraArgs], {
       cwd: repoRoot,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env },
+      env: { ...process.env, SAHASRA_HOME: home },
     });
     let stdout = '';
     let stderr = '';
@@ -828,22 +879,20 @@ async function runStdioRpc(extraArgs) {
 }
 
 test('bin/sahasra-mcp.mjs executes live JSON-RPC initialize + tools/list (full=25 and core=11)', async (t) => {
-  const local = resolveLocalBinary({ cwd: repoRoot, packageRoot: pkgRoot });
+  const local = resolveLocalBinary({ cwd: repoRoot });
   if (!local) {
-    t.skip('No local sahasra binary compiled in this environment');
+    t.skip('No executable set by SAHASRA_BIN or found on PATH');
     return;
   }
 
-  const fullResponses = await runStdioRpc(['--socket', '/tmp/sahasra-mcp-test-none.sock']);
+  const home = mkdtempSync(join(tmpdir(), 'sahasra-mcp-rpc-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const socketArgs = ['--socket', join(home, 's.sock')];
+  const fullResponses = await runStdioRpc(socketArgs, home);
   assert.equal(fullResponses[0].result.protocolVersion, '2025-03-26');
   assert.equal(fullResponses[1].result.tools.length, 25);
 
-  const coreResponses = await runStdioRpc([
-    '--socket',
-    '/tmp/sahasra-mcp-test-none.sock',
-    '--profile',
-    'core',
-  ]);
+  const coreResponses = await runStdioRpc([...socketArgs, '--profile', 'core'], home);
   assert.equal(coreResponses[1].result.tools.length, 11);
   assert.ok(
     coreResponses[1].result.tools.every(

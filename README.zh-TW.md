@@ -125,24 +125,22 @@ flowchart LR
 
 ## 實測基準
 
-### 橫向對比基準摘要（Head-to-Head）
+本機為 Apple M5（24 GiB），四款工具都用 Chrome 159 開啟同一組本機頁面，實際檢視區為 1280 × 713 CSS 像素。表中時間為 4 組共 12 次實測的中位數。測試時有其他工作在執行，冷啟動耗時受負載影響較大。
 
-在 **Apple M5**（10 邏輯核心、24 GiB 記憶體）、`darwin arm64`（`27.0.0`）、`Google Chrome 158.0.8127.108`、`1280×720` 視埠下，於本機確定性離線 `127.0.0.1` 測試伺服器以本機直接執行檔實測（零 `npx` 啟動開銷；1 輪預熱 + 3 輪實測；`sahasra 1.3.2` @ `f71e1ab503f1`，`2026-12-07T14:52:05.070Z`）。對比版本：Playwright MCP `0.0.86`、Chrome DevTools MCP `1.15.0`、Vercel `agent-browser 0.45.0`、`cua-driver 0.70.0`。完整數據與重現步驟見 [Wave K 橫向對比報告](benchmarks/results/wave-k/head-to-head.md) 與 [測試方法說明](benchmarks/head-to-head/README.md)。
+| 工具 | MCP 工具數 · token 數 | 冷啟動 (ms) | 暖機後互動 (ms) | 文件快照 (token) | RSS，1 → 5 工作階段 (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Sahasra Full `1.3.4` | 25 · 3,475 | 1,014.4 | 19.5 | 1,954 | 503.7 → 791.8 |
+| Playwright MCP `0.0.87` | 25 · 4,717 | 997.3 | 602.0 | 2,694 | 700.8 → 1,394.1 |
+| Chrome DevTools MCP `1.16.0` | 37 · 8,089 | 1,402.8 | 497.6 | 2,318 | 740.2 → 1,148.7 |
+| agent-browser `0.45.0` | — (CLI) | 3,021.8 | 70.5 | 2,342 | 994.2 → 4,066.3 |
 
-| 評測維度 | Sahasra `1.3.2` | Playwright MCP（`0.0.86`） | Chrome DevTools MCP（`1.15.0`） | Vercel `agent-browser`（`0.45.0`） | CUA / 視覺（`cua-driver 0.70.0`） |
-| --- | --- | --- | --- | --- | --- |
-| **B1 · MCP Schema 上下文稅**（`tools/list`） | `--profile core`：`10` 工具 · `4,545 B` · `1,677` tok（`5.0 ms`）<br>預設完整：`24` 工具 · `12,897 B` · `4,802` tok（`4.9 ms`） | `25` 工具 · `21,199 B` · `7,059` tok（`150.6 ms`） | `33` 工具 · `33,210 B` · `10,985` tok（`121.4 ms`） | `0` 工具 · `0 B` · `0` tok（CLI 優先） | `63` 工具 · `205,858 B` · `69,619` tok（`27.4 ms`） |
-| **B2 · 冷啟動首幀快照 P50**（`/docs`） | `eco`：`1.4 ms`<br>`full` 溫常駐程式：`385.0 ms`<br>`full` 冷常駐程式 + MCP：`439.9 ms` | `477.2 ms` | `647.9 ms` | `3473.8 ms` | `648.9 ms`（僅 PNG 截圖） |
-| **B3 · 快照與動作後 Diff Token**（`/docs` · 動作後 `/spa`） | 精簡文字：`414` · `255` tok<br>`include_text=true`：`2,452` · `345` tok<br>MCP 連線 JSON：`505` · `421` tok<br>`eco`：`428` tok（`/docs`） | `3,203` · `1,283` tok | `2,789` · `909` tok | `-c --delta`：`2,826` · `1,193` tok<br>`-i -c`：`895` tok（`/docs`） | `1,229` tok/幀（`/docs` PNG `205,236 B`） |
-| **B4 · 多步驟 `/spa` 互動 P50**（`fill` → `click` → `Live events: 1`） | `6.3 ms`（1-RTT `hand_batch`）<br>`6.0 ms`（2-RTT）· `7.0 ms`（3-RTT） | `556.8 ms`（2-RTT） | `491.9 ms`（2-RTT） | `32.2 ms`（3-RTT CLI） | N/A |
-| **B5 · 1 vs 5 並行工作階段 RSS + 休眠回收** | `full`：`535.9 MiB` → `1052.0 MiB` → `27.5 MiB`（回收 `97.4%`）<br>`eco`：`19.3 MiB` → `20.7 MiB` | `836.6 MiB` → `1841.4 MiB`（無休眠） | `886.3 MiB` → `1421.1 MiB`（無休眠） | `1214.8 MiB` → `5461.6 MiB`（無休眠） | N/A（單一前景桌面） |
+冷啟動計時到首次取得可讀快照。頁面載入後的任務是在空白篩選欄輸入內容再按一下，確認可見列數從 8 降至 4、計數器從 0 變為 1。Sahasra 使用 1 次批次操作，另兩個 MCP 服務各呼叫 2 次，agent-browser 執行 3 條 CLI 命令。各工具保留預設等待策略。
 
-> **能力邊界說明**：不同工具各有擅長領域——**Playwright MCP** 最適合 Firefox / WebKit 跨瀏覽器測試；**Chrome DevTools MCP** 擅長深度效能/LCP 追蹤、Lighthouse 稽核與堆積快照分析；**`agent-browser`** 透過純 CLI 流程實現零常駐 MCP Schema 開銷；**CUA（`cua-driver`）** 則擅長操作非瀏覽器原生作業系統桌面應用程式。
-
-先前 `v1.3.0` 在 Apple Silicon 主機上實測（10 核心、24 GiB 記憶體，提交版本 `ada256ccadeb`），**7 項通過，1 項警告**，詳見 [v1.3.0 實測報告](benchmarks/results/v1.3.0-loop2/bg01-08.md)。重現方法見[基準測試套件](benchmarks/)。
+文件快照保留頁面正文，文字用 `o200k_base` 計數。各工具的快照格式與工作階段隔離方式不同。RSS 為每種規模下的單次程序樹取樣，共用記憶體可能重複計入。 [本機結果與原始資料](benchmarks/results/v1.3.4/README.md) · [重現橫向比較](benchmarks/head-to-head/README.md)
 
 ## 文件與參與
 
+- [從原始碼驗證瀏覽器操作](docs/browser-verification.md) · [已安裝版與開發版的九項頁面實測](benchmarks/results/v1.3.4/action-outcomes.md)
 - [快速開始與接管示範](docs/07-quickstart-and-demo-playbook.md) · [Sahasra Desk 原始碼](apps/sahasra-desk/) · [封裝指南](packaging/README.md)
 - [架構設計](docs/02-architecture-and-domain-design.md) · [路線圖](docs/04-project-plan-and-roadmap.md) · [更新紀錄](CHANGELOG.md)
 - [貢獻指南](CONTRIBUTING.md) · [安全政策](SECURITY.md) · [Apache-2.0 授權](LICENSE)

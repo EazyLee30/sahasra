@@ -137,9 +137,9 @@ pub struct ScreencastWireFrame {
     pub format: String,
     /// Base64-encoded image bytes.
     pub data_base64: String,
-    /// Frame width in pixels.
+    /// Viewport width for input coordinates. The encoded preview may be narrower.
     pub width: u32,
-    /// Frame height in pixels.
+    /// Viewport height for input coordinates. The encoded preview may be shorter.
     pub height: u32,
     /// Capture timestamp in Unix epoch milliseconds.
     pub timestamp_ms: u64,

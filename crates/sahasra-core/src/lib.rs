@@ -1,14 +1,19 @@
 //! Zero-IO domain models, TOML schemas, control plane DTOs, Open-Core extension traits,
 //! and offline Ed25519 entitlement contracts for Sahasra.
 
+pub mod browser_dialogs;
 pub mod commercial;
 pub mod config;
 pub mod domain;
+pub mod downloads;
 pub mod error;
+pub mod execution;
 pub mod ext;
 pub mod fleet;
+pub mod network_detail;
 pub mod protocol;
 pub mod rbac;
+pub mod tabs;
 
 pub use commercial::{
     CommercialFeature, DEFAULT_LICENSE_KEY_ID, DEFAULT_LICENSE_VERIFYING_KEY_BYTES, Edition,
@@ -26,6 +31,10 @@ pub use domain::{
     InteractionMode, IsolationLevel,
 };
 pub use error::{ErrorCode, SahasraError, SahasraResult};
+pub use execution::{
+    ExecuteRequest, ExecuteResponse, ExecutionEvidence, ExecutionOutcome, ExecutionProgress,
+    validate_operation_id,
+};
 pub use ext::{
     AuditRecord, AuditSink, AuthContext, AuthProvider, CallerSource, DefaultPolicyHook,
     LocalOnlyOverflowScheduler, LocalUidAuthProvider, NoopAuditSink, OverflowMode,
@@ -36,11 +45,13 @@ pub use fleet::{
     CloudNodeHealth, CloudNodeSpec, CloudOverflowScheduler, FleetPlacementDecision, FleetSnapshot,
 };
 pub use protocol::{
-    ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, ConsoleEntry, ConsoleLogResponse,
-    ConsoleQuery, CreateHandRequest, DaemonEvent, HealthResponse, NetworkEntry, NetworkLogResponse,
-    NetworkQuery, PdfExportRequest, PdfExportResponse, ScreenshotRequest, ScreenshotResponse,
-    SnapshotMode, SnapshotNode, SnapshotRequest, SnapshotResponse, SwarmRunRequest, SwarmRunStatus,
-    SwarmTaskResult, SwarmTaskState, TakeoverRequest,
+    ActKind, ActRequest, ActResponse, ApiEnvelope, ApiErrorBody, AxStates, CheckedState,
+    ClickButton, ClickModifier, ConsoleEntry, ConsoleLogResponse, ConsoleQuery, CreateHandRequest,
+    DaemonEvent, HealthResponse, NavigateAction, NavigateRequest, NavigateResponse, NetworkEntry,
+    NetworkLogResponse, NetworkQuery, PdfExportRequest, PdfExportResponse, ScreenshotRequest,
+    ScreenshotResponse, SelectorState, SnapshotMode, SnapshotNode, SnapshotRequest,
+    SnapshotResponse, SwarmRunRequest, SwarmRunStatus, SwarmTaskResult, SwarmTaskState,
+    TakeoverRequest,
 };
 pub use rbac::{
     ApiTokenRecord, BearerTokenAuthProvider, RbacPermission, RbacPolicyHook, RbacRole, ct_eq,

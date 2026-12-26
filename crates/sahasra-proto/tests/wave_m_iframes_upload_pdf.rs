@@ -628,6 +628,7 @@ async fn spawn_wave_m_mock_cdp_server(
                                                 {
                                                     "nodeId": "1",
                                                     "role": { "value": "RootWebArea" },
+                                                    "backendDOMNodeId": 1,
                                                     "name": { "value": "Workspace" }
                                                 },
                                                 {

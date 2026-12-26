@@ -7,6 +7,11 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+if [ "${1:-}" = "--ci" ]; then
+  shift
+  exec python3 -B "${SCRIPT_DIR}/local_ci.py" "$@"
+fi
+
 RUST_ONLY=0
 DESK_ONLY=0
 FAST_MODE=0
@@ -22,6 +27,7 @@ usage() {
     "Run Sahasra local workspace quality gates across detected components." \
     "" \
     "Options:" \
+    "  --ci           Run the strict local merge checks on a clean commit. Use --ci --help for evidence options." \
     "  --rust-only    Run only Rust workspace checks (fmt, clippy, test, optional cargo-deny)." \
     "  --desk-only    Run only apps/sahasra-desk frontend checks." \
     "  --fast         Run faster checks (Rust: fmt + check; Desk: typecheck; skips cargo-deny)." \

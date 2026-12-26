@@ -229,6 +229,7 @@ async fn create_hand(
         enclave: enclave.to_owned(),
         url: url.map(ToOwned::to_owned),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, env, raw): (StatusCode, ApiEnvelope<HandSummary>, String) =

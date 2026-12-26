@@ -124,6 +124,8 @@ pub enum BrowserEngine {
     /// Full Chromium engine controlled via CDP (default MVP engine).
     #[default]
     Chromium,
+    /// Built-in pure-Rust HTTP/HTML Eco engine.
+    NativeHttpEco,
     /// Lightweight Rust-based headless engine (Apache-2.0, Phase 5 Eco candidate).
     Obscura,
     /// Lightweight Rust structure-first headless engine (MIT/Apache-2.0, Phase 5 Eco candidate).
@@ -139,6 +141,7 @@ impl BrowserEngine {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Chromium => "chromium",
+            Self::NativeHttpEco => "native_http_eco",
             Self::Obscura => "obscura",
             Self::Moli => "moli",
             Self::Lightpanda => "lightpanda",
@@ -150,8 +153,13 @@ impl BrowserEngine {
     pub const fn engine_mode(self) -> EngineMode {
         match self {
             Self::Chromium | Self::Camoufox => EngineMode::Full,
-            Self::Obscura | Self::Moli | Self::Lightpanda => EngineMode::Eco,
+            Self::NativeHttpEco | Self::Obscura | Self::Moli | Self::Lightpanda => EngineMode::Eco,
         }
+    }
+
+    /// Returns whether this driver can run in the requested mode, including Lite Chromium.
+    pub fn supports_mode(self, mode: EngineMode) -> bool {
+        self == Self::Chromium || self.engine_mode() == mode
     }
 
     /// Returns `true` if this engine supports in-process zero-restart visual takeover.
@@ -471,6 +479,15 @@ mod tests {
         assert_eq!(BrowserEngine::Chromium.engine_mode(), EngineMode::Full);
         assert_eq!(BrowserEngine::Camoufox.engine_mode(), EngineMode::Full);
         assert_eq!(BrowserEngine::Obscura.engine_mode(), EngineMode::Eco);
+        assert_eq!(BrowserEngine::NativeHttpEco.engine_mode(), EngineMode::Eco);
+        assert_eq!(
+            serde_json::to_value(BrowserEngine::NativeHttpEco).unwrap(),
+            "native_http_eco"
+        );
+        assert_eq!(
+            serde_json::from_str::<BrowserEngine>(r#""obscura""#).unwrap(),
+            BrowserEngine::Obscura
+        );
         assert_eq!(BrowserEngine::Moli.engine_mode(), EngineMode::Eco);
         assert_eq!(BrowserEngine::Lightpanda.engine_mode(), EngineMode::Eco);
         assert!(BrowserEngine::Chromium.supports_zero_restart_takeover());

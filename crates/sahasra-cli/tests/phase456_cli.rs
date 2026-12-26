@@ -355,8 +355,10 @@ fn handle_hand_route(
         ("POST", "migrate") => {
             let req: MigrateHandRequest = serde_json::from_str(body).unwrap();
             let from_mode = hand.engine_mode;
+            let from_engine = hand.engine;
             hand.engine_mode = req.target_mode;
             hand.engine = match req.target_engine.as_deref() {
+                Some("native_http_eco") => BrowserEngine::NativeHttpEco,
                 Some("obscura") => BrowserEngine::Obscura,
                 Some("moli") => BrowserEngine::Moli,
                 Some("lightpanda") => BrowserEngine::Lightpanda,
@@ -373,6 +375,9 @@ fn handle_hand_route(
                 hand_id: hand_id.to_owned(),
                 from_mode: Some(from_mode),
                 to_mode: req.target_mode,
+                from_engine: Some(from_engine),
+                to_engine: Some(hand.engine),
+                url_preserved: Some(true),
                 target_engine: req.target_engine.clone(),
                 migrated_cookies: 9,
                 migrated_storage_keys: 4,

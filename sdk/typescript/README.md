@@ -66,6 +66,28 @@ try {
 }
 ```
 
+## Guarded browser actions
+
+Use a live Chromium Hand and an element handle from a recent full snapshot. Retain the canonical Hand ID and a fresh operation ID for each attempt.
+
+```ts
+const operationId = crypto.randomUUID();
+const result = await client.execute(handId, {
+  operation_id: operationId,
+  if_rev: snapshot.rev,
+  actions: [
+    { kind: 'fill_digits', handle, text: '1234' },
+    { kind: 'wait_for_value', handle, text: '12 34', stable_ms: 100, timeout_ms: 2000 },
+  ],
+  return_diff: true, expected_rev: snapshot.rev, return_snapshot: true,
+});
+console.log(result.execution.outcome, result.diff);
+```
+
+Use `if_rev`, `if_url` or `if_tab_id` for preconditions. `expected_rev` selects the diff baseline. `return_snapshot` adds the structured diff when `return_diff` is true. Use `fill` for exact text and `fill_digits` only for fields that reformat ASCII digits. For secondary clicks use `{ kind: 'pointer_click', handle, button: 'right' }`. Only primary clicks accept `modifiers`.
+
+After an interrupted write, read `await client.getOperation(handId, operationId)` and inspect the current page. Even a failed step may have side effects. `SahasraApiError.execution` can carry partial evidence. A confirmed predicate describes the observed UI. The SDK requires a daemon with `/execute` support and never falls back to a second write.
+
 ## Phase 4–6 Workflows (Hibernation, Migration, DAGs, Multi-Cursor & Enclave Proxy)
 
 ```ts
@@ -294,6 +316,8 @@ console.log(rbac.mode, minted.token_id, fleet.total_nodes, plan.target);
 | `snapshot(handId, req?, signal?)` | `POST /v1/hands/{id}/snapshot` | `SnapshotResponse` |
 | `act(handId, req, signal?)` | `POST /v1/hands/{id}/act` | `ActResponse` |
 | `batch(handId, req, signal?)` | `POST /v1/hands/{id}/batch` | `ActResponse` |
+| `execute(handId, req, signal?)` | `POST /v1/hands/{id}/execute` | `ExecuteResponse` |
+| `getOperation(handId, operationId, signal?)` | `GET /v1/hands/{id}/operations/{operationId}` | `ExecutionProgress` |
 | `consoleLogs(handId, query?, signal?)` | `GET /v1/hands/{id}/console` | `ConsoleLogResponse` |
 | `networkLogs(handId, query?, signal?)` | `GET /v1/hands/{id}/network` | `NetworkLogResponse` |
 | `captureScreenshot(handId, req?, signal?)` / `screenshot(...)` | `POST /v1/hands/{id}/screenshot` | `ScreenshotResponse` |
@@ -344,4 +368,10 @@ tsc --noEmit -p sdk/typescript/tsconfig.json
 
 # Run Bun test suite
 bun test sdk/typescript/tests/client.test.ts
+```
+
+For a live browser check, use Python 3.10+, Bun, Chrome and a prebuilt release daemon on a host with Unix sockets. This runs all three client paths against an isolated temporary profile and a loopback fixture.
+
+```sh
+python3 -B scripts/tests/test_browser_sdks.py --bin-dir target/release
 ```

@@ -640,6 +640,7 @@ while True:
                 enclave: "eco-moli".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -761,6 +762,7 @@ while True:
                 enclave: "eco-lp".to_owned(),
                 url: Some("https://lp.example.test/form".to_owned()),
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -871,15 +873,14 @@ while True:
     }
 
     #[tokio::test]
-    async fn external_eco_obscura_opt_out_and_early_crash_cleanup() -> TestResult {
+    async fn external_eco_obscura_selection_and_opt_out() -> TestResult {
         if !python3_available() {
-            eprintln!("SKIP external_eco_obscura_and_crash: python3 unavailable");
+            eprintln!("SKIP external_eco_obscura_selection_and_opt_out: python3 unavailable");
             return Ok(());
         }
 
         let tmp = tempfile::tempdir()?;
         let obscura_bin = write_mock_eco_cdp_script(tmp.path(), "mock-obscura", false, false)?;
-        let crash_bin = write_crashing_binary(tmp.path(), "crash-obscura")?;
 
         // 1. Obscura override spawns external CDP server cleanly.
         let obscura_backend = LiveChromiumBackend::in_memory_with_vault(
@@ -891,16 +892,30 @@ while True:
         .with_disable_external_eco(false)
         .with_eco_binary_override(BrowserEngine::Obscura, obscura_bin.clone());
 
-        obscura_backend
-            .register_enclave(eco_enclave("eco-obscura", BrowserEngine::Obscura))
+        let matrix = obscura_backend.engine_matrix().await?;
+        assert_eq!(matrix.default_eco_engine, "obscura");
+        assert!(matrix.entry("obscura").is_some_and(|entry| entry.available));
+
+        let explicit_native = obscura_backend
+            .create_hand(CreateHandRequest {
+                name: "native-with-obscura-installed".to_owned(),
+                enclave: "default".to_owned(),
+                url: None,
+                engine_mode: EngineMode::Eco,
+                engine: Some(BrowserEngine::NativeHttpEco),
+                interaction_mode: InteractionMode::Headless,
+            })
             .await?;
+        assert_eq!(explicit_native.engine, BrowserEngine::NativeHttpEco);
+        assert_eq!(explicit_native.pid, None);
 
         let hand = obscura_backend
             .create_hand(CreateHandRequest {
                 name: "obscura-live".to_owned(),
-                enclave: "eco-obscura".to_owned(),
-                url: Some("https://obscura.example.test/".to_owned()),
+                enclave: "default".to_owned(),
+                url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
@@ -928,15 +943,49 @@ while True:
                 enclave: "default".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await?;
         assert_eq!(fallback.engine_mode, EngineMode::Eco);
-        assert_eq!(fallback.engine, BrowserEngine::Obscura);
+        assert_eq!(fallback.engine, BrowserEngine::NativeHttpEco);
         assert_eq!(fallback.pid, None);
-        opt_out_backend.shutdown().await;
+        let matrix = opt_out_backend.engine_matrix().await?;
+        assert_eq!(matrix.default_eco_engine, "native_http_eco");
+        assert!(
+            matrix
+                .entry("obscura")
+                .is_some_and(|entry| !entry.available)
+        );
 
-        // 3. Immediately crashing binary fails fast without hanging or leaking hands.
+        let Err(unavailable) = opt_out_backend
+            .migrate_hand(
+                &fallback.hand_id,
+                MigrateRequest {
+                    target_mode: EngineMode::Eco,
+                    target_engine: Some(BrowserEngine::Obscura),
+                    reason: None,
+                },
+            )
+            .await
+        else {
+            return Err(fail(
+                "an explicit external driver must fail when unavailable",
+            ));
+        };
+        assert_eq!(unavailable.code(), ErrorCode::BrowserNotFound);
+        assert_eq!(
+            opt_out_backend.get_hand(&fallback.hand_id).await?.engine,
+            BrowserEngine::NativeHttpEco
+        );
+        opt_out_backend.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn external_eco_early_crash_cleanup() -> TestResult {
+        let tmp = tempfile::tempdir()?;
+        let crash_bin = write_crashing_binary(tmp.path(), "crash-obscura")?;
         let crash_backend = LiveChromiumBackend::in_memory_with_vault(
             GlobalConfig::default(),
             tmp.path().join("crash.sock").display().to_string(),
@@ -957,6 +1006,7 @@ while True:
                 enclave: "eco-crash".to_owned(),
                 url: None,
                 engine_mode: EngineMode::Eco,
+                engine: None,
                 interaction_mode: InteractionMode::Headless,
             })
             .await

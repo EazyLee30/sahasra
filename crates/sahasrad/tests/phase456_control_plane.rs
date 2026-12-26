@@ -336,6 +336,7 @@ async fn rest_hibernate_and_wake_persists_vault_checkpoint() -> TestResult {
         enclave: "default".to_owned(),
         url: Some(target_url.to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, created_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -431,6 +432,7 @@ async fn rest_engine_migration_eco_and_full_roundtrip() -> TestResult {
         enclave: "default".to_owned(),
         url: Some(url.to_owned()),
         engine_mode: EngineMode::Eco,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     let (status, created_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -1250,6 +1252,7 @@ mod unix_e2e {
             enclave: "default".to_owned(),
             url: Some("https://uds.example.com/app".to_owned()),
             engine_mode: EngineMode::Eco,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         };
         let (status, create_env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
@@ -1499,6 +1502,7 @@ mod unix_e2e {
                     enclave: "default".to_owned(),
                     url: Some("https://example.com".to_owned()),
                     engine_mode: EngineMode::Eco,
+                    engine: None,
                     interaction_mode: InteractionMode::Headless,
                 },
             )
@@ -1539,6 +1543,7 @@ mod unix_e2e {
             enclave: "default".to_owned(),
             url: None,
             engine_mode: EngineMode::Eco,
+            engine: None,
             interaction_mode: InteractionMode::Headless,
         };
         let (status, created_env, _): (StatusCode, ApiEnvelope<HandSummary>, String) =
@@ -1547,7 +1552,7 @@ mod unix_e2e {
         let created = require_ok(created_env, "create live Eco hand")?;
         let hand_id = created.hand_id.as_str().to_owned();
         assert_eq!(created.engine_mode, EngineMode::Eco);
-        assert_eq!(created.engine, BrowserEngine::Obscura);
+        assert_eq!(created.engine, BrowserEngine::NativeHttpEco);
         assert_eq!(
             created.pid, None,
             "native pure-Rust Eco hand must spawn zero Chromium processes"
@@ -1594,7 +1599,7 @@ mod unix_e2e {
         let report = require_ok(mig_env, "live Eco -> Full migrate")?;
         assert_eq!(report.from_mode, EngineMode::Eco);
         assert_eq!(report.to_mode, EngineMode::Full);
-        assert_eq!(report.from_engine, BrowserEngine::Obscura);
+        assert_eq!(report.from_engine, BrowserEngine::NativeHttpEco);
         assert_eq!(report.to_engine, BrowserEngine::Chromium);
         assert!(report.url_preserved);
         assert!(
@@ -1760,7 +1765,7 @@ mod unix_e2e {
         let eco_mig = require_ok(eco_mig_env, "live Full -> Eco migrate")?;
         assert_eq!(eco_mig.from_mode, EngineMode::Full);
         assert_eq!(eco_mig.to_mode, EngineMode::Eco);
-        assert_eq!(eco_mig.to_engine, BrowserEngine::Obscura);
+        assert_eq!(eco_mig.to_engine, BrowserEngine::NativeHttpEco);
         assert_eq!(eco_mig.fallback_reason, None);
         assert!(eco_mig.url_preserved);
         assert!(wait_for_pid_exit(woken_pid, PROCESS_EXIT_TIMEOUT).await);
@@ -1771,7 +1776,7 @@ mod unix_e2e {
         assert_eq!(status, StatusCode::OK);
         let final_hand = require_ok(final_hand_env, "GET hand after Full -> Eco")?;
         assert_eq!(final_hand.engine_mode, EngineMode::Eco);
-        assert_eq!(final_hand.engine, BrowserEngine::Obscura);
+        assert_eq!(final_hand.engine, BrowserEngine::NativeHttpEco);
         assert_eq!(
             final_hand.pid, None,
             "migrated native Eco hand must hold zero Chrome processes"

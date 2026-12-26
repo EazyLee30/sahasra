@@ -132,6 +132,7 @@ async fn create_hand(
         enclave: enclave.to_owned(),
         url: url.map(ToOwned::to_owned),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
     send_json(router, Method::POST, "/v1/hands", Some(&req)).await
@@ -974,6 +975,7 @@ async fn unix_domain_socket_server_lifecycle_and_permissions() -> TestResult {
         enclave: "default".to_owned(),
         url: Some("https://uds.example.com".to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     })?;
     let (status, hand_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -1255,6 +1257,7 @@ async fn websocket_events_stream_live_over_tcp_loopback() -> TestResult {
         enclave: "default".to_owned(),
         url: Some("https://ws.example.com/2fa".to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     })?;
     let (status, hand_env): (StatusCode, ApiEnvelope<HandSummary>) =
@@ -1295,6 +1298,7 @@ async fn create_hand_rejects_duplicate_active_name_and_allows_reuse_after_close(
         enclave: "default".to_owned(),
         url: Some("https://example.com".to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     };
 
@@ -1749,6 +1753,7 @@ async fn rest_new_act_kinds_execution_and_validation() -> TestResult {
                 timeout_ms: 5_000,
             },
             ActKind::WaitForSelector {
+                state: sahasra_core::SelectorState::Attached,
                 selector: "#checkout-ready".to_owned(),
                 timeout_ms: 5_000,
             },
@@ -1791,6 +1796,7 @@ async fn rest_new_act_kinds_execution_and_validation() -> TestResult {
             timeout_ms: 1_000,
         },
         ActKind::WaitForSelector {
+            state: sahasra_core::SelectorState::Attached,
             selector: "\n\t".to_owned(),
             timeout_ms: 1_000,
         },
@@ -1869,6 +1875,7 @@ async fn setup_devtools_rbac_fixture() -> TestResult<DevToolsRbacFixture> {
         enclave: "work".to_owned(),
         url: Some("https://work.example.com".to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     })?;
     let (status, work_env): (StatusCode, ApiEnvelope<HandSummary>) = send_authed(
@@ -1887,6 +1894,7 @@ async fn setup_devtools_rbac_fixture() -> TestResult<DevToolsRbacFixture> {
         enclave: "personal".to_owned(),
         url: Some("https://personal.example.com".to_owned()),
         engine_mode: EngineMode::Full,
+        engine: None,
         interaction_mode: InteractionMode::Headless,
     })?;
     let (status, personal_env): (StatusCode, ApiEnvelope<HandSummary>) = send_authed(

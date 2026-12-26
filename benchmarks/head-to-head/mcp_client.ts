@@ -28,10 +28,15 @@ export interface McpToolCallResult {
 }
 
 interface PendingRequest {
+  operation: string;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
+
+// Only explicit operation failures carry actionability evidence. Transport
+// errors can include unrelated stderr from any earlier call in the session.
+export class ToolActionError extends Error {}
 
 export class McpStdioClient {
   private readonly proc: BunSubprocess;
@@ -118,12 +123,11 @@ export class McpStdioClient {
     } catch {
       // Ignore stream close errors during teardown.
     } finally {
-      const err = new Error(
-        `MCP server process (pid=${this.proc.pid}) closed stdout prematurely. stderr=${this.stderrText().slice(-400)}`,
-      );
       for (const req of this.pending.values()) {
         clearTimeout(req.timer);
-        req.reject(err);
+        req.reject(new Error(
+          `MCP server process (pid=${this.proc.pid}) closed stdout prematurely while awaiting ${req.operation}.`,
+        ));
       }
       this.pending.clear();
     }
@@ -174,17 +178,22 @@ export class McpStdioClient {
       params: params ?? {},
     });
 
+    const tool = method === 'tools/call' && typeof params?.name === 'string'
+      ? ` (${params.name})` : '';
+    const operation = `MCP request "${method}"${tool}`;
     return new Promise<T>((res, rej) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        const diagnostic = method === 'tools/call' ? '' : ` stderr=${this.stderrText().slice(-400)}`;
         rej(
           new Error(
-            `MCP request "${method}" timed out after ${timeoutMs}ms. stderr=${this.stderrText().slice(-400)}`,
+            `${operation} timed out after ${timeoutMs}ms.${diagnostic}`,
           ),
         );
       }, timeoutMs);
 
       this.pending.set(id, {
+        operation,
         resolve: (val) => res(val as T),
         reject: rej,
         timer,
@@ -224,7 +233,8 @@ export class McpStdioClient {
 
   async listTools(timeoutMs = 15_000): Promise<McpToolDef[]> {
     const result = await this.request<{ tools?: McpToolDef[] }>('tools/list', {}, timeoutMs);
-    return Array.isArray(result.tools) ? result.tools : [];
+    if (!Array.isArray(result.tools) || !result.tools.length) throw new Error('Empty MCP tools/list response');
+    return result.tools;
   }
 
   async callTool(
@@ -232,11 +242,15 @@ export class McpStdioClient {
     args: Record<string, unknown> = {},
     timeoutMs = 30_000,
   ): Promise<McpToolCallResult> {
-    return this.request<McpToolCallResult>(
+    const result = await this.request<McpToolCallResult>(
       'tools/call',
       { name, arguments: args },
       timeoutMs,
     );
+    if (result.isError) {
+      throw new ToolActionError(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 1200)}`);
+    }
+    return result;
   }
 
   async close(): Promise<void> {
@@ -299,7 +313,7 @@ export function extractImageBytes(res: McpToolCallResult): number {
   let total = 0;
   for (const item of res.content) {
     if (item.type === 'image' && typeof item.data === 'string') {
-      total += Math.floor((item.data.length * 3) / 4);
+      total += atob(item.data).length;
     }
   }
   return total;
@@ -309,11 +323,10 @@ interface PsRow {
   pid: number;
   ppid: number;
   rssKb: number;
-  command: string;
 }
 
 function listOsProcesses(): PsRow[] {
-  const raw = execFileSync('ps', ['-axo', 'pid=,ppid=,rss=,command='], {
+  const raw = execFileSync('ps', ['-axo', 'pid=,ppid=,rss='], {
     encoding: 'utf8',
     timeout: 5_000,
   });
@@ -323,7 +336,7 @@ function listOsProcesses(): PsRow[] {
     if (!trimmed) {
       continue;
     }
-    const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(.*)$/.exec(trimmed);
+    const match = /^(\d+)\s+(\d+)\s+(\d+)$/.exec(trimmed);
     if (!match) {
       continue;
     }
@@ -331,7 +344,6 @@ function listOsProcesses(): PsRow[] {
       pid: Number(match[1]),
       ppid: Number(match[2]),
       rssKb: Number(match[3]),
-      command: match[4] ?? '',
     });
   }
   return rows;
@@ -388,6 +400,9 @@ export function measureProcessTreeRssMb(rootPids: readonly number[]): {
     }
   }
 
+  if (!rootPids.length || rootPids.some(pid => !rowByPid.has(pid))) {
+    throw new Error('Could not sample all owned process roots');
+  }
   const visited = new Set<number>();
   const queue: number[] = [];
   for (const pid of rootPids) {
@@ -419,27 +434,6 @@ export function measureProcessTreeRssMb(rootPids: readonly number[]): {
     totalRssMb: Math.round((totalKb / 1024) * 10) / 10,
     processCount: visited.size,
   };
-}
-
-/**
- * Measures total RSS (MiB) for processes whose command line contains any of `needles`,
- * plus all of their recursive descendants (used for detached session daemons such as `agent-browser`).
- */
-export function measureMatchingProcessTreesRssMb(needles: readonly string[]): {
-  totalRssMb: number;
-  processCount: number;
-} {
-  const rows = listOsProcesses();
-  const rootPids: number[] = [];
-  for (const row of rows) {
-    if (row.pid === process.pid) {
-      continue;
-    }
-    if (needles.some((needle) => row.command.includes(needle))) {
-      rootPids.push(row.pid);
-    }
-  }
-  return measureProcessTreeRssMb(rootPids);
 }
 
 export interface DiscoveredBinaries {
@@ -516,14 +510,12 @@ export function discoverBinaries(repoRoot: string): DiscoveredBinaries {
     chromePath: findChromeBinary(),
     sahasraCli:
       process.env.SAHASRA_BIN ??
-      (existsSync(releaseCli) ? releaseCli : existsSync(debugCli) ? debugCli : findInPath('sahasra')),
+      (existsSync(releaseCli) ? releaseCli : findInPath('sahasra') ?? (existsSync(debugCli) ? debugCli : null)),
     sahasraDaemon:
       process.env.SAHASRAD_BIN ??
       (existsSync(releaseDaemon)
         ? releaseDaemon
-        : existsSync(debugDaemon)
-          ? debugDaemon
-          : findInPath('sahasrad')),
+        : findInPath('sahasrad') ?? (existsSync(debugDaemon) ? debugDaemon : null)),
     playwrightMcp:
       process.env.PLAYWRIGHT_MCP_BIN ??
       findInPath('playwright-mcp') ??
@@ -544,7 +536,7 @@ export function probeVersion(cmd: string[], args: string[] = ['--version']): str
   try {
     const out = execFileSync(cmd[0] ?? '', [...cmd.slice(1), ...args], {
       encoding: 'utf8',
-      timeout: 5_000,
+      timeout: 20_000,
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
     return out.split('\n')[0]?.trim() || 'unknown';

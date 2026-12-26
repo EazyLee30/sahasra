@@ -21,7 +21,7 @@ export type HandKind = 'browser' | 'cli' | 'api' | 'mcp' | 'desktop';
 export type EngineMode = 'full' | 'eco';
 
 /** Pluggable browser engine implementation backing a `BrowserHand`. */
-export type BrowserEngine = 'chromium' | 'obscura' | 'moli' | 'lightpanda' | 'camoufox';
+export type BrowserEngine = 'chromium' | 'native_http_eco' | 'obscura' | 'moli' | 'lightpanda' | 'camoufox';
 
 /** Orthogonal execution dimension 2: human observation and control relationship. */
 export type InteractionMode = 'headless' | 'observe' | 'takeover';
@@ -61,6 +61,22 @@ export interface HandSummary {
   updated_at: string;
 }
 
+export interface BrowserTab {
+  tab_id: string;
+  url: string;
+  title: string;
+}
+
+export interface HandTabs {
+  hand_id: HandId;
+  active_tab_id: string | null;
+  tabs: BrowserTab[];
+}
+
+export type TabRequest =
+  | { action: 'select' | 'close'; tab_id: string }
+  | { action: 'open'; url?: string };
+
 // ---------------------------------------------------------------------------
 // Error taxonomy (`crates/sahasra-core/src/error.rs`)
 // ---------------------------------------------------------------------------
@@ -70,6 +86,13 @@ export const ERROR_CODES = [
   'INVALID_CONFIG',
   'ENCLAVE_NOT_FOUND',
   'HAND_NOT_FOUND',
+  'NETWORK_REQUEST_NOT_FOUND',
+  'TARGET_NOT_ACTIONABLE',
+  'VALUE_MISMATCH',
+  'CONFIRMATION_FAILED',
+  'PRECONDITION_FAILED',
+  'OPERATION_CONFLICT',
+  'OPERATION_NOT_FOUND',
   'INVALID_STATE_TRANSITION',
   'RAM_BUDGET_EXCEEDED',
   'BROWSER_NOT_FOUND',
@@ -211,6 +234,7 @@ export interface ApiErrorBody {
   hint?: string | null;
   retryable: boolean;
   details?: unknown;
+  execution?: ExecutionProgress;
 }
 
 /** Optional response metadata attached by `sahasrad` control plane. */
@@ -249,6 +273,7 @@ export interface CreateHandRequest {
   enclave?: string;
   url?: string | null;
   engine_mode?: EngineMode;
+  engine?: BrowserEngine;
   interaction_mode?: InteractionMode;
 }
 
@@ -290,6 +315,14 @@ export interface SnapshotNode {
   name: string;
   value: string | null;
   focusable: boolean;
+  /** Absent properties have no AX state. Explicit false differs from absent. */
+  states?: {
+    checked?: boolean | 'mixed';
+    disabled?: boolean;
+    readonly?: boolean;
+    expanded?: boolean;
+    selected?: boolean;
+  };
 }
 
 /** Response DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`. */
@@ -305,6 +338,9 @@ export interface SnapshotResponse {
   text: string;
 }
 
+export type ClickButton = 'left' | 'middle' | 'right';
+export type ClickModifier = 'Alt' | 'Ctrl' | 'Meta' | 'Shift';
+
 /** Atomic browser action step used in `act`, `batch`, and Swarm manifests. */
 export type ActKind =
   | {
@@ -316,10 +352,60 @@ export type ActKind =
       handle: string;
     }
   | {
+      kind: 'pointer_click';
+      handle: string;
+      button?: ClickButton;
+      /** Unique modifiers are supported only on the primary button. */
+      modifiers?: ClickModifier[];
+    }
+  | {
+      kind: 'drag';
+      handle: string;
+      target_handle: string;
+    }
+  | {
       kind: 'type';
       handle: string;
       text: string;
       submit?: boolean;
+    }
+  | {
+      kind: 'fill';
+      handle: string;
+      text: string;
+    }
+  | {
+      /** Opt in to separator formatting for non-empty ASCII digits. */
+      kind: 'fill_digits';
+      handle: string;
+      text: string;
+    }
+  | {
+      kind: 'wait_for_value';
+      handle: string;
+      text: string;
+      stable_ms?: number;
+      timeout_ms?: number;
+    }
+  | {
+      kind: 'clear';
+      handle: string;
+    }
+  | {
+      kind: 'check';
+      handle: string;
+    }
+  | {
+      kind: 'uncheck';
+      handle: string;
+    }
+  | {
+      kind: 'focus';
+      handle: string;
+    }
+  | {
+      kind: 'double_click';
+      handle: string;
     }
   | {
       kind: 'key';
@@ -362,6 +448,8 @@ export type ActKind =
   | {
       kind: 'wait_for_selector';
       selector: string;
+      /** Defaults to attached. Hidden also succeeds if there are no matches. */
+      state?: 'attached' | 'detached' | 'visible' | 'hidden';
       timeout_ms?: number;
     }
   | {
@@ -392,6 +480,48 @@ export interface ActResponse {
   snapshot_rev: number;
   /** Ordered JavaScript evaluation results returned by any `eval` steps in the request. */
   eval_results?: unknown[];
+}
+
+/** One guarded execution. Reserve a caller-generated operation ID to reconcile uncertain writes. */
+export interface ExecuteRequest extends ActRequest {
+  operation_id?: string;
+  /** UTC deadline to start this execution. Does not interrupt a running batch. */
+  dispatch_before_unix_ms?: number;
+  if_rev?: number;
+  if_tab_id?: string;
+  if_url?: string;
+  /** Diff cursor only. Use if_rev to reject a stale snapshot. */
+  expected_rev?: number;
+  return_diff?: boolean;
+  /** Include the full diff snapshot when return_diff is true. */
+  return_snapshot?: boolean;
+  include_text?: boolean;
+  include_iframes?: boolean;
+  /** Newly visible receipt text, absent before the first action. */
+  expect_text?: string;
+  expect_timeout_ms?: number;
+}
+
+export type ExecutionOutcome = 'not_started' | 'dispatched' | 'confirmed' | 'partial' | 'unknown';
+export type ExecutionEvidence = 'receipt_text' | 'value' | 'text' | 'url' | 'selector';
+
+/** UI evidence only. Even the failing step can have side effects. */
+export interface ExecutionProgress {
+  operation_id?: string;
+  enclave?: string;
+  outcome: ExecutionOutcome;
+  completed_steps: number;
+  /** One-based index. */
+  failed_step?: number;
+  evidence?: ExecutionEvidence;
+  snapshot_rev?: number;
+  error_code?: ErrorCode | (string & {});
+}
+
+export interface ExecuteResponse extends ActResponse {
+  execution: ExecutionProgress;
+  diff?: string;
+  snapshot?: SnapshotResponse;
 }
 
 /** Request DTO for `POST /v1/hands/{id}/takeover`. */
@@ -556,6 +686,7 @@ export interface HibernateHandResponse {
  */
 export interface ResumeHandResponse {
   hand_id: HandId;
+  engine?: BrowserEngine;
   previous_state: HandState;
   state: HandState;
   interaction_mode: InteractionMode;
@@ -1065,6 +1196,38 @@ export interface AuditLoggedEvent {
   record: AuditRecord;
 }
 
+export type BrowserDownloadState = 'armed' | 'in_progress' | 'completed' | 'canceled';
+
+export interface BrowserDownload {
+  download_id: string;
+  state: BrowserDownloadState;
+  suggested_name: string | null;
+  received_bytes: number;
+  total_bytes: number | null;
+  reason: string | null;
+}
+
+export type BrowserDownloadCommand =
+  | { action: 'enable'; url: string }
+  | { action: 'cancel'; download_id: string };
+
+export interface BrowserDownloadList {
+  hand_id: HandId;
+  entries: BrowserDownload[];
+}
+
+export interface BrowserDownloadContent {
+  byte_len: number;
+  data_b64: string;
+}
+
+export interface HandDownloadChangedEvent {
+  type: 'hand_download_changed';
+  hand_id: HandId;
+  download: BrowserDownload;
+  timestamp: string;
+}
+
 /** Tagged WebSocket event stream message broadcast by `sahasrad` over `/v1/events`. */
 export type DaemonEvent =
   | HandStateChangedEvent
@@ -1072,7 +1235,8 @@ export type DaemonEvent =
   | ScreencastFrameEvent
   | TakeoverRequestedEvent
   | RamPressureWarningEvent
-  | AuditLoggedEvent;
+  | AuditLoggedEvent
+  | HandDownloadChangedEvent;
 
 /** Discriminant values for `DaemonEvent['type']`. */
 export const DAEMON_EVENT_TYPES = [
@@ -1082,6 +1246,7 @@ export const DAEMON_EVENT_TYPES = [
   'takeover_requested',
   'ram_pressure_warning',
   'audit_logged',
+  'hand_download_changed',
 ] as const;
 
 export type DaemonEventType = (typeof DAEMON_EVENT_TYPES)[number];
@@ -1725,6 +1890,8 @@ export interface ScheduleTaskSummary {
   clock_offset_ms?: number | null;
   probe_rtt_ms?: number | null;
   trigger_dispatch_latency_ms?: number | null;
+  /** Same daemon dispatch interval in whole microseconds, when measured. */
+  trigger_dispatch_latency_us?: number | null;
   checkout_url?: string | null;
   order_id?: string | null;
   script_name?: string | null;
@@ -2193,6 +2360,33 @@ export interface ConsoleLogResponse {
   total_captured: number;
 }
 
+/** A modal on the Hand's active Chromium page. */
+export interface PendingBrowserDialog {
+  id: string;
+  kind: 'alert' | 'confirm' | 'prompt' | 'beforeunload';
+  message: string;
+  url: string;
+  default_prompt: string | null;
+  frame_id: string | null;
+}
+
+export interface BrowserDialogStatus {
+  hand_id: HandId;
+  pending: PendingBrowserDialog | null;
+}
+
+/** The dialog_id comes from browserDialog(). Text applies to accepted prompts. */
+export type ResolveBrowserDialog = { dialog_id: string } & (
+  | { action: 'accept'; text?: string }
+  | { action: 'dismiss'; text?: never }
+);
+
+export interface BrowserDialogResolution {
+  hand_id: HandId;
+  dialog_id: string;
+  action: ResolveBrowserDialog['action'];
+}
+
 /** Single browser network request/response entry returned by `GET /v1/hands/{id}/network`. */
 export interface NetworkEntry {
   request_id: string;
@@ -2221,6 +2415,22 @@ export interface NetworkLogResponse {
   hand_id: HandId;
   entries: NetworkEntry[];
   total_captured: number;
+}
+
+export type NetworkBody =
+  | { status: 'not_requested' }
+  | { status: 'text'; text: string; truncated: boolean }
+  | {
+      status: 'unavailable';
+      reason: 'capture_incomplete' | 'request_failed' | 'unsupported_response' | 'too_large' | 'not_retained';
+    };
+
+export interface NetworkDetailResponse {
+  hand_id: HandId;
+  entry: NetworkEntry;
+  request_headers: Record<string, string>;
+  response_headers: Record<string, string>;
+  body: NetworkBody;
 }
 
 /** Image encoding format accepted by `POST /v1/hands/{id}/screenshot`. */

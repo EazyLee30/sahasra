@@ -10,9 +10,9 @@ verbatim with zero external dependencies (Python 3.10+ stdlib only).
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 import json
-from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union
+from typing import Any, Generic, Literal, Optional, TypedDict, TypeVar, Union, cast, get_args
 
 from .errors import ERROR_CODES, ErrorCode, SahasraApiError
 
@@ -28,7 +28,9 @@ HandId = str
 
 HandKind = Literal["browser", "cli", "api", "mcp", "desktop"]
 EngineMode = Literal["full", "eco"]
-BrowserEngine = Literal["chromium", "obscura", "moli", "lightpanda", "camoufox"]
+BrowserEngine = Literal[
+    "chromium", "native_http_eco", "obscura", "moli", "lightpanda", "camoufox"
+]
 InteractionMode = Literal["headless", "observe", "takeover"]
 HandState = Literal[
     "created",
@@ -137,6 +139,10 @@ DaemonEventType = Literal[
 ]
 
 ActKind = dict[str, Any]
+ClickButton = Literal["left", "middle", "right"]
+ClickModifier = Literal["Alt", "Ctrl", "Meta", "Shift"]
+ExecutionOutcome = Literal["not_started", "dispatched", "confirmed", "partial", "unknown"]
+ExecutionEvidence = Literal["receipt_text", "value", "text", "url", "selector"]
 
 L3IsolationBackend = Literal[
     "linux_net_ns_nftables",
@@ -294,6 +300,7 @@ class ApiErrorBody:
     retryable: bool = False
     hint: Optional[str] = None
     details: Any = None
+    execution: Optional[ExecutionProgress] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ApiErrorBody:
@@ -306,6 +313,7 @@ class ApiErrorBody:
             retryable=bool(m.get("retryable", False)),
             hint=m.get("hint") if isinstance(m.get("hint"), str) else None,
             details=m.get("details"),
+            execution=ExecutionProgress.from_dict(m["execution"]) if m.get("execution") is not None else None,
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -318,6 +326,8 @@ class ApiErrorBody:
             out["hint"] = self.hint
         if self.details is not None:
             out["details"] = self.details
+        if self.execution is not None:
+            out["execution"] = self.execution.to_dict()
         return out
 
 
@@ -784,6 +794,50 @@ class HandSummary:
 
 
 @dataclass
+class BrowserTab:
+    tab_id: str
+    url: str
+    title: str
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserTab:
+        m = _require_mapping(data, cls.__name__)
+        return cls(tab_id=m["tab_id"], url=m["url"], title=m["title"])
+
+
+@dataclass
+class HandTabs:
+    hand_id: HandId
+    active_tab_id: Optional[str]
+    tabs: list[BrowserTab]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> HandTabs:
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            hand_id=m["hand_id"],
+            active_tab_id=m.get("active_tab_id"),
+            tabs=[BrowserTab.from_dict(tab) for tab in m["tabs"]],
+        )
+
+
+class SelectOrCloseTab(TypedDict):
+    action: Literal["select", "close"]
+    tab_id: str
+
+
+class _OpenTabOptions(TypedDict, total=False):
+    url: str
+
+
+class OpenTab(_OpenTabOptions):
+    action: Literal["open"]
+
+
+TabRequest = Union[SelectOrCloseTab, OpenTab]
+
+
+@dataclass
 class CreateHandRequest:
     """Request DTO for ``POST /v1/hands``."""
 
@@ -792,6 +846,7 @@ class CreateHandRequest:
     url: Optional[str] = None
     engine_mode: EngineMode = "full"
     interaction_mode: InteractionMode = "headless"
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> CreateHandRequest:
@@ -804,6 +859,7 @@ class CreateHandRequest:
             url=m.get("url"),
             engine_mode=m.get("engine_mode", "full"),
             interaction_mode=m.get("interaction_mode", "headless"),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -813,6 +869,7 @@ class CreateHandRequest:
                 "enclave": self.enclave,
                 "url": self.url,
                 "engine_mode": self.engine_mode,
+                "engine": self.engine,
                 "interaction_mode": self.interaction_mode,
             }
         )
@@ -935,6 +992,7 @@ class SnapshotNode:
     name: str
     value: Optional[str] = None
     focusable: bool = False
+    states: dict[str, Union[bool, Literal["mixed"]]] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> SnapshotNode:
@@ -947,6 +1005,7 @@ class SnapshotNode:
             name=str(m.get("name", "")),
             value=m.get("value"),
             focusable=bool(m.get("focusable", False)),
+            states=dict(m.get("states") or {}),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -956,6 +1015,7 @@ class SnapshotNode:
             "name": self.name,
             "value": self.value,
             "focusable": self.focusable,
+            **({"states": dict(self.states)} if self.states else {}),
         }
 
 
@@ -1015,14 +1075,111 @@ def act_navigate(url: str) -> dict[str, Any]:
     return {"kind": "navigate", "url": url}
 
 
-def act_click(handle: str) -> dict[str, Any]:
-    """Build a ``click`` action dictionary targeting a compact snapshot handle."""
-    return {"kind": "click", "handle": handle}
+def act_click(
+    handle: str,
+    *,
+    button: Optional[ClickButton] = None,
+    modifiers: Optional[Sequence[ClickModifier]] = None,
+) -> dict[str, Any]:
+    """Use the original click wire shape unless explicit pointer options are requested."""
+    if button is None and modifiers is None:
+        return {"kind": "click", "handle": handle}
+    return act_pointer_click(handle, button="left" if button is None else button, modifiers=modifiers)
+
+
+def act_pointer_click(
+    handle: str,
+    *,
+    button: ClickButton = "left",
+    modifiers: Optional[Sequence[ClickModifier]] = None,
+) -> dict[str, Any]:
+    """Build a pointer click. Only primary clicks accept modifiers."""
+    if button not in get_args(ClickButton):
+        raise ValueError("button must be left, middle or right")
+    if modifiers is not None and (
+        not isinstance(modifiers, Sequence) or isinstance(modifiers, (str, bytes, bytearray))
+    ):
+        raise ValueError("modifiers must be an array")
+    keys = list(modifiers) if modifiers is not None else []
+    if any(key not in get_args(ClickModifier) for key in keys) or len(set(keys)) != len(keys):
+        raise ValueError("modifiers must be unique Alt, Ctrl, Meta or Shift keys")
+    if button != "left" and keys:
+        raise ValueError("only primary clicks support modifiers")
+    return {"kind": "pointer_click", "handle": handle, "button": button, "modifiers": keys}
+
+
+def act_drag(handle: str, target_handle: str) -> dict[str, Any]:
+    """Drag the element at a source snapshot handle to a destination handle."""
+    return {"kind": "drag", "handle": handle, "target_handle": target_handle}
 
 
 def act_type(handle: str, text: str, submit: bool = False) -> dict[str, Any]:
     """Build a ``type`` action dictionary targeting a compact snapshot handle."""
     return {"kind": "type", "handle": handle, "text": text, "submit": bool(submit)}
+
+
+def act_fill(
+    handle: str, text: str, *, normalization: Literal["exact", "digits"] = "exact"
+) -> dict[str, Any]:
+    """Replace text exactly by default. Digit formatting requires explicit opt-in."""
+    if normalization == "digits":
+        return act_fill_digits(handle, text)
+    if normalization != "exact":
+        raise ValueError("normalization must be exact or digits")
+    return {"kind": "fill", "handle": handle, "text": text}
+
+
+def act_fill_digits(handle: str, text: str) -> dict[str, Any]:
+    """Allow a formatter to insert separators into ASCII digits."""
+    if not isinstance(text, str) or not text.isascii() or not text.isdigit():
+        raise ValueError("fill_digits requires non-empty ASCII digits")
+    return {"kind": "fill_digits", "handle": handle, "text": text}
+
+
+def act_wait_for_value(
+    handle: str,
+    text: str,
+    *,
+    stable_ms: Optional[int] = None,
+    timeout_ms: Optional[int] = None,
+) -> dict[str, Any]:
+    """Check the original control's exact value, optionally across a stability window."""
+    stable = 0 if stable_ms is None else stable_ms
+    timeout = 5000 if timeout_ms is None else timeout_ms
+    if (
+        type(stable) is not int or type(timeout) is not int
+        or not 50 <= timeout <= 30000 or not 0 <= stable < timeout
+    ):
+        raise ValueError("wait_for_value needs a 50..30000 ms timeout and a shorter stability window")
+    return _omit_none({
+        "kind": "wait_for_value", "handle": handle, "text": text,
+        "stable_ms": stable_ms, "timeout_ms": timeout_ms,
+    })
+
+
+def act_clear(handle: str) -> dict[str, Any]:
+    """Clear the editable element at a snapshot handle."""
+    return {"kind": "clear", "handle": handle}
+
+
+def act_check(handle: str) -> dict[str, Any]:
+    """Check the native checkbox or radio button at a snapshot handle."""
+    return {"kind": "check", "handle": handle}
+
+
+def act_uncheck(handle: str) -> dict[str, Any]:
+    """Uncheck the native checkbox at a snapshot handle."""
+    return {"kind": "uncheck", "handle": handle}
+
+
+def act_focus(handle: str) -> dict[str, Any]:
+    """Give the element at a snapshot handle keyboard focus."""
+    return {"kind": "focus", "handle": handle}
+
+
+def act_double_click(handle: str) -> dict[str, Any]:
+    """Double-click the element at a snapshot handle."""
+    return {"kind": "double_click", "handle": handle}
 
 
 def act_key(key: str) -> dict[str, Any]:
@@ -1096,15 +1253,23 @@ def act_wait_for_url(
     )
 
 
+_SELECTOR_STATES = ("attached", "detached", "visible", "hidden")
+
+
 def act_wait_for_selector(
     selector: str,
     timeout_ms: Optional[int] = None,
+    *,
+    state: Optional[Literal["attached", "detached", "visible", "hidden"]] = None,
 ) -> dict[str, Any]:
-    """Build a ``wait_for_selector`` action dictionary waiting for a CSS selector."""
+    """Wait for CSS matches, defaulting to attached. Hidden includes no matches."""
+    if state is not None and state not in _SELECTOR_STATES:
+        raise ValueError("selector state must be attached, detached, visible or hidden")
     return _omit_none(
         {
             "kind": "wait_for_selector",
             "selector": selector,
+            "state": state,
             "timeout_ms": int(timeout_ms) if timeout_ms is not None else None,
         }
     )
@@ -1130,10 +1295,15 @@ class ActRequest:
         if isinstance(data, cls):
             return data
         m = _require_mapping(data, cls.__name__)
-        return cls(actions=_as_dict_list(m.get("actions")))
+        if set(m) - {"actions"}:
+            raise SahasraApiError("INVALID_CONFIG", "Use ExecuteRequest for execution options", http_status=400)
+        actions = m.get("actions", [])
+        _check_action_options(actions)
+        return cls(actions=[dict(step) for step in actions])
 
     def to_dict(self) -> dict[str, Any]:
-        return {"actions": _as_dict_list(self.actions)}
+        _check_action_options(self.actions)
+        return {"actions": [dict(step) for step in self.actions]}
 
 
 @dataclass
@@ -1171,6 +1341,177 @@ class ActResponse:
         if self.eval_results:
             out["eval_results"] = list(self.eval_results)
         return out
+
+
+def _validate_operation_id(value: str) -> None:
+    if (
+        not isinstance(value, str) or not 1 <= len(value) <= 96
+        or not value.isascii() or not all(c.isalnum() or c in "-_" for c in value)
+    ):
+        raise SahasraApiError("INVALID_CONFIG", "Invalid operation_id", http_status=400)
+
+
+def _check_action_options(actions: Sequence[Mapping[str, Any]]) -> None:
+    """Reject options likely to be ignored by older daemons before any write."""
+    if not isinstance(actions, Sequence) or isinstance(actions, (str, bytes, bytearray)):
+        raise SahasraApiError("INVALID_CONFIG", "Actions must be an array", http_status=400)
+    for action in actions:
+        if not isinstance(action, Mapping):
+            raise SahasraApiError("INVALID_CONFIG", "Action steps must be objects", http_status=400)
+        kind = action.get("kind")
+        if _EXECUTE_OPTIONS.intersection(action):
+            raise SahasraApiError("INVALID_CONFIG", "Execution options belong on execute", http_status=400)
+        if kind in ("pointer_click", "fill_digits", "wait_for_value") and (
+            not isinstance(action.get("handle"), str) or not action["handle"].strip()
+            or (kind == "wait_for_value" and not isinstance(action.get("text"), str))
+        ):
+            raise SahasraApiError("INVALID_CONFIG", "Invalid action handle or text", http_status=400)
+        if (
+            (kind != "pointer_click" and ("button" in action or "modifiers" in action))
+            or "normalization" in action or (kind != "wait_for_value" and "stable_ms" in action)
+        ):
+            raise SahasraApiError(
+                "INVALID_CONFIG", "Use pointer_click, fill_digits or wait_for_value wire actions", http_status=400
+            )
+        try:
+            if kind == "pointer_click":
+                act_pointer_click(action.get("handle"), button=action.get("button", "left"),
+                                  modifiers=action.get("modifiers"))
+            elif kind == "fill_digits":
+                act_fill_digits(action.get("handle"), action.get("text"))
+            elif kind == "wait_for_value":
+                act_wait_for_value(action.get("handle"), action.get("text"),
+                                   stable_ms=action.get("stable_ms"), timeout_ms=action.get("timeout_ms"))
+        except ValueError as exc:
+            raise SahasraApiError("INVALID_CONFIG", str(exc), http_status=400) from exc
+
+
+@dataclass
+class ExecuteRequest:
+    """One guarded execution. expected_rev is a diff cursor. if_rev is a precondition."""
+
+    actions: list[ActKind]
+    operation_id: Optional[str] = None
+    if_rev: Optional[int] = None
+    if_tab_id: Optional[str] = None
+    if_url: Optional[str] = None
+    expected_rev: Optional[int] = None
+    return_diff: Optional[bool] = None
+    return_snapshot: Optional[bool] = None
+    include_text: Optional[bool] = None
+    include_iframes: Optional[bool] = None
+    expect_text: Optional[str] = None
+    expect_timeout_ms: Optional[int] = None
+    dispatch_before_unix_ms: Optional[int] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecuteRequest:
+        if isinstance(data, cls):
+            return data
+        if not isinstance(data, Mapping) or "actions" not in data:
+            raise SahasraApiError("INVALID_CONFIG", "execute requires actions", http_status=400)
+        if set(data) - {"actions", *_EXECUTE_OPTIONS}:
+            raise SahasraApiError("INVALID_CONFIG", "Unknown execution parameter", http_status=400)
+        if any(data[key] is None for key in data):
+            raise SahasraApiError("INVALID_CONFIG", "Execute parameters must not be null", http_status=400)
+        return cls(**dict(data))
+
+    def to_dict(self) -> dict[str, Any]:
+        if not isinstance(self.actions, list) or not self.actions:
+            raise SahasraApiError("INVALID_CONFIG", "execute requires a nonempty action list", http_status=400)
+        _check_action_options(self.actions)
+        if self.operation_id is not None:
+            _validate_operation_id(self.operation_id)
+        for key in ("if_url", "if_tab_id", "expect_text"):
+            value = getattr(self, key)
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise SahasraApiError("INVALID_CONFIG", f"{key} must be a nonempty string", http_status=400)
+        if self.return_snapshot and not self.return_diff:
+            raise SahasraApiError("INVALID_CONFIG", "return_snapshot requires return_diff", http_status=400)
+        for key in ("return_diff", "return_snapshot", "include_text", "include_iframes"):
+            value = getattr(self, key)
+            if value is not None and not isinstance(value, bool):
+                raise SahasraApiError("INVALID_CONFIG", f"{key} must be boolean", http_status=400)
+        for key, lower in (("if_rev", 1), ("expected_rev", 0), ("dispatch_before_unix_ms", 0)):
+            value = getattr(self, key)
+            if value is not None and (type(value) is not int or not lower <= value < 2**64):
+                raise SahasraApiError("INVALID_CONFIG", f"Invalid {key}", http_status=400)
+        ms = self.expect_timeout_ms
+        if ms is not None and (not self.expect_text or type(ms) is not int or not 50 <= ms <= 30000):
+            raise SahasraApiError("INVALID_CONFIG", "expect_timeout_ms requires expect_text and 50..30000 ms", http_status=400)
+        return _omit_none({**vars(self), "actions": [dict(step) for step in self.actions]})
+
+
+_EXECUTE_OPTIONS = frozenset(item.name for item in fields(ExecuteRequest)) - {"actions"}
+
+
+@dataclass
+class ExecutionProgress:
+    """Observed UI progress. A failed step may itself have side effects."""
+
+    outcome: ExecutionOutcome
+    completed_steps: int
+    operation_id: Optional[str] = None
+    failed_step: Optional[int] = None
+    evidence: Optional[ExecutionEvidence] = None
+    snapshot_rev: Optional[int] = None
+    error_code: Optional[str] = None
+    enclave: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecutionProgress:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        if (m.get("outcome") not in get_args(ExecutionOutcome)
+                or type(m.get("completed_steps")) is not int or m["completed_steps"] < 0):
+            raise SahasraApiError("PROTOCOL_ERROR", "Invalid execution progress", http_status=502)
+        return cls(**{item.name: m[item.name] for item in fields(cls) if item.name in m})
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none(vars(self))
+
+    def check_id(self, expected: Optional[str]) -> None:
+        if expected is not None and self.operation_id != expected:
+            raise SahasraApiError("PROTOCOL_ERROR", "Unexpected operation ID", http_status=502)
+
+
+@dataclass(kw_only=True)
+class ExecuteResponse(ActResponse):
+    """An act result and its execution evidence, optionally with a snapshot diff."""
+
+    execution: ExecutionProgress
+    diff: Optional[str] = None
+    snapshot: Optional[SnapshotResponse] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> ExecuteResponse:
+        if isinstance(data, cls):
+            return data
+        m = _require_mapping(data, cls.__name__)
+        return cls(
+            **vars(ActResponse.from_dict(m)),
+            execution=ExecutionProgress.from_dict(m.get("execution")),
+            diff=m.get("diff"),
+            snapshot=SnapshotResponse.from_dict(m["snapshot"]) if m.get("snapshot") is not None else None,
+        )
+
+    def check_request(self, request: Mapping[str, Any]) -> None:
+        self.execution.check_id(request.get("operation_id"))
+        if (
+            (request.get("return_diff") and not isinstance(self.diff, str))
+            or (request.get("return_snapshot") and self.snapshot is None)
+        ):
+            raise SahasraApiError(
+                "PROTOCOL_ERROR", "Missing requested execution diff or snapshot",
+                http_status=502, execution=self.execution,
+            )
+
+    def to_dict(self) -> dict[str, Any]:
+        return _omit_none({
+            **super().to_dict(), "execution": self.execution.to_dict(), "diff": self.diff,
+            "snapshot": self.snapshot.to_dict() if self.snapshot is not None else None,
+        })
 
 
 @dataclass
@@ -1276,6 +1617,7 @@ class ResumeResponse:
     restored_from_checkpoint: bool = False
     cookies_restored: int = 0
     local_storage_restored: int = 0
+    engine: Optional[BrowserEngine] = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> ResumeResponse:
@@ -1294,10 +1636,11 @@ class ResumeResponse:
             restored_from_checkpoint=bool(m.get("restored_from_checkpoint", False)),
             cookies_restored=int(m.get("cookies_restored", 0)),
             local_storage_restored=int(m.get("local_storage_restored", 0)),
+            engine=m.get("engine"),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "hand_id": self.hand_id,
             "previous_state": self.previous_state,
             "state": self.state,
@@ -1310,6 +1653,9 @@ class ResumeResponse:
             "cookies_restored": self.cookies_restored,
             "local_storage_restored": self.local_storage_restored,
         }
+        if self.engine is not None:
+            data["engine"] = self.engine
+        return data
 
 
 @dataclass
@@ -3006,6 +3352,84 @@ class AuditLoggedEvent:
         }
 
 
+BrowserDownloadState = Literal["armed", "in_progress", "completed", "canceled"]
+
+
+@dataclass
+class BrowserDownload:
+    """Metadata for a Hand's controlled download."""
+
+    download_id: str
+    state: BrowserDownloadState
+    suggested_name: Optional[str]
+    received_bytes: int
+    total_bytes: Optional[int]
+    reason: Optional[str]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownload:
+        value = _require_mapping(data, cls.__name__)
+        total = value.get("total_bytes")
+        if not (
+            isinstance(value.get("download_id"), str)
+            and value.get("state") in ("armed", "in_progress", "completed", "canceled")
+            and _is_int(value.get("received_bytes"))
+            and (total is None or _is_int(total))
+            and _is_optional_str(value.get("suggested_name"))
+            and _is_optional_str(value.get("reason"))
+        ):
+            raise _protocol_schema_error(cls.__name__, value, "invalid download metadata")
+        return cls(
+            download_id=value["download_id"],
+            state=value["state"],
+            suggested_name=value.get("suggested_name"),
+            received_bytes=value["received_bytes"],
+            total_bytes=total,
+            reason=value.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "download_id": self.download_id,
+            "state": self.state,
+            "suggested_name": self.suggested_name,
+            "received_bytes": self.received_bytes,
+            "total_bytes": self.total_bytes,
+            "reason": self.reason,
+        }
+
+
+@dataclass
+class BrowserDownloadList:
+    hand_id: HandId
+    entries: list[BrowserDownload]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDownloadList:
+        if not isinstance(data.get("hand_id"), str) or not isinstance(data.get("entries"), list):
+            raise _protocol_schema_error(cls.__name__, data, "invalid download list")
+        return cls(data["hand_id"], [BrowserDownload.from_dict(entry) for entry in data["entries"]])
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"hand_id": self.hand_id, "entries": [entry.to_dict() for entry in self.entries]}
+
+
+@dataclass
+class HandDownloadChangedEvent:
+    hand_id: HandId
+    download: BrowserDownload
+    timestamp: str
+    type: Literal["hand_download_changed"] = "hand_download_changed"
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": self.type,
+            "hand_id": self.hand_id,
+            "download": self.download.to_dict(),
+            "timestamp": self.timestamp,
+        }
+
+
 DaemonEvent = Union[
     HandStateChangedEvent,
     CursorMovedEvent,
@@ -3013,6 +3437,7 @@ DaemonEvent = Union[
     TakeoverRequestedEvent,
     RamPressureWarningEvent,
     AuditLoggedEvent,
+    HandDownloadChangedEvent,
 ]
 
 
@@ -3033,6 +3458,14 @@ def parse_daemon_event(raw: Union[str, bytes, Mapping[str, Any]]) -> DaemonEvent
     event_type = parsed.get("type")
     if not isinstance(event_type, str):
         raise _protocol_schema_error("DaemonEvent", parsed, "missing string `type` discriminator")
+
+    if event_type == "hand_download_changed":
+        hand_id = parsed.get("hand_id")
+        timestamp = parsed.get("timestamp")
+        download = parsed.get("download")
+        if not (isinstance(hand_id, str) and isinstance(timestamp, str) and isinstance(download, Mapping)):
+            raise _protocol_schema_error("DaemonEvent", parsed, "invalid hand_download_changed fields")
+        return HandDownloadChangedEvent(hand_id, BrowserDownload.from_dict(download), timestamp)
 
     if event_type == "hand_state_changed":
         from_val = parsed.get("from")
@@ -5339,6 +5772,62 @@ class ConsoleLogResponse:
         }
 
 
+BrowserDialogKind = Literal["alert", "confirm", "prompt", "beforeunload"]
+BrowserDialogAction = Literal["accept", "dismiss"]
+
+
+@dataclass
+class PendingBrowserDialog:
+    """Metadata for the current JavaScript dialog on a live Chromium Hand."""
+
+    id: str
+    kind: BrowserDialogKind
+    message: str = field(repr=False)
+    url: str = field(repr=False)
+    default_prompt: Optional[str] = field(default=None, repr=False)
+    frame_id: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> PendingBrowserDialog:
+        return cls(
+            id=str(data["id"]),
+            kind=cast(BrowserDialogKind, data["kind"]),
+            message=str(data["message"]),
+            url=str(data["url"]),
+            default_prompt=data.get("default_prompt"),
+            frame_id=data.get("frame_id"),
+        )
+
+
+@dataclass
+class BrowserDialogStatus:
+    hand_id: HandId
+    pending: Optional[PendingBrowserDialog]
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogStatus:
+        pending = data["pending"]
+        return cls(
+            hand_id=str(data["hand_id"]),
+            pending=PendingBrowserDialog.from_dict(pending) if pending is not None else None,
+        )
+
+
+@dataclass
+class BrowserDialogResolution:
+    hand_id: HandId
+    dialog_id: str
+    action: BrowserDialogAction
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> BrowserDialogResolution:
+        return cls(
+            hand_id=str(data["hand_id"]),
+            dialog_id=str(data["dialog_id"]),
+            action=cast(BrowserDialogAction, data["action"]),
+        )
+
+
 @dataclass
 class NetworkEntry:
     """Single browser network request/response entry returned by ``GET /v1/hands/{id}/network``."""
@@ -5426,6 +5915,61 @@ class NetworkLogResponse:
             "hand_id": self.hand_id,
             "entries": [entry.to_dict() for entry in self.entries],
             "total_captured": self.total_captured,
+        }
+
+
+@dataclass
+class NetworkBody:
+    status: str
+    text: Optional[str] = field(default=None, repr=False)
+    truncated: Optional[bool] = None
+    reason: Optional[str] = None
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkBody:
+        return cls(
+            status=data["status"],
+            text=data.get("text"),
+            truncated=data.get("truncated"),
+            reason=data.get("reason"),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"status": self.status}
+        for key in ("text", "truncated", "reason"):
+            value = getattr(self, key)
+            if value is not None:
+                out[key] = value
+        return out
+
+
+@dataclass
+class NetworkDetailResponse:
+    """A retained request on the current browser target of a Hand."""
+
+    hand_id: HandId
+    entry: NetworkEntry
+    request_headers: dict[str, str]
+    response_headers: dict[str, str]
+    body: NetworkBody
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> NetworkDetailResponse:
+        return cls(
+            hand_id=data["hand_id"],
+            entry=NetworkEntry.from_dict(data["entry"]),
+            request_headers=dict(data["request_headers"]),
+            response_headers=dict(data["response_headers"]),
+            body=NetworkBody.from_dict(data["body"]),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "hand_id": self.hand_id,
+            "entry": self.entry.to_dict(),
+            "request_headers": dict(self.request_headers),
+            "response_headers": dict(self.response_headers),
+            "body": self.body.to_dict(),
         }
 
 
@@ -5588,6 +6132,17 @@ __all__ = [
     "ActKind",
     "ActRequest",
     "ActResponse",
+    "ClickButton",
+    "ClickModifier",
+    "ExecutionOutcome",
+    "ExecutionEvidence",
+    "ExecuteRequest",
+    "ExecuteResponse",
+    "ExecutionProgress",
+    "act_fill",
+    "act_fill_digits",
+    "act_pointer_click",
+    "act_wait_for_value",
     "ActivateLicenseRequest",
     "ApiEnvelope",
     "ApiErrorBody",
@@ -5611,6 +6166,10 @@ __all__ = [
     "CursorMovedEvent",
     "DAEMON_EVENT_TYPES",
     "DaemonEvent",
+    "BrowserDownload",
+    "BrowserDownloadList",
+    "BrowserDownloadState",
+    "HandDownloadChangedEvent",
     "DaemonEventType",
     "DagApproveRequest",
     "DagNodeSpec",
@@ -5763,7 +6322,14 @@ __all__ = [
     "ConsoleLogLevel",
     "ConsoleEntry",
     "ConsoleLogResponse",
+    "BrowserDialogAction",
+    "BrowserDialogKind",
+    "BrowserDialogResolution",
+    "BrowserDialogStatus",
+    "PendingBrowserDialog",
     "NetworkEntry",
+    "NetworkBody",
+    "NetworkDetailResponse",
     "NetworkLogResponse",
     "ScreenshotFormat",
     "ScreenshotRequest",
