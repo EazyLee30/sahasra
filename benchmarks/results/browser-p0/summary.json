@@ -1,0 +1,866 @@
+{
+  "baseline": "de9a169f4a2b5d2df5485c2eab90ca0f1ec47991",
+  "harnessDirty": true,
+  "baselineSha256": {
+    "cli": "a834220ac845aeb92394183d06dc7cb89b35ad4aa15b21c5e559e4875de17d60",
+    "daemon": "aae3cc437d019357e55469fa30d34cfe363f3c1f292bfcd8affa05bf7339e56e"
+  },
+  "candidateSha256": {
+    "cli": "94d68e4963b0577e6ac77fefd5ba47fde4cd6633678986fcf598175e72f7e235",
+    "daemon": "18e7d6a77f8be1a858838eb97f080b8d4064b474dd384eda0993b5b124e5942b"
+  },
+  "host": {
+    "cpu": "Apple M5",
+    "cores": 10,
+    "memoryBytes": 25769803776,
+    "os": "darwin arm64 27.0.0",
+    "versions": {
+      "cli": "sahasra 1.3.4",
+      "daemon": "sahasrad 1.3.4",
+      "chrome": "Google Chrome 159.0.8154.112"
+    },
+    "bun": "1.3.11"
+  },
+  "checks": {
+    "basic": [
+      "hover",
+      "click",
+      "fill",
+      "clear",
+      "select",
+      "shift-tab",
+      "double-click",
+      "covered",
+      "disabled",
+      "covered-hover",
+      "readonly-fill",
+      "disabled-select",
+      "disabled-optgroup",
+      "duplicate-option"
+    ],
+    "p0": {
+      "ids": [
+        18,
+        29,
+        30,
+        33,
+        36,
+        38,
+        51,
+        52,
+        54,
+        55,
+        56
+      ],
+      "variants": 15,
+      "trials": 3,
+      "passed": 45
+    },
+    "scheduler": {
+      "limits": [
+        8,
+        1,
+        2
+      ],
+      "authorizedWrites": 15,
+      "queueExpiries": 7,
+      "queuedCancellations": 3,
+      "competingClientExpiries": 6,
+      "staleIdRejections": 2,
+      "lateWrites": 0
+    }
+  },
+  "extendedReview": {
+    "total": 46,
+    "trialsEach": 3,
+    "baselinePassed": 20,
+    "unchangedHarnessPassed": 27,
+    "explicitContractPassed": 31,
+    "newWithOriginalCalls": [
+      "aria-read",
+      "contextmenu",
+      "hidden-file",
+      "maxlength",
+      "partial-prefix",
+      "shift-click",
+      "table-repeat"
+    ],
+    "optIn": [
+      "delayed-diff",
+      "mask",
+      "react-rollback",
+      "rev-guard"
+    ],
+    "outstanding": [
+      "aria-check",
+      "aria-select",
+      "div-click",
+      "drag-delta",
+      "edit-ime",
+      "frame-individual",
+      "frame-wait",
+      "html-color",
+      "html-date",
+      "html-range",
+      "html-time",
+      "multi-select",
+      "popup-close",
+      "scroll-auto",
+      "shadow-closed"
+    ]
+  },
+  "concurrency": {
+    "candidate": {
+      "gatePassed": true,
+      "tasks": 2088,
+      "warmups": 96,
+      "failed": 0,
+      "failedWarmups": 0,
+      "timeouts": 0,
+      "duplicateWrites": 0,
+      "receiptRecords": 384,
+      "groups": {
+        "b4/1/separate": {
+          "n": 102,
+          "p50Ms": 17.97,
+          "p95Ms": 22.27,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/1/shared": {
+          "n": 102,
+          "p50Ms": 18.17,
+          "p95Ms": 21.78,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/2/separate": {
+          "n": 102,
+          "p50Ms": 16.14,
+          "p95Ms": 24.42,
+          "tasks": 204,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 204
+        },
+        "b4/2/shared": {
+          "n": 102,
+          "p50Ms": 16.45,
+          "p95Ms": 23.94,
+          "tasks": 204,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 204
+        },
+        "b4/5/separate": {
+          "n": 102,
+          "p50Ms": 24.11,
+          "p95Ms": 28.23,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/5/shared": {
+          "n": 102,
+          "p50Ms": 23.67,
+          "p95Ms": 27.54,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "queue/2/separate": {
+          "n": 36,
+          "p50Ms": 10.43,
+          "p95Ms": 14.63,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "queue/2/shared": {
+          "n": 36,
+          "p50Ms": 11.56,
+          "p95Ms": 14.84,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "receipt/1/separate": {
+          "n": 24,
+          "p50Ms": 180.97,
+          "p95Ms": 190.69,
+          "tasks": 24,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/1/shared": {
+          "n": 24,
+          "p50Ms": 177.89,
+          "p95Ms": 186.95,
+          "tasks": 24,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/2/separate": {
+          "n": 24,
+          "p50Ms": 190.99,
+          "p95Ms": 201.92,
+          "tasks": 48,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 48
+        },
+        "receipt/2/shared": {
+          "n": 24,
+          "p50Ms": 190.04,
+          "p95Ms": 205.82,
+          "tasks": 48,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 48
+        },
+        "receipt/5/separate": {
+          "n": 24,
+          "p50Ms": 217.52,
+          "p95Ms": 234.75,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/5/shared": {
+          "n": 24,
+          "p50Ms": 214.16,
+          "p95Ms": 230.19,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        }
+      }
+    },
+    "reference": {
+      "gatePassed": false,
+      "tasks": 2088,
+      "warmups": 96,
+      "failed": 510,
+      "failedWarmups": 31,
+      "timeouts": 478,
+      "duplicateWrites": 0,
+      "receiptRecords": 384,
+      "groups": {
+        "b4/1/separate": {
+          "n": 102,
+          "p50Ms": 5182.7,
+          "p95Ms": 5202.4,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/1/shared": {
+          "n": 102,
+          "p50Ms": 5186.27,
+          "p95Ms": 5201.27,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/2/separate": {
+          "n": 102,
+          "p50Ms": 5188.28,
+          "p95Ms": 5202.58,
+          "tasks": 204,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 204
+        },
+        "b4/2/shared": {
+          "n": 102,
+          "p50Ms": 5212.56,
+          "p95Ms": 8002.63,
+          "tasks": 204,
+          "failed": 41,
+          "timeouts": 41,
+          "confirmed": 204
+        },
+        "b4/5/separate": {
+          "n": 102,
+          "p50Ms": 5180.13,
+          "p95Ms": 5189.29,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/5/shared": {
+          "n": 102,
+          "p50Ms": 8002.13,
+          "p95Ms": 8003.07,
+          "tasks": 510,
+          "failed": 306,
+          "timeouts": 306,
+          "confirmed": 510
+        },
+        "queue/2/separate": {
+          "n": 36,
+          "p50Ms": 10.59,
+          "p95Ms": 15.04,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "queue/2/shared": {
+          "n": 36,
+          "p50Ms": 131.66,
+          "p95Ms": 133.53,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "receipt/1/separate": {
+          "n": 24,
+          "p50Ms": 5354.8,
+          "p95Ms": 5386.82,
+          "tasks": 24,
+          "failed": 3,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/1/shared": {
+          "n": 24,
+          "p50Ms": 5349.77,
+          "p95Ms": 5378.39,
+          "tasks": 24,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/2/separate": {
+          "n": 24,
+          "p50Ms": 5366.57,
+          "p95Ms": 5383.85,
+          "tasks": 48,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 48
+        },
+        "receipt/2/shared": {
+          "n": 24,
+          "p50Ms": 5906.79,
+          "p95Ms": 10728.47,
+          "tasks": 48,
+          "failed": 11,
+          "timeouts": 11,
+          "confirmed": 48
+        },
+        "receipt/5/separate": {
+          "n": 24,
+          "p50Ms": 5494.68,
+          "p95Ms": 5908.65,
+          "tasks": 120,
+          "failed": 29,
+          "timeouts": 0,
+          "confirmed": 113
+        },
+        "receipt/5/shared": {
+          "n": 24,
+          "p50Ms": 16046.0,
+          "p95Ms": 16058.04,
+          "tasks": 120,
+          "failed": 120,
+          "timeouts": 120,
+          "confirmed": 0
+        }
+      }
+    },
+    "referenceOcclusion": {
+      "gatePassed": null,
+      "tasks": 2088,
+      "warmups": 96,
+      "failed": 0,
+      "failedWarmups": 0,
+      "timeouts": 0,
+      "duplicateWrites": 0,
+      "receiptRecords": 384,
+      "groups": {
+        "b4/1/separate": {
+          "n": 102,
+          "p50Ms": 18.08,
+          "p95Ms": 21.53,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/1/shared": {
+          "n": 102,
+          "p50Ms": 18.39,
+          "p95Ms": 21.83,
+          "tasks": 102,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 102
+        },
+        "b4/2/separate": {
+          "n": 102,
+          "p50Ms": 18.52,
+          "p95Ms": 23.92,
+          "tasks": 204,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 204
+        },
+        "b4/2/shared": {
+          "n": 102,
+          "p50Ms": 35.13,
+          "p95Ms": 42.54,
+          "tasks": 204,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 204
+        },
+        "b4/5/separate": {
+          "n": 102,
+          "p50Ms": 24.64,
+          "p95Ms": 27.8,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/5/shared": {
+          "n": 102,
+          "p50Ms": 84.31,
+          "p95Ms": 101.52,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "queue/2/separate": {
+          "n": 36,
+          "p50Ms": 10.42,
+          "p95Ms": 15.48,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "queue/2/shared": {
+          "n": 36,
+          "p50Ms": 129.78,
+          "p95Ms": 133.18,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "receipt/1/separate": {
+          "n": 24,
+          "p50Ms": 181.58,
+          "p95Ms": 190.69,
+          "tasks": 24,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/1/shared": {
+          "n": 24,
+          "p50Ms": 181.52,
+          "p95Ms": 191.42,
+          "tasks": 24,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 24
+        },
+        "receipt/2/separate": {
+          "n": 24,
+          "p50Ms": 190.29,
+          "p95Ms": 206.24,
+          "tasks": 48,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 48
+        },
+        "receipt/2/shared": {
+          "n": 24,
+          "p50Ms": 364.79,
+          "p95Ms": 385.69,
+          "tasks": 48,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 48
+        },
+        "receipt/5/separate": {
+          "n": 24,
+          "p50Ms": 215.45,
+          "p95Ms": 225.11,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/5/shared": {
+          "n": 24,
+          "p50Ms": 909.56,
+          "p95Ms": 927.46,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        }
+      }
+    },
+    "wideDefault": {
+      "gatePassed": true,
+      "tasks": 5868,
+      "warmups": 276,
+      "failed": 0,
+      "failedWarmups": 0,
+      "timeouts": 0,
+      "duplicateWrites": 0,
+      "receiptRecords": 1104,
+      "groups": {
+        "b4/10/separate": {
+          "n": 102,
+          "p50Ms": 30.73,
+          "p95Ms": 36.02,
+          "tasks": 1020,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 1020
+        },
+        "b4/10/shared": {
+          "n": 102,
+          "p50Ms": 40.15,
+          "p95Ms": 48.89,
+          "tasks": 1020,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 1020
+        },
+        "b4/5/separate": {
+          "n": 102,
+          "p50Ms": 24.24,
+          "p95Ms": 28.14,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/5/shared": {
+          "n": 102,
+          "p50Ms": 23.69,
+          "p95Ms": 29.44,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/8/separate": {
+          "n": 102,
+          "p50Ms": 26.18,
+          "p95Ms": 31.37,
+          "tasks": 816,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 816
+        },
+        "b4/8/shared": {
+          "n": 102,
+          "p50Ms": 31.66,
+          "p95Ms": 40.23,
+          "tasks": 816,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 816
+        },
+        "queue/2/separate": {
+          "n": 36,
+          "p50Ms": 11.2,
+          "p95Ms": 16.38,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "queue/2/shared": {
+          "n": 36,
+          "p50Ms": 12.49,
+          "p95Ms": 15.39,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "receipt/10/separate": {
+          "n": 24,
+          "p50Ms": 266.62,
+          "p95Ms": 281.93,
+          "tasks": 240,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 240
+        },
+        "receipt/10/shared": {
+          "n": 24,
+          "p50Ms": 413.1,
+          "p95Ms": 435.63,
+          "tasks": 240,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 240
+        },
+        "receipt/5/separate": {
+          "n": 24,
+          "p50Ms": 217.02,
+          "p95Ms": 244.39,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/5/shared": {
+          "n": 24,
+          "p50Ms": 214.23,
+          "p95Ms": 234.0,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/8/separate": {
+          "n": 24,
+          "p50Ms": 245.32,
+          "p95Ms": 259.0,
+          "tasks": 192,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 192
+        },
+        "receipt/8/shared": {
+          "n": 24,
+          "p50Ms": 387.36,
+          "p95Ms": 407.19,
+          "tasks": 192,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 192
+        }
+      }
+    },
+    "wideTwelve": {
+      "gatePassed": true,
+      "tasks": 5868,
+      "warmups": 276,
+      "failed": 0,
+      "failedWarmups": 0,
+      "timeouts": 0,
+      "duplicateWrites": 0,
+      "receiptRecords": 1104,
+      "groups": {
+        "b4/10/separate": {
+          "n": 102,
+          "p50Ms": 31.42,
+          "p95Ms": 36.32,
+          "tasks": 1020,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 1020
+        },
+        "b4/10/shared": {
+          "n": 102,
+          "p50Ms": 30.69,
+          "p95Ms": 36.73,
+          "tasks": 1020,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 1020
+        },
+        "b4/5/separate": {
+          "n": 102,
+          "p50Ms": 24.21,
+          "p95Ms": 29.64,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/5/shared": {
+          "n": 102,
+          "p50Ms": 23.31,
+          "p95Ms": 29.27,
+          "tasks": 510,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 510
+        },
+        "b4/8/separate": {
+          "n": 102,
+          "p50Ms": 27.37,
+          "p95Ms": 32.39,
+          "tasks": 816,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 816
+        },
+        "b4/8/shared": {
+          "n": 102,
+          "p50Ms": 26.96,
+          "p95Ms": 32.76,
+          "tasks": 816,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 816
+        },
+        "queue/2/separate": {
+          "n": 36,
+          "p50Ms": 12.19,
+          "p95Ms": 15.23,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "queue/2/shared": {
+          "n": 36,
+          "p50Ms": 13.81,
+          "p95Ms": 15.29,
+          "tasks": 36,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 36
+        },
+        "receipt/10/separate": {
+          "n": 24,
+          "p50Ms": 267.87,
+          "p95Ms": 289.91,
+          "tasks": 240,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 240
+        },
+        "receipt/10/shared": {
+          "n": 24,
+          "p50Ms": 266.95,
+          "p95Ms": 279.66,
+          "tasks": 240,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 240
+        },
+        "receipt/5/separate": {
+          "n": 24,
+          "p50Ms": 217.75,
+          "p95Ms": 232.38,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/5/shared": {
+          "n": 24,
+          "p50Ms": 214.03,
+          "p95Ms": 235.07,
+          "tasks": 120,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 120
+        },
+        "receipt/8/separate": {
+          "n": 24,
+          "p50Ms": 245.95,
+          "p95Ms": 267.4,
+          "tasks": 192,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 192
+        },
+        "receipt/8/shared": {
+          "n": 24,
+          "p50Ms": 246.44,
+          "p95Ms": 264.09,
+          "tasks": 192,
+          "failed": 0,
+          "timeouts": 0,
+          "confirmed": 192
+        }
+      }
+    }
+  },
+  "originalReceipt": {
+    "reference": {
+      "tasks": 696,
+      "groups": {
+        "1/separate": {
+          "n": 24,
+          "p50Ms": 176.66,
+          "p95Ms": 181.06
+        },
+        "10/separate": {
+          "n": 24,
+          "p50Ms": 262.32,
+          "p95Ms": 270.67
+        },
+        "5/separate": {
+          "n": 24,
+          "p50Ms": 212.76,
+          "p95Ms": 220.43
+        },
+        "5/shared": {
+          "n": 24,
+          "p50Ms": 906.02,
+          "p95Ms": 931.2
+        },
+        "8/separate": {
+          "n": 24,
+          "p50Ms": 242.76,
+          "p95Ms": 265.67
+        }
+      }
+    },
+    "candidate": {
+      "tasks": 696,
+      "groups": {
+        "1/separate": {
+          "n": 24,
+          "p50Ms": 172.8,
+          "p95Ms": 182.42
+        },
+        "10/separate": {
+          "n": 24,
+          "p50Ms": 261.47,
+          "p95Ms": 295.69
+        },
+        "5/separate": {
+          "n": 24,
+          "p50Ms": 211.39,
+          "p95Ms": 216.96
+        },
+        "5/shared": {
+          "n": 24,
+          "p50Ms": 219.01,
+          "p95Ms": 231.17
+        },
+        "8/separate": {
+          "n": 24,
+          "p50Ms": 242.53,
+          "p95Ms": 259.09
+        }
+      }
+    }
+  }
+}

@@ -31,6 +31,8 @@ The CLI examples below omit the path to the executable. Use `"$SAHASRA_BIN"` in 
 
 | Task | CLI example | MCP operation and limits |
 | --- | --- | --- |
+| [Guard and verify a write](browser-execution.md) | `sahasra --json hand execute h1 --request -` | `hand_batch` checks `if_rev` before acting. `expected_rev` only selects the base of a diff. |
+| [Reconcile an interrupted write](browser-execution.md#reconcile-a-write) | `sahasra --json hand operation h1 save-42` | Use `hand_inspect` with `kind=operation` and the original `operation_id`. |
 | [Replace form text](browser-form-actions.md) | `sahasra act h1 fill '@h1:e2' 'new text'` | `hand_act` supports `fill`, `clear`, `check`, `uncheck`, `focus` and `double_click`. Focus and double-click require a browser. |
 | [Use a key chord](key-chords.md) | `sahasra act h1 key Shift+Tab` | Use `hand_act` with `key` for the currently focused element. |
 | [Wait for visibility](selector-waits.md) | `sahasra act h1 wait-selector '#next' --state visible` | `hand_act` defaults to `attached`. Visibility alone cannot tell you whether a click will hit an overlay. |

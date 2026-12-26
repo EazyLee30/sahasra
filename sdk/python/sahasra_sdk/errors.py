@@ -7,7 +7,10 @@ Zero external dependencies (Python 3.10+ stdlib only).
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from typing import Any, Literal, Optional
+from typing import TYPE_CHECKING, Any, Literal, Optional
+
+if TYPE_CHECKING:
+    from .types import ExecutionProgress
 
 ERROR_CODES: tuple[str, ...] = (
     "INVALID_CONFIG",
@@ -15,6 +18,11 @@ ERROR_CODES: tuple[str, ...] = (
     "HAND_NOT_FOUND",
     "NETWORK_REQUEST_NOT_FOUND",
     "TARGET_NOT_ACTIONABLE",
+    "VALUE_MISMATCH",
+    "CONFIRMATION_FAILED",
+    "PRECONDITION_FAILED",
+    "OPERATION_CONFLICT",
+    "OPERATION_NOT_FOUND",
     "INVALID_STATE_TRANSITION",
     "RAM_BUDGET_EXCEEDED",
     "BROWSER_NOT_FOUND",
@@ -33,6 +41,11 @@ ErrorCode = Literal[
     "HAND_NOT_FOUND",
     "NETWORK_REQUEST_NOT_FOUND",
     "TARGET_NOT_ACTIONABLE",
+    "VALUE_MISMATCH",
+    "CONFIRMATION_FAILED",
+    "PRECONDITION_FAILED",
+    "OPERATION_CONFLICT",
+    "OPERATION_NOT_FOUND",
     "INVALID_STATE_TRANSITION",
     "RAM_BUDGET_EXCEEDED",
     "BROWSER_NOT_FOUND",
@@ -75,6 +88,7 @@ class SahasraApiError(SahasraError):
     hint: Optional[str]
     request_id: Optional[str]
     details: Any
+    execution: Optional[ExecutionProgress]
 
     def __init__(
         self,
@@ -86,6 +100,7 @@ class SahasraApiError(SahasraError):
         hint: Optional[str] = None,
         request_id: Optional[str] = None,
         details: Any = None,
+        execution: Optional[ExecutionProgress] = None,
     ) -> None:
         super().__init__(message)
         self.code = code
@@ -99,6 +114,7 @@ class SahasraApiError(SahasraError):
             else None
         )
         self.details = details
+        self.execution = execution
 
     def __repr__(self) -> str:
         parts = [
@@ -228,6 +244,11 @@ def api_error_from_response(
     hint = raw_hint if isinstance(raw_hint, str) and raw_hint.strip() else None
 
     details = _get_field(body_error, "details")
+    execution = _get_field(body_error, "execution")
+    if execution is not None:
+        from .types import ExecutionProgress
+
+        execution = ExecutionProgress.from_dict(execution)
 
     return SahasraApiError(
         code=code,
@@ -237,4 +258,5 @@ def api_error_from_response(
         hint=hint,
         request_id=request_id,
         details=details,
+        execution=execution,
     )

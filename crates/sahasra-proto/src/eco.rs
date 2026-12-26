@@ -21,8 +21,8 @@ use tracing::debug;
 
 use crate::axtree::{
     BoundingBox, RawAxNode, ResolvedElement, STALE_ELEMENT_REF_CODE, SnapshotEngine,
-    canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes, parse_cdp_ax_tree,
-    parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
+    SnapshotSequence, canonical_ax_role, canonical_ax_text, merge_iframe_ax_nodes,
+    parse_cdp_ax_tree, parse_cdp_ax_tree_by_dom_ids, parse_cdp_ax_tree_scoped,
 };
 use crate::cdp::{
     CdpClient, ChromiumCdpDriver, MAX_WAIT_TIMEOUT_MS, MIN_WAIT_TIMEOUT_MS, SELECT_OPTION_JS,
@@ -499,6 +499,19 @@ impl fmt::Debug for EcoCdpDriver {
 }
 
 impl EcoCdpDriver {
+    /// Capture the counters before hibernating or migrating this Hand.
+    pub async fn snapshot_sequence(&self, hand: &HandId) -> SnapshotSequence {
+        self.snapshots.lock().await.sequence(hand)
+    }
+
+    /// Initialize a fresh replacement driver before exposing it to any callers.
+    pub async fn continue_snapshot_sequence(&self, hand: &HandId, sequence: SnapshotSequence) {
+        self.snapshots
+            .lock()
+            .await
+            .continue_sequence(hand, sequence);
+    }
+
     /// Connects to a CDP WebSocket URL with `capabilities` and enables core domains best-effort.
     pub async fn connect(
         ws_url: impl Into<String>,
@@ -1149,6 +1162,13 @@ impl EcoCdpDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
+            ActKind::PointerClick { .. }
+            | ActKind::FillDigits { .. }
+            | ActKind::WaitForValue { .. } => {
+                return Err(SahasraError::TargetNotActionable(
+                    "this action requires a Full Chromium Hand".to_owned(),
+                ));
+            }
             ActKind::Drag { .. } => {
                 return Err(SahasraError::ProtocolError(
                     "drag is not supported by the external Eco engine".to_owned(),
@@ -2218,6 +2238,8 @@ fn parse_dom_fallback_nodes(value: &Value) -> SahasraResult<Vec<RawAxNode>> {
             role,
             name,
             value: val,
+            states: crate::axtree::AxStates::default(),
+            table: crate::axtree::TableLayout::default(),
             focusable,
             hidden,
             ignored,

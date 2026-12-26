@@ -88,6 +88,11 @@ export const ERROR_CODES = [
   'HAND_NOT_FOUND',
   'NETWORK_REQUEST_NOT_FOUND',
   'TARGET_NOT_ACTIONABLE',
+  'VALUE_MISMATCH',
+  'CONFIRMATION_FAILED',
+  'PRECONDITION_FAILED',
+  'OPERATION_CONFLICT',
+  'OPERATION_NOT_FOUND',
   'INVALID_STATE_TRANSITION',
   'RAM_BUDGET_EXCEEDED',
   'BROWSER_NOT_FOUND',
@@ -229,6 +234,7 @@ export interface ApiErrorBody {
   hint?: string | null;
   retryable: boolean;
   details?: unknown;
+  execution?: ExecutionProgress;
 }
 
 /** Optional response metadata attached by `sahasrad` control plane. */
@@ -309,6 +315,14 @@ export interface SnapshotNode {
   name: string;
   value: string | null;
   focusable: boolean;
+  /** Absent properties have no AX state. Explicit false differs from absent. */
+  states?: {
+    checked?: boolean | 'mixed';
+    disabled?: boolean;
+    readonly?: boolean;
+    expanded?: boolean;
+    selected?: boolean;
+  };
 }
 
 /** Response DTO for `POST /v1/hands/{id}/snapshot` and MCP `hand_snapshot`. */
@@ -324,6 +338,9 @@ export interface SnapshotResponse {
   text: string;
 }
 
+export type ClickButton = 'left' | 'middle' | 'right';
+export type ClickModifier = 'Alt' | 'Ctrl' | 'Meta' | 'Shift';
+
 /** Atomic browser action step used in `act`, `batch`, and Swarm manifests. */
 export type ActKind =
   | {
@@ -333,6 +350,13 @@ export type ActKind =
   | {
       kind: 'click';
       handle: string;
+    }
+  | {
+      kind: 'pointer_click';
+      handle: string;
+      button?: ClickButton;
+      /** Unique modifiers are supported only on the primary button. */
+      modifiers?: ClickModifier[];
     }
   | {
       kind: 'drag';
@@ -349,6 +373,19 @@ export type ActKind =
       kind: 'fill';
       handle: string;
       text: string;
+    }
+  | {
+      /** Opt in to separator formatting for non-empty ASCII digits. */
+      kind: 'fill_digits';
+      handle: string;
+      text: string;
+    }
+  | {
+      kind: 'wait_for_value';
+      handle: string;
+      text: string;
+      stable_ms?: number;
+      timeout_ms?: number;
     }
   | {
       kind: 'clear';
@@ -443,6 +480,48 @@ export interface ActResponse {
   snapshot_rev: number;
   /** Ordered JavaScript evaluation results returned by any `eval` steps in the request. */
   eval_results?: unknown[];
+}
+
+/** One guarded execution. Reserve a caller-generated operation ID to reconcile uncertain writes. */
+export interface ExecuteRequest extends ActRequest {
+  operation_id?: string;
+  /** UTC deadline to start this execution. Does not interrupt a running batch. */
+  dispatch_before_unix_ms?: number;
+  if_rev?: number;
+  if_tab_id?: string;
+  if_url?: string;
+  /** Diff cursor only. Use if_rev to reject a stale snapshot. */
+  expected_rev?: number;
+  return_diff?: boolean;
+  /** Include the full diff snapshot when return_diff is true. */
+  return_snapshot?: boolean;
+  include_text?: boolean;
+  include_iframes?: boolean;
+  /** Newly visible receipt text, absent before the first action. */
+  expect_text?: string;
+  expect_timeout_ms?: number;
+}
+
+export type ExecutionOutcome = 'not_started' | 'dispatched' | 'confirmed' | 'partial' | 'unknown';
+export type ExecutionEvidence = 'receipt_text' | 'value' | 'text' | 'url' | 'selector';
+
+/** UI evidence only. Even the failing step can have side effects. */
+export interface ExecutionProgress {
+  operation_id?: string;
+  enclave?: string;
+  outcome: ExecutionOutcome;
+  completed_steps: number;
+  /** One-based index. */
+  failed_step?: number;
+  evidence?: ExecutionEvidence;
+  snapshot_rev?: number;
+  error_code?: ErrorCode | (string & {});
+}
+
+export interface ExecuteResponse extends ActResponse {
+  execution: ExecutionProgress;
+  diff?: string;
+  snapshot?: SnapshotResponse;
 }
 
 /** Request DTO for `POST /v1/hands/{id}/takeover`. */

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use sahasra_core::{
-    ActKind, BrowserEngine, CloudNodeHealth, Edition, EngineMode, InteractionMode, OverflowMode,
-    RbacRole,
+    ActKind, BrowserEngine, ClickButton, ClickModifier, CloudNodeHealth, Edition, EngineMode,
+    InteractionMode, OverflowMode, RbacRole,
 };
 
 use crate::client::{
@@ -289,6 +289,17 @@ pub enum HandCommand {
         hand: String,
     },
 
+    /// Execute one guarded action sequence and optionally return its snapshot diff.
+    Execute(HandExecuteArgs),
+
+    /// Read a recorded execution outcome without dispatching any browser actions.
+    Operation {
+        /// Hand ID or unique Hand name.
+        hand: String,
+        /// Caller-generated operation_id from the original execute request.
+        operation_id: String,
+    },
+
     /// Go back one entry in a Hand's browser history.
     Back(HandHistoryArgs),
 
@@ -340,6 +351,27 @@ pub enum HandCommand {
 
 pub use crate::downloads::{HandDownloadsArgs, HandDownloadsCommand};
 pub use crate::tabs::HandTabsCommand;
+
+/// Arguments for `sahasra hand execute`. Use stdin for private field values.
+#[derive(Args, Clone)]
+pub struct HandExecuteArgs {
+    /// Hand ID or unique Hand name.
+    pub hand: String,
+    /// ExecuteRequest JSON with an actions array. Use - for stdin.
+    /// Use if_rev for a guard and expected_rev only with return_diff.
+    /// Supply operation_id to query progress later with hand operation.
+    #[arg(long, value_name = "JSON|-")]
+    pub request: String,
+}
+
+impl fmt::Debug for HandExecuteArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HandExecuteArgs")
+            .field("hand", &self.hand)
+            .field("request", &"<redacted>")
+            .finish()
+    }
+}
 
 /// Target of a browser history command.
 #[derive(Args, Debug, Clone)]
@@ -650,7 +682,7 @@ pub struct SnapshotArgs {
 }
 
 /// Arguments for `sahasra act`.
-#[derive(Args, Debug, Clone)]
+#[derive(Args, Clone)]
 pub struct ActArgs {
     /// Target Hand ID or name.
     pub hand: String,
@@ -660,6 +692,34 @@ pub struct ActArgs {
     pub action: ActSubcommand,
 }
 
+impl fmt::Debug for ActArgs {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ActArgs")
+            .field("hand", &self.hand)
+            .field("action", &"<redacted>")
+            .finish()
+    }
+}
+
+fn parse_click_button(raw: &str) -> Result<ClickButton, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "left" => Ok(ClickButton::Left),
+        "middle" => Ok(ClickButton::Middle),
+        "right" => Ok(ClickButton::Right),
+        _ => Err("button must be left, middle or right"),
+    }
+}
+
+fn parse_click_modifier(raw: &str) -> Result<ClickModifier, &'static str> {
+    match raw.to_ascii_lowercase().as_str() {
+        "alt" => Ok(ClickModifier::Alt),
+        "ctrl" | "control" => Ok(ClickModifier::Ctrl),
+        "meta" => Ok(ClickModifier::Meta),
+        "shift" => Ok(ClickModifier::Shift),
+        _ => Err("modifier must be alt, ctrl, meta or shift"),
+    }
+}
+
 /// Atomic browser action subcommands under `sahasra act <HAND>`.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum ActSubcommand {
@@ -667,6 +727,12 @@ pub enum ActSubcommand {
     Click {
         /// Compact element handle from `sahasra snapshot`.
         handle: String,
+        /// Mouse button (left, middle or right).
+        #[arg(long, value_parser = parse_click_button)]
+        button: Option<ClickButton>,
+        /// Comma-separated left-click modifiers (alt, ctrl, meta, shift).
+        #[arg(long, value_delimiter = ',', value_parser = parse_click_modifier)]
+        modifiers: Vec<ClickModifier>,
     },
 
     /// Drag a source snapshot handle onto a destination snapshot handle.
@@ -689,7 +755,13 @@ pub enum ActSubcommand {
     },
 
     /// Replace all text in an editable element.
-    Fill { handle: String, text: String },
+    Fill {
+        handle: String,
+        text: String,
+        /// Accept phone separators only when all supplied ASCII digits match.
+        #[arg(long)]
+        digits: bool,
+    },
 
     /// Clear all text in an editable element.
     Clear { handle: String },
@@ -773,6 +845,18 @@ pub enum ActSubcommand {
         timeout_ms: u64,
     },
 
+    /// Verify the exact value of the original editable control without writing.
+    WaitValue {
+        handle: String,
+        text: String,
+        /// Require the observed value to stay equal across this time window.
+        #[arg(long, default_value_t = 0, value_name = "MS")]
+        stable_ms: u64,
+        /// Maximum wait duration in milliseconds (50..=30000).
+        #[arg(long, default_value_t = 5_000, value_name = "MS")]
+        timeout_ms: u64,
+    },
+
     /// Wait until the current page URL contains a substring pattern.
     WaitUrl {
         /// URL substring pattern to match.
@@ -804,10 +888,30 @@ pub enum ActSubcommand {
     },
 }
 
+fn click_action(
+    handle: String,
+    button: Option<ClickButton>,
+    modifiers: Vec<ClickModifier>,
+) -> ActKind {
+    if button.is_none() && modifiers.is_empty() {
+        ActKind::Click { handle }
+    } else {
+        ActKind::PointerClick {
+            handle,
+            button: button.unwrap_or_default(),
+            modifiers,
+        }
+    }
+}
+
 impl From<ActSubcommand> for ActKind {
     fn from(value: ActSubcommand) -> Self {
         match value {
-            ActSubcommand::Click { handle } => Self::Click { handle },
+            ActSubcommand::Click {
+                handle,
+                button,
+                modifiers,
+            } => click_action(handle, button, modifiers),
             ActSubcommand::Drag {
                 handle,
                 target_handle,
@@ -815,7 +919,17 @@ impl From<ActSubcommand> for ActKind {
                 handle,
                 target_handle,
             },
-            ActSubcommand::Fill { handle, text } => Self::Fill { handle, text },
+            ActSubcommand::Fill {
+                handle,
+                text,
+                digits,
+            } => {
+                if digits {
+                    Self::FillDigits { handle, text }
+                } else {
+                    Self::Fill { handle, text }
+                }
+            }
             ActSubcommand::Clear { handle } => Self::Clear { handle },
             ActSubcommand::Check { handle } => Self::Check { handle },
             ActSubcommand::Uncheck { handle } => Self::Uncheck { handle },
@@ -832,6 +946,17 @@ impl From<ActSubcommand> for ActKind {
             },
             ActSubcommand::Key { key } => Self::Key { key },
             ActSubcommand::Wait { ms } => Self::WaitMs { ms },
+            ActSubcommand::WaitValue {
+                handle,
+                text,
+                stable_ms,
+                timeout_ms,
+            } => Self::WaitForValue {
+                handle,
+                text,
+                stable_ms,
+                timeout_ms,
+            },
             ActSubcommand::Eval { expression } => Self::Eval { expression },
             ActSubcommand::Hover { handle } => Self::Hover { handle },
             ActSubcommand::Select { handle, value } => Self::Select { handle, value },

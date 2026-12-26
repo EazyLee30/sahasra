@@ -30,6 +30,8 @@ pub const EXIT_SIGINT: i32 = 130;
 /// Structured JSON error representation emitted by `sahasra --json` on failure.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CliErrorBody {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<Box<sahasra_core::ExecutionProgress>>,
     pub code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +42,7 @@ pub struct CliErrorBody {
 impl From<&ApiErrorBody> for CliErrorBody {
     fn from(body: &ApiErrorBody) -> Self {
         Self {
+            execution: body.execution.clone(),
             code: body.code.as_str().to_owned(),
             message: body.message.clone(),
             hint: body.hint.clone(),
@@ -123,6 +126,7 @@ impl CliError {
     pub fn to_error_body(&self) -> CliErrorBody {
         match self {
             Self::DaemonUnreachable { socket, message } => CliErrorBody {
+                execution: None,
                 code: "DAEMON_UNREACHABLE".to_owned(),
                 message: format!("daemon unreachable at `{}`: {message}", socket.display()),
                 hint: Some(
@@ -138,18 +142,21 @@ impl CliError {
                 message,
                 hint,
             } => CliErrorBody {
+                execution: None,
                 code: code.clone(),
                 message: message.clone(),
                 hint: hint.clone(),
                 retryable: false,
             },
             Self::Interrupted => CliErrorBody {
+                execution: None,
                 code: "INTERRUPTED".to_owned(),
                 message: "interrupted by user (SIGINT)".to_owned(),
                 hint: None,
                 retryable: false,
             },
             Self::Runtime(message) => CliErrorBody {
+                execution: None,
                 code: "INTERNAL".to_owned(),
                 message: message.clone(),
                 hint: None,

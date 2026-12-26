@@ -41,8 +41,12 @@ mod frame_pointer_geometry;
 #[path = "real_chromium_cdp_e2e/select.rs"]
 mod select;
 
+#[path = "real_chromium_cdp_e2e/hidden_upload.rs"]
+mod hidden_upload;
 #[path = "real_chromium_cdp_e2e/hover_actionability.rs"]
 mod hover_actionability;
+#[path = "real_chromium_cdp_e2e/input_confirmation.rs"]
+mod input_confirmation;
 #[path = "real_chromium_cdp_e2e/type_identity.rs"]
 mod type_identity;
 #[path = "real_chromium_cdp_e2e/type_targets.rs"]

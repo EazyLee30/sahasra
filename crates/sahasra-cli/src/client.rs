@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::Bytes;
@@ -32,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
+use tokio::sync::{Notify, watch};
 
 use crate::error::CliError;
 
@@ -1754,12 +1756,43 @@ pub struct FleetPlanRequest {
     pub preferred_region: Option<String>,
 }
 
+/// A cold MCP call must validate all its arguments before even a read-only
+/// roster probe is sent. Only the first real HTTP request starts that probe.
+#[derive(Clone, Debug, Default)]
+enum HandBinding {
+    #[default]
+    ByIdOrName,
+    Exact,
+    Pending {
+        ready: Arc<Notify>,
+        verdict: watch::Receiver<Option<bool>>,
+    },
+}
+
+impl HandBinding {
+    async fn is_exact(&self) -> Result<bool, CliError> {
+        match self {
+            Self::ByIdOrName => Ok(false),
+            Self::Exact => Ok(true),
+            Self::Pending { ready, verdict } => {
+                ready.notify_one();
+                let mut rx = verdict.clone();
+                let decision = rx.wait_for(Option::is_some).await.map_err(|_| {
+                    CliError::Runtime("Hand resolution interrupted before dispatch".to_owned())
+                })?;
+                Ok(*decision == Some(true))
+            }
+        }
+    }
+}
+
 /// Async HTTP/1.1 client talking to `sahasrad` over a local Unix Domain Socket.
 #[derive(Clone)]
 pub struct DaemonClient {
     socket_path: PathBuf,
     client_name: Option<String>,
     caller_source: Option<String>,
+    hand_binding: HandBinding,
     bearer_token: Option<String>,
 }
 
@@ -1769,6 +1802,7 @@ impl fmt::Debug for DaemonClient {
             .field("socket_path", &self.socket_path)
             .field("client_name", &self.client_name)
             .field("caller_source", &self.caller_source)
+            .field("hand_binding", &self.hand_binding)
             .field(
                 "bearer_token",
                 &self.bearer_token.as_ref().map(|_| "<redacted>"),
@@ -1784,8 +1818,25 @@ impl DaemonClient {
             socket_path: socket_path.into(),
             client_name: None,
             caller_source: None,
+            hand_binding: HandBinding::ByIdOrName,
             bearer_token: None,
         }
+    }
+
+    /// A scheduled, already resolved ID may not fall back to a name when another
+    /// client closes it. An unpinned standalone request still accepts a name.
+    pub(crate) fn with_exact_hand(mut self) -> Self {
+        self.hand_binding = HandBinding::Exact;
+        self
+    }
+
+    pub(crate) fn with_pending_hand(
+        mut self,
+        ready: Arc<Notify>,
+        verdict: watch::Receiver<Option<bool>>,
+    ) -> Self {
+        self.hand_binding = HandBinding::Pending { ready, verdict };
+        self
     }
 
     /// Returns a cloned client tagged with an optional `X-Sahasra-Client` attribution label.
@@ -1855,6 +1906,12 @@ impl DaemonClient {
         self.get(&path).await
     }
 
+    /// Resolve current IDs with the usual visibility filter and no process
+    /// accounting. A full RSS scan can outlast the actions awaiting the roster.
+    pub(crate) async fn scheduling_roster(&self) -> Result<Vec<HandSummary>, CliError> {
+        self.get("/v1/hands?refresh_usage=false").await
+    }
+
     /// `POST /v1/hands`
     pub async fn create_hand(&self, req: &CreateHandRequest) -> Result<HandSummary, CliError> {
         self.post("/v1/hands", req).await
@@ -1920,6 +1977,36 @@ impl DaemonClient {
         let valid_hand = validate_hand_path_segment(hand)?;
         let path = format!("/v1/hands/{}/act", encode_uri_component(valid_hand));
         self.post(&path, req).await
+    }
+
+    /// An old daemon must reject this route rather than silently ignoring guards.
+    pub async fn execute_hand(
+        &self,
+        hand: &str,
+        req: &sahasra_core::ExecuteRequest,
+    ) -> Result<sahasra_core::ExecuteResponse, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        req.validate()?;
+        self.post(
+            &format!("/v1/hands/{}/execute", encode_uri_component(hand)),
+            req,
+        )
+        .await
+    }
+
+    /// Inspect a prior execution without issuing another browser command.
+    pub async fn operation_progress(
+        &self,
+        hand: &str,
+        operation: &str,
+    ) -> Result<sahasra_core::ExecutionProgress, CliError> {
+        let hand = validate_hand_path_segment(hand)?;
+        sahasra_core::validate_operation_id(operation)?;
+        self.get(&format!(
+            "/v1/hands/{}/operations/{operation}",
+            encode_uri_component(hand)
+        ))
+        .await
     }
 
     /// `GET /v1/hands/{id}/dialog`
@@ -2518,6 +2605,9 @@ impl DaemonClient {
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
+        if self.hand_binding.is_exact().await? {
+            builder = builder.header("x-sahasra-exact-hand", "1");
+        }
         if let Some(client_name) = &self.client_name
             && let Ok(val) = HeaderValue::from_str(client_name)
         {
@@ -2716,6 +2806,7 @@ fn decode_envelope_response<Resp: DeserializeOwned>(
             format!("resource or endpoint not found (HTTP {status}): {trimmed}")
         };
         return Err(CliError::Server(ApiErrorBody {
+            execution: None,
             code: ErrorCode::HandNotFound,
             message,
             hint: None,

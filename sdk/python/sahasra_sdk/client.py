@@ -18,6 +18,11 @@ from .types import (
     ActivateLicenseRequest,
     ActRequest,
     ActResponse,
+    ExecuteRequest,
+    ExecuteResponse,
+    ExecutionProgress,
+    _validate_operation_id,
+    _check_action_options,
     ApiRequestSpec,
     ApiResponseResult,
     AuditExportFormat,
@@ -169,13 +174,30 @@ def _unwrap_collection(data: Any, wrapped_key: str, endpoint: str) -> list[Any]:
 def _build_act_payload(
     actions: Union[ActRequest, Mapping[str, Any], Sequence[Mapping[str, Any]]],
 ) -> dict[str, Any]:
+    if isinstance(actions, ExecuteRequest) or (
+        isinstance(actions, Mapping) and "actions" in actions and set(actions) != {"actions"}
+    ):
+        raise SahasraApiError(
+            "INVALID_CONFIG", "Use execute for execution guards and operation IDs", http_status=400
+        )
     if isinstance(actions, ActRequest):
-        return actions.to_dict()
-    if isinstance(actions, Mapping):
-        if "actions" in actions:
-            return dict(actions)
-        return {"actions": [dict(actions)]}
-    return {"actions": [_serialize_item(step) for step in actions]}
+        steps = actions.actions
+    elif isinstance(actions, Mapping):
+        steps = actions["actions"] if "actions" in actions else [actions]
+    else:
+        steps = [_serialize_item(step) for step in actions]
+    _check_action_options(steps)
+    return {"actions": [dict(step) for step in steps]}
+
+
+def _execution_hand_path(hand_id: str) -> str:
+    if (
+        not isinstance(hand_id, str) or not hand_id.strip()
+        or hand_id.strip() == "." or any(part in hand_id for part in ("..", "/", "\\"))
+        or any(ord(c) < 32 or 127 <= ord(c) < 160 for c in hand_id)
+    ):
+        raise SahasraApiError("INVALID_CONFIG", "Invalid hand_id", http_status=400)
+    return f"/v1/hands/{encode_path_segment(hand_id.strip(), 'hand_id')}"
 
 
 def _build_create_multicursor_payload(
@@ -1136,6 +1158,31 @@ class SahasraClient:
         payload = _build_act_payload(actions)
         data = self._transport.request("POST", path, body=payload)
         return ActResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    def execute(
+        self, hand_id: str, request: Union[ExecuteRequest, Mapping[str, Any]]
+    ) -> ExecuteResponse:
+        """Execute once. Reconcile an uncertain outcome with get_operation before writing again."""
+        path = f"{_execution_hand_path(hand_id)}/execute"
+        payload = ExecuteRequest.from_dict(request).to_dict()
+        try:
+            data = self._transport.request("POST", path, body=payload)
+        except SahasraApiError as exc:
+            if exc.execution is None or exc.execution.outcome != "not_started":
+                exc.retryable = False
+            raise
+        response = ExecuteResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+        response.check_request(payload)
+        return response
+
+    def get_operation(self, hand_id: str, operation_id: str) -> ExecutionProgress:
+        """Read the operation record without replaying the action."""
+        _validate_operation_id(operation_id)
+        path = f"{_execution_hand_path(hand_id)}/operations/{operation_id}"
+        data = self._transport.request("GET", path)
+        progress = ExecutionProgress.from_dict(_expect_mapping(data, f"GET {path}"))
+        progress.check_id(operation_id)
+        return progress
 
     def takeover(
         self,

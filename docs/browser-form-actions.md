@@ -2,6 +2,8 @@
 
 Take a snapshot of your Hand and use its compact handles for form actions. The CLI uses kebab-case subcommands. MCP and the SDKs use snake-case wire kinds.
 
+See [guarded browser execution](browser-execution.md) for exact and formatted input, stable value checks after blur, pointer buttons and modifiers, hidden file controls, and recovering an interrupted batch.
+
 | CLI under `sahasra act HAND` | MCP action and wire kind | Behavior |
 | --- | --- | --- |
 | `fill HANDLE TEXT` | `fill` | Replace the field's contents. An empty string clears it. |

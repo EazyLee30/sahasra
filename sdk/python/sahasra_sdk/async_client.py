@@ -28,6 +28,7 @@ from .client import (
     _build_update_policy_payload,
     _decode_browser_download,
     _expect_mapping,
+    _execution_hand_path,
     _merge_ws_headers,
     _resolve_ws_connection_overrides,
     _serialize_item,
@@ -44,6 +45,10 @@ from .types import (
     ActivateLicenseRequest,
     ActRequest,
     ActResponse,
+    ExecuteRequest,
+    ExecuteResponse,
+    ExecutionProgress,
+    _validate_operation_id,
     ApiRequestSpec,
     ApiResponseResult,
     AuditExportFormat,
@@ -385,6 +390,31 @@ class AsyncSahasraClient:
         payload = _build_act_payload(actions)
         data = await self._transport.request("POST", path, body=payload)
         return ActResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+
+    async def execute(
+        self, hand_id: str, request: Union[ExecuteRequest, Mapping[str, Any]]
+    ) -> ExecuteResponse:
+        """Execute once. Reconcile an uncertain outcome with get_operation before writing again."""
+        path = f"{_execution_hand_path(hand_id)}/execute"
+        payload = ExecuteRequest.from_dict(request).to_dict()
+        try:
+            data = await self._transport.request("POST", path, body=payload)
+        except SahasraApiError as exc:
+            if exc.execution is None or exc.execution.outcome != "not_started":
+                exc.retryable = False
+            raise
+        response = ExecuteResponse.from_dict(_expect_mapping(data, f"POST {path}"))
+        response.check_request(payload)
+        return response
+
+    async def get_operation(self, hand_id: str, operation_id: str) -> ExecutionProgress:
+        """Read the operation record without replaying the action."""
+        _validate_operation_id(operation_id)
+        path = f"{_execution_hand_path(hand_id)}/operations/{operation_id}"
+        data = await self._transport.request("GET", path)
+        progress = ExecutionProgress.from_dict(_expect_mapping(data, f"GET {path}"))
+        progress.check_id(operation_id)
+        return progress
 
     async def takeover(
         self,

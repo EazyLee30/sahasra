@@ -2,6 +2,7 @@
 //! tamper-evident audit hash-chain export, and pluggable secret store abstractions for Sahasra.
 
 pub mod audit_export;
+pub mod operations;
 pub mod schema;
 pub mod secrets;
 pub mod store;
