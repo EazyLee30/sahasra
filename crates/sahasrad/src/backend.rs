@@ -25,6 +25,7 @@ use sahasra_core::{
     ScreenshotRequest, ScreenshotResponse, SnapshotMode, SnapshotNode, SnapshotRequest,
     SnapshotResponse, SwarmRunRequest, SwarmRunStatus, TakeoverRequest, validate_enclave_name,
 };
+use sahasra_core::{ExecuteRequest, ExecuteResponse, ExecutionOutcome, ExecutionProgress};
 pub use sahasra_core::{NavigateAction, NavigateRequest, NavigateResponse};
 use sahasra_proto::{CookieRecord, ScreencastConfig, StorageSnapshot};
 use sahasra_runtime::{
@@ -90,6 +91,13 @@ const RESERVED_HAND_NAMES: [&str; 4] = ["api", "script", "mcp", "desktop"];
 
 tokio::task_local! {
     static CURRENT_REQUEST_AUTH: RequestAuthContext;
+    // A scheduler may have proved this ID before an independent client closed
+    // it. Re-resolving the stale ID as another Hand's name would break FIFO.
+    pub(crate) static EXACT_HAND_ONLY: bool;
+}
+
+pub(crate) fn requires_exact_hand() -> bool {
+    EXACT_HAND_ONLY.try_with(|exact| *exact).unwrap_or(false)
 }
 
 /// Runs `fut` with `ctx` bound as the active request-scoped [`RequestAuthContext`].
@@ -338,6 +346,9 @@ pub struct ResumeResponse {
 /// Optional query filter for `GET /v1/hands`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HandListFilter {
+    /// Use cached usage for identity lookups. Normal inventory reads refresh RSS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_usage: Option<bool>,
     #[serde(default)]
     pub state: Option<HandState>,
     #[serde(default)]
@@ -396,7 +407,14 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
 
     fn create_hand(&self, req: CreateHandRequest) -> BoxFuture<'_, SahasraResult<HandSummary>>;
 
+    /// Read the authorized summary for routing and internal operations.
+    /// Do not force an OS resource probe on the authorization path.
     fn get_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>>;
+
+    /// Explicit single-Hand inspection may refresh resource usage.
+    fn get_hand_with_usage(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>> {
+        self.get_hand(hand_id)
+    }
 
     fn delete_hand(&self, hand_id: &HandId) -> BoxFuture<'_, SahasraResult<HandSummary>>;
 
@@ -507,6 +525,78 @@ pub trait ControlPlaneBackend: Send + Sync + fmt::Debug {
     ) -> BoxFuture<'_, SahasraResult<PdfExportResponse>>;
 
     fn act(&self, hand_id: &HandId, req: ActRequest) -> BoxFuture<'_, SahasraResult<ActResponse>>;
+
+    /// The live backend overrides this with one locked operation and journal.
+    /// Simulators may provide the legacy action/diff shape only.
+    fn execute(
+        &self,
+        hand_id: &HandId,
+        req: ExecuteRequest,
+    ) -> BoxFuture<'_, SahasraResult<ExecuteResponse>> {
+        let hand_id = hand_id.clone();
+        Box::pin(async move {
+            req.validate()?;
+            if req.requires_live_execution() {
+                return Err(SahasraError::InvalidConfig(
+                    "guarded execution requires the live backend".into(),
+                ));
+            }
+            let mut act = self
+                .act(
+                    &hand_id,
+                    ActRequest {
+                        actions: req.actions,
+                    },
+                )
+                .await?;
+            let mut execution = ExecutionProgress {
+                completed_steps: act.applied,
+                outcome: ExecutionOutcome::Dispatched,
+                ..ExecutionProgress::default()
+            };
+            let mut snapshot = None;
+            let diff = if req.return_diff {
+                let diff = self
+                    .snapshot(
+                        &hand_id,
+                        SnapshotRequest {
+                            mode: SnapshotMode::Diff,
+                            since_rev: req.expected_rev,
+                            include_text: req.include_text,
+                            include_iframes: req.include_iframes,
+                            ..SnapshotRequest::default()
+                        },
+                    )
+                    .await
+                    .map_err(|source| SahasraError::ExecutionFailed {
+                        source: Box::new(source),
+                        progress: Box::new(execution.clone()),
+                    })?;
+                execution.snapshot_rev = Some(diff.rev);
+                act.snapshot_rev = diff.rev;
+                if req.return_snapshot {
+                    snapshot = Some(diff.clone());
+                }
+                Some(diff.text)
+            } else {
+                None
+            };
+            Ok(ExecuteResponse {
+                act,
+                execution,
+                diff,
+                snapshot,
+            })
+        })
+    }
+
+    fn operation_progress(
+        &self,
+        _hand_id: &HandId,
+        _id: String,
+    ) -> BoxFuture<'_, SahasraResult<ExecutionProgress>> {
+        Box::pin(async { Err(SahasraError::OperationNotFound) })
+    }
 
     fn takeover(
         &self,
@@ -972,6 +1062,7 @@ impl HandRecord {
             name: url.to_owned(),
             value: None,
             focusable: true,
+            states: sahasra_core::AxStates::default(),
         });
     }
 
@@ -987,6 +1078,7 @@ impl HandRecord {
             name: "Last action".to_owned(),
             value: Some(value),
             focusable: false,
+            states: sahasra_core::AxStates::default(),
         });
     }
 
@@ -1139,6 +1231,11 @@ impl HandRecord {
     ) -> SahasraResult<Option<DaemonEvent>> {
         let now = Utc::now();
         match action {
+            ActKind::PointerClick { .. }
+            | ActKind::FillDigits { .. }
+            | ActKind::WaitForValue { .. } => Err(SahasraError::TargetNotActionable(
+                "this action requires a Full Chromium Hand".to_owned(),
+            )),
             ActKind::Drag { .. } => Err(SahasraError::ProtocolError(
                 "drag is not supported by the simulated browser engine".to_owned(),
             )),
@@ -1945,89 +2042,7 @@ impl LocalDaemonBackend {
     ) -> SahasraResult<()> {
         let mut active_url = current_url;
         for action in actions {
-            let policy_action = match action {
-                ActKind::Navigate { url } => {
-                    let trimmed = url.trim().to_owned();
-                    active_url = Some(trimmed.clone());
-                    PolicyAction::Navigate { url: trimmed }
-                }
-                ActKind::Click { .. } => PolicyAction::ExecuteAction {
-                    action_name: "click".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Drag { .. } => PolicyAction::ExecuteAction {
-                    action_name: "drag".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Type { .. } => PolicyAction::ExecuteAction {
-                    action_name: "type".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Fill { .. } => PolicyAction::ExecuteAction {
-                    action_name: "fill".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Clear { .. } => PolicyAction::ExecuteAction {
-                    action_name: "clear".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Check { .. } => PolicyAction::ExecuteAction {
-                    action_name: "check".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Uncheck { .. } => PolicyAction::ExecuteAction {
-                    action_name: "uncheck".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Focus { .. } => PolicyAction::ExecuteAction {
-                    action_name: "focus".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::DoubleClick { .. } => PolicyAction::ExecuteAction {
-                    action_name: "double_click".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Key { .. } => PolicyAction::ExecuteAction {
-                    action_name: "key".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitMs { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_ms".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Eval { .. } => PolicyAction::ExecuteAction {
-                    action_name: "eval".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Hover { .. } => PolicyAction::ExecuteAction {
-                    action_name: "hover".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Select { .. } => PolicyAction::ExecuteAction {
-                    action_name: "select".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Scroll { .. } => PolicyAction::ExecuteAction {
-                    action_name: "scroll".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForText { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_text".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForUrl { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_url".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::WaitForSelector { .. } => PolicyAction::ExecuteAction {
-                    action_name: "wait_for_selector".to_owned(),
-                    url: active_url.clone(),
-                },
-                ActKind::Upload { .. } => PolicyAction::ExecuteAction {
-                    action_name: "upload".to_owned(),
-                    url: active_url.clone(),
-                },
-            };
+            let policy_action = policy_for_action(action, &mut active_url);
             enforce_policy_or_deny(
                 &*self.policy_hook,
                 &req_auth.auth,
@@ -6016,7 +6031,7 @@ fn resolve_hand_id_in_store(store: &DaemonStore, raw_id: &HandId) -> SahasraResu
         return Ok(raw_id.clone());
     }
     let needle = raw_id.as_str().trim();
-    if needle.is_empty() {
+    if needle.is_empty() || requires_exact_hand() {
         return Err(SahasraError::HandNotFound(raw_id.to_string()));
     }
     let mut matches = store
@@ -6044,104 +6059,148 @@ fn require_inspectable_state(state: HandState) -> SahasraResult<()> {
     Ok(())
 }
 
-fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
-    for action in actions {
-        match action {
-            ActKind::Navigate { url } if url.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "navigate action requires a non-empty url".to_owned(),
-                ));
-            }
-            ActKind::WaitMs { ms } if *ms > MAX_WAIT_ACTION_MS => {
-                return Err(SahasraError::InvalidConfig(format!(
-                    "wait_ms duration ({ms} ms) exceeds maximum allowed ({MAX_WAIT_ACTION_MS} ms)"
-                )));
-            }
-            ActKind::Key { key } if key.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "key action requires a non-empty key name".to_owned(),
-                ));
-            }
-            ActKind::Eval { expression } if expression.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "eval action requires a non-empty expression".to_owned(),
-                ));
-            }
-            ActKind::Hover { handle } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "hover action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Drag {
-                handle,
-                target_handle,
-            } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "drag action requires non-empty source and destination handles".to_owned(),
-                ));
-            }
-            ActKind::Fill { handle, .. }
-            | ActKind::Clear { handle }
-            | ActKind::Check { handle }
-            | ActKind::Uncheck { handle }
-            | ActKind::Focus { handle }
-            | ActKind::DoubleClick { handle }
-                if handle.trim().is_empty() =>
-            {
-                return Err(SahasraError::InvalidConfig(
-                    "native form action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Select { handle, .. } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "select action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Select { value, .. } if value.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "select action requires a non-empty value".to_owned(),
-                ));
-            }
-            ActKind::Scroll {
-                handle: Some(handle),
-                ..
-            } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "scroll action handle must not be empty when provided".to_owned(),
-                ));
-            }
-            ActKind::WaitForText { text, .. } if text.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_text action requires non-empty text".to_owned(),
-                ));
-            }
-            ActKind::WaitForUrl { pattern, .. } if pattern.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_url action requires a non-empty pattern".to_owned(),
-                ));
-            }
-            ActKind::WaitForSelector { selector, .. } if selector.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "wait_for_selector action requires a non-empty selector".to_owned(),
-                ));
-            }
-            ActKind::Upload { handle, .. } if handle.trim().is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action requires a non-empty handle".to_owned(),
-                ));
-            }
-            ActKind::Upload { files, .. } if files.is_empty() => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action requires at least one file path".to_owned(),
-                ));
-            }
-            ActKind::Upload { files, .. } if files.iter().any(|path| path.trim().is_empty()) => {
-                return Err(SahasraError::InvalidConfig(
-                    "upload action file paths must not be empty".to_owned(),
-                ));
-            }
-            _ => {}
+/// The simulator and live browser share policy names. Options on a click or
+/// fill cannot grant access to a separately allowlisted action.
+pub(crate) fn policy_for_action(action: &ActKind, active_url: &mut Option<String>) -> PolicyAction {
+    let name = match action {
+        ActKind::Navigate { url } => {
+            let url = url.trim().to_owned();
+            *active_url = Some(url.clone());
+            return PolicyAction::Navigate { url };
         }
+        ActKind::Click { .. } | ActKind::PointerClick { .. } => "click",
+        ActKind::Drag { .. } => "drag",
+        ActKind::Type { .. } => "type",
+        ActKind::Fill { .. } | ActKind::FillDigits { .. } => "fill",
+        ActKind::Clear { .. } => "clear",
+        ActKind::Check { .. } => "check",
+        ActKind::Uncheck { .. } => "uncheck",
+        ActKind::Focus { .. } => "focus",
+        ActKind::DoubleClick { .. } => "double_click",
+        ActKind::Key { .. } => "key",
+        ActKind::WaitMs { .. } => "wait_ms",
+        ActKind::Eval { .. } => "eval",
+        ActKind::Hover { .. } => "hover",
+        ActKind::Select { .. } => "select",
+        ActKind::Scroll { .. } => "scroll",
+        ActKind::WaitForText { .. } | ActKind::WaitForValue { .. } => "wait_for_text",
+        ActKind::WaitForUrl { .. } => "wait_for_url",
+        ActKind::WaitForSelector { .. } => "wait_for_selector",
+        ActKind::Upload { .. } => "upload",
+    };
+    PolicyAction::ExecuteAction {
+        action_name: name.to_owned(),
+        url: active_url.clone(),
+    }
+}
+
+pub(crate) fn validate_act_actions(actions: &[ActKind]) -> SahasraResult<()> {
+    for action in actions {
+        action
+            .validate_options()
+            .map_err(|msg| SahasraError::InvalidConfig(msg.into()))?;
+        validate_act_action(action)?;
+    }
+    Ok(())
+}
+
+fn validate_act_action(action: &ActKind) -> SahasraResult<()> {
+    match action {
+        ActKind::Navigate { url } if url.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "navigate action requires a non-empty url".to_owned(),
+            ));
+        }
+        ActKind::WaitMs { ms } if *ms > MAX_WAIT_ACTION_MS => {
+            return Err(SahasraError::InvalidConfig(format!(
+                "wait_ms duration ({ms} ms) exceeds maximum allowed ({MAX_WAIT_ACTION_MS} ms)"
+            )));
+        }
+        ActKind::Key { key } if key.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "key action requires a non-empty key name".to_owned(),
+            ));
+        }
+        ActKind::Key { key } => sahasra_proto::driver::validate_key_action(key)?,
+        ActKind::Eval { expression } if expression.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "eval action requires a non-empty expression".to_owned(),
+            ));
+        }
+        ActKind::Hover { handle } if handle.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "hover action requires a non-empty handle".to_owned(),
+            ));
+        }
+        ActKind::Drag {
+            handle,
+            target_handle,
+        } if handle.trim().is_empty() || target_handle.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "drag action requires non-empty source and destination handles".to_owned(),
+            ));
+        }
+        ActKind::Fill { handle, .. }
+        | ActKind::Clear { handle }
+        | ActKind::Check { handle }
+        | ActKind::Uncheck { handle }
+        | ActKind::Focus { handle }
+        | ActKind::DoubleClick { handle }
+            if handle.trim().is_empty() =>
+        {
+            return Err(SahasraError::InvalidConfig(
+                "native form action requires a non-empty handle".to_owned(),
+            ));
+        }
+        ActKind::Select { handle, .. } if handle.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "select action requires a non-empty handle".to_owned(),
+            ));
+        }
+        ActKind::Select { value, .. } if value.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "select action requires a non-empty value".to_owned(),
+            ));
+        }
+        ActKind::Scroll {
+            handle: Some(handle),
+            ..
+        } if handle.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "scroll action handle must not be empty when provided".to_owned(),
+            ));
+        }
+        ActKind::WaitForText { text, .. } if text.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "wait_for_text action requires non-empty text".to_owned(),
+            ));
+        }
+        ActKind::WaitForUrl { pattern, .. } if pattern.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "wait_for_url action requires a non-empty pattern".to_owned(),
+            ));
+        }
+        ActKind::WaitForSelector { selector, .. } if selector.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "wait_for_selector action requires a non-empty selector".to_owned(),
+            ));
+        }
+        ActKind::Upload { handle, .. } if handle.trim().is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "upload action requires a non-empty handle".to_owned(),
+            ));
+        }
+        ActKind::Upload { files, .. } if files.is_empty() => {
+            return Err(SahasraError::InvalidConfig(
+                "upload action requires at least one file path".to_owned(),
+            ));
+        }
+        ActKind::Upload { files, .. } if files.iter().any(|path| path.trim().is_empty()) => {
+            return Err(SahasraError::InvalidConfig(
+                "upload action file paths must not be empty".to_owned(),
+            ));
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -6333,6 +6392,7 @@ fn initial_snapshot_nodes(hand_id: &HandId, title: &str) -> Vec<SnapshotNode> {
             name: title.to_owned(),
             value: None,
             focusable: false,
+            states: sahasra_core::AxStates::default(),
         },
         SnapshotNode {
             handle: format!("@{hand_id}:e2"),
@@ -6340,6 +6400,7 @@ fn initial_snapshot_nodes(hand_id: &HandId, title: &str) -> Vec<SnapshotNode> {
             name: "Search".to_owned(),
             value: Some(String::new()),
             focusable: true,
+            states: sahasra_core::AxStates::default(),
         },
         SnapshotNode {
             handle: format!("@{hand_id}:e3"),
@@ -6347,6 +6408,7 @@ fn initial_snapshot_nodes(hand_id: &HandId, title: &str) -> Vec<SnapshotNode> {
             name: "Submit".to_owned(),
             value: None,
             focusable: true,
+            states: sahasra_core::AxStates::default(),
         },
     ]
 }

@@ -31,7 +31,7 @@ use serde_json::Value;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, broadcast};
 use tracing::debug;
 
-use crate::axtree::{RawAxNode, SnapshotEngine, has_compactable_nodes};
+use crate::axtree::{RawAxNode, SnapshotEngine, SnapshotSequence, has_compactable_nodes};
 use crate::cdp::{MAX_DEVTOOLS_LOG_ENTRIES, MAX_IFRAMES_PER_SNAPSHOT, filter_network_entries};
 use crate::driver::{
     BrowserDriver, CookieRecord, DriverCapabilities, KeyInputEvent, NavigationResult,
@@ -110,6 +110,20 @@ impl Default for NativeHttpEcoDriver {
 }
 
 impl NativeHttpEcoDriver {
+    /// Capture the counters before hibernating or migrating this Hand.
+    pub async fn snapshot_sequence(&self, hand: &HandId) -> SnapshotSequence {
+        self.state.lock().await.snapshots.sequence(hand)
+    }
+
+    /// Initialize a fresh replacement driver before exposing it to any callers.
+    pub async fn continue_snapshot_sequence(&self, hand: &HandId, sequence: SnapshotSequence) {
+        self.state
+            .lock()
+            .await
+            .snapshots
+            .continue_sequence(hand, sequence);
+    }
+
     /// Creates a new [`NativeHttpEcoDriver`] with [`NativeHttpEcoConfig::default`].
     pub fn new() -> Self {
         Self::with_config(NativeHttpEcoConfig::default())
@@ -774,15 +788,21 @@ impl NativeHttpEcoDriver {
         eval_results: &mut Vec<Value>,
     ) -> SahasraResult<()> {
         match action {
-            ActKind::Drag { .. } => {
-                return Err(SahasraError::ProtocolError(
-                    "drag is not supported by the native HTTP Eco engine".to_owned(),
+            ActKind::PointerClick { .. }
+            | ActKind::FillDigits { .. }
+            | ActKind::WaitForValue { .. } => {
+                return Err(SahasraError::TargetNotActionable(
+                    "this action requires a Full Chromium Hand".to_owned(),
                 ));
             }
-            ActKind::Focus { .. } | ActKind::DoubleClick { .. } => {
-                return Err(SahasraError::ProtocolError(
-                    "focus and double click require a rendered browser and are unsupported by the native HTTP Eco engine".to_owned(),
-                ));
+            ActKind::Drag { .. } => {
+                return Err(rendered_action_required("drag"));
+            }
+            ActKind::Focus { .. } => {
+                return Err(rendered_action_required("focus"));
+            }
+            ActKind::DoubleClick { .. } => {
+                return Err(rendered_action_required("double click"));
             }
             ActKind::WaitMs { ms } => {
                 self.state.lock().await.ensure_open()?;
@@ -1064,7 +1084,6 @@ impl BrowserDriver for NativeHttpEcoDriver {
         st.local_storage.clear();
         st.session_storage.clear();
         st.focused_dom_id = None;
-        st.recorded_keys.clear();
         st.network_entries.clear();
         st.total_network_captured = 0;
         Ok(())
@@ -1223,7 +1242,6 @@ struct NativeDriverState {
     cookies: CookieJar,
     local_storage: BTreeMap<String, BTreeMap<String, String>>,
     session_storage: BTreeMap<String, BTreeMap<String, String>>,
-    recorded_keys: Vec<String>,
     network_entries: VecDeque<NetworkEntry>,
     total_network_captured: usize,
     next_network_req_seq: u64,
@@ -1253,7 +1271,6 @@ impl NativeDriverState {
             cookies: CookieJar::default(),
             local_storage: BTreeMap::new(),
             session_storage: BTreeMap::new(),
-            recorded_keys: Vec::new(),
             network_entries: VecDeque::new(),
             total_network_captured: 0,
             next_network_req_seq: 0,
@@ -1422,46 +1439,26 @@ impl NativeDriverState {
         text: &str,
         submit: bool,
     ) -> SahasraResult<Option<FormSubmissionPlan>> {
-        let resolved = self
-            .snapshots
-            .resolve_handle_for_hand(hand_id, handle, None)?;
-        let dom_id = resolved.backend_dom_node_id;
-        if let Some(id) = dom_id
-            && let Some(meta) = self.elements.get(&id)
-        {
-            meta.ensure_actionable()?;
-            if meta.readonly || meta.aria_readonly {
-                return Err(form_action_error("type", handle, "target is read-only"));
-            }
-            if meta.select.is_some() {
-                self.apply_select_action(hand_id, handle, text)?;
+        let meta = self.form_action_control(hand_id, handle, "type")?;
+        meta.ensure_value_writable("type", handle)?;
+        if meta.select.is_some() {
+            self.apply_select_action(hand_id, handle, text)?;
+        } else {
+            let value = if meta.tag == "textarea" {
+                normalize_line_breaks(text)
+            } else if let Some(input_type) = meta.single_line_text_input_type() {
+                sanitize_input_value(input_type, meta.constraints.multiple_email, text)
             } else {
-                let new_value = match meta.tag.as_str() {
-                    "textarea" => Some(normalize_line_breaks(text)),
-                    "input"
-                        if !meta.is_button_like()
-                            && !meta.is_checkbox()
-                            && !meta.is_radio()
-                            && !meta.is_file_input() =>
-                    {
-                        Some(sanitize_input_value(
-                            meta.input_type.as_deref().unwrap_or("text"),
-                            meta.constraints.multiple_email,
-                            text,
-                        ))
-                    }
-                    _ => None,
-                };
-                if let Some(value) = new_value {
-                    self.edit_control_value(id, value);
-                }
-            }
-        } else if let Some(node) =
-            self.find_node_mut(dom_id, &resolved.node.role, &resolved.node.name)
-        {
-            node.value = Some(text.to_owned());
+                return Err(form_action_error(
+                    "type",
+                    handle,
+                    "expected a text input, textarea or select",
+                ));
+            };
+            let id = meta.dom_id;
+            self.edit_control_value(id, value);
+            self.focused_dom_id = Some(id);
         }
-        self.focused_dom_id = dom_id;
 
         if submit {
             return self.press_enter();
@@ -1478,14 +1475,14 @@ impl NativeDriverState {
             ActKind::Hover { handle } => {
                 self.snapshots
                     .resolve_handle_for_hand(hand_id, handle, None)?;
-                Ok(())
+                Err(rendered_action_required("hover"))
             }
             ActKind::Select { handle, value } => self.apply_select_action(hand_id, handle, value),
             ActKind::Scroll { handle, .. } => {
                 if let Some(h) = handle {
                     self.snapshots.resolve_handle_for_hand(hand_id, h, None)?;
                 }
-                Ok(())
+                Err(rendered_action_required("scroll"))
             }
             ActKind::WaitForText { text, absent, .. } => self.check_wait_for_text(text, *absent),
             ActKind::WaitForUrl { pattern, .. } => {
@@ -1535,20 +1532,13 @@ impl NativeDriverState {
         text: &str,
     ) -> SahasraResult<()> {
         let meta = self.form_action_control(hand_id, handle, action)?;
-        let input_type = meta.input_type.as_deref().unwrap_or_default();
+        let input_type = meta.single_line_text_input_type();
         let fail = |reason| form_action_error(action, handle, reason);
-        let single_line = meta.tag == "input"
-            && matches!(
-                input_type,
-                "text" | "search" | "tel" | "url" | "password" | "email" | "number"
-            );
-        if !single_line && meta.tag != "textarea" {
+        if input_type.is_none() && meta.tag != "textarea" {
             return Err(fail("expected a text input or textarea"));
         }
-        if meta.readonly || meta.aria_readonly {
-            return Err(fail("target is read-only"));
-        }
-        let value = if single_line {
+        meta.ensure_value_writable(action, handle)?;
+        let value = if let Some(input_type) = input_type {
             if text.contains(['\n', '\r']) {
                 return Err(fail("single-line text inputs cannot contain line breaks"));
             }
@@ -1619,13 +1609,15 @@ impl NativeDriverState {
             .and_then(|id| self.elements.get(&id))
             .and_then(|meta| Some((meta, meta.file_input.as_ref()?)));
         let Some((meta, input)) = target else {
-            return Err(SahasraError::ProtocolError(format!(
-                "upload on handle `{handle}` failed: target element is not an <input type=\"file\"> control"
-            )));
+            return Err(form_action_error(
+                "upload",
+                handle,
+                "target element is not an <input type=\"file\"> control",
+            ));
         };
         meta.ensure_actionable()?;
         if input.directory {
-            return Err(SahasraError::ProtocolError(
+            return Err(SahasraError::InvalidConfig(
                 "directory upload is unsupported in Native HTTP Eco".to_owned(),
             ));
         }
@@ -1665,28 +1657,22 @@ impl NativeDriverState {
         handle: &str,
         value: &str,
     ) -> SahasraResult<()> {
-        let resolved = self
-            .snapshots
-            .resolve_handle_for_hand(hand_id, handle, None)?;
-        let Some(meta) = resolved
-            .backend_dom_node_id
-            .and_then(|id| self.elements.get(&id))
-        else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: target element is not a <select> control"
-            )));
-        };
+        let meta = self.form_action_control(hand_id, handle, "select")?;
         let Some(select) = &meta.select else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: target element is not a <select> control"
-            )));
+            return Err(form_action_error(
+                "select",
+                handle,
+                "target element is not a <select> control",
+            ));
         };
-        meta.ensure_actionable()?;
+        meta.ensure_value_writable("select", handle)?;
         let id = meta.dom_id;
         let Some(option) = find_select_option(&select.options, value) else {
-            return Err(SahasraError::ProtocolError(format!(
-                "select on handle `{handle}` failed: no enabled <option> matched {value:?}"
-            )));
+            return Err(form_action_error(
+                "select",
+                handle,
+                &format!("no enabled <option> matched {value:?}"),
+            ));
         };
         self.choose_option(id, option, false);
         self.focused_dom_id = Some(id);
@@ -1846,6 +1832,9 @@ impl NativeDriverState {
 
         if let Some(m) = dom_id.and_then(|id| self.elements.get(&id)) {
             m.ensure_actionable()?;
+            if let Some(parent) = m.parent_select_dom_id.and_then(|id| self.elements.get(&id)) {
+                parent.ensure_value_writable("click", handle)?;
+            }
             self.focused_dom_id = dom_id;
             if let Some(ref href) = m.href {
                 let href = href.clone();
@@ -2175,11 +2164,12 @@ impl NativeDriverState {
     }
 
     fn apply_key_action(&mut self, key: &str) -> SahasraResult<Option<FormSubmissionPlan>> {
-        self.recorded_keys.push(key.to_owned());
-        if key == "Enter" {
+        if key.eq_ignore_ascii_case("Enter") || key.eq_ignore_ascii_case("Return") {
             self.press_enter()
         } else {
-            Ok(None)
+            Err(SahasraError::InvalidConfig(
+                "Native HTTP Eco only supports Enter for form actions. Use Full Chromium for other keys".to_owned(),
+            ))
         }
     }
 
@@ -2347,13 +2337,19 @@ impl NativeDriverState {
 }
 
 fn unsupported_js_eval_error(expression: &str) -> SahasraError {
-    SahasraError::ProtocolError(format!(
+    SahasraError::InvalidConfig(format!(
         "NativeHttpEcoDriver (built-in Eco HTTP mode) has no JavaScript runtime and cannot evaluate `{expression}`; only basic document/location/cookie/storage expressions are supported — use `--engine full` or connect an external Eco CDP engine (Obscura, Moli, or Lightpanda) for arbitrary JavaScript evaluation"
     ))
 }
 
+fn rendered_action_required(action: &str) -> SahasraError {
+    SahasraError::InvalidConfig(format!(
+        "{action} is unsupported in Native HTTP Eco because it requires a rendered page. Use Full Chromium"
+    ))
+}
+
 fn form_action_error(action: &str, handle: &str, reason: &str) -> SahasraError {
-    SahasraError::ProtocolError(format!("{action} on handle `{handle}` failed: {reason}"))
+    SahasraError::TargetNotActionable(format!("{action} on handle `{handle}` failed: {reason}"))
 }
 
 fn find_select_option(options: &[SelectOption], input: &str) -> Option<usize> {
@@ -3782,8 +3778,21 @@ impl InteractiveElementMeta {
         Ok(())
     }
 
-    fn is_file_input(&self) -> bool {
-        self.file_input.is_some()
+    fn ensure_value_writable(&self, action: &str, handle: &str) -> SahasraResult<()> {
+        if self.readonly || self.aria_readonly {
+            return Err(form_action_error(action, handle, "target is read-only"));
+        }
+        Ok(())
+    }
+
+    fn single_line_text_input_type(&self) -> Option<&str> {
+        self.input_type.as_deref().filter(|kind| {
+            self.tag == "input"
+                && matches!(
+                    *kind,
+                    "text" | "search" | "tel" | "url" | "password" | "email" | "number"
+                )
+        })
     }
 
     fn is_checkbox(&self) -> bool {
@@ -4165,7 +4174,7 @@ fn parse_html_document_core(html: &str, next_dom_id: &mut i64) -> ParsedDocument
         }
     }
 
-    hide_unnamed_static_prose_tables(&dom_nodes, &dom_to_ax_idx, &mut ax_nodes);
+    classify_unnamed_static_tables(&dom_nodes, &dom_to_ax_idx, &mut ax_nodes);
 
     ParsedDocument {
         title,
@@ -4448,7 +4457,7 @@ fn check_static_selector(
                 })
             });
             if !supported {
-                return Err(SahasraError::ProtocolError(
+                return Err(SahasraError::InvalidConfig(
                     "Native HTTP detached waits only support tag, ID and class selectors with descendant and child combinators".to_owned(),
                 ));
             }
@@ -4457,7 +4466,7 @@ fn check_static_selector(
             }
         }
         SelectorState::Visible | SelectorState::Hidden => {
-            return Err(SahasraError::ProtocolError(
+            return Err(SahasraError::InvalidConfig(
                 "Visible and hidden selector waits require a rendering engine. Use Full Chromium"
                     .to_owned(),
             ));
@@ -4625,7 +4634,7 @@ fn dom_node_matches_compound(node: &DomNode, compound: &str) -> bool {
     matched_any
 }
 
-fn hide_unnamed_static_prose_tables(
+fn classify_unnamed_static_tables(
     dom_nodes: &[DomNode],
     dom_to_ax_idx: &HashMap<usize, usize>,
     ax_nodes: &mut [RawAxNode],
@@ -4653,11 +4662,24 @@ fn hide_unnamed_static_prose_tables(
         }
         let mut descendant_ax_indices = Vec::new();
         let mut has_interactive = false;
+        let mut rows = HashSet::new();
+        let mut cells = 0;
+        let mut prose_cells = 0;
 
         while let Some(cur_dom) = stack.pop() {
             if let Some(&cur_ax_idx) = dom_to_ax_idx.get(&cur_dom) {
                 descendant_ax_indices.push(cur_ax_idx);
                 let cur_ax = &ax_nodes[cur_ax_idx];
+                if !cur_ax.hidden
+                    && !cur_ax.ignored
+                    && matches!(cur_ax.role.as_str(), "cell" | "gridcell")
+                {
+                    cells += 1;
+                    rows.insert(cur_ax.table.row);
+                    if cur_ax.name.split_whitespace().nth(4).is_some() {
+                        prose_cells += 1;
+                    }
+                }
                 if !cur_ax.hidden
                     && !cur_ax.ignored
                     && (is_interactive_ax_role(&cur_ax.role) || cur_ax.focusable)
@@ -4673,15 +4695,20 @@ fn hide_unnamed_static_prose_tables(
             }
         }
 
-        if !has_interactive {
+        // Preserve unlabelled data grids by default. Wordy static reference
+        // tables belong to the optional prose projection; unlike hidden nodes,
+        // each original cell can still be recovered with include_text.
+        if !has_interactive && (rows.len() < 2 || (prose_cells >= 2 && prose_cells * 4 >= cells)) {
             for cur_ax_idx in descendant_ax_indices {
                 let cur_ax = &mut ax_nodes[cur_ax_idx];
-                if !cur_ax.focusable
+                if !cur_ax.hidden
+                    && !cur_ax.focusable
                     && matches!(
                         cur_ax.role.as_str(),
                         "cell" | "columnheader" | "rowheader" | "row" | "rowgroup"
                     )
                 {
+                    cur_ax.table.prose = true;
                     cur_ax.hidden = true;
                 }
             }
@@ -5276,8 +5303,12 @@ fn extract_ax_for_dom_node(
     let (role, default_focusable) =
         determine_role_and_focusable(node, explicit_role.as_deref(), tabindex)?;
 
-    // Skip decorative <td> cells that only wrap interactive controls with no own text
-    if node.tag == "td"
+    // A sortable header can be a pure button wrapper too. Keep any
+    // independent label, sort state, keyboard focus or data.
+    if matches!(node.tag.as_str(), "td" | "th")
+        && tabindex.is_none()
+        && !node.has_attr("aria-sort")
+        && !node.has_attr("aria-labelledby")
         && explicit_role.is_none()
         && node.attr("aria-label").is_none_or(|v| v.trim().is_empty())
         && !td_has_non_interactive_text(nodes, idx)
@@ -5306,6 +5337,13 @@ fn extract_ax_for_dom_node(
         role,
         name,
         value: meta.and_then(|meta| meta.value.clone()),
+        states: crate::axtree::AxStates::default(),
+        table: crate::axtree::TableLayout {
+            row: node
+                .parent
+                .filter(|&parent| node.tag == "td" && nodes[parent].tag == "tr"),
+            prose: false,
+        },
         focusable,
         hidden,
         ignored: false,
@@ -6784,6 +6822,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_table_ranges_preserve_repeated_data_and_original_handles() {
+        let driver = NativeHttpEcoDriver::new();
+        let hand = HandId::new("h1");
+        let html = r"<table>
+          <tr><td>Alpha</td><td>Pending</td><td>7</td><td>7</td></tr>
+          <tr><td>Beta</td><td>Pending</td><td>7</td><td>7</td></tr>
+          </table>
+          <table><tr><td>Single entry</td><td hidden>Secret</td></tr></table>";
+        driver
+            .navigate(&format!("data:text/html,{html}"))
+            .await
+            .unwrap();
+        let snap = driver
+            .snapshot(&hand, &SnapshotRequest::default())
+            .await
+            .unwrap();
+        let rows = snap
+            .text
+            .lines()
+            .filter(|s| s.starts_with("@h1:"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows,
+            [
+                r#"@h1:e1..e4 cell "Alpha" "Pending" "7" "7""#,
+                r#"@h1:e5..e8 cell "Beta" "Pending" "7" "7""#
+            ]
+        );
+        assert_eq!(snap.nodes.len(), 8);
+        assert_eq!(snap.nodes[1].name, snap.nodes[5].name);
+        assert_ne!(snap.nodes[1].handle, snap.nodes[5].handle);
+        let detail = driver
+            .snapshot(
+                &hand,
+                &SnapshotRequest {
+                    include_text: true,
+                    ..SnapshotRequest::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(detail.nodes.iter().any(|n| n.name == "Single entry"));
+        assert!(!detail.nodes.iter().any(|n| n.name == "Secret"));
+    }
+
+    #[tokio::test]
     async fn html_parser_prunes_static_prose_tables_collapsed_options_and_closed_dialogs() {
         let html = r#"<title>Compaction Parity</title>
             <table class="prose">
@@ -7003,8 +7087,8 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(err, SahasraError::ProtocolError(_)),
-                "expected ProtocolError for `{unsupported}`, got {err:?}"
+                matches!(err, SahasraError::InvalidConfig(_)),
+                "expected InvalidConfig for `{unsupported}`, got {err:?}"
             );
             let msg = err.to_string();
             assert!(

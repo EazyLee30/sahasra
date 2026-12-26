@@ -7066,6 +7066,7 @@ export class DaemonControlClient {
     const capture = async () => {
       try {
         const shot = await this.captureScreenshot(handId, { format: 'jpeg', quality });
+        if (shot.hand_id !== handId) throw new Error('Unexpected screenshot Hand');
         if (active) onFrame({
           hand_id: handId,
           seq: ++sequence,
@@ -7102,10 +7103,13 @@ export class DaemonControlClient {
       void capture();
     };
 
-    if (this._connectionMode === 'live-http' && typeof WebSocket !== 'undefined') {
+    // Use the HTTP authorization header for protected previews. Opening a grid
+    // should never duplicate a bearer token across several WebSocket URLs.
+    const trimmedToken = this.config.bearerToken.trim();
+    const protectedPreview = profile === 'grid' && trimmedToken !== '';
+    if (!protectedPreview && this._connectionMode === 'live-http' && typeof WebSocket !== 'undefined') {
       const base = this.config.baseUrl.replace(/\/+$/, '');
       const wsBase = base.replace(/^https:/i, 'wss:').replace(/^http:/i, 'ws:');
-      const trimmedToken = this.config.bearerToken.trim();
       const tokenParam = trimmedToken ? `&token=${encodeURIComponent(trimmedToken)}` : '';
       const wsUrl = `${wsBase}/v1/hands/${encodeURIComponent(handId)}/stream?fps=${targetFps}&quality=${quality}&max_width=${maxWidth}&max_height=${maxHeight}${tokenParam}`;
 
@@ -7118,7 +7122,10 @@ export class DaemonControlClient {
       if (socket) {
         let wsFrameSeq = 0;
         const trackFps = createRollingFpsTracker(1500, 15);
-        timer = globalThis.setTimeout(startPolling, 2000);
+        // A grid opens several streams in parallel. Give its first frame time
+        // to arrive and recover from a silent socket before the preview expires.
+        const gridGraceMs = 5000;
+        timer = globalThis.setTimeout(startPolling, profile === 'grid' ? gridGraceMs : 2000);
         socket.onmessage = (msgEvent: MessageEvent) => {
           if (!active || typeof msgEvent.data !== 'string') {
             return;
@@ -7142,6 +7149,7 @@ export class DaemonControlClient {
           }
 
           globalThis.clearTimeout(timer);
+          if (profile === 'grid') timer = globalThis.setTimeout(startPolling, gridGraceMs);
           onFrame(frame);
         };
 

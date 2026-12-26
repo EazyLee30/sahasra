@@ -1,4 +1,11 @@
-import type { ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
+import {
+  GRID_PREVIEW_LIMIT,
+  GridPreview,
+  previewSlots,
+  useVisibleWindow,
+  type PreviewSubscription,
+} from './GridPreview';
 import type {
   CursorColorToken,
   Edition,
@@ -12,6 +19,8 @@ export type HandFilter = 'all' | 'takeover' | 'running' | 'hibernated';
 
 export interface SwarmGridProps {
   demo: boolean;
+  subscribePreview?: PreviewSubscription;
+  previewsPaused?: boolean;
   hands: HandSummary[];
   visibleHands: HandSummary[];
   gridLayout: GridLayout;
@@ -136,6 +145,8 @@ function VirtualCursor({
 
 export function SwarmGrid({
   demo,
+  subscribePreview,
+  previewsPaused = false,
   hands,
   visibleHands,
   gridLayout,
@@ -164,6 +175,10 @@ export function SwarmGrid({
   onToggleMultiCursor,
   onOpenCommercialDrawer,
 }: SwarmGridProps) {
+  const [previewsEnabled, setPreviewsEnabled] = useState(false);
+  const windowVisible = useVisibleWindow();
+  const slots = previewSlots(visibleHands);
+  const showPreviews = !demo && previewsEnabled && windowVisible && !previewsPaused;
   const takeoverTotal = hands.filter(
     (h) => h.state === 'Paused' && (h.pause_reason === 'Takeover' || h.pause_reason === 'Approval')
   ).length;
@@ -216,6 +231,18 @@ export function SwarmGrid({
         </div>
 
         <div className="toolbar-right">
+          {!demo && subscribePreview && (
+            <button
+              type="button"
+              className={`btn${previewsEnabled ? ' btn--jade' : ''}`}
+              aria-pressed={previewsEnabled}
+              disabled={!previewsEnabled && slots.size === 0}
+              onClick={() => setPreviewsEnabled(on => !on)}
+              title={`Show up to ${GRID_PREVIEW_LIMIT} running Chromium sessions on this page`}
+            >
+              Live previews{previewsEnabled ? (showPreviews ? ` · ${slots.size}` : ' · Paused') : ''}
+            </button>
+          )}
           <button type="button" className="btn btn--jade" disabled={busyHandId !== null} onClick={onNewHand}>
             + New Hand
           </button>
@@ -379,7 +406,13 @@ export function SwarmGrid({
                 </div>
 
                 <div className="hand-viewport">
-                  {!demo ? (
+                  {showPreviews && subscribePreview && slots.get(hand.hand_id) === index ? (
+                    <GridPreview
+                      key={JSON.stringify([hand.uuid, hand.enclave, hand.chromium_pid, hand.url])}
+                      hand={hand}
+                      subscribe={subscribePreview}
+                    />
+                  ) : !demo ? (
                     <div className="hand-live-summary">
                       <strong>{hand.title}</strong>
                       <span>{hand.state}{hand.chromium_pid ? ` · PID ${hand.chromium_pid}` : ''}</span>

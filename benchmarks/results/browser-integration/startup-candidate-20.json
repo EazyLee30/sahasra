@@ -1,0 +1,98 @@
+{
+  "schemaVersion": 1,
+  "mode": "live-daemon",
+  "disclaimer": "IRON RULE NOTICE (docs/04-project-plan-and-roadmap.md §4.1): Measurements in live-daemon mode were collected against a live sahasrad control plane on the exact hardware, OS, and git commit recorded in this report. Results apply strictly to that recorded configuration and must be reproduced on Reference Machines before external publication.",
+  "gitSha": "477f2a8b59d2",
+  "measuredAt": "2026-12-16T14:53:45.017Z",
+  "environment": {
+    "os": "darwin 27.0.0",
+    "arch": "arm64",
+    "bunVersion": "1.3.11",
+    "cpuCount": 10,
+    "totalMemoryMb": 24576
+  },
+  "summary": {
+    "total": 1,
+    "passed": 0,
+    "warned": 0,
+    "failed": 1,
+    "skipped": 0,
+    "overallStatus": "FAIL"
+  },
+  "gates": [
+    {
+      "gateId": "BG-01",
+      "name": "Cold Start Latency",
+      "primaryMilestone": "v0.4.0-rc",
+      "status": "FAIL",
+      "checks": [
+        {
+          "metric": "chromium_cdp_ready_p95_ms",
+          "label": "Chromium CDP Ready (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 1500,
+          "warnTarget": 1200,
+          "measured": 1606.46,
+          "status": "FAIL",
+          "message": "FAIL: measured 1606.46 ms, required <= 1500 ms."
+        },
+        {
+          "metric": "eco_speedup_ratio",
+          "label": "Eco Engine Speedup Ratio",
+          "unit": "x",
+          "comparator": "gte",
+          "target": 3,
+          "warnTarget": 3.5,
+          "measured": 257.86,
+          "status": "PASS",
+          "message": "PASS: measured 257.86 x meets target (>= 3 x)."
+        },
+        {
+          "metric": "first_snapshot_p95_ms",
+          "label": "First Compact Snapshot (P95)",
+          "unit": "ms",
+          "comparator": "lte",
+          "target": 2500,
+          "warnTarget": 2000,
+          "measured": 1731.52,
+          "status": "PASS",
+          "message": "PASS: measured 1731.52 ms meets target (<= 2500 ms)."
+        }
+      ],
+      "metrics": {
+        "chromium_cdp_ready_p95_ms": {
+          "metric": "chromium_cdp_ready_p95_ms",
+          "value": 1606.46,
+          "unit": "ms",
+          "samples": 20,
+          "p50": 1088.02,
+          "p95": 1606.46,
+          "p99": 1730.37,
+          "note": "Live POST /v1/hands cold Chromium spawn + CDP page-target ready latency"
+        },
+        "first_snapshot_p95_ms": {
+          "metric": "first_snapshot_p95_ms",
+          "value": 1731.52,
+          "unit": "ms",
+          "samples": 20,
+          "p50": 1243.31,
+          "p95": 1731.52,
+          "p99": 2104.91,
+          "note": "Live createHand + navigate(/docs) + first full AXTree snapshot latency"
+        },
+        "eco_speedup_ratio": {
+          "metric": "eco_speedup_ratio",
+          "value": 257.86,
+          "unit": "x",
+          "samples": 20,
+          "note": "Full P50 1088.02 ms vs Eco P50 4.22 ms across 20 live cold spawns"
+        }
+      },
+      "notes": [
+        "Connected to live sahasrad v1.3.4 (edition=community, active_hands=0)."
+      ],
+      "durationMs": 35748.82
+    }
+  ]
+}

@@ -3,6 +3,7 @@ import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { FIXTURE_PAGES, type FixturePage } from './fixtures/pages.ts';
 import { startFixtureServer, type FixtureServerHandle } from './fixtures/server.ts';
+import { GRID6_TARGET_HANDS, observeGridStreams } from './gates/bg05.ts';
 import { runHarnessBg08, runLiveBg08 } from './gates/bg08.ts';
 import {
   ALL_GATE_IDS,
@@ -91,9 +92,6 @@ export interface RunnerOptions {
 
 const DEFAULT_WARMUP_ROUNDS = 1;
 const DEFAULT_SAMPLE_ROUNDS = 5;
-const GRID6_TARGET_HANDS = 6;
-const GRID6_SCREENCAST_FPS_TARGET = 2;
-const GRID6_SCREENCAST_QUALITY = 50;
 const DEFAULT_GRID6_STREAM_WINDOW_MS = 4500;
 const DEFAULT_GRID6_SAMPLE_INTERVAL_MS = 500;
 
@@ -854,7 +852,7 @@ async function runHarnessBg05(
   const rawPipelineFps = burstFrames / burstElapsedSec;
   const focusMeasuredFps = round2(Math.min(60, rawPipelineFps));
 
-  // Estimate 6-tile thumbnail decode CPU% normalized over available cores across a timed window.
+  // Process CPU for the loopback JSON workload only. No renderer participates.
   const env = collectEnvironment();
   const cpuBefore = process.cpuUsage();
   const wallStart = performance.now();
@@ -867,7 +865,7 @@ async function runHarnessBg05(
       throw new Error('Unexpected empty synthetic grid payload');
     }
   }
-  // Anchor against a 25ms frame budget (4 FPS thumbnail cadence = 250ms per tick; use 40ms window).
+  // Keep the legacy harness's 40ms floor for comparison with older loopback runs.
   const wallElapsedUs = Math.max((performance.now() - wallStart) * 1000, 40_000);
   const cpuAfter = process.cpuUsage(cpuBefore);
   const cpuTotalUs = cpuAfter.user + cpuAfter.system;
@@ -893,19 +891,20 @@ async function runHarnessBg05(
       inputRtt.summary,
       'Local loopback key/pointer event dispatch + echo roundtrip',
     ),
-    grid6_desk_cpu_pct: {
-      metric: 'grid6_desk_cpu_pct',
+    synthetic_grid6_loopback_cpu_pct: {
+      metric: 'synthetic_grid6_loopback_cpu_pct',
       value: grid6CpuPct,
       unit: '%',
-      samples: 6,
-      note: `Normalized across ${env.cpuCount} CPU cores for 6-tile loopback decode pass`,
+      samples: 1,
+      note: `Six loopback requests normalized across ${env.cpuCount} cores with a 40ms wall-time floor`,
     },
   };
 
   return evaluateGate('BG-05', metrics, {
     durationMs: round2(performance.now() - startedAt),
     notes: [
-      'Synthetic harness: measures local loopback pause/resume/frame-ack transport and CPU overhead (not real CDP Page.startScreencast + Tauri WebView rendering).',
+      'Synthetic harness measures loopback transport. No native Desk window participated.',
+      `grid6_desk_cpu_pct left SKIP. Loopback process CPU diagnostic ${grid6CpuPct}%.`,
     ],
   });
 }
@@ -2435,133 +2434,17 @@ async function runDaemonGates(
                 }
               }
 
-              if (gridHands.length === 0) {
-                notes.push(
-                  `grid6_desk_cpu_pct left SKIP: 0/${GRID6_TARGET_HANDS} concurrent hands spawned${gridCapReason !== null ? ` (${gridCapReason})` : ''}.`,
-                );
-              } else {
-                const streamAbort = new AbortController();
-                const samplerAbort = new AbortController();
-                const gridStreamState = {
-                  totalFrames: 0,
-                  streamsWithFrames: 0,
-                  streamErrors: 0,
-                  firstError: null as string | null,
-                  remainingStreams: gridHands.length,
-                };
-
-                const streamTasks = gridHands.map(async (gridHand) => {
-                  let handFrames = 0;
-                  try {
-                    const stream = client.subscribeScreencast(gridHand.hand_id, {
-                      fps: GRID6_SCREENCAST_FPS_TARGET,
-                      quality: GRID6_SCREENCAST_QUALITY,
-                      signal: streamAbort.signal,
-                    });
-                    for await (const frame of stream) {
-                      if (frame.seq >= 0) {
-                        handFrames += 1;
-                        gridStreamState.totalFrames += 1;
-                      }
-                      if (streamAbort.signal.aborted) {
-                        break;
-                      }
-                    }
-                  } catch (streamErr) {
-                    if (!streamAbort.signal.aborted) {
-                      gridStreamState.streamErrors += 1;
-                      if (gridStreamState.firstError === null) {
-                        gridStreamState.firstError = errorMessage(streamErr);
-                      }
-                    }
-                  } finally {
-                    if (handFrames > 0) {
-                      gridStreamState.streamsWithFrames += 1;
-                    }
-                    gridStreamState.remainingStreams -= 1;
-                    if (gridStreamState.remainingStreams <= 0 && !streamAbort.signal.aborted) {
-                      samplerAbort.abort();
-                    }
-                  }
-                });
-
-                const cpuWindow = await sampleDualProcessCpuWindow({
-                  daemonPid,
-                  deskPid,
+              const observation = await observeGridStreams(
+                client, gridHands.map(hand => hand.hand_id), gridCapReason,
+                {
+                  daemonPid, deskPid,
                   windowMs: grid6WindowMs,
                   intervalMs: grid6IntervalMs,
-                  signal: samplerAbort.signal,
                   commandRunner: options.processCommandRunner,
-                });
-
-                streamAbort.abort();
-                await Promise.allSettled(streamTasks);
-
-                const hasDaemonSamples =
-                  gridStreamState.totalFrames > 0 &&
-                  cpuWindow.daemon !== null &&
-                  cpuWindow.daemon.samples.length > 0;
-                const daemonSummaryText =
-                  hasDaemonSamples && cpuWindow.daemon !== null
-                    ? `sahasrad (pid=${cpuWindow.daemon.pid}) mean CPU=${round2(cpuWindow.daemon.meanPct)}% (p95=${round2(cpuWindow.daemon.summary.p95)}%, ${cpuWindow.daemon.samples.length} samples)`
-                    : daemonPid !== null
-                      ? `sahasrad (pid=${daemonPid}) yielded 0 ps CPU samples`
-                      : 'sahasrad PID unavailable for ps CPU sampling';
-
-                if (hasDaemonSamples && cpuWindow.daemon !== null) {
-                  metrics['grid6_daemon_stream_cpu_pct'] = {
-                    metric: 'grid6_daemon_stream_cpu_pct',
-                    value: round2(cpuWindow.daemon.meanPct),
-                    unit: '%',
-                    samples: cpuWindow.daemon.samples.length,
-                    p50: round2(cpuWindow.daemon.summary.p50),
-                    p95: round2(cpuWindow.daemon.summary.p95),
-                    note: `Live sahasrad (pid=${cpuWindow.daemon.pid}) CPU% across ${gridStreamState.streamsWithFrames}/${gridHands.length} active WS streams (${gridHands.length}/${GRID6_TARGET_HANDS} hands spawned, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms at fps=${GRID6_SCREENCAST_FPS_TARGET}, quality=${GRID6_SCREENCAST_QUALITY})`,
-                  };
-                }
-
-                if (
-                  gridHands.length === GRID6_TARGET_HANDS &&
-                  gridStreamState.totalFrames > 0 &&
-                  cpuWindow.desk !== null &&
-                  cpuWindow.desk.samples.length > 0
-                ) {
-                  metrics['grid6_desk_cpu_pct'] = {
-                    metric: 'grid6_desk_cpu_pct',
-                    value: round2(cpuWindow.desk.meanPct),
-                    unit: '%',
-                    samples: cpuWindow.desk.samples.length,
-                    p50: round2(cpuWindow.desk.summary.p50),
-                    p95: round2(cpuWindow.desk.summary.p95),
-                    note: `Live sahasra-desk (pid=${cpuWindow.desk.pid}) CPU% across ${gridHands.length}/${GRID6_TARGET_HANDS} WS streams (${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms at fps=${GRID6_SCREENCAST_FPS_TARGET}, quality=${GRID6_SCREENCAST_QUALITY})`,
-                  };
-                  notes.push(
-                    `6-hand Grid probe (${gridHands.length}/${GRID6_TARGET_HANDS} hands, ${gridStreamState.streamsWithFrames} active streams, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms): sahasra-desk (pid=${cpuWindow.desk.pid}) mean CPU=${round2(cpuWindow.desk.meanPct)}% (${cpuWindow.desk.samples.length} samples); ${daemonSummaryText}.`,
-                  );
-                } else {
-                  let skipReason: string;
-                  if (gridCapReason !== null) {
-                    skipReason = `concurrent 6-hand spawn was capped at ${gridHands.length}/${GRID6_TARGET_HANDS} hands (${gridCapReason})`;
-                  } else if (gridHands.length < GRID6_TARGET_HANDS) {
-                    skipReason = `only ${gridHands.length}/${GRID6_TARGET_HANDS} concurrent hands spawned`;
-                  } else if (gridStreamState.totalFrames === 0) {
-                    const errorSuffix =
-                      gridStreamState.firstError !== null
-                        ? ` (${gridStreamState.streamErrors} stream errors: ${gridStreamState.firstError})`
-                        : '';
-                    skipReason = `live WS /v1/hands/{id}/stream yielded 0 frames across ${gridHands.length} concurrent hands${errorSuffix}`;
-                  } else if (deskPid === null) {
-                    skipReason =
-                      'live sahasra-desk GUI process was not running alongside headless sahasrad (never fabricated per §4.1 Iron Rule)';
-                  } else {
-                    skipReason = `detected sahasra-desk (pid=${deskPid}) yielded 0 ps CPU samples`;
-                  }
-
-                  notes.push(
-                    `grid6_desk_cpu_pct left SKIP: ${skipReason}. Concurrent probe (${gridHands.length}/${GRID6_TARGET_HANDS} hands, ${gridStreamState.streamsWithFrames} streams with frames, ${gridStreamState.totalFrames} frames in ${round2(cpuWindow.elapsedMs)} ms): ${daemonSummaryText}.`,
-                  );
-                }
-              }
+                },
+              );
+              Object.assign(metrics, observation.metrics);
+              notes.push(observation.note);
             } finally {
               await Promise.allSettled(
                 gridHands.map((gridHand) => deleteTrackedHand(gridHand.hand_id)),

@@ -384,6 +384,14 @@ const CONTROL_KEY_MASK: u8 = 2;
 pub(crate) const META_KEY_MASK: u8 = 4;
 const SHIFT_KEY_MASK: u8 = 8;
 
+/// Preflight a key chord without sending any events. Keep page input out of
+/// the validation diagnostic exposed by the control plane.
+pub fn validate_key_action(input: &str) -> SahasraResult<()> {
+    parse_key_action(input)
+        .map(|_| ())
+        .map_err(|_| SahasraError::InvalidConfig("invalid keyboard shortcut".into()))
+}
+
 /// Expands a validated key action into a balanced sequence of keyboard events.
 pub(crate) fn parse_key_action(input: &str) -> SahasraResult<Vec<KeyInputEvent>> {
     let invalid = |reason: &str| {

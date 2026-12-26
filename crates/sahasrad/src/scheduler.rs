@@ -3350,6 +3350,7 @@ mod tests {
             name: "立即购买".to_owned(),
             value: None,
             focusable: true,
+            states: sahasra_core::AxStates::default(),
         };
         let snap = sample_snapshot("限量发售", "库存充足 立即购买", vec![buy_node]);
 

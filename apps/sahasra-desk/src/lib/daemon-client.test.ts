@@ -1742,6 +1742,33 @@ describe('DaemonControlClient — v0.2 subscribeScreencast', () => {
     expect(frames.length).toBe(countAtUnsub);
   });
 
+  test('protected grid previews use authorized screenshots and reject another Hand', async () => {
+    MockScreencastWebSocket.instances = [];
+    globalThis.WebSocket = MockScreencastWebSocket as unknown as typeof WebSocket;
+    const { client } = await connectClientToMockHttp(() =>
+      makeJsonResponse({ ok: false, data: null, error: { message: 'Not found' } }, 404)
+    );
+    const calls: { url: string; auth: string | null }[] = [];
+    let id = 'h3';
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), auth: new Headers(init?.headers).get('Authorization') });
+      return makeJsonResponse({ ok: true, data: { hand_id: id, data_b64: 'YWJj', format: 'jpeg' } });
+    }) as unknown as typeof fetch;
+
+    const next = () => new Promise<ScreencastWireFrameDto | string>(resolve => {
+      const stop = client.subscribeScreencast('h3', { profile: 'grid' },
+        frame => { stop(); resolve(frame); },
+        message => { stop(); resolve(message); });
+    });
+    expect(await next()).toMatchObject({ hand_id: 'h3', source: 'screenshot', data_base64: 'YWJj' });
+    id = 'h4';
+    expect(await next()).toBe('Unexpected screenshot Hand');
+    expect(MockScreencastWebSocket.instances).toHaveLength(0);
+    expect(calls).toEqual(Array(2).fill({
+      url: 'http://127.0.0.1:47821/v1/hands/h3/screenshot', auth: 'Bearer tok',
+    }));
+  });
+
   test('live-http opens /v1/hands/:id/stream WebSocket with canonical query params, parses ScreencastWireFrame and closes cleanly', async () => {
     MockScreencastWebSocket.instances = [];
     globalThis.WebSocket = MockScreencastWebSocket as unknown as typeof WebSocket;

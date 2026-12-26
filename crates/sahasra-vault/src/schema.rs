@@ -8,7 +8,7 @@ use tracing::debug;
 use crate::audit_export::{GENESIS_PREV_HASH, sign_audit_entry};
 
 /// Current embedded schema version for `sahasra-vault`.
-pub const VAULT_SCHEMA_VERSION: u32 = 3;
+pub const VAULT_SCHEMA_VERSION: u32 = 4;
 
 /// SQLite connection and database PRAGMAs applied on every vault connection.
 pub const PRAGMA_STATEMENTS: &[&str] = &[
@@ -128,6 +128,19 @@ const V3_STATEMENTS: &[&str] = &[
     "CREATE UNIQUE INDEX IF NOT EXISTS idx_audit_events_sequence ON audit_events (sequence) WHERE sequence IS NOT NULL;",
 ];
 
+// Keep reservations after Hand teardown. IDs must remain consumed on restart
+// and when a Hand name is reused.
+const V4_STATEMENTS: &[&str] = &["CREATE TABLE IF NOT EXISTS browser_operations (
+        principal TEXT NOT NULL,
+        operation_id TEXT NOT NULL,
+        hand_id TEXT NOT NULL,
+        requested_hand TEXT NOT NULL,
+        enclave TEXT NOT NULL,
+        progress_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (principal, operation_id)
+    ) WITHOUT ROWID;"];
+
 /// Ordered list of embedded SQLite schema migrations applied by [`run_migrations`].
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -144,6 +157,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 3,
         name: "audit_events_hash_chain",
         statements: V3_STATEMENTS,
+    },
+    Migration {
+        version: 4,
+        name: "browser_operation_receipts",
+        statements: V4_STATEMENTS,
     },
 ];
 

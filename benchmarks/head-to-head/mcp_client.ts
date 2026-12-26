@@ -28,10 +28,15 @@ export interface McpToolCallResult {
 }
 
 interface PendingRequest {
+  operation: string;
   resolve: (value: unknown) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
+
+// Only explicit operation failures carry actionability evidence. Transport
+// errors can include unrelated stderr from any earlier call in the session.
+export class ToolActionError extends Error {}
 
 export class McpStdioClient {
   private readonly proc: BunSubprocess;
@@ -118,12 +123,11 @@ export class McpStdioClient {
     } catch {
       // Ignore stream close errors during teardown.
     } finally {
-      const err = new Error(
-        `MCP server process (pid=${this.proc.pid}) closed stdout prematurely. stderr=${this.stderrText().slice(-400)}`,
-      );
       for (const req of this.pending.values()) {
         clearTimeout(req.timer);
-        req.reject(err);
+        req.reject(new Error(
+          `MCP server process (pid=${this.proc.pid}) closed stdout prematurely while awaiting ${req.operation}.`,
+        ));
       }
       this.pending.clear();
     }
@@ -174,17 +178,22 @@ export class McpStdioClient {
       params: params ?? {},
     });
 
+    const tool = method === 'tools/call' && typeof params?.name === 'string'
+      ? ` (${params.name})` : '';
+    const operation = `MCP request "${method}"${tool}`;
     return new Promise<T>((res, rej) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        const diagnostic = method === 'tools/call' ? '' : ` stderr=${this.stderrText().slice(-400)}`;
         rej(
           new Error(
-            `MCP request "${method}" timed out after ${timeoutMs}ms. stderr=${this.stderrText().slice(-400)}`,
+            `${operation} timed out after ${timeoutMs}ms.${diagnostic}`,
           ),
         );
       }, timeoutMs);
 
       this.pending.set(id, {
+        operation,
         resolve: (val) => res(val as T),
         reject: rej,
         timer,
@@ -239,7 +248,7 @@ export class McpStdioClient {
       timeoutMs,
     );
     if (result.isError) {
-      throw new Error(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 1200)}`);
+      throw new ToolActionError(`MCP tool ${name} failed: ${extractToolText(result).slice(0, 1200)}`);
     }
     return result;
   }

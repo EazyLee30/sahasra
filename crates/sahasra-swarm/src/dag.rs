@@ -1098,6 +1098,21 @@ fn expand_action_tokens(
         ActKind::Eval { expression } => ActKind::Eval {
             expression: expand_upstream_tokens(expression, upstream),
         },
+        ActKind::FillDigits { handle, text } => ActKind::FillDigits {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+        },
+        ActKind::WaitForValue {
+            handle,
+            text,
+            stable_ms,
+            timeout_ms,
+        } => ActKind::WaitForValue {
+            handle: handle.clone(),
+            text: expand_upstream_tokens(text, upstream),
+            stable_ms: *stable_ms,
+            timeout_ms: *timeout_ms,
+        },
         ActKind::Fill { handle, text } => ActKind::Fill {
             handle: handle.clone(),
             text: expand_upstream_tokens(text, upstream),
@@ -1139,6 +1154,7 @@ fn expand_action_tokens(
                 .collect(),
         },
         ActKind::Click { .. }
+        | ActKind::PointerClick { .. }
         | ActKind::Drag { .. }
         | ActKind::Clear { .. }
         | ActKind::Check { .. }
