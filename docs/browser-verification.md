@@ -1,6 +1,6 @@
 # Test browser actions from source
 
-Use the CLI and daemon built from the same checkout. The published 1.3.4 binaries predate the browser fixes in this branch. A development build can still print `1.3.4`, so save its commit with the results.
+Use the matching CLI and daemon from [v1.4.0](https://github.com/EazyLee30/sahasra/releases/tag/v1.4.0) or build both from the same checkout. The published 1.3.4 binaries predate these browser fixes. Record the commit with source builds so the results identify the exact code you tested.
 
 ## Check 14 page effects
 

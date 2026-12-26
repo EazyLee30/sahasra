@@ -8,6 +8,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [1.4.0] - 2026-12-27
+
+### Added
+- Guard a browser write with the expected snapshot revision, URL and tab. Record an operation ID and look up its receipt after a timeout, disconnect or restart. A failed batch reports which earlier steps ran.
+- Run independent Hands concurrently over one MCP connection. Requests for the same Hand stay ordered. Set `SAHASRA_MCP_MAX_IN_FLIGHT` from 1 to 32 (default 8) and use a queue deadline to discard work that is no longer useful.
+- Inspect tabs and dialogs, read bounded network response previews and save authorized attachments through the CLI. Native HTTP Eco supports static form edits and explicit file selection.
+- Use guarded execution and receipt lookup from the CLI, TypeScript and Python. Desk shares preview streams and maps takeover input to the browser viewport when the preview is scaled.
+
+### Fixed
+- Fill replaces existing text. Clear, selection, pointer modifiers, right-click, hidden file inputs and controlled inputs now have browser regressions that check page effects.
+- Snapshots retain control states and repeated table cells. Stale targets, disabled controls and occluded elements produce errors before dispatch.
+- Session restore preserves driver selection and checks memory limits when multiple Hands resume together.
+
+### Upgrade
+- Install matching `sahasra` and `sahasrad` binaries. Restart any running daemon before using the new execution API. Existing clients using concurrent MCP calls should correlate replies by JSON-RPC ID.
+- See [browser execution and recovery](docs/browser-execution.md) and [local verification](CONTRIBUTING.md#4-mandatory-local-verification-gates).
+
+---
+
 ## [1.3.4] - 2026-12-11
 
 ### Security
@@ -296,7 +315,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Specifications, Examples & Supply-Chain Governance**:
   - Authored `docs/01`–`07` architecture/ADR/roadmap/MVP/commercialization/quickstart specs, validated `examples/` manifests, `Apache-2.0` `LICENSE`, `CONTRIBUTING.md`, `SECURITY.md`, CI workflow hardening (`.github/workflows/ci.yml`), and `cargo-deny` v2 (`deny.toml`) permissive-only license & crates.io-only source enforcement.
 
-[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/EazyLee30/sahasra/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/EazyLee30/sahasra/compare/v1.3.4...v1.4.0
+[1.3.4]: https://github.com/EazyLee30/sahasra/compare/v1.3.3...v1.3.4
+[1.3.3]: https://github.com/EazyLee30/sahasra/compare/v1.3.2...v1.3.3
 [1.3.2]: https://github.com/EazyLee30/sahasra/compare/v1.3.1...v1.3.2
 [1.3.1]: https://github.com/EazyLee30/sahasra/compare/v1.3.0...v1.3.1
 [1.3.0]: https://github.com/EazyLee30/sahasra/compare/v1.2.0...v1.3.0
